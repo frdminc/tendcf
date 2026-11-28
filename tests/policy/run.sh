@@ -4821,10 +4821,10 @@ PYEOF
     fork_only "$name: the policy reports it once" refusal_once "$out"
     fork_only "$name: the loader refuses the embedded-NUL file" \
         grep -q "Could not parse JSON file .*host_specific\\.json: Unwilling to parse json data with trailing non-whitespace characters" "$out"
-    if grep -q "readjson: error parsing JSON file .*host_specific\\.json: Unwilling to parse json data with trailing non-whitespace characters" "$out"; then
+    if grep -q "readjson: error parsing JSON file '.*host_specific\\.json': Unwilling to parse json data with trailing non-whitespace characters" "$out"; then
         # V4/V5 fork (libntech b4e5c946 / 4f5906cb): lenient readjson() also refuses raw NUL bytes fail-closed.
         fork_only "$name: lenient readjson() also refuses the embedded-NUL file" \
-            grep -q "readjson: error parsing JSON file .*host_specific\\.json: Unwilling to parse json data with trailing non-whitespace characters" "$out"
+            grep -q "readjson: error parsing JSON file '.*host_specific\\.json': Unwilling to parse json data with trailing non-whitespace characters" "$out"
     else
         # Pre-V4 lenient readjson() (e.g. overlay-build): truncated at NUL and saw both keys as not installed.
         fork_only "$name: tendcf_interlock reported not installed" key_not_loaded "$out" tendcf_interlock
