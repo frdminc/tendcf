@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import rfc8785
 
 from tendcf import cli
 from tendcf.plugin_env import (
@@ -154,6 +155,9 @@ def _build_wheel(
     version: str,
     files: dict[str, bytes],
     requires_dist: list[str] | None = None,
+    requires_python: str | None = None,
+    wheel_tag: str = "py3-none-any",
+    wheel_meta_tag: str | None = None,
     entry_points_txt: str | None = None,
     tamper_record: bool = False,
     omit_from_record: str | None = None,
@@ -162,7 +166,7 @@ def _build_wheel(
 ) -> tuple[Path, str]:
     """Build a valid (or deliberately tampered) PEP 427 `.whl` and return `(path, sha256)`."""
     norm_fn_dist = dist.replace("-", "_")
-    filename = f"{norm_fn_dist}-{version}-py3-none-any.whl"
+    filename = f"{norm_fn_dist}-{version}-{wheel_tag}.whl"
     whl_path = out_dir / filename
     dist_info = f"{norm_fn_dist}-{version}.dist-info"
 
@@ -171,15 +175,18 @@ def _build_wheel(
         f"Name: {dist}",
         f"Version: {version}",
     ]
+    if requires_python is not None:
+        meta_lines.append(f"Requires-Python: {requires_python}")
     for req in requires_dist or []:
         meta_lines.append(f"Requires-Dist: {req}")
     meta_bytes = ("\n".join(meta_lines) + "\n").encode("utf-8")
 
+    eff_tag = wheel_meta_tag if wheel_meta_tag is not None else wheel_tag
     wheel_bytes = (
         "Wheel-Version: 1.0\n"
         "Generator: tendcf-test\n"
         "Root-Is-Purelib: true\n"
-        "Tag: py3-none-any\n"
+        f"Tag: {eff_tag}\n"
     ).encode("utf-8")
 
     all_files = dict(files)
@@ -253,7 +260,7 @@ def _write_manifest(
         },
         "dependencies": dependencies or [],
     }
-    path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_bytes(rfc8785.dumps(doc))
     return path
 
 
@@ -1354,7 +1361,7 @@ def test_manifest_validation_rejects_supervisor_reserved_and_bad_depth() -> None
         parse_site_plugins_toml(b'[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "contrib"\nrelpath = "contrib/y.py"\n')
     with pytest.raises(PluginManifestError, match="tendcf and nix2cf"):
         parse_release_manifest_bytes(
-            json.dumps(
+            rfc8785.dumps(
                 {
                     "schema_version": 1,
                     "plugin": {
@@ -1371,7 +1378,7 @@ def test_manifest_validation_rejects_supervisor_reserved_and_bad_depth() -> None
                     "wheel": {"filename": "tendcf-1.0.0-py3-none-any.whl", "sha256": "a" * 64},
                     "dependencies": [],
                 }
-            ).encode("utf-8")
+            )
         )
 
 
@@ -2345,3 +2352,270 @@ def test_pr125_wot_direct_non_introduction_revcert_binding_and_cli_regressions(
     )
     assert r_bad_compile.returncode == 2
     assert "Traceback" not in r_bad_compile.stderr
+
+
+def test_codex_astra_r1_all_9_findings_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comprehensive regressions for Codex gpt-6.2-astra R1 H1-H4 and M1-M4 (M5 covered in tests/ci/test_device_boundary.py)."""
+    import sysconfig
+    import tendcf.plugin_env as pe
+    from tendcf.plugin_manifest import (
+        MAX_SAFE_RELEASE_SEQ,
+        PluginPin,
+        file_bytes_sha256_or_empty,
+        site_plugins_mutation_lock,
+    )
+    from tendcf.plugins import (
+        clear_plugin_cache,
+        get_active_plugin_snapshot,
+        plugin_env_import_context,
+    )
+
+    now = utc_now()
+    iss_str = format_rfc3339_utc(now - timedelta(minutes=5))
+    exp_str = format_rfc3339_utc(now + timedelta(days=30))
+    dummy_fpr = "D" * 40
+
+    # --- M1: Canonical RFC 8785 JSON required for plugin-release.json ---
+    canon_doc = {
+        "schema_version": 1,
+        "plugin": {
+            "name": "m1plug",
+            "kind": "frontend",
+            "distribution": "m1-plug",
+            "version": "1.0.0",
+            "entry_point_group": "tendcf.frontends",
+            "entry_point": "m1_plug:load",
+        },
+        "release_seq": 1,
+        "issued_at": iss_str,
+        "expires_at": exp_str,
+        "wheel": {
+            "filename": "m1_plug-1.0.0-py3-none-any.whl",
+            "sha256": "a" * 64,
+        },
+        "dependencies": [],
+    }
+    indented_bytes = (json.dumps(canon_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    with pytest.raises(PluginManifestError, match="RFC 8785 canonical JSON"):
+        parse_release_manifest_bytes(indented_bytes)
+    parsed_m1 = parse_release_manifest_bytes(rfc8785.dumps(canon_doc))
+    assert parsed_m1.release_seq == 1
+
+    # --- M2: release_seq / min_release_seq bounded to RFC 8785 safe domain (<= 2^53 - 1) ---
+    bad_seq_doc = dict(canon_doc, release_seq=1 << 53)
+    with pytest.raises(PluginManifestError, match="RFC 8785|<= 9007199254740991"):
+        parse_release_manifest_bytes(json.dumps(bad_seq_doc, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    ok_max_doc = dict(canon_doc, release_seq=MAX_SAFE_RELEASE_SEQ)
+    assert parse_release_manifest_bytes(rfc8785.dumps(ok_max_doc)).release_seq == MAX_SAFE_RELEASE_SEQ
+
+    bad_floor_toml = (
+        'schema_version = 1\n'
+        '[[plugin_floors]]\n'
+        'name = "m2plug"\n'
+        'kind = "frontend"\n'
+        'distribution = "m2-plug"\n'
+        f'min_release_seq = {1 << 53}\n'
+        f'signer_fingerprint = "{dummy_fpr}"\n'
+    ).encode("utf-8")
+    with pytest.raises(PluginManifestError, match="min_release_seq"):
+        parse_site_plugins_toml(bad_floor_toml)
+
+    # --- M4: Wheel compatibility tags (filename + WHEEL Tag:) and METADATA Requires-Python ---
+    m4_dir = tmp_path / "m4"
+    m4_dir.mkdir()
+    wrong_plat = "win_amd64" if sys.platform != "win32" else "macosx_14_0_arm64"
+    bad_plat_whl, bad_plat_sha = _build_wheel(
+        m4_dir,
+        dist="plat-bad",
+        version="1.0.0",
+        files={"plat_bad/__init__.py": b"X = 1\n"},
+        wheel_tag=f"cp314-cp314-{wrong_plat}",
+    )
+    with pytest.raises(PluginEnvError, match="incompatible with target interpreter"):
+        verify_wheel_artifact(
+            bad_plat_whl,
+            expected_filename=bad_plat_whl.name,
+            expected_sha256=bad_plat_sha,
+            expected_distribution="plat-bad",
+            expected_version="1.0.0",
+            is_plugin_wheel=False,
+        )
+
+    mismatch_tag_whl, mismatch_tag_sha = _build_wheel(
+        m4_dir,
+        dist="tag-mis",
+        version="1.0.0",
+        files={"tag_mis/__init__.py": b"X = 1\n"},
+        wheel_tag="py3-none-any",
+        wheel_meta_tag=f"cp314-cp314-{wrong_plat}",
+    )
+    with pytest.raises(PluginEnvError, match="absent from WHEEL Tag headers"):
+        verify_wheel_artifact(
+            mismatch_tag_whl,
+            expected_filename=mismatch_tag_whl.name,
+            expected_sha256=mismatch_tag_sha,
+            expected_distribution="tag-mis",
+            expected_version="1.0.0",
+            is_plugin_wheel=False,
+        )
+
+    bad_py_whl, bad_py_sha = _build_wheel(
+        m4_dir,
+        dist="py-bad",
+        version="1.0.0",
+        files={"py_bad/__init__.py": b"X = 1\n"},
+        requires_python=">=99.0",
+    )
+    with pytest.raises(PluginEnvError, match="requires Python"):
+        verify_wheel_artifact(
+            bad_py_whl,
+            expected_filename=bad_py_whl.name,
+            expected_sha256=bad_py_sha,
+            expected_distribution="py-bad",
+            expected_version="1.0.0",
+            is_plugin_wheel=False,
+        )
+
+    # --- H3: Site mutation lock + optimistic conflict check on write_site_plugins_config ---
+    h3_site = tmp_path / "h3-site"
+    h3_site.mkdir()
+    h3_cfg_path = h3_site / "plugins.toml"
+    with site_plugins_mutation_lock(h3_site):
+        before_sha = file_bytes_sha256_or_empty(h3_cfg_path)
+        write_site_plugins_config(h3_cfg_path, SitePluginsConfig(), site_root=h3_site, expected_before_sha256=before_sha)
+        # Writing again with stale `before_sha` MUST fail closed!
+        with pytest.raises(PluginManifestError, match="concurrent modification detected"):
+            write_site_plugins_config(
+                h3_cfg_path, SitePluginsConfig(), site_root=h3_site, expected_before_sha256=before_sha
+            )
+
+    # --- H1 + H2 + H4 + M3: Strict import isolation (no site-packages), private snapshot (zero TOCTOU),
+    #     sibling plugin non-importability, and host-aware closure revalidation on restage/activation ---
+    clear_plugin_cache()
+    try:
+        iso_dir = tmp_path / "h124-wheels"
+        iso_dir.mkdir()
+        other_os = "win32" if sys.platform != "win32" else "linux"
+        # Plugin A has a lazy submodule + a platform-conditional dep active ONLY on `other_os`.
+        pa_whl, pa_sha = _build_wheel(
+            iso_dir,
+            dist="plug-a",
+            version="1.0.0",
+            files={
+                "plug_a/__init__.py": (
+                    "def run(mode):\n"
+                    "    if mode == 'lazy':\n"
+                    "        import plug_a.lazy_mod as lm\n"
+                    "        return lm.VALUE\n"
+                    "    if mode == 'ambient':\n"
+                    "        import pluggy\n"
+                    "        return pluggy.__name__\n"
+                    "    if mode == 'sibling':\n"
+                    "        import plug_b\n"
+                    "        return plug_b.SECRET\n"
+                    "    if mode == 'yaml':\n"
+                    "        import yaml\n"
+                    "        return yaml.__name__\n"
+                ).encode("utf-8"),
+                "plug_a/lazy_mod.py": b"VALUE = 'verified-v1'\n",
+            },
+            requires_dist=[f"missing-on-other-os>=1.0; sys_platform == '{other_os}'"],
+            entry_points_txt="[tendcf.frontends]\npluga = plug_a:run\n",
+        )
+        pb_whl, pb_sha = _build_wheel(
+            iso_dir,
+            dist="plug-b",
+            version="1.0.0",
+            files={"plug_b/__init__.py": b"SECRET = 'sibling-secret'\n"},
+            entry_points_txt="[tendcf.frontends]\nplugb = plug_b:SECRET\n",
+        )
+        cfg_ab = SitePluginsConfig(
+            schema_version=1,
+            trust=TrustPolicy(),
+            plugins=(
+                PluginPin(
+                    name="pluga",
+                    kind="frontend",
+                    source="out-of-tree",
+                    distribution="plug-a",
+                    version="1.0.0",
+                    entry_point="plug_a:run",
+                    wheel_filename=pa_whl.name,
+                    wheel_sha256=pa_sha,
+                    release_seq=1,
+                    issued_at=iss_str,
+                    expires_at=exp_str,
+                    manifest_sha256="1" * 64,
+                    signer_fingerprint=dummy_fpr,
+                    signing_subkey_fingerprint=dummy_fpr,
+                    verified_at=iss_str,
+                ),
+                PluginPin(
+                    name="plugb",
+                    kind="frontend",
+                    source="out-of-tree",
+                    distribution="plug-b",
+                    version="1.0.0",
+                    entry_point="plug_b:SECRET",
+                    wheel_filename=pb_whl.name,
+                    wheel_sha256=pb_sha,
+                    release_seq=1,
+                    issued_at=iss_str,
+                    expires_at=exp_str,
+                    manifest_sha256="2" * 64,
+                    signer_fingerprint=dummy_fpr,
+                    signing_subkey_fingerprint=dummy_fpr,
+                    verified_at=iss_str,
+                ),
+            ),
+        )
+        vw_a = verify_wheel_artifact(
+            pa_whl, expected_filename=pa_whl.name, expected_sha256=pa_sha, expected_distribution="plug-a",
+            expected_version="1.0.0", is_plugin_wheel=True, expected_entry_point_group="tendcf.frontends",
+            expected_plugin_name="pluga", expected_entry_point="plug_a:run",
+        )
+        vw_b = verify_wheel_artifact(
+            pb_whl, expected_filename=pb_whl.name, expected_sha256=pb_sha, expected_distribution="plug-b",
+            expected_version="1.0.0", is_plugin_wheel=True, expected_entry_point_group="tendcf.frontends",
+            expected_plugin_name="plugb", expected_entry_point="plug_b:SECRET",
+        )
+        iso_env = tmp_path / "shared-env-ab"
+        stage_plugin_env(iso_env, config=cfg_ab, verified_wheels=[vw_a, vw_b], tendcf_root=TENDCF_ROOT)
+
+        run_a = load_out_of_tree_plugin("frontend", "pluga", config=cfg_ab, plugin_env=iso_env, tendcf_root=TENDCF_ROOT)
+        snap_a = get_active_plugin_snapshot(iso_env, "frontend", "pluga")
+        assert snap_a is not None and snap_a.snapshot_dir != iso_env.resolve()
+
+        # H2: Even if a concurrent restage mutates/deletes `iso_env/plug_a/lazy_mod.py` AFTER load,
+        # lazy import inside the verified private snapshot STILL loads `verified-v1`!
+        (iso_env / "plug_a" / "lazy_mod.py").write_text("VALUE = 'CONCURRENT-TAMPER'\n", encoding="utf-8")
+
+        purelib_path = Path(sysconfig.get_path("purelib") or "").resolve(strict=False)
+        with plugin_env_import_context(
+            snap_a.snapshot_dir, tendcf_root=TENDCF_ROOT, allowed_snapshot_pkgs=snap_a.allowed_top_pkgs
+        ):
+            # H1: purelib/site-packages MUST NOT appear in sys.path!
+            assert all(Path(p).resolve(strict=False) != purelib_path for p in sys.path if p)
+            # H2: lazy submodule comes from private snapshot, NOT tampered iso_env!
+            assert run_a("lazy") == "verified-v1"
+            # Verified base compiler dep `yaml` remains importable!
+            assert run_a("yaml") == "yaml"
+            # H1: ambient venv package (`pluggy`) MUST be blocked even if pre-loaded in host process!
+            with pytest.raises(ModuleNotFoundError):
+                run_a("ambient")
+            # H4: sibling plugin `plug_b` MUST NOT be importable from `plug_a`'s isolated runtime!
+            with pytest.raises(ModuleNotFoundError):
+                run_a("sibling")
+
+        # M3: Re-staging the same site on `other_os` (where `missing-on-other-os` marker is now active) MUST FAIL!
+        monkeypatch.setattr(pe.sys, "platform", other_os)
+        restage_env = tmp_path / "restage-other-os"
+        with pytest.raises(PluginEnvError, match="incomplete transitive dependency closure.*missing-on-other-os"):
+            stage_plugin_env(
+                restage_env, config=cfg_ab, verified_wheels=[vw_a, vw_b], tendcf_root=TENDCF_ROOT
+            )
+        monkeypatch.undo()
+    finally:
+        clear_plugin_cache()

@@ -20,7 +20,9 @@ Implements issue #47 (operator rulings 2026-11-28) and `docs/architecture/plugin
 
 from __future__ import annotations
 
+import contextlib
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -28,7 +30,7 @@ import re
 import stat
 import tempfile
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +46,8 @@ RELEASE_MANIFEST_SCHEMA_VERSION = 1
 MAX_TOML_BYTES = 1024 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_KEY_DIGEST_FILE_BYTES = 1024 * 1024
+# RFC 8785 / IEEE-754 I-JSON maximum exact safe integer (2^53 - 1).
+MAX_SAFE_RELEASE_SEQ = (1 << 53) - 1
 
 DEFAULT_MAX_VALIDITY_DAYS = 365
 MAX_ALLOWED_VALIDITY_DAYS = 3650
@@ -77,7 +81,7 @@ ENTRY_POINT_RE = re.compile(
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}\Z")
 # PEP 427 wheel filename grammar.
 WHEEL_FILENAME_RE = re.compile(
-    r"^(?P<dist>[A-Za-z0-9](?:[A-Za-z0-9._]*[A-Za-z0-9])?)-(?P<ver>[A-Za-z0-9._+!]+)(?:-[0-9][A-Za-z0-9._]*)?-[A-Za-z0-9._]+-[A-Za-z0-9._]+-[A-Za-z0-9._]+\.whl\Z"
+    r"^(?P<dist>[A-Za-z0-9](?:[A-Za-z0-9._]*[A-Za-z0-9])?)-(?P<ver>[A-Za-z0-9._+!]+)(?:-[0-9][A-Za-z0-9._]*)?-(?P<py>[A-Za-z0-9._]+)-(?P<abi>[A-Za-z0-9._]+)-(?P<plat>[A-Za-z0-9._]+)\.whl\Z"
 )
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -206,6 +210,19 @@ def validate_contrib_relpath(value: Any) -> str:
             f"invalid contrib relpath {value!r}: must be a .py file strictly under 'contrib/'"
         )
     return "/".join(parts)
+
+
+def parse_wheel_filename_tags(filename: str) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Extract PEP 425 compressed tag sets `(py_tags, abi_tags, plat_tags)` from a wheel filename."""
+    m = WHEEL_FILENAME_RE.match(filename)
+    if not m:
+        raise PluginManifestError(f"invalid wheel filename {filename!r}")
+    py_tags = tuple(t for t in m.group("py").split(".") if t)
+    abi_tags = tuple(t for t in m.group("abi").split(".") if t)
+    plat_tags = tuple(t for t in m.group("plat").split(".") if t)
+    if not py_tags or not abi_tags or not plat_tags:
+        raise PluginManifestError(f"wheel filename {filename!r} contains empty PEP 425 tag segment")
+    return py_tags, abi_tags, plat_tags
 
 
 def _reject_extra_keys(obj: Mapping[str, Any], allowed: frozenset[str], *, context: str) -> None:
@@ -618,6 +635,16 @@ def parse_release_manifest_bytes(raw_bytes: bytes, *, source_label: str = "plugi
     if not isinstance(data, dict):
         raise PluginManifestError(f"{source_label} root must be a JSON object")
 
+    # M1: Require exact RFC 8785 canonical JSON byte equality so every release has one unique manifest_sha256.
+    try:
+        canonical_bytes = rfc8785.dumps(data)
+    except Exception as exc:
+        raise PluginManifestError(f"{source_label} is not RFC 8785 canonicalizable JSON: {exc}") from exc
+    if raw_bytes != canonical_bytes:
+        raise PluginManifestError(
+            f"{source_label} must be encoded as exact RFC 8785 canonical JSON (JCS) with no extra whitespace or unsorted keys"
+        )
+
     _reject_extra_keys(
         data,
         frozenset({"schema_version", "plugin", "release_seq", "issued_at", "expires_at", "wheel", "dependencies"}),
@@ -655,7 +682,12 @@ def parse_release_manifest_bytes(raw_bytes: bytes, *, source_label: str = "plugi
     if not isinstance(ep, str) or not ENTRY_POINT_RE.match(ep):
         raise PluginManifestError(f"{source_label}.plugin.entry_point invalid: {ep!r}")
 
-    release_seq = _require_int(data.get("release_seq"), label=f"{source_label}.release_seq", minimum=1)
+    release_seq = _require_int(
+        data.get("release_seq"),
+        label=f"{source_label}.release_seq",
+        minimum=1,
+        maximum=MAX_SAFE_RELEASE_SEQ,
+    )
     issued_at_dt = parse_rfc3339_utc(data.get("issued_at"), label=f"{source_label}.issued_at")
     expires_at_dt = parse_rfc3339_utc(data.get("expires_at"), label=f"{source_label}.expires_at")
     if expires_at_dt <= issued_at_dt:
@@ -932,7 +964,12 @@ def parse_site_plugins_toml(raw_bytes: bytes, *, source_label: str = "plugins.to
                     f"{ctx}: wheel_filename {wfn!r} does not match distribution={dist!r} version={ver!r}"
                 )
             wsha = validate_sha256(item.get("wheel_sha256"), label=f"{ctx}.wheel_sha256")
-            rseq = _require_int(item.get("release_seq"), label=f"{ctx}.release_seq", minimum=1)
+            rseq = _require_int(
+                item.get("release_seq"),
+                label=f"{ctx}.release_seq",
+                minimum=1,
+                maximum=MAX_SAFE_RELEASE_SEQ,
+            )
             issued_dt = parse_rfc3339_utc(item.get("issued_at"), label=f"{ctx}.issued_at")
             expires_dt = parse_rfc3339_utc(item.get("expires_at"), label=f"{ctx}.expires_at")
             if expires_dt <= issued_dt:
@@ -1005,7 +1042,12 @@ def parse_site_plugins_toml(raw_bytes: bytes, *, source_label: str = "plugins.to
             raise PluginManifestError(f"{ctx}: duplicate plugin_floor ({kind!r}, {name!r})")
         seen_floors.add((kind, name))
         dist = validate_external_distribution(item.get("distribution"), label=f"{ctx}.distribution")
-        min_seq = _require_int(item.get("min_release_seq"), label=f"{ctx}.min_release_seq", minimum=1)
+        min_seq = _require_int(
+            item.get("min_release_seq"),
+            label=f"{ctx}.min_release_seq",
+            minimum=1,
+            maximum=MAX_SAFE_RELEASE_SEQ,
+        )
         sfpr = validate_fingerprint(item.get("signer_fingerprint"), label=f"{ctx}.signer_fingerprint")
         floors.append(
             PluginFloor(
@@ -1158,8 +1200,59 @@ def render_site_plugins_toml(config: SitePluginsConfig) -> str:
     return rendered
 
 
-def write_site_plugins_config(path: Path, config: SitePluginsConfig) -> None:
-    """Atomically write `plugins.toml` after refusing any symlink at `path` or its parent."""
+def file_bytes_sha256_or_empty(path: Path) -> str:
+    """Return SHA-256 hex of `path` if it exists as a regular file, or '' if absent."""
+    if not path.exists() and not path.is_symlink():
+        return ""
+    raw = read_regular_file_bytes(path, max_bytes=MAX_TOML_BYTES, label=str(path))
+    return hashlib.sha256(raw).hexdigest()
+
+
+@contextlib.contextmanager
+def site_plugins_mutation_lock(site_root: Path) -> Iterator[None]:
+    """Serialize all `plugins.toml` and `plugins/keyring/` mutations for `site_root` across processes (H3).
+
+    Uses an exclusive `fcntl.flock` lock file inside a per-UID 0700 directory under the system
+    temp dir keyed by canonical `site_root` path so it never leaves untracked files inside
+    `site-private` git checkouts and remains consistent across differing `XDG_STATE_HOME` values.
+    """
+    resolved_site = site_root.resolve(strict=False)
+    lock_dir = Path(tempfile.gettempdir()) / f"tendcf-site-locks-{os.getuid()}"
+    if lock_dir.is_symlink():
+        raise PluginManifestError(f"refusing symlinked lock directory: {lock_dir}")
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(lock_dir, 0o700)
+    except OSError:
+        pass
+    site_key = hashlib.sha256(str(resolved_site).encode("utf-8")).hexdigest()[:24]
+    lock_path = lock_dir / f"site-{site_key}.lock"
+    flags = os.O_CREAT | os.O_RDWR | _O_NOFOLLOW
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        raise PluginManifestError(f"cannot open site mutation lock {lock_path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PluginManifestError(f"site mutation lock is not a regular file: {lock_path}")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def write_site_plugins_config(
+    path: Path,
+    config: SitePluginsConfig,
+    *,
+    site_root: Path | None = None,
+    expected_before_sha256: str | None = None,
+) -> str:
+    """Atomically write `plugins.toml` after validating RFC 8785 digestability, symlinks, and concurrency (M2, H3)."""
     if path.is_symlink():
         raise PluginManifestError(f"refusing to write plugins.toml through symlink: {path}")
     parent = path.parent
@@ -1167,6 +1260,19 @@ def write_site_plugins_config(path: Path, config: SitePluginsConfig) -> None:
         raise PluginManifestError(f"refusing to write plugins.toml into symlinked directory: {parent}")
     parent.mkdir(parents=True, exist_ok=True)
     rendered = render_site_plugins_toml(config).encode("utf-8")
+    # M2: Compute prospective RFC 8785 digest BEFORE writing so an un-canonicalizable config is never published!
+    try:
+        new_digest = config.plugin_set_digest(site_root=site_root)
+    except Exception as exc:
+        raise PluginManifestError(f"refusing to write plugins.toml: prospective plugin_set_digest failed: {exc}") from exc
+    # H3: Optimistic conflict check against on-disk bytes loaded at transaction start.
+    if expected_before_sha256 is not None:
+        current_sha = file_bytes_sha256_or_empty(path)
+        if current_sha != expected_before_sha256:
+            raise PluginManifestError(
+                f"concurrent modification detected on {path} (expected sha256 {expected_before_sha256[:12] or '<missing>'}, "
+                f"found {current_sha[:12] or '<missing>'}); aborting write to prevent lost revocation/update"
+            )
 
     fd, tmp_name = tempfile.mkstemp(prefix=".plugins.toml.", suffix=".tmp", dir=str(parent))
     tmp_path = Path(tmp_name)
@@ -1183,3 +1289,4 @@ def write_site_plugins_config(path: Path, config: SitePluginsConfig) -> None:
         except OSError:
             pass
         raise
+    return new_digest

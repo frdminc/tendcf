@@ -54,6 +54,7 @@ from .plugins import (
     STATIC_PLUGIN_TABLE,
     PluginError,
     exec_verified_source_module,
+    get_active_plugin_snapshot,
     in_tree_tendcf_for_file,
     load_configured_plugin,
     load_plugin,
@@ -369,7 +370,16 @@ def cmd_compile(args: argparse.Namespace) -> int:
             )
             pin_rec = plugins_cfg.get_plugin("frontend", frontend_name) if plugins_cfg is not None else None
             if pin_rec is not None and pin_rec.source == "out-of-tree" and resolved_plugin_env is not None:
-                with plugin_env_import_context(resolved_plugin_env.resolve(strict=True)):
+                snap = get_active_plugin_snapshot(resolved_plugin_env.resolve(strict=True), "frontend", frontend_name)
+                if snap is None:
+                    raise PluginError(
+                        f"internal error: verified runtime snapshot missing for frontend plugin {frontend_name!r}"
+                    )
+                with plugin_env_import_context(
+                    snap.snapshot_dir,
+                    tendcf_root=plugin_root,
+                    allowed_snapshot_pkgs=snap.allowed_top_pkgs,
+                ):
                     if not hasattr(frontend_obj, "load_site_model") and callable(frontend_obj):
                         frontend_obj = frontend_obj()
                     if not hasattr(frontend_obj, "load_site_model"):
@@ -696,7 +706,16 @@ def cmd_import(args: argparse.Namespace) -> int:
         out_dir = Path(args.output_dir).expanduser()
         pin_rec = plugins_cfg.get_plugin("importer", args.importer)
         if pin_rec is not None and pin_rec.source == "out-of-tree" and resolved_plugin_env is not None:
-            with plugin_env_import_context(resolved_plugin_env.resolve(strict=True)):
+            snap = get_active_plugin_snapshot(resolved_plugin_env.resolve(strict=True), "importer", args.importer)
+            if snap is None:
+                raise PluginError(
+                    f"internal error: verified runtime snapshot missing for importer plugin {args.importer!r}"
+                )
+            with plugin_env_import_context(
+                snap.snapshot_dir,
+                tendcf_root=plugin_root,
+                allowed_snapshot_pkgs=snap.allowed_top_pkgs,
+            ):
                 if hasattr(importer_obj, "import_site"):
                     result = importer_obj.import_site(src_path, out_dir)
                 elif callable(importer_obj):

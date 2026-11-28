@@ -35,6 +35,7 @@ import re
 import shutil
 import stat
 import sys
+import sysconfig
 import tempfile
 import zipfile
 import zlib
@@ -51,6 +52,7 @@ from .plugin_manifest import (
     SitePluginsConfig,
     normalize_dist_name,
     parse_wheel_filename_parts,
+    parse_wheel_filename_tags,
     read_regular_file_bytes,
     validate_wheel_filename,
 )
@@ -772,6 +774,18 @@ def verify_wheel_bytes(
         raise PluginEnvError(
             f"wheel {expected_filename}: METADATA Version {meta_ver!r} does not match expected {expected_version!r}"
         )
+
+    # M4: Verify PEP 425 wheel compatibility (filename tags, WHEEL Tag: headers, and METADATA Requires-Python).
+    try:
+        wheel_meta_text = file_bytes[wheel_meta_key].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PluginEnvError(f"wheel {expected_filename}: WHEEL is not UTF-8: {exc}") from exc
+    _check_wheel_compatibility(
+        expected_filename=expected_filename,
+        wheel_meta_text=wheel_meta_text,
+        requires_python=meta_msg.get("Requires-Python"),
+    )
+
     req_headers = meta_msg.get_all("Requires-Dist") or []
     parsed_reqs = tuple(_parse_requires_dist(req_headers, wheel_name=expected_filename))
 
@@ -874,49 +888,169 @@ def verify_wheel_artifact(
     )
 
 
-def verify_release_wheels(
-    manifest: PluginReleaseManifest,
-    wheel_dir: Path,
-) -> tuple[VerifiedWheel, tuple[VerifiedWheel, ...]]:
-    """Verify the plugin wheel and full transitive dependency wheel closure BEFORE installation."""
-    try:
-        st_dir = os.lstat(wheel_dir)
-    except OSError as exc:
-        raise PluginEnvError(f"cannot inspect wheel directory {wheel_dir}: {exc}") from exc
-    if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
-        raise PluginEnvError(f"wheel directory must be a real non-symlink directory: {wheel_dir}")
-    resolved_dir = wheel_dir.resolve(strict=True)
+def _is_platform_tag_compatible(plat_tag: str) -> bool:
+    """Return True if PEP 425 platform tag `plat_tag` matches the current host OS and CPU architecture."""
+    pt = plat_tag.lower()
+    if pt == "any":
+        return True
+    machine = platform.machine().lower()
+    if sys.platform == "darwin":
+        m = re.match(r"^macosx_(\d+)_(\d+)_([a-z0-9_]+)\Z", pt)
+        if not m:
+            return False
+        tag_maj, tag_min, tag_arch = int(m.group(1)), int(m.group(2)), m.group(3)
+        mac_ver_str = platform.mac_ver()[0]
+        if mac_ver_str:
+            parts = [int(x) for x in mac_ver_str.split(".") if x.isdigit()]
+            host_maj = parts[0] if len(parts) >= 1 else 0
+            host_min = parts[1] if len(parts) >= 2 else 0
+            if (tag_maj, tag_min) > (host_maj, host_min):
+                return False
+        if machine == "arm64":
+            return tag_arch in ("arm64", "universal2")
+        if machine in ("x86_64", "amd64"):
+            return tag_arch in ("x86_64", "universal2")
+        return tag_arch == machine
+    if sys.platform.startswith("linux"):
+        if pt == f"linux_{machine}":
+            return True
+        if re.match(rf"^manylinux(?:1|2010|2014|_\d+_\d+)_{re.escape(machine)}\Z", pt):
+            return True
+        if re.match(rf"^musllinux_\d+_\d+_{re.escape(machine)}\Z", pt):
+            return True
+        return False
+    if sys.platform == "win32":
+        if machine in ("amd64", "x86_64"):
+            return pt == "win_amd64"
+        if machine in ("arm64", "aarch64"):
+            return pt == "win_arm64"
+        return pt == "win32"
+    return False
 
-    plugin_whl = verify_wheel_artifact(
-        resolved_dir / manifest.wheel_filename,
-        expected_filename=manifest.wheel_filename,
-        expected_sha256=manifest.wheel_sha256,
-        expected_distribution=manifest.distribution,
-        expected_version=manifest.version,
-        is_plugin_wheel=True,
-        expected_entry_point_group=manifest.entry_point_group,
-        expected_plugin_name=manifest.name,
-        expected_entry_point=manifest.entry_point,
-    )
 
-    dep_wheels: list[VerifiedWheel] = []
-    for dep in manifest.dependencies:
-        dep_wheels.append(
-            verify_wheel_artifact(
-                resolved_dir / dep.filename,
-                expected_filename=dep.filename,
-                expected_sha256=dep.sha256,
-                expected_distribution=dep.distribution,
-                expected_version=dep.version,
-                is_plugin_wheel=False,
+def _is_python_abi_tag_compatible(py_tag: str, abi_tag: str) -> bool:
+    """Return True if PEP 425 `(py_tag, abi_tag)` matches the running Python interpreter."""
+    vi = sys.version_info
+    pt = py_tag.lower()
+    at = abi_tag.lower()
+    impl_name = sys.implementation.name.lower()
+    is_cpython = impl_name == "cpython"
+    is_freethreaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    cur_cp_abi = f"cp{vi.major}{vi.minor}{'t' if is_freethreaded else ''}"
+
+    # Validate ABI tag first.
+    if at == "none":
+        abi_ok = True
+    elif at == "abi3":
+        abi_ok = is_cpython and vi.major == 3 and not is_freethreaded
+    elif at == cur_cp_abi:
+        abi_ok = is_cpython
+    else:
+        abi_ok = False
+    if not abi_ok:
+        return False
+
+    # Validate Python tag.
+    if pt == f"py{vi.major}":
+        return True
+    m_py = re.match(r"^py(\d)(\d+)\Z", pt)
+    if m_py:
+        return int(m_py.group(1)) == vi.major and int(m_py.group(2)) <= vi.minor
+    if is_cpython:
+        if pt == f"cp{vi.major}" and at in ("abi3", "none"):
+            return True
+        m_cp = re.match(r"^cp(\d)(\d+)\Z", pt)
+        if m_cp:
+            cp_maj, cp_min = int(m_cp.group(1)), int(m_cp.group(2))
+            if cp_maj != vi.major:
+                return False
+            if at in ("abi3", "none"):
+                return cp_min <= vi.minor
+            return cp_min == vi.minor
+    return False
+
+
+def _check_requires_python(requires_python: str | None, *, wheel_name: str) -> None:
+    """Enforce METADATA `Requires-Python` PEP 440 specifier against the running interpreter (M4)."""
+    if not requires_python or not requires_python.strip():
+        return
+    vi = sys.version_info
+    cur_py = f"{vi.major}.{vi.minor}.{vi.micro}"
+    ctx = f"wheel {wheel_name} Requires-Python {requires_python!r}"
+    for clause in requires_python.split(","):
+        c = clause.strip()
+        if not c:
+            raise PluginEnvError(f"{ctx}: empty specifier clause")
+        sm = _SPEC_ITEM_RE.match(c)
+        if not sm:
+            raise PluginEnvError(f"{ctx}: invalid version specifier {c!r}")
+        op, spec_ver = sm.group(1), sm.group(2)
+        if not _pep440_spec_matches(cur_py, op, spec_ver, context=ctx):
+            raise PluginEnvError(
+                f"wheel {wheel_name} requires Python {requires_python!r}, incompatible with running Python {cur_py}"
             )
+
+
+def _check_wheel_compatibility(
+    *,
+    expected_filename: str,
+    wheel_meta_text: str,
+    requires_python: str | None,
+) -> None:
+    """Validate PEP 427 `WHEEL` metadata, filename tag agreement, interpreter compatibility, and `Requires-Python` (M4)."""
+    _check_requires_python(requires_python, wheel_name=expected_filename)
+
+    wheel_msg = email.parser.Parser().parsestr(wheel_meta_text)
+    wheel_ver = (wheel_msg.get("Wheel-Version") or "").strip()
+    if not wheel_ver or not wheel_ver.startswith("1."):
+        raise PluginEnvError(
+            f"wheel {expected_filename}: unsupported or missing WHEEL Wheel-Version {wheel_ver!r} (expected 1.x)"
+        )
+    raw_tags = [t.strip() for t in (wheel_msg.get_all("Tag") or []) if t.strip()]
+    if not raw_tags:
+        raise PluginEnvError(f"wheel {expected_filename}: WHEEL metadata missing required Tag header(s)")
+
+    wheel_tag_triples: set[tuple[str, str, str]] = set()
+    for t in raw_tags:
+        parts = t.split("-")
+        if len(parts) != 3 or any(not p for p in parts):
+            raise PluginEnvError(f"wheel {expected_filename}: malformed WHEEL Tag header {t!r}")
+        wheel_tag_triples.add((parts[0], parts[1], parts[2]))
+
+    try:
+        fn_py, fn_abi, fn_plat = parse_wheel_filename_tags(expected_filename)
+    except PluginManifestError as exc:
+        raise PluginEnvError(str(exc)) from exc
+    fn_triples = {(p, a, pl) for p in fn_py for a in fn_abi for pl in fn_plat}
+    missing_in_wheel = sorted("-".join(tri) for tri in (fn_triples - wheel_tag_triples))
+    if missing_in_wheel:
+        raise PluginEnvError(
+            f"wheel {expected_filename}: filename tags {missing_in_wheel} are absent from WHEEL Tag headers {sorted(raw_tags)}"
         )
 
+    compatible = [
+        tri
+        for tri in sorted(fn_triples)
+        if _is_python_abi_tag_compatible(tri[0], tri[1]) and _is_platform_tag_compatible(tri[2])
+    ]
+    if not compatible:
+        vi = sys.version_info
+        raise PluginEnvError(
+            f"wheel {expected_filename} tags {sorted('-'.join(t) for t in fn_triples)} are incompatible with "
+            f"target interpreter ({sys.implementation.name} {vi.major}.{vi.minor}, {sys.platform}/{platform.machine()})"
+        )
+
+
+def validate_plugin_dependency_closure(
+    plugin_whl: VerifiedWheel,
+    dep_wheels: tuple[VerifiedWheel, ...],
+) -> None:
+    """Validate full transitive PEP 508/440 dependency & requested-extras closure on the current host (M3)."""
     by_dist: dict[str, VerifiedWheel] = {plugin_whl.normalized_distribution: plugin_whl}
     for dw in dep_wheels:
         if dw.normalized_distribution in by_dist:
             raise PluginEnvError(
-                f"duplicate pinned distribution {dw.distribution!r} in plugin-release.json dependencies[]"
+                f"duplicate pinned distribution {dw.distribution!r} in plugin dependency closure"
             )
         by_dist[dw.normalized_distribution] = dw
 
@@ -973,6 +1107,71 @@ def verify_release_wheels(
                         "on a base compiler distribution not pinned in plugin-release.json dependencies[]"
                     )
 
+
+def _validate_config_closures(
+    config: SitePluginsConfig,
+    verified_by_fn_sha: dict[tuple[str, str], VerifiedWheel],
+) -> None:
+    """Re-validate every pinned out-of-tree plugin's dependency closure on the current execution host (M3)."""
+    for pin in sorted(config.plugins, key=lambda p: (p.kind, p.name)):
+        if pin.source != "out-of-tree":
+            continue
+        assert pin.wheel_filename and pin.wheel_sha256
+        p_whl = verified_by_fn_sha.get((pin.wheel_filename, pin.wheel_sha256))
+        if p_whl is None:
+            raise PluginEnvError(
+                f"missing verified wheel for pinned plugin {pin.kind}/{pin.name} ({pin.wheel_filename})"
+            )
+        dep_whls: list[VerifiedWheel] = []
+        for dep in pin.dependencies:
+            dw = verified_by_fn_sha.get((dep.filename, dep.sha256))
+            if dw is None:
+                raise PluginEnvError(
+                    f"missing verified dependency wheel {dep.filename!r} for pinned plugin {pin.kind}/{pin.name}"
+                )
+            dep_whls.append(dw)
+        validate_plugin_dependency_closure(p_whl, tuple(dep_whls))
+
+
+def verify_release_wheels(
+    manifest: PluginReleaseManifest,
+    wheel_dir: Path,
+) -> tuple[VerifiedWheel, tuple[VerifiedWheel, ...]]:
+    """Verify the plugin wheel and full transitive dependency wheel closure BEFORE installation."""
+    try:
+        st_dir = os.lstat(wheel_dir)
+    except OSError as exc:
+        raise PluginEnvError(f"cannot inspect wheel directory {wheel_dir}: {exc}") from exc
+    if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+        raise PluginEnvError(f"wheel directory must be a real non-symlink directory: {wheel_dir}")
+    resolved_dir = wheel_dir.resolve(strict=True)
+
+    plugin_whl = verify_wheel_artifact(
+        resolved_dir / manifest.wheel_filename,
+        expected_filename=manifest.wheel_filename,
+        expected_sha256=manifest.wheel_sha256,
+        expected_distribution=manifest.distribution,
+        expected_version=manifest.version,
+        is_plugin_wheel=True,
+        expected_entry_point_group=manifest.entry_point_group,
+        expected_plugin_name=manifest.name,
+        expected_entry_point=manifest.entry_point,
+    )
+
+    dep_wheels: list[VerifiedWheel] = []
+    for dep in manifest.dependencies:
+        dep_wheels.append(
+            verify_wheel_artifact(
+                resolved_dir / dep.filename,
+                expected_filename=dep.filename,
+                expected_sha256=dep.sha256,
+                expected_distribution=dep.distribution,
+                expected_version=dep.version,
+                is_plugin_wheel=False,
+            )
+        )
+
+    validate_plugin_dependency_closure(plugin_whl, tuple(dep_wheels))
     return plugin_whl, tuple(dep_wheels)
 
 
@@ -1283,6 +1482,9 @@ def stage_plugin_env(
             json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
 
+        # M3: Re-validate every pinned plugin's dependency closure on this host/interpreter BEFORE promoting!
+        _validate_config_closures(config, {(w.filename, w.sha256): w for w in all_needed})
+
         # M9: Verify the staged directory end-to-end BEFORE swapping it live or writing plugins.toml!
         discover_env_entry_points(
             stage_dir,
@@ -1370,26 +1572,15 @@ def _verify_on_disk_dist_info_record(env_dir: Path, dist_info_path: Path) -> tup
     return dist_name, dist_ver
 
 
-def discover_env_entry_points(
+def _discover_env_entry_points_and_wheels(
     plugin_env: Path,
     *,
     config: SitePluginsConfig,
     tendcf_root: Path | None = None,
     site_root: Path | None = None,
     check_releasable: bool = False,
-) -> dict[str, dict[str, DiscoveredEntryPoint]]:
-    """Anchor an isolated plugin env byte-for-byte to `plugins.toml` pins and scan `*.dist-info` (H1).
-
-    Refuses:
-    - Any symlink, `.pth`, `sitecustomize.py`, `usercustomize.py`, `__pycache__`, `.pyc`/`.pyo`,
-      `tendcf`/`nix2cf` top-level stem, or ANY unlisted file/directory inside `plugin_env` (H1.2).
-    - Receipt `plugin_set_digest` mismatch (anchored to `site_root` keyring files too, M4).
-    - Missing or hash-mismatched cached pinned wheel in `.verified-wheels/`, OR any extracted file
-      whose bytes differ from the SHA-256-verified pinned wheel member (H1.1: stops forged RECORD!).
-    - Duplicate distribution names or duplicate entry-point names within a group (no deduplication!).
-    - Any entry point in `tendcf.supervisors` or claiming a reserved built-in plugin name.
-    - Any unpinned distribution in `plugin_env` when `check_releasable=True`.
-    """
+) -> tuple[dict[str, dict[str, DiscoveredEntryPoint]], dict[tuple[str, str], VerifiedWheel]]:
+    """Internal implementation returning both discovered entry points and in-memory verified wheels."""
     resolved_env = assert_isolated_plugin_env_path(
         plugin_env, tendcf_root=tendcf_root, site_root=site_root
     )
@@ -1418,6 +1609,7 @@ def discover_env_entry_points(
     expected_extracted_bytes: dict[str, bytes] = {}
     expected_cache_files: set[str] = set()
     pinned_dists: dict[str, tuple[str, str]] = {}
+    verified_by_fn_sha: dict[tuple[str, str], VerifiedWheel] = {}
 
     cache_dir = resolved_env / VERIFIED_WHEELS_DIR
     if specs:
@@ -1443,12 +1635,16 @@ def discover_env_entry_points(
             expected_entry_point=ep_val,
             allow_arbitrary_basename=True,
         )
+        verified_by_fn_sha[(filename, sha256)] = whl
         for member_rel, member_data in whl.member_bytes.items():
             if member_rel in expected_extracted_bytes:
                 raise PluginEnvError(
                     f"cross-wheel file collision across pinned wheels for member {member_rel!r}"
                 )
             expected_extracted_bytes[member_rel] = member_data
+
+    # M3: Re-validate every pinned plugin's dependency closure on the current execution host/interpreter!
+    _validate_config_closures(config, verified_by_fn_sha)
 
     # Build exact allowlist of expected directories for H1.2 tree sweep.
     expected_dirs: set[str] = set()
@@ -1606,4 +1802,81 @@ def discover_env_entry_points(
                     dist_info_dir=di_path.name,
                 )
 
+    return discovered, verified_by_fn_sha
+
+
+def discover_env_entry_points(
+    plugin_env: Path,
+    *,
+    config: SitePluginsConfig,
+    tendcf_root: Path | None = None,
+    site_root: Path | None = None,
+    check_releasable: bool = False,
+) -> dict[str, dict[str, DiscoveredEntryPoint]]:
+    """Anchor an isolated plugin env byte-for-byte to `plugins.toml` pins and scan `*.dist-info` (H1, M3, M4)."""
+    discovered, _ = _discover_env_entry_points_and_wheels(
+        plugin_env,
+        config=config,
+        tendcf_root=tendcf_root,
+        site_root=site_root,
+        check_releasable=check_releasable,
+    )
     return discovered
+
+
+def load_verified_plugin_closure(
+    plugin_env: Path,
+    *,
+    kind: str,
+    name: str,
+    config: SitePluginsConfig,
+    tendcf_root: Path | None = None,
+    site_root: Path | None = None,
+    check_releasable: bool = False,
+) -> tuple[DiscoveredEntryPoint, tuple[VerifiedWheel, ...]]:
+    """Verify `plugin_env` and return the entry point + in-memory verified wheel closure STRICTLY for `(kind, name)` (H2, H4)."""
+    discovered, verified_by_fn_sha = _discover_env_entry_points_and_wheels(
+        plugin_env,
+        config=config,
+        tendcf_root=tendcf_root,
+        site_root=site_root,
+        check_releasable=check_releasable,
+    )
+    pin = config.get_plugin(kind, name)
+    if pin is None or pin.source != "out-of-tree":
+        raise PluginEnvError(f"out-of-tree {kind} plugin {name!r} is not pinned in site-private plugins.toml")
+    group = ALLOWED_ENTRY_POINT_GROUPS[kind]
+    ep = discovered.get(group, {}).get(name)
+    if ep is None:
+        raise PluginEnvError(
+            f"pinned out-of-tree {kind} plugin {name!r} not found in isolated plugin env {plugin_env} (group [{group}])"
+        )
+    assert pin.wheel_filename and pin.wheel_sha256
+    p_whl = verified_by_fn_sha.get((pin.wheel_filename, pin.wheel_sha256))
+    if p_whl is None:
+        raise PluginEnvError(f"verified wheel missing for {kind}/{name!r}")
+    closure: list[VerifiedWheel] = [p_whl]
+    for dep in pin.dependencies:
+        dw = verified_by_fn_sha.get((dep.filename, dep.sha256))
+        if dw is None:
+            raise PluginEnvError(f"verified dependency wheel {dep.filename!r} missing for {kind}/{name!r}")
+        closure.append(dw)
+    return ep, tuple(closure)
+
+
+def materialize_verified_closure_snapshot(wheels: tuple[VerifiedWheel, ...], target_dir: Path) -> frozenset[str]:
+    """Extract ONLY the in-memory verified wheels of one plugin closure into a private 0700 snapshot dir (H2, H4).
+
+    Returns the frozenset of top-level Python module/package names present in this closure.
+    """
+    top_pkgs: set[str] = set()
+    for whl in wheels:
+        _extract_verified_wheel_bytes(whl, target_dir)
+        for member in whl.member_bytes:
+            top = member.split("/", 1)[0]
+            if top.endswith(".dist-info") or top.endswith(".data"):
+                continue
+            stem = top.split(".", 1)[0]
+            if stem:
+                top_pkgs.add(stem)
+    return frozenset(top_pkgs)

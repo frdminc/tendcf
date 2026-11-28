@@ -54,11 +54,13 @@ from .plugin_manifest import (
     PluginReleaseManifest,
     SitePluginsConfig,
     TrustAnchor,
+    file_bytes_sha256_or_empty,
     format_rfc3339_utc,
     load_release_manifest,
     load_site_plugins_config,
     parse_rfc3339_utc,
     read_regular_file_bytes,
+    site_plugins_mutation_lock,
     utc_now,
     validate_contrib_relpath,
     validate_fingerprint,
@@ -397,6 +399,23 @@ def _cmd_plugin_inspect(args: argparse.Namespace) -> int:
 def _cmd_plugin_add(args: argparse.Namespace) -> int:
     try:
         site_root, cfg_path, site_slug = _resolve_site_and_config_path(args)
+    except (PluginManifestError, WorkspaceError, OSError) as exc:
+        print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    with site_plugins_mutation_lock(site_root):
+        return _cmd_plugin_add_locked(args, site_root=site_root, cfg_path=cfg_path, site_slug=site_slug)
+
+
+def _cmd_plugin_add_locked(
+    args: argparse.Namespace,
+    *,
+    site_root: Path,
+    cfg_path: Path,
+    site_slug: str,
+) -> int:
+    try:
+        before_sha = file_bytes_sha256_or_empty(cfg_path)
         config = load_site_plugins_config(cfg_path, allow_missing=True)
         prev_digest = config.plugin_set_digest(site_root=site_root)
     except (PluginManifestError, WorkspaceError, OSError) as exc:
@@ -416,8 +435,9 @@ def _cmd_plugin_add(args: argparse.Namespace) -> int:
                 raise PluginManifestError(f"{args.kind} plugin {name!r} is already pinned in {cfg_path}")
             pin = PluginPin(name=name, kind=args.kind, source="in-tree")
             new_cfg = replace(config, plugins=(*config.plugins, pin))
-            write_site_plugins_config(cfg_path, new_cfg)
-            new_digest = new_cfg.plugin_set_digest(site_root=site_root)
+            new_digest = write_site_plugins_config(
+                cfg_path, new_cfg, site_root=site_root, expected_before_sha256=before_sha
+            )
         except (PluginManifestError, OSError) as exc:
             print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
             return 1
@@ -455,8 +475,9 @@ def _cmd_plugin_add(args: argparse.Namespace) -> int:
             resolve_contrib_plugin_path(args.kind, name, relpath, tendcf_root=tendcf_root)
             pin = PluginPin(name=name, kind=args.kind, source="contrib", relpath=relpath)
             new_cfg = replace(config, plugins=(*config.plugins, pin))
-            write_site_plugins_config(cfg_path, new_cfg)
-            new_digest = new_cfg.plugin_set_digest(site_root=site_root)
+            new_digest = write_site_plugins_config(
+                cfg_path, new_cfg, site_root=site_root, expected_before_sha256=before_sha
+            )
         except (PluginManifestError, PluginError, OSError) as exc:
             print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
             return 1
@@ -559,6 +580,8 @@ def _cmd_plugin_add(args: argparse.Namespace) -> int:
             f for f in config.plugin_floors if not (f.kind == manifest.kind and f.name == manifest.name)
         )
         new_cfg = replace(config, plugins=(*config.plugins, pin), plugin_floors=remaining_floors)
+        # M2: Compute prospective digest BEFORE staging/writing so un-digestable configs fail closed.
+        new_cfg.plugin_set_digest(site_root=site_root)
         staged_env: Path | None = None
         if not args.no_install:
             target_env = _resolve_target_plugin_env(
@@ -573,8 +596,9 @@ def _cmd_plugin_add(args: argparse.Namespace) -> int:
                 site_root=site_root,
                 wheel_cache_dir=default_wheel_cache_dir(state_dir()),
             )
-        write_site_plugins_config(cfg_path, new_cfg)
-        new_digest = new_cfg.plugin_set_digest(site_root=site_root)
+        new_digest = write_site_plugins_config(
+            cfg_path, new_cfg, site_root=site_root, expected_before_sha256=before_sha
+        )
     except (PluginManifestError, PluginTrustError, PluginEnvError, OSError) as exc:
         print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
         return 1
@@ -604,6 +628,23 @@ def _cmd_plugin_add(args: argparse.Namespace) -> int:
 def _cmd_plugin_update(args: argparse.Namespace) -> int:
     try:
         site_root, cfg_path, site_slug = _resolve_site_and_config_path(args)
+    except (PluginManifestError, WorkspaceError, OSError) as exc:
+        print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    with site_plugins_mutation_lock(site_root):
+        return _cmd_plugin_update_locked(args, site_root=site_root, cfg_path=cfg_path, site_slug=site_slug)
+
+
+def _cmd_plugin_update_locked(
+    args: argparse.Namespace,
+    *,
+    site_root: Path,
+    cfg_path: Path,
+    site_slug: str,
+) -> int:
+    try:
+        before_sha = file_bytes_sha256_or_empty(cfg_path)
         config = load_site_plugins_config(cfg_path, allow_missing=False)
         prev_digest = config.plugin_set_digest(site_root=site_root)
     except (PluginManifestError, WorkspaceError, OSError) as exc:
@@ -687,6 +728,7 @@ def _cmd_plugin_update(args: argparse.Namespace) -> int:
             for p in config.plugins
         )
         new_cfg = replace(config, plugins=updated_plugins)
+        new_cfg.plugin_set_digest(site_root=site_root)
         staged_env: Path | None = None
         if not args.no_install:
             target_env = _resolve_target_plugin_env(
@@ -701,8 +743,9 @@ def _cmd_plugin_update(args: argparse.Namespace) -> int:
                 site_root=site_root,
                 wheel_cache_dir=default_wheel_cache_dir(state_dir()),
             )
-        write_site_plugins_config(cfg_path, new_cfg)
-        new_digest = new_cfg.plugin_set_digest(site_root=site_root)
+        new_digest = write_site_plugins_config(
+            cfg_path, new_cfg, site_root=site_root, expected_before_sha256=before_sha
+        )
     except (PluginManifestError, PluginTrustError, PluginEnvError, OSError) as exc:
         print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
         return 1
@@ -733,68 +776,76 @@ def _cmd_plugin_update(args: argparse.Namespace) -> int:
 def _cmd_plugin_remove(args: argparse.Namespace) -> int:
     try:
         site_root, cfg_path, site_slug = _resolve_site_and_config_path(args)
-        config = load_site_plugins_config(cfg_path, allow_missing=False)
-        prev_digest = config.plugin_set_digest(site_root=site_root)
     except (PluginManifestError, WorkspaceError, OSError) as exc:
         print(f"tendcf: ERROR: {exc}", file=sys.stderr)
         return 2
 
-    matches = [
-        p for p in config.plugins if p.name == args.name and (args.kind is None or p.kind == args.kind)
-    ]
-    if not matches:
-        print(f"tendcf: REFUSED: plugin {args.name!r} is not pinned in {cfg_path}", file=sys.stderr)
-        return 1
-    if len(matches) > 1:
-        print(
-            f"tendcf: ERROR: plugin {args.name!r} exists in multiple kinds {[m.kind for m in matches]}; pass --kind",
-            file=sys.stderr,
-        )
-        return 2
+    with site_plugins_mutation_lock(site_root):
+        try:
+            before_sha = file_bytes_sha256_or_empty(cfg_path)
+            config = load_site_plugins_config(cfg_path, allow_missing=False)
+            prev_digest = config.plugin_set_digest(site_root=site_root)
+        except (PluginManifestError, WorkspaceError, OSError) as exc:
+            print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+            return 2
 
-    target = matches[0]
-    remaining = tuple(p for p in config.plugins if not (p.kind == target.kind and p.name == target.name))
+        matches = [
+            p for p in config.plugins if p.name == args.name and (args.kind is None or p.kind == args.kind)
+        ]
+        if not matches:
+            print(f"tendcf: REFUSED: plugin {args.name!r} is not pinned in {cfg_path}", file=sys.stderr)
+            return 1
+        if len(matches) > 1:
+            print(
+                f"tendcf: ERROR: plugin {args.name!r} exists in multiple kinds {[m.kind for m in matches]}; pass --kind",
+                file=sys.stderr,
+            )
+            return 2
 
-    # M5: Preserve anti-rollback tombstone floor when removing an out-of-tree plugin!
-    floors = list(config.plugin_floors)
-    recorded_floor: PluginFloor | None = None
-    if target.source == "out-of-tree":
-        assert target.distribution and target.release_seq is not None and target.signer_fingerprint
-        old_floor = config.get_floor(target.kind, target.name)
-        min_seq = max(target.release_seq, old_floor.min_release_seq if old_floor else 0)
-        recorded_floor = PluginFloor(
-            name=target.name,
-            kind=target.kind,
-            distribution=target.distribution,
-            min_release_seq=min_seq,
-            signer_fingerprint=target.signer_fingerprint,
-        )
-        floors = [f for f in floors if not (f.kind == target.kind and f.name == target.name)]
-        floors.append(recorded_floor)
+        target = matches[0]
+        remaining = tuple(p for p in config.plugins if not (p.kind == target.kind and p.name == target.name))
 
-    new_cfg = replace(config, plugins=remaining, plugin_floors=tuple(floors))
+        # M5: Preserve anti-rollback tombstone floor when removing an out-of-tree plugin!
+        floors = list(config.plugin_floors)
+        recorded_floor: PluginFloor | None = None
+        if target.source == "out-of-tree":
+            assert target.distribution and target.release_seq is not None and target.signer_fingerprint
+            old_floor = config.get_floor(target.kind, target.name)
+            min_seq = max(target.release_seq, old_floor.min_release_seq if old_floor else 0)
+            recorded_floor = PluginFloor(
+                name=target.name,
+                kind=target.kind,
+                distribution=target.distribution,
+                min_release_seq=min_seq,
+                signer_fingerprint=target.signer_fingerprint,
+            )
+            floors = [f for f in floors if not (f.kind == target.kind and f.name == target.name)]
+            floors.append(recorded_floor)
 
-    try:
-        staged_env: Path | None = None
-        if args.plugin_env is not None:
-            env_path = Path(args.plugin_env).expanduser()
-            tendcf_root = Path(args.tendcf).expanduser() if args.tendcf else in_tree_tendcf_root()
-            if any(p.source == "out-of-tree" for p in new_cfg.plugins) or (
-                env_path.exists() and not env_path.is_symlink()
-            ):
-                staged_env = stage_plugin_env(
-                    env_path,
-                    config=new_cfg,
-                    verified_wheels=[],
-                    tendcf_root=tendcf_root,
-                    site_root=site_root,
-                    wheel_cache_dir=default_wheel_cache_dir(state_dir()),
-                )
-        write_site_plugins_config(cfg_path, new_cfg)
-        new_digest = new_cfg.plugin_set_digest(site_root=site_root)
-    except (PluginManifestError, PluginEnvError, OSError) as exc:
-        print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
-        return 1
+        new_cfg = replace(config, plugins=remaining, plugin_floors=tuple(floors))
+
+        try:
+            staged_env: Path | None = None
+            if args.plugin_env is not None:
+                env_path = Path(args.plugin_env).expanduser()
+                tendcf_root = Path(args.tendcf).expanduser() if args.tendcf else in_tree_tendcf_root()
+                if any(p.source == "out-of-tree" for p in new_cfg.plugins) or (
+                    env_path.exists() and not env_path.is_symlink()
+                ):
+                    staged_env = stage_plugin_env(
+                        env_path,
+                        config=new_cfg,
+                        verified_wheels=[],
+                        tendcf_root=tendcf_root,
+                        site_root=site_root,
+                        wheel_cache_dir=default_wheel_cache_dir(state_dir()),
+                    )
+            new_digest = write_site_plugins_config(
+                cfg_path, new_cfg, site_root=site_root, expected_before_sha256=before_sha
+            )
+        except (PluginManifestError, PluginEnvError, OSError) as exc:
+            print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
+            return 1
 
     payload = {
         "action": "remove",
@@ -821,24 +872,32 @@ def _cmd_plugin_remove(args: argparse.Namespace) -> int:
 def _cmd_plugin_clear_floor(args: argparse.Namespace) -> int:
     try:
         site_root, cfg_path, _ = _resolve_site_and_config_path(args)
-        config = load_site_plugins_config(cfg_path, allow_missing=False)
-        prev_digest = config.plugin_set_digest(site_root=site_root)
     except (PluginManifestError, WorkspaceError, OSError) as exc:
         print(f"tendcf: ERROR: {exc}", file=sys.stderr)
         return 2
 
-    floor = config.get_floor(args.kind, args.name)
-    if floor is None:
-        print(f"tendcf: REFUSED: no plugin floor tombstone for {args.kind}/{args.name!r}", file=sys.stderr)
-        return 1
-    remaining = tuple(f for f in config.plugin_floors if not (f.kind == args.kind and f.name == args.name))
-    new_cfg = replace(config, plugin_floors=remaining)
-    try:
-        write_site_plugins_config(cfg_path, new_cfg)
-        new_digest = new_cfg.plugin_set_digest(site_root=site_root)
-    except (PluginManifestError, OSError) as exc:
-        print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
-        return 1
+    with site_plugins_mutation_lock(site_root):
+        try:
+            before_sha = file_bytes_sha256_or_empty(cfg_path)
+            config = load_site_plugins_config(cfg_path, allow_missing=False)
+            prev_digest = config.plugin_set_digest(site_root=site_root)
+        except (PluginManifestError, WorkspaceError, OSError) as exc:
+            print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        floor = config.get_floor(args.kind, args.name)
+        if floor is None:
+            print(f"tendcf: REFUSED: no plugin floor tombstone for {args.kind}/{args.name!r}", file=sys.stderr)
+            return 1
+        remaining = tuple(f for f in config.plugin_floors if not (f.kind == args.kind and f.name == args.name))
+        new_cfg = replace(config, plugin_floors=remaining)
+        try:
+            new_digest = write_site_plugins_config(
+                cfg_path, new_cfg, site_root=site_root, expected_before_sha256=before_sha
+            )
+        except (PluginManifestError, OSError) as exc:
+            print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
+            return 1
 
     payload = {
         "action": "clear-floor",
@@ -860,33 +919,62 @@ def _cmd_plugin_clear_floor(args: argparse.Namespace) -> int:
 
 
 def _cmd_plugin_restage(args: argparse.Namespace) -> int:
-    """Re-stage the isolated plugin environment for the current `plugins.toml` digest (M6)."""
+    """Re-stage the isolated plugin environment for the current `plugins.toml` digest (M6, H3, H4)."""
     try:
         site_root, cfg_path, site_slug = _resolve_site_and_config_path(args)
-        config = load_site_plugins_config(cfg_path, allow_missing=False)
-        digest = config.plugin_set_digest(site_root=site_root)
     except (PluginManifestError, WorkspaceError, OSError) as exc:
         print(f"tendcf: ERROR: {exc}", file=sys.stderr)
         return 2
 
-    try:
-        target_env = _resolve_target_plugin_env(
-            args, site_slug=site_slug, site_root=site_root, config=config
-        )
-        tendcf_root = Path(args.tendcf).expanduser() if args.tendcf else in_tree_tendcf_root()
-        search_dirs = [Path(d).expanduser() for d in (args.wheel_dir or [])]
-        staged = stage_plugin_env(
-            target_env,
-            config=config,
-            verified_wheels=[],
-            tendcf_root=tendcf_root,
-            site_root=site_root,
-            wheel_cache_dir=default_wheel_cache_dir(state_dir()),
-            wheel_search_dirs=search_dirs,
-        )
-    except (PluginEnvError, PluginManifestError, OSError) as exc:
-        print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
-        return 1
+    with site_plugins_mutation_lock(site_root):
+        try:
+            config = load_site_plugins_config(cfg_path, allow_missing=False)
+            digest = config.plugin_set_digest(site_root=site_root)
+        except (PluginManifestError, WorkspaceError, OSError) as exc:
+            print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        try:
+            # H4: Refuse restaging while any pinned out-of-tree plugin is expired, revoked, or
+            # unreachable in the current WoT so restage never republishes untrusted wheels!
+            now = utc_now()
+            for pin in config.plugins:
+                if pin.source != "out-of-tree":
+                    continue
+                assert pin.expires_at and pin.signer_fingerprint
+                exp_dt = parse_rfc3339_utc(pin.expires_at, label=f"{pin.kind}/{pin.name}.expires_at")
+                if now >= exp_dt:
+                    raise PluginTrustError(
+                        f"cannot restage while {pin.kind}/{pin.name!r} pin is expired ({pin.expires_at}); "
+                        "update or remove the plugin first"
+                    )
+                for fpr in sorted({pin.signer_fingerprint, pin.signing_subkey_fingerprint or pin.signer_fingerprint}):
+                    evaluate_revocation_policy(fpr, config.trust, historical=False, as_of=now)
+                verify_signer_reachable_in_wot(
+                    pin.signer_fingerprint,
+                    signing_subkey_fingerprint=pin.signing_subkey_fingerprint,
+                    site_root=site_root,
+                    policy=config.trust,
+                    historical=False,
+                )
+
+            target_env = _resolve_target_plugin_env(
+                args, site_slug=site_slug, site_root=site_root, config=config
+            )
+            tendcf_root = Path(args.tendcf).expanduser() if args.tendcf else in_tree_tendcf_root()
+            search_dirs = [Path(d).expanduser() for d in (args.wheel_dir or [])]
+            staged = stage_plugin_env(
+                target_env,
+                config=config,
+                verified_wheels=[],
+                tendcf_root=tendcf_root,
+                site_root=site_root,
+                wheel_cache_dir=default_wheel_cache_dir(state_dir()),
+                wheel_search_dirs=search_dirs,
+            )
+        except (PluginEnvError, PluginTrustError, PluginManifestError, OSError) as exc:
+            print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
+            return 1
 
     payload = {
         "action": "restage",
@@ -1136,36 +1224,44 @@ def _cmd_plugin_trust_add_anchor(args: argparse.Namespace) -> int:
     created_key_path: Path | None = None
     try:
         site_root, cfg_path, _ = _resolve_site_and_config_path(args)
-        config = load_site_plugins_config(cfg_path, allow_missing=True)
-        prev_digest = config.plugin_set_digest(site_root=site_root)
-        key_src = Path(args.key).expanduser()
-        key_bytes = read_regular_file_bytes(key_src, max_bytes=MAX_KEY_FILE_BYTES, label=f"key file {key_src}")
-        info = inspect_openpgp_key_bytes(key_bytes, source_label=str(key_src))
-        fpr = info["fingerprint"]
-        if args.fingerprint is not None:
-            expected_fpr = validate_fingerprint(args.fingerprint, label="--fingerprint")
-            if fpr != expected_fpr:
-                raise PluginTrustError(
-                    f"key file {key_src} fingerprint {fpr} does not match expected --fingerprint {expected_fpr}"
-                )
-        if any(a.fingerprint == fpr for a in config.trust.anchors):
-            raise PluginManifestError(f"trust anchor {fpr} is already configured")
-        filename = validate_keyring_filename(args.filename or f"{fpr[:16].lower()}.asc", label="--filename")
-        dest_key, created_new = _copy_bytes_safely_into_keyring(
-            key_bytes, site_root, config.trust.keyring_dir, filename
-        )
-        if created_new:
-            created_key_path = dest_key
-        anchor = TrustAnchor(fingerprint=fpr, label=args.label.strip(), role=args.role, key_file=filename)
-        new_trust = replace(config.trust, anchors=(*config.trust.anchors, anchor))
-        new_cfg = replace(config, trust=new_trust)
-        write_site_plugins_config(cfg_path, new_cfg)
-        new_digest = new_cfg.plugin_set_digest(site_root=site_root)
-    except (PluginManifestError, PluginTrustError, WorkspaceError, OSError) as exc:
-        if created_key_path is not None:
-            created_key_path.unlink(missing_ok=True)
+    except (PluginManifestError, WorkspaceError, OSError) as exc:
         print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
         return 1
+
+    with site_plugins_mutation_lock(site_root):
+        try:
+            before_sha = file_bytes_sha256_or_empty(cfg_path)
+            config = load_site_plugins_config(cfg_path, allow_missing=True)
+            prev_digest = config.plugin_set_digest(site_root=site_root)
+            key_src = Path(args.key).expanduser()
+            key_bytes = read_regular_file_bytes(key_src, max_bytes=MAX_KEY_FILE_BYTES, label=f"key file {key_src}")
+            info = inspect_openpgp_key_bytes(key_bytes, source_label=str(key_src))
+            fpr = info["fingerprint"]
+            if args.fingerprint is not None:
+                expected_fpr = validate_fingerprint(args.fingerprint, label="--fingerprint")
+                if fpr != expected_fpr:
+                    raise PluginTrustError(
+                        f"key file {key_src} fingerprint {fpr} does not match expected --fingerprint {expected_fpr}"
+                    )
+            if any(a.fingerprint == fpr for a in config.trust.anchors):
+                raise PluginManifestError(f"trust anchor {fpr} is already configured")
+            filename = validate_keyring_filename(args.filename or f"{fpr[:16].lower()}.asc", label="--filename")
+            dest_key, created_new = _copy_bytes_safely_into_keyring(
+                key_bytes, site_root, config.trust.keyring_dir, filename
+            )
+            if created_new:
+                created_key_path = dest_key
+            anchor = TrustAnchor(fingerprint=fpr, label=args.label.strip(), role=args.role, key_file=filename)
+            new_trust = replace(config.trust, anchors=(*config.trust.anchors, anchor))
+            new_cfg = replace(config, trust=new_trust)
+            new_digest = write_site_plugins_config(
+                cfg_path, new_cfg, site_root=site_root, expected_before_sha256=before_sha
+            )
+        except (PluginManifestError, PluginTrustError, WorkspaceError, OSError) as exc:
+            if created_key_path is not None:
+                created_key_path.unlink(missing_ok=True)
+            print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
+            return 1
 
     payload = {
         "action": "trust.add-anchor",
@@ -1190,24 +1286,32 @@ def _cmd_plugin_trust_add_anchor(args: argparse.Namespace) -> int:
 def _cmd_plugin_trust_remove_anchor(args: argparse.Namespace) -> int:
     try:
         site_root, cfg_path, _ = _resolve_site_and_config_path(args)
-        config = load_site_plugins_config(cfg_path, allow_missing=False)
-        fpr = validate_fingerprint(args.fingerprint, label="fingerprint")
-        prev_digest = config.plugin_set_digest(site_root=site_root)
     except (PluginManifestError, WorkspaceError, OSError) as exc:
         print(f"tendcf: ERROR: {exc}", file=sys.stderr)
         return 2
 
-    if not any(a.fingerprint == fpr for a in config.trust.anchors):
-        print(f"tendcf: REFUSED: trust anchor {fpr} not found", file=sys.stderr)
-        return 1
-    new_trust = replace(config.trust, anchors=tuple(a for a in config.trust.anchors if a.fingerprint != fpr))
-    new_cfg = replace(config, trust=new_trust)
-    try:
-        write_site_plugins_config(cfg_path, new_cfg)
-        new_digest = new_cfg.plugin_set_digest(site_root=site_root)
-    except (PluginManifestError, OSError) as exc:
-        print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
-        return 1
+    with site_plugins_mutation_lock(site_root):
+        try:
+            before_sha = file_bytes_sha256_or_empty(cfg_path)
+            config = load_site_plugins_config(cfg_path, allow_missing=False)
+            fpr = validate_fingerprint(args.fingerprint, label="fingerprint")
+            prev_digest = config.plugin_set_digest(site_root=site_root)
+        except (PluginManifestError, WorkspaceError, OSError) as exc:
+            print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        if not any(a.fingerprint == fpr for a in config.trust.anchors):
+            print(f"tendcf: REFUSED: trust anchor {fpr} not found", file=sys.stderr)
+            return 1
+        new_trust = replace(config.trust, anchors=tuple(a for a in config.trust.anchors if a.fingerprint != fpr))
+        new_cfg = replace(config, trust=new_trust)
+        try:
+            new_digest = write_site_plugins_config(
+                cfg_path, new_cfg, site_root=site_root, expected_before_sha256=before_sha
+            )
+        except (PluginManifestError, OSError) as exc:
+            print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
+            return 1
 
     payload = {
         "action": "trust.remove-anchor",
@@ -1232,56 +1336,64 @@ def _cmd_plugin_trust_revoke(args: argparse.Namespace) -> int:
     created_cert_path: Path | None = None
     try:
         site_root, cfg_path, _ = _resolve_site_and_config_path(args)
-        config = load_site_plugins_config(cfg_path, allow_missing=True)
-        fpr = validate_fingerprint(args.fingerprint, label="fingerprint")
-        rev_dt = parse_rfc3339_utc(args.revoked_at, label="--revoked-at") if args.revoked_at else utc_now()
-        prev_digest = config.plugin_set_digest(site_root=site_root)
-
-        # L4: Refuse weakening an existing revocation (hard -> soft, or moving revoked_at later) without --allow-downgrade!
-        prior_rev = next((r for r in config.trust.revocations if r.fingerprint == fpr), None)
-        if prior_rev is not None and not args.allow_downgrade:
-            if prior_rev.mode == "hard" and args.mode == "soft":
-                raise PluginManifestError(
-                    f"refusing to downgrade revocation of {fpr} from 'hard' to 'soft' without --allow-downgrade"
-                )
-            if rev_dt > prior_rev.revoked_at_dt:
-                raise PluginManifestError(
-                    f"refusing to move revoked_at for {fpr} later ({format_rfc3339_utc(rev_dt)} > {prior_rev.revoked_at}) "
-                    "without --allow-downgrade"
-                )
-
-        cert_filename: str | None = prior_rev.cert_file if prior_rev is not None else None
-        if args.cert is not None:
-            cert_bytes = validate_openpgp_revocation_cert(
-                Path(args.cert).expanduser(),
-                fpr,
-                site_root=site_root,
-                policy=config.trust,
-            )
-            cert_filename = validate_safe_filename(f"{fpr[:16].lower()}.rev.asc", label="revocation cert filename")
-            dest_cert, created_new = _copy_bytes_safely_into_keyring(
-                cert_bytes, site_root, config.trust.keyring_dir, cert_filename
-            )
-            if created_new:
-                created_cert_path = dest_cert
-
-        rev = KeyRevocation(
-            fingerprint=fpr,
-            mode=args.mode,
-            revoked_at=format_rfc3339_utc(rev_dt),
-            reason=args.reason.strip(),
-            cert_file=cert_filename,
-        )
-        existing = [r for r in config.trust.revocations if r.fingerprint != fpr]
-        new_trust = replace(config.trust, revocations=(*existing, rev))
-        new_cfg = replace(config, trust=new_trust)
-        write_site_plugins_config(cfg_path, new_cfg)
-        new_digest = new_cfg.plugin_set_digest(site_root=site_root)
-    except (PluginManifestError, PluginTrustError, WorkspaceError, OSError) as exc:
-        if created_cert_path is not None:
-            created_cert_path.unlink(missing_ok=True)
+    except (PluginManifestError, WorkspaceError, OSError) as exc:
         print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
         return 1
+
+    with site_plugins_mutation_lock(site_root):
+        try:
+            before_sha = file_bytes_sha256_or_empty(cfg_path)
+            config = load_site_plugins_config(cfg_path, allow_missing=True)
+            fpr = validate_fingerprint(args.fingerprint, label="fingerprint")
+            rev_dt = parse_rfc3339_utc(args.revoked_at, label="--revoked-at") if args.revoked_at else utc_now()
+            prev_digest = config.plugin_set_digest(site_root=site_root)
+
+            # L4: Refuse weakening an existing revocation (hard -> soft, or moving revoked_at later) without --allow-downgrade!
+            prior_rev = next((r for r in config.trust.revocations if r.fingerprint == fpr), None)
+            if prior_rev is not None and not args.allow_downgrade:
+                if prior_rev.mode == "hard" and args.mode == "soft":
+                    raise PluginManifestError(
+                        f"refusing to downgrade revocation of {fpr} from 'hard' to 'soft' without --allow-downgrade"
+                    )
+                if rev_dt > prior_rev.revoked_at_dt:
+                    raise PluginManifestError(
+                        f"refusing to move revoked_at for {fpr} later ({format_rfc3339_utc(rev_dt)} > {prior_rev.revoked_at}) "
+                        "without --allow-downgrade"
+                    )
+
+            cert_filename: str | None = prior_rev.cert_file if prior_rev is not None else None
+            if args.cert is not None:
+                cert_bytes = validate_openpgp_revocation_cert(
+                    Path(args.cert).expanduser(),
+                    fpr,
+                    site_root=site_root,
+                    policy=config.trust,
+                )
+                cert_filename = validate_safe_filename(f"{fpr[:16].lower()}.rev.asc", label="revocation cert filename")
+                dest_cert, created_new = _copy_bytes_safely_into_keyring(
+                    cert_bytes, site_root, config.trust.keyring_dir, cert_filename
+                )
+                if created_new:
+                    created_cert_path = dest_cert
+
+            rev = KeyRevocation(
+                fingerprint=fpr,
+                mode=args.mode,
+                revoked_at=format_rfc3339_utc(rev_dt),
+                reason=args.reason.strip(),
+                cert_file=cert_filename,
+            )
+            existing = [r for r in config.trust.revocations if r.fingerprint != fpr]
+            new_trust = replace(config.trust, revocations=(*existing, rev))
+            new_cfg = replace(config, trust=new_trust)
+            new_digest = write_site_plugins_config(
+                cfg_path, new_cfg, site_root=site_root, expected_before_sha256=before_sha
+            )
+        except (PluginManifestError, PluginTrustError, WorkspaceError, OSError) as exc:
+            if created_cert_path is not None:
+                created_cert_path.unlink(missing_ok=True)
+            print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
+            return 1
 
     payload = {
         "action": "trust.revoke",

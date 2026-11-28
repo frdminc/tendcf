@@ -439,6 +439,52 @@ def _walk_python_tree(base: Path, root: Path, *, is_tool: bool) -> list[str]:
     return findings
 
 
+_SKIP_REPO_WIDE_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "node_modules",
+        "build",
+        "dist",
+        "graft",
+    }
+)
+
+
+def _walk_remaining_python_files(root: Path, already_scanned: tuple[Path, ...]) -> list[str]:
+    """Enforce the repo-wide `importlib.metadata` ban across ALL remaining Python sources (M5)."""
+    findings: list[str] = []
+    scanned_resolved = tuple(p.resolve(strict=False) for p in already_scanned)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in _SKIP_REPO_WIDE_DIRS or d.startswith(".venv"):
+                continue
+            cand = dp / d
+            if cand.is_symlink():
+                continue
+            cand_res = cand.resolve(strict=False)
+            if any(cand_res == s or cand_res.is_relative_to(s) for s in scanned_resolved):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fn in sorted(filenames):
+            if not fn.endswith(".py"):
+                continue
+            cand = dp / fn
+            if cand.is_symlink():
+                continue
+            findings.extend(_check_python_file(cand, root, is_tool=False))
+    return findings
+
+
 def check_repo(root: Path) -> list[str]:
     findings: list[str] = []
 
@@ -451,10 +497,12 @@ def check_repo(root: Path) -> list[str]:
         (root / "compiler" / "tendcf", False, "compiler/tendcf/"),
         (root / "plugins", False, "plugins/"),
     )
+    scanned_roots: list[Path] = []
     for tree_dir, is_tool, label in required_trees:
         if not tree_dir.is_dir() or tree_dir.is_symlink():
             findings.append(f"{label}: missing or symlink")
         else:
+            scanned_roots.append(tree_dir)
             findings.extend(_walk_python_tree(tree_dir, root, is_tool=is_tool))
 
     optional_trees = (
@@ -465,7 +513,12 @@ def check_repo(root: Path) -> list[str]:
         if tree_dir.is_symlink():
             findings.append(f"{label}: symlink forbidden")
         elif tree_dir.is_dir():
+            scanned_roots.append(tree_dir)
             findings.extend(_walk_python_tree(tree_dir, root, is_tool=is_tool))
+
+    # M5: Scan ALL remaining Python trees across the repository (tests/, scripts/, etc.)
+    # for the repo-wide importlib.metadata / pkg_resources ban!
+    findings.extend(_walk_remaining_python_files(root, tuple(scanned_roots)))
 
     findings.extend(_check_pyproject(root))
     findings.extend(_check_static_plugin_table(root))
