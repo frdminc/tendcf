@@ -117,6 +117,11 @@ RESERVED_PLUGIN_NAMES: Mapping[str, frozenset[str]] = MappingProxyType(
 # passing distinct synthetic roots never receive another tree's cached module.
 _LOADED_MODULES: dict[tuple[str, str, str], ModuleType] = {}
 
+# Track loaded out-of-tree plugin environments keyed by canonical resolved_env str:
+# resolved_env -> (plugin_set_digest, set_of_loaded_module_names).
+# Enables full sys.modules eviction whenever an isolated env is restaged in-process!
+_LOADED_OOT_ENVS: dict[str, tuple[str, set[str]]] = {}
+
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
@@ -419,8 +424,63 @@ def load_contrib_plugin(
     return module
 
 
+def _allowed_import_sys_path_roots(tendcf_root: Path | None) -> tuple[Path, ...]:
+    """Return allowed system/compiler `sys.path` roots (excludes CWD and arbitrary PYTHONPATH)."""
+    roots: list[Path] = [
+        Path(os.__file__).resolve().parent,
+        Path(sys.prefix).resolve(),
+        Path(sys.base_prefix).resolve(),
+    ]
+    if tendcf_root is not None:
+        roots.append((tendcf_root / "compiler").resolve())
+    # Include the directory containing the currently loaded `tendcf` package (for editable/source checkouts).
+    here_compiler = Path(__file__).resolve().parent.parent
+    if here_compiler not in roots:
+        roots.append(here_compiler)
+    return tuple(roots)
+
+
+def _is_allowed_system_module_file(mod_file: Path, tendcf_root: Path | None) -> bool:
+    """True for Python stdlib, base compiler package (`tendcf`), or locked base compiler deps."""
+    for root in _allowed_import_sys_path_roots(tendcf_root):
+        if mod_file == root or mod_file.is_relative_to(root):
+            return True
+    return False
+
+
+def _filter_sys_path_for_plugin_env(
+    saved_path: list[str],
+    resolved_env: Path,
+    tendcf_root: Path | None,
+) -> list[str]:
+    """Build a strict `sys.path` with `resolved_env` first, followed ONLY by stdlib/prefix/tendcf paths.
+
+    Strips CWD (`""`, `"."`) and ambient `PYTHONPATH` entries BEFORE `import_module` executes
+    any plugin code so untrusted ambient modules can never run prior to provenance checks.
+    """
+    allowed_roots = _allowed_import_sys_path_roots(tendcf_root)
+    filtered: list[str] = [str(resolved_env)]
+    seen: set[str] = {str(resolved_env)}
+    for entry in saved_path:
+        if not entry or entry == ".":
+            continue
+        try:
+            rp = Path(entry).resolve(strict=False)
+        except OSError:
+            continue
+        if any(rp == ar or rp.is_relative_to(ar) for ar in allowed_roots):
+            if entry not in seen:
+                seen.add(entry)
+                filtered.append(entry)
+    return filtered
+
+
 @contextlib.contextmanager
-def plugin_env_import_context(resolved_env: Path) -> Iterator[None]:
+def plugin_env_import_context(
+    resolved_env: Path,
+    *,
+    tendcf_root: Path | None = None,
+) -> Iterator[None]:
     """Scope `sys.path`, `sys.dont_write_bytecode`, and private `sys.pycache_prefix` for out-of-tree plugin execution (H1.3, L6)."""
     saved_path = list(sys.path)
     saved_dont_write = sys.dont_write_bytecode
@@ -429,7 +489,7 @@ def plugin_env_import_context(resolved_env: Path) -> Iterator[None]:
         os.chmod(pycache_td, 0o700)
         sys.dont_write_bytecode = True
         sys.pycache_prefix = pycache_td
-        sys.path.insert(0, str(resolved_env))
+        sys.path[:] = _filter_sys_path_for_plugin_env(saved_path, resolved_env, tendcf_root)
         importlib.invalidate_caches()
         try:
             yield
@@ -440,17 +500,34 @@ def plugin_env_import_context(resolved_env: Path) -> Iterator[None]:
             importlib.invalidate_caches()
 
 
-def _is_allowed_system_module_file(mod_file: Path, tendcf_root: Path | None) -> bool:
-    """True for Python stdlib, base compiler package (`tendcf`), or locked base compiler deps."""
-    stdlib_dir = Path(os.__file__).resolve().parent
-    if mod_file.is_relative_to(stdlib_dir):
-        return True
-    if tendcf_root is not None and mod_file.is_relative_to((tendcf_root / "compiler").resolve()):
-        return True
-    # Base compiler deps (pyyaml, jsonschema, rfc8785) may already live in active interpreter prefix.
-    prefix_dir = Path(sys.prefix).resolve()
-    base_prefix_dir = Path(sys.base_prefix).resolve()
-    return mod_file.is_relative_to(prefix_dir) or mod_file.is_relative_to(base_prefix_dir)
+def _module_is_under_dir(mod: Any, target_dir: Path) -> bool:
+    """True if a loaded module's `__file__` or any `__path__` entry resolves inside `target_dir`."""
+    mod_file = getattr(mod, "__file__", None)
+    if isinstance(mod_file, str):
+        try:
+            if Path(mod_file).resolve(strict=False).is_relative_to(target_dir):
+                return True
+        except OSError:
+            pass
+    mod_path = getattr(mod, "__path__", None)
+    if mod_path is not None:
+        try:
+            for entry in list(mod_path):
+                if isinstance(entry, str) and Path(entry).resolve(strict=False).is_relative_to(target_dir):
+                    return True
+        except (TypeError, OSError):
+            pass
+    return False
+
+
+def _evict_oot_env_modules(resolved_env: Path, tracked_names: set[str] | None = None) -> None:
+    """Evict all cached `sys.modules` entries belonging to `resolved_env` (plugin AND dependency modules)."""
+    to_evict: set[str] = set(tracked_names or ())
+    for m_name, m_obj in list(sys.modules.items()):
+        if _module_is_under_dir(m_obj, resolved_env):
+            to_evict.add(m_name)
+    for m_name in to_evict:
+        sys.modules.pop(m_name, None)
 
 
 def load_out_of_tree_plugin(
@@ -564,35 +641,61 @@ def load_out_of_tree_plugin(
 
     mod_name, _, attr_path = ep.value.partition(":")
     resolved_env = plugin_env.resolve(strict=True)
+    env_key = str(resolved_env)
+    expected_digest = config.plugin_set_digest(site_root=site_root)
 
     top_pkg = mod_name.split(".", 1)[0]
     if top_pkg in ("tendcf", "nix2cf"):
         raise PluginError(f"out-of-tree plugin entry point {ep.value!r} attempts to shadow {top_pkg!r}")
 
-    # Evict any prior cached copy of this plugin package loaded from a different directory.
+    # Digest-bound sys.modules eviction:
+    # 1. If `resolved_env` was restaged in-place (new plugin_set_digest), evict ALL previously
+    #    loaded plugin & dependency modules from this env so updated code actually runs.
+    prev_entry = _LOADED_OOT_ENVS.get(env_key)
+    if prev_entry is not None and prev_entry[0] != expected_digest:
+        _evict_oot_env_modules(resolved_env, prev_entry[1])
+        _LOADED_OOT_ENVS[env_key] = (expected_digest, set())
+    elif prev_entry is None:
+        _LOADED_OOT_ENVS[env_key] = (expected_digest, set())
+
+    # 2. If another tracked OOT env is active (different directory), evict any colliding top-level
+    #    modules loaded from outside `resolved_env` (including dependency packages from prior envs).
+    for other_key, (_, other_mods) in list(_LOADED_OOT_ENVS.items()):
+        if other_key != env_key:
+            for m_name in list(other_mods):
+                sys.modules.pop(m_name, None)
+            _LOADED_OOT_ENVS.pop(other_key, None)
+
+    # 3. Also evict any prior cached copy of this plugin package loaded from a different directory.
     prior_mod = sys.modules.get(mod_name)
-    if prior_mod is not None:
-        prior_file = getattr(prior_mod, "__file__", None)
-        if not prior_file or not Path(prior_file).resolve().is_relative_to(resolved_env):
-            for k in [m for m in list(sys.modules) if m == top_pkg or m.startswith(top_pkg + ".")]:
-                sys.modules.pop(k, None)
+    if prior_mod is not None and not _module_is_under_dir(prior_mod, resolved_env):
+        for k in [m for m in list(sys.modules) if m == top_pkg or m.startswith(top_pkg + ".")]:
+            sys.modules.pop(k, None)
 
     before_modules = set(sys.modules)
-    with plugin_env_import_context(resolved_env):
+    with plugin_env_import_context(resolved_env, tendcf_root=tendcf_root):
         try:
             mod = importlib.import_module(mod_name)
         except Exception as exc:
+            for leaked in set(sys.modules) - before_modules:
+                sys.modules.pop(leaked, None)
             raise PluginError(f"failed to import out-of-tree plugin module {mod_name!r}: {exc}") from exc
 
     mod_file = getattr(mod, "__file__", None)
     if not isinstance(mod_file, str):
+        for leaked in set(sys.modules) - before_modules:
+            sys.modules.pop(leaked, None)
         raise PluginError(f"out-of-tree plugin module {mod_name!r} has no __file__ (refused)")
     resolved_mod_file = Path(mod_file).resolve(strict=True)
     if resolved_mod_file.suffix.lower() in (".pyc", ".pyo") or "__pycache__" in resolved_mod_file.parts:
+        for leaked in set(sys.modules) - before_modules:
+            sys.modules.pop(leaked, None)
         raise PluginError(
             f"out-of-tree plugin module {mod_name!r} resolved to bytecode {resolved_mod_file} (refused)"
         )
     if not resolved_mod_file.is_relative_to(resolved_env):
+        for leaked in set(sys.modules) - before_modules:
+            sys.modules.pop(leaked, None)
         raise PluginError(
             f"out-of-tree plugin module {mod_name!r} loaded from {resolved_mod_file}, "
             f"outside isolated plugin env {resolved_env} (ambient shadowing refused)"
@@ -600,22 +703,36 @@ def load_out_of_tree_plugin(
 
     # L6: Verify every newly imported module came from resolved_env or allowed stdlib/base-compiler paths,
     # never from stray bytecode or an unrelated directory on sys.path.
-    for new_name in sorted(set(sys.modules) - before_modules):
+    newly_loaded = sorted(set(sys.modules) - before_modules)
+    for new_name in newly_loaded:
         new_mod = sys.modules.get(new_name)
         new_file = getattr(new_mod, "__file__", None)
         if not isinstance(new_file, str):
+            if _module_is_under_dir(new_mod, resolved_env):
+                _LOADED_OOT_ENVS[env_key][1].add(new_name)
             continue
         p = Path(new_file).resolve(strict=False)
         if p.is_relative_to(resolved_env):
             if p.suffix.lower() in (".pyc", ".pyo") or "__pycache__" in p.parts:
+                for leaked in newly_loaded:
+                    sys.modules.pop(leaked, None)
                 raise PluginError(
                     f"out-of-tree plugin import loaded unexpected bytecode inside plugin env: {p}"
                 )
+            _LOADED_OOT_ENVS[env_key][1].add(new_name)
         elif not _is_allowed_system_module_file(p, tendcf_root):
+            for leaked in newly_loaded:
+                sys.modules.pop(leaked, None)
             raise PluginError(
                 f"out-of-tree plugin {name!r} imported unexpected external module {new_name!r} from {p} "
                 f"(outside isolated plugin env {resolved_env})"
             )
+
+    # Ensure mod_name itself (and any already-loaded sibling from resolved_env) is tracked for eviction.
+    _LOADED_OOT_ENVS[env_key][1].add(mod_name)
+    for m_name, m_obj in list(sys.modules.items()):
+        if _module_is_under_dir(m_obj, resolved_env):
+            _LOADED_OOT_ENVS[env_key][1].add(m_name)
 
     obj: Any = mod
     for part in attr_path.split("."):
@@ -679,3 +796,6 @@ def clear_plugin_cache() -> None:
         if isinstance(mod_name, str):
             sys.modules.pop(mod_name, None)
     _LOADED_MODULES.clear()
+    for env_str, (_, mod_names) in list(_LOADED_OOT_ENVS.items()):
+        _evict_oot_env_modules(Path(env_str), mod_names)
+    _LOADED_OOT_ENVS.clear()

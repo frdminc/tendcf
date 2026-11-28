@@ -214,6 +214,23 @@ def _reject_extra_keys(obj: Mapping[str, Any], allowed: frozenset[str], *, conte
         raise PluginManifestError(f"{context}: unexpected field(s): {extra}")
 
 
+def _require_enum_str(value: Any, allowed: frozenset[str], *, label: str) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise PluginManifestError(
+            f"{label} invalid: {value!r} (expected one of {sorted(allowed)})"
+        )
+    return value
+
+
+def validate_keyring_filename(value: Any, *, label: str) -> str:
+    fn = validate_safe_filename(value, label=label)
+    if Path(fn).suffix.lower() not in KEYRING_FILE_EXTS:
+        raise PluginManifestError(
+            f"invalid {label} {fn!r}: extension must be one of {sorted(KEYRING_FILE_EXTS)}"
+        )
+    return fn
+
+
 def _require_int(value: Any, *, label: str, minimum: int, maximum: int | None = None) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise PluginManifestError(f"{label} must be an integer, got {type(value).__name__}")
@@ -618,11 +635,11 @@ def parse_release_manifest_bytes(raw_bytes: bytes, *, source_label: str = "plugi
         frozenset({"name", "kind", "distribution", "version", "entry_point_group", "entry_point"}),
         context=f"{source_label}.plugin",
     )
-    kind = plugin_obj.get("kind")
-    if kind not in ALLOWED_SITE_PLUGIN_KINDS:
-        raise PluginManifestError(
-            f"{source_label}.plugin.kind {kind!r} is forbidden (allowed: 'frontend', 'importer'; supervisors are in-tree only)"
-        )
+    kind = _require_enum_str(
+        plugin_obj.get("kind"),
+        ALLOWED_SITE_PLUGIN_KINDS,
+        label=f"{source_label}.plugin.kind (supervisors are in-tree only)",
+    )
     name = validate_plugin_name(plugin_obj.get("name"), kind=kind, source="out-of-tree")
     dist = validate_external_distribution(plugin_obj.get("distribution"), label=f"{source_label}.plugin.distribution")
     version = plugin_obj.get("version")
@@ -726,11 +743,11 @@ def parse_site_plugins_toml(raw_bytes: bytes, *, source_label: str = "plugins.to
     if not isinstance(ext_import, dict):
         raise PluginManifestError(f"{source_label}.external_import must be a table")
     _reject_extra_keys(ext_import, frozenset({"without_ai"}), context=f"{source_label}.external_import")
-    without_ai = ext_import.get("without_ai", "require-human-ack")
-    if without_ai not in ALLOWED_WITHOUT_AI:
-        raise PluginManifestError(
-            f"{source_label}.external_import.without_ai invalid: {without_ai!r} (expected one of {sorted(ALLOWED_WITHOUT_AI)})"
-        )
+    without_ai = _require_enum_str(
+        ext_import.get("without_ai", "require-human-ack"),
+        ALLOWED_WITHOUT_AI,
+        label=f"{source_label}.external_import.without_ai",
+    )
 
     trust_raw = data.get("trust", {})
     if not isinstance(trust_raw, dict):
@@ -779,11 +796,11 @@ def parse_site_plugins_toml(raw_bytes: bytes, *, source_label: str = "plugins.to
         minimum=1,
         maximum=MAX_ALLOWED_VALIDITY_DAYS,
     )
-    backend = trust_raw.get("backend", "auto")
-    if backend not in ALLOWED_BACKENDS:
-        raise PluginManifestError(
-            f"{source_label}.trust.backend invalid: {backend!r} (expected one of {sorted(ALLOWED_BACKENDS)})"
-        )
+    backend = _require_enum_str(
+        trust_raw.get("backend", "auto"),
+        ALLOWED_BACKENDS,
+        label=f"{source_label}.trust.backend",
+    )
 
     raw_anchors = trust_raw.get("anchors", [])
     if not isinstance(raw_anchors, list):
@@ -802,10 +819,8 @@ def parse_site_plugins_toml(raw_bytes: bytes, *, source_label: str = "plugins.to
         label = item.get("label")
         if not isinstance(label, str) or not label.strip() or "\n" in label or "\x00" in label:
             raise PluginManifestError(f"{ctx}.label must be a non-empty single-line string")
-        role = item.get("role", "root")
-        if role not in ALLOWED_ANCHOR_ROLES:
-            raise PluginManifestError(f"{ctx}.role invalid: {role!r} (expected 'root' or 'direct')")
-        key_file = validate_safe_filename(item.get("key_file"), label=f"{ctx}.key_file")
+        role = _require_enum_str(item.get("role", "root"), ALLOWED_ANCHOR_ROLES, label=f"{ctx}.role")
+        key_file = validate_keyring_filename(item.get("key_file"), label=f"{ctx}.key_file")
         anchors.append(TrustAnchor(fingerprint=fpr, label=label.strip(), role=role, key_file=key_file))
 
     raw_revs = trust_raw.get("revocations", [])
@@ -822,16 +837,14 @@ def parse_site_plugins_toml(raw_bytes: bytes, *, source_label: str = "plugins.to
         if fpr in seen_rev_fprs:
             raise PluginManifestError(f"{ctx}: duplicate revocation fingerprint {fpr}")
         seen_rev_fprs.add(fpr)
-        mode = item.get("mode")
-        if mode not in ALLOWED_REVOCATION_MODES:
-            raise PluginManifestError(f"{ctx}.mode invalid: {mode!r} (expected 'soft' or 'hard')")
+        mode = _require_enum_str(item.get("mode"), ALLOWED_REVOCATION_MODES, label=f"{ctx}.mode")
         rev_dt = parse_rfc3339_utc(item.get("revoked_at"), label=f"{ctx}.revoked_at")
         reason = item.get("reason")
         if not isinstance(reason, str) or not reason.strip() or "\n" in reason or "\x00" in reason:
             raise PluginManifestError(f"{ctx}.reason must be a non-empty single-line string")
         cert_file = None
         if "cert_file" in item and item["cert_file"] is not None:
-            cert_file = validate_safe_filename(item["cert_file"], label=f"{ctx}.cert_file")
+            cert_file = validate_keyring_filename(item["cert_file"], label=f"{ctx}.cert_file")
         revocations.append(
             KeyRevocation(
                 fingerprint=fpr,
@@ -862,16 +875,12 @@ def parse_site_plugins_toml(raw_bytes: bytes, *, source_label: str = "plugins.to
         ctx = f"{source_label}.plugins[{idx}]"
         if not isinstance(item, dict):
             raise PluginManifestError(f"{ctx} must be a table")
-        source = item.get("source")
-        if source not in ALLOWED_PLUGIN_SOURCES:
-            raise PluginManifestError(
-                f"{ctx}.source invalid: {source!r} (expected one of {sorted(ALLOWED_PLUGIN_SOURCES)})"
-            )
-        kind = item.get("kind")
-        if kind not in ALLOWED_SITE_PLUGIN_KINDS:
-            raise PluginManifestError(
-                f"{ctx}.kind {kind!r} is forbidden (allowed: 'frontend', 'importer'; supervisors are in-tree only)"
-            )
+        source = _require_enum_str(item.get("source"), ALLOWED_PLUGIN_SOURCES, label=f"{ctx}.source")
+        kind = _require_enum_str(
+            item.get("kind"),
+            ALLOWED_SITE_PLUGIN_KINDS,
+            label=f"{ctx}.kind (supervisors are in-tree only)",
+        )
         name = validate_plugin_name(item.get("name"), kind=kind, source=source)
         if (kind, name) in seen_plugins:
             raise PluginManifestError(f"{ctx}: duplicate plugin ({kind!r}, {name!r}) — refused")
@@ -990,9 +999,7 @@ def parse_site_plugins_toml(raw_bytes: bytes, *, source_label: str = "plugins.to
             frozenset({"name", "kind", "distribution", "min_release_seq", "signer_fingerprint"}),
             context=ctx,
         )
-        kind = item.get("kind")
-        if kind not in ALLOWED_SITE_PLUGIN_KINDS:
-            raise PluginManifestError(f"{ctx}.kind {kind!r} is forbidden")
+        kind = _require_enum_str(item.get("kind"), ALLOWED_SITE_PLUGIN_KINDS, label=f"{ctx}.kind")
         name = validate_plugin_name(item.get("name"), kind=kind, source="out-of-tree")
         if (kind, name) in seen_floors:
             raise PluginManifestError(f"{ctx}: duplicate plugin_floor ({kind!r}, {name!r})")

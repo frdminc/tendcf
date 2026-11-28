@@ -347,14 +347,14 @@ def _run_gpg(
         raise PluginTrustError(f"failed to invoke gpg ({gpg_bin}): {exc}") from exc
 
 
-def inspect_openpgp_key(
-    key_path: Path,
+def inspect_openpgp_key_bytes(
+    key_bytes: bytes,
     *,
+    source_label: str = "<key>",
     env: Mapping[str, str] | None = None,
     gpg_bin: str | None = None,
 ) -> dict[str, Any]:
-    """Inspect a public OpenPGP key file offline and return primary fingerprint + user IDs."""
-    key_bytes = read_regular_file_bytes(key_path, max_bytes=MAX_KEY_FILE_BYTES, label="OpenPGP key file")
+    """Inspect OpenPGP public key bytes offline and return primary fingerprint + user IDs (zero TOCTOU)."""
     clean_env = _offline_clean_env(env)
     _, bins = select_wot_backend("gpg", env=clean_env, gpg_bin=gpg_bin)
     found_gpg = bins["gpg"]
@@ -364,11 +364,11 @@ def inspect_openpgp_key(
         imp = _run_gpg(found_gpg, home, ["--import"], env=clean_env, inp=key_bytes)
         if imp.returncode != 0:
             raise PluginTrustError(
-                f"failed to parse OpenPGP key {key_path}: {imp.stderr.decode('utf-8', 'replace').strip()}"
+                f"failed to parse OpenPGP key {source_label}: {imp.stderr.decode('utf-8', 'replace').strip()}"
             )
         lst = _run_gpg(found_gpg, home, ["--with-colons", "--list-keys"], env=clean_env)
         if lst.returncode != 0:
-            raise PluginTrustError(f"failed to list imported key from {key_path}")
+            raise PluginTrustError(f"failed to list imported key from {source_label}")
         primary_fprs: list[str] = []
         uids: list[str] = []
         in_pub = False
@@ -386,12 +386,23 @@ def inspect_openpgp_key(
                 uids.append(parts[9])
         if len(primary_fprs) != 1:
             raise PluginTrustError(
-                f"OpenPGP key file {key_path} must contain exactly one primary key (found {len(primary_fprs)})"
+                f"OpenPGP key file {source_label} must contain exactly one primary key (found {len(primary_fprs)})"
             )
         return {
             "fingerprint": validate_fingerprint(primary_fprs[0], label="imported key fingerprint"),
             "uids": uids,
         }
+
+
+def inspect_openpgp_key(
+    key_path: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    gpg_bin: str | None = None,
+) -> dict[str, Any]:
+    """Inspect a public OpenPGP key file offline and return primary fingerprint + user IDs."""
+    key_bytes = read_regular_file_bytes(key_path, max_bytes=MAX_KEY_FILE_BYTES, label="OpenPGP key file")
+    return inspect_openpgp_key_bytes(key_bytes, source_label=str(key_path), env=env, gpg_bin=gpg_bin)
 
 
 def validate_openpgp_revocation_cert(
@@ -439,10 +450,37 @@ def validate_openpgp_revocation_cert(
                 raise PluginTrustError(
                     f"target key {expected_fingerprint} not found in site-private keyring; cannot verify revocation certificate {cert_path}"
                 )
-            imp_rev = _run_gpg(found_gpg, home, ["--import"], env=clean_env, inp=cert_bytes)
+            # Determine primary fingerprint of expected_fingerprint (in case expected_fingerprint is a subkey).
+            target_primary: str | None = None
+            for line in has_key.stdout.decode("utf-8", "replace").splitlines():
+                parts = line.split(":")
+                if parts[0] == "fpr" and len(parts) > 9:
+                    target_primary = parts[9].upper()
+                    break
+            # Check packet issuer directly against expected_fingerprint / target_primary (blocks B's cert stored under already-revoked A!).
+            issuer_candidates = {expected_fingerprint}
+            if target_primary is not None:
+                issuer_candidates.add(target_primary)
+            pkt_upper = out.upper()
+            matched_issuer = any(
+                (fpr in pkt_upper or fpr[-16:] in pkt_upper) for fpr in issuer_candidates
+            )
+            if not matched_issuer:
+                raise PluginTrustError(
+                    f"revocation certificate {cert_path} issuer does not match target key {expected_fingerprint}"
+                )
+            # Export ONLY the target key into a clean isolated home and apply the cert there so
+            # another key's revocation cannot slip in or piggyback on an already-revoked key.
+            exp_target = _run_gpg(found_gpg, home, ["--export", expected_fingerprint], env=clean_env)
+            if exp_target.returncode != 0 or not exp_target.stdout:
+                raise PluginTrustError(f"failed to export target key {expected_fingerprint}")
+            iso_home = Path(td) / "iso"
+            iso_home.mkdir(mode=0o700)
+            assert _run_gpg(found_gpg, iso_home, ["--import"], env=clean_env, inp=exp_target.stdout).returncode == 0
+            imp_rev = _run_gpg(found_gpg, iso_home, ["--import", "--status-fd", "1"], env=clean_env, inp=cert_bytes)
             if imp_rev.returncode != 0:
-                raise PluginTrustError(f"failed to apply revocation cert {cert_path} to keyring")
-            after = _run_gpg(found_gpg, home, ["--with-colons", "--list-keys", expected_fingerprint], env=clean_env)
+                raise PluginTrustError(f"failed to apply revocation cert {cert_path} to target key {expected_fingerprint}")
+            after = _run_gpg(found_gpg, iso_home, ["--with-colons", "--list-keys", expected_fingerprint], env=clean_env)
             revoked_fprs: set[str] = set()
             cur_status: str | None = None
             for line in after.stdout.decode("utf-8", "replace").splitlines():
@@ -492,9 +530,19 @@ def _prepare_ephemeral_gpg_wot(
     historical: bool,
     as_of: datetime,
     clean_env: dict[str, str],
+    exclude_direct_introducers: bool = False,
 ) -> tuple[list[str], set[str], set[str]]:
-    """Populate ephemeral `GNUPGHOME` with keys, active revocations, and root ownertrust."""
+    """Populate ephemeral `GNUPGHOME` with keys, active revocations, and root ownertrust.
+
+    When `exclude_direct_introducers=True`, `role="direct"` anchors are ALSO stripped from the
+    ephemeral keyring before `--check-trustdb`, guaranteeing a `role="direct"` anchor can NEVER
+    act as an introducer for downstream keys even if a root previously trust-signed it!
+    """
     blocked_fprs = _active_revoked_fingerprints(policy, historical=historical, as_of=as_of)
+    direct_all = {a.fingerprint for a in policy.anchors if a.role == "direct"}
+    strip_fprs = set(blocked_fprs)
+    if exclude_direct_introducers:
+        strip_fprs |= direct_all
 
     # Identify soft-revocation cert files that should be deferred in pre-revocation historical mode (L7).
     skip_soft_rev_certs: set[str] = set()
@@ -523,13 +571,14 @@ def _prepare_ephemeral_gpg_wot(
                 f"failed to import revocation cert {rf.name}: {imp.stderr.decode('utf-8', 'replace').strip()}"
             )
 
-    # 3. Actively remove any key whose primary or subkey fingerprint is blocked by [[trust.revocations]] (M3, L-1):
-    #    verify return codes and re-list afterwards so a failed deletion NEVER fails open!
-    if blocked_fprs:
+    # 3. Actively remove any key whose primary or subkey fingerprint is in `strip_fprs` (blocked revocations,
+    #    and optionally `role="direct"` anchors when evaluating non-direct signers): verify return codes
+    #    and re-list afterwards so a failed deletion NEVER fails open!
+    if strip_fprs:
         lst = _run_gpg(gpg_bin, home, ["--with-colons", "--list-keys"], env=clean_env)
         if lst.returncode != 0:
             raise PluginTrustError(
-                f"gpg --list-keys failed while stripping revoked keys: {lst.stderr.decode('utf-8', 'replace').strip()}"
+                f"gpg --list-keys failed while stripping revoked/excluded keys: {lst.stderr.decode('utf-8', 'replace').strip()}"
             )
         current_primary: str | None = None
         primaries_to_delete: set[str] = set()
@@ -541,24 +590,24 @@ def _prepare_ephemeral_gpg_wot(
                 fpr = parts[9].upper()
                 if current_primary is None:
                     current_primary = fpr
-                if fpr in blocked_fprs and current_primary is not None:
+                if fpr in strip_fprs and current_primary is not None:
                     primaries_to_delete.add(current_primary)
         for del_fpr in sorted(primaries_to_delete):
             del_res = _run_gpg(gpg_bin, home, ["--delete-keys", del_fpr], env=clean_env)
             if del_res.returncode != 0:
                 raise PluginTrustError(
-                    f"failed to remove revoked key {del_fpr} from ephemeral keyring: "
+                    f"failed to remove excluded key {del_fpr} from ephemeral keyring: "
                     f"{del_res.stderr.decode('utf-8', 'replace').strip()}"
                 )
         if primaries_to_delete:
             relist = _run_gpg(gpg_bin, home, ["--with-colons", "--list-keys"], env=clean_env)
             if relist.returncode != 0:
-                raise PluginTrustError("gpg --list-keys failed while verifying revoked-key removal")
+                raise PluginTrustError("gpg --list-keys failed while verifying excluded-key removal")
             for line in relist.stdout.decode("utf-8", "replace").splitlines():
                 parts = line.split(":")
-                if parts[0] == "fpr" and len(parts) > 9 and parts[9].upper() in blocked_fprs:
+                if parts[0] == "fpr" and len(parts) > 9 and parts[9].upper() in strip_fprs:
                     raise PluginTrustError(
-                        f"revoked key {parts[9].upper()} remained in ephemeral keyring after deletion"
+                        f"excluded/revoked key {parts[9].upper()} remained in ephemeral keyring after deletion"
                     )
 
     # 4. Separate non-revoked root anchors from direct-signer-only anchors.
@@ -641,6 +690,7 @@ def verify_signer_reachable_in_wot(
     found_gpg = bins["gpg"]
     _verify_anchor_key_files_match_gpg(found_gpg, keyring_dir, policy.anchors, clean_env)
 
+    direct_set = {a.fingerprint for a in policy.anchors if a.role == "direct"}
     with _short_gpg_tempdir() as td:
         home = Path(td) / "g"
         home.mkdir(mode=0o700)
@@ -654,6 +704,9 @@ def verify_signer_reachable_in_wot(
             historical=historical,
             as_of=effective_as_of,
             clean_env=clean_env,
+            # Critical fix: strip role="direct" anchors from the WoT graph whenever checking a
+            # non-direct signer so a direct anchor can NEVER vouch for downstream keys!
+            exclude_direct_introducers=(primary_fingerprint not in direct_set),
         )
         lst = _run_gpg(
             found_gpg,
@@ -698,10 +751,10 @@ def verify_signer_reachable_in_wot(
                 )
         if pub_validity == "u" and primary_fingerprint in root_anchors:
             return "ultimate", tuple(warnings)
-        if pub_validity == "f":
-            return "full", tuple(warnings)
         if primary_fingerprint in direct_anchors and pub_validity in ("-", "q", "n", "m", "f"):
             return "direct", tuple(warnings)
+        if pub_validity == "f":
+            return "full", tuple(warnings)
         raise PluginTrustError(
             f"pinned signer {primary_fingerprint} is no longer reachable from current trust anchors "
             f"(gpg validity={pub_validity!r}, max_depth={policy.max_depth})"
@@ -875,10 +928,26 @@ def verify_detached_manifest_signature(
         if primary_fpr not in root_anchors:
             raise PluginTrustError(f"unexpected TRUST_ULTIMATE for non-root key {primary_fpr}")
         trust_level = "ultimate"
-    elif trust_code == "TRUST_FULLY":
-        trust_level = "full"
-    elif primary_fpr in direct_anchors and trust_code in ("TRUST_UNDEFINED", "TRUST_MARGINAL"):
+    elif primary_fpr in direct_anchors and trust_code in ("TRUST_UNDEFINED", "TRUST_MARGINAL", "TRUST_FULLY"):
         trust_level = "direct"
+    elif trust_code == "TRUST_FULLY":
+        # Critical fix: if any role='direct' anchors exist, re-check reachability with ALL direct
+        # anchors stripped from the WoT graph so a root-tsigned direct anchor can NEVER introduce
+        # third-party signing keys.
+        if direct_anchors:
+            verify_signer_reachable_in_wot(
+                primary_fpr,
+                signing_subkey_fingerprint=signing_fpr,
+                site_root=site_root,
+                policy=policy,
+                historical=historical,
+                as_of=effective_as_of if historical else None,
+                issued_at=issued_at,
+                verified_at=verified_at,
+                env=clean_env,
+                gpg_bin=found_gpg,
+            )
+        trust_level = "full"
     else:
         raise PluginTrustError(
             f"OpenPGP Web-of-Trust check failed for signer {primary_fpr}: "

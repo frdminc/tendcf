@@ -74,11 +74,34 @@ FORBIDDEN_EP_GROUPS: frozenset[str] = frozenset({"tendcf.supervisors"})
 PUBLIC_EP_GROUPS: frozenset[str] = frozenset(ALLOWED_ENTRY_POINT_GROUPS.values())
 
 _REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)")
+_EXTRA_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+_SPEC_ITEM_RE = re.compile(r"^\s*(===|==|!=|<=|>=|~=|<|>)\s*([^\s,;()]+)\s*$")
+_PEP440_RE = re.compile(
+    r"""^\s*v?
+    (?:(?P<epoch>[0-9]+)!)?
+    (?P<release>[0-9]+(?:\.[0-9]+)*)
+    (?P<pre>[-_.]?(?P<pre_l>alpha|a|beta|b|preview|pre|c|rc)[-_.]?(?P<pre_n>[0-9]+)?)?
+    (?P<post>(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?))?
+    (?P<dev>[-_.]?dev[-_.]?(?P<dev_n>[0-9]+)?)?
+    (?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?
+    \s*$""",
+    re.VERBOSE | re.IGNORECASE,
+)
+_PEP440_PRE_MAP = {
+    "a": 0,
+    "alpha": 0,
+    "b": 1,
+    "beta": 1,
+    "c": 2,
+    "rc": 2,
+    "pre": 2,
+    "preview": 2,
+}
 _MARKER_TOKEN_RE = re.compile(
     r"""\s*(?:
         (?P<lparen>\() |
         (?P<rparen>\)) |
-        (?P<op>===|==|!=|<=|>=|<|>|not\s+in\b|in\b|and\b|or\b) |
+        (?P<op>===|==|!=|<=|>=|~=|<|>|not\s+in\b|in\b|and\b|or\b) |
         (?P<str>'[^']*'|"[^"]*") |
         (?P<ident>[A-Za-z_][A-Za-z0-9_.]*)
     )""",
@@ -91,6 +114,15 @@ class PluginEnvError(Exception):
 
 
 @dataclass(frozen=True)
+class ParsedRequirement:
+    raw: str
+    distribution: str  # normalized distribution name
+    extras: tuple[str, ...]  # normalized requested extras
+    specifiers: tuple[tuple[str, str], ...]  # ((op, ver_str), ...)
+    marker: str | None
+
+
+@dataclass(frozen=True)
 class VerifiedWheel:
     path: Path
     filename: str
@@ -99,7 +131,7 @@ class VerifiedWheel:
     version: str
     sha256: str
     dist_info_dir: str
-    requires_dist: tuple[str, ...]
+    requires_dist: tuple[ParsedRequirement, ...]
     ep_map: dict[str, dict[str, str]]  # group -> {name -> module:attr}
     raw_bytes: bytes
     member_bytes: dict[str, bytes]
@@ -191,9 +223,9 @@ def _check_member_path(name: str, *, wheel_name: str) -> list[str]:
     return parts
 
 
-# --- Minimal PEP 508 environment marker evaluator (L5) ---
+# --- PEP 440 version comparator & PEP 508 environment marker / Requires-Dist evaluator (L5) ---
 
-def _pep508_env() -> dict[str, str]:
+def _pep508_env(*, extra: str = "") -> dict[str, str]:
     vi = sys.version_info
     py_ver = f"{vi.major}.{vi.minor}"
     py_full = f"{vi.major}.{vi.minor}.{vi.micro}"
@@ -209,17 +241,121 @@ def _pep508_env() -> dict[str, str]:
         "python_full_version": py_full,
         "implementation_name": sys.implementation.name,
         "implementation_version": py_full,
-        "extra": "",  # Evaluating with NO optional extras active.
+        "extra": extra,
     }
 
 
-def _ver_tuple(s: str) -> tuple[int, ...]:
-    nums = [int(x) for x in re.findall(r"\d+", s)]
-    return tuple(nums) if nums else (0,)
+def _parse_pep440(ver_str: str, *, context: str) -> tuple[int, tuple[int, ...], tuple[Any, ...], bool]:
+    """Parse a PEP 440 version into (epoch, raw_release, cmp_key, has_local)."""
+    m = _PEP440_RE.match(ver_str)
+    if not m:
+        raise PluginEnvError(f"{context}: invalid PEP 440 version {ver_str!r}")
+    epoch = int(m.group("epoch") or 0)
+    raw_release = tuple(int(p) for p in m.group("release").split("."))
+    norm_rel_list = list(raw_release)
+    while len(norm_rel_list) > 1 and norm_rel_list[-1] == 0:
+        norm_rel_list.pop()
+    norm_release = tuple(norm_rel_list)
+
+    pre_l = m.group("pre_l")
+    pre_n = int(m.group("pre_n") or 0) if pre_l is not None else None
+    post_present = m.group("post") is not None
+    if m.group("post_n1") is not None:
+        post_n = int(m.group("post_n1"))
+    elif m.group("post_l") is not None:
+        post_n = int(m.group("post_n2") or 0)
+    else:
+        post_n = 0
+    dev_present = m.group("dev") is not None
+    dev_n = int(m.group("dev_n") or 0) if dev_present else 0
+    local_raw = m.group("local")
+
+    if pre_l is None and not post_present and dev_present:
+        stage = (0, 0, 0)
+    elif pre_l is not None:
+        stage = (1, _PEP440_PRE_MAP[pre_l.lower()], pre_n or 0)
+    else:
+        stage = (2, 0, 0)
+
+    post_key = (1, post_n) if post_present else (0, 0)
+    dev_key = (0, dev_n) if dev_present else (1, 0)
+    if local_raw is not None:
+        local_parts = tuple(
+            (0, int(tok)) if tok.isdigit() else (1, tok.lower())
+            for tok in re.split(r"[-_.]", local_raw)
+        )
+        local_key: tuple[Any, ...] = (1, local_parts)
+    else:
+        local_key = (0, ())
+
+    cmp_key = (epoch, norm_release, stage, post_key, dev_key, local_key)
+    return epoch, raw_release, cmp_key, (local_raw is not None)
 
 
-def _marker_is_active_without_extra(expr: str, *, context: str) -> bool:
-    """Evaluate a PEP 508 marker expression with `extra == ''`. Fail closed (True) on unknown markers."""
+def _strip_local_key(cmp_key: tuple[Any, ...]) -> tuple[Any, ...]:
+    return (*cmp_key[:5], (0, ()))
+
+
+def _pep440_match_prefix(cand: str, prefix_spec: str, *, context: str) -> bool:
+    """Match PEP 440 `== X.Y.*` wildcard prefix using zero-padded release segments."""
+    prefix_body = prefix_spec[:-2].strip()
+    if not prefix_body:
+        raise PluginEnvError(f"{context}: invalid PEP 440 wildcard specifier {prefix_spec!r}")
+    # Wildcard prefix may be `[N!]X(.Y)*` (optionally with pre/post/dev if standard, usually numeric release).
+    p_epoch, p_raw_rel, _, p_has_local = _parse_pep440(prefix_body, context=context)
+    if p_has_local:
+        raise PluginEnvError(f"{context}: wildcard specifier {prefix_spec!r} may not contain local version")
+    c_epoch, c_raw_rel, _, _ = _parse_pep440(cand, context=context)
+    if c_epoch != p_epoch:
+        return False
+    pad_len = len(p_raw_rel)
+    c_padded = c_raw_rel + (0,) * max(0, pad_len - len(c_raw_rel))
+    return c_padded[:pad_len] == p_raw_rel
+
+
+def _pep440_spec_matches(candidate: str, op: str, spec_ver: str, *, context: str) -> bool:
+    """Evaluate a PEP 440 version specifier `(op, spec_ver)` against `candidate`."""
+    spec_s = spec_ver.strip()
+    if op == "===":
+        return candidate.strip() == spec_s
+    if op in ("==", "!=") and spec_s.endswith(".*"):
+        matched = _pep440_match_prefix(candidate, spec_s, context=context)
+        return matched if op == "==" else (not matched)
+    if spec_s.endswith(".*"):
+        raise PluginEnvError(f"{context}: wildcard '.*' is only allowed with '==' or '!=' (got {op}{spec_s!r})")
+
+    c_epoch, _, c_key, _ = _parse_pep440(candidate, context=context)
+    s_epoch, s_raw_rel, s_key, s_has_local = _parse_pep440(spec_s, context=context)
+
+    if op == "~=":
+        if len(s_raw_rel) < 2:
+            raise PluginEnvError(f"{context}: compatible release '~=' requires at least two release segments ({spec_s!r})")
+        if s_has_local:
+            raise PluginEnvError(f"{context}: compatible release '~=' may not specify a local version ({spec_s!r})")
+        if _strip_local_key(c_key) < _strip_local_key(s_key):
+            return False
+        prefix_str = f"{s_epoch}!{'.'.join(str(x) for x in s_raw_rel[:-1])}.*" if s_epoch else f"{'.'.join(str(x) for x in s_raw_rel[:-1])}.*"
+        return _pep440_match_prefix(candidate, prefix_str, context=context)
+
+    c_cmp = c_key if (op in ("==", "!=") and s_has_local) else _strip_local_key(c_key)
+    s_cmp = s_key if (op in ("==", "!=") and s_has_local) else _strip_local_key(s_key)
+    if op == "==":
+        return c_cmp == s_cmp
+    if op == "!=":
+        return c_cmp != s_cmp
+    if op == "<":
+        return c_cmp < s_cmp
+    if op == "<=":
+        return c_cmp <= s_cmp
+    if op == ">":
+        return c_cmp > s_cmp
+    if op == ">=":
+        return c_cmp >= s_cmp
+    raise PluginEnvError(f"{context}: unsupported PEP 440 operator {op!r}")
+
+
+def _marker_is_active(expr: str, *, extra: str = "", context: str) -> bool:
+    """Evaluate a PEP 508 marker expression with the given active `extra` (normalized)."""
     tokens: list[tuple[str, str]] = []
     pos = 0
     n = len(expr)
@@ -235,7 +371,8 @@ def _marker_is_active_without_extra(expr: str, *, context: str) -> bool:
         tokens.append((kind, re.sub(r"\s+", " ", val)))
         pos = m.end()
 
-    env = _pep508_env()
+    norm_extra = normalize_dist_name(extra) if extra else ""
+    env = _pep508_env(extra=norm_extra)
     idx = 0
 
     def parse_or() -> bool:
@@ -256,18 +393,23 @@ def _marker_is_active_without_extra(expr: str, *, context: str) -> bool:
             left = left and right
         return left
 
-    def resolve_val() -> tuple[str, bool]:
+    def resolve_val() -> tuple[str, bool, bool]:
+        """Return (value_str, is_version_var, is_extra_var)."""
         nonlocal idx
         if idx >= len(tokens):
             raise PluginEnvError(f"{context}: unexpected end of PEP 508 marker {expr!r}")
         kind, val = tokens[idx]
         idx += 1
         if kind == "str":
-            return val[1:-1], False
+            return val[1:-1], False, False
         if kind == "ident":
             if val not in env:
                 raise PluginEnvError(f"{context}: unknown PEP 508 marker variable {val!r}")
-            return env[val], val in ("python_version", "python_full_version", "implementation_version")
+            return (
+                env[val],
+                val in ("python_version", "python_full_version", "implementation_version"),
+                val == "extra",
+            )
         raise PluginEnvError(f"{context}: unexpected token {val!r} in PEP 508 marker {expr!r}")
 
     def parse_atom() -> bool:
@@ -281,29 +423,43 @@ def _marker_is_active_without_extra(expr: str, *, context: str) -> bool:
                 raise PluginEnvError(f"{context}: unmatched '(' in PEP 508 marker {expr!r}")
             idx += 1
             return val
-        lhs, lhs_ver = resolve_val()
+        lhs, lhs_ver, lhs_extra = resolve_val()
         if idx >= len(tokens) or tokens[idx][0] != "op":
             raise PluginEnvError(f"{context}: expected comparison operator in PEP 508 marker {expr!r}")
         op = tokens[idx][1]
         idx += 1
-        rhs, rhs_ver = resolve_val()
-        is_ver = lhs_ver or rhs_ver
-        if op in ("==", "==="):
-            return _ver_tuple(lhs) == _ver_tuple(rhs) if is_ver else lhs == rhs
-        if op == "!=":
-            return _ver_tuple(lhs) != _ver_tuple(rhs) if is_ver else lhs != rhs
-        if op == "<":
-            return _ver_tuple(lhs) < _ver_tuple(rhs) if is_ver else lhs < rhs
-        if op == "<=":
-            return _ver_tuple(lhs) <= _ver_tuple(rhs) if is_ver else lhs <= rhs
-        if op == ">":
-            return _ver_tuple(lhs) > _ver_tuple(rhs) if is_ver else lhs > rhs
-        if op == ">=":
-            return _ver_tuple(lhs) >= _ver_tuple(rhs) if is_ver else lhs >= rhs
+        rhs, rhs_ver, rhs_extra = resolve_val()
+        if lhs_extra or rhs_extra:
+            # PEP 685: normalize extra names before comparison when either side is `extra`.
+            lhs_cmp = normalize_dist_name(lhs) if lhs else ""
+            rhs_cmp = normalize_dist_name(rhs) if rhs else ""
+        else:
+            lhs_cmp, rhs_cmp = lhs, rhs
         if op == "in":
-            return lhs in rhs
+            return lhs_cmp in rhs_cmp
         if op == "not in":
-            return lhs not in rhs
+            return lhs_cmp not in rhs_cmp
+        is_ver = lhs_ver or rhs_ver
+        if is_ver:
+            if rhs_ver and not lhs_ver:
+                # Reversed order e.g. `'3.11' <= python_version` -> flip comparison
+                flip = {"==": "==", "===": "===", "!=": "!=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
+                if op not in flip:
+                    raise PluginEnvError(f"{context}: unsupported reversed version operator {op!r} in {expr!r}")
+                return _pep440_spec_matches(rhs, flip[op], lhs, context=context)
+            return _pep440_spec_matches(lhs, op, rhs, context=context)
+        if op in ("==", "==="):
+            return lhs_cmp == rhs_cmp
+        if op == "!=":
+            return lhs_cmp != rhs_cmp
+        if op == "<":
+            return lhs_cmp < rhs_cmp
+        if op == "<=":
+            return lhs_cmp <= rhs_cmp
+        if op == ">":
+            return lhs_cmp > rhs_cmp
+        if op == ">=":
+            return lhs_cmp >= rhs_cmp
         raise PluginEnvError(f"{context}: unsupported operator {op!r} in PEP 508 marker {expr!r}")
 
     res = parse_or()
@@ -312,19 +468,119 @@ def _marker_is_active_without_extra(expr: str, *, context: str) -> bool:
     return res
 
 
-def _parse_active_requires_dist(headers: list[str], *, wheel_name: str) -> list[str]:
-    """Return normalized distribution names for all active (non-extra) Requires-Dist entries (L5)."""
-    out: list[str] = []
+def _parse_requires_dist(headers: list[str], *, wheel_name: str) -> list[ParsedRequirement]:
+    """Parse ALL `Requires-Dist` headers preserving extras, PEP 440 specifiers, and PEP 508 markers."""
+    out: list[ParsedRequirement] = []
+    ctx = f"wheel {wheel_name}"
     for raw in headers:
         req_part, sep, marker_part = raw.partition(";")
-        if sep and marker_part.strip():
-            if not _marker_is_active_without_extra(marker_part.strip(), context=f"wheel {wheel_name}"):
-                continue
-        m = _REQ_NAME_RE.match(req_part)
+        marker: str | None = marker_part.strip() if sep and marker_part.strip() else None
+        if marker is not None:
+            # Validate marker syntax immediately during wheel verification (fail closed on bad markers).
+            _marker_is_active(marker, extra="", context=ctx)
+
+        s = req_part.strip()
+        if "@" in s:
+            raise PluginEnvError(
+                f"{ctx}: direct URL requirement {raw!r} is refused in offline pinned plugin releases"
+            )
+        m = _REQ_NAME_RE.match(s)
         if not m:
-            raise PluginEnvError(f"wheel {wheel_name}: cannot parse Requires-Dist header {raw!r}")
-        out.append(normalize_dist_name(m.group(1)))
+            raise PluginEnvError(f"{ctx}: cannot parse Requires-Dist header {raw!r}")
+        dist_name = normalize_dist_name(m.group(1))
+        rest = s[m.end() :].strip()
+
+        extras: list[str] = []
+        if rest.startswith("["):
+            close_idx = rest.find("]")
+            if close_idx == -1:
+                raise PluginEnvError(f"{ctx}: unclosed extras bracket in Requires-Dist {raw!r}")
+            raw_extras = rest[1:close_idx].strip()
+            if raw_extras:
+                for ex in raw_extras.split(","):
+                    ex_s = ex.strip()
+                    if not _EXTRA_NAME_RE.match(ex_s):
+                        raise PluginEnvError(f"{ctx}: invalid extra name {ex_s!r} in Requires-Dist {raw!r}")
+                    norm_ex = normalize_dist_name(ex_s)
+                    if norm_ex not in extras:
+                        extras.append(norm_ex)
+            rest = rest[close_idx + 1 :].strip()
+
+        if rest.startswith("("):
+            if not rest.endswith(")"):
+                raise PluginEnvError(f"{ctx}: unclosed version specifier parentheses in Requires-Dist {raw!r}")
+            rest = rest[1:-1].strip()
+
+        specifiers: list[tuple[str, str]] = []
+        if rest:
+            for item in rest.split(","):
+                item_s = item.strip()
+                if not item_s:
+                    raise PluginEnvError(f"{ctx}: empty version specifier clause in Requires-Dist {raw!r}")
+                sm = _SPEC_ITEM_RE.match(item_s)
+                if not sm:
+                    raise PluginEnvError(f"{ctx}: invalid version specifier {item_s!r} in Requires-Dist {raw!r}")
+                op, ver = sm.group(1), sm.group(2)
+                # Validate specifier syntax immediately against dummy version "0.0.0".
+                _pep440_spec_matches("0.0.0", op, ver, context=f"{ctx} Requires-Dist {raw!r}")
+                specifiers.append((op, ver))
+
+        out.append(
+            ParsedRequirement(
+                raw=raw,
+                distribution=dist_name,
+                extras=tuple(extras),
+                specifiers=tuple(specifiers),
+                marker=marker,
+            )
+        )
     return out
+
+
+def _base_compiler_distribution_versions() -> dict[str, str]:
+    """Read installed versions for `tendcf` and `BASE_COMPILER_DISTRIBUTIONS` without `importlib.metadata`."""
+    versions: dict[str, str] = {}
+    targets = BASE_COMPILER_DISTRIBUTIONS | {"tendcf"}
+    # Scan real *.dist-info/METADATA in sys.path entries inside sys.prefix/sys.base_prefix.
+    allowed_roots = (Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve())
+    for raw_entry in sys.path:
+        if not raw_entry:
+            continue
+        p = Path(raw_entry)
+        if not p.is_dir():
+            continue
+        rp = p.resolve()
+        if not any(rp == ar or rp.is_relative_to(ar) for ar in allowed_roots):
+            continue
+        try:
+            entries = list(os.scandir(rp))
+        except OSError:
+            continue
+        for ent in entries:
+            if not ent.name.endswith(".dist-info") or not ent.is_dir(follow_symlinks=False):
+                continue
+            meta_p = Path(ent.path) / "METADATA"
+            if not meta_p.is_file() or meta_p.is_symlink():
+                continue
+            try:
+                msg = email.parser.Parser().parsestr(meta_p.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+            m_name = (msg.get("Name") or "").strip()
+            m_ver = (msg.get("Version") or "").strip()
+            if m_name and m_ver:
+                norm_n = normalize_dist_name(m_name)
+                if norm_n in targets and norm_n not in versions:
+                    versions[norm_n] = m_ver
+    # Fallback for editable/source checkout `tendcf` if no dist-info was present.
+    if "tendcf" not in versions:
+        try:
+            from . import __version__ as tendcf_ver
+            if isinstance(tendcf_ver, str) and tendcf_ver:
+                versions["tendcf"] = tendcf_ver
+        except Exception:
+            pass
+    return versions
 
 
 def verify_wheel_bytes(
@@ -403,6 +659,11 @@ def verify_wheel_bytes(
             if parts[0].endswith(".dist-info"):
                 dist_info_dirs.add(parts[0])
 
+            if info.file_size > MAX_WHEEL_BYTES:
+                raise PluginEnvError(
+                    f"wheel {expected_filename}: member {member_name!r} uncompressed size "
+                    f"({info.file_size} bytes) exceeds per-member limit ({MAX_WHEEL_BYTES} bytes)"
+                )
             total_uncompressed += info.file_size
             if total_uncompressed > MAX_WHEEL_UNCOMPRESSED_BYTES:
                 raise PluginEnvError(
@@ -498,7 +759,7 @@ def verify_wheel_bytes(
             f"wheel {expected_filename}: METADATA Version {meta_ver!r} does not match expected {expected_version!r}"
         )
     req_headers = meta_msg.get_all("Requires-Dist") or []
-    active_reqs = tuple(_parse_active_requires_dist(req_headers, wheel_name=expected_filename))
+    parsed_reqs = tuple(_parse_requires_dist(req_headers, wheel_name=expected_filename))
 
     ep_key = f"{dist_info}/entry_points.txt"
     parsed_eps: dict[str, dict[str, str]] = {}
@@ -554,7 +815,7 @@ def verify_wheel_bytes(
         version=meta_ver,
         sha256=actual_sha,
         dist_info_dir=dist_info,
-        requires_dist=active_reqs,
+        requires_dist=parsed_reqs,
         ep_map=parsed_eps,
         raw_bytes=raw_bytes,
         member_bytes=file_bytes,
@@ -637,19 +898,66 @@ def verify_release_wheels(
             )
         )
 
-    available_dists = (
-        {plugin_whl.normalized_distribution}
-        | {dw.normalized_distribution for dw in dep_wheels}
-        | BASE_COMPILER_DISTRIBUTIONS
-        | {"tendcf"}
-    )
-    for whl in (plugin_whl, *dep_wheels):
-        missing = sorted(req for req in whl.requires_dist if req not in available_dists)
-        if missing:
+    by_dist: dict[str, VerifiedWheel] = {plugin_whl.normalized_distribution: plugin_whl}
+    for dw in dep_wheels:
+        if dw.normalized_distribution in by_dist:
             raise PluginEnvError(
-                f"incomplete transitive dependency closure: wheel {whl.filename} requires {missing}, "
-                "which are not pinned in plugin-release.json dependencies[] (nor base compiler deps)"
+                f"duplicate pinned distribution {dw.distribution!r} in plugin-release.json dependencies[]"
             )
+        by_dist[dw.normalized_distribution] = dw
+
+    base_versions = _base_compiler_distribution_versions()
+    available_versions: dict[str, str | None] = {
+        **{d: base_versions.get(d) for d in (BASE_COMPILER_DISTRIBUTIONS | {"tendcf"})},
+        **{d: w.version for d, w in by_dist.items()},
+    }
+
+    # Fixed-point traversal propagating requested extras (e.g. `helper[feature]`) and
+    # validating ALL active PEP 440 version constraints across the full closure!
+    queue: list[tuple[str, str]] = [(w.normalized_distribution, "") for w in (plugin_whl, *dep_wheels)]
+    visited: set[tuple[str, str]] = set(queue)
+    while queue:
+        cur_dist, active_extra = queue.pop(0)
+        whl = by_dist.get(cur_dist)
+        if whl is None:
+            continue
+        for req in whl.requires_dist:
+            if req.marker is not None:
+                if not _marker_is_active(req.marker, extra=active_extra, context=f"wheel {whl.filename}"):
+                    continue
+            if req.distribution not in available_versions:
+                extra_note = f" (for extra {active_extra!r})" if active_extra else ""
+                raise PluginEnvError(
+                    f"incomplete transitive dependency closure: wheel {whl.filename}{extra_note} requires "
+                    f"{req.distribution!r} ({req.raw!r}), which is not pinned in plugin-release.json "
+                    "dependencies[] (nor base compiler deps)"
+                )
+            avail_ver = available_versions[req.distribution]
+            if req.specifiers:
+                if avail_ver is None:
+                    raise PluginEnvError(
+                        f"cannot verify version constraint {req.raw!r} from wheel {whl.filename}: "
+                        f"installed version of base distribution {req.distribution!r} is unknown"
+                    )
+                for op, spec_ver in req.specifiers:
+                    if not _pep440_spec_matches(
+                        avail_ver, op, spec_ver, context=f"wheel {whl.filename} Requires-Dist {req.raw!r}"
+                    ):
+                        raise PluginEnvError(
+                            f"dependency version constraint mismatch: wheel {whl.filename} requires "
+                            f"{req.raw!r}, but pinned/installed {req.distribution} is version {avail_ver!r}"
+                        )
+            for ex in req.extras:
+                if req.distribution in by_dist:
+                    key = (req.distribution, ex)
+                    if key not in visited:
+                        visited.add(key)
+                        queue.append(key)
+                else:
+                    raise PluginEnvError(
+                        f"wheel {whl.filename} requests optional extra {req.distribution}[{ex}] "
+                        "on a base compiler distribution not pinned in plugin-release.json dependencies[]"
+                    )
 
     return plugin_whl, tuple(dep_wheels)
 

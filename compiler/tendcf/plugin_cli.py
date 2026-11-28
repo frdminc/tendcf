@@ -62,6 +62,7 @@ from .plugin_manifest import (
     utc_now,
     validate_contrib_relpath,
     validate_fingerprint,
+    validate_keyring_filename,
     validate_plugin_name,
     validate_safe_filename,
     write_site_plugins_config,
@@ -70,7 +71,7 @@ from .plugin_wot import (
     MAX_KEY_FILE_BYTES,
     PluginTrustError,
     evaluate_revocation_policy,
-    inspect_openpgp_key,
+    inspect_openpgp_key_bytes,
     resolve_keyring_dir,
     validate_openpgp_revocation_cert,
     verify_detached_manifest_signature,
@@ -965,6 +966,10 @@ def _cmd_plugin_verify(args: argparse.Namespace) -> int:
             findings.append(
                 f"{pin.kind}/{pin.name}: pin expired at {pin.expires_at} (checked at {format_rfc3339_utc(as_of_dt)})"
             )
+        if args.historical and as_of_dt < iss_dt:
+            findings.append(
+                f"{pin.kind}/{pin.name}: pin was issued at {pin.issued_at} (checked at {format_rfc3339_utc(as_of_dt)})"
+            )
         # M3: verify both primary & subkey revocation AND live reachability from current trust anchors!
         try:
             _, rev_warns = verify_signer_reachable_in_wot(
@@ -1135,7 +1140,7 @@ def _cmd_plugin_trust_add_anchor(args: argparse.Namespace) -> int:
         prev_digest = config.plugin_set_digest(site_root=site_root)
         key_src = Path(args.key).expanduser()
         key_bytes = read_regular_file_bytes(key_src, max_bytes=MAX_KEY_FILE_BYTES, label=f"key file {key_src}")
-        info = inspect_openpgp_key(key_src)
+        info = inspect_openpgp_key_bytes(key_bytes, source_label=str(key_src))
         fpr = info["fingerprint"]
         if args.fingerprint is not None:
             expected_fpr = validate_fingerprint(args.fingerprint, label="--fingerprint")
@@ -1145,7 +1150,7 @@ def _cmd_plugin_trust_add_anchor(args: argparse.Namespace) -> int:
                 )
         if any(a.fingerprint == fpr for a in config.trust.anchors):
             raise PluginManifestError(f"trust anchor {fpr} is already configured")
-        filename = validate_safe_filename(args.filename or f"{fpr[:16].lower()}.asc", label="--filename")
+        filename = validate_keyring_filename(args.filename or f"{fpr[:16].lower()}.asc", label="--filename")
         dest_key, created_new = _copy_bytes_safely_into_keyring(
             key_bytes, site_root, config.trust.keyring_dir, filename
         )

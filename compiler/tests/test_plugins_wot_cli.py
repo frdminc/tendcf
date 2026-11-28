@@ -1827,3 +1827,515 @@ def test_fable_r2_subkey_revocation_stdlib_shadow_and_strict_revcert(tmp_path: P
             expected_version="1.0.0",
             is_plugin_wheel=False,
         )
+
+
+def test_pr125_review_bot_manifest_pep440_extras_and_env_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for PR #125 Macroscope & Codex review-bot findings (non-GPG unit slice)."""
+    import tendcf.plugin_env as pe
+    from tendcf.plugin_manifest import PluginPin, WheelDependencyPin
+    from tendcf.plugins import clear_plugin_cache, plugin_env_import_context
+
+    # 1. Macroscope 4728526031: Unhashable TOML values (e.g., list) raise PluginManifestError, NOT TypeError!
+    bad_toml = b'schema_version = 1\n[trust]\nwithout_ai = []\n'
+    with pytest.raises(PluginManifestError, match="without_ai"):
+        parse_site_plugins_toml(bad_toml)
+    bad_role_toml = (
+        'schema_version = 1\n'
+        '[[trust.anchors]]\n'
+        'fingerprint = "' + "A" * 40 + '"\n'
+        'label = "x"\n'
+        'role = []\n'
+        'key_file = "root.asc"\n'
+    ).encode("utf-8")
+    with pytest.raises(PluginManifestError, match="role"):
+        parse_site_plugins_toml(bad_role_toml)
+
+    # 2. Macroscope 4728525977: Non-OpenPGP keyring filename extensions (.txt) refused in config & CLI!
+    bad_ext_toml = (
+        'schema_version = 1\n'
+        '[[trust.anchors]]\n'
+        'fingerprint = "' + "A" * 40 + '"\n'
+        'label = "x"\n'
+        'role = "root"\n'
+        'key_file = "root.txt"\n'
+    ).encode("utf-8")
+    with pytest.raises(PluginManifestError, match="extension must be one of"):
+        parse_site_plugins_toml(bad_ext_toml)
+
+    # 3. Macroscope 4728526021: PEP 440 zero-padding (`3.11 == 3.11.0`), `.*` wildcards, `~=` compatible release, pre/post/dev.
+    assert pe._pep440_spec_matches("3.11", "==", "3.11.0", context="t")
+    assert pe._pep440_spec_matches("3.11", ">=", "3.11.0", context="t")
+    assert pe._pep440_spec_matches("3.11.4", "==", "3.11.*", context="t")
+    assert not pe._pep440_spec_matches("3.12.0", "==", "3.11.*", context="t")
+    assert pe._pep440_spec_matches("1.4.2", "~=", "1.4.0", context="t")
+    assert not pe._pep440_spec_matches("2.0.0", "~=", "1.4.0", context="t")
+    assert pe._pep440_spec_matches("1.0a1", "<", "1.0", context="t")
+    assert pe._pep440_spec_matches("1.0.dev0", "<", "1.0a1", context="t")
+    assert pe._pep440_spec_matches("1.0.post1", ">", "1.0", context="t")
+    assert pe._marker_is_active("python_version >= '3.10.0'", context="t")
+    assert pe._marker_is_active(f"python_version == '{sys.version_info.major}.{sys.version_info.minor}.*'", context="t")
+    assert pe._marker_is_active("python_version ~= '3.0'", context="t")
+
+    # 4. Macroscope 4728525981 + 4728526043 + Codex 4728530572:
+    #    Version constraints & transitive requested extras MUST be enforced in verify_release_wheels!
+    wdir = tmp_path / "ver-extras"
+    wdir.mkdir()
+    helper_whl, helper_sha = _build_wheel(
+        wdir,
+        dist="dep-helper",
+        version="1.0.0",
+        files={"dep_helper/__init__.py": b"V = '1.0.0'\n"},
+        requires_dist=["extra-leaf>=2.0; extra == 'fast'"],
+    )
+    # 4a. Plugin requires dep-helper>=2.0, pinned dep-helper is 1.0.0 -> REFUSED!
+    bad_ver_whl, bad_ver_sha = _build_wheel(
+        wdir,
+        dist="ver-plug",
+        version="1.0.0",
+        files={"ver_plug/__init__.py": b"def load(): pass\n"},
+        requires_dist=["dep-helper>=2.0"],
+        entry_points_txt="[tendcf.frontends]\nverplug = ver_plug:load\n",
+    )
+    man_bad_ver = load_release_manifest(
+        _write_manifest(
+            tmp_path / "bad-ver.json",
+            name="verplug",
+            kind="frontend",
+            dist="ver-plug",
+            version="1.0.0",
+            entry_point="ver_plug:load",
+            wheel_filename=bad_ver_whl.name,
+            wheel_sha256=bad_ver_sha,
+            dependencies=[
+                {"distribution": "dep-helper", "version": "1.0.0", "filename": helper_whl.name, "sha256": helper_sha}
+            ],
+        )
+    )
+    with pytest.raises(PluginEnvError, match="dependency version constraint mismatch"):
+        verify_release_wheels(man_bad_ver, wdir)
+
+    # 4b. Plugin requests dep-helper[fast]>=1.0, but extra-leaf is NOT pinned -> REFUSED!
+    ext_plug_whl, ext_plug_sha = _build_wheel(
+        wdir,
+        dist="ext-plug",
+        version="1.0.0",
+        files={"ext_plug/__init__.py": b"def load(): pass\n"},
+        requires_dist=["dep-helper[fast]>=1.0"],
+        entry_points_txt="[tendcf.frontends]\nextplug = ext_plug:load\n",
+    )
+    man_missing_extra = load_release_manifest(
+        _write_manifest(
+            tmp_path / "missing-extra.json",
+            name="extplug",
+            kind="frontend",
+            dist="ext-plug",
+            version="1.0.0",
+            entry_point="ext_plug:load",
+            wheel_filename=ext_plug_whl.name,
+            wheel_sha256=ext_plug_sha,
+            dependencies=[
+                {"distribution": "dep-helper", "version": "1.0.0", "filename": helper_whl.name, "sha256": helper_sha}
+            ],
+        )
+    )
+    with pytest.raises(PluginEnvError, match="incomplete transitive dependency closure.*extra 'fast'"):
+        verify_release_wheels(man_missing_extra, wdir)
+
+    # 4c. Pinning extra-leaf==1.5.0 fails version constraint (`>=2.0`); pinning extra-leaf==2.1.0 SUCCEEDS!
+    leaf_old_whl, leaf_old_sha = _build_wheel(
+        wdir, dist="extra-leaf", version="1.5.0", files={"extra_leaf/__init__.py": b"X = 1\n"}
+    )
+    man_bad_leaf = load_release_manifest(
+        _write_manifest(
+            tmp_path / "bad-leaf.json",
+            name="extplug",
+            kind="frontend",
+            dist="ext-plug",
+            version="1.0.0",
+            entry_point="ext_plug:load",
+            wheel_filename=ext_plug_whl.name,
+            wheel_sha256=ext_plug_sha,
+            dependencies=[
+                {"distribution": "dep-helper", "version": "1.0.0", "filename": helper_whl.name, "sha256": helper_sha},
+                {"distribution": "extra-leaf", "version": "1.5.0", "filename": leaf_old_whl.name, "sha256": leaf_old_sha},
+            ],
+        )
+    )
+    with pytest.raises(PluginEnvError, match="dependency version constraint mismatch"):
+        verify_release_wheels(man_bad_leaf, wdir)
+
+    leaf_ok_whl, leaf_ok_sha = _build_wheel(
+        wdir, dist="extra-leaf", version="2.1.0", files={"extra_leaf/__init__.py": b"X = 2\n"}
+    )
+    man_ok_leaf = load_release_manifest(
+        _write_manifest(
+            tmp_path / "ok-leaf.json",
+            name="extplug",
+            kind="frontend",
+            dist="ext-plug",
+            version="1.0.0",
+            entry_point="ext_plug:load",
+            wheel_filename=ext_plug_whl.name,
+            wheel_sha256=ext_plug_sha,
+            dependencies=[
+                {"distribution": "dep-helper", "version": "1.0.0", "filename": helper_whl.name, "sha256": helper_sha},
+                {"distribution": "extra-leaf", "version": "2.1.0", "filename": leaf_ok_whl.name, "sha256": leaf_ok_sha},
+            ],
+        )
+    )
+    verify_release_wheels(man_ok_leaf, wdir)
+
+    # 5. Macroscope 4728526023: Per-member uncompressed size limit enforced in verify_wheel_bytes!
+    big_dir = tmp_path / "big-member"
+    big_dir.mkdir()
+    big_whl, big_sha = _build_wheel(
+        big_dir,
+        dist="big-mem",
+        version="1.0.0",
+        files={"big_mem/__init__.py": b"A" * 4096},
+    )
+    raw_big = big_whl.read_bytes()
+    monkeypatch.setattr(pe, "MAX_WHEEL_BYTES", 2048)
+    with pytest.raises(PluginEnvError, match="exceeds per-member limit"):
+        pe.verify_wheel_bytes(
+            raw_big,
+            source_path=big_whl,
+            expected_filename=big_whl.name,
+            expected_sha256=big_sha,
+            expected_distribution="big-mem",
+            expected_version="1.0.0",
+            is_plugin_wheel=False,
+        )
+    monkeypatch.undo()
+
+    # 6. Macroscope 4728526077: Ambient PYTHONPATH / CWD stripped BEFORE import inside plugin_env_import_context!
+    ambient_dir = tmp_path / "ambient-untrusted"
+    ambient_dir.mkdir()
+    side_effect_marker = tmp_path / "pwned.txt"
+    (ambient_dir / "ambient_evil.py").write_text(
+        f"from pathlib import Path\nPath({str(side_effect_marker)!r}).write_text('PWNED')\n",
+        encoding="utf-8",
+    )
+    iso_env = tmp_path / "iso-ctx-env"
+    iso_env.mkdir()
+    monkeypatch.syspath_prepend(str(ambient_dir))
+    with plugin_env_import_context(iso_env):
+        assert str(ambient_dir) not in sys.path
+        assert "" not in sys.path
+        with pytest.raises(ModuleNotFoundError):
+            __import__("ambient_evil")
+    assert not side_effect_marker.exists()
+    monkeypatch.undo()
+
+    # 7. Macroscope 4728526075 + Codex 4728530575: Restaging the SAME explicit plugin_env path in-place
+    #    evicts BOTH plugin AND dependency modules from sys.modules in the same process!
+    clear_plugin_cache()
+    try:
+        evict_env = tmp_path / "in-place-restage-env"
+        w1 = tmp_path / "ev1"
+        w2 = tmp_path / "ev2"
+        w1.mkdir()
+        w2.mkdir()
+        h1_whl, h1_sha = _build_wheel(w1, dist="ev-helper", version="1.0.0", files={"ev_helper/__init__.py": b"VAL = 'v1'\n"})
+        p1_whl, p1_sha = _build_wheel(
+            w1,
+            dist="ev-plug",
+            version="1.0.0",
+            files={"ev_plug/__init__.py": b"import ev_helper\ndef get_val(): return ev_helper.VAL\n"},
+            requires_dist=["ev-helper>=1.0.0"],
+            entry_points_txt="[tendcf.frontends]\nevplug = ev_plug:get_val\n",
+        )
+        h2_whl, h2_sha = _build_wheel(w2, dist="ev-helper", version="2.0.0", files={"ev_helper/__init__.py": b"VAL = 'v2'\n"})
+        p2_whl, p2_sha = _build_wheel(
+            w2,
+            dist="ev-plug",
+            version="2.0.0",
+            files={"ev_plug/__init__.py": b"import ev_helper\ndef get_val(): return ev_helper.VAL\n"},
+            requires_dist=["ev-helper>=2.0.0"],
+            entry_points_txt="[tendcf.frontends]\nevplug = ev_plug:get_val\n",
+        )
+        now = utc_now()
+        exp_str = format_rfc3339_utc(now + timedelta(days=30))
+        iss_str = format_rfc3339_utc(now - timedelta(minutes=5))
+        dummy_fpr = "B" * 40
+
+        def _cfg_for(p_ver: str, p_whl: Path, p_sha: str, h_ver: str, h_whl: Path, h_sha: str, seq: int) -> SitePluginsConfig:
+            return SitePluginsConfig(
+                schema_version=1,
+                trust=TrustPolicy(),
+                plugins=(
+                    PluginPin(
+                        name="evplug",
+                        kind="frontend",
+                        source="out-of-tree",
+                        distribution="ev-plug",
+                        version=p_ver,
+                        entry_point="ev_plug:get_val",
+                        wheel_filename=p_whl.name,
+                        wheel_sha256=p_sha,
+                        release_seq=seq,
+                        issued_at=iss_str,
+                        expires_at=exp_str,
+                        signer_fingerprint=dummy_fpr,
+                        signing_subkey_fingerprint=dummy_fpr,
+                        manifest_sha256="c" * 64,
+                        verified_at=iss_str,
+                        dependencies=(
+                            WheelDependencyPin(
+                                distribution="ev-helper",
+                                version=h_ver,
+                                filename=h_whl.name,
+                                sha256=h_sha,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+
+        cfg1 = _cfg_for("1.0.0", p1_whl, p1_sha, "1.0.0", h1_whl, h1_sha, 1)
+        vw_p1 = verify_wheel_artifact(
+            p1_whl, expected_filename=p1_whl.name, expected_sha256=p1_sha, expected_distribution="ev-plug",
+            expected_version="1.0.0", is_plugin_wheel=True, expected_entry_point_group="tendcf.frontends",
+            expected_plugin_name="evplug", expected_entry_point="ev_plug:get_val",
+        )
+        vw_h1 = verify_wheel_artifact(
+            h1_whl, expected_filename=h1_whl.name, expected_sha256=h1_sha, expected_distribution="ev-helper",
+            expected_version="1.0.0", is_plugin_wheel=False,
+        )
+        stage_plugin_env(evict_env, config=cfg1, verified_wheels=[vw_p1, vw_h1], tendcf_root=TENDCF_ROOT)
+        fn1 = load_out_of_tree_plugin("frontend", "evplug", config=cfg1, plugin_env=evict_env, tendcf_root=TENDCF_ROOT)
+        assert fn1() == "v1"
+
+        cfg2 = _cfg_for("2.0.0", p2_whl, p2_sha, "2.0.0", h2_whl, h2_sha, 2)
+        vw_p2 = verify_wheel_artifact(
+            p2_whl, expected_filename=p2_whl.name, expected_sha256=p2_sha, expected_distribution="ev-plug",
+            expected_version="2.0.0", is_plugin_wheel=True, expected_entry_point_group="tendcf.frontends",
+            expected_plugin_name="evplug", expected_entry_point="ev_plug:get_val",
+        )
+        vw_h2 = verify_wheel_artifact(
+            h2_whl, expected_filename=h2_whl.name, expected_sha256=h2_sha, expected_distribution="ev-helper",
+            expected_version="2.0.0", is_plugin_wheel=False,
+        )
+        stage_plugin_env(evict_env, config=cfg2, verified_wheels=[vw_p2, vw_h2], tendcf_root=TENDCF_ROOT)
+        fn2 = load_out_of_tree_plugin("frontend", "evplug", config=cfg2, plugin_env=evict_env, tendcf_root=TENDCF_ROOT)
+        assert fn2() == "v2"
+    finally:
+        clear_plugin_cache()
+
+
+@pytest.mark.skipif(shutil.which("gpg") is None, reason="gpg not installed")
+def test_pr125_wot_direct_non_introduction_revcert_binding_and_cli_regressions(
+    tmp_path: Path, gpg_tmp: Path
+) -> None:
+    """Regressions for PR #125 Critical 4728526053, High 4728526076, Medium 4728525974/5977/5980 & Codex 4728530567."""
+    from tendcf.plugin_wot import validate_openpgp_revocation_cert, verify_signer_reachable_in_wot
+
+    keys_dir = gpg_tmp / "k_pr125"
+    keys_dir.mkdir()
+    root_h, root_fpr, root_pub = _make_gpg_identity(keys_dir, "root125")
+    direct_h, direct_fpr, direct_pub = _make_gpg_identity(keys_dir, "direct125")
+    third_h, third_fpr, third_pub = _make_gpg_identity(keys_dir, "third125")
+
+    # Root t-signs `direct` key (depth=1), and `direct` certifies `third`.
+    # Because `direct` has role="direct" in plugins.toml, `direct` MUST NOT introduce `third`!
+    direct_tsigned = _gpg_tsign(root_h, direct_pub, direct_fpr, trust_level=2, depth=1)
+    third_cert = _gpg_certify(direct_h, third_pub, third_fpr)
+
+    site_root = tmp_path / "site-pr125"
+    kr = site_root / "plugins" / "keyring"
+    kr.mkdir(parents=True)
+    (kr / "root.asc").write_text(root_pub, encoding="utf-8")
+    (kr / "direct.asc").write_text(direct_tsigned, encoding="utf-8")
+    (kr / "third.asc").write_text(third_cert, encoding="utf-8")
+
+    policy = TrustPolicy(
+        keyring_dir="plugins/keyring",
+        max_depth=1,
+        backend="gpg",
+        anchors=(
+            TrustAnchor(fingerprint=root_fpr, label="root", role="root", key_file="root.asc"),
+            TrustAnchor(fingerprint=direct_fpr, label="direct-only", role="direct", key_file="direct.asc"),
+        ),
+    )
+
+    # 1. Critical 4728526053: `third` signed by `direct` MUST be REFUSED (both manifest verify & reachability)!
+    man_third = _write_manifest(
+        tmp_path / "third.json",
+        name="thirdplug",
+        kind="frontend",
+        dist="third-plug",
+        version="1.0.0",
+        entry_point="third_plug:load",
+        wheel_filename="third_plug-1.0.0-py3-none-any.whl",
+        wheel_sha256="a" * 64,
+    )
+    sig_third = _gpg_detach_sign(third_h, man_third, tmp_path / "third.json.asc")
+    with pytest.raises(PluginTrustError, match="no longer reachable|Web-of-Trust"):
+        verify_detached_manifest_signature(man_third, sig_third, site_root=site_root, policy=policy)
+    with pytest.raises(PluginTrustError, match="no longer reachable"):
+        verify_signer_reachable_in_wot(third_fpr, site_root=site_root, policy=policy)
+
+    # Meanwhile `direct` signing DIRECTLY MUST still succeed with trust_level == "direct"!
+    sig_direct = _gpg_detach_sign(direct_h, man_third, tmp_path / "direct.json.asc")
+    res_direct = verify_detached_manifest_signature(man_third, sig_direct, site_root=site_root, policy=policy)
+    assert res_direct.trust_level == "direct"
+    assert res_direct.primary_fingerprint == direct_fpr
+
+    # 2. High 4728526076: Key B's valid revocation cert MUST be refused for already-revoked key A!
+    def _read_active_revcert(home: Path, fpr: str) -> str:
+        raw = (home / "openpgp-revocs.d" / f"{fpr}.rev").read_text(encoding="utf-8")
+        return raw.replace(":-----BEGIN PGP PUBLIC KEY BLOCK-----", "-----BEGIN PGP PUBLIC KEY BLOCK-----")
+
+    rev_a_text = _read_active_revcert(direct_h, direct_fpr)
+    rev_b_text = _read_active_revcert(third_h, third_fpr)
+    # Mark A (`direct`) as already revoked in the keyring.
+    (kr / "direct-rev.asc").write_text(rev_a_text, encoding="utf-8")
+    rev_b_file = tmp_path / "third-rev.asc"
+    rev_b_file.write_text(rev_b_text, encoding="utf-8")
+    with pytest.raises(PluginTrustError, match="issuer does not match target key|did not revoke"):
+        validate_openpgp_revocation_cert(rev_b_file, direct_fpr, site_root=site_root, policy=policy)
+    # Remove the pre-revocation file so `direct` is valid again for CLI checks below.
+    (kr / "direct-rev.asc").unlink()
+
+    # 3. Medium 4728525977: `trust add-anchor --filename root.txt` refused by CLI!
+    root_pub_file = tmp_path / "root-cli.asc"
+    root_pub_file.write_text(root_pub, encoding="utf-8")
+    cli_site = tmp_path / "cli-site-pr125"
+    cli_site.mkdir()
+    r_bad_fn = _run_cli(
+        [
+            "plugin",
+            "trust",
+            "add-anchor",
+            "--site-dir",
+            str(cli_site),
+            "--key",
+            str(root_pub_file),
+            "--label",
+            "root",
+            "--filename",
+            "root.txt",
+        ]
+    )
+    assert r_bad_fn.returncode == 1 and "extension must be one of" in r_bad_fn.stderr
+
+    # 4. Medium 4728525974 + Medium 4728525980 + Codex 4728530567:
+    #    - Add anchor + out-of-tree plugin WITHOUT explicit --plugin-env (uses XDG default env!).
+    #    - `compile --site <cli_site> --frontend xdgfe` WITHOUT --plugin-env resolves the XDG default env!
+    #    - `plugin verify --historical --as-of <before issued_at>` reports a finding and exits 1!
+    xdg_state = tmp_path / "xdg-state"
+    cli_env = {k: v for k, v in os.environ.items() if k != "TENDCF_DIR"}
+    cli_env["XDG_STATE_HOME"] = str(xdg_state)
+
+    r_anc = _run_cli(
+        [
+            "plugin", "trust", "add-anchor",
+            "--site-dir", str(cli_site),
+            "--key", str(root_pub_file),
+            "--label", "root",
+            "--role", "root",
+        ],
+        env=cli_env,
+    )
+    assert r_anc.returncode == 0, r_anc.stderr
+
+    wdir_xdg = tmp_path / "wdir-xdg"
+    wdir_xdg.mkdir()
+    fe_code = (
+        "from tendcf.sitemodel import load_document, load_site_model\n"
+        "class F:\n"
+        "    def load_site_model(self, s, r, l): return load_site_model(s, r, l)\n"
+        "    def load_document(self, p): return load_document(p)\n"
+        "def get_fe(): return F()\n"
+    ).encode("utf-8")
+    fe_whl, fe_sha = _build_wheel(
+        wdir_xdg,
+        dist="xdg-fe",
+        version="1.0.0",
+        files={"xdg_fe/__init__.py": fe_code},
+        entry_points_txt="[tendcf.frontends]\nxdgfe = xdg_fe:get_fe\n",
+    )
+    now = utc_now()
+    man_xdg = _write_manifest(
+        tmp_path / "xdg.json",
+        name="xdgfe",
+        kind="frontend",
+        dist="xdg-fe",
+        version="1.0.0",
+        entry_point="xdg_fe:get_fe",
+        wheel_filename=fe_whl.name,
+        wheel_sha256=fe_sha,
+        issued_at=now - timedelta(hours=1),
+        expires_at=now + timedelta(days=30),
+    )
+    sig_xdg = _gpg_detach_sign(root_h, man_xdg, tmp_path / "xdg.json.asc")
+    r_add = _run_cli(
+        [
+            "plugin", "add",
+            "--site-dir", str(cli_site),
+            "--manifest", str(man_xdg),
+            "--sig", str(sig_xdg),
+            "--wheel-dir", str(wdir_xdg),
+        ],
+        env=cli_env,
+    )
+    assert r_add.returncode == 0, r_add.stderr
+
+    # Compile with `--site <cli_site>` and NO `--plugin-env` -> auto-resolves XDG default plugin env!
+    for fn in ("services.yml", "roles.yml", "launchd-writers.yml", "device-trust.json"):
+        shutil.copyfile(SITE_EXAMPLE / fn, cli_site / fn)
+    r_comp_xdg = _run_cli(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(cli_site / "device-trust.json"),
+            "--site", str(cli_site),
+            "--frontend", "xdgfe",
+            "--check-releasable",
+        ],
+        env=cli_env,
+    )
+    assert r_comp_xdg.returncode == 0, r_comp_xdg.stderr
+    assert json.loads(r_comp_xdg.stdout)["schema_version"] == 9
+
+    # Pin-only historical verify with `--as-of` BEFORE `issued_at` -> fails closed with finding!
+    before_issued = format_rfc3339_utc(now - timedelta(hours=5))
+    r_hist_early = _run_cli(
+        [
+            "plugin", "verify",
+            "--site-dir", str(cli_site),
+            "--historical",
+            "--as-of", before_issued,
+            "--json",
+        ],
+        env=cli_env,
+    )
+    assert r_hist_early.returncode == 1
+    assert any("pin was issued at" in f for f in json.loads(r_hist_early.stdout)["findings"])
+
+    # Invalid plugins.toml under compile -> clean CLI error (exit 2, no Python traceback)!
+    bad_site = tmp_path / "bad-site-pr125"
+    bad_site.mkdir()
+    for fn in ("services.yml", "roles.yml", "launchd-writers.yml", "device-trust.json"):
+        shutil.copyfile(SITE_EXAMPLE / fn, bad_site / fn)
+    (bad_site / "plugins.toml").write_text("schema_version = 999\n", encoding="utf-8")
+    r_bad_compile = _run_cli(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(bad_site / "device-trust.json"),
+            "--site", str(bad_site),
+            "--frontend", "yaml",
+        ],
+        env=cli_env,
+    )
+    assert r_bad_compile.returncode == 2
+    assert "Traceback" not in r_bad_compile.stderr

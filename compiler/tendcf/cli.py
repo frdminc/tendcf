@@ -331,14 +331,20 @@ def cmd_compile(args: argparse.Namespace) -> int:
 
     frontend_name = args.frontend or "yaml"
     resolved_plugin_env: Path | None = None
-    if args.plugin_env is not None:
-        resolved_plugin_env = Path(args.plugin_env).expanduser()
-    elif plugins_cfg is not None and workspace is not None:
-        resolved_plugin_env = default_plugin_env_dir(
-            workspace.state_dir,
-            workspace.site_slug,
-            plugins_cfg.plugin_set_digest(site_root=plugins_site_root),
-        )
+    try:
+        if args.plugin_env is not None:
+            resolved_plugin_env = Path(args.plugin_env).expanduser()
+        elif plugins_cfg is not None and plugins_site_root is not None:
+            env_state_dir = workspace.state_dir if workspace is not None else state_dir()
+            env_slug = workspace.site_slug if workspace is not None else plugins_site_root.name
+            resolved_plugin_env = default_plugin_env_dir(
+                env_state_dir,
+                env_slug,
+                plugins_cfg.plugin_set_digest(site_root=plugins_site_root),
+            )
+    except (PluginManifestError, OSError) as exc:
+        print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+        return 2
 
     if frontend_name not in STATIC_PLUGIN_TABLE["frontend"] and plugins_cfg is None:
         print(
