@@ -508,8 +508,14 @@ def _cmd_plugin_add(args: argparse.Namespace) -> int:
             issued_at=manifest.issued_at_dt,
         )
 
-        # M5: Enforce anti-rollback tombstone floor if this plugin was previously removed!
+        # M5 + N-3: Enforce anti-rollback tombstone floor if this plugin was previously removed,
+        # and refuse an unused --allow-signer-change flag when no floor exists.
         floor = config.get_floor(manifest.kind, manifest.name)
+        if floor is None and allow_change is not None:
+            raise PluginManifestError(
+                f"--allow-signer-change is only valid when rotating against an existing floor tombstone "
+                f"(none exists for {manifest.kind}/{manifest.name!r})"
+            )
         if floor is not None:
             if manifest.release_seq <= floor.min_release_seq:
                 raise PluginManifestError(

@@ -1742,3 +1742,88 @@ def test_fable_r1_pocs_a_b_c_d_h2_m4_m6_m8_m9_l2_l4_l5_l6(tmp_path: Path, gpg_tm
     r_ver_unreach = _run_cli(["plugin", "verify", "--site-dir", str(site_root), "--json"])
     assert r_ver_unreach.returncode == 1
     assert any("no trust anchors" in f or "no longer reachable" in f for f in json.loads(r_ver_unreach.stdout)["findings"])
+
+
+@pytest.mark.skipif(shutil.which("gpg") is None, reason="gpg not installed")
+def test_fable_r2_subkey_revocation_stdlib_shadow_and_strict_revcert(tmp_path: Path, gpg_tmp: Path) -> None:
+    """Regression for Fable R2 M-1 (OpenPGP-revoked signing subkey), L-3 (strict rev cert), and N-5 (stdlib shadow)."""
+    from tendcf.plugin_wot import validate_openpgp_revocation_cert, verify_signer_reachable_in_wot
+
+    keys_dir = gpg_tmp / "k2"
+    keys_dir.mkdir()
+    root_h, root_fpr, root_pub = _make_gpg_identity(keys_dir, "root")
+    # Create an author with primary cert-only key + dedicated signing subkey!
+    auth_h = keys_dir / "gpg_auth_sub"
+    auth_h.mkdir(mode=0o700)
+    assert _gpg_run(
+        auth_h, "--passphrase", "", "--quick-generate-key", "authsub <authsub@tendcf.test>", "ed25519", "cert", "2y"
+    ).returncode == 0
+    lst1 = _gpg_run(auth_h, "--with-colons", "--list-keys")
+    auth_fpr = next(l.split(":")[9].upper() for l in lst1.stdout.splitlines() if l.startswith("fpr:"))
+    assert _gpg_run(auth_h, "--passphrase", "", "--quick-add-key", auth_fpr, "ed25519", "sign", "1y").returncode == 0
+    lst2 = _gpg_run(auth_h, "--with-colons", "--list-keys")
+    fprs = [l.split(":")[9].upper() for l in lst2.stdout.splitlines() if l.startswith("fpr:")]
+    assert len(fprs) == 2
+    sub_fpr = fprs[1]
+    auth_pub = _gpg_run(auth_h, "--armor", "--export", auth_fpr).stdout
+    auth_cert = _gpg_certify(root_h, auth_pub, auth_fpr)
+
+    site_root = tmp_path / "site-private"
+    kr = site_root / "plugins" / "keyring"
+    kr.mkdir(parents=True)
+    (kr / "root.asc").write_text(root_pub, encoding="utf-8")
+    (kr / "auth.asc").write_text(auth_cert, encoding="utf-8")
+
+    policy = TrustPolicy(
+        keyring_dir="plugins/keyring",
+        max_depth=1,
+        backend="gpg",
+        anchors=(TrustAnchor(fingerprint=root_fpr, label="root", role="root", key_file="root.asc"),),
+    )
+
+    # Before subkey revocation: reachability passes!
+    lvl, _ = verify_signer_reachable_in_wot(
+        auth_fpr, signing_subkey_fingerprint=sub_fpr, site_root=site_root, policy=policy
+    )
+    assert lvl == "full"
+
+    # Author revokes ONLY the signing subkey via OpenPGP (no [[trust.revocations]] entry) and refreshes keyring!
+    r_revsub = _gpg_run(
+        auth_h, "--command-fd", "0", "--edit-key", auth_fpr,
+        inp="key 1\nrevkey\ny\n1\ncompromised subkey\n\ny\nsave\n",
+    )
+    assert r_revsub.returncode == 0, r_revsub.stderr
+    auth_pub_after = _gpg_run(auth_h, "--armor", "--export", auth_fpr).stdout
+    auth_cert_after = _gpg_certify(root_h, auth_pub_after, auth_fpr)
+    (kr / "auth.asc").write_text(auth_cert_after, encoding="utf-8")
+
+    # M-1: verify_signer_reachable_in_wot MUST now REFUSE the OpenPGP-revoked signing subkey!
+    with pytest.raises(PluginTrustError, match="pinned signing subkey .* is revoked"):
+        verify_signer_reachable_in_wot(
+            auth_fpr, signing_subkey_fingerprint=sub_fpr, site_root=site_root, policy=policy
+        )
+
+    # L-3: Smuggled public key inside a revocation cert file -> REFUSED!
+    smuggled = tmp_path / "smuggled.rev.asc"
+    smuggled.write_text(auth_pub_after, encoding="utf-8")
+    with pytest.raises(PluginTrustError, match="strictly one signature packet"):
+        validate_openpgp_revocation_cert(smuggled, auth_fpr, site_root=site_root, policy=policy)
+
+    # N-5 (PoC G4): Wheel shipping top-level stdlib module `json.py` -> REFUSED!
+    g4_dir = tmp_path / "g4"
+    g4_dir.mkdir()
+    g4_whl, g4_sha = _build_wheel(
+        g4_dir,
+        dist="shadow-json",
+        version="1.0.0",
+        files={"json.py": b"PWN = 1\n"},
+    )
+    with pytest.raises(PluginEnvError, match="shadows Python standard library module"):
+        verify_wheel_artifact(
+            g4_whl,
+            expected_filename=g4_whl.name,
+            expected_sha256=g4_sha,
+            expected_distribution="shadow-json",
+            expected_version="1.0.0",
+            is_plugin_wheel=False,
+        )

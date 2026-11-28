@@ -165,14 +165,19 @@ def _check_member_path(name: str, *, wheel_name: str) -> list[str]:
             "(.pth / sitecustomize.py / usercustomize.py / .egg-link are unconditionally refused)"
         )
 
-    # L6: forbid ANY top-level member whose stem before the first dot is `tendcf` or `nix2cf`
-    # (catches tendcf/, tendcf.py, tendcf.pyc, tendcf.cpython-*.so, tendcf.abi3.so, nix2cf.*).
+    # L6 + N-5: forbid ANY top-level member whose stem before the first dot is `tendcf`, `nix2cf`,
+    # or a Python standard library module name (prevents shadowing json/os/hashlib/etc.).
     top_lower = parts[0].lower()
     top_stem = top_lower.split(".", 1)[0]
     if top_stem in FORBIDDEN_TOPLEVEL_STEMS:
         raise PluginEnvError(
             f"wheel {wheel_name}: dependency-confusion attempt — forbidden top-level tendcf/nix2cf entry {name!r}"
         )
+    if not top_lower.endswith(".dist-info") and not top_lower.endswith(".data"):
+        if top_stem in sys.stdlib_module_names:
+            raise PluginEnvError(
+                f"wheel {wheel_name}: top-level member {name!r} shadows Python standard library module {top_stem!r} (refused)"
+            )
     if top_lower.endswith(".dist-info"):
         dist_prefix = top_lower[: -len(".dist-info")].split("-", 1)[0]
         if normalize_dist_name(dist_prefix) in FORBIDDEN_EXTERNAL_DISTRIBUTIONS:
@@ -854,31 +859,42 @@ def stage_plugin_env(
             if sdir.is_dir() and not sdir.is_symlink():
                 candidates.append((sdir / filename, False))
 
+        last_err: Exception | None = None
         for cand_path, allow_arb in candidates:
             if not cand_path.exists() and not cand_path.is_symlink():
                 continue
-            found = verify_wheel_artifact(
-                cand_path,
-                expected_filename=filename,
-                expected_sha256=sha256,
-                expected_distribution=dist,
-                expected_version=version,
-                is_plugin_wheel=is_plugin,
-                expected_entry_point_group=ep_group,
-                expected_plugin_name=plugin_name,
-                expected_entry_point=ep_val,
-                allow_arbitrary_basename=allow_arb,
-            )
-            break
+            try:
+                found = verify_wheel_artifact(
+                    cand_path,
+                    expected_filename=filename,
+                    expected_sha256=sha256,
+                    expected_distribution=dist,
+                    expected_version=version,
+                    is_plugin_wheel=is_plugin,
+                    expected_entry_point_group=ep_group,
+                    expected_plugin_name=plugin_name,
+                    expected_entry_point=ep_val,
+                    allow_arbitrary_basename=allow_arb,
+                )
+                break
+            except PluginEnvError as exc:
+                # N-2: If a stale/corrupted cache entry fails verification, fall through to later
+                # candidates (e.g. explicit --wheel-dir) rather than blocking restage permanently.
+                last_err = exc
+                continue
 
         if found is None:
+            if last_err is not None:
+                raise PluginEnvError(
+                    f"no valid verified wheel found for {filename!r} (sha256={sha256[:12]}): {last_err}"
+                ) from last_err
             raise PluginEnvError(
                 f"missing verified wheel {filename!r} (sha256={sha256[:12]}) for {dist}=={version}; "
                 "supply --wheel-dir or re-stage from a populated wheel cache"
             )
         all_needed.append(found)
 
-    # Persist verified wheel copies into shared SHA-256 cache (atomic write, M6).
+    # Persist verified wheel copies into shared SHA-256 cache (atomic write; self-heals corrupted cache entry, M6/N-2).
     if wheel_cache_dir is not None:
         if wheel_cache_dir.is_symlink():
             raise PluginEnvError(f"wheel cache directory must not be a symlink: {wheel_cache_dir}")
@@ -887,7 +903,17 @@ def stage_plugin_env(
             dest_cache = wheel_cache_dir / f"{whl.sha256}.whl"
             if dest_cache.is_symlink():
                 raise PluginEnvError(f"wheel cache entry must not be a symlink: {dest_cache}")
-            if not dest_cache.exists():
+            need_write = True
+            if dest_cache.exists():
+                try:
+                    existing_bytes = read_regular_file_bytes(
+                        dest_cache, max_bytes=MAX_WHEEL_BYTES, label=f"cached wheel {dest_cache.name}"
+                    )
+                    if hashlib.sha256(existing_bytes).hexdigest() == whl.sha256:
+                        need_write = False
+                except PluginManifestError:
+                    need_write = True
+            if need_write:
                 fd, tmp_c = tempfile.mkstemp(prefix=".whl.", suffix=".tmp", dir=str(wheel_cache_dir))
                 try:
                     with os.fdopen(fd, "wb") as fh:

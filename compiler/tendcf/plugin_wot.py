@@ -403,22 +403,31 @@ def validate_openpgp_revocation_cert(
     env: Mapping[str, str] | None = None,
     gpg_bin: str | None = None,
 ) -> bytes:
-    """Verify `cert_path` is a valid OpenPGP revocation certificate targeting `expected_fingerprint` (L4)."""
+    """Verify `cert_path` is strictly a single OpenPGP revocation packet targeting `expected_fingerprint` (L3/L4)."""
     cert_bytes = read_regular_file_bytes(cert_path, max_bytes=MAX_KEY_FILE_BYTES, label="revocation certificate")
     clean_env = _offline_clean_env(env)
     _, bins = select_wot_backend("gpg", env=clean_env, gpg_bin=gpg_bin)
     found_gpg = bins["gpg"]
-    # Verify packets contain a key revocation signature (sigclass 0x20 or 0x28).
     with _short_gpg_tempdir() as td:
         home = Path(td) / "g"
         home.mkdir(mode=0o700)
         pkt = _run_gpg(found_gpg, home, ["--list-packets"], env=clean_env, inp=cert_bytes)
         out = pkt.stdout.decode("utf-8", "replace")
-        if pkt.returncode != 0 or "sigclass 0x20" not in out and "sigclass 0x28" not in out:
+        if pkt.returncode != 0:
+            raise PluginTrustError(f"revocation certificate {cert_path} failed OpenPGP packet parsing")
+        packet_headers = [l.strip() for l in out.splitlines() if l.startswith(":")]
+        if packet_headers != [":signature packet:"] and not (
+            len(packet_headers) == 1 and packet_headers[0].startswith(":signature packet:")
+        ):
             raise PluginTrustError(
-                f"revocation certificate {cert_path} does not contain a valid OpenPGP key revocation signature (0x20/0x28)"
+                f"revocation certificate {cert_path} must contain strictly one signature packet "
+                f"(found {packet_headers!r}; key smuggling refused)"
             )
-        # If the key is already in site-private keyring, prove the cert actually revokes expected_fingerprint.
+        if "sigclass 0x20" not in out and "sigclass 0x28" not in out:
+            raise PluginTrustError(
+                f"revocation certificate {cert_path} is not a key/subkey revocation signature (expected sigclass 0x20 or 0x28)"
+            )
+        # Require the target key to exist in site-private keyring and prove the cert actually revokes it.
         try:
             kr_dir = resolve_keyring_dir(site_root, policy.keyring_dir)
             key_files, _ = collect_keyring_files(kr_dir, policy)
@@ -426,16 +435,29 @@ def validate_openpgp_revocation_cert(
                 raw = read_regular_file_bytes(kf, max_bytes=MAX_KEY_FILE_BYTES, label=f"keyring file {kf.name}")
                 _run_gpg(found_gpg, home, ["--import"], env=clean_env, inp=raw)
             has_key = _run_gpg(found_gpg, home, ["--with-colons", "--list-keys", expected_fingerprint], env=clean_env)
-            if has_key.returncode == 0:
-                imp_rev = _run_gpg(found_gpg, home, ["--import"], env=clean_env, inp=cert_bytes)
-                if imp_rev.returncode != 0:
-                    raise PluginTrustError(f"failed to apply revocation cert {cert_path} to keyring")
-                after = _run_gpg(found_gpg, home, ["--with-colons", "--list-keys", expected_fingerprint], env=clean_env)
-                pub_lines = [l for l in after.stdout.decode("utf-8", "replace").splitlines() if l.startswith("pub:")]
-                if not pub_lines or pub_lines[0].split(":")[1] != "r":
-                    raise PluginTrustError(
-                        f"revocation certificate {cert_path} did not revoke target key {expected_fingerprint}"
-                    )
+            if has_key.returncode != 0:
+                raise PluginTrustError(
+                    f"target key {expected_fingerprint} not found in site-private keyring; cannot verify revocation certificate {cert_path}"
+                )
+            imp_rev = _run_gpg(found_gpg, home, ["--import"], env=clean_env, inp=cert_bytes)
+            if imp_rev.returncode != 0:
+                raise PluginTrustError(f"failed to apply revocation cert {cert_path} to keyring")
+            after = _run_gpg(found_gpg, home, ["--with-colons", "--list-keys", expected_fingerprint], env=clean_env)
+            revoked_fprs: set[str] = set()
+            cur_status: str | None = None
+            for line in after.stdout.decode("utf-8", "replace").splitlines():
+                parts = line.split(":")
+                if parts[0] in ("pub", "sub") and len(parts) > 1:
+                    cur_status = parts[1]
+                elif parts[0] == "fpr" and len(parts) > 9 and cur_status == "r":
+                    revoked_fprs.add(parts[9].upper())
+                    cur_status = None
+                elif parts[0] == "fpr":
+                    cur_status = None
+            if expected_fingerprint not in revoked_fprs:
+                raise PluginTrustError(
+                    f"revocation certificate {cert_path} did not revoke target key/subkey {expected_fingerprint}"
+                )
         except PluginTrustError:
             raise
         except PluginManifestError as exc:
@@ -501,11 +523,14 @@ def _prepare_ephemeral_gpg_wot(
                 f"failed to import revocation cert {rf.name}: {imp.stderr.decode('utf-8', 'replace').strip()}"
             )
 
-    # 3. Actively remove any key whose primary or subkey fingerprint is blocked by [[trust.revocations]] (M3):
-    #    this ensures a revoked root OR intermediate introducer CANNOT vouch for downstream keys
-    #    even when no separate OpenPGP revocation certificate was stored!
+    # 3. Actively remove any key whose primary or subkey fingerprint is blocked by [[trust.revocations]] (M3, L-1):
+    #    verify return codes and re-list afterwards so a failed deletion NEVER fails open!
     if blocked_fprs:
         lst = _run_gpg(gpg_bin, home, ["--with-colons", "--list-keys"], env=clean_env)
+        if lst.returncode != 0:
+            raise PluginTrustError(
+                f"gpg --list-keys failed while stripping revoked keys: {lst.stderr.decode('utf-8', 'replace').strip()}"
+            )
         current_primary: str | None = None
         primaries_to_delete: set[str] = set()
         for line in lst.stdout.decode("utf-8", "replace").splitlines():
@@ -519,7 +544,22 @@ def _prepare_ephemeral_gpg_wot(
                 if fpr in blocked_fprs and current_primary is not None:
                     primaries_to_delete.add(current_primary)
         for del_fpr in sorted(primaries_to_delete):
-            _run_gpg(gpg_bin, home, ["--delete-keys", del_fpr], env=clean_env)
+            del_res = _run_gpg(gpg_bin, home, ["--delete-keys", del_fpr], env=clean_env)
+            if del_res.returncode != 0:
+                raise PluginTrustError(
+                    f"failed to remove revoked key {del_fpr} from ephemeral keyring: "
+                    f"{del_res.stderr.decode('utf-8', 'replace').strip()}"
+                )
+        if primaries_to_delete:
+            relist = _run_gpg(gpg_bin, home, ["--with-colons", "--list-keys"], env=clean_env)
+            if relist.returncode != 0:
+                raise PluginTrustError("gpg --list-keys failed while verifying revoked-key removal")
+            for line in relist.stdout.decode("utf-8", "replace").splitlines():
+                parts = line.split(":")
+                if parts[0] == "fpr" and len(parts) > 9 and parts[9].upper() in blocked_fprs:
+                    raise PluginTrustError(
+                        f"revoked key {parts[9].upper()} remained in ephemeral keyring after deletion"
+                    )
 
     # 4. Separate non-revoked root anchors from direct-signer-only anchors.
     root_anchors = {a.fingerprint for a in policy.anchors if a.role == "root" and a.fingerprint not in blocked_fprs}
@@ -626,15 +666,36 @@ def verify_signer_reachable_in_wot(
                 f"pinned signer {primary_fingerprint} is absent or revoked in site-private keyring"
             )
         pub_validity: str | None = None
+        subkey_validities: dict[str, str] = {}
+        pending_rec: tuple[str, str] | None = None  # ("pub"|"sub", validity)
         for line in lst.stdout.decode("utf-8", "replace").splitlines():
             parts = line.split(":")
             if parts[0] == "pub" and len(parts) > 1:
                 pub_validity = parts[1]
-                break
+                pending_rec = ("pub", parts[1])
+            elif parts[0] == "sub" and len(parts) > 1:
+                pending_rec = ("sub", parts[1])
+            elif parts[0] == "fpr" and len(parts) > 9 and pending_rec is not None:
+                rec_kind, rec_val = pending_rec
+                if rec_kind == "sub":
+                    subkey_validities[parts[9].upper()] = rec_val
+                pending_rec = None
         if pub_validity in ("r", "e", "d", "i"):
             raise PluginTrustError(
                 f"pinned signer {primary_fingerprint} is revoked/expired/invalid in keyring (status={pub_validity!r})"
             )
+        # M-1: Also check the pinned signing subkey's OpenPGP validity (revoked/expired/disabled/missing)!
+        if signing_subkey_fingerprint is not None and signing_subkey_fingerprint != primary_fingerprint:
+            sub_val = subkey_validities.get(signing_subkey_fingerprint)
+            if sub_val is None:
+                raise PluginTrustError(
+                    f"pinned signing subkey {signing_subkey_fingerprint} is absent from signer key {primary_fingerprint}"
+                )
+            if sub_val in ("r", "d", "i") or (sub_val == "e" and not historical):
+                raise PluginTrustError(
+                    f"pinned signing subkey {signing_subkey_fingerprint} on {primary_fingerprint} "
+                    f"is revoked/expired/invalid in keyring (status={sub_val!r})"
+                )
         if pub_validity == "u" and primary_fingerprint in root_anchors:
             return "ultimate", tuple(warnings)
         if pub_validity == "f":
