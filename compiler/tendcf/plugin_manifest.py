@@ -1208,53 +1208,122 @@ def file_bytes_sha256_or_empty(path: Path) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+import threading
+
+_HELD_LOCK_STATE = threading.local()
+
+
+def _held_lock_keys() -> set[str]:
+    keys = getattr(_HELD_LOCK_STATE, "keys", None)
+    if keys is None:
+        keys = set()
+        _HELD_LOCK_STATE.keys = keys
+    return keys
+
+
 @contextlib.contextmanager
 def site_plugins_mutation_lock(*targets: Path) -> Iterator[None]:
-    """Serialize all `plugins.toml` and `plugins/keyring/` mutations across processes (H3, R2 C).
+    """Serialize all `plugins.toml`, `plugins/keyring/`, and plugin-env mutations across processes (H3, R2 C, R3 #2).
 
     Locks every canonicalized target path (deduplicated and sorted to avoid AB/BA deadlocks)
-    using exclusive `fcntl.flock` inside a fixed, environment-independent per-UID 0700 directory
-    under canonical `/tmp` so differing `TMPDIR`/`XDG_STATE_HOME` values or differing CLI selector
-    spellings (`--site-dir` vs `--plugins-config` vs `--workspace`) always serialize on the same lock.
+    using exclusive `fcntl.flock` inside a verified effective-UID-owned 0700 directory under
+    canonical `/tmp`, opening lock files strictly relative to the verified directory descriptor
+    (`dir_fd`) and verifying ownership and permissions on both directory and lock files.
     """
     if not targets:
         raise PluginManifestError("site_plugins_mutation_lock requires at least one target path")
+    held = _held_lock_keys()
+    canonical_keys = sorted({str(t.resolve(strict=False)) for t in targets})
+    to_acquire = [k for k in canonical_keys if k not in held]
+    if not to_acquire:
+        yield
+        return
+
+    euid = os.geteuid()
     tmp_root = Path("/tmp").resolve(strict=False)
-    lock_dir = tmp_root / f"tendcf-site-locks-{os.getuid()}"
+    lock_dir = tmp_root / f"tendcf-site-locks-{euid}"
     if lock_dir.is_symlink():
         raise PluginManifestError(f"refusing symlinked lock directory: {lock_dir}")
-    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        os.chmod(lock_dir, 0o700)
-    except OSError:
-        pass
-    canonical_keys = sorted({str(t.resolve(strict=False)) for t in targets})
+        lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as exc:
+        raise PluginManifestError(f"cannot create site mutation lock directory {lock_dir}: {exc}") from exc
+
+    dir_flags = os.O_RDONLY | _O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(lock_dir, dir_flags)
+    except OSError as exc:
+        raise PluginManifestError(f"cannot open site mutation lock directory {lock_dir}: {exc}") from exc
+
     fds: list[int] = []
+    acquired_keys: list[str] = []
     try:
-        for key in canonical_keys:
+        st_dir = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st_dir.st_mode):
+            raise PluginManifestError(f"site mutation lock path is not a directory: {lock_dir}")
+        if st_dir.st_uid != euid:
+            raise PluginManifestError(
+                f"refusing site mutation lock directory owned by uid {st_dir.st_uid} (expected {euid}): {lock_dir}"
+            )
+        if (st_dir.st_mode & 0o077) != 0:
+            try:
+                os.fchmod(dir_fd, 0o700)
+                st_dir = os.fstat(dir_fd)
+            except OSError as exc:
+                raise PluginManifestError(
+                    f"cannot tighten permissions on site mutation lock directory {lock_dir}: {exc}"
+                ) from exc
+            if (st_dir.st_mode & 0o077) != 0:
+                raise PluginManifestError(
+                    f"refusing world/group-accessible site mutation lock directory (mode {oct(st_dir.st_mode & 0o777)}): {lock_dir}"
+                )
+
+        for key in to_acquire:
             lock_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
-            lock_path = lock_dir / f"site-{lock_hash}.lock"
+            lock_name = f"site-{lock_hash}.lock"
+            lock_path = lock_dir / lock_name
             flags = os.O_CREAT | os.O_RDWR | _O_NOFOLLOW
             try:
-                fd = os.open(lock_path, flags, 0o600)
+                fd = os.open(lock_name, flags, 0o600, dir_fd=dir_fd)
             except OSError as exc:
                 raise PluginManifestError(f"cannot open site mutation lock {lock_path}: {exc}") from exc
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
                     raise PluginManifestError(f"site mutation lock is not a regular file: {lock_path}")
+                if st.st_uid != euid:
+                    raise PluginManifestError(
+                        f"refusing site mutation lock file owned by uid {st.st_uid} (expected {euid}): {lock_path}"
+                    )
+                if (st.st_mode & 0o077) != 0:
+                    try:
+                        os.fchmod(fd, 0o600)
+                        st = os.fstat(fd)
+                    except OSError as exc:
+                        raise PluginManifestError(
+                            f"cannot tighten permissions on site mutation lock file {lock_path}: {exc}"
+                        ) from exc
+                    if (st.st_mode & 0o077) != 0:
+                        raise PluginManifestError(
+                            f"refusing world/group-accessible site mutation lock file: {lock_path}"
+                        )
                 fcntl.flock(fd, fcntl.LOCK_EX)
             except BaseException:
                 os.close(fd)
                 raise
             fds.append(fd)
+            held.add(key)
+            acquired_keys.append(key)
         yield
     finally:
+        for key in reversed(acquired_keys):
+            held.discard(key)
         for fd in reversed(fds):
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
                 os.close(fd)
+        os.close(dir_fd)
 
 
 def write_site_plugins_config(

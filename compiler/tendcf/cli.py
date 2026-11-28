@@ -681,17 +681,16 @@ def cmd_import(args: argparse.Namespace) -> int:
             )
             return 1
         plugins_cfg = load_site_plugins_config(cfg_path, allow_missing=False)
+        resolved_plugin_env: Path | None = None
+        if args.plugin_env is not None:
+            resolved_plugin_env = Path(args.plugin_env).expanduser()
+        elif site_slug is not None:
+            resolved_plugin_env = default_plugin_env_dir(
+                state_dir(), site_slug, plugins_cfg.plugin_set_digest(site_root=site_root)
+            )
     except (PluginManifestError, WorkspaceError, OSError) as exc:
         print(f"tendcf: ERROR: {exc}", file=sys.stderr)
         return 2
-
-    resolved_plugin_env: Path | None = None
-    if args.plugin_env is not None:
-        resolved_plugin_env = Path(args.plugin_env).expanduser()
-    elif site_slug is not None:
-        resolved_plugin_env = default_plugin_env_dir(
-            state_dir(), site_slug, plugins_cfg.plugin_set_digest(site_root=site_root)
-        )
 
     try:
         importer_obj = load_configured_plugin(

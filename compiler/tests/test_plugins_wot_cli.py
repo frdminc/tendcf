@@ -3020,5 +3020,210 @@ def test_codex_astra_r1_r2_and_macroscope_gpg_runtime_regressions(
         assert new_rem_env.is_dir()
         assert (new_rem_env / "rem_b" / "__init__.py").is_file()
         assert not (new_rem_env / "rem_a").exists()
+
+        # 5. Macroscope 4729020876: Adding --in-tree on a site with a staged out-of-tree plugin automatically
+        #    re-stages the updated digest plugin env!
+        r_add_intree = _run_cli(
+            ["plugin", "add", "--in-tree", "yaml", "--kind", "frontend", "--site-dir", str(cli_site), "--json"],
+            env=env_xdg,
+        )
+        assert r_add_intree.returncode == 0, r_add_intree.stderr
+        add_intree_payload = json.loads(r_add_intree.stdout)
+        assert add_intree_payload["staged_plugin_env"] is not None
+        assert Path(add_intree_payload["staged_plugin_env"]).is_dir()
+
+        # 6. Codex R3 #4 + Macroscope 4729020871: Switching snapshots (`pluga` -> `plugb`) and `clear_plugin_cache()`
+        #    NEVER evict the restored host `host_shared` module object!
+        r3_switch_env = tmp_path / "r3-switch-env"
+        stage_plugin_env(r3_switch_env, config=cfg_ab, verified_wheels=[vw_a, vw_hs, vw_b], tendcf_root=TENDCF_ROOT, site_root=site_root)
+        host_shared_r3 = types.ModuleType("host_shared")
+        host_shared_r3.ORIGIN = "host-r3-survives-switch"  # type: ignore[attr-defined]
+        host_shared_r3.__file__ = str(tmp_path / "host_shared_r3.py")
+        sys.modules["host_shared"] = host_shared_r3
+        try:
+            load_out_of_tree_plugin(
+                "frontend", "pluga", config=cfg_ab, plugin_env=r3_switch_env, site_root=site_root, tendcf_root=TENDCF_ROOT
+            )
+            assert sys.modules.get("host_shared") is host_shared_r3
+            # Switch to sibling plugin `plugb`, which retires `pluga`'s snapshot!
+            val_b = load_out_of_tree_plugin(
+                "frontend", "plugb", config=cfg_ab, plugin_env=r3_switch_env, site_root=site_root, tendcf_root=TENDCF_ROOT
+            )
+            assert val_b == "sibling-secret"
+            assert sys.modules.get("host_shared") is host_shared_r3
+            # Clearing cache must STILL preserve host's `host_shared` object!
+            clear_plugin_cache()
+            assert sys.modules.get("host_shared") is host_shared_r3
+        finally:
+            sys.modules.pop("host_shared", None)
+
+        # 7. Codex R3 #7: Removing a pin on a two-pin `--no-install` site with an empty wheel cache succeeds cleanly
+        #    and records the anti-rollback floor tombstone without requiring wheels!
+        noinst_site = tmp_path / "cli-noinst-site"
+        (noinst_site / "plugins" / "keyring").mkdir(parents=True)
+        empty_xdg = {**os.environ, "XDG_STATE_HOME": str(tmp_path / "xdg-empty-cache")}
+        assert _run_cli(
+            ["plugin", "trust", "add-anchor", "--site-dir", str(noinst_site), "--key", str(root_key_file), "--role", "root", "--label", "r2root"],
+            env=empty_xdg,
+        ).returncode == 0
+        assert _run_cli(
+            ["plugin", "add", "--no-install", "--site-dir", str(noinst_site), "--manifest", str(man_ra), "--sig", str(sig_ra), "--wheel-dir", str(rem_wdir)],
+            env=empty_xdg,
+        ).returncode == 0
+        assert _run_cli(
+            ["plugin", "add", "--no-install", "--site-dir", str(noinst_site), "--manifest", str(man_rb), "--sig", str(sig_rb), "--wheel-dir", str(rem_wdir)],
+            env=empty_xdg,
+        ).returncode == 0
+        r_rem_noinst = _run_cli(["plugin", "remove", "rema", "--site-dir", str(noinst_site), "--json"], env=empty_xdg)
+        assert r_rem_noinst.returncode == 0, r_rem_noinst.stderr
+        rem_noinst_payload = json.loads(r_rem_noinst.stdout)
+        assert rem_noinst_payload["staged_plugin_env"] is None
+        assert rem_noinst_payload["recorded_floor"]["name"] == "rema"
+
+        # 8. Codex R3 #6: Two sites sharing the same explicit `--plugin-env` are rejected on cross-site reuse!
+        site_other = tmp_path / "site-other-r3"
+        (site_other / "plugins" / "keyring").mkdir(parents=True)
+        (site_other / "plugins" / "keyring" / "root.asc").write_text(root_pub, encoding="utf-8")
+        shared_explicit_env = tmp_path / "shared-explicit-env-r3"
+        stage_plugin_env(
+            shared_explicit_env, config=cfg_ab, verified_wheels=[vw_a, vw_hs, vw_b], tendcf_root=TENDCF_ROOT, site_root=site_root
+        )
+        with pytest.raises(PluginEnvError, match="belongs to a different site|site_root_sha256 mismatch"):
+            stage_plugin_env(
+                shared_explicit_env, config=cfg_ab, verified_wheels=[vw_a, vw_hs, vw_b], tendcf_root=TENDCF_ROOT, site_root=site_other
+            )
     finally:
         clear_plugin_cache()
+
+
+def test_codex_astra_r3_and_macroscope_round3_unit_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unit regressions for Codex R3 (#1, #2, #3, #5) and Macroscope round-3 (4729020869, 4729020873, 4729020875, 4729020923)."""
+    import platform
+    import types
+    import tendcf.plugin_env as pe
+    import tendcf.plugin_manifest as pm
+    import tendcf.plugins as pl
+
+    # 1. Codex R3 #1: Non-stdlib directories under sys.base_prefix (e.g. prefix/share/evil) MUST be rejected!
+    evil_prefix_dir = Path(sys.base_prefix).resolve(strict=False) / "share" / "evil-r3-test"
+    plugin_path, _, stdlib_dirs, _ = pl._build_isolated_paths(
+        [str(evil_prefix_dir), *sys.path], tmp_path, TENDCF_ROOT
+    )
+    assert str(evil_prefix_dir) not in plugin_path
+    assert str(evil_prefix_dir) not in stdlib_dirs
+    assert not pl._is_verified_origin_for_module(
+        evil_prefix_dir / "statistics.py",
+        module_name="statistics",
+        tendcf_root=TENDCF_ROOT,
+        snapshot_dir=tmp_path,
+        snap_pkgs=frozenset(),
+    )
+
+    # 2. Codex R3 #2: site_plugins_mutation_lock refuses a lock directory owned by a different UID!
+    orig_fstat = os.fstat
+    def _foreign_uid_fstat(fd: int) -> Any:
+        st = orig_fstat(fd)
+        return types.SimpleNamespace(st_mode=st.st_mode, st_uid=os.geteuid() + 1)
+    monkeypatch.setattr(pm.os, "fstat", _foreign_uid_fstat)
+    with pytest.raises(PluginManifestError, match="owned by uid"):
+        with pm.site_plugins_mutation_lock(tmp_path / "r3-lock-uid" / "plugins.toml"):
+            pass
+    monkeypatch.undo()
+
+    # 3. Codex R3 #3: Wheel tag triple compatibility matches packaging.tags.sys_tags()!
+    vi = sys.version_info
+    cur_cp = f"cp{vi.major}{vi.minor}"
+    assert not pe._is_wheel_tag_triple_compatible(cur_cp, cur_cp, "any")
+    assert not pe._is_wheel_tag_triple_compatible("cp312", "abi3", "any")
+    if sys.platform == "darwin":
+        mac_ver = platform.mac_ver()[0] or "15.0"
+        mac_maj = mac_ver.split(".")[0]
+        arch = platform.machine().lower()
+        assert not pe._is_wheel_tag_triple_compatible("cp3", "abi3", f"macosx_{mac_maj}_0_{arch}")
+        assert pe._is_wheel_tag_triple_compatible("cp311", "abi3", f"macosx_{mac_maj}_0_{arch}")
+    try:
+        import packaging.tags
+        sys_tag_set = {(t.interpreter, t.abi, t.platform) for t in packaging.tags.sys_tags()}
+        assert (cur_cp, cur_cp, "any") not in sys_tag_set
+        # Every tag in packaging.tags.sys_tags() on this interpreter MUST be accepted by our predicate!
+        for t_py, t_abi, t_plat in sys_tag_set:
+            assert pe._is_wheel_tag_triple_compatible(t_py, t_abi, t_plat), (t_py, t_abi, t_plat)
+    except ImportError:
+        pass
+
+    # 4. Codex R3 #5 + Macroscope 4729020873: Failure during TemporaryDirectory / chmod leaves sys.modules untouched!
+    host_mod = types.ModuleType("r3_host_untouched")
+    host_mod.__file__ = str(tmp_path / "r3_host_untouched.py")
+    sys.modules["r3_host_untouched"] = host_mod
+    saved_path_before = list(sys.path)
+    saved_meta_before = list(sys.meta_path)
+    try:
+        def _boom_td(*_a: Any, **_kw: Any) -> Any:
+            raise OSError("disk full")
+        monkeypatch.setattr(pl.tempfile, "TemporaryDirectory", _boom_td)
+        with pytest.raises(OSError, match="disk full"):
+            with pl.plugin_env_import_context(tmp_path, tendcf_root=TENDCF_ROOT):
+                pass
+        assert sys.modules.get("r3_host_untouched") is host_mod
+        assert sys.path == saved_path_before
+        assert sys.meta_path == saved_meta_before
+    finally:
+        monkeypatch.undo()
+        sys.modules.pop("r3_host_untouched", None)
+
+    # 5. Macroscope 4729020923: PEP 440 wildcard prefix honors pre/post/dev suffixes (`==1.1a1.*` != `1.1b1`)!
+    assert not pe._pep440_spec_matches("1.1b1", "==", "1.1a1.*", context="t")
+    assert pe._pep440_spec_matches("1.1b1", "!=", "1.1a1.*", context="t")
+    assert pe._pep440_spec_matches("1.1a1.post1", "==", "1.1a1.*", context="t")
+    assert pe._pep440_spec_matches("1.1a1", "==", "1.1a1.*", context="t")
+
+    # 6. Macroscope 4729020869: `tendcf import` with symlinked plugins/keyring returns exit 2 cleanly (no traceback)!
+    imp_site = tmp_path / "imp-sym-site"
+    (imp_site / "plugins").mkdir(parents=True)
+    outside_kr = tmp_path / "outside-kr"
+    outside_kr.mkdir()
+    (imp_site / "plugins" / "keyring").symlink_to(outside_kr)
+    (imp_site / "plugins.toml").write_text('schema_version = 1\n', encoding="utf-8")
+    r_imp = _run_cli(
+        [
+            "import",
+            "--importer", "ansible",
+            "--source", str(tmp_path),
+            "--output-dir", str(tmp_path / "out"),
+            "--site-dir", str(imp_site),
+        ],
+        env={**os.environ, "XDG_STATE_HOME": str(tmp_path / "imp-xdg")},
+    )
+    assert r_imp.returncode == 2
+    assert "Traceback" not in r_imp.stderr
+
+    # 7. Macroscope 4729020875: add-anchor rollback unlink executes while site_plugins_mutation_lock is STILL held!
+    lock_site = tmp_path / "r3-anchor-lock-site"
+    lock_site.mkdir()
+    orig_unlink = Path.unlink
+    lock_held_during_unlink: list[bool] = []
+    def _spy_unlink(self: Path, *a: Any, **kw: Any) -> None:
+        if self.name == "fakekey.asc":
+            lock_held_during_unlink.append(bool(pm._held_lock_keys()))
+        return orig_unlink(self, *a, **kw)
+    import tendcf.plugin_cli as pcli
+    fake_key = tmp_path / "in.asc"
+    fake_key.write_bytes(b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nfake\n-----END PGP PUBLIC KEY BLOCK-----\n")
+    monkeypatch.setattr(pcli, "inspect_openpgp_key_bytes", lambda *_a, **_kw: {"fingerprint": "F" * 40, "uids": ["t"]})
+    monkeypatch.setattr(pcli, "write_site_plugins_config", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("write boom")))
+    monkeypatch.setattr(Path, "unlink", _spy_unlink)
+    rc_add_a = cli.main(
+        [
+            "plugin", "trust", "add-anchor",
+            "--site-dir", str(lock_site),
+            "--key", str(fake_key),
+            "--label", "t",
+            "--filename", "fakekey.asc",
+        ]
+    )
+    monkeypatch.undo()
+    assert rc_add_a == 1
+    assert lock_held_during_unlink == [True]
+    assert not (lock_site / "plugins" / "keyring" / "fakekey.asc").exists()

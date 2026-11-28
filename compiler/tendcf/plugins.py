@@ -510,15 +510,34 @@ def _allowed_tendcf_compiler_roots(tendcf_root: Path | None) -> tuple[Path, ...]
 
 
 def _allowed_stdlib_roots() -> tuple[Path, ...]:
-    """Return canonical Python stdlib/platstdlib roots (strictly excluding site-packages)."""
+    """Return canonical Python stdlib, platstdlib, lib-dynload, and stdlib zip archive locations ONLY (R3 #1).
+
+    Never admits arbitrary descendants of `sys.base_prefix` (such as `prefix/share` or tool dirs)
+    and strictly excludes all `site-packages` / `dist-packages` directories.
+    """
     site_roots = _verified_interpreter_site_roots()
-    roots: list[Path] = [Path(os.__file__).resolve().parent]
+    candidates: list[Path] = [Path(os.__file__).resolve().parent]
     for key in ("stdlib", "platstdlib"):
         val = sysconfig.get_path(key)
         if val:
             rp = Path(val).resolve(strict=False)
-            if not _is_any_site_packages_path(rp, site_roots) and rp not in roots:
-                roots.append(rp)
+            candidates.append(rp)
+            candidates.append(rp / "lib-dynload")
+    destshared = sysconfig.get_config_var("DESTSHARED")
+    if isinstance(destshared, str) and destshared:
+        candidates.append(Path(destshared).resolve(strict=False))
+    # Standard Python stdlib zip archive (e.g. `<lib>/python314.zip`), strictly when present directly beside stdlib.
+    vi = sys.version_info
+    stdlib_val = sysconfig.get_path("stdlib")
+    if stdlib_val:
+        zip_cand = Path(stdlib_val).resolve(strict=False).parent / f"python{vi.major}{vi.minor}.zip"
+        if zip_cand.is_file():
+            candidates.append(zip_cand)
+
+    roots: list[Path] = []
+    for rp in candidates:
+        if not _is_any_site_packages_path(rp, site_roots) and rp not in roots:
+            roots.append(rp)
     return tuple(roots)
 
 
@@ -530,7 +549,7 @@ def _is_verified_origin_for_module(
     snapshot_dir: Path,
     snap_pkgs: frozenset[str],
 ) -> bool:
-    """Strict origin-binding predicate per module top-level package (R2 A)."""
+    """Strict origin-binding predicate per module top-level package (R2 A, R3 #1)."""
     top = module_name.split(".", 1)[0] if module_name else ""
     site_roots = _verified_interpreter_site_roots()
 
@@ -546,14 +565,11 @@ def _is_verified_origin_for_module(
     if top in ALLOWED_BASE_COMPILER_TOP_PKGS:
         return any(mod_file == sr or mod_file.is_relative_to(sr) for sr in site_roots)
 
-    # 4. Python stdlib MUST come strictly from stdlib/base_prefix (never any site-packages).
+    # 4. Python stdlib MUST come strictly from verified stdlib/platstdlib/lib-dynload/stdlib-zip roots (never arbitrary base_prefix dirs!).
     if top in sys.stdlib_module_names or top in sys.builtin_module_names:
         if _is_any_site_packages_path(mod_file, site_roots):
             return False
-        if any(mod_file == r or mod_file.is_relative_to(r) for r in _allowed_stdlib_roots()):
-            return True
-        base_pref = Path(sys.base_prefix).resolve(strict=False)
-        return mod_file.is_relative_to(base_pref)
+        return any(mod_file == r or mod_file.is_relative_to(r) for r in _allowed_stdlib_roots())
 
     return False
 
@@ -579,36 +595,24 @@ def _build_isolated_paths(
     snapshot_dir: Path,
     tendcf_root: Path | None,
 ) -> tuple[list[str], list[str], list[str], list[str]]:
-    """Build strict `(plugin_sys_path, tendcf_dirs, stdlib_dirs, verified_base_site_dirs)` (R2 A).
+    """Build strict `(plugin_sys_path, tendcf_dirs, stdlib_dirs, verified_base_site_dirs)` (R2 A, R3 #1).
 
-    Strips CWD, ambient `PYTHONPATH`, and EVERY external `site-packages` directory.
+    Derives stdlib locations strictly from `_allowed_stdlib_roots()` — NEVER inherits arbitrary
+    directories from `saved_path` or `sys.base_prefix` (such as `prefix/share` or `PYTHONPATH`).
     """
+    del saved_path  # Never inherit ambient host sys.path entries!
     verified_site_roots = _verified_interpreter_site_roots()
     tendcf_roots = _allowed_tendcf_compiler_roots(tendcf_root)
     stdlib_roots = _allowed_stdlib_roots()
-    base_pref = Path(sys.base_prefix).resolve(strict=False)
 
     tendcf_dirs = [str(r) for r in tendcf_roots]
     verified_base_site_dirs = [str(r) for r in verified_site_roots if r.is_dir()]
 
     stdlib_dirs: list[str] = []
     seen_stdlib: set[str] = set()
-    for entry in saved_path:
-        if not entry or entry == ".":
-            continue
-        try:
-            rp = Path(entry).resolve(strict=False)
-        except OSError:
-            continue
-        if _is_any_site_packages_path(rp, verified_site_roots):
-            continue
-        if any(rp == sr or rp.is_relative_to(sr) for sr in stdlib_roots) or rp.is_relative_to(base_pref):
-            if entry not in seen_stdlib:
-                seen_stdlib.add(entry)
-                stdlib_dirs.append(entry)
     for sr in stdlib_roots:
         s = str(sr)
-        if s not in seen_stdlib and sr.is_dir():
+        if s not in seen_stdlib and (sr.is_dir() or sr.is_file()):
             seen_stdlib.add(s)
             stdlib_dirs.append(s)
 
@@ -621,7 +625,7 @@ def _build_isolated_paths(
 
 
 class _IsolatedOriginFinder:
-    """Authoritative `sys.meta_path` finder binding each allowed top-level package strictly to its verified origin (R2 A)."""
+    """Authoritative `sys.meta_path` finder binding each allowed top-level package strictly to its verified origin (R2 A, R3 #1)."""
 
     def __init__(
         self,
@@ -646,10 +650,7 @@ class _IsolatedOriginFinder:
         if top in ALLOWED_BASE_COMPILER_TOP_PKGS:
             return self._base_site_dirs, tuple(Path(d).resolve(strict=False) for d in self._base_site_dirs)
         if top in sys.stdlib_module_names or top in sys.builtin_module_names:
-            return self._stdlib_dirs, (
-                *tuple(Path(d).resolve(strict=False) for d in self._stdlib_dirs),
-                Path(sys.base_prefix).resolve(strict=False),
-            )
+            return self._stdlib_dirs, tuple(Path(d).resolve(strict=False) for d in self._stdlib_dirs)
         raise ModuleNotFoundError(
             f"import of {top!r} blocked by tendcf isolated plugin import policy "
             "(not in selected plugin's signed wheel closure, stdlib, or verified base compiler deps)",
@@ -700,17 +701,10 @@ def plugin_env_import_context(
     allowed_snapshot_pkgs: frozenset[str] | None = None,
     snapshot: _OOTRuntimeSnapshot | None = None,
 ) -> Iterator[None]:
-    """Scope `sys.path`, `sys.meta_path`, `sys.modules`, `sys.dont_write_bytecode`, and private `sys.pycache_prefix` (R2 A, B, F).
+    """Scope `sys.path`, `sys.meta_path`, `sys.modules`, `sys.dont_write_bytecode`, and private `sys.pycache_prefix` (R2 A/B/F, R3 #1/#5).
 
-    Enforces:
-    - `sys.path` excludes CWD, ambient `PYTHONPATH`, and ALL `site-packages`/`purelib`/`platlib`.
-    - `sys.meta_path` is replaced with `[BuiltinImporter, FrozenImporter, _IsolatedOriginFinder]`
-      so every allowed top-level package resolves STRICTLY from its verified origin (no ambient
-      site-packages or third-party meta_path hooks).
-    - Cached host `sys.modules` entries that are outside the verified origin set (or shadowed by
-      the selected plugin's own signed closure) are saved and removed before entry, the plugin's
-      private module cache is mounted while inside, and upon exit ALL plugin modules are unmounted
-      and EVERY displaced host module is unconditionally restored!
+    Allocates fallible resources (`TemporaryDirectory` + `chmod`) BEFORE mutating any global
+    import state, and wraps the very first mutation inside an exception-safe restoration guard.
     """
     saved_path = list(sys.path)
     saved_meta_path = list(sys.meta_path)
@@ -726,45 +720,6 @@ def plugin_env_import_context(
     plugin_sys_path, tendcf_dirs, stdlib_dirs, verified_base_site_dirs = _build_isolated_paths(
         saved_path, resolved_target, tendcf_root
     )
-
-    # Save & displace ANY host module that is either (a) shadowed by `snap_pkgs`, (b) outside
-    # stdlib/base-compiler-deps, or (c) an allowlisted name whose cached `__file__` is from an
-    # unverified origin (R2 A, F).
-    saved_host_modules: dict[str, Any] = {}
-    for m_name, m_obj in list(sys.modules.items()):
-        top = m_name.split(".", 1)[0]
-        if top in snap_pkgs:
-            if not _module_is_under_dir(m_obj, resolved_target):
-                saved_host_modules[m_name] = sys.modules.pop(m_name)
-            continue
-        if top in sys.builtin_module_names:
-            continue
-        mod_file = getattr(m_obj, "__file__", None)
-        if top in sys.stdlib_module_names or top in ALLOWED_BASE_COMPILER_TOP_PKGS:
-            if isinstance(mod_file, str):
-                rp = Path(mod_file).resolve(strict=False)
-                if _is_verified_origin_for_module(
-                    rp,
-                    module_name=m_name,
-                    tendcf_root=tendcf_root,
-                    snapshot_dir=resolved_target,
-                    snap_pkgs=snap_pkgs,
-                ):
-                    continue
-                saved_host_modules[m_name] = sys.modules.pop(m_name)
-                continue
-            # Built-in / frozen / namespace stdlib module without __file__.
-            if top in sys.stdlib_module_names:
-                continue
-            saved_host_modules[m_name] = sys.modules.pop(m_name)
-            continue
-        saved_host_modules[m_name] = sys.modules.pop(m_name)
-
-    # Mount this snapshot's private module bindings into sys.modules for the active call.
-    if snapshot is not None:
-        for pm_name, pm_obj in snapshot.private_modules.items():
-            sys.modules[pm_name] = pm_obj
-
     origin_finder = _IsolatedOriginFinder(
         snapshot_dir=resolved_target,
         snap_pkgs=snap_pkgs,
@@ -773,18 +728,56 @@ def plugin_env_import_context(
         verified_base_site_dirs=verified_base_site_dirs,
     )
 
+    # R3 #5 / 4729020873: Allocate TemporaryDirectory and chmod BEFORE mutating global sys.modules/sys.path!
     with tempfile.TemporaryDirectory(prefix="tendcf-pycache.") as pycache_td:
         os.chmod(pycache_td, 0o700)
-        sys.dont_write_bytecode = True
-        sys.pycache_prefix = pycache_td
-        sys.path[:] = plugin_sys_path
-        sys.meta_path[:] = [
-            importlib.machinery.BuiltinImporter,
-            importlib.machinery.FrozenImporter,
-            origin_finder,
-        ]
-        importlib.invalidate_caches()
+        saved_host_modules: dict[str, Any] = {}
         try:
+            # Save & displace ANY host module that is either (a) shadowed by `snap_pkgs`, (b) outside
+            # stdlib/base-compiler-deps, or (c) an allowlisted name whose cached `__file__` is from an
+            # unverified origin (R2 A, F).
+            for m_name, m_obj in list(sys.modules.items()):
+                top = m_name.split(".", 1)[0]
+                if top in snap_pkgs:
+                    if not _module_is_under_dir(m_obj, resolved_target):
+                        saved_host_modules[m_name] = sys.modules.pop(m_name)
+                    continue
+                if top in sys.builtin_module_names:
+                    continue
+                mod_file = getattr(m_obj, "__file__", None)
+                if top in sys.stdlib_module_names or top in ALLOWED_BASE_COMPILER_TOP_PKGS:
+                    if isinstance(mod_file, str):
+                        rp = Path(mod_file).resolve(strict=False)
+                        if _is_verified_origin_for_module(
+                            rp,
+                            module_name=m_name,
+                            tendcf_root=tendcf_root,
+                            snapshot_dir=resolved_target,
+                            snap_pkgs=snap_pkgs,
+                        ):
+                            continue
+                        saved_host_modules[m_name] = sys.modules.pop(m_name)
+                        continue
+                    if top in sys.stdlib_module_names:
+                        continue
+                    saved_host_modules[m_name] = sys.modules.pop(m_name)
+                    continue
+                saved_host_modules[m_name] = sys.modules.pop(m_name)
+
+            # Mount this snapshot's private module bindings into sys.modules for the active call.
+            if snapshot is not None:
+                for pm_name, pm_obj in snapshot.private_modules.items():
+                    sys.modules[pm_name] = pm_obj
+
+            sys.dont_write_bytecode = True
+            sys.pycache_prefix = pycache_td
+            sys.path[:] = plugin_sys_path
+            sys.meta_path[:] = [
+                importlib.machinery.BuiltinImporter,
+                importlib.machinery.FrozenImporter,
+                origin_finder,
+            ]
+            importlib.invalidate_caches()
             yield
         finally:
             # Harvest and unmount ALL plugin-closure modules from global sys.modules (R2 F, 4728881849).
@@ -826,13 +819,15 @@ def _module_is_under_dir(mod: Any, target_dir: Path) -> bool:
 
 
 def _evict_oot_env_modules(resolved_dir: Path, tracked_names: set[str] | None = None) -> None:
-    """Evict all cached `sys.modules` entries belonging to `resolved_dir` (plugin AND dependency modules)."""
-    to_evict: set[str] = set(tracked_names or ())
+    """Evict cached `sys.modules` entries ONLY when their current bound object belongs to `resolved_dir` (R3 #4, 4729020871)."""
+    to_check: set[str] = set(tracked_names or ())
     for m_name, m_obj in list(sys.modules.items()):
         if _module_is_under_dir(m_obj, resolved_dir):
-            to_evict.add(m_name)
-    for m_name in to_evict:
-        sys.modules.pop(m_name, None)
+            to_check.add(m_name)
+    for m_name in to_check:
+        mod = sys.modules.get(m_name)
+        if mod is not None and _module_is_under_dir(mod, resolved_dir):
+            sys.modules.pop(m_name, None)
 
 
 def load_out_of_tree_plugin(
@@ -962,6 +957,7 @@ def load_out_of_tree_plugin(
         if other_key != snap_key:
             _evict_oot_env_modules(other_snap.snapshot_dir, other_snap.loaded_modules)
             other_snap.private_modules.clear()
+            other_snap.loaded_modules.clear()
             shutil.rmtree(other_snap.snapshot_dir, ignore_errors=True)
             _ACTIVE_OOT_SNAPSHOTS.pop(other_key, None)
 
@@ -970,6 +966,7 @@ def load_out_of_tree_plugin(
         if snap is not None:
             _evict_oot_env_modules(snap.snapshot_dir, snap.loaded_modules)
             snap.private_modules.clear()
+            snap.loaded_modules.clear()
             shutil.rmtree(snap.snapshot_dir, ignore_errors=True)
             _ACTIVE_OOT_SNAPSHOTS.pop(snap_key, None)
         snap_dir = Path(tempfile.mkdtemp(prefix="tendcf-plugin-snap.")).resolve(strict=True)

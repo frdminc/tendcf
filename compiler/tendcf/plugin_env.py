@@ -56,6 +56,7 @@ from .plugin_manifest import (
     parse_wheel_filename_parts,
     parse_wheel_filename_tags,
     read_regular_file_bytes,
+    site_plugins_mutation_lock,
     validate_wheel_filename,
 )
 from .plugins import RESERVED_PLUGIN_NAMES
@@ -307,20 +308,28 @@ def _strip_local_key(cmp_key: tuple[Any, ...]) -> tuple[Any, ...]:
 
 
 def _pep440_match_prefix(cand: str, prefix_spec: str, *, context: str) -> bool:
-    """Match PEP 440 `== X.Y.*` wildcard prefix using zero-padded release segments."""
+    """Match PEP 440 `== X.Y.*` wildcard prefix using zero-padded release segments and optional pre/post/dev suffix (4729020923)."""
     prefix_body = prefix_spec[:-2].strip()
     if not prefix_body:
         raise PluginEnvError(f"{context}: invalid PEP 440 wildcard specifier {prefix_spec!r}")
-    # Wildcard prefix may be `[N!]X(.Y)*` (optionally with pre/post/dev if standard, usually numeric release).
-    p_epoch, p_raw_rel, _, p_has_local = _parse_pep440(prefix_body, context=context)
+    p_epoch, p_raw_rel, p_key, p_has_local = _parse_pep440(prefix_body, context=context)
     if p_has_local:
         raise PluginEnvError(f"{context}: wildcard specifier {prefix_spec!r} may not contain local version")
-    c_epoch, c_raw_rel, _, _ = _parse_pep440(cand, context=context)
+    c_epoch, c_raw_rel, c_key, _ = _parse_pep440(cand, context=context)
     if c_epoch != p_epoch:
         return False
     pad_len = len(p_raw_rel)
     c_padded = c_raw_rel + (0,) * max(0, pad_len - len(c_raw_rel))
-    return c_padded[:pad_len] == p_raw_rel
+    if c_padded[:pad_len] != p_raw_rel:
+        return False
+    # If the wildcard prefix specifies a pre-release, post-release, or dev-release component, it must match!
+    if p_key[2][0] == 1 and c_key[2] != p_key[2]:
+        return False
+    if p_key[3][0] == 1 and c_key[3] != p_key[3]:
+        return False
+    if p_key[4][0] == 0 and c_key[4] != p_key[4]:
+        return False
+    return True
 
 
 def _pep440_spec_matches(candidate: str, op: str, spec_ver: str, *, context: str) -> bool:
@@ -951,13 +960,23 @@ def _is_platform_tag_compatible(plat_tag: str) -> bool:
             return False
         tag_maj, tag_min, tag_arch = int(m.group(1)), int(m.group(2)), m.group(3)
         mac_ver_str = platform.mac_ver()[0]
+        host_maj = 0
+        host_min = 0
         if mac_ver_str:
             parts = [int(x) for x in mac_ver_str.split(".") if x.isdigit()]
             host_maj = parts[0] if len(parts) >= 1 else 0
             host_min = parts[1] if len(parts) >= 2 else 0
             if (tag_maj, tag_min) > (host_maj, host_min):
                 return False
+        if tag_maj < 10:
+            return False
+        if tag_maj >= 11 and tag_min != 0:
+            return False
+        if tag_maj == 10 and not (4 <= tag_min <= 16):
+            return False
         if machine == "arm64":
+            if tag_maj == 10:
+                return tag_arch == "universal2"
             return tag_arch in ("arm64", "universal2")
         if machine in ("x86_64", "amd64"):
             return tag_arch in ("x86_64", "universal2")
@@ -996,7 +1015,7 @@ def _is_platform_tag_compatible(plat_tag: str) -> bool:
 
 
 def _is_python_abi_tag_compatible(py_tag: str, abi_tag: str) -> bool:
-    """Return True if PEP 425 `(py_tag, abi_tag)` matches the running Python interpreter (exact PEP 425 / packaging.tags rules, R2 E)."""
+    """Return True if PEP 425 `(py_tag, abi_tag)` matches the running Python interpreter (exact PEP 425 / packaging.tags rules, R2 E, R3 #3)."""
     vi = sys.version_info
     pt = py_tag.lower()
     at = abi_tag.lower()
@@ -1005,14 +1024,13 @@ def _is_python_abi_tag_compatible(py_tag: str, abi_tag: str) -> bool:
     is_freethreaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     cur_cp_abi = f"cp{vi.major}{vi.minor}{'t' if is_freethreaded else ''}"
 
-    # 1. Pure-Python generic `py*` tags (always require `none` ABI).
+    # 1. Generic `none` ABI tags (`py3`, `py30..py3<minor>`, exact `cp3<minor>`).
     if at == "none":
         if pt == f"py{vi.major}":
             return True
         m_py = re.match(r"^py(\d)(\d+)\Z", pt)
         if m_py:
             return int(m_py.group(1)) == vi.major and int(m_py.group(2)) <= vi.minor
-        # CPython `cpXY-none-*` is ONLY valid for the EXACT current Python major.minor (not older cp312-none-any!).
         if is_cpython and pt == f"cp{vi.major}{vi.minor}":
             return True
         return False
@@ -1020,12 +1038,10 @@ def _is_python_abi_tag_compatible(py_tag: str, abi_tag: str) -> bool:
     if not is_cpython:
         return False
 
-    # 2. CPython `abi3` tags (non-freethreaded CPython 3.x: `cp3` or `cp3<k>` with 2 <= k <= minor).
+    # 2. CPython `abi3` tags (non-freethreaded CPython 3.x: strictly `cp3<k>` with 2 <= k <= minor; NEVER bare `cp3`!).
     if at == "abi3":
         if vi.major != 3 or is_freethreaded:
             return False
-        if pt == "cp3":
-            return True
         m_cp = re.match(r"^cp(\d)(\d+)\Z", pt)
         if m_cp:
             return int(m_cp.group(1)) == 3 and 2 <= int(m_cp.group(2)) <= vi.minor
@@ -1036,6 +1052,22 @@ def _is_python_abi_tag_compatible(py_tag: str, abi_tag: str) -> bool:
         return pt == f"cp{vi.major}{vi.minor}"
 
     return False
+
+
+def _is_wheel_tag_triple_compatible(py_tag: str, abi_tag: str, plat_tag: str) -> bool:
+    """Validate a complete PEP 425 `(py_tag, abi_tag, plat_tag)` triple against `packaging.tags.sys_tags()` rules (R3 #3)."""
+    pt = py_tag.lower()
+    at = abi_tag.lower()
+    pl = plat_tag.lower()
+
+    if not _is_python_abi_tag_compatible(pt, at) or not _is_platform_tag_compatible(pl):
+        return False
+
+    if pl == "any":
+        # Platform-independent `-any` wheels MUST use `none` ABI (NEVER `cpXY-cpXY-any` or `cpXY-abi3-any`!).
+        return at == "none"
+
+    return True
 
 
 def _check_requires_python(requires_python: str | None, *, wheel_name: str) -> None:
@@ -1099,7 +1131,7 @@ def _check_wheel_compatibility(
     compatible = [
         tri
         for tri in sorted(fn_triples)
-        if _is_python_abi_tag_compatible(tri[0], tri[1]) and _is_platform_tag_compatible(tri[2])
+        if _is_wheel_tag_triple_compatible(tri[0], tri[1], tri[2])
     ]
     if not compatible:
         vi = sys.version_info
@@ -1414,6 +1446,12 @@ def _collect_expected_pins_checked(
     return out
 
 
+def _site_root_binding_sha256(site_root: Path | None) -> str | None:
+    if site_root is None:
+        return None
+    return hashlib.sha256(str(site_root.resolve(strict=False)).encode("utf-8")).hexdigest()
+
+
 @contextlib.contextmanager
 def staged_plugin_env_transaction(
     plugin_env: Path,
@@ -1425,183 +1463,206 @@ def staged_plugin_env_transaction(
     wheel_cache_dir: Path | None = None,
     wheel_search_dirs: list[Path] | None = None,
 ) -> Iterator[Path]:
-    """Two-phase transactional staging with automatic rollback on caller failure (R2 G).
+    """Two-phase transactional staging with automatic rollback on caller failure (R2 G, R3 #6).
 
-    Stages and verifies the new env, swaps it live while retaining `backup_dir`, yields `resolved_env`
-    so the caller can atomically publish `plugins.toml`, and restores `backup_dir` automatically if
-    publishing `plugins.toml` fails!
+    Holds an exclusive mutation lock on canonical `resolved_env` through publication and rollback,
+    enforces single-site ownership via `site_root_sha256` in the receipt (refusing cross-site reuse
+    of an explicit `--plugin-env`), swaps the verified stage live while retaining `backup_dir`,
+    yields `resolved_env` so the caller can atomically publish `plugins.toml`, and restores
+    `backup_dir` automatically if publishing `plugins.toml` fails!
     """
     resolved_env = assert_isolated_plugin_env_path(
         plugin_env, tendcf_root=tendcf_root, site_root=site_root
     )
-    _assert_safe_to_replace_env_dir(resolved_env)
-    resolved_env.parent.mkdir(parents=True, exist_ok=True)
-    if resolved_env.parent.is_symlink():
-        raise PluginEnvError(f"plugin environment parent must not be a symlink: {resolved_env.parent}")
-
-    by_fn_sha: dict[tuple[str, str], VerifiedWheel] = {
-        (w.filename, w.sha256): w for w in verified_wheels
-    }
-
-    existing_env_cache = resolved_env / VERIFIED_WHEELS_DIR
-    specs = _collect_expected_pins_checked(config)
-
-    all_needed: list[VerifiedWheel] = []
-    for dist, version, filename, sha256, is_plugin, ep_group, plugin_name, ep_val in specs:
-        if (filename, sha256) in by_fn_sha:
-            all_needed.append(by_fn_sha[(filename, sha256)])
-            continue
-
-        found: VerifiedWheel | None = None
-        candidates: list[tuple[Path, bool]] = []
-        if existing_env_cache.is_dir() and not existing_env_cache.is_symlink():
-            candidates.append((existing_env_cache / _cached_wheel_filename(sha256, filename), True))
-            candidates.append((existing_env_cache / filename, False))
-        if wheel_cache_dir is not None and wheel_cache_dir.is_dir() and not wheel_cache_dir.is_symlink():
-            candidates.append((wheel_cache_dir / f"{sha256}.whl", True))
-        for sdir in wheel_search_dirs or []:
-            if sdir.is_dir() and not sdir.is_symlink():
-                candidates.append((sdir / filename, False))
-
-        last_err: Exception | None = None
-        for cand_path, allow_arb in candidates:
-            if not cand_path.exists() and not cand_path.is_symlink():
-                continue
-            try:
-                found = verify_wheel_artifact(
-                    cand_path,
-                    expected_filename=filename,
-                    expected_sha256=sha256,
-                    expected_distribution=dist,
-                    expected_version=version,
-                    is_plugin_wheel=is_plugin,
-                    expected_entry_point_group=ep_group,
-                    expected_plugin_name=plugin_name,
-                    expected_entry_point=ep_val,
-                    allow_arbitrary_basename=allow_arb,
-                )
-                break
-            except PluginEnvError as exc:
-                last_err = exc
-                continue
-
-        if found is None:
-            if last_err is not None:
-                raise PluginEnvError(
-                    f"no valid verified wheel found for {filename!r} (sha256={sha256[:12]}): {last_err}"
-                ) from last_err
-            raise PluginEnvError(
-                f"missing verified wheel {filename!r} (sha256={sha256[:12]}) for {dist}=={version}; "
-                "supply --wheel-dir or re-stage from a populated wheel cache"
-            )
-        all_needed.append(found)
-
-    if wheel_cache_dir is not None:
-        if wheel_cache_dir.is_symlink():
-            raise PluginEnvError(f"wheel cache directory must not be a symlink: {wheel_cache_dir}")
-        wheel_cache_dir.mkdir(parents=True, exist_ok=True)
-        for whl in all_needed:
-            dest_cache = wheel_cache_dir / f"{whl.sha256}.whl"
-            if dest_cache.is_symlink():
-                raise PluginEnvError(f"wheel cache entry must not be a symlink: {dest_cache}")
-            need_write = True
-            if dest_cache.exists():
+    site_sha = _site_root_binding_sha256(site_root)
+    with site_plugins_mutation_lock(resolved_env):
+        _assert_safe_to_replace_env_dir(resolved_env)
+        if site_sha is not None and resolved_env.is_dir():
+            existing_receipt_path = resolved_env / RECEIPT_FILENAME
+            if existing_receipt_path.is_file() and not existing_receipt_path.is_symlink():
                 try:
-                    existing_bytes = read_regular_file_bytes(
-                        dest_cache, max_bytes=MAX_WHEEL_BYTES, label=f"cached wheel {dest_cache.name}"
+                    existing_receipt = json.loads(
+                        read_regular_file_bytes(
+                            existing_receipt_path, max_bytes=MAX_WHEEL_BYTES, label="existing plugin env receipt"
+                        ).decode("utf-8")
                     )
-                    if hashlib.sha256(existing_bytes).hexdigest() == whl.sha256:
-                        need_write = False
-                except PluginManifestError:
-                    need_write = True
-            if need_write:
-                fd, tmp_c = tempfile.mkstemp(prefix=".whl.", suffix=".tmp", dir=str(wheel_cache_dir))
-                try:
-                    with os.fdopen(fd, "wb") as fh:
-                        fh.write(whl.raw_bytes)
-                        fh.flush()
-                    os.chmod(tmp_c, 0o600)
-                    os.replace(tmp_c, dest_cache)
-                except BaseException:
-                    Path(tmp_c).unlink(missing_ok=True)
-                    raise
+                except (PluginManifestError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise PluginEnvError(f"cannot inspect existing plugin env receipt {existing_receipt_path}: {exc}") from exc
+                existing_site_sha = existing_receipt.get("site_root_sha256") if isinstance(existing_receipt, dict) else None
+                if isinstance(existing_site_sha, str) and existing_site_sha != site_sha:
+                    raise PluginEnvError(
+                        f"plugin environment {resolved_env} belongs to a different site (site_root_sha256 mismatch); "
+                        "refusing cross-site reuse of an explicit --plugin-env"
+                    )
+        resolved_env.parent.mkdir(parents=True, exist_ok=True)
+        if resolved_env.parent.is_symlink():
+            raise PluginEnvError(f"plugin environment parent must not be a symlink: {resolved_env.parent}")
 
-    stage_dir = Path(tempfile.mkdtemp(prefix=".plugin-env-stage.", dir=str(resolved_env.parent)))
-    os.chmod(stage_dir, 0o700)
-    backup_dir: Path | None = None
-    promoted = False
-    try:
-        stage_wheels_cache = stage_dir / VERIFIED_WHEELS_DIR
-        stage_wheels_cache.mkdir(mode=0o700)
-        seen_dist_infos: set[str] = set()
-        receipt_wheels: list[dict[str, Any]] = []
-        for whl in all_needed:
-            if whl.dist_info_dir in seen_dist_infos:
+        by_fn_sha: dict[tuple[str, str], VerifiedWheel] = {
+            (w.filename, w.sha256): w for w in verified_wheels
+        }
+
+        existing_env_cache = resolved_env / VERIFIED_WHEELS_DIR
+        specs = _collect_expected_pins_checked(config)
+
+        all_needed: list[VerifiedWheel] = []
+        for dist, version, filename, sha256, is_plugin, ep_group, plugin_name, ep_val in specs:
+            if (filename, sha256) in by_fn_sha:
+                all_needed.append(by_fn_sha[(filename, sha256)])
+                continue
+
+            found: VerifiedWheel | None = None
+            candidates: list[tuple[Path, bool]] = []
+            if existing_env_cache.is_dir() and not existing_env_cache.is_symlink():
+                candidates.append((existing_env_cache / _cached_wheel_filename(sha256, filename), True))
+                candidates.append((existing_env_cache / filename, False))
+            if wheel_cache_dir is not None and wheel_cache_dir.is_dir() and not wheel_cache_dir.is_symlink():
+                candidates.append((wheel_cache_dir / f"{sha256}.whl", True))
+            for sdir in wheel_search_dirs or []:
+                if sdir.is_dir() and not sdir.is_symlink():
+                    candidates.append((sdir / filename, False))
+
+            last_err: Exception | None = None
+            for cand_path, allow_arb in candidates:
+                if not cand_path.exists() and not cand_path.is_symlink():
+                    continue
+                try:
+                    found = verify_wheel_artifact(
+                        cand_path,
+                        expected_filename=filename,
+                        expected_sha256=sha256,
+                        expected_distribution=dist,
+                        expected_version=version,
+                        is_plugin_wheel=is_plugin,
+                        expected_entry_point_group=ep_group,
+                        expected_plugin_name=plugin_name,
+                        expected_entry_point=ep_val,
+                        allow_arbitrary_basename=allow_arb,
+                    )
+                    break
+                except PluginEnvError as exc:
+                    last_err = exc
+                    continue
+
+            if found is None:
+                if last_err is not None:
+                    raise PluginEnvError(
+                        f"no valid verified wheel found for {filename!r} (sha256={sha256[:12]}): {last_err}"
+                    ) from last_err
                 raise PluginEnvError(
-                    f"duplicate dist-info directory {whl.dist_info_dir!r} while staging plugin environment"
+                    f"missing verified wheel {filename!r} (sha256={sha256[:12]}) for {dist}=={version}; "
+                    "supply --wheel-dir or re-stage from a populated wheel cache"
                 )
-            seen_dist_infos.add(whl.dist_info_dir)
-            _extract_verified_wheel_bytes(whl, stage_dir)
-            (stage_wheels_cache / _cached_wheel_filename(whl.sha256, whl.filename)).write_bytes(whl.raw_bytes)
-            receipt_wheels.append(
-                {
-                    "filename": whl.filename,
-                    "distribution": whl.distribution,
-                    "normalized_distribution": whl.normalized_distribution,
-                    "version": whl.version,
-                    "sha256": whl.sha256,
-                    "dist_info_dir": whl.dist_info_dir,
-                }
+            all_needed.append(found)
+
+        if wheel_cache_dir is not None:
+            if wheel_cache_dir.is_symlink():
+                raise PluginEnvError(f"wheel cache directory must not be a symlink: {wheel_cache_dir}")
+            wheel_cache_dir.mkdir(parents=True, exist_ok=True)
+            for whl in all_needed:
+                dest_cache = wheel_cache_dir / f"{whl.sha256}.whl"
+                if dest_cache.is_symlink():
+                    raise PluginEnvError(f"wheel cache entry must not be a symlink: {dest_cache}")
+                need_write = True
+                if dest_cache.exists():
+                    try:
+                        existing_bytes = read_regular_file_bytes(
+                            dest_cache, max_bytes=MAX_WHEEL_BYTES, label=f"cached wheel {dest_cache.name}"
+                        )
+                        if hashlib.sha256(existing_bytes).hexdigest() == whl.sha256:
+                            need_write = False
+                    except PluginManifestError:
+                        need_write = True
+                if need_write:
+                    fd, tmp_c = tempfile.mkstemp(prefix=".whl.", suffix=".tmp", dir=str(wheel_cache_dir))
+                    try:
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(whl.raw_bytes)
+                            fh.flush()
+                        os.chmod(tmp_c, 0o600)
+                        os.replace(tmp_c, dest_cache)
+                    except BaseException:
+                        Path(tmp_c).unlink(missing_ok=True)
+                        raise
+
+        stage_dir = Path(tempfile.mkdtemp(prefix=".plugin-env-stage.", dir=str(resolved_env.parent)))
+        os.chmod(stage_dir, 0o700)
+        backup_dir: Path | None = None
+        promoted = False
+        try:
+            stage_wheels_cache = stage_dir / VERIFIED_WHEELS_DIR
+            stage_wheels_cache.mkdir(mode=0o700)
+            seen_dist_infos: set[str] = set()
+            receipt_wheels: list[dict[str, Any]] = []
+            for whl in all_needed:
+                if whl.dist_info_dir in seen_dist_infos:
+                    raise PluginEnvError(
+                        f"duplicate dist-info directory {whl.dist_info_dir!r} while staging plugin environment"
+                    )
+                seen_dist_infos.add(whl.dist_info_dir)
+                _extract_verified_wheel_bytes(whl, stage_dir)
+                (stage_wheels_cache / _cached_wheel_filename(whl.sha256, whl.filename)).write_bytes(whl.raw_bytes)
+                receipt_wheels.append(
+                    {
+                        "filename": whl.filename,
+                        "distribution": whl.distribution,
+                        "normalized_distribution": whl.normalized_distribution,
+                        "version": whl.version,
+                        "sha256": whl.sha256,
+                        "dist_info_dir": whl.dist_info_dir,
+                    }
+                )
+
+            receipt: dict[str, Any] = {
+                "schema_version": RECEIPT_SCHEMA_VERSION,
+                "plugin_set_digest": config.plugin_set_digest(site_root=site_root),
+                "wheels": sorted(receipt_wheels, key=lambda w: (w["normalized_distribution"], w["version"])),
+            }
+            if site_sha is not None:
+                receipt["site_root_sha256"] = site_sha
+            (stage_dir / RECEIPT_FILENAME).write_text(
+                json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
 
-        receipt = {
-            "schema_version": RECEIPT_SCHEMA_VERSION,
-            "plugin_set_digest": config.plugin_set_digest(site_root=site_root),
-            "wheels": sorted(receipt_wheels, key=lambda w: (w["normalized_distribution"], w["version"])),
-        }
-        (stage_dir / RECEIPT_FILENAME).write_text(
-            json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
+            # M3 + 4728881816: Re-validate every pinned plugin's entry points and closure on this host BEFORE promoting!
+            _validate_config_closures(config, {(w.filename, w.sha256): w for w in all_needed})
 
-        # M3 + 4728881816: Re-validate every pinned plugin's entry points and closure on this host BEFORE promoting!
-        _validate_config_closures(config, {(w.filename, w.sha256): w for w in all_needed})
+            # M9: Verify the staged directory end-to-end BEFORE swapping it live or writing plugins.toml!
+            discover_env_entry_points(
+                stage_dir,
+                config=config,
+                tendcf_root=tendcf_root,
+                site_root=site_root,
+                check_releasable=True,
+            )
 
-        # M9: Verify the staged directory end-to-end BEFORE swapping it live or writing plugins.toml!
-        discover_env_entry_points(
-            stage_dir,
-            config=config,
-            tendcf_root=tendcf_root,
-            site_root=site_root,
-            check_releasable=True,
-        )
+            if resolved_env.exists():
+                backup_dir = Path(tempfile.mkdtemp(prefix=".plugin-env-old.", dir=str(resolved_env.parent)))
+                backup_dir.rmdir()
+                os.replace(resolved_env, backup_dir)
+            os.replace(stage_dir, resolved_env)
+            promoted = True
 
-        if resolved_env.exists():
-            backup_dir = Path(tempfile.mkdtemp(prefix=".plugin-env-old.", dir=str(resolved_env.parent)))
-            backup_dir.rmdir()
-            os.replace(resolved_env, backup_dir)
-        os.replace(stage_dir, resolved_env)
-        promoted = True
-
-        yield resolved_env
-    except BaseException:
-        if promoted:
-            failed_dir = Path(tempfile.mkdtemp(prefix=".plugin-env-failed.", dir=str(resolved_env.parent)))
-            failed_dir.rmdir()
-            try:
-                if resolved_env.exists():
-                    os.replace(resolved_env, failed_dir)
-                if backup_dir is not None and backup_dir.exists():
+            yield resolved_env
+        except BaseException:
+            if promoted:
+                failed_dir = Path(tempfile.mkdtemp(prefix=".plugin-env-failed.", dir=str(resolved_env.parent)))
+                failed_dir.rmdir()
+                try:
+                    if resolved_env.exists():
+                        os.replace(resolved_env, failed_dir)
+                    if backup_dir is not None and backup_dir.exists():
+                        os.replace(backup_dir, resolved_env)
+                finally:
+                    shutil.rmtree(failed_dir, ignore_errors=True)
+            else:
+                if backup_dir is not None and backup_dir.exists() and not resolved_env.exists():
                     os.replace(backup_dir, resolved_env)
-            finally:
-                shutil.rmtree(failed_dir, ignore_errors=True)
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
         else:
-            if backup_dir is not None and backup_dir.exists() and not resolved_env.exists():
-                os.replace(backup_dir, resolved_env)
-            shutil.rmtree(stage_dir, ignore_errors=True)
-        raise
-    else:
-        if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
+            if backup_dir is not None and backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def stage_plugin_env(
@@ -1713,6 +1774,13 @@ def _discover_env_entry_points_and_wheels(
         raise PluginEnvError(
             f"isolated plugin env receipt digest ({receipt.get('plugin_set_digest')}) does not match "
             f"current plugins.toml digest ({expected_digest}); re-stage with `tendcf plugin restage`"
+        )
+    expected_site_sha = _site_root_binding_sha256(site_root)
+    receipt_site_sha = receipt.get("site_root_sha256")
+    if expected_site_sha is not None and isinstance(receipt_site_sha, str) and receipt_site_sha != expected_site_sha:
+        raise PluginEnvError(
+            f"isolated plugin env {resolved_env} belongs to a different site (site_root_sha256 mismatch); "
+            "refusing cross-site reuse"
         )
 
     # H1.1: Anchor every pinned wheel to its SHA-256-verified `.verified-wheels/<sha256>-<filename>` archive
