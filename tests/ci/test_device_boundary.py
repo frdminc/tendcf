@@ -115,6 +115,8 @@ class DeviceBoundaryLintTests(unittest.TestCase):
             ("compiler/tendcf/bad3.py", "import importlib\ngetattr(importlib, 'metadata')\n"),
             ("compiler/scripts/bad.py", "from importlib.metadata import entry_points\n"),
             ("contrib/bad.py", "import importlib.metadata\n"),
+            ("tests/ci/bad_meta.py", "import importlib.metadata\n"),
+            ("misc_scripts/helper.py", "from importlib import metadata\n"),
         ):
             with self.subTest(rel_target=rel_target):
                 with tempfile.TemporaryDirectory() as td:

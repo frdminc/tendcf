@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Enforce tendcf's structural device boundary and static-plugin-table invariants (D46 Step 4).
+"""Enforce tendcf's structural device boundary and static-plugin-table invariants (D46 Step 4 + #47).
 
 Pure stdlib (`python3 -I -S` compatible). Implements `docs/architecture/plugin-layout.md`
-§4 ("The device boundary is structural, not a convention") and 2026-11-14 operator ruling
-Smaller 5 (static in-tree import table only; no entry-point discovery):
+§4 ("The device boundary is structural, not a convention") and 2026-11-28 operator rulings
+for #47 (lifting Smaller 5's out-of-tree discovery deferral while keeping built-in plugins
+in `STATIC_PLUGIN_TABLE` and banning `importlib.metadata` everywhere so out-of-tree discovery
+must use our non-deduplicating isolated-env `*.dist-info` scanner):
 
 1. No leftover `bin/` directory, wrapper, or symlink at repository root.
 2. No symlinked subdirectories or `.py` files anywhere under `tools/`,
@@ -22,12 +24,14 @@ Smaller 5 (static in-tree import table only; no entry-point discovery):
 4. Every Python file under `compiler/tendcf/`, `compiler/scripts/`, `plugins/`,
    and `contrib/` (if present):
    - Never imports `importlib.metadata` or `pkg_resources`, and never invokes
-     or accesses `entry_points` / `importlib.metadata` (out-of-tree discovery
-     is deferred until #47).
+     or accesses `entry_points` / `importlib.metadata` (built-in plugins use
+     `STATIC_PLUGIN_TABLE`, and out-of-tree plugins in #47 are discovered via
+     our non-deduplicating isolated-env `*.dist-info` scanner in
+     `compiler/tendcf/plugin_env.py`, never `importlib.metadata.entry_points()`).
 5. `compiler/pyproject.toml`:
    - Declares package name `tendcf`, CLI script `tendcf`, no `nix2cf` alias in
-     `scripts` or `gui-scripts`, ZERO `[project.entry-points]` tables, and
-     never lists `"entry-points"` in `project.dynamic`.
+     `scripts` or `gui-scripts`, ZERO `[project.entry-points]` tables (built-ins
+     are never entry points), and never lists `"entry-points"` in `project.dynamic`.
 6. Every `PluginSpec(...)` call in `compiler/tendcf/plugins.py` must supply a
    constant string `relpath` ending in `.py` that resolves without symlinks
    to a regular file strictly under `plugins/`.
@@ -435,6 +439,52 @@ def _walk_python_tree(base: Path, root: Path, *, is_tool: bool) -> list[str]:
     return findings
 
 
+_SKIP_REPO_WIDE_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "node_modules",
+        "build",
+        "dist",
+        "graft",
+    }
+)
+
+
+def _walk_remaining_python_files(root: Path, already_scanned: tuple[Path, ...]) -> list[str]:
+    """Enforce the repo-wide `importlib.metadata` ban across ALL remaining Python sources (M5)."""
+    findings: list[str] = []
+    scanned_resolved = tuple(p.resolve(strict=False) for p in already_scanned)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in _SKIP_REPO_WIDE_DIRS or d.startswith(".venv"):
+                continue
+            cand = dp / d
+            if cand.is_symlink():
+                continue
+            cand_res = cand.resolve(strict=False)
+            if any(cand_res == s or cand_res.is_relative_to(s) for s in scanned_resolved):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fn in sorted(filenames):
+            if not fn.endswith(".py"):
+                continue
+            cand = dp / fn
+            if cand.is_symlink():
+                continue
+            findings.extend(_check_python_file(cand, root, is_tool=False))
+    return findings
+
+
 def check_repo(root: Path) -> list[str]:
     findings: list[str] = []
 
@@ -447,10 +497,12 @@ def check_repo(root: Path) -> list[str]:
         (root / "compiler" / "tendcf", False, "compiler/tendcf/"),
         (root / "plugins", False, "plugins/"),
     )
+    scanned_roots: list[Path] = []
     for tree_dir, is_tool, label in required_trees:
         if not tree_dir.is_dir() or tree_dir.is_symlink():
             findings.append(f"{label}: missing or symlink")
         else:
+            scanned_roots.append(tree_dir)
             findings.extend(_walk_python_tree(tree_dir, root, is_tool=is_tool))
 
     optional_trees = (
@@ -461,7 +513,12 @@ def check_repo(root: Path) -> list[str]:
         if tree_dir.is_symlink():
             findings.append(f"{label}: symlink forbidden")
         elif tree_dir.is_dir():
+            scanned_roots.append(tree_dir)
             findings.extend(_walk_python_tree(tree_dir, root, is_tool=is_tool))
+
+    # M5: Scan ALL remaining Python trees across the repository (tests/, scripts/, etc.)
+    # for the repo-wide importlib.metadata / pkg_resources ban!
+    findings.extend(_walk_remaining_python_files(root, tuple(scanned_roots)))
 
     findings.extend(_check_pyproject(root))
     findings.extend(_check_static_plugin_table(root))
