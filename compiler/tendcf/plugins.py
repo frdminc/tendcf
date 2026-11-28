@@ -780,22 +780,31 @@ def plugin_env_import_context(
             importlib.invalidate_caches()
             yield
         finally:
-            # Harvest and unmount ALL plugin-closure modules from global sys.modules (R2 F, 4728881849).
-            for m_name, m_obj in list(sys.modules.items()):
-                top = m_name.split(".", 1)[0]
-                if top in snap_pkgs or _module_is_under_dir(m_obj, resolved_target):
+            try:
+                # R4 B: Pass 1 classifies every binding while parent packages are still intact in sys.modules
+                # (so PEP 420 nested _NamespacePath recalculation never raises KeyError for a popped parent).
+                to_unmount: list[tuple[str, bool]] = []
+                for m_name, m_obj in list(sys.modules.items()):
+                    top = m_name.split(".", 1)[0]
+                    under_snap = _module_is_under_dir(m_obj, resolved_target)
+                    if top in snap_pkgs or under_snap:
+                        to_unmount.append((m_name, under_snap))
+                # Pass 2 removes classified bindings after inspection is complete.
+                for m_name, under_snap in to_unmount:
                     popped = sys.modules.pop(m_name, None)
-                    if snapshot is not None and popped is not None and _module_is_under_dir(popped, resolved_target):
+                    if snapshot is not None and popped is not None and under_snap:
                         snapshot.private_modules[m_name] = popped
                         snapshot.loaded_modules.add(m_name)
-            # Unconditionally restore EVERY displaced host module binding!
-            for m_name, m_obj in saved_host_modules.items():
-                sys.modules[m_name] = m_obj
-            sys.path[:] = saved_path
-            sys.meta_path[:] = saved_meta_path
-            sys.dont_write_bytecode = saved_dont_write
-            sys.pycache_prefix = saved_pycache_prefix
-            importlib.invalidate_caches()
+            finally:
+                # Separate unconditional restoration guard so host modules, sys.path, sys.meta_path, and
+                # bytecode settings are ALWAYS restored even if cleanup hits an unexpected exception (R4 B).
+                for m_name, m_obj in saved_host_modules.items():
+                    sys.modules[m_name] = m_obj
+                sys.path[:] = saved_path
+                sys.meta_path[:] = saved_meta_path
+                sys.dont_write_bytecode = saved_dont_write
+                sys.pycache_prefix = saved_pycache_prefix
+                importlib.invalidate_caches()
 
 
 def _module_is_under_dir(mod: Any, target_dir: Path) -> bool:
@@ -813,7 +822,7 @@ def _module_is_under_dir(mod: Any, target_dir: Path) -> bool:
             for entry in list(mod_path):
                 if isinstance(entry, str) and Path(entry).resolve(strict=False).is_relative_to(target_dir):
                     return True
-        except (TypeError, OSError):
+        except (TypeError, KeyError, OSError):
             pass
     return False
 

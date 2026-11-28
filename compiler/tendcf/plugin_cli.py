@@ -398,11 +398,14 @@ def _cmd_plugin_inspect(args: argparse.Namespace) -> int:
 
 
 def _mutation_lock_targets(cfg_path: Path, site_root: Path, *, plugin_env: str | None = None) -> tuple[Path, ...]:
-    """Build canonical mutation lock target set including any explicit `--plugin-env` destination (R2 C, R3 #6)."""
-    targets: list[Path] = [cfg_path, site_root / "plugins.toml"]
-    if plugin_env is not None:
-        targets.append(Path(plugin_env).expanduser())
-    return tuple(targets)
+    """Build Level-1 site/config lock targets ONLY (R2 C, R4 C).
+
+    Destination plugin-env paths are NEVER mixed into the Level-1 site lock; `staged_plugin_env_transaction`
+    always acquires Level-2 `plugin_env_mutation_lock(resolved_env)` strictly after Level-1 so default
+    and explicit `--plugin-env` invocations follow one deadlock-free lock hierarchy.
+    """
+    del plugin_env
+    return (cfg_path, site_root / "plugins.toml")
 
 
 def _should_restage_existing_env(
@@ -1046,6 +1049,7 @@ def _cmd_plugin_restage(args: argparse.Namespace) -> int:
                     site_root=site_root,
                     wheel_cache_dir=default_wheel_cache_dir(state_dir()),
                     wheel_search_dirs=search_dirs,
+                    claim_unbound_env=bool(getattr(args, "claim_unbound_env", False)),
                 )
             except (PluginEnvError, PluginTrustError, PluginManifestError, OSError) as exc:
                 print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
@@ -1560,6 +1564,7 @@ def register_plugin_subparser(sub: argparse._SubParsersAction[argparse.ArgumentP
     _add_site_selector_args(p_rs)
     p_rs.add_argument("--wheel-dir", dest="wheel_dir", action="append", help="optional extra directory to search for verified .whl files")
     p_rs.add_argument("--plugin-env", dest="plugin_env", help="isolated plugin environment directory")
+    p_rs.add_argument("--claim-unbound-env", dest="claim_unbound_env", action="store_true", help="explicitly bind a legacy unbound plugin env receipt to this site")
     p_rs.add_argument("--tendcf", help="tendcf checkout path")
     p_rs.set_defaults(func=_cmd_plugin_restage)
 

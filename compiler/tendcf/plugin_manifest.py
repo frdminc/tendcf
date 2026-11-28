@@ -1213,26 +1213,27 @@ import threading
 _HELD_LOCK_STATE = threading.local()
 
 
-def _held_lock_keys() -> set[str]:
-    keys = getattr(_HELD_LOCK_STATE, "keys", None)
-    if keys is None:
-        keys = set()
-        _HELD_LOCK_STATE.keys = keys
-    return keys
+def _held_lock_keys(namespace: str) -> set[str]:
+    by_ns: dict[str, set[str]] | None = getattr(_HELD_LOCK_STATE, "by_ns", None)
+    if by_ns is None:
+        by_ns = {"site": set(), "env": set()}
+        _HELD_LOCK_STATE.by_ns = by_ns
+    return by_ns.setdefault(namespace, set())
 
 
 @contextlib.contextmanager
-def site_plugins_mutation_lock(*targets: Path) -> Iterator[None]:
-    """Serialize all `plugins.toml`, `plugins/keyring/`, and plugin-env mutations across processes (H3, R2 C, R3 #2).
+def _verified_mutation_lock(namespace: str, targets: tuple[Path, ...]) -> Iterator[None]:
+    """Acquire sorted exclusive `fcntl.flock` locks in a verified euid-owned 0700 `/tmp` dir (R3 #2, R4 C).
 
-    Locks every canonicalized target path (deduplicated and sorted to avoid AB/BA deadlocks)
-    using exclusive `fcntl.flock` inside a verified effective-UID-owned 0700 directory under
-    canonical `/tmp`, opening lock files strictly relative to the verified directory descriptor
-    (`dir_fd`) and verifying ownership and permissions on both directory and lock files.
+    Enforces a strict two-level lock hierarchy (`site` -> `env`): acquiring a `site` lock while
+    already holding an `env` lock is refused so default and explicit `--plugin-env` invocations
+    can never deadlock.
     """
     if not targets:
-        raise PluginManifestError("site_plugins_mutation_lock requires at least one target path")
-    held = _held_lock_keys()
+        raise PluginManifestError(f"{namespace} mutation lock requires at least one target path")
+    if namespace == "site" and _held_lock_keys("env"):
+        raise PluginManifestError("lock hierarchy violation: cannot acquire site lock while holding plugin-env lock")
+    held = _held_lock_keys(namespace)
     canonical_keys = sorted({str(t.resolve(strict=False)) for t in targets})
     to_acquire = [k for k in canonical_keys if k not in held]
     if not to_acquire:
@@ -1280,20 +1281,20 @@ def site_plugins_mutation_lock(*targets: Path) -> Iterator[None]:
 
         for key in to_acquire:
             lock_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
-            lock_name = f"site-{lock_hash}.lock"
+            lock_name = f"{namespace}-{lock_hash}.lock"
             lock_path = lock_dir / lock_name
             flags = os.O_CREAT | os.O_RDWR | _O_NOFOLLOW
             try:
                 fd = os.open(lock_name, flags, 0o600, dir_fd=dir_fd)
             except OSError as exc:
-                raise PluginManifestError(f"cannot open site mutation lock {lock_path}: {exc}") from exc
+                raise PluginManifestError(f"cannot open {namespace} mutation lock {lock_path}: {exc}") from exc
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
-                    raise PluginManifestError(f"site mutation lock is not a regular file: {lock_path}")
+                    raise PluginManifestError(f"{namespace} mutation lock is not a regular file: {lock_path}")
                 if st.st_uid != euid:
                     raise PluginManifestError(
-                        f"refusing site mutation lock file owned by uid {st.st_uid} (expected {euid}): {lock_path}"
+                        f"refusing {namespace} mutation lock file owned by uid {st.st_uid} (expected {euid}): {lock_path}"
                     )
                 if (st.st_mode & 0o077) != 0:
                     try:
@@ -1301,11 +1302,11 @@ def site_plugins_mutation_lock(*targets: Path) -> Iterator[None]:
                         st = os.fstat(fd)
                     except OSError as exc:
                         raise PluginManifestError(
-                            f"cannot tighten permissions on site mutation lock file {lock_path}: {exc}"
+                            f"cannot tighten permissions on {namespace} mutation lock file {lock_path}: {exc}"
                         ) from exc
                     if (st.st_mode & 0o077) != 0:
                         raise PluginManifestError(
-                            f"refusing world/group-accessible site mutation lock file: {lock_path}"
+                            f"refusing world/group-accessible {namespace} mutation lock file: {lock_path}"
                         )
                 fcntl.flock(fd, fcntl.LOCK_EX)
             except BaseException:
@@ -1324,6 +1325,24 @@ def site_plugins_mutation_lock(*targets: Path) -> Iterator[None]:
             finally:
                 os.close(fd)
         os.close(dir_fd)
+
+
+@contextlib.contextmanager
+def site_plugins_mutation_lock(*targets: Path) -> Iterator[None]:
+    """Level-1 lock serializing `plugins.toml` and `plugins/keyring/` mutations across processes (H3, R2 C, R3 #2, R4 C)."""
+    with _verified_mutation_lock("site", targets):
+        yield
+
+
+@contextlib.contextmanager
+def plugin_env_mutation_lock(*targets: Path) -> Iterator[None]:
+    """Level-2 lock serializing isolated plugin-environment staging and rollback (R3 #6, R4 C).
+
+    Always acquired strictly AFTER any Level-1 `site_plugins_mutation_lock` (never before) so
+    default and explicit `--plugin-env` invocations share one deadlock-free lock hierarchy.
+    """
+    with _verified_mutation_lock("env", targets):
+        yield
 
 
 def write_site_plugins_config(

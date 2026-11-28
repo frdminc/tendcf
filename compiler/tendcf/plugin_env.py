@@ -55,8 +55,8 @@ from .plugin_manifest import (
     normalize_dist_name,
     parse_wheel_filename_parts,
     parse_wheel_filename_tags,
+    plugin_env_mutation_lock,
     read_regular_file_bytes,
-    site_plugins_mutation_lock,
     validate_wheel_filename,
 )
 from .plugins import RESERVED_PLUGIN_NAMES
@@ -308,28 +308,27 @@ def _strip_local_key(cmp_key: tuple[Any, ...]) -> tuple[Any, ...]:
 
 
 def _pep440_match_prefix(cand: str, prefix_spec: str, *, context: str) -> bool:
-    """Match PEP 440 `== X.Y.*` wildcard prefix using zero-padded release segments and optional pre/post/dev suffix (4729020923)."""
+    """Match PEP 440 `== X.Y.*` wildcard prefix using zero-padded numeric release segments (R4 E).
+
+    Per PEP 440, `.*` prefix matching is ONLY valid immediately after numeric release segments
+    (`[N!]X(.Y)*.*`); pre-release, post-release, dev-release, and local suffixes before `.*` are
+    invalid specifiers and MUST be refused.
+    """
     prefix_body = prefix_spec[:-2].strip()
     if not prefix_body:
         raise PluginEnvError(f"{context}: invalid PEP 440 wildcard specifier {prefix_spec!r}")
     p_epoch, p_raw_rel, p_key, p_has_local = _parse_pep440(prefix_body, context=context)
-    if p_has_local:
-        raise PluginEnvError(f"{context}: wildcard specifier {prefix_spec!r} may not contain local version")
-    c_epoch, c_raw_rel, c_key, _ = _parse_pep440(cand, context=context)
+    if p_has_local or p_key[2][0] != 2 or p_key[3][0] != 0 or p_key[4][0] != 1:
+        raise PluginEnvError(
+            f"{context}: invalid PEP 440 wildcard specifier {prefix_spec!r} "
+            "(wildcard '.*' is only valid after numeric release segments, never pre/post/dev/local suffixes)"
+        )
+    c_epoch, c_raw_rel, _, _ = _parse_pep440(cand, context=context)
     if c_epoch != p_epoch:
         return False
     pad_len = len(p_raw_rel)
     c_padded = c_raw_rel + (0,) * max(0, pad_len - len(c_raw_rel))
-    if c_padded[:pad_len] != p_raw_rel:
-        return False
-    # If the wildcard prefix specifies a pre-release, post-release, or dev-release component, it must match!
-    if p_key[2][0] == 1 and c_key[2] != p_key[2]:
-        return False
-    if p_key[3][0] == 1 and c_key[3] != p_key[3]:
-        return False
-    if p_key[4][0] == 0 and c_key[4] != p_key[4]:
-        return False
-    return True
+    return c_padded[:pad_len] == p_raw_rel
 
 
 def _pep440_spec_matches(candidate: str, op: str, spec_ver: str, *, context: str) -> bool:
@@ -979,7 +978,7 @@ def _is_platform_tag_compatible(plat_tag: str) -> bool:
                 return tag_arch == "universal2"
             return tag_arch in ("arm64", "universal2")
         if machine in ("x86_64", "amd64"):
-            return tag_arch in ("x86_64", "universal2")
+            return tag_arch in ("x86_64", "universal2", "intel", "fat64", "fat3", "universal")
         return tag_arch == machine
     if sys.platform.startswith("linux"):
         if pt == f"linux_{machine}":
@@ -1446,10 +1445,25 @@ def _collect_expected_pins_checked(
     return out
 
 
+_SITE_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+
 def _site_root_binding_sha256(site_root: Path | None) -> str | None:
     if site_root is None:
         return None
     return hashlib.sha256(str(site_root.resolve(strict=False)).encode("utf-8")).hexdigest()
+
+
+def _parse_receipt_site_binding(receipt: Any, *, receipt_path: Path) -> str | None:
+    """Extract and validate optional `site_root_sha256` from a plugin-env receipt; refuse malformed values (R4 D)."""
+    if not isinstance(receipt, dict):
+        raise PluginEnvError(f"invalid plugin env receipt object in {receipt_path}")
+    if "site_root_sha256" not in receipt:
+        return None
+    val = receipt["site_root_sha256"]
+    if not isinstance(val, str) or not _SITE_SHA256_RE.match(val):
+        raise PluginEnvError(f"malformed site_root_sha256 in plugin env receipt {receipt_path}: {val!r}")
+    return val
 
 
 @contextlib.contextmanager
@@ -1462,22 +1476,24 @@ def staged_plugin_env_transaction(
     site_root: Path | None = None,
     wheel_cache_dir: Path | None = None,
     wheel_search_dirs: list[Path] | None = None,
+    claim_unbound_env: bool = False,
 ) -> Iterator[Path]:
-    """Two-phase transactional staging with automatic rollback on caller failure (R2 G, R3 #6).
+    """Two-phase transactional staging with automatic rollback on caller failure (R2 G, R3 #6, R4 C/D).
 
-    Holds an exclusive mutation lock on canonical `resolved_env` through publication and rollback,
-    enforces single-site ownership via `site_root_sha256` in the receipt (refusing cross-site reuse
-    of an explicit `--plugin-env`), swaps the verified stage live while retaining `backup_dir`,
-    yields `resolved_env` so the caller can atomically publish `plugins.toml`, and restores
-    `backup_dir` automatically if publishing `plugins.toml` fails!
+    Holds Level-2 `plugin_env_mutation_lock(resolved_env)` through publication and rollback,
+    enforces single-site ownership via `site_root_sha256` (refusing cross-site reuse, refusing
+    `site_root=None` overwrites of a bound env, and refusing implicit takeover of legacy unbound
+    receipts unless `claim_unbound_env=True`), swaps the verified stage live while retaining
+    `backup_dir`, yields `resolved_env` so the caller can atomically publish `plugins.toml`,
+    and restores `backup_dir` automatically if publishing `plugins.toml` fails!
     """
     resolved_env = assert_isolated_plugin_env_path(
         plugin_env, tendcf_root=tendcf_root, site_root=site_root
     )
     site_sha = _site_root_binding_sha256(site_root)
-    with site_plugins_mutation_lock(resolved_env):
+    with plugin_env_mutation_lock(resolved_env):
         _assert_safe_to_replace_env_dir(resolved_env)
-        if site_sha is not None and resolved_env.is_dir():
+        if resolved_env.is_dir():
             existing_receipt_path = resolved_env / RECEIPT_FILENAME
             if existing_receipt_path.is_file() and not existing_receipt_path.is_symlink():
                 try:
@@ -1488,11 +1504,25 @@ def staged_plugin_env_transaction(
                     )
                 except (PluginManifestError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise PluginEnvError(f"cannot inspect existing plugin env receipt {existing_receipt_path}: {exc}") from exc
-                existing_site_sha = existing_receipt.get("site_root_sha256") if isinstance(existing_receipt, dict) else None
-                if isinstance(existing_site_sha, str) and existing_site_sha != site_sha:
+                existing_site_sha = _parse_receipt_site_binding(
+                    existing_receipt, receipt_path=existing_receipt_path
+                )
+                if existing_site_sha is not None:
+                    if site_sha is None:
+                        raise PluginEnvError(
+                            f"plugin environment {resolved_env} is bound to a site (site_root_sha256={existing_site_sha[:12]}...); "
+                            "refusing to overwrite without a matching site_root"
+                        )
+                    if existing_site_sha != site_sha:
+                        raise PluginEnvError(
+                            f"plugin environment {resolved_env} belongs to a different site (site_root_sha256 mismatch); "
+                            "refusing cross-site reuse of an explicit --plugin-env"
+                        )
+                elif site_sha is not None and not claim_unbound_env:
                     raise PluginEnvError(
-                        f"plugin environment {resolved_env} belongs to a different site (site_root_sha256 mismatch); "
-                        "refusing cross-site reuse of an explicit --plugin-env"
+                        f"existing plugin environment {resolved_env} has a legacy unbound receipt without site_root_sha256; "
+                        "refusing implicit takeover (migrate explicitly with `tendcf plugin restage --claim-unbound-env` "
+                        "or remove the legacy directory)"
                     )
         resolved_env.parent.mkdir(parents=True, exist_ok=True)
         if resolved_env.parent.is_symlink():
@@ -1674,6 +1704,7 @@ def stage_plugin_env(
     site_root: Path | None = None,
     wheel_cache_dir: Path | None = None,
     wheel_search_dirs: list[Path] | None = None,
+    claim_unbound_env: bool = False,
 ) -> Path:
     """Atomically populate an isolated plugin environment strictly from in-memory verified wheels (H1/M1/M2/M6/M9)."""
     with staged_plugin_env_transaction(
@@ -1684,6 +1715,7 @@ def stage_plugin_env(
         site_root=site_root,
         wheel_cache_dir=wheel_cache_dir,
         wheel_search_dirs=wheel_search_dirs,
+        claim_unbound_env=claim_unbound_env,
     ) as staged:
         return staged
 
@@ -1776,12 +1808,18 @@ def _discover_env_entry_points_and_wheels(
             f"current plugins.toml digest ({expected_digest}); re-stage with `tendcf plugin restage`"
         )
     expected_site_sha = _site_root_binding_sha256(site_root)
-    receipt_site_sha = receipt.get("site_root_sha256")
-    if expected_site_sha is not None and isinstance(receipt_site_sha, str) and receipt_site_sha != expected_site_sha:
-        raise PluginEnvError(
-            f"isolated plugin env {resolved_env} belongs to a different site (site_root_sha256 mismatch); "
-            "refusing cross-site reuse"
-        )
+    receipt_site_sha = _parse_receipt_site_binding(receipt, receipt_path=receipt_path)
+    if expected_site_sha is not None:
+        if receipt_site_sha is None:
+            raise PluginEnvError(
+                f"isolated plugin env {resolved_env} has an unbound legacy receipt without site_root_sha256; "
+                "re-stage explicitly with `tendcf plugin restage --claim-unbound-env`"
+            )
+        if receipt_site_sha != expected_site_sha:
+            raise PluginEnvError(
+                f"isolated plugin env {resolved_env} belongs to a different site (site_root_sha256 mismatch); "
+                "refusing cross-site reuse"
+            )
 
     # H1.1: Anchor every pinned wheel to its SHA-256-verified `.verified-wheels/<sha256>-<filename>` archive
     # and build the exact allowlist of expected extracted files and their exact byte contents!

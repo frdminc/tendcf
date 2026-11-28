@@ -1282,7 +1282,14 @@ def test_non_dedup_dist_info_detects_duplicate_distributions_and_reserved_impers
     env_dir = tmp_path / "env"
     env_dir.mkdir()
     (env_dir / ".tendcf-plugin-env.json").write_text(
-        json.dumps({"schema_version": 1, "plugin_set_digest": cfg.plugin_set_digest(site_root=site_root), "wheels": []}),
+        json.dumps(
+            {
+                "schema_version": 1,
+                "plugin_set_digest": cfg.plugin_set_digest(site_root=site_root),
+                "site_root_sha256": hashlib.sha256(str(site_root.resolve(strict=False)).encode("utf-8")).hexdigest(),
+                "wheels": [],
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -3173,11 +3180,16 @@ def test_codex_astra_r3_and_macroscope_round3_unit_regressions(
         monkeypatch.undo()
         sys.modules.pop("r3_host_untouched", None)
 
-    # 5. Macroscope 4729020923: PEP 440 wildcard prefix honors pre/post/dev suffixes (`==1.1a1.*` != `1.1b1`)!
-    assert not pe._pep440_spec_matches("1.1b1", "==", "1.1a1.*", context="t")
-    assert pe._pep440_spec_matches("1.1b1", "!=", "1.1a1.*", context="t")
-    assert pe._pep440_spec_matches("1.1a1.post1", "==", "1.1a1.*", context="t")
-    assert pe._pep440_spec_matches("1.1a1", "==", "1.1a1.*", context="t")
+    # 5. Macroscope 4729020923 + Codex R4 E: PEP 440 wildcard `.*` is ONLY valid after numeric release segments!
+    for bad_wild in ("1.2a1.*", "1.2.dev1.*", "1.2.post1.*", "1.1a1.*"):
+        with pytest.raises(PluginEnvError, match="invalid PEP 440 wildcard specifier"):
+            pe._pep440_spec_matches("1.2a1", "==", bad_wild, context="t")
+        with pytest.raises(PluginEnvError, match="invalid PEP 440 wildcard specifier"):
+            pe._parse_requires_dist([f"dep=={bad_wild}"], wheel_name="t.whl")
+    assert pe._pep440_spec_matches("1.2.0.post1", "==", "1.2.*", context="t")
+    assert pe._pep440_spec_matches("1.2a1", "==", "1.2.*", context="t")
+    assert not pe._pep440_spec_matches("1.3.0", "==", "1.2.*", context="t")
+    assert pe._pep440_spec_matches("1!1.2.5", "==", "1!1.2.*", context="t")
 
     # 6. Macroscope 4729020869: `tendcf import` with symlinked plugins/keyring returns exit 2 cleanly (no traceback)!
     imp_site = tmp_path / "imp-sym-site"
@@ -3206,7 +3218,7 @@ def test_codex_astra_r3_and_macroscope_round3_unit_regressions(
     lock_held_during_unlink: list[bool] = []
     def _spy_unlink(self: Path, *a: Any, **kw: Any) -> None:
         if self.name == "fakekey.asc":
-            lock_held_during_unlink.append(bool(pm._held_lock_keys()))
+            lock_held_during_unlink.append(bool(pm._held_lock_keys("site")))
         return orig_unlink(self, *a, **kw)
     import tendcf.plugin_cli as pcli
     fake_key = tmp_path / "in.asc"
@@ -3227,3 +3239,144 @@ def test_codex_astra_r3_and_macroscope_round3_unit_regressions(
     assert rc_add_a == 1
     assert lock_held_during_unlink == [True]
     assert not (lock_site / "plugins" / "keyring" / "fakekey.asc").exists()
+
+
+def test_codex_astra_r4_all_5_findings_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comprehensive regressions for Codex gpt-6.2-astra R4 findings A, B, C, D, and E."""
+    import importlib
+    import types
+    import tendcf.plugin_env as pe
+    import tendcf.plugin_manifest as pm
+    import tendcf.plugins as pl
+
+    # --- R4 A: Intel macOS AND ARM macOS platform tags match packaging.tags.mac_platforms ---
+    monkeypatch.setattr(pe.sys, "platform", "darwin")
+    try:
+        import packaging.tags
+        # Intel macOS 14.0 x86_64
+        monkeypatch.setattr(pe.platform, "machine", lambda: "x86_64")
+        monkeypatch.setattr(pe.platform, "mac_ver", lambda: ("14.0", ("", "", ""), "x86_64"))
+        intel_plats = list(packaging.tags.mac_platforms((14, 0), "x86_64"))
+        assert "macosx_10_9_intel" in intel_plats and "macosx_10_9_universal" in intel_plats
+        for pt in intel_plats:
+            assert pe._is_platform_tag_compatible(pt), f"Intel macOS rejected supported tag {pt}"
+        assert not pe._is_platform_tag_compatible("macosx_15_0_x86_64")
+        assert not pe._is_platform_tag_compatible("macosx_14_0_arm64")
+
+        # ARM macOS 15.0 arm64
+        monkeypatch.setattr(pe.platform, "machine", lambda: "arm64")
+        monkeypatch.setattr(pe.platform, "mac_ver", lambda: ("15.0", ("", "", ""), "arm64"))
+        arm_plats = list(packaging.tags.mac_platforms((15, 0), "arm64"))
+        for pt in arm_plats:
+            assert pe._is_platform_tag_compatible(pt), f"ARM macOS rejected supported tag {pt}"
+        assert not pe._is_platform_tag_compatible("macosx_10_9_intel")
+        assert not pe._is_platform_tag_compatible("macosx_10_15_arm64")
+        assert not pe._is_platform_tag_compatible("macosx_16_0_arm64")
+    except ImportError:
+        pass
+    monkeypatch.undo()
+
+    # --- R4 B: Nested PEP 420 namespace package import cleans up without KeyError & restores host state ---
+    ns_env = tmp_path / "r4b-ns-env"
+    (ns_env / "r4ns" / "subns").mkdir(parents=True)
+    (ns_env / "r4ns" / "subns" / "leaf.py").write_text("VAL = 'pep420-ok'\n", encoding="utf-8")
+    host_sentinel = types.ModuleType("r4b_host_sentinel")
+    host_sentinel.__file__ = str(tmp_path / "r4b_host_sentinel.py")
+    sys.modules["r4b_host_sentinel"] = host_sentinel
+    saved_path = list(sys.path)
+    saved_meta = list(sys.meta_path)
+    saved_dwb = sys.dont_write_bytecode
+    try:
+        with pl.plugin_env_import_context(ns_env, tendcf_root=TENDCF_ROOT, allowed_snapshot_pkgs=frozenset({"r4ns"})):
+            leaf_mod = importlib.import_module("r4ns.subns.leaf")
+            assert leaf_mod.VAL == "pep420-ok"
+            assert "r4ns" in sys.modules and "r4ns.subns" in sys.modules
+        assert "r4ns" not in sys.modules
+        assert "r4ns.subns" not in sys.modules
+        assert "r4ns.subns.leaf" not in sys.modules
+        assert sys.modules.get("r4b_host_sentinel") is host_sentinel
+        assert sys.path == saved_path
+        assert sys.meta_path == saved_meta
+        assert sys.dont_write_bytecode == saved_dwb
+    finally:
+        sys.modules.pop("r4b_host_sentinel", None)
+        for k in ("r4ns", "r4ns.subns", "r4ns.subns.leaf"):
+            sys.modules.pop(k, None)
+
+    # --- R4 C: Strict two-level lock hierarchy (site -> env) prevents default vs explicit deadlock ---
+    # Runtime hierarchy guard refuses acquiring Level-1 site lock while holding Level-2 env lock!
+    with pm.plugin_env_mutation_lock(tmp_path / "a-env"):
+        with pytest.raises(PluginManifestError, match="lock hierarchy violation"):
+            with pm.site_plugins_mutation_lock(tmp_path / "z-site" / "plugins.toml"):
+                pass
+
+    # Bounded 2-process concurrency regression where env path sorts lexicographically BEFORE site path!
+    a_state = tmp_path / "00-xdg-state"
+    z_site = tmp_path / "zz-site"
+    z_site.mkdir()
+    (z_site / "plugins.toml").write_text("schema_version = 1\n", encoding="utf-8")
+    cfg_z = load_site_plugins_config(z_site / "plugins.toml")
+    default_env_z = pe.default_plugin_env_dir(a_state, z_site.name, cfg_z.plugin_set_digest(site_root=z_site))
+    assert str(default_env_z.resolve(strict=False)) < str((z_site / "plugins.toml").resolve(strict=False))
+    conc_env = {**os.environ, "XDG_STATE_HOME": str(a_state)}
+    p_default = subprocess.Popen(
+        [sys.executable, "-m", "tendcf.cli", "plugin", "restage", "--site-dir", str(z_site)],
+        cwd=str(TENDCF_ROOT / "compiler"),
+        env=conc_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p_explicit = subprocess.Popen(
+        [sys.executable, "-m", "tendcf.cli", "plugin", "restage", "--site-dir", str(z_site), "--plugin-env", str(default_env_z)],
+        cwd=str(TENDCF_ROOT / "compiler"),
+        env=conc_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    out1, err1 = p_default.communicate(timeout=20)
+    out2, err2 = p_explicit.communicate(timeout=20)
+    assert p_default.returncode == 0, f"default restage failed: {err1}"
+    assert p_explicit.returncode == 0, f"explicit restage failed: {err2}"
+
+    # --- R4 D: Env ownership binding cannot be stripped via site_root=None; legacy unbound & malformed receipts refused ---
+    site_d1 = tmp_path / "r4d-site-1"
+    site_d2 = tmp_path / "r4d-site-2"
+    site_d1.mkdir()
+    site_d2.mkdir()
+    cfg_empty = SitePluginsConfig()
+    bound_env = tmp_path / "r4d-bound-env"
+    stage_plugin_env(bound_env, config=cfg_empty, verified_wheels=[], tendcf_root=TENDCF_ROOT, site_root=site_d1)
+    # 1. API call with site_root=None MUST NOT strip ownership from a bound env!
+    with pytest.raises(PluginEnvError, match="is bound to a site.*without a matching site_root"):
+        stage_plugin_env(bound_env, config=cfg_empty, verified_wheels=[], tendcf_root=TENDCF_ROOT, site_root=None)
+    # 2. Malformed site_root_sha256 in receipt MUST be refused!
+    rec_path = bound_env / pe.RECEIPT_FILENAME
+    bad_rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    bad_rec["site_root_sha256"] = "not-a-valid-sha"
+    rec_path.write_text(json.dumps(bad_rec) + "\n", encoding="utf-8")
+    with pytest.raises(PluginEnvError, match="malformed site_root_sha256"):
+        stage_plugin_env(bound_env, config=cfg_empty, verified_wheels=[], tendcf_root=TENDCF_ROOT, site_root=site_d1)
+    with pytest.raises(PluginEnvError, match="malformed site_root_sha256"):
+        discover_env_entry_points(bound_env, config=cfg_empty, tendcf_root=TENDCF_ROOT, site_root=site_d1)
+    # 3. Legacy unbound receipt (missing site_root_sha256) MUST NOT be implicitly claimed by another site!
+    legacy_env = tmp_path / "r4d-legacy-unbound-env"
+    stage_plugin_env(legacy_env, config=cfg_empty, verified_wheels=[], tendcf_root=TENDCF_ROOT, site_root=None)
+    marker_file = legacy_env / pe.RECEIPT_FILENAME
+    assert "site_root_sha256" not in json.loads(marker_file.read_text(encoding="utf-8"))
+    with pytest.raises(PluginEnvError, match="legacy unbound receipt"):
+        stage_plugin_env(legacy_env, config=cfg_empty, verified_wheels=[], tendcf_root=TENDCF_ROOT, site_root=site_d2)
+    # Even when the legacy receipt matches site_d2's exact digest, discovery refuses unbound legacy receipt!
+    legacy_rec = json.loads(marker_file.read_text(encoding="utf-8"))
+    legacy_rec["plugin_set_digest"] = cfg_empty.plugin_set_digest(site_root=site_d2)
+    marker_file.write_text(json.dumps(legacy_rec) + "\n", encoding="utf-8")
+    with pytest.raises(PluginEnvError, match="unbound legacy receipt"):
+        discover_env_entry_points(legacy_env, config=cfg_empty, tendcf_root=TENDCF_ROOT, site_root=site_d2)
+    # Explicit migration via claim_unbound_env=True binds it cleanly!
+    stage_plugin_env(
+        legacy_env, config=cfg_empty, verified_wheels=[], tendcf_root=TENDCF_ROOT, site_root=site_d2, claim_unbound_env=True
+    )
+    assert json.loads(marker_file.read_text(encoding="utf-8"))["site_root_sha256"] == pe._site_root_binding_sha256(site_d2)
