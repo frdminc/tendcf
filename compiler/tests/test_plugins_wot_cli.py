@@ -3313,16 +3313,19 @@ def test_codex_astra_r4_all_5_findings_regressions(
                 pass
 
     # Bounded 2-process concurrency regression where env path sorts lexicographically BEFORE site path!
+    from tendcf.workspace import state_dir as ws_state_dir
     a_state = tmp_path / "00-xdg-state"
     z_site = tmp_path / "zz-site"
     z_site.mkdir()
     (z_site / "plugins.toml").write_text("schema_version = 1\n", encoding="utf-8")
     cfg_z = load_site_plugins_config(z_site / "plugins.toml")
-    default_env_z = pe.default_plugin_env_dir(a_state, z_site.name, cfg_z.plugin_set_digest(site_root=z_site))
-    assert str(default_env_z.resolve(strict=False)) < str((z_site / "plugins.toml").resolve(strict=False))
     conc_env = {**os.environ, "XDG_STATE_HOME": str(a_state)}
+    default_env_z = pe.default_plugin_env_dir(
+        ws_state_dir(conc_env), z_site.name, cfg_z.plugin_set_digest(site_root=z_site)
+    )
+    assert str(default_env_z.resolve(strict=False)) < str((z_site / "plugins.toml").resolve(strict=False))
     p_default = subprocess.Popen(
-        [sys.executable, "-m", "tendcf.cli", "plugin", "restage", "--site-dir", str(z_site)],
+        [sys.executable, "-m", "tendcf.cli", "plugin", "restage", "--site-dir", str(z_site), "--json"],
         cwd=str(TENDCF_ROOT / "compiler"),
         env=conc_env,
         stdout=subprocess.PIPE,
@@ -3330,7 +3333,7 @@ def test_codex_astra_r4_all_5_findings_regressions(
         text=True,
     )
     p_explicit = subprocess.Popen(
-        [sys.executable, "-m", "tendcf.cli", "plugin", "restage", "--site-dir", str(z_site), "--plugin-env", str(default_env_z)],
+        [sys.executable, "-m", "tendcf.cli", "plugin", "restage", "--site-dir", str(z_site), "--plugin-env", str(default_env_z), "--json"],
         cwd=str(TENDCF_ROOT / "compiler"),
         env=conc_env,
         stdout=subprocess.PIPE,
@@ -3341,6 +3344,7 @@ def test_codex_astra_r4_all_5_findings_regressions(
     out2, err2 = p_explicit.communicate(timeout=20)
     assert p_default.returncode == 0, f"default restage failed: {err1}"
     assert p_explicit.returncode == 0, f"explicit restage failed: {err2}"
+    assert json.loads(out1)["staged_plugin_env"] == json.loads(out2)["staged_plugin_env"] == str(default_env_z.resolve(strict=False))
 
     # --- R4 D: Env ownership binding cannot be stripped via site_root=None; legacy unbound & malformed receipts refused ---
     site_d1 = tmp_path / "r4d-site-1"
