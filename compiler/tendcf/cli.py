@@ -379,6 +379,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
                     snap.snapshot_dir,
                     tendcf_root=plugin_root,
                     allowed_snapshot_pkgs=snap.allowed_top_pkgs,
+                    snapshot=snap,
                 ):
                     if not hasattr(frontend_obj, "load_site_model") and callable(frontend_obj):
                         frontend_obj = frontend_obj()
@@ -715,6 +716,7 @@ def cmd_import(args: argparse.Namespace) -> int:
                 snap.snapshot_dir,
                 tendcf_root=plugin_root,
                 allowed_snapshot_pkgs=snap.allowed_top_pkgs,
+                snapshot=snap,
             ):
                 if hasattr(importer_obj, "import_site"):
                     result = importer_obj.import_site(src_path, out_dir)

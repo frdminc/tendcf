@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import configparser
+import contextlib
 import csv
 import email.parser
 import hashlib
@@ -39,6 +40,7 @@ import sysconfig
 import tempfile
 import zipfile
 import zlib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -231,6 +233,12 @@ def _pep508_env(*, extra: str = "") -> dict[str, str]:
     vi = sys.version_info
     py_ver = f"{vi.major}.{vi.minor}"
     py_full = f"{vi.major}.{vi.minor}.{vi.micro}"
+    impl_ver = sys.implementation.version
+    implementation_version = f"{impl_ver.major}.{impl_ver.minor}.{impl_ver.micro}"
+    if impl_ver.releaselevel != "final":
+        rl_map = {"alpha": "a", "beta": "b", "candidate": "rc"}
+        rl_tag = rl_map.get(impl_ver.releaselevel, impl_ver.releaselevel[0])
+        implementation_version += f"{rl_tag}{impl_ver.serial}"
     return {
         "os_name": os.name,
         "sys_platform": sys.platform,
@@ -242,7 +250,7 @@ def _pep508_env(*, extra: str = "") -> dict[str, str]:
         "python_version": py_ver,
         "python_full_version": py_full,
         "implementation_name": sys.implementation.name,
-        "implementation_version": py_full,
+        "implementation_version": implementation_version,
         "extra": extra,
     }
 
@@ -384,7 +392,8 @@ def _marker_is_active(expr: str, *, extra: str = "", context: str) -> bool:
             raise PluginEnvError(f"{context}: cannot parse PEP 508 marker {expr!r} at offset {pos}")
         kind = m.lastgroup or ""
         val = m.group(kind)
-        tokens.append((kind, re.sub(r"\s+", " ", val)))
+        # Preserve whitespace inside quoted string literals; normalize whitespace only for operators.
+        tokens.append((kind, re.sub(r"\s+", " ", val) if kind == "op" else val))
         pos = m.end()
 
     norm_extra = normalize_dist_name(extra) if extra else ""
@@ -409,23 +418,25 @@ def _marker_is_active(expr: str, *, extra: str = "", context: str) -> bool:
             left = left and right
         return left
 
-    def resolve_val() -> tuple[str, bool, bool]:
-        """Return (value_str, is_version_var, is_extra_var)."""
+    def resolve_val() -> tuple[str, int, bool]:
+        """Return (value_str, ver_mode, is_extra_var) where ver_mode: 0=str, 1=soft_ver, 2=strict_ver."""
         nonlocal idx
         if idx >= len(tokens):
             raise PluginEnvError(f"{context}: unexpected end of PEP 508 marker {expr!r}")
         kind, val = tokens[idx]
         idx += 1
         if kind == "str":
-            return val[1:-1], False, False
+            return val[1:-1], 0, False
         if kind == "ident":
             if val not in env:
                 raise PluginEnvError(f"{context}: unknown PEP 508 marker variable {val!r}")
-            return (
-                env[val],
-                val in ("python_version", "python_full_version", "implementation_version"),
-                val == "extra",
-            )
+            if val in ("python_version", "python_full_version", "implementation_version"):
+                ver_mode = 2
+            elif val in ("platform_release", "platform_version"):
+                ver_mode = 1
+            else:
+                ver_mode = 0
+            return env[val], ver_mode, (val == "extra")
         raise PluginEnvError(f"{context}: unexpected token {val!r} in PEP 508 marker {expr!r}")
 
     def parse_atom() -> bool:
@@ -455,15 +466,20 @@ def _marker_is_active(expr: str, *, extra: str = "", context: str) -> bool:
             return lhs_cmp in rhs_cmp
         if op == "not in":
             return lhs_cmp not in rhs_cmp
-        is_ver = lhs_ver or rhs_ver
-        if is_ver:
-            if rhs_ver and not lhs_ver:
-                # Reversed order e.g. `'3.11' <= python_version` -> flip comparison
-                flip = {"==": "==", "===": "===", "!=": "!=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
-                if op not in flip:
-                    raise PluginEnvError(f"{context}: unsupported reversed version operator {op!r} in {expr!r}")
-                return _pep440_spec_matches(rhs, flip[op], lhs, context=context)
-            return _pep440_spec_matches(lhs, op, rhs, context=context)
+        ver_mode = max(lhs_ver, rhs_ver)
+        if ver_mode > 0:
+            try:
+                if rhs_ver > lhs_ver:
+                    flip = {"==": "==", "===": "===", "!=": "!=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
+                    if op not in flip:
+                        raise PluginEnvError(f"{context}: unsupported reversed version operator {op!r} in {expr!r}")
+                    return _pep440_spec_matches(rhs, flip[op], lhs, context=context)
+                return _pep440_spec_matches(lhs, op, rhs, context=context)
+            except PluginEnvError:
+                # For platform_release/platform_version (soft_ver == 1), fall back to string
+                # comparison when OS strings are not PEP 440 versions (e.g. "6.8.0-45-generic").
+                if ver_mode == 2:
+                    raise
         if op in ("==", "==="):
             return lhs_cmp == rhs_cmp
         if op == "!=":
@@ -529,7 +545,10 @@ def _parse_requires_dist(headers: list[str], *, wheel_name: str) -> list[ParsedR
 
         specifiers: list[tuple[str, str]] = []
         if rest:
-            for item in rest.split(","):
+            items = rest.split(",")
+            if len(items) > 1 and items[-1].strip() == "":
+                items.pop()
+            for item in items:
                 item_s = item.strip()
                 if not item_s:
                     raise PluginEnvError(f"{ctx}: empty version specifier clause in Requires-Dist {raw!r}")
@@ -888,8 +907,40 @@ def verify_wheel_artifact(
     )
 
 
+def _detect_linux_libc() -> tuple[str, tuple[int, int]] | None:
+    """Detect host Linux libc family ('glibc' or 'musl') and `(major, minor)` version using stdlib only."""
+    # 1. Standard POSIX confstr for glibc (fast & exact on glibc Linux hosts).
+    try:
+        gnu_ver = os.confstr("CS_GNU_LIBC_VERSION")
+        if gnu_ver:
+            m = re.search(r"(\d+)\.(\d+)", gnu_ver)
+            if m:
+                return "glibc", (int(m.group(1)), int(m.group(2)))
+    except (AttributeError, ValueError, OSError):
+        pass
+    # 2. Fallback to platform.libc_ver() for glibc.
+    lib_name, lib_ver = platform.libc_ver()
+    if lib_name.lower() == "glibc" and lib_ver:
+        m = re.match(r"(\d+)\.(\d+)", lib_ver)
+        if m:
+            return "glibc", (int(m.group(1)), int(m.group(2)))
+    # 3. Detect musl via dynamic linker ELF / subprocess-free inspection of /lib/ld-musl-*.so.1.
+    try:
+        for ent in os.scandir("/lib"):
+            if ent.name.startswith("ld-musl-") and ent.name.endswith(".so.1"):
+                # Read version string from musl libc binary if present, else fail closed if unparseable.
+                data = Path(ent.path).read_bytes()
+                m_musl = re.search(rb"musl libc[^\x00]{0,64}?Version\s+(\d+)\.(\d+)", data)
+                if m_musl:
+                    return "musl", (int(m_musl.group(1)), int(m_musl.group(2)))
+                return None
+    except OSError:
+        pass
+    return None
+
+
 def _is_platform_tag_compatible(plat_tag: str) -> bool:
-    """Return True if PEP 425 platform tag `plat_tag` matches the current host OS and CPU architecture."""
+    """Return True if PEP 425 platform tag `plat_tag` matches the current host OS, CPU arch, and libc floor (R2 E)."""
     pt = plat_tag.lower()
     if pt == "any":
         return True
@@ -914,10 +965,26 @@ def _is_platform_tag_compatible(plat_tag: str) -> bool:
     if sys.platform.startswith("linux"):
         if pt == f"linux_{machine}":
             return True
-        if re.match(rf"^manylinux(?:1|2010|2014|_\d+_\d+)_{re.escape(machine)}\Z", pt):
-            return True
-        if re.match(rf"^musllinux_\d+_\d+_{re.escape(machine)}\Z", pt):
-            return True
+        host_libc = _detect_linux_libc()
+        if host_libc is None:
+            return False
+        libc_family, host_ver = host_libc
+        if libc_family == "glibc":
+            if pt == f"manylinux1_{machine}":
+                return host_ver >= (2, 5)
+            if pt == f"manylinux2010_{machine}":
+                return host_ver >= (2, 12)
+            if pt == f"manylinux2014_{machine}":
+                return host_ver >= (2, 17)
+            m_ml = re.match(rf"^manylinux_(\d+)_(\d+)_{re.escape(machine)}\Z", pt)
+            if m_ml:
+                return host_ver >= (int(m_ml.group(1)), int(m_ml.group(2)))
+            return False
+        if libc_family == "musl":
+            m_mu = re.match(rf"^musllinux_(\d+)_(\d+)_{re.escape(machine)}\Z", pt)
+            if m_mu:
+                return host_ver >= (int(m_mu.group(1)), int(m_mu.group(2)))
+            return False
         return False
     if sys.platform == "win32":
         if machine in ("amd64", "x86_64"):
@@ -929,7 +996,7 @@ def _is_platform_tag_compatible(plat_tag: str) -> bool:
 
 
 def _is_python_abi_tag_compatible(py_tag: str, abi_tag: str) -> bool:
-    """Return True if PEP 425 `(py_tag, abi_tag)` matches the running Python interpreter."""
+    """Return True if PEP 425 `(py_tag, abi_tag)` matches the running Python interpreter (exact PEP 425 / packaging.tags rules, R2 E)."""
     vi = sys.version_info
     pt = py_tag.lower()
     at = abi_tag.lower()
@@ -938,35 +1005,36 @@ def _is_python_abi_tag_compatible(py_tag: str, abi_tag: str) -> bool:
     is_freethreaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     cur_cp_abi = f"cp{vi.major}{vi.minor}{'t' if is_freethreaded else ''}"
 
-    # Validate ABI tag first.
+    # 1. Pure-Python generic `py*` tags (always require `none` ABI).
     if at == "none":
-        abi_ok = True
-    elif at == "abi3":
-        abi_ok = is_cpython and vi.major == 3 and not is_freethreaded
-    elif at == cur_cp_abi:
-        abi_ok = is_cpython
-    else:
-        abi_ok = False
-    if not abi_ok:
+        if pt == f"py{vi.major}":
+            return True
+        m_py = re.match(r"^py(\d)(\d+)\Z", pt)
+        if m_py:
+            return int(m_py.group(1)) == vi.major and int(m_py.group(2)) <= vi.minor
+        # CPython `cpXY-none-*` is ONLY valid for the EXACT current Python major.minor (not older cp312-none-any!).
+        if is_cpython and pt == f"cp{vi.major}{vi.minor}":
+            return True
         return False
 
-    # Validate Python tag.
-    if pt == f"py{vi.major}":
-        return True
-    m_py = re.match(r"^py(\d)(\d+)\Z", pt)
-    if m_py:
-        return int(m_py.group(1)) == vi.major and int(m_py.group(2)) <= vi.minor
-    if is_cpython:
-        if pt == f"cp{vi.major}" and at in ("abi3", "none"):
+    if not is_cpython:
+        return False
+
+    # 2. CPython `abi3` tags (non-freethreaded CPython 3.x: `cp3` or `cp3<k>` with 2 <= k <= minor).
+    if at == "abi3":
+        if vi.major != 3 or is_freethreaded:
+            return False
+        if pt == "cp3":
             return True
         m_cp = re.match(r"^cp(\d)(\d+)\Z", pt)
         if m_cp:
-            cp_maj, cp_min = int(m_cp.group(1)), int(m_cp.group(2))
-            if cp_maj != vi.major:
-                return False
-            if at in ("abi3", "none"):
-                return cp_min <= vi.minor
-            return cp_min == vi.minor
+            return int(m_cp.group(1)) == 3 and 2 <= int(m_cp.group(2)) <= vi.minor
+        return False
+
+    # 3. Exact CPython ABI tag (`cpXY` or `cpXYt`): requires exact matching `cpXY` Python tag.
+    if at == cur_cp_abi:
+        return pt == f"cp{vi.major}{vi.minor}"
+
     return False
 
 
@@ -1022,10 +1090,10 @@ def _check_wheel_compatibility(
     except PluginManifestError as exc:
         raise PluginEnvError(str(exc)) from exc
     fn_triples = {(p, a, pl) for p in fn_py for a in fn_abi for pl in fn_plat}
-    missing_in_wheel = sorted("-".join(tri) for tri in (fn_triples - wheel_tag_triples))
-    if missing_in_wheel:
+    if fn_triples != wheel_tag_triples:
         raise PluginEnvError(
-            f"wheel {expected_filename}: filename tags {missing_in_wheel} are absent from WHEEL Tag headers {sorted(raw_tags)}"
+            f"wheel {expected_filename}: filename tags {sorted('-'.join(t) for t in fn_triples)} do not match "
+            f"WHEEL Tag headers {sorted('-'.join(t) for t in wheel_tag_triples)}"
         )
 
     compatible = [
@@ -1112,15 +1180,27 @@ def _validate_config_closures(
     config: SitePluginsConfig,
     verified_by_fn_sha: dict[tuple[str, str], VerifiedWheel],
 ) -> None:
-    """Re-validate every pinned out-of-tree plugin's dependency closure on the current execution host (M3)."""
+    """Re-validate every pinned out-of-tree plugin's entry point and dependency closure on the current host (M3, 4728881816)."""
     for pin in sorted(config.plugins, key=lambda p: (p.kind, p.name)):
         if pin.source != "out-of-tree":
             continue
-        assert pin.wheel_filename and pin.wheel_sha256
+        assert pin.wheel_filename and pin.wheel_sha256 and pin.entry_point_group and pin.entry_point
         p_whl = verified_by_fn_sha.get((pin.wheel_filename, pin.wheel_sha256))
         if p_whl is None:
             raise PluginEnvError(
                 f"missing verified wheel for pinned plugin {pin.kind}/{pin.name} ({pin.wheel_filename})"
+            )
+        # Validate every pin's own entry-point expectations even when multiple pins share one wheel (4728881816).
+        grp_eps = p_whl.ep_map.get(pin.entry_point_group, {})
+        if pin.name not in grp_eps:
+            raise PluginEnvError(
+                f"wheel {p_whl.filename}: missing entry point {pin.name!r} in "
+                f"[{pin.entry_point_group}] (found: {sorted(grp_eps)})"
+            )
+        if grp_eps[pin.name] != pin.entry_point:
+            raise PluginEnvError(
+                f"wheel {p_whl.filename}: entry point {pin.name!r} is "
+                f"{grp_eps[pin.name]!r}, expected {pin.entry_point!r}"
             )
         dep_whls: list[VerifiedWheel] = []
         for dep in pin.dependencies:
@@ -1334,7 +1414,8 @@ def _collect_expected_pins_checked(
     return out
 
 
-def stage_plugin_env(
+@contextlib.contextmanager
+def staged_plugin_env_transaction(
     plugin_env: Path,
     *,
     config: SitePluginsConfig,
@@ -1343,8 +1424,13 @@ def stage_plugin_env(
     site_root: Path | None = None,
     wheel_cache_dir: Path | None = None,
     wheel_search_dirs: list[Path] | None = None,
-) -> Path:
-    """Atomically populate an isolated plugin environment strictly from in-memory verified wheels (H1/M1/M2/M6/M9)."""
+) -> Iterator[Path]:
+    """Two-phase transactional staging with automatic rollback on caller failure (R2 G).
+
+    Stages and verifies the new env, swaps it live while retaining `backup_dir`, yields `resolved_env`
+    so the caller can atomically publish `plugins.toml`, and restores `backup_dir` automatically if
+    publishing `plugins.toml` fails!
+    """
     resolved_env = assert_isolated_plugin_env_path(
         plugin_env, tendcf_root=tendcf_root, site_root=site_root
     )
@@ -1353,7 +1439,6 @@ def stage_plugin_env(
     if resolved_env.parent.is_symlink():
         raise PluginEnvError(f"plugin environment parent must not be a symlink: {resolved_env.parent}")
 
-    # Index freshly verified wheels by (filename, sha256) so conflicting hashes can NEVER alias (M9).
     by_fn_sha: dict[tuple[str, str], VerifiedWheel] = {
         (w.filename, w.sha256): w for w in verified_wheels
     }
@@ -1367,8 +1452,6 @@ def stage_plugin_env(
             all_needed.append(by_fn_sha[(filename, sha256)])
             continue
 
-        # Search: 1) existing env's .verified-wheels/<sha256>-<filename>, 2) shared SHA-256 wheel cache (M6),
-        # 3) optional explicit wheel_search_dirs (e.g. `tendcf plugin restage --wheel-dir`).
         found: VerifiedWheel | None = None
         candidates: list[tuple[Path, bool]] = []
         if existing_env_cache.is_dir() and not existing_env_cache.is_symlink():
@@ -1399,8 +1482,6 @@ def stage_plugin_env(
                 )
                 break
             except PluginEnvError as exc:
-                # N-2: If a stale/corrupted cache entry fails verification, fall through to later
-                # candidates (e.g. explicit --wheel-dir) rather than blocking restage permanently.
                 last_err = exc
                 continue
 
@@ -1415,7 +1496,6 @@ def stage_plugin_env(
             )
         all_needed.append(found)
 
-    # Persist verified wheel copies into shared SHA-256 cache (atomic write; self-heals corrupted cache entry, M6/N-2).
     if wheel_cache_dir is not None:
         if wheel_cache_dir.is_symlink():
             raise PluginEnvError(f"wheel cache directory must not be a symlink: {wheel_cache_dir}")
@@ -1448,6 +1528,8 @@ def stage_plugin_env(
 
     stage_dir = Path(tempfile.mkdtemp(prefix=".plugin-env-stage.", dir=str(resolved_env.parent)))
     os.chmod(stage_dir, 0o700)
+    backup_dir: Path | None = None
+    promoted = False
     try:
         stage_wheels_cache = stage_dir / VERIFIED_WHEELS_DIR
         stage_wheels_cache.mkdir(mode=0o700)
@@ -1460,7 +1542,6 @@ def stage_plugin_env(
                 )
             seen_dist_infos.add(whl.dist_info_dir)
             _extract_verified_wheel_bytes(whl, stage_dir)
-            # Write cached wheel strictly from in-memory verified bytes (M1: zero re-open!).
             (stage_wheels_cache / _cached_wheel_filename(whl.sha256, whl.filename)).write_bytes(whl.raw_bytes)
             receipt_wheels.append(
                 {
@@ -1482,7 +1563,7 @@ def stage_plugin_env(
             json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
 
-        # M3: Re-validate every pinned plugin's dependency closure on this host/interpreter BEFORE promoting!
+        # M3 + 4728881816: Re-validate every pinned plugin's entry points and closure on this host BEFORE promoting!
         _validate_config_closures(config, {(w.filename, w.sha256): w for w in all_needed})
 
         # M9: Verify the staged directory end-to-end BEFORE swapping it live or writing plugins.toml!
@@ -1494,25 +1575,56 @@ def stage_plugin_env(
             check_releasable=True,
         )
 
-        # Atomic swap (replace existing verified plugin env cleanly if present).
-        backup_dir: Path | None = None
         if resolved_env.exists():
             backup_dir = Path(tempfile.mkdtemp(prefix=".plugin-env-old.", dir=str(resolved_env.parent)))
             backup_dir.rmdir()
             os.replace(resolved_env, backup_dir)
-        try:
-            os.replace(stage_dir, resolved_env)
-        except BaseException:
+        os.replace(stage_dir, resolved_env)
+        promoted = True
+
+        yield resolved_env
+    except BaseException:
+        if promoted:
+            failed_dir = Path(tempfile.mkdtemp(prefix=".plugin-env-failed.", dir=str(resolved_env.parent)))
+            failed_dir.rmdir()
+            try:
+                if resolved_env.exists():
+                    os.replace(resolved_env, failed_dir)
+                if backup_dir is not None and backup_dir.exists():
+                    os.replace(backup_dir, resolved_env)
+            finally:
+                shutil.rmtree(failed_dir, ignore_errors=True)
+        else:
             if backup_dir is not None and backup_dir.exists() and not resolved_env.exists():
                 os.replace(backup_dir, resolved_env)
-            raise
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+    else:
         if backup_dir is not None and backup_dir.exists():
             shutil.rmtree(backup_dir, ignore_errors=True)
-    except BaseException:
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        raise
 
-    return resolved_env
+
+def stage_plugin_env(
+    plugin_env: Path,
+    *,
+    config: SitePluginsConfig,
+    verified_wheels: list[VerifiedWheel],
+    tendcf_root: Path | None = None,
+    site_root: Path | None = None,
+    wheel_cache_dir: Path | None = None,
+    wheel_search_dirs: list[Path] | None = None,
+) -> Path:
+    """Atomically populate an isolated plugin environment strictly from in-memory verified wheels (H1/M1/M2/M6/M9)."""
+    with staged_plugin_env_transaction(
+        plugin_env,
+        config=config,
+        verified_wheels=verified_wheels,
+        tendcf_root=tendcf_root,
+        site_root=site_root,
+        wheel_cache_dir=wheel_cache_dir,
+        wheel_search_dirs=wheel_search_dirs,
+    ) as staged:
+        return staged
 
 
 def _verify_on_disk_dist_info_record(env_dir: Path, dist_info_path: Path) -> tuple[str, str]:

@@ -33,7 +33,7 @@ import sys
 import sysconfig
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType, ModuleType
@@ -454,6 +454,7 @@ class _OOTRuntimeSnapshot:
     snapshot_dir: Path
     allowed_top_pkgs: frozenset[str]
     loaded_modules: set[str]
+    private_modules: dict[str, ModuleType] = field(default_factory=dict)
 
 
 # Active per-plugin private 0700 runtime snapshots materialized strictly from in-memory
@@ -475,58 +476,86 @@ def get_active_plugin_snapshot(resolved_env: Path, kind: str, name: str) -> _OOT
     return _ACTIVE_OOT_SNAPSHOTS.get((str(resolved_env.resolve(strict=False)), kind, name))
 
 
-def _site_packages_roots() -> tuple[Path, ...]:
-    """Return canonical purelib/platlib site-packages paths to strip from plugin `sys.path` (H1)."""
+def _verified_interpreter_site_roots() -> tuple[Path, ...]:
+    """Return ONLY the active interpreter's own canonical purelib/platlib under sys.prefix/sys.base_prefix (R2 A).
+
+    Never admits arbitrary `PYTHONPATH` directories that merely happen to be named `site-packages`.
+    """
+    prefixes = (Path(sys.prefix).resolve(strict=False), Path(sys.base_prefix).resolve(strict=False))
     roots: list[Path] = []
     for key in ("purelib", "platlib"):
         val = sysconfig.get_path(key)
-        if val:
-            rp = Path(val).resolve(strict=False)
+        if not val:
+            continue
+        rp = Path(val).resolve(strict=False)
+        if any(rp == p or rp.is_relative_to(p) for p in prefixes):
             if rp not in roots:
                 roots.append(rp)
     return tuple(roots)
 
 
-def _is_site_packages_path(rp: Path, site_roots: tuple[Path, ...]) -> bool:
+def _is_any_site_packages_path(rp: Path, site_roots: tuple[Path, ...]) -> bool:
     if any(rp == sr or rp.is_relative_to(sr) for sr in site_roots):
         return True
     return any(part in ("site-packages", "dist-packages") for part in rp.parts)
 
 
-def _allowed_stdlib_and_compiler_roots(tendcf_root: Path | None) -> tuple[Path, ...]:
-    """Return allowed stdlib + `tendcf` source roots (explicitly EXCLUDING site-packages/purelib/platlib)."""
+def _allowed_tendcf_compiler_roots(tendcf_root: Path | None) -> tuple[Path, ...]:
+    roots: list[Path] = [Path(__file__).resolve().parent.parent]
+    if tendcf_root is not None:
+        tc = (tendcf_root / "compiler").resolve(strict=False)
+        if tc not in roots:
+            roots.append(tc)
+    return tuple(roots)
+
+
+def _allowed_stdlib_roots() -> tuple[Path, ...]:
+    """Return canonical Python stdlib/platstdlib roots (strictly excluding site-packages)."""
+    site_roots = _verified_interpreter_site_roots()
     roots: list[Path] = [Path(os.__file__).resolve().parent]
     for key in ("stdlib", "platstdlib"):
         val = sysconfig.get_path(key)
         if val:
             rp = Path(val).resolve(strict=False)
-            if rp not in roots:
+            if not _is_any_site_packages_path(rp, site_roots) and rp not in roots:
                 roots.append(rp)
-    if tendcf_root is not None:
-        tc = (tendcf_root / "compiler").resolve(strict=False)
-        if tc not in roots:
-            roots.append(tc)
-    here_compiler = Path(__file__).resolve().parent.parent
-    if here_compiler not in roots:
-        roots.append(here_compiler)
     return tuple(roots)
 
 
-def _is_allowed_system_module_file(mod_file: Path, tendcf_root: Path | None, *, module_name: str = "") -> bool:
-    """True for Python stdlib, `tendcf`, or explicitly allowlisted base compiler dependencies ONLY (H1)."""
-    site_roots = _site_packages_roots()
+def _is_verified_origin_for_module(
+    mod_file: Path,
+    *,
+    module_name: str,
+    tendcf_root: Path | None,
+    snapshot_dir: Path,
+    snap_pkgs: frozenset[str],
+) -> bool:
+    """Strict origin-binding predicate per module top-level package (R2 A)."""
     top = module_name.split(".", 1)[0] if module_name else ""
-    if not _is_site_packages_path(mod_file, site_roots):
-        for root in _allowed_stdlib_and_compiler_roots(tendcf_root):
-            if mod_file == root or mod_file.is_relative_to(root):
-                return True
-        # CPython stdlib zip / lib-dynload under base_prefix (excluding site-packages).
-        base_pref = Path(sys.base_prefix).resolve(strict=False)
-        if mod_file.is_relative_to(base_pref):
+    site_roots = _verified_interpreter_site_roots()
+
+    # 1. If the plugin's own signed wheel closure provides `top`, it MUST come strictly from `snapshot_dir`.
+    if top in snap_pkgs:
+        return mod_file.is_relative_to(snapshot_dir)
+
+    # 2. `tendcf` MUST come strictly from the verified compiler source root.
+    if top == "tendcf":
+        return any(mod_file == r or mod_file.is_relative_to(r) for r in _allowed_tendcf_compiler_roots(tendcf_root))
+
+    # 3. Verified base compiler runtime deps MUST come strictly from the active interpreter's own site-packages.
+    if top in ALLOWED_BASE_COMPILER_TOP_PKGS:
+        return any(mod_file == sr or mod_file.is_relative_to(sr) for sr in site_roots)
+
+    # 4. Python stdlib MUST come strictly from stdlib/base_prefix (never any site-packages).
+    if top in sys.stdlib_module_names or top in sys.builtin_module_names:
+        if _is_any_site_packages_path(mod_file, site_roots):
+            return False
+        if any(mod_file == r or mod_file.is_relative_to(r) for r in _allowed_stdlib_roots()):
             return True
-        return False
-    # Inside site-packages: ONLY verified base compiler runtime packages are allowed!
-    return top in ALLOWED_BASE_COMPILER_TOP_PKGS
+        base_pref = Path(sys.base_prefix).resolve(strict=False)
+        return mod_file.is_relative_to(base_pref)
+
+    return False
 
 
 def _discover_snapshot_top_pkgs(snapshot_dir: Path) -> frozenset[str]:
@@ -545,32 +574,25 @@ def _discover_snapshot_top_pkgs(snapshot_dir: Path) -> frozenset[str]:
     return frozenset(stems)
 
 
-def _filter_sys_path_for_plugin_env(
+def _build_isolated_paths(
     saved_path: list[str],
-    resolved_env: Path,
+    snapshot_dir: Path,
     tendcf_root: Path | None,
-) -> tuple[list[str], list[str]]:
-    """Build strict `(plugin_sys_path, site_packages_paths)` excluding CWD, ambient PYTHONPATH, and site-packages (H1)."""
-    site_roots = _site_packages_roots()
-    allowed_roots = _allowed_stdlib_and_compiler_roots(tendcf_root)
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Build strict `(plugin_sys_path, tendcf_dirs, stdlib_dirs, verified_base_site_dirs)` (R2 A).
+
+    Strips CWD, ambient `PYTHONPATH`, and EVERY external `site-packages` directory.
+    """
+    verified_site_roots = _verified_interpreter_site_roots()
+    tendcf_roots = _allowed_tendcf_compiler_roots(tendcf_root)
+    stdlib_roots = _allowed_stdlib_roots()
     base_pref = Path(sys.base_prefix).resolve(strict=False)
 
-    filtered: list[str] = [str(resolved_env)]
-    seen: set[str] = {str(resolved_env)}
-    site_paths: list[str] = []
-    seen_site: set[str] = set()
+    tendcf_dirs = [str(r) for r in tendcf_roots]
+    verified_base_site_dirs = [str(r) for r in verified_site_roots if r.is_dir()]
 
-    # Always include tendcf's own compiler dir so `import tendcf...` works without site-packages.
-    here_compiler = str(Path(__file__).resolve().parent.parent)
-    if here_compiler not in seen:
-        seen.add(here_compiler)
-        filtered.append(here_compiler)
-    if tendcf_root is not None:
-        tc_str = str((tendcf_root / "compiler").resolve(strict=False))
-        if tc_str not in seen:
-            seen.add(tc_str)
-            filtered.append(tc_str)
-
+    stdlib_dirs: list[str] = []
+    seen_stdlib: set[str] = set()
     for entry in saved_path:
         if not entry or entry == ".":
             continue
@@ -578,47 +600,62 @@ def _filter_sys_path_for_plugin_env(
             rp = Path(entry).resolve(strict=False)
         except OSError:
             continue
-        if _is_site_packages_path(rp, site_roots):
-            if entry not in seen_site:
-                seen_site.add(entry)
-                site_paths.append(entry)
+        if _is_any_site_packages_path(rp, verified_site_roots):
             continue
-        if any(rp == ar or rp.is_relative_to(ar) for ar in allowed_roots) or rp.is_relative_to(base_pref):
-            if entry not in seen:
-                seen.add(entry)
-                filtered.append(entry)
-    return filtered, site_paths
+        if any(rp == sr or rp.is_relative_to(sr) for sr in stdlib_roots) or rp.is_relative_to(base_pref):
+            if entry not in seen_stdlib:
+                seen_stdlib.add(entry)
+                stdlib_dirs.append(entry)
+    for sr in stdlib_roots:
+        s = str(sr)
+        if s not in seen_stdlib and sr.is_dir():
+            seen_stdlib.add(s)
+            stdlib_dirs.append(s)
+
+    # Public sys.path inside the context contains ONLY snapshot_dir + tendcf_dirs + stdlib_dirs (ZERO site-packages!).
+    plugin_sys_path: list[str] = [str(snapshot_dir)]
+    for d in (*tendcf_dirs, *stdlib_dirs):
+        if d not in plugin_sys_path:
+            plugin_sys_path.append(d)
+    return plugin_sys_path, tendcf_dirs, stdlib_dirs, verified_base_site_dirs
 
 
-class _StrictPluginImportBlocker:
-    """`sys.meta_path` guard refusing any top-level import outside stdlib, verified base compiler deps, and the selected plugin closure (H1, H4)."""
+class _IsolatedOriginFinder:
+    """Authoritative `sys.meta_path` finder binding each allowed top-level package strictly to its verified origin (R2 A)."""
 
-    def __init__(self, allowed_top_pkgs: frozenset[str]) -> None:
-        self._allowed = allowed_top_pkgs
-
-    def find_spec(
+    def __init__(
         self,
-        fullname: str,
-        path: Sequence[str] | None = None,
-        target: ModuleType | None = None,
-    ) -> Any:
-        top = fullname.split(".", 1)[0]
-        if top in self._allowed:
-            return None
+        *,
+        snapshot_dir: Path,
+        snap_pkgs: frozenset[str],
+        tendcf_dirs: list[str],
+        stdlib_dirs: list[str],
+        verified_base_site_dirs: list[str],
+    ) -> None:
+        self._snapshot_dir = snapshot_dir
+        self._snap_pkgs = snap_pkgs
+        self._tendcf_dirs = tuple(tendcf_dirs)
+        self._stdlib_dirs = tuple(stdlib_dirs)
+        self._base_site_dirs = tuple(verified_base_site_dirs)
+
+    def _allowed_dirs_for_top(self, top: str) -> tuple[tuple[str, ...], tuple[Path, ...]]:
+        if top in self._snap_pkgs:
+            return (str(self._snapshot_dir),), (self._snapshot_dir,)
+        if top == "tendcf":
+            return self._tendcf_dirs, tuple(Path(d).resolve(strict=False) for d in self._tendcf_dirs)
+        if top in ALLOWED_BASE_COMPILER_TOP_PKGS:
+            return self._base_site_dirs, tuple(Path(d).resolve(strict=False) for d in self._base_site_dirs)
+        if top in sys.stdlib_module_names or top in sys.builtin_module_names:
+            return self._stdlib_dirs, (
+                *tuple(Path(d).resolve(strict=False) for d in self._stdlib_dirs),
+                Path(sys.base_prefix).resolve(strict=False),
+            )
         raise ModuleNotFoundError(
-            f"import of {fullname!r} blocked by tendcf isolated plugin import policy "
+            f"import of {top!r} blocked by tendcf isolated plugin import policy "
             "(not in selected plugin's signed wheel closure, stdlib, or verified base compiler deps)",
-            name=fullname,
+            name=top,
         )
 
-
-class _RestrictedBaseDepsFinder:
-    """`sys.meta_path` fallback resolving ONLY `ALLOWED_BASE_COMPILER_TOP_PKGS` from interpreter site-packages without exposing site-packages on `sys.path` (H1)."""
-
-    def __init__(self, site_paths: list[str], allowed_base_pkgs: frozenset[str]) -> None:
-        self._site_paths = tuple(site_paths)
-        self._allowed_base = allowed_base_pkgs
-
     def find_spec(
         self,
         fullname: str,
@@ -626,10 +663,33 @@ class _RestrictedBaseDepsFinder:
         target: ModuleType | None = None,
     ) -> Any:
         top = fullname.split(".", 1)[0]
-        if top not in self._allowed_base or not self._site_paths:
+        allowed_strs, allowed_roots = self._allowed_dirs_for_top(top)
+        if path is not None:
+            # Restrict submodule search paths strictly to subdirectories of allowed_roots!
+            search_path = [
+                p for p in path
+                if isinstance(p, str)
+                and any(
+                    Path(p).resolve(strict=False) == ar or Path(p).resolve(strict=False).is_relative_to(ar)
+                    for ar in allowed_roots
+                )
+            ]
+        else:
+            search_path = list(allowed_strs)
+        if not search_path:
             return None
-        search_path = list(path) if path is not None else list(self._site_paths)
-        return importlib.machinery.PathFinder.find_spec(fullname, search_path, target)
+        spec = importlib.machinery.PathFinder.find_spec(fullname, search_path, target)
+        if spec is None:
+            return None
+        origin = getattr(spec, "origin", None)
+        if isinstance(origin, str) and origin not in ("built-in", "frozen", "namespace"):
+            rp = Path(origin).resolve(strict=False)
+            if not any(rp == ar or rp.is_relative_to(ar) for ar in allowed_roots):
+                raise ModuleNotFoundError(
+                    f"import of {fullname!r} resolved to unverified origin {rp}",
+                    name=fullname,
+                )
+        return spec
 
 
 @contextlib.contextmanager
@@ -638,16 +698,19 @@ def plugin_env_import_context(
     *,
     tendcf_root: Path | None = None,
     allowed_snapshot_pkgs: frozenset[str] | None = None,
+    snapshot: _OOTRuntimeSnapshot | None = None,
 ) -> Iterator[None]:
-    """Scope `sys.path`, `sys.meta_path`, `sys.modules`, `sys.dont_write_bytecode`, and private `sys.pycache_prefix` (H1, H2, H4).
+    """Scope `sys.path`, `sys.meta_path`, `sys.modules`, `sys.dont_write_bytecode`, and private `sys.pycache_prefix` (R2 A, B, F).
 
     Enforces:
-    - `sys.path` excludes CWD, ambient `PYTHONPATH`, and `site-packages`/`purelib`/`platlib`.
-    - `sys.meta_path` blocks any import outside stdlib, builtins, verified base compiler deps,
-      and the selected plugin's signed wheel closure (covers both init and lazy invocation!).
-    - Pre-loaded ambient/sibling modules in `sys.modules` outside the allowed set are hidden
-      for the duration of the context so optional/lazy imports cannot leak unrelated tools or
-      sibling plugins into the selected plugin.
+    - `sys.path` excludes CWD, ambient `PYTHONPATH`, and ALL `site-packages`/`purelib`/`platlib`.
+    - `sys.meta_path` is replaced with `[BuiltinImporter, FrozenImporter, _IsolatedOriginFinder]`
+      so every allowed top-level package resolves STRICTLY from its verified origin (no ambient
+      site-packages or third-party meta_path hooks).
+    - Cached host `sys.modules` entries that are outside the verified origin set (or shadowed by
+      the selected plugin's own signed closure) are saved and removed before entry, the plugin's
+      private module cache is mounted while inside, and upon exit ALL plugin modules are unmounted
+      and EVERY displaced host module is unconditionally restored!
     """
     saved_path = list(sys.path)
     saved_meta_path = list(sys.meta_path)
@@ -660,44 +723,85 @@ def plugin_env_import_context(
         if allowed_snapshot_pkgs is not None
         else _discover_snapshot_top_pkgs(resolved_target)
     )
-    allowed_top = (
-        frozenset(sys.stdlib_module_names)
-        | frozenset(sys.builtin_module_names)
-        | ALLOWED_BASE_COMPILER_TOP_PKGS
-        | snap_pkgs
+    plugin_sys_path, tendcf_dirs, stdlib_dirs, verified_base_site_dirs = _build_isolated_paths(
+        saved_path, resolved_target, tendcf_root
     )
-    filtered_path, site_paths = _filter_sys_path_for_plugin_env(saved_path, resolved_target, tendcf_root)
 
-    # Temporarily hide any pre-loaded ambient or sibling module in sys.modules not permitted for this plugin.
-    hidden_modules: dict[str, Any] = {}
+    # Save & displace ANY host module that is either (a) shadowed by `snap_pkgs`, (b) outside
+    # stdlib/base-compiler-deps, or (c) an allowlisted name whose cached `__file__` is from an
+    # unverified origin (R2 A, F).
+    saved_host_modules: dict[str, Any] = {}
     for m_name, m_obj in list(sys.modules.items()):
         top = m_name.split(".", 1)[0]
-        if top in sys.stdlib_module_names or top in sys.builtin_module_names or top in ALLOWED_BASE_COMPILER_TOP_PKGS:
+        if top in snap_pkgs:
+            if not _module_is_under_dir(m_obj, resolved_target):
+                saved_host_modules[m_name] = sys.modules.pop(m_name)
             continue
-        if top in snap_pkgs and _module_is_under_dir(m_obj, resolved_target):
+        if top in sys.builtin_module_names:
             continue
-        hidden_modules[m_name] = sys.modules.pop(m_name)
+        mod_file = getattr(m_obj, "__file__", None)
+        if top in sys.stdlib_module_names or top in ALLOWED_BASE_COMPILER_TOP_PKGS:
+            if isinstance(mod_file, str):
+                rp = Path(mod_file).resolve(strict=False)
+                if _is_verified_origin_for_module(
+                    rp,
+                    module_name=m_name,
+                    tendcf_root=tendcf_root,
+                    snapshot_dir=resolved_target,
+                    snap_pkgs=snap_pkgs,
+                ):
+                    continue
+                saved_host_modules[m_name] = sys.modules.pop(m_name)
+                continue
+            # Built-in / frozen / namespace stdlib module without __file__.
+            if top in sys.stdlib_module_names:
+                continue
+            saved_host_modules[m_name] = sys.modules.pop(m_name)
+            continue
+        saved_host_modules[m_name] = sys.modules.pop(m_name)
 
-    blocker = _StrictPluginImportBlocker(allowed_top)
-    base_finder = _RestrictedBaseDepsFinder(site_paths, ALLOWED_BASE_COMPILER_TOP_PKGS)
+    # Mount this snapshot's private module bindings into sys.modules for the active call.
+    if snapshot is not None:
+        for pm_name, pm_obj in snapshot.private_modules.items():
+            sys.modules[pm_name] = pm_obj
+
+    origin_finder = _IsolatedOriginFinder(
+        snapshot_dir=resolved_target,
+        snap_pkgs=snap_pkgs,
+        tendcf_dirs=tendcf_dirs,
+        stdlib_dirs=stdlib_dirs,
+        verified_base_site_dirs=verified_base_site_dirs,
+    )
 
     with tempfile.TemporaryDirectory(prefix="tendcf-pycache.") as pycache_td:
         os.chmod(pycache_td, 0o700)
         sys.dont_write_bytecode = True
         sys.pycache_prefix = pycache_td
-        sys.path[:] = filtered_path
-        sys.meta_path[:] = [blocker, *saved_meta_path, base_finder]
+        sys.path[:] = plugin_sys_path
+        sys.meta_path[:] = [
+            importlib.machinery.BuiltinImporter,
+            importlib.machinery.FrozenImporter,
+            origin_finder,
+        ]
         importlib.invalidate_caches()
         try:
             yield
         finally:
+            # Harvest and unmount ALL plugin-closure modules from global sys.modules (R2 F, 4728881849).
+            for m_name, m_obj in list(sys.modules.items()):
+                top = m_name.split(".", 1)[0]
+                if top in snap_pkgs or _module_is_under_dir(m_obj, resolved_target):
+                    popped = sys.modules.pop(m_name, None)
+                    if snapshot is not None and popped is not None and _module_is_under_dir(popped, resolved_target):
+                        snapshot.private_modules[m_name] = popped
+                        snapshot.loaded_modules.add(m_name)
+            # Unconditionally restore EVERY displaced host module binding!
+            for m_name, m_obj in saved_host_modules.items():
+                sys.modules[m_name] = m_obj
             sys.path[:] = saved_path
             sys.meta_path[:] = saved_meta_path
             sys.dont_write_bytecode = saved_dont_write
             sys.pycache_prefix = saved_pycache_prefix
-            for m_name, m_obj in hidden_modules.items():
-                if m_name not in sys.modules:
-                    sys.modules[m_name] = m_obj
             importlib.invalidate_caches()
 
 
@@ -737,26 +841,28 @@ def load_out_of_tree_plugin(
     *,
     config: Any,  # SitePluginsConfig
     plugin_env: Path,
-    tendcf_root: Path | None = None,
     site_root: Path | None = None,
+    tendcf_root: Path | None = None,
     check_releasable: bool = False,
     now: datetime | None = None,
 ) -> Any:
     """Load an explicitly pinned out-of-tree `frontend` or `importer` plugin from a private verified snapshot.
 
-    Enforces (H1, H2, H4, M3, M4):
+    Enforces (R1 H1/H2/H4/M3/M4 + R2 A/B/D/F):
     - Supervisor renderers are never loadable out-of-tree; built-in names are reserved.
-    - Exact pin must exist in `plugins.toml` (`source = "out-of-tree"`), unexpired (`expires_at > now`).
-    - Primary AND signing subkey fingerprints must not be revoked; when `site_root` is provided,
-      verifies signer is STILL reachable in the current Web of Trust.
+    - `site_root` is REQUIRED so live OpenPGP Web-of-Trust reachability & keyring verification
+      can NEVER be skipped on activation (R2 D).
+    - Exact pin must exist in `plugins.toml` (`source = "out-of-tree"`), unexpired (`expires_at > now`),
+      and neither primary nor signing subkey revoked.
     - Isolated `plugin_env` passes full byte-for-byte pinned-wheel anchoring, wheel tag & Requires-Python
       checks, host dependency-closure validation, zero `__pycache__`/`.pyc`, receipt digest, and
       non-deduplicating `*.dist-info` checks.
     - Materializes ONLY the selected plugin wheel and its own signed `pin.dependencies` from
       SHA-256-verified in-memory bytes into a private 0700 snapshot directory (zero TOCTOU against
       concurrent restage and zero exposure of sibling plugins!).
-    - Imports inside strict `plugin_env_import_context` (no site-packages/CWD/PYTHONPATH, strict
-      `sys.meta_path` allowlist, ambient `sys.modules` hidden, `dont_write_bytecode=True`).
+    - Imports the module AND resolves the full `module:attr` chain strictly INSIDE
+      `plugin_env_import_context` (origin-bound `sys.meta_path`, zero site-packages/CWD/PYTHONPATH,
+      private per-snapshot module cache, unconditional host `sys.modules` restoration on exit).
     """
     from .plugin_env import (
         PluginEnvError,
@@ -778,6 +884,10 @@ def load_out_of_tree_plugin(
     if name in RESERVED_PLUGIN_NAMES.get(kind, frozenset()):
         raise PluginError(
             f"out-of-tree {kind} plugin name {name!r} is reserved for built-in tendcf plugins"
+        )
+    if site_root is None:
+        raise PluginError(
+            f"out-of-tree {kind} plugin {name!r} activation requires site_root for live OpenPGP Web-of-Trust verification"
         )
 
     pin = config.get_plugin(kind, name)
@@ -805,14 +915,13 @@ def load_out_of_tree_plugin(
                 historical=False,
                 as_of=current_time,
             )
-        if site_root is not None:
-            verify_signer_reachable_in_wot(
-                pin.signer_fingerprint,
-                signing_subkey_fingerprint=pin.signing_subkey_fingerprint,
-                site_root=site_root,
-                policy=config.trust,
-                historical=False,
-            )
+        verify_signer_reachable_in_wot(
+            pin.signer_fingerprint,
+            signing_subkey_fingerprint=pin.signing_subkey_fingerprint,
+            site_root=site_root,
+            policy=config.trust,
+            historical=False,
+        )
     except PluginTrustError as exc:
         raise PluginError(str(exc)) from exc
 
@@ -849,20 +958,18 @@ def load_out_of_tree_plugin(
     if top_pkg in ("tendcf", "nix2cf"):
         raise PluginError(f"out-of-tree plugin entry point {ep.value!r} attempts to shadow {top_pkg!r}")
 
-    # Evict any cached modules from OTHER active plugin snapshots so sibling plugins never share state (H4).
     for other_key, other_snap in list(_ACTIVE_OOT_SNAPSHOTS.items()):
         if other_key != snap_key:
             _evict_oot_env_modules(other_snap.snapshot_dir, other_snap.loaded_modules)
+            other_snap.private_modules.clear()
             shutil.rmtree(other_snap.snapshot_dir, ignore_errors=True)
             _ACTIVE_OOT_SNAPSHOTS.pop(other_key, None)
 
-    # Reuse existing private snapshot ONLY if the exact digest matches and directory is intact;
-    # otherwise evict all old modules, tear down the old snapshot, and materialize a fresh 0700 snapshot
-    # strictly from the SHA-256-verified in-memory `closure_wheels` (zero TOCTOU, H2/H4!).
     snap = _ACTIVE_OOT_SNAPSHOTS.get(snap_key)
     if snap is None or snap.digest != expected_digest or not snap.snapshot_dir.is_dir():
         if snap is not None:
             _evict_oot_env_modules(snap.snapshot_dir, snap.loaded_modules)
+            snap.private_modules.clear()
             shutil.rmtree(snap.snapshot_dir, ignore_errors=True)
             _ACTIVE_OOT_SNAPSHOTS.pop(snap_key, None)
         snap_dir = Path(tempfile.mkdtemp(prefix="tendcf-plugin-snap.")).resolve(strict=True)
@@ -880,86 +987,93 @@ def load_out_of_tree_plugin(
             snapshot_dir=snap_dir,
             allowed_top_pkgs=allowed_pkgs,
             loaded_modules=set(),
+            private_modules={},
         )
         _ACTIVE_OOT_SNAPSHOTS[snap_key] = snap
 
-    # Evict any prior cached copy of this plugin package loaded outside `snap.snapshot_dir`.
-    prior_mod = sys.modules.get(mod_name)
-    if prior_mod is not None and not _module_is_under_dir(prior_mod, snap.snapshot_dir):
-        for k in [m for m in list(sys.modules) if m == top_pkg or m.startswith(top_pkg + ".")]:
-            sys.modules.pop(k, None)
-
-    before_modules = set(sys.modules)
+    # R2 B: Import the module AND resolve the entire attribute chain strictly INSIDE the isolated context,
+    # validating provenance of every module loaded during BOTH module init AND attribute lookup!
     with plugin_env_import_context(
         snap.snapshot_dir,
         tendcf_root=tendcf_root,
         allowed_snapshot_pkgs=snap.allowed_top_pkgs,
+        snapshot=snap,
     ):
+        before_in_ctx = set(sys.modules)
         try:
             mod = importlib.import_module(mod_name)
         except Exception as exc:
-            for leaked in set(sys.modules) - before_modules:
+            for leaked in set(sys.modules) - before_in_ctx:
                 sys.modules.pop(leaked, None)
             raise PluginError(f"failed to import out-of-tree plugin module {mod_name!r}: {exc}") from exc
 
-    mod_file = getattr(mod, "__file__", None)
-    if not isinstance(mod_file, str):
-        for leaked in set(sys.modules) - before_modules:
-            sys.modules.pop(leaked, None)
-        raise PluginError(f"out-of-tree plugin module {mod_name!r} has no __file__ (refused)")
-    resolved_mod_file = Path(mod_file).resolve(strict=True)
-    if resolved_mod_file.suffix.lower() in (".pyc", ".pyo") or "__pycache__" in resolved_mod_file.parts:
-        for leaked in set(sys.modules) - before_modules:
-            sys.modules.pop(leaked, None)
-        raise PluginError(
-            f"out-of-tree plugin module {mod_name!r} resolved to bytecode {resolved_mod_file} (refused)"
-        )
-    if not resolved_mod_file.is_relative_to(snap.snapshot_dir):
-        for leaked in set(sys.modules) - before_modules:
-            sys.modules.pop(leaked, None)
-        raise PluginError(
-            f"out-of-tree plugin module {mod_name!r} loaded from {resolved_mod_file}, "
-            f"outside private verified snapshot {snap.snapshot_dir} (ambient shadowing refused)"
-        )
+        mod_file = getattr(mod, "__file__", None)
+        if not isinstance(mod_file, str):
+            for leaked in set(sys.modules) - before_in_ctx:
+                sys.modules.pop(leaked, None)
+            raise PluginError(f"out-of-tree plugin module {mod_name!r} has no __file__ (refused)")
+        resolved_mod_file = Path(mod_file).resolve(strict=True)
+        if resolved_mod_file.suffix.lower() in (".pyc", ".pyo") or "__pycache__" in resolved_mod_file.parts:
+            for leaked in set(sys.modules) - before_in_ctx:
+                sys.modules.pop(leaked, None)
+            raise PluginError(
+                f"out-of-tree plugin module {mod_name!r} resolved to bytecode {resolved_mod_file} (refused)"
+            )
+        if not resolved_mod_file.is_relative_to(snap.snapshot_dir):
+            for leaked in set(sys.modules) - before_in_ctx:
+                sys.modules.pop(leaked, None)
+            raise PluginError(
+                f"out-of-tree plugin module {mod_name!r} loaded from {resolved_mod_file}, "
+                f"outside private verified snapshot {snap.snapshot_dir} (ambient shadowing refused)"
+            )
 
-    # Verify every newly imported module came strictly from `snap.snapshot_dir`, stdlib, or verified base compiler deps (H1, H2, H4).
-    newly_loaded = sorted(set(sys.modules) - before_modules)
-    for new_name in newly_loaded:
-        new_mod = sys.modules.get(new_name)
-        new_file = getattr(new_mod, "__file__", None)
-        if not isinstance(new_file, str):
-            if _module_is_under_dir(new_mod, snap.snapshot_dir):
-                snap.loaded_modules.add(new_name)
-            continue
-        p = Path(new_file).resolve(strict=False)
-        if p.is_relative_to(snap.snapshot_dir):
-            if p.suffix.lower() in (".pyc", ".pyo") or "__pycache__" in p.parts:
+        obj: Any = mod
+        for part in attr_path.split("."):
+            try:
+                if not hasattr(obj, part):
+                    raise PluginError(
+                        f"out-of-tree plugin {name!r}: entry point {ep.value!r} missing attribute {part!r}"
+                    )
+                obj = getattr(obj, part)
+            except PluginError:
+                for leaked in set(sys.modules) - before_in_ctx:
+                    sys.modules.pop(leaked, None)
+                raise
+            except Exception as exc:
+                for leaked in set(sys.modules) - before_in_ctx:
+                    sys.modules.pop(leaked, None)
+                raise PluginError(
+                    f"out-of-tree plugin {name!r}: failed resolving entry point {ep.value!r} attribute {part!r}: {exc}"
+                ) from exc
+
+        newly_loaded = sorted(set(sys.modules) - before_in_ctx)
+        for new_name in newly_loaded:
+            new_mod = sys.modules.get(new_name)
+            new_file = getattr(new_mod, "__file__", None)
+            if not isinstance(new_file, str):
+                continue
+            p = Path(new_file).resolve(strict=False)
+            if p.is_relative_to(snap.snapshot_dir):
+                if p.suffix.lower() in (".pyc", ".pyo") or "__pycache__" in p.parts:
+                    for leaked in newly_loaded:
+                        sys.modules.pop(leaked, None)
+                    raise PluginError(
+                        f"out-of-tree plugin import loaded unexpected bytecode inside plugin snapshot: {p}"
+                    )
+            elif not _is_verified_origin_for_module(
+                p,
+                module_name=new_name,
+                tendcf_root=tendcf_root,
+                snapshot_dir=snap.snapshot_dir,
+                snap_pkgs=snap.allowed_top_pkgs,
+            ):
                 for leaked in newly_loaded:
                     sys.modules.pop(leaked, None)
                 raise PluginError(
-                    f"out-of-tree plugin import loaded unexpected bytecode inside plugin snapshot: {p}"
+                    f"out-of-tree plugin {name!r} imported unexpected external module {new_name!r} from {p} "
+                    f"(outside verified origin for {new_name!r})"
                 )
-            snap.loaded_modules.add(new_name)
-        elif not _is_allowed_system_module_file(p, tendcf_root, module_name=new_name):
-            for leaked in newly_loaded:
-                sys.modules.pop(leaked, None)
-            raise PluginError(
-                f"out-of-tree plugin {name!r} imported unexpected external module {new_name!r} from {p} "
-                f"(outside private verified snapshot {snap.snapshot_dir})"
-            )
 
-    snap.loaded_modules.add(mod_name)
-    for m_name, m_obj in list(sys.modules.items()):
-        if _module_is_under_dir(m_obj, snap.snapshot_dir):
-            snap.loaded_modules.add(m_name)
-
-    obj: Any = mod
-    for part in attr_path.split("."):
-        if not hasattr(obj, part):
-            raise PluginError(
-                f"out-of-tree plugin {name!r}: entry point {ep.value!r} missing attribute {part!r}"
-            )
-        obj = getattr(obj, part)
     return obj
 
 

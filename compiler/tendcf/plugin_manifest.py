@@ -629,7 +629,7 @@ def parse_release_manifest_bytes(raw_bytes: bytes, *, source_label: str = "plugi
     try:
         text = raw_bytes.decode("utf-8")
         data = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise PluginManifestError(f"{source_label} is not valid UTF-8 JSON: {exc}") from exc
 
     if not isinstance(data, dict):
@@ -1209,15 +1209,18 @@ def file_bytes_sha256_or_empty(path: Path) -> str:
 
 
 @contextlib.contextmanager
-def site_plugins_mutation_lock(site_root: Path) -> Iterator[None]:
-    """Serialize all `plugins.toml` and `plugins/keyring/` mutations for `site_root` across processes (H3).
+def site_plugins_mutation_lock(*targets: Path) -> Iterator[None]:
+    """Serialize all `plugins.toml` and `plugins/keyring/` mutations across processes (H3, R2 C).
 
-    Uses an exclusive `fcntl.flock` lock file inside a per-UID 0700 directory under the system
-    temp dir keyed by canonical `site_root` path so it never leaves untracked files inside
-    `site-private` git checkouts and remains consistent across differing `XDG_STATE_HOME` values.
+    Locks every canonicalized target path (deduplicated and sorted to avoid AB/BA deadlocks)
+    using exclusive `fcntl.flock` inside a fixed, environment-independent per-UID 0700 directory
+    under canonical `/tmp` so differing `TMPDIR`/`XDG_STATE_HOME` values or differing CLI selector
+    spellings (`--site-dir` vs `--plugins-config` vs `--workspace`) always serialize on the same lock.
     """
-    resolved_site = site_root.resolve(strict=False)
-    lock_dir = Path(tempfile.gettempdir()) / f"tendcf-site-locks-{os.getuid()}"
+    if not targets:
+        raise PluginManifestError("site_plugins_mutation_lock requires at least one target path")
+    tmp_root = Path("/tmp").resolve(strict=False)
+    lock_dir = tmp_root / f"tendcf-site-locks-{os.getuid()}"
     if lock_dir.is_symlink():
         raise PluginManifestError(f"refusing symlinked lock directory: {lock_dir}")
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1225,24 +1228,33 @@ def site_plugins_mutation_lock(site_root: Path) -> Iterator[None]:
         os.chmod(lock_dir, 0o700)
     except OSError:
         pass
-    site_key = hashlib.sha256(str(resolved_site).encode("utf-8")).hexdigest()[:24]
-    lock_path = lock_dir / f"site-{site_key}.lock"
-    flags = os.O_CREAT | os.O_RDWR | _O_NOFOLLOW
+    canonical_keys = sorted({str(t.resolve(strict=False)) for t in targets})
+    fds: list[int] = []
     try:
-        fd = os.open(lock_path, flags, 0o600)
-    except OSError as exc:
-        raise PluginManifestError(f"cannot open site mutation lock {lock_path}: {exc}") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise PluginManifestError(f"site mutation lock is not a regular file: {lock_path}")
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        for key in canonical_keys:
+            lock_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+            lock_path = lock_dir / f"site-{lock_hash}.lock"
+            flags = os.O_CREAT | os.O_RDWR | _O_NOFOLLOW
+            try:
+                fd = os.open(lock_path, flags, 0o600)
+            except OSError as exc:
+                raise PluginManifestError(f"cannot open site mutation lock {lock_path}: {exc}") from exc
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise PluginManifestError(f"site mutation lock is not a regular file: {lock_path}")
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except BaseException:
+                os.close(fd)
+                raise
+            fds.append(fd)
+        yield
     finally:
-        os.close(fd)
+        for fd in reversed(fds):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 def write_site_plugins_config(
