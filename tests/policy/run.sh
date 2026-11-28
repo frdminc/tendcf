@@ -4821,8 +4821,15 @@ PYEOF
     fork_only "$name: the policy reports it once" refusal_once "$out"
     fork_only "$name: the loader refuses the embedded-NUL file" \
         grep -q "Could not parse JSON file .*host_specific\\.json: Unwilling to parse json data with trailing non-whitespace characters" "$out"
-    fork_only "$name: tendcf_interlock reported not installed" key_not_loaded "$out" tendcf_interlock
-    fork_only "$name: tendcf_service reported not installed" key_not_loaded "$out" tendcf_service
+    if grep -q "readjson: error parsing JSON file .*host_specific\\.json: Unwilling to parse json data with trailing non-whitespace characters" "$out"; then
+        # V4/V5 fork (libntech b4e5c946 / 4f5906cb): lenient readjson() also refuses raw NUL bytes fail-closed.
+        fork_only "$name: lenient readjson() also refuses the embedded-NUL file" \
+            grep -q "readjson: error parsing JSON file .*host_specific\\.json: Unwilling to parse json data with trailing non-whitespace characters" "$out"
+    else
+        # Pre-V4 lenient readjson() (e.g. overlay-build): truncated at NUL and saw both keys as not installed.
+        fork_only "$name: tendcf_interlock reported not installed" key_not_loaded "$out" tendcf_interlock
+        fork_only "$name: tendcf_service reported not installed" key_not_loaded "$out" tendcf_service
+    fi
     fork_only "$name: nothing actuated" no_actuation "$out"
     check "$name: nothing rendered, nothing started" no_render_start "$out"
     pout="$work/probe-strict-$name.out"
@@ -4905,7 +4912,16 @@ PYEOF
     cluster_d_only "$name: the loader refuses the non-JSON input" \
         grep -q "Could not parse JSON file .*host_specific\\.json: $expected" "$out"
     cluster_d_only "$name: tendcf_interlock reported not installed" key_not_loaded "$out" tendcf_interlock
-    cluster_d_only "$name: tendcf_service reported not installed" key_not_loaded "$out" tendcf_service
+    if [ "$name" = "null-escape-key" ] && grep -qF "key 'tendcf_service???' is under 'vars'" "$out"; then
+        # V4/V5 fork (libntech 31a3e070): lenient readjson() replaces \u0000 with U+FFFD
+        # (rendered as '???' by CFEngine log sanitization) instead of truncating the key at NUL.
+        cluster_d_only "$name: U+FFFD-replaced tendcf_service key reported not installed" \
+            grep -qF "but CFEngine did not load data:variables.tendcf_service???" "$out"
+        cluster_d_only "$name: U+FFFD-replaced tendcf_service key flagged as non-identifier" \
+            grep -qF "key 'tendcf_service???' under 'vars'" "$out"
+    else
+        cluster_d_only "$name: tendcf_service reported not installed" key_not_loaded "$out" tendcf_service
+    fi
     cluster_d_only "$name: nothing actuated" no_actuation "$out"
     check "$name: nothing rendered, nothing started" no_render_start "$out"
     pout="$work/probe-strict-$name.out"
