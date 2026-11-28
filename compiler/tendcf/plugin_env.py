@@ -317,7 +317,8 @@ def _pep440_spec_matches(candidate: str, op: str, spec_ver: str, *, context: str
     """Evaluate a PEP 440 version specifier `(op, spec_ver)` against `candidate`."""
     spec_s = spec_ver.strip()
     if op == "===":
-        return candidate.strip() == spec_s
+        # PEP 440 arbitrary equality is case-insensitive.
+        return candidate.strip().lower() == spec_s.lower()
     if op in ("==", "!=") and spec_s.endswith(".*"):
         matched = _pep440_match_prefix(candidate, spec_s, context=context)
         return matched if op == "==" else (not matched)
@@ -336,6 +337,19 @@ def _pep440_spec_matches(candidate: str, op: str, spec_ver: str, *, context: str
             return False
         prefix_str = f"{s_epoch}!{'.'.join(str(x) for x in s_raw_rel[:-1])}.*" if s_epoch else f"{'.'.join(str(x) for x in s_raw_rel[:-1])}.*"
         return _pep440_match_prefix(candidate, prefix_str, context=context)
+
+    # PEP 440 exclusive ordered comparison same-release exclusions:
+    # - `>V` must NOT match a post-release of V (when V is not itself a post-release).
+    # - `<V` must NOT match a pre-release or dev-release of V (when V is final/non-dev).
+    same_release = c_epoch == s_epoch and c_key[1] == s_key[1]
+    if same_release and op == ">":
+        if c_key[2] == s_key[2] and c_key[3][0] == 1 and s_key[3][0] == 0:
+            return False
+    if same_release and op == "<":
+        if s_key[2] == (2, 0, 0) and s_key[3][0] == 0 and s_key[4][0] == 1 and c_key[2][0] in (0, 1):
+            return False
+        if s_key[4][0] == 1 and c_key[2] == s_key[2] and c_key[3] == s_key[3] and c_key[4][0] == 0:
+            return False
 
     c_cmp = c_key if (op in ("==", "!=") and s_has_local) else _strip_local_key(c_key)
     s_cmp = s_key if (op in ("==", "!=") and s_has_local) else _strip_local_key(s_key)

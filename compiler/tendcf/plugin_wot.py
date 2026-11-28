@@ -476,7 +476,9 @@ def validate_openpgp_revocation_cert(
                 raise PluginTrustError(f"failed to export target key {expected_fingerprint}")
             iso_home = Path(td) / "iso"
             iso_home.mkdir(mode=0o700)
-            assert _run_gpg(found_gpg, iso_home, ["--import"], env=clean_env, inp=exp_target.stdout).returncode == 0
+            iso_imp = _run_gpg(found_gpg, iso_home, ["--import"], env=clean_env, inp=exp_target.stdout)
+            if iso_imp.returncode != 0:
+                raise PluginTrustError(f"failed to import target key {expected_fingerprint} into isolated keyring")
             imp_rev = _run_gpg(found_gpg, iso_home, ["--import", "--status-fd", "1"], env=clean_env, inp=cert_bytes)
             if imp_rev.returncode != 0:
                 raise PluginTrustError(f"failed to apply revocation cert {cert_path} to target key {expected_fingerprint}")
