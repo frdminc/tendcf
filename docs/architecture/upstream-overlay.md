@@ -332,6 +332,19 @@ and lenient modes (preventing `StringToDouble` `SIGABRT`), and uses `O(1)`
 `strncmp` replacing `StringStartsWith()` for `true`/`false`/`null`, while
 otherwise preserving lenient `JsonParse*()`.
 
+**Errata (2026-11-28, CFEngine V5 fork pin bump).** The fork pin in
+`overlay/fork.json` moved from `aee51485` to
+`141746c52bf7b551c750f146317c8282ddd51425` (`libntech` submodule `7bab503a` ->
+`03b1320b9fa38c50dd4a825d58f9f3fdc9cd3910`) after the independent Claude Fable
+5.2 V5 gate cleared (`APPROVE_DESIGN`, 0 blocking findings across E2, E5, and
+CONSISTENCY) and both coupled fork heads passed Opus adversary approval and
+Linux `--enable-debug` gates. This bump carries the two narrow empirical fork
+fixes approved before the V5 Fable gate: B15 `nfs.c` `ClearTimeOut()`
+([djbclark/core#103](https://github.com/djbclark/core/pull/103), `nfs_test`
+8/8) and Decision 11 ASCII-only `wc()`
+([djbclark/libntech#15](https://github.com/djbclark/libntech/pull/15),
+`json_test` 102/102). The `overlay/` patch stack itself is unchanged.
+
 **What is verified and what is not.** The tree equalities above and the
 `apply`/`check` runs are mechanical and were run. The patched tree builds and
 the loader's tests pass in the `overlay-build` job (`cmdb_test`, `json_test`,
