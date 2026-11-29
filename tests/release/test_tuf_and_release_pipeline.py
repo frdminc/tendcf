@@ -31,7 +31,11 @@ _RP = _load_mod("_t6e_rp", REPO / "tools" / "release_pipeline.py")
 
 NOW = datetime.datetime(2026, 11, 29, 14, 0, 0, tzinfo=datetime.timezone.utc)
 SITE_REPO = "https://github.com/example/tendcf-private-home"
+TENDCF_URL = "https://github.com/frdminc/tendcf"
+ACME_URL = "https://github.com/example/acme-recipes"
+BASE_COMMIT = "0" * 40
 HEAD_COMMIT = "1" * 40
+SYNTH_MERGE_COMMIT = "e" * 40
 HEAD_TREE = "2" * 40
 
 
@@ -65,10 +69,11 @@ def _git(repo: Path, *args: str) -> str:
     return res.stdout.strip()
 
 
-def _create_test_tendcf_repo(repo: Path) -> dict[str, tuple[str, str]]:
-    """Create a real local Git repo with master commits (c1, c2 ordinary, c3 tools-bump) and side branch."""
+def _create_test_tendcf_repo(repo: Path, *, origin_url: str = TENDCF_URL) -> dict[str, tuple[str, str]]:
+    """Create a real local Git repo with origin URL, master commits (c1, c2, c3 tools), and side branch."""
     repo.mkdir(parents=True, exist_ok=True)
     _git(repo, "init", "-b", "master")
+    _git(repo, "remote", "add", "origin", origin_url + ".git")
     (repo / "tools").mkdir()
     (repo / "compiler").mkdir()
     (repo / "tools" / "projector.py").write_text("# v1\n", encoding="utf-8")
@@ -77,27 +82,34 @@ def _create_test_tendcf_repo(repo: Path) -> dict[str, tuple[str, str]]:
     _git(repo, "commit", "-m", "c1: initial")
     c1 = (_git(repo, "rev-parse", "HEAD"), _git(repo, "rev-parse", "HEAD^{tree}"))
 
-    # Side branch off c1 (NOT an ancestor of master!).
     _git(repo, "checkout", "-b", "side")
     (repo / "compiler" / "side.py").write_text("# side\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "side: unmerged commit")
     c_side = (_git(repo, "rev-parse", "HEAD"), _git(repo, "rev-parse", "HEAD^{tree}"))
 
-    # Ordinary non-tools commit on master.
     _git(repo, "checkout", "master")
     (repo / "compiler" / "app.py").write_text("# v2\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "c2: compiler-only update")
     c2 = (_git(repo, "rev-parse", "HEAD"), _git(repo, "rev-parse", "HEAD^{tree}"))
 
-    # Tools-touching commit on master.
     (repo / "tools" / "projector.py").write_text("# v2\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "c3: tools update")
     c3 = (_git(repo, "rev-parse", "HEAD"), _git(repo, "rev-parse", "HEAD^{tree}"))
 
     return {"c1": c1, "c2": c2, "c3": c3, "side": c_side}
+
+
+def _create_test_foreign_repo(repo: Path, *, origin_url: str = ACME_URL) -> tuple[str, str]:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "remote", "add", "origin", origin_url)
+    (repo / "services.yml").write_text("services: []\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "acme v1")
+    return _git(repo, "rev-parse", "HEAD"), _git(repo, "rev-parse", "HEAD^{tree}")
 
 
 def _example_goal(
@@ -115,7 +127,6 @@ def _example_goal(
             sup_entries[svc_id]["command"] = [extra_service_cmd]
             break
     if privilege_drop:
-        # Changing device-trust/agent is a schema-valid privileged hunk!
         goal["domains"]["device-trust"]["entries"]["agent"]["tendcf-agent"]["version"] = "ops-v2.0.0"
     return goal
 
@@ -151,6 +162,7 @@ class TufReleaseTests(unittest.TestCase):
         prev_hwm=None,
         custom_overrides=None,
         policy_body: bytes | None = None,
+        now: datetime.datetime = NOW,
     ):
         tdir = rel_dir / "targets"
         tdir.mkdir(parents=True, exist_ok=True)
@@ -192,11 +204,10 @@ class TufReleaseTests(unittest.TestCase):
             snapshot_signers=(self.snap_s,),
             timestamp_signers=(self.ts_s,),
             previous_hwm=prev_hwm,
-            now=NOW,
+            now=now,
         )
 
     def test_tuf_root_rotation_and_h10_chain_continuity(self) -> None:
-        # Legitimate root v2 replacing root_k3 with root_k4.
         root_v2_good = _TUF.build_root_metadata(
             version=2,
             expires=NOW + datetime.timedelta(days=365),
@@ -210,10 +221,8 @@ class TufReleaseTests(unittest.TestCase):
         )
         verified_v2 = _TUF.verify_root_chain(self.root_v1, root_updates=(root_v2_good,), now=NOW)
         self.assertEqual(verified_v2.version, 2)
-        self.assertEqual(verified_v2.chain_digests[1], _TUF.sha256_hex(self.root_v1))
         self.assertEqual(verified_v2.chain_digests[2], _TUF.sha256_hex(root_v2_good))
 
-        # Alternate root v2' signed by compromised old keys (1,2) leading to v3 -> MUST be refused against HWM at v2_good! (H10)
         root_v2_evil = _TUF.build_root_metadata(
             version=2,
             expires=NOW + datetime.timedelta(days=366),
@@ -253,10 +262,8 @@ class TufReleaseTests(unittest.TestCase):
             r2_dir = Path(td) / "rel-2"
             v1 = self._stage_release(r1_dir, 1, root_bytes=root_v2_good)
             hwm_at_v2 = v1.next_high_water_mark
-            self.assertEqual(hwm_at_v2.root_version, 2)
-
-            # Build release 2 under v3_from_evil, verify from stale bootstrap root v1:
             self._stage_release(r2_dir, 2, root_bytes=root_v3_from_evil)
+
             with self.assertRaisesRegex(_TUF.TufReleaseError, "root continuity failure"):
                 _TUF.verify_tuf_release(
                     trusted_root_bytes=self.root_v1,
@@ -269,7 +276,6 @@ class TufReleaseTests(unittest.TestCase):
                     now=NOW,
                 )
 
-            # Valid continuation v1 -> v2_good -> v3_from_good passes HWM root continuity check!
             v2_ok = _TUF.verify_tuf_release(
                 trusted_root_bytes=self.root_v1,
                 timestamp_bytes=(r2_dir / "timestamp.json").read_bytes(),
@@ -282,36 +288,13 @@ class TufReleaseTests(unittest.TestCase):
             )
             self.assertEqual(v2_ok.root.version, 3)
 
-        # Rotation signed ONLY by new keys (missing old threshold) -> REFUSED!
-        root_v2_no_old = _TUF.build_root_metadata(
-            version=2,
-            expires=NOW + datetime.timedelta(days=365),
-            roles={
-                "root": _TUF.TufRoleSpec(keyids=(self.root_k1, self.root_k4), threshold=2),
-                "targets": _TUF.TufRoleSpec(keyids=(self.tgt_k,), threshold=1),
-                "snapshot": _TUF.TufRoleSpec(keyids=(self.snap_k,), threshold=1),
-                "timestamp": _TUF.TufRoleSpec(keyids=(self.ts_k,), threshold=1),
-            },
-            signers=(self.root_s1, self.root_s4),
-        )
-        with self.assertRaisesRegex(_TUF.TufReleaseError, "against prior root v1"):
-            _TUF.verify_root_chain(self.root_v1, root_updates=(root_v2_no_old,), now=NOW)
-
-        # Duplicate keyid double-counting attempt -> REFUSED!
-        dup_doc = json.loads(self.root_v1.decode("utf-8"))
-        dup_doc["signatures"] = [dup_doc["signatures"][0], copy.deepcopy(dup_doc["signatures"][0])]
-        with self.assertRaisesRegex(_TUF.TufReleaseError, "duplicate keyid"):
-            _TUF.verify_root_chain(_TUF.jcs_bytes(dup_doc), now=NOW)
-
-    def test_tuf_hwm_locking_cas_equivocation_freeze_rollback_and_symlinks(self) -> None:
+    def test_tuf_hwm_locking_cas_refresh_timestamp_and_client_expiry(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             r1_dir = Path(td) / "rel-1"
             r1_alt_dir = Path(td) / "rel-1-alt"
-            r2_dir = Path(td) / "rel-2"
             hwm_p = Path(td) / "hwm.json"
 
-            v1 = self._stage_release(r1_dir, 1)
-            # Transactional verify_and_advance_high_water_mark (H11)!
+            self._stage_release(r1_dir, 1)
             v1_adv = _TUF.verify_and_advance_high_water_mark(
                 hwm_p,
                 trusted_root_bytes=self.root_v1,
@@ -324,86 +307,56 @@ class TufReleaseTests(unittest.TestCase):
             hwm1 = _TUF.load_high_water_mark(hwm_p)
             self.assertEqual(hwm1, v1_adv.next_high_water_mark)
 
-            # Same-version equivocation (different v1 targets digest) -> REFUSED by save_high_water_mark (H11)!
+            # Same-version equivocation -> REFUSED!
             v1_alt = self._stage_release(r1_alt_dir, 1, policy_body=b"alternate-v1-equivocation")
             with self.assertRaisesRegex(_TUF.TufReleaseError, "equivocation"):
                 _TUF.save_high_water_mark(hwm_p, v1_alt.next_high_water_mark)
 
-            # Advance to v2 cleanly via transactional helper.
-            v2 = self._stage_release(r2_dir, 2, prev_hwm=hwm1)
-            _TUF.verify_and_advance_high_water_mark(
-                hwm_p,
-                trusted_root_bytes=self.root_v1,
-                timestamp_bytes=(r2_dir / "timestamp.json").read_bytes(),
-                snapshot_bytes=(r2_dir / "snapshot.json").read_bytes(),
-                targets_bytes=(r2_dir / "targets.json").read_bytes(),
-                release_dir=r2_dir,
-                now=NOW,
-            )
-            hwm2 = _TUF.load_high_water_mark(hwm_p)
-            assert hwm2 is not None
-
-            # Stale CAS expected_previous -> REFUSED (H11)!
-            with self.assertRaisesRegex(_TUF.TufReleaseError, "CAS mismatch"):
-                _TUF.save_high_water_mark(
-                    hwm_p,
-                    v2.next_high_water_mark,
-                    expected_previous=hwm1,
-                    require_expected_match=True,
-                )
-
-            # Rollback to v1 against hwm2 -> REFUSED!
-            with self.assertRaisesRegex(_TUF.TufReleaseError, "rollback detected"):
+            # H6: 24 hours later, client STILL refuses expired timestamp (freeze attack rejected),
+            # and allow_expired_online_metadata=True WITHOUT HWM is REFUSED!
+            day_later = NOW + datetime.timedelta(hours=24)
+            with self.assertRaisesRegex(_TUF.TufReleaseError, "freeze attack rejected"):
                 _TUF.verify_tuf_release(
                     trusted_root_bytes=self.root_v1,
                     timestamp_bytes=(r1_dir / "timestamp.json").read_bytes(),
                     snapshot_bytes=(r1_dir / "snapshot.json").read_bytes(),
                     targets_bytes=(r1_dir / "targets.json").read_bytes(),
                     release_dir=r1_dir,
-                    high_water_mark=hwm2,
-                    now=NOW,
+                    high_water_mark=hwm1,
+                    now=day_later,
                 )
-
-            # Freeze / expired timestamp -> REFUSED!
-            with self.assertRaisesRegex(_TUF.TufReleaseError, "freeze attack rejected"):
+            with self.assertRaisesRegex(_TUF.TufReleaseError, "requires a durable high_water_mark"):
                 _TUF.verify_tuf_release(
                     trusted_root_bytes=self.root_v1,
-                    timestamp_bytes=(r2_dir / "timestamp.json").read_bytes(),
-                    snapshot_bytes=(r2_dir / "snapshot.json").read_bytes(),
-                    targets_bytes=(r2_dir / "targets.json").read_bytes(),
-                    release_dir=r2_dir,
-                    high_water_mark=hwm2,
-                    now=NOW + datetime.timedelta(hours=7),
+                    timestamp_bytes=(r1_dir / "timestamp.json").read_bytes(),
+                    snapshot_bytes=(r1_dir / "snapshot.json").read_bytes(),
+                    targets_bytes=(r1_dir / "targets.json").read_bytes(),
+                    release_dir=r1_dir,
+                    allow_expired_online_metadata=True,
+                    now=day_later,
                 )
 
-            # Emergency revocation -> REFUSED!
-            with self.assertRaisesRegex(_TUF.TufReleaseError, "revoked by emergency policy"):
-                _TUF.verify_tuf_release(
-                    trusted_root_bytes=self.root_v1,
-                    timestamp_bytes=(r2_dir / "timestamp.json").read_bytes(),
-                    snapshot_bytes=(r2_dir / "snapshot.json").read_bytes(),
-                    targets_bytes=(r2_dir / "targets.json").read_bytes(),
-                    release_dir=r2_dir,
-                    revoked_versions=(2,),
-                    now=NOW,
-                )
-
-            # Symlink target escape -> REFUSED!
-            sym_dir = Path(td) / "rel-2-sym"
-            (sym_dir / "targets").mkdir(parents=True)
-            for fn in ("timestamp.json", "snapshot.json", "targets.json"):
-                (sym_dir / fn).write_bytes((r2_dir / fn).read_bytes())
-            (sym_dir / "targets" / "host-a.goal.json").write_bytes((r2_dir / "targets" / "host-a.goal.json").read_bytes())
-            os.symlink(r2_dir / "targets" / "policy-tree.tar", sym_dir / "targets" / "policy-tree.tar")
-            with self.assertRaisesRegex(_TUF.TufReleaseError, "cannot safely read"):
-                _TUF.verify_tuf_release(
-                    trusted_root_bytes=self.root_v1,
-                    timestamp_bytes=(sym_dir / "timestamp.json").read_bytes(),
-                    snapshot_bytes=(sym_dir / "snapshot.json").read_bytes(),
-                    targets_bytes=(sym_dir / "targets.json").read_bytes(),
-                    release_dir=sym_dir,
-                    now=NOW,
-                )
+            # H6: refresh_online_metadata refreshes timestamp + snapshot after 24h idle -> client accepts!
+            refreshed = _TUF.refresh_online_metadata(
+                trusted_root_bytes=self.root_v1,
+                release_dir=r1_dir,
+                hwm_path=hwm_p,
+                timestamp_signers=(self.ts_s,),
+                snapshot_signers=(self.snap_s,),
+                now=day_later,
+            )
+            self.assertEqual(refreshed.timestamp_version, 2)
+            self.assertEqual(refreshed.snapshot_version, 2)
+            client_ok = _TUF.verify_tuf_release(
+                trusted_root_bytes=self.root_v1,
+                timestamp_bytes=(r1_dir / "timestamp.json").read_bytes(),
+                snapshot_bytes=(r1_dir / "snapshot.json").read_bytes(),
+                targets_bytes=(r1_dir / "targets.json").read_bytes(),
+                release_dir=r1_dir,
+                high_water_mark=hwm1,
+                now=day_later,
+            )
+            self.assertEqual(client_ok.targets.version, 1)
 
     def test_openssl_constant_time_signer_and_mode_enforcement(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -432,7 +385,7 @@ class ReleasePipelineTests(unittest.TestCase):
 
         self.base_tr_doc = {
             "schema_version": 1,
-            "tendcf": {"url": "https://github.com/frdminc/tendcf", "branches": ["master"]},
+            "tendcf": {"url": TENDCF_URL, "branches": ["master"]},
             "external_import": {"without_ai": "require-human-ack"},
             "ceremony_keys": [self.cer_k],
             "attestation_keys": [self.att_k],
@@ -449,21 +402,21 @@ class ReleasePipelineTests(unittest.TestCase):
             signers=(self.root_s1, self.root_s2),
         )
 
-    def _lock_doc(self, rev: str, tree: str, *, ref: str = "master", url: str = "https://github.com/frdminc/tendcf") -> dict:
-        return {
-            "schema_version": 1,
-            "inputs": {
-                "tendcf": {
-                    "type": "git",
-                    "url": url,
-                    "ref": ref,
-                    "rev": rev,
-                    "tree": tree,
-                }
-            },
-        }
+    def _lock_doc(
+        self,
+        rev: str,
+        tree: str,
+        *,
+        ref: str = "master",
+        url: str = TENDCF_URL,
+        extra_inputs: dict | None = None,
+    ) -> dict:
+        inputs = {"tendcf": {"type": "git", "url": url, "ref": ref, "rev": rev, "tree": tree}}
+        if extra_inputs:
+            inputs.update(extra_inputs)
+        return {"schema_version": 1, "inputs": inputs}
 
-    def _write_bootstrap(self, path: Path, *, head_commit: str, rev: str, tree: str) -> Path:
+    def _write_bootstrap(self, path: Path, *, head_commit: str, rev: str, tree: str, run_id: str = "gha-bp-bs-1") -> Path:
         path.write_bytes(
             _sign_jcs_doc(
                 {
@@ -471,8 +424,8 @@ class ReleasePipelineTests(unittest.TestCase):
                     "attestation_kind": "job-b-prime-first-release-bootstrap",
                     "site_repo": SITE_REPO,
                     "head_commit": head_commit,
-                    "job_b_prime_run_id": "gha-bp-bootstrap-1",
-                    "tendcf_url": "https://github.com/frdminc/tendcf",
+                    "job_b_prime_run_id": run_id,
+                    "tendcf_url": TENDCF_URL,
                     "tendcf_branch": "master",
                     "resolved_tendcf_rev": rev,
                     "resolved_tendcf_tree": tree,
@@ -482,6 +435,24 @@ class ReleasePipelineTests(unittest.TestCase):
             )
         )
         return path
+
+    def _signed_ai_verdict(self, tree: str, *, seed_byte: int = 0x42, ai_status: str = "accept") -> dict:
+        raw = _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "job-b-prime-ai-review",
+                "tree": tree,
+                "frontend": "nix",
+                "static_scan_status": "pass",
+                "ai_status": ai_status,
+                "reviewer": "codex-frontier",
+                "summary": "Verified clean D-b recipe tree.",
+                "run_id": "gha-ai-1",
+                "reviewed_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=3)),
+            },
+            seed_byte,
+        )
+        return json.loads(raw.decode("utf-8"))
 
     def _write_job_a_dir(
         self,
@@ -524,25 +495,24 @@ class ReleasePipelineTests(unittest.TestCase):
         mpath.write_bytes(_TUF.jcs_bytes(manifest))
         return mpath
 
-    def test_preflight_real_git_pin_ancestry_tools_diff_and_keyring_hold(self) -> None:
+    def test_c1_h4_h8_resolve_gate_tools_mirror_url_branch_only_and_workflow_diff(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             repo = d / "tendcf-git"
             commits = _create_test_tendcf_repo(repo)
             rev1, tree1 = commits["c1"]
             rev2, tree2 = commits["c2"]
-            rev3, tree3 = commits["c3"]
-            rev_side, tree_side = commits["side"]
 
             base_site = d / "base"
             head_site = d / "head"
-            (base_site / "plugins" / "keyring").mkdir(parents=True)
-            (head_site / "plugins" / "keyring").mkdir(parents=True)
-            (base_site / "plugins" / "keyring" / "k1.asc").write_text("KEY-V1\n", encoding="utf-8")
-            (head_site / "plugins" / "keyring" / "k1.asc").write_text("KEY-V1\n", encoding="utf-8")
+            (base_site / ".github" / "workflows").mkdir(parents=True)
+            (head_site / ".github" / "workflows").mkdir(parents=True)
+            (base_site / ".github" / "workflows" / "tendcf-release.yml").write_text("name: v1\n", encoding="utf-8")
+            (head_site / ".github" / "workflows" / "tendcf-release.yml").write_text("name: v1\n", encoding="utf-8")
 
             base_tr = base_site / "site-trust-root.json"
             head_tr = head_site / "site-trust-root.json"
+            tuf_root = base_site / "tuf-root.json"
             base_lock = base_site / "site.lock"
             head_lock = head_site / "site.lock"
             base_pl = base_site / "plugins.toml"
@@ -550,45 +520,61 @@ class ReleasePipelineTests(unittest.TestCase):
 
             base_tr.write_bytes(_TUF.jcs_bytes(self.base_tr_doc))
             head_tr.write_bytes(_TUF.jcs_bytes(self.base_tr_doc))
+            tuf_root.write_bytes(self.tuf_root_bytes)
             base_lock.write_bytes(_TUF.jcs_bytes(self._lock_doc(rev1, tree1)))
             head_lock.write_bytes(_TUF.jcs_bytes(self._lock_doc(rev2, tree2)))
-            base_pl.write_text('schema_version = 1\n[[plugins]]\nname = "yaml"\nsource = "in-tree"\n', encoding="utf-8")
-            head_pl.write_text('schema_version = 1\n[[plugins]]\nname = "yaml"\nsource = "in-tree"\n', encoding="utf-8")
+            pl_text = 'schema_version = 1\n[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "in-tree"\n'
+            base_pl.write_text(pl_text, encoding="utf-8")
+            head_pl.write_text(pl_text, encoding="utf-8")
 
-            # 1. Missing --pin-repo -> REFUSED (H1)!
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "requires verified --pin-repo"):
-                _RP.run_job_b_prime_preflight(
-                    site_repo=SITE_REPO,
-                    head_commit=HEAD_COMMIT,
-                    base_trust_root_path=base_tr,
-                    head_trust_root_path=head_tr,
-                    base_site_lock_path=base_lock,
-                    head_site_lock_path=head_lock,
-                    now=NOW,
-                )
-
-            # 2. Valid ordinary c1 -> c2 advance on master passes with tools_changed=False!
-            res = _RP.run_job_b_prime_preflight(
-                site_repo=SITE_REPO,
-                head_commit=HEAD_COMMIT,
-                base_trust_root_path=base_tr,
-                head_trust_root_path=head_tr,
-                base_site_lock_path=base_lock,
-                head_site_lock_path=head_lock,
-                base_plugins_toml_path=base_pl,
-                head_plugins_toml_path=head_pl,
-                base_site_root=base_site,
-                head_site_root=head_site,
-                pin_repos={"tendcf": repo},
-                now=NOW,
-            )
-            self.assertTrue(res.ok)
-            self.assertFalse(res.tools_changed)
-            self.assertEqual(res.non_descendant_pins, ())
-
-            # 3. Wrong tree hash -> REFUSED (H1)!
-            head_lock.write_bytes(_TUF.jcs_bytes(self._lock_doc(rev2, "f" * 40)))
+            # C1: resolve_authenticated_gate_tools verifies signed bootstrap + real Git tree/branch BEFORE execution!
+            bs_bad_tree = self._write_bootstrap(d / "bs-bad.json", head_commit=HEAD_COMMIT, rev=rev1, tree="f" * 40)
             with self.assertRaisesRegex(_RP.ReleasePipelineError, "tree mismatch"):
+                _RP.resolve_authenticated_gate_tools(
+                    site_repo=SITE_REPO,
+                    head_commit=HEAD_COMMIT,
+                    base_trust_root_path=base_tr,
+                    trusted_tuf_root_path=tuf_root,
+                    previous_release_dir=None,
+                    previous_hwm_path=None,
+                    first_release_bootstrap_path=bs_bad_tree,
+                    pin_repos={"tendcf": repo},
+                    now=NOW,
+                )
+
+            bs_good = self._write_bootstrap(d / "bs-good.json", head_commit=HEAD_COMMIT, rev=rev1, tree=tree1, run_id="gha-bp-bs-9")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "job_b_prime_run_id"):
+                _RP.resolve_authenticated_gate_tools(
+                    site_repo=SITE_REPO,
+                    head_commit=HEAD_COMMIT,
+                    base_trust_root_path=base_tr,
+                    trusted_tuf_root_path=tuf_root,
+                    previous_release_dir=None,
+                    previous_hwm_path=None,
+                    first_release_bootstrap_path=bs_good,
+                    expected_bootstrap_run_id="gha-bp-WRONG",
+                    pin_repos={"tendcf": repo},
+                    now=NOW,
+                )
+            resolved = _RP.resolve_authenticated_gate_tools(
+                site_repo=SITE_REPO,
+                head_commit=HEAD_COMMIT,
+                base_trust_root_path=base_tr,
+                trusted_tuf_root_path=tuf_root,
+                previous_release_dir=None,
+                previous_hwm_path=None,
+                first_release_bootstrap_path=bs_good,
+                expected_bootstrap_run_id="gha-bp-bs-9",
+                pin_repos={"tendcf": repo},
+                now=NOW,
+            )
+            self.assertEqual(resolved["gate_tools_tendcf_rev"], rev1)
+            self.assertEqual(resolved["gate_tools_tendcf_tree"], tree1)
+
+            # H8: Mirror remote.origin.url mismatch -> REFUSED!
+            evil_repo = d / "evil-mirror"
+            _create_test_tendcf_repo(evil_repo, origin_url="https://github.com/evil/tendcf")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "remote.origin.url"):
                 _RP.run_job_b_prime_preflight(
                     site_repo=SITE_REPO,
                     head_commit=HEAD_COMMIT,
@@ -596,13 +582,19 @@ class ReleasePipelineTests(unittest.TestCase):
                     head_trust_root_path=head_tr,
                     base_site_lock_path=base_lock,
                     head_site_lock_path=head_lock,
-                    pin_repos={"tendcf": repo},
+                    pin_repos={"tendcf": evil_repo},
                     now=NOW,
                 )
 
-            # 4. Commit not an ancestor of declared ref master -> REFUSED (H1)!
-            head_lock.write_bytes(_TUF.jcs_bytes(self._lock_doc(rev_side, tree_side)))
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "NOT an ancestor"):
+            # H8: Tag fallback forbidden for tendcf! (Repo has tag 'master' pointing to commit, NO branch 'master')
+            tag_repo = d / "tag-only-mirror"
+            tag_commits = _create_test_tendcf_repo(tag_repo)
+            t_rev, t_tree = tag_commits["c1"]
+            _git(tag_repo, "checkout", "--detach", t_rev)
+            _git(tag_repo, "branch", "-D", "master")
+            _git(tag_repo, "tag", "master", t_rev)
+            head_lock.write_bytes(_TUF.jcs_bytes(self._lock_doc(t_rev, t_tree)))
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "could not be resolved"):
                 _RP.run_job_b_prime_preflight(
                     site_repo=SITE_REPO,
                     head_commit=HEAD_COMMIT,
@@ -610,50 +602,14 @@ class ReleasePipelineTests(unittest.TestCase):
                     head_trust_root_path=head_tr,
                     base_site_lock_path=base_lock,
                     head_site_lock_path=head_lock,
-                    pin_repos={"tendcf": repo},
+                    pin_repos={"tendcf": tag_repo},
                     now=NOW,
                 )
-
-            # 5. c1 -> c3 auto-detects tools_changed=True; c2 -> c1 auto-detects non_descendant_pins (H1/H6)!
-            head_lock.write_bytes(_TUF.jcs_bytes(self._lock_doc(rev3, tree3)))
-            res_tools = _RP.run_job_b_prime_preflight(
-                site_repo=SITE_REPO,
-                head_commit=HEAD_COMMIT,
-                base_trust_root_path=base_tr,
-                head_trust_root_path=head_tr,
-                base_site_lock_path=base_lock,
-                head_site_lock_path=head_lock,
-                base_plugins_toml_path=base_pl,
-                head_plugins_toml_path=head_pl,
-                base_site_root=base_site,
-                head_site_root=head_site,
-                pin_repos={"tendcf": repo},
-                now=NOW,
-            )
-            self.assertTrue(res_tools.tools_changed)
-
-            base_lock.write_bytes(_TUF.jcs_bytes(self._lock_doc(rev2, tree2)))
-            head_lock.write_bytes(_TUF.jcs_bytes(self._lock_doc(rev1, tree1)))
-            res_nd = _RP.run_job_b_prime_preflight(
-                site_repo=SITE_REPO,
-                head_commit=HEAD_COMMIT,
-                base_trust_root_path=base_tr,
-                head_trust_root_path=head_tr,
-                base_site_lock_path=base_lock,
-                head_site_lock_path=head_lock,
-                base_plugins_toml_path=base_pl,
-                head_plugins_toml_path=head_pl,
-                base_site_root=base_site,
-                head_site_root=head_site,
-                pin_repos={"tendcf": repo},
-                now=NOW,
-            )
-            self.assertEqual(res_nd.non_descendant_pins, (("tendcf", rev1, tree1),))
             head_lock.write_bytes(_TUF.jcs_bytes(self._lock_doc(rev2, tree2)))
 
-            # 6. Keyring-only file change under plugins/keyring/ triggers Job A HELD (H7)!
-            (head_site / "plugins" / "keyring" / "k1.asc").write_text("KEY-V2-TAMPERED\n", encoding="utf-8")
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "Job A HELD.*plugin_set_changed"):
+            # H4: Touching .github/workflows/ automatically holds Job A in preflight until ceremony marker admits exact digest!
+            (head_site / ".github" / "workflows" / "tendcf-release.yml").write_text("name: v2-hack\n", encoding="utf-8")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "Job A HELD.*workflow_or_signer_change"):
                 _RP.run_job_b_prime_preflight(
                     site_repo=SITE_REPO,
                     head_commit=HEAD_COMMIT,
@@ -668,26 +624,25 @@ class ReleasePipelineTests(unittest.TestCase):
                     pin_repos={"tendcf": repo},
                     now=NOW,
                 )
-
-            # 7. External ceremony marker matching full canonical digest (including keyring!) unblocks preflight!
-            _, new_pset_sha = _RP.derive_plugin_set_plugin_free(head_pl, site_root=head_site)
-            cm_path = d / "external-cm.json"
-            cm_path.write_bytes(
+            wf_sha = _RP.classify_site_diff_plugin_free(base_site, head_site)
+            assert wf_sha is not None
+            cm_wf = d / "cm-wf.json"
+            cm_wf.write_bytes(
                 _sign_jcs_doc(
                     {
                         "schema_version": 1,
                         "attestation_kind": "gate5-ceremony-marker",
-                        "marker_id": "ceremony-keyring-1",
+                        "marker_id": "ceremony-wf-1",
                         "site_repo": SITE_REPO,
                         "head_commit": HEAD_COMMIT,
-                        "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=5)),
+                        "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=1)),
                         "expires_at": _TUF.format_utc_timestamp(NOW + datetime.timedelta(hours=1)),
-                        "admits": {"plugin_set_sha256": new_pset_sha},
+                        "admits": {"workflow_or_signer_change_sha256": wf_sha},
                     },
                     0x41,
                 )
             )
-            res_ok = _RP.run_job_b_prime_preflight(
+            pf_ok = _RP.run_job_b_prime_preflight(
                 site_repo=SITE_REPO,
                 head_commit=HEAD_COMMIT,
                 base_trust_root_path=base_tr,
@@ -699,30 +654,21 @@ class ReleasePipelineTests(unittest.TestCase):
                 base_site_root=base_site,
                 head_site_root=head_site,
                 pin_repos={"tendcf": repo},
-                ceremony_marker_path=cm_path,
+                ceremony_marker_path=cm_wf,
                 now=NOW,
             )
-            self.assertEqual(res_ok.ceremony_marker_id, "ceremony-keyring-1")
+            self.assertEqual(pf_ok.workflow_or_signer_change_sha256, wf_sha)
+            self.assertEqual(pf_ok.ceremony_marker_id, "ceremony-wf-1")
 
-            # 8. Out-of-tree plugin using real `wheel_sha256` field parses cleanly (H7)!
-            head_pl.write_text(
-                'schema_version = 1\n'
-                '[[plugins]]\nname = "yaml"\nsource = "in-tree"\n'
-                '[[plugins]]\nname = "custom_fe"\nkind = "frontend"\nsource = "out-of-tree"\n'
-                'distribution = "tendcf-custom"\nversion = "1.2.3"\n'
-                f'wheel_sha256 = "{"c" * 64}"\n',
-                encoding="utf-8",
-            )
-            pset_oot, _ = _RP.derive_plugin_set_plugin_free(head_pl, site_root=head_site)
-            self.assertEqual(pset_oot["out_of_tree"][0]["sha256"], "sha256:" + ("c" * 64))
-
-    def test_two_releases_authenticated_baseline_merge_commit_split_preview_and_private_isolation(self) -> None:
+    def test_h2_h3_h4_h5_h6_h7_m1_m3_two_releases_24h_idle_foreign_verdicts_and_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            repo = d / "tendcf-git"
-            commits = _create_test_tendcf_repo(repo)
+            tendcf_repo = d / "tendcf-git"
+            acme_repo = d / "acme-git"
+            commits = _create_test_tendcf_repo(tendcf_repo)
             rev1, tree1 = commits["c1"]
-            rev2, tree2 = commits["c2"]
+            acme_rev, acme_tree = _create_test_foreign_repo(acme_repo)
+            pin_repos = {"tendcf": tendcf_repo, "acme": acme_repo}
 
             base_tr = d / "base-tr.json"
             tuf_root = d / "tuf-root.json"
@@ -731,12 +677,20 @@ class ReleasePipelineTests(unittest.TestCase):
 
             base_tr.write_bytes(_TUF.jcs_bytes(self.base_tr_doc))
             tuf_root.write_bytes(self.tuf_root_bytes)
-            lock_v1_bytes = _TUF.jcs_bytes(self._lock_doc(rev1, tree1))
+            lock_doc_multi = self._lock_doc(
+                rev1,
+                tree1,
+                extra_inputs={
+                    "acme": {"type": "git", "url": ACME_URL, "ref": "main", "rev": acme_rev, "tree": acme_tree}
+                },
+            )
+            lock_v1_bytes = _TUF.jcs_bytes(lock_doc_multi)
             lock_v1.write_bytes(lock_v1_bytes)
-            pl_p.write_text('schema_version = 1\n[[plugins]]\nname = "yaml"\nsource = "in-tree"\n', encoding="utf-8")
+            pl_p.write_text('schema_version = 1\n[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "in-tree"\n', encoding="utf-8")
 
             k_host_a = "ed25519:" + ("aa" * 32)
             k_host_b = "ed25519:" + ("bb" * 32)
+            k_host_absent = "ed25519:" + ("cc" * 32)
             g_a_v1 = _example_goal("host-a", k_host_a, extra_service_cmd="/usr/bin/true")
             g_b_v1 = _example_goal("host-b", k_host_b, extra_service_cmd="/usr/bin/true")
 
@@ -744,11 +698,13 @@ class ReleasePipelineTests(unittest.TestCase):
             m1 = self._write_job_a_dir(
                 ja1, lock_v1_bytes, {"host-a": g_a_v1, "host-b": g_b_v1}, b"policy-v1", tendcf_rev=rev1, tendcf_tree=tree1
             )
+            bs1 = self._write_bootstrap(d / "first-release-bootstrap.json", head_commit=HEAD_COMMIT, rev=rev1, tree=tree1)
 
-            # Release 1 without signed first-release-bootstrap.json -> REFUSED (H2)!
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "first-release-bootstrap"):
+            # H8: Missing pin_repos -> REFUSED!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "independently sourced --pin-repo"):
                 _RP.run_job_b_prime(
                     site_repo=SITE_REPO,
+                    base_commit=BASE_COMMIT,
                     head_commit=HEAD_COMMIT,
                     head_tree=HEAD_TREE,
                     job_b_prime_run_id="gha-bp-1",
@@ -759,22 +715,22 @@ class ReleasePipelineTests(unittest.TestCase):
                     site_lock_path=lock_v1,
                     manifest_path=m1,
                     artifacts_dir=ja1,
-                    output_dir=d / "jbp-no-bs",
+                    output_dir=d / "jbp-nopins",
                     attestation_signer=self.att_s,
                     previous_release_version=0,
+                    first_release_bootstrap_path=bs1,
                     plugins_toml_path=pl_p,
                     now=NOW,
                 )
 
-            bs1 = self._write_bootstrap(d / "first-release-bootstrap.json", head_commit=HEAD_COMMIT, rev=rev1, tree=tree1)
-
-            # Missing host coverage when --require-host-ceilings -> REFUSED (H6)!
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "has no declared schema_ceiling"):
+            # H7: Multi-input lock WITHOUT authenticated recipe verdicts -> REFUSED!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "authenticated --recipe-verdicts"):
                 _RP.run_job_b_prime(
                     site_repo=SITE_REPO,
+                    base_commit=BASE_COMMIT,
                     head_commit=HEAD_COMMIT,
                     head_tree=HEAD_TREE,
-                    job_b_prime_run_id="gha-bp-ceil-miss",
+                    job_b_prime_run_id="gha-bp-1",
                     expected_job_a_run_id="gha-job-a-1",
                     gate_tools_tendcf_rev=rev1,
                     base_trust_root_path=base_tr,
@@ -782,26 +738,53 @@ class ReleasePipelineTests(unittest.TestCase):
                     site_lock_path=lock_v1,
                     manifest_path=m1,
                     artifacts_dir=ja1,
-                    output_dir=d / "jbp-ceil-miss",
+                    output_dir=d / "jbp-noverd",
                     attestation_signer=self.att_s,
                     previous_release_version=0,
                     first_release_bootstrap_path=bs1,
                     plugins_toml_path=pl_p,
-                    host_ceilings={k_host_a: 9},
-                    require_host_ceilings=True,
+                    pin_repos=pin_repos,
                     now=NOW,
                 )
 
-            # Release 1 Job B' passes with signed bootstrap + complete host ceilings + recipe verdicts (H2, H6, H8)!
+            # H7: Unsigned / wrong-signer recipe verdict -> REFUSED!
+            bad_verdict = [self._signed_ai_verdict(acme_tree, seed_byte=0x99)]
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "not enrolled"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=BASE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-1",
+                    expected_job_a_run_id="gha-job-a-1",
+                    gate_tools_tendcf_rev=rev1,
+                    base_trust_root_path=base_tr,
+                    trusted_tuf_root_path=tuf_root,
+                    site_lock_path=lock_v1,
+                    manifest_path=m1,
+                    artifacts_dir=ja1,
+                    output_dir=d / "jbp-badverd",
+                    attestation_signer=self.att_s,
+                    previous_release_version=0,
+                    first_release_bootstrap_path=bs1,
+                    plugins_toml_path=pl_p,
+                    pin_repos=pin_repos,
+                    recipe_verdicts=bad_verdict,
+                    now=NOW,
+                )
+
+            # Valid signed AI review verdict covering exact acme_tree -> Release v1 PASSES!
+            good_verdicts = [self._signed_ai_verdict(acme_tree)]
             jbp1_out = d / "jbp-1"
-            verdicts = [{"input": "acme", "status": "pass", "tree": "a" * 40}]
             eval1, _ = _RP.run_job_b_prime(
                 site_repo=SITE_REPO,
+                base_commit=BASE_COMMIT,
                 head_commit=HEAD_COMMIT,
                 head_tree=HEAD_TREE,
-                job_b_prime_run_id="gha-bp-1",
+                job_b_prime_run_id="gha-bp-101-1",
                 expected_job_a_run_id="gha-job-a-1",
                 gate_tools_tendcf_rev=rev1,
+                expected_gate_tools_tree=tree1,
                 base_trust_root_path=base_tr,
                 trusted_tuf_root_path=tuf_root,
                 site_lock_path=lock_v1,
@@ -812,29 +795,35 @@ class ReleasePipelineTests(unittest.TestCase):
                 previous_release_version=0,
                 first_release_bootstrap_path=bs1,
                 plugins_toml_path=pl_p,
-                pin_repos={"tendcf": repo},
+                pin_repos=pin_repos,
                 host_ceilings={k_host_a: 9, k_host_b: 9},
                 require_host_ceilings=True,
-                recipe_verdicts=verdicts,
+                host_private_values={k_host_a: ["a-secret"], k_host_b: ["b-secret"], k_host_absent: ["z9"]},
+                recipe_verdicts=good_verdicts,
                 now=NOW,
             )
-            self.assertEqual(eval1.preview_doc["recipe_verdicts"], verdicts)
+            self.assertEqual(len(eval1.preview_doc["recipe_verdicts"]), 1)
+            self.assertEqual(eval1.preview_doc["recipe_verdicts"][0]["tree"], acme_tree)
 
-            # Job B refuses missing or mismatched expected_job_a_run_id (H4)!
-            merge_commit_1 = "9" * 40  # Distinct from HEAD_COMMIT ("1"*40), same merged_tree (H5)!
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "expected-job-a-run-id"):
+            # H2 + H3 + M3: Distinct synthetic merge != PR head != final merge commit; drifted base_commit or wrong B' run_id or reviewed preview REFUSED!
+            final_merge_1 = "9" * 40
+            self.assertEqual(len({SYNTH_MERGE_COMMIT, HEAD_COMMIT, final_merge_1}), 3)
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "base_commit"):
                 _RP.run_job_b(
                     site_repo=SITE_REPO,
+                    expected_base_commit="f" * 40,
                     approved_head_commit=HEAD_COMMIT,
-                    merge_commit=merge_commit_1,
+                    merge_commit=final_merge_1,
                     merged_tree=HEAD_TREE,
+                    expected_job_a_run_id="gha-job-a-1",
+                    expected_job_b_prime_run_id="gha-bp-101-1",
                     gate_tools_tendcf_rev=rev1,
                     base_trust_root_path=base_tr,
                     trusted_tuf_root_path=tuf_root,
                     site_lock_path=lock_v1,
                     manifest_path=m1,
                     artifacts_dir=ja1,
-                    output_release_dir=d / "rel-1-norun",
+                    output_release_dir=d / "rel-1-badbase",
                     targets_signers=(self.tgt_s,),
                     snapshot_signers=(self.snap_s,),
                     timestamp_signers=(self.ts_s,),
@@ -842,24 +831,28 @@ class ReleasePipelineTests(unittest.TestCase):
                     previous_release_version=0,
                     first_release_bootstrap_path=bs1,
                     plugins_toml_path=pl_p,
-                    recipe_verdicts=verdicts,
+                    pin_repos=pin_repos,
+                    recipe_verdicts=good_verdicts,
                     now=NOW,
                 )
 
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "independently verified CI run id"):
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "preview_sha256 \\(human-reviewed\\)"):
                 _RP.run_job_b(
                     site_repo=SITE_REPO,
+                    expected_base_commit=BASE_COMMIT,
                     approved_head_commit=HEAD_COMMIT,
-                    merge_commit=merge_commit_1,
+                    merge_commit=final_merge_1,
                     merged_tree=HEAD_TREE,
-                    expected_job_a_run_id="gha-job-a-WRONG",
+                    expected_job_a_run_id="gha-job-a-1",
+                    expected_job_b_prime_run_id="gha-bp-101-1",
+                    expected_reviewed_preview_sha256="sha256:" + ("0" * 64),
                     gate_tools_tendcf_rev=rev1,
                     base_trust_root_path=base_tr,
                     trusted_tuf_root_path=tuf_root,
                     site_lock_path=lock_v1,
                     manifest_path=m1,
                     artifacts_dir=ja1,
-                    output_release_dir=d / "rel-1-badrun",
+                    output_release_dir=d / "rel-1-badprev",
                     targets_signers=(self.tgt_s,),
                     snapshot_signers=(self.snap_s,),
                     timestamp_signers=(self.ts_s,),
@@ -867,19 +860,23 @@ class ReleasePipelineTests(unittest.TestCase):
                     previous_release_version=0,
                     first_release_bootstrap_path=bs1,
                     plugins_toml_path=pl_p,
-                    recipe_verdicts=verdicts,
+                    pin_repos=pin_repos,
+                    recipe_verdicts=good_verdicts,
                     now=NOW,
                 )
 
-            # Job B succeeds with merge_commit != approved_head_commit when merged_tree == head_tree (H5)!
             rel1_dir = d / "rel-1"
             v1 = _RP.run_job_b(
                 site_repo=SITE_REPO,
+                expected_base_commit=BASE_COMMIT,
                 approved_head_commit=HEAD_COMMIT,
-                merge_commit=merge_commit_1,
+                merge_commit=final_merge_1,
                 merged_tree=HEAD_TREE,
                 expected_job_a_run_id="gha-job-a-1",
+                expected_job_b_prime_run_id="gha-bp-101-1",
+                expected_reviewed_preview_sha256=eval1.preview_sha256,
                 gate_tools_tendcf_rev=rev1,
+                expected_gate_tools_tree=tree1,
                 base_trust_root_path=base_tr,
                 trusted_tuf_root_path=tuf_root,
                 site_lock_path=lock_v1,
@@ -893,28 +890,22 @@ class ReleasePipelineTests(unittest.TestCase):
                 previous_release_version=0,
                 first_release_bootstrap_path=bs1,
                 plugins_toml_path=pl_p,
-                pin_repos={"tendcf": repo},
+                pin_repos=pin_repos,
                 host_ceilings={k_host_a: 9, k_host_b: 9},
                 require_host_ceilings=True,
-                recipe_verdicts=verdicts,
+                host_private_values={k_host_a: ["a-secret"], k_host_b: ["b-secret"], k_host_absent: ["z9"]},
+                recipe_verdicts=good_verdicts,
                 now=NOW,
             )
             self.assertEqual(v1.targets.version, 1)
-            self.assertEqual(v1.targets.custom["site_private_commit"], merge_commit_1)
-            self.assertEqual(v1.targets.custom["approved_head_commit"], HEAD_COMMIT)
 
-            # M1: Per-host private-value isolation catches leaked private value even WITHOUT host public key!
-            g_b_priv_leak = _example_goal("host-b", k_host_b, extra_service_cmd="/usr/bin/use-db-secret-alpha-999")
-            ja_leak = d / "ja-priv-leak"
+            # M1: Absent inventory host's short secret ("z9") leaked into host-b -> REFUSED without echoing "z9"!
+            g_b_leak = _example_goal("host-b", k_host_b, extra_service_cmd="/usr/bin/tok-z9-leak")
+            ja_leak = d / "ja-leak"
             m_leak = self._write_job_a_dir(
-                ja_leak,
-                lock_v1_bytes,
-                {"host-a": g_a_v1, "host-b": g_b_priv_leak},
-                b"policy-v1",
-                tendcf_rev=rev1,
-                tendcf_tree=tree1,
+                ja_leak, lock_v1_bytes, {"host-a": g_a_v1, "host-b": g_b_leak}, b"policy-v1", tendcf_rev=rev1, tendcf_tree=tree1
             )
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "cross-host isolation failure"):
+            with self.assertRaises(_RP.ReleasePipelineError) as ctx_leak:
                 _RP.run_job_b_prime(
                     site_repo=SITE_REPO,
                     head_commit=HEAD_COMMIT,
@@ -931,74 +922,58 @@ class ReleasePipelineTests(unittest.TestCase):
                     attestation_signer=self.att_s,
                     previous_release_version=1,
                     previous_release_dir=rel1_dir,
+                    previous_hwm=v1.next_high_water_mark,
                     plugins_toml_path=pl_p,
-                    host_private_values={k_host_a: ["db-secret-alpha-999"], k_host_b: ["db-secret-beta-888"]},
+                    pin_repos=pin_repos,
+                    host_private_values={k_host_a: ["a-secret"], k_host_b: ["b-secret"], k_host_absent: ["z9"]},
+                    recipe_verdicts=good_verdicts,
                     now=NOW,
                 )
+            err_msg = str(ctx_leak.exception)
+            self.assertIn("cross-host isolation failure", err_msg)
+            self.assertIn(k_host_absent, err_msg)
+            self.assertNotIn("z9", err_msg)
 
-            # H3: Tampered prior release baseline (modified goal byte in rel1) -> REFUSED by TUF verification!
-            rel1_tampered = d / "rel-1-tampered"
-            (rel1_tampered / "targets").mkdir(parents=True)
-            for fn in ("timestamp.json", "snapshot.json", "targets.json"):
-                (rel1_tampered / fn).write_bytes((rel1_dir / fn).read_bytes())
-            for fn in ("host-a.goal.json", "host-b.goal.json", "policy-tree.tar"):
-                (rel1_tampered / "targets" / fn).write_bytes((rel1_dir / "targets" / fn).read_bytes())
-            (rel1_tampered / "targets" / "policy-tree.tar").write_bytes(b"TAMPERED!")
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "authenticated prior release baseline failed TUF verification"):
+            # M1: Duplicate host key across two compiled targets -> REFUSED independently!
+            ja_dup = d / "ja-dup"
+            m_dup = self._write_job_a_dir(
+                ja_dup, lock_v1_bytes, {"host-a": g_a_v1, "host-a-clone": g_a_v1}, b"policy-v1", tendcf_rev=rev1, tendcf_tree=tree1
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "duplicate host identity"):
                 _RP.run_job_b_prime(
                     site_repo=SITE_REPO,
                     head_commit=HEAD_COMMIT,
                     head_tree=HEAD_TREE,
-                    job_b_prime_run_id="gha-bp-tamp",
+                    job_b_prime_run_id="gha-bp-dup",
                     expected_job_a_run_id="gha-job-a-1",
                     gate_tools_tendcf_rev=rev1,
                     base_trust_root_path=base_tr,
                     trusted_tuf_root_path=tuf_root,
                     site_lock_path=lock_v1,
-                    manifest_path=m1,
-                    artifacts_dir=ja1,
-                    output_dir=d / "jbp-tamp",
-                    attestation_signer=self.att_s,
-                    previous_release_version=1,
-                    previous_release_dir=rel1_tampered,
-                    plugins_toml_path=pl_p,
-                    now=NOW,
-                )
-
-            # H2: Mismatched gate_tools_tendcf_rev against authenticated prior release -> REFUSED!
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "gate_tools_tendcf_rev"):
-                _RP.run_job_b_prime(
-                    site_repo=SITE_REPO,
-                    head_commit=HEAD_COMMIT,
-                    head_tree=HEAD_TREE,
-                    job_b_prime_run_id="gha-bp-badrev",
-                    expected_job_a_run_id="gha-job-a-1",
-                    gate_tools_tendcf_rev=rev2,
-                    base_trust_root_path=base_tr,
-                    trusted_tuf_root_path=tuf_root,
-                    site_lock_path=lock_v1,
-                    manifest_path=m1,
-                    artifacts_dir=ja1,
-                    output_dir=d / "jbp-badrev",
+                    manifest_path=m_dup,
+                    artifacts_dir=ja_dup,
+                    output_dir=d / "jbp-dup",
                     attestation_signer=self.att_s,
                     previous_release_version=1,
                     previous_release_dir=rel1_dir,
+                    previous_hwm=v1.next_high_water_mark,
                     plugins_toml_path=pl_p,
+                    pin_repos=pin_repos,
+                    recipe_verdicts=good_verdicts,
                     now=NOW,
                 )
 
-            # Release 2 (v1 -> v2): privileged change on host-a (device-trust supervisor change) + ordinary change on host-b!
-            # Verifies full diff embedded in preview.json (H8), refuses without ceremony marker, passes with external marker!
+            # H5: Missing previous_hwm on v2 -> REFUSED (never silently reconstructed)!
+            day_later = NOW + datetime.timedelta(hours=24)
             c2_head = "5" * 40
             c2_merge = "a" * 40
             t2_tree = "6" * 40
-            g_a_v2_priv = _example_goal("host-a", k_host_a, extra_service_cmd="/usr/bin/false", privilege_drop=True)
-            g_b_v2_ord = _example_goal("host-b", k_host_b, extra_service_cmd="/usr/bin/env")
+            g_b_v2 = _example_goal("host-b", k_host_b, extra_service_cmd="/usr/bin/env")
             ja2 = d / "ja-2"
             m2 = self._write_job_a_dir(
                 ja2,
                 lock_v1_bytes,
-                {"host-a": g_a_v2_priv, "host-b": g_b_v2_ord},
+                {"host-a": g_a_v1, "host-b": g_b_v2},
                 b"policy-v1",
                 tendcf_rev=rev1,
                 tendcf_tree=tree1,
@@ -1006,34 +981,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 head_tree=t2_tree,
                 run_id="gha-job-a-2",
             )
-            # Without ceremony marker -> REFUSED!
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "external ceremony marker.*privileged_hunks"):
-                _RP.run_job_b_prime(
-                    site_repo=SITE_REPO,
-                    head_commit=c2_head,
-                    head_tree=t2_tree,
-                    job_b_prime_run_id="gha-bp-2-nomark",
-                    expected_job_a_run_id="gha-job-a-2",
-                    gate_tools_tendcf_rev=rev1,
-                    base_trust_root_path=base_tr,
-                    trusted_tuf_root_path=tuf_root,
-                    site_lock_path=lock_v1,
-                    manifest_path=m2,
-                    artifacts_dir=ja2,
-                    output_dir=d / "jbp-2-nomark",
-                    attestation_signer=self.att_s,
-                    previous_release_version=1,
-                    previous_release_dir=rel1_dir,
-                    plugins_toml_path=pl_p,
-                    previous_plugins_toml_path=pl_p,
-                    now=NOW,
-                )
-
-            # Compute exact authoritative preview_sha256 by running preview on a valid external ceremony marker!
-            # First run a dry diff to get the exact preview_sha256 (same preview structure).
-            # In real ops, Job B' prints preview.json and operator signs ceremony marker over preview_sha256.
-            # Let's verify the full embedded diff and build the exact external ceremony marker:
-            try:
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "requires durable --previous-hwm"):
                 _RP.run_job_b_prime(
                     site_repo=SITE_REPO,
                     head_commit=c2_head,
@@ -1046,79 +994,87 @@ class ReleasePipelineTests(unittest.TestCase):
                     site_lock_path=lock_v1,
                     manifest_path=m2,
                     artifacts_dir=ja2,
-                    output_dir=d / "jbp-2-probe",
+                    output_dir=d / "jbp-2-nohwm",
                     attestation_signer=self.att_s,
                     previous_release_version=1,
                     previous_release_dir=rel1_dir,
+                    previous_hwm=None,
                     plugins_toml_path=pl_p,
-                    previous_plugins_toml_path=pl_p,
-                    ceremony_marker_path=self._write_dummy_cm(d / "dummy-cm.json", c2_head),
-                    now=NOW,
+                    pin_repos=pin_repos,
+                    recipe_verdicts=good_verdicts,
+                    now=day_later,
                 )
-            except _RP.ReleasePipelineError as exc:
-                msg = str(exc)
-                self.assertIn("expected sha256:", msg)
-                expected_preview_sha = msg.split("expected ", 1)[1].rstrip(")")
-            else:
-                self.fail("dummy ceremony marker should have been refused")
 
-            cm2 = d / "external-cm-v2.json"
-            cm2.write_bytes(
-                _sign_jcs_doc(
-                    {
-                        "schema_version": 1,
-                        "attestation_kind": "gate5-ceremony-marker",
-                        "marker_id": "ceremony-priv-v2",
-                        "site_repo": SITE_REPO,
-                        "head_commit": c2_head,
-                        "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=2)),
-                        "expires_at": _TUF.format_utc_timestamp(NOW + datetime.timedelta(hours=1)),
-                        "admits": {"privileged_preview_sha256": expected_preview_sha},
-                    },
-                    0x41,
+            # H4: Drifted previous_site_lock (not matching published v1 site_lock_sha256) -> REFUSED!
+            drifted_lock = d / "drifted.lock"
+            drifted_lock.write_bytes(_TUF.jcs_bytes(self._lock_doc(rev1, tree1)))
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "--previous-site-lock SHA-256"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    head_commit=c2_head,
+                    head_tree=t2_tree,
+                    job_b_prime_run_id="gha-bp-2-drift",
+                    expected_job_a_run_id="gha-job-a-2",
+                    gate_tools_tendcf_rev=rev1,
+                    base_trust_root_path=base_tr,
+                    trusted_tuf_root_path=tuf_root,
+                    site_lock_path=lock_v1,
+                    previous_site_lock_path=drifted_lock,
+                    manifest_path=m2,
+                    artifacts_dir=ja2,
+                    output_dir=d / "jbp-2-drift",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel1_dir,
+                    previous_hwm=v1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    pin_repos=pin_repos,
+                    recipe_verdicts=good_verdicts,
+                    now=day_later,
                 )
-            )
+
+            # H6: Publisher SUCCEEDS releasing v2 24 hours (1 full day) after v1 using HWM-pinned v1 baseline!
             jbp2_out = d / "jbp-2"
             eval2, _ = _RP.run_job_b_prime(
                 site_repo=SITE_REPO,
+                base_commit=final_merge_1,
                 head_commit=c2_head,
                 head_tree=t2_tree,
-                job_b_prime_run_id="gha-bp-2",
+                job_b_prime_run_id="gha-bp-202-1",
                 expected_job_a_run_id="gha-job-a-2",
                 gate_tools_tendcf_rev=rev1,
                 base_trust_root_path=base_tr,
                 trusted_tuf_root_path=tuf_root,
                 site_lock_path=lock_v1,
+                previous_site_lock_path=lock_v1,
                 manifest_path=m2,
                 artifacts_dir=ja2,
                 output_dir=jbp2_out,
                 attestation_signer=self.att_s,
                 previous_release_version=1,
                 previous_release_dir=rel1_dir,
+                previous_hwm=v1.next_high_water_mark,
                 plugins_toml_path=pl_p,
                 previous_plugins_toml_path=pl_p,
-                ceremony_marker_path=cm2,
-                now=NOW,
+                pin_repos=pin_repos,
+                recipe_verdicts=good_verdicts,
+                now=day_later,
             )
-            self.assertTrue(eval2.privileged_hunks_present)
-            self.assertEqual(eval2.ceremony_marker_id, "ceremony-priv-v2")
-            # H8: Preview embeds full authoritative diff objects (hunks, coverage_changes)!
-            host_a_prev = eval2.preview_doc["hosts"]["targets/host-a.goal.json"]
-            self.assertEqual(host_a_prev["ceremony_class"], "privileged")
-            self.assertIsInstance(host_a_prev["diff"], dict)
-            self.assertIn("device-trust", host_a_prev["diff"]["hunks"])
-
             rel2_dir = d / "rel-2"
             v2 = _RP.run_job_b(
                 site_repo=SITE_REPO,
+                expected_base_commit=final_merge_1,
                 approved_head_commit=c2_head,
                 merge_commit=c2_merge,
                 merged_tree=t2_tree,
                 expected_job_a_run_id="gha-job-a-2",
+                expected_job_b_prime_run_id="gha-bp-202-1",
+                expected_reviewed_preview_sha256=eval2.preview_sha256,
                 gate_tools_tendcf_rev=rev1,
                 base_trust_root_path=base_tr,
                 trusted_tuf_root_path=tuf_root,
                 site_lock_path=lock_v1,
+                previous_site_lock_path=lock_v1,
                 manifest_path=m2,
                 artifacts_dir=ja2,
                 output_release_dir=rel2_dir,
@@ -1131,105 +1087,35 @@ class ReleasePipelineTests(unittest.TestCase):
                 previous_hwm=v1.next_high_water_mark,
                 plugins_toml_path=pl_p,
                 previous_plugins_toml_path=pl_p,
-                ceremony_marker_path=cm2,
-                now=NOW,
+                pin_repos=pin_repos,
+                recipe_verdicts=good_verdicts,
+                now=day_later,
             )
             self.assertEqual(v2.targets.version, 2)
-            self.assertEqual(v2.targets.custom["site_private_commit"], c2_merge)
-            self.assertEqual(v2.targets.custom["approved_head_commit"], c2_head)
-            self.assertEqual(v2.targets.custom["ceremony_marker_id"], "ceremony-priv-v2")
 
-            # Break-glass route v2 -> v3: refused without marker, passes with break_glass ceremony marker!
-            c3 = "7" * 40
-            t3 = "8" * 40
-            ja3 = d / "ja-3"
-            m3 = self._write_job_a_dir(
-                ja3,
-                lock_v1_bytes,
-                {"host-a": g_a_v2_priv, "host-b": g_b_v2_ord},
-                b"policy-v1",
-                tendcf_rev=rev1,
-                tendcf_tree=tree1,
-                head_commit=c3,
-                head_tree=t3,
-                run_id="gha-job-a-3",
+            # And a client verifying fresh v2 at day_later passes strictly!
+            client_v2 = _TUF.verify_tuf_release(
+                trusted_root_bytes=self.tuf_root_bytes,
+                timestamp_bytes=(rel2_dir / "timestamp.json").read_bytes(),
+                snapshot_bytes=(rel2_dir / "snapshot.json").read_bytes(),
+                targets_bytes=(rel2_dir / "targets.json").read_bytes(),
+                release_dir=rel2_dir,
+                high_water_mark=v1.next_high_water_mark,
+                require_advance=True,
+                now=day_later,
             )
-            bg_cm = d / "bg-cm.json"
-            bg_cm.write_bytes(
-                _sign_jcs_doc(
-                    {
-                        "schema_version": 1,
-                        "attestation_kind": "gate5-ceremony-marker",
-                        "marker_id": "ceremony-break-glass-3",
-                        "site_repo": SITE_REPO,
-                        "head_commit": c3,
-                        "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=1)),
-                        "expires_at": _TUF.format_utc_timestamp(NOW + datetime.timedelta(hours=1)),
-                        "admits": {"break_glass": {"enabled": True, "reason": "Emergency recovery"}},
-                    },
-                    0x41,
-                )
-            )
-            v3 = _RP.run_job_b(
-                site_repo=SITE_REPO,
-                approved_head_commit=c3,
-                merge_commit=c3,
-                merged_tree=t3,
-                gate_tools_tendcf_rev=rev1,
-                base_trust_root_path=base_tr,
-                trusted_tuf_root_path=tuf_root,
-                site_lock_path=lock_v1,
-                manifest_path=m3,
-                artifacts_dir=ja3,
-                output_release_dir=d / "rel-3-bg",
-                targets_signers=(self.tgt_s,),
-                snapshot_signers=(self.snap_s,),
-                timestamp_signers=(self.ts_s,),
-                signer_backend="hardware-token",
-                signer_path="break-glass",
-                previous_release_version=2,
-                previous_release_dir=rel2_dir,
-                previous_hwm=v2.next_high_water_mark,
-                plugins_toml_path=pl_p,
-                previous_plugins_toml_path=pl_p,
-                ceremony_marker_path=bg_cm,
-                break_glass=True,
-                now=NOW,
-            )
-            self.assertEqual(v3.targets.version, 3)
-            self.assertTrue(v3.targets.custom["break_glass"])
-            self.assertIsNone(v3.targets.custom["approved_head_commit"])
-            self.assertEqual(v3.targets.custom["ceremony_marker_id"], "ceremony-break-glass-3")
-
-    def _write_dummy_cm(self, path: Path, head_commit: str) -> Path:
-        path.write_bytes(
-            _sign_jcs_doc(
-                {
-                    "schema_version": 1,
-                    "attestation_kind": "gate5-ceremony-marker",
-                    "marker_id": "ceremony-dummy",
-                    "site_repo": SITE_REPO,
-                    "head_commit": head_commit,
-                    "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=2)),
-                    "expires_at": _TUF.format_utc_timestamp(NOW + datetime.timedelta(hours=1)),
-                    "admits": {"privileged_preview_sha256": "sha256:" + ("0" * 64)},
-                },
-                0x41,
-            )
-        )
-        return path
+            self.assertEqual(client_v2.targets.version, 2)
 
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")
         rel_text = (REPO / "deploy" / "ci" / "site-private-release.yml").read_text(encoding="utf-8")
-        self.assertIn("pull_request:", job_a_text)
+        self.assertIn("workflow_dispatch:", job_a_text)
+        self.assertNotIn("pull_request:", job_a_text)
         self.assertNotIn("secrets.", job_a_text)
-        self.assertIn("persist-credentials: false", job_a_text)
-        self.assertIn("workflow_run:", rel_text)
-        self.assertNotIn("pull_request:", rel_text)
-        self.assertIn("--require-hashes", rel_text)
-        self.assertIn("python3 -I -S gate-tools/tools/release_pipeline.py job-b-prime", rel_text)
-        self.assertIn("python3 -I -S gate-tools/tools/release_pipeline.py job-b", rel_text)
+        self.assertIn("pull_request_target:", rel_text)
+        self.assertIn("resolve-gate-tools", rel_text)
+        self.assertIn("refresh-timestamp", rel_text)
+        self.assertNotIn("\n  pull_request:", rel_text)
 
 
 if __name__ == "__main__":

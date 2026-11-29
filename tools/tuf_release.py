@@ -738,6 +738,7 @@ class VerifiedRelease:
     targets: VerifiedTargets
     verified_target_paths: tuple[str, ...]
     next_high_water_mark: HighWaterMarkState
+    target_bytes: Mapping[str, bytes] = dataclasses.field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -1081,10 +1082,21 @@ def verify_tuf_release(
     high_water_mark: HighWaterMarkState | None = None,
     require_advance: bool = False,
     revoked_versions: Sequence[int] = (),
+    allow_expired_online_metadata: bool = False,
+    return_target_bytes: bool = False,
     now: datetime.datetime | None = None,
 ) -> VerifiedRelease:
-    """Execute full TUF-subset client verification (TUF Spec §5.3–§5.7) with high-water-mark protection."""
+    """Execute full TUF-subset client verification (TUF Spec §5.3–§5.7) with high-water-mark protection.
+
+    `allow_expired_online_metadata=True` is strictly reserved for the publisher authenticating its
+    own durable HWM-pinned last-published baseline (H6); it is REFUSED without `high_water_mark`
+    and never weakens root expiry, signature verification, HWM digest pinning, or target hashes.
+    """
     current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    if allow_expired_online_metadata and high_water_mark is None:
+        raise TufReleaseError(
+            "REFUSED: allow_expired_online_metadata requires a durable high_water_mark binding"
+        )
 
     # 1. Verify root chain (out-of-band trusted root + optional N->N+1 rotations) and H10 continuity.
     root = verify_root_chain(trusted_root_bytes, root_updates=root_updates, now=current_time)
@@ -1120,7 +1132,7 @@ def verify_tuf_release(
     )
     ts_version = _check_positive_int(ts_signed["version"], label="timestamp.version")
     ts_expires = parse_utc_timestamp(ts_signed["expires"], label="timestamp.expires")
-    if current_time >= ts_expires:
+    if not allow_expired_online_metadata and current_time >= ts_expires:
         raise TufReleaseError(
             f"REFUSED: timestamp.json v{ts_version} expired at {format_utc_timestamp(ts_expires)} "
             "(freeze attack rejected)"
@@ -1166,7 +1178,7 @@ def verify_tuf_release(
             f"REFUSED: snapshot.json version {snap_version} != timestamp.snapshot_meta.version {snap_meta.version}"
         )
     snap_expires = parse_utc_timestamp(snap_signed["expires"], label="snapshot.expires")
-    if current_time >= snap_expires:
+    if not allow_expired_online_metadata and current_time >= snap_expires:
         raise TufReleaseError(
             f"REFUSED: snapshot.json v{snap_version} expired at {format_utc_timestamp(snap_expires)}"
         )
@@ -1214,7 +1226,7 @@ def verify_tuf_release(
             f"REFUSED: targets.json version {tgt_version} != snapshot.meta version {targets_meta.version}"
         )
     tgt_expires = parse_utc_timestamp(tgt_signed["expires"], label="targets.expires")
-    if current_time >= tgt_expires:
+    if not allow_expired_online_metadata and current_time >= tgt_expires:
         raise TufReleaseError(
             f"REFUSED: targets.json v{tgt_version} expired at {format_utc_timestamp(tgt_expires)}"
         )
@@ -1275,8 +1287,9 @@ def verify_tuf_release(
         raw_bytes=bytes(targets_bytes),
     )
 
-    # 5. Verify on-disk target artifacts if release_dir was supplied.
+    # 5. Verify on-disk target artifacts if release_dir was supplied (H5: optionally return exact verified bytes!).
     checked_paths: list[str] = []
+    verified_bytes_map: dict[str, bytes] = {}
     if release_dir is not None:
         to_check = list(target_paths) if target_paths is not None else sorted(parsed_targets.keys())
         if not to_check:
@@ -1302,6 +1315,8 @@ def verify_tuf_release(
                     f"REFUSED: target {tpath!r} SHA-256 {actual_sha} != signed SHA-256 {entry.sha256}"
                 )
             checked_paths.append(tpath)
+            if return_target_bytes:
+                verified_bytes_map[tpath] = artifact_bytes
 
     next_hwm = HighWaterMarkState(
         root_version=root.version,
@@ -1324,6 +1339,7 @@ def verify_tuf_release(
         targets=verified_targets,
         verified_target_paths=tuple(checked_paths),
         next_high_water_mark=next_hwm,
+        target_bytes=verified_bytes_map,
     )
 
 
@@ -1491,15 +1507,105 @@ def build_and_sign_tuf_release(
     return verified
 
 
+def refresh_online_metadata(
+    *,
+    trusted_root_bytes: bytes,
+    release_dir: Path,
+    hwm_path: Path,
+    timestamp_signers: Sequence[SignerBackend],
+    snapshot_signers: Sequence[SignerBackend] | None = None,
+    snapshot_ttl_seconds: int = 24 * 3600,
+    timestamp_ttl_seconds: int = 6 * 3600,
+    root_updates: Sequence[bytes] = (),
+    now: datetime.datetime | None = None,
+) -> VerifiedRelease:
+    """Refresh short-lived `timestamp.json` (and optionally `snapshot.json`) over an HWM-authenticated release (H6)."""
+    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    if snapshot_ttl_seconds < 60 or timestamp_ttl_seconds < 60:
+        raise TufReleaseError("REFUSED: TUF metadata TTLs must be at least 60 seconds")
+
+    with _lock_hwm_path(hwm_path):
+        prev_hwm = load_high_water_mark(hwm_path)
+        if prev_hwm is None:
+            raise TufReleaseError(f"REFUSED: refresh-timestamp requires existing durable HWM at {hwm_path}")
+        ts_old = read_file_in_dir_nofollow(release_dir, ("timestamp.json",), max_bytes=MAX_METADATA_BYTES, label="timestamp.json")
+        snap_old = read_file_in_dir_nofollow(release_dir, ("snapshot.json",), max_bytes=MAX_METADATA_BYTES, label="snapshot.json")
+        tgt_old = read_file_in_dir_nofollow(release_dir, ("targets.json",), max_bytes=MAX_METADATA_BYTES, label="targets.json")
+        prev_verified = verify_tuf_release(
+            trusted_root_bytes=trusted_root_bytes,
+            timestamp_bytes=ts_old,
+            snapshot_bytes=snap_old,
+            targets_bytes=tgt_old,
+            release_dir=release_dir,
+            root_updates=root_updates,
+            high_water_mark=prev_hwm,
+            allow_expired_online_metadata=True,
+            now=current_time,
+        )
+        if snapshot_signers:
+            new_snap_version = prev_hwm.snapshot_version + 1
+            snapshot_signed = {
+                "_type": "snapshot",
+                "spec_version": TUF_SPEC_VERSION,
+                "version": new_snap_version,
+                "expires": format_utc_timestamp(current_time + datetime.timedelta(seconds=snapshot_ttl_seconds)),
+                "meta": {
+                    "targets.json": {
+                        "version": prev_verified.targets.version,
+                        "length": len(tgt_old),
+                        "hashes": {"sha256": sha256_hex(tgt_old)},
+                    }
+                },
+            }
+            snap_bytes = sign_tuf_metadata("snapshot", snapshot_signed, snapshot_signers)
+        else:
+            new_snap_version = prev_verified.snapshot_version
+            snap_bytes = snap_old
+
+        new_ts_version = prev_hwm.timestamp_version + 1
+        timestamp_signed = {
+            "_type": "timestamp",
+            "spec_version": TUF_SPEC_VERSION,
+            "version": new_ts_version,
+            "expires": format_utc_timestamp(current_time + datetime.timedelta(seconds=timestamp_ttl_seconds)),
+            "snapshot_meta": {
+                "version": new_snap_version,
+                "length": len(snap_bytes),
+                "hashes": {"sha256": sha256_hex(snap_bytes)},
+            },
+        }
+        ts_bytes = sign_tuf_metadata("timestamp", timestamp_signed, timestamp_signers)
+
+        # Strict client verification (allow_expired_online_metadata=False!) BEFORE publishing refreshed files.
+        refreshed = verify_tuf_release(
+            trusted_root_bytes=trusted_root_bytes,
+            timestamp_bytes=ts_bytes,
+            snapshot_bytes=snap_bytes,
+            targets_bytes=tgt_old,
+            release_dir=release_dir,
+            root_updates=root_updates,
+            high_water_mark=prev_hwm,
+            allow_expired_online_metadata=False,
+            now=current_time,
+        )
+        _check_hwm_transition(prev_hwm, refreshed.next_high_water_mark)
+        if snapshot_signers:
+            atomic_write_bytes(release_dir / f"{new_snap_version}.snapshot.json", snap_bytes, mode=0o644)
+            atomic_write_bytes(release_dir / "snapshot.json", snap_bytes, mode=0o644)
+        atomic_write_bytes(release_dir / "timestamp.json", ts_bytes, mode=0o644)
+        atomic_write_bytes(hwm_path, jcs_bytes(refreshed.next_high_water_mark.to_dict()), mode=0o600)
+        return refreshed
+
+
 # ---------------------------------------------------------------------------
-# Standalone CLI (`python3 -I -S tools/tuf_release.py verify ...`)
+# Standalone CLI (`python3 -I -S tools/tuf_release.py verify|refresh-timestamp ...`)
 # ---------------------------------------------------------------------------
 
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="tuf_release.py",
-        description="Pure-stdlib TUF-subset release verification and high-water-mark CLI.",
+        description="Pure-stdlib TUF-subset release verification, timestamp refresh, and high-water-mark CLI.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -1519,12 +1625,59 @@ def _build_parser() -> argparse.ArgumentParser:
     v.add_argument("--require-advance", action="store_true", help="Require targets.version > hwm.targets_version.")
     v.add_argument("--now", default=None, help="Override UTC verification timestamp (testing).")
     v.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report.")
+
+    rf = sub.add_parser("refresh-timestamp", help="Refresh timestamp.json (and optionally snapshot.json) for idle periods (H6).")
+    rf.add_argument("--root", type=Path, required=True)
+    rf.add_argument("--root-update", type=Path, action="append", default=[])
+    rf.add_argument("--release-dir", type=Path, required=True)
+    rf.add_argument("--hwm", type=Path, required=True)
+    rf.add_argument("--timestamp-key-pem", type=Path, required=True)
+    rf.add_argument("--snapshot-key-pem", type=Path, default=None)
+    rf.add_argument("--now", default=None)
+    rf.add_argument("--json", action="store_true", dest="as_json")
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.cmd == "refresh-timestamp":
+        try:
+            now_dt = parse_utc_timestamp(args.now, label="--now") if args.now else None
+            root_bytes = read_regular_file_nofollow(args.root, max_bytes=MAX_METADATA_BYTES, label="--root")
+            updates = [
+                read_regular_file_nofollow(up, max_bytes=MAX_METADATA_BYTES, label=f"--root-update {up}")
+                for up in args.root_update
+            ]
+            ts_signer = OpenSSLEd25519Signer(args.timestamp_key_pem)
+            snap_signers = (OpenSSLEd25519Signer(args.snapshot_key_pem),) if args.snapshot_key_pem else None
+            refreshed = refresh_online_metadata(
+                trusted_root_bytes=root_bytes,
+                release_dir=args.release_dir,
+                hwm_path=args.hwm,
+                timestamp_signers=(ts_signer,),
+                snapshot_signers=snap_signers,
+                root_updates=updates,
+                now=now_dt,
+            )
+            summary = {
+                "ok": True,
+                "root_version": refreshed.root.version,
+                "timestamp_version": refreshed.timestamp_version,
+                "snapshot_version": refreshed.snapshot_version,
+                "release_version": refreshed.targets.version,
+            }
+            if args.as_json:
+                sys.stdout.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+            else:
+                sys.stdout.write(
+                    f"tuf-release: refreshed timestamp v{refreshed.timestamp_version} "
+                    f"(snapshot v{refreshed.snapshot_version}, release v{refreshed.targets.version})\n"
+                )
+            return 0
+        except TufReleaseError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 1
     if args.cmd == "verify":
         try:
             now_dt = parse_utc_timestamp(args.now, label="--now") if args.now else None

@@ -84,10 +84,21 @@ ALLOWED_BACKENDS = frozenset({"auto", "sequoia", "gpg"})
 PLUGIN_NAME_RE = re.compile(r"^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*\Z")
 PLUGIN_DIST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\Z")
 PLUGIN_VER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+!_-]*\Z")
+ENTRY_POINT_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z"
+)
+WHEEL_FILENAME_RE = re.compile(
+    r"^(?P<dist>[A-Za-z0-9](?:[A-Za-z0-9._]*[A-Za-z0-9])?)-(?P<ver>[A-Za-z0-9._+!]+)(?:-[0-9][A-Za-z0-9._]*)?-(?P<py>[A-Za-z0-9._]+)-(?P<abi>[A-Za-z0-9._]+)-(?P<plat>[A-Za-z0-9._]+)\.whl\Z"
+)
 RAW_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 FINGERPRINT_RE = re.compile(r"^(?:[0-9A-F]{40}|[0-9A-F]{64})\Z")
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}\Z")
 _DIST_NORM_RE = re.compile(r"[-_.]+")
+MAX_SAFE_RELEASE_SEQ = (1 << 53) - 1
+BUILTIN_IN_TREE_PLUGINS: dict[str, frozenset[str]] = {
+    "frontend": frozenset({"yaml", "nix"}),
+    "importer": frozenset(),
+}
 
 
 class ReleasePipelineError(ValueError):
@@ -185,13 +196,98 @@ class GitPinVerificationResult:
     tools_changed: bool
 
 
+def _normalize_git_url(url: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    return cleaned
+
+
+def _verify_single_git_pin(
+    repo_path: Path,
+    *,
+    name: str,
+    url: str,
+    ref: str,
+    rev: str,
+    tree: str,
+    branch_only: bool,
+) -> None:
+    """Verify mirror remote URL, commit existence, exact tree hash, and exact branch/ref ancestry (H8)."""
+    if not repo_path.exists():
+        raise ReleasePipelineError(f"REFUSED: Gate 1 pin repo for {name!r} does not exist: {repo_path}")
+
+    # 0. Bind mirror remote.origin.url to declared entry.url (H8)!
+    r_url = _run_git(repo_path, ["config", "--get", "remote.origin.url"], label=f"{name} remote.origin.url")
+    if r_url.returncode != 0 or not r_url.stdout.strip():
+        raise ReleasePipelineError(
+            f"REFUSED: Gate 1 pin repo {repo_path} for {name!r} has no remote.origin.url "
+            f"(cannot bind mirror source to {url!r})"
+        )
+    actual_url = _normalize_git_url(r_url.stdout)
+    expected_url = _normalize_git_url(url)
+    if actual_url != expected_url:
+        raise ReleasePipelineError(
+            f"REFUSED: Gate 1 pin repo {repo_path} remote.origin.url ({actual_url!r}) != "
+            f"declared site.lock url ({expected_url!r})"
+        )
+
+    # 1. Verify commit exists.
+    r_commit = _run_git(repo_path, ["rev-parse", "--verify", f"{rev}^{{commit}}"], label=f"{name} commit")
+    if r_commit.returncode != 0 or r_commit.stdout.strip() != rev:
+        raise ReleasePipelineError(
+            f"REFUSED: Gate 1 pin {name!r} commit {rev} not found in verified repo {repo_path}"
+        )
+
+    # 2. Verify commit's tree matches declared tree hash!
+    r_tree = _run_git(repo_path, ["rev-parse", "--verify", f"{rev}^{{tree}}"], label=f"{name} tree")
+    if r_tree.returncode != 0 or r_tree.stdout.strip() != tree:
+        raise ReleasePipelineError(
+            f"REFUSED: Gate 1 pin {name!r} tree mismatch: commit {rev} has tree "
+            f"{r_tree.stdout.strip()!r}, site.lock declares {tree!r}"
+        )
+
+    # 3. Resolve exact allowed ref namespace (tendcf: branch refs ONLY, never tags!; NEVER bare commit SHAs!).
+    if branch_only:
+        if ref.startswith("refs/"):
+            if not ref.startswith(("refs/heads/", "refs/remotes/origin/")):
+                raise ReleasePipelineError(
+                    f"REFUSED: Gate 1 pin {name!r} requires a protected branch ref (got {ref!r})"
+                )
+            ref_candidates: tuple[str, ...] = (ref,)
+        else:
+            ref_candidates = (f"refs/remotes/origin/{ref}", f"refs/heads/{ref}")
+    else:
+        if ref.startswith(("refs/heads/", "refs/tags/", "refs/remotes/")):
+            ref_candidates = (ref,)
+        else:
+            ref_candidates = (f"refs/remotes/origin/{ref}", f"refs/heads/{ref}")
+
+    ref_commit: str | None = None
+    for cand_ref in ref_candidates:
+        r_ref = _run_git(repo_path, ["rev-parse", "--verify", f"{cand_ref}^{{commit}}"], label=f"{name} ref {cand_ref}")
+        if r_ref.returncode == 0 and _TUF.GIT_HASH_RE.match(r_ref.stdout.strip()):
+            ref_commit = r_ref.stdout.strip()
+            break
+    if ref_commit is None:
+        raise ReleasePipelineError(
+            f"REFUSED: Gate 1 pin {name!r} ref {ref!r} could not be resolved in {repo_path} "
+            f"(checked {ref_candidates!r})"
+        )
+    r_anc = _run_git(repo_path, ["merge-base", "--is-ancestor", rev, ref_commit], label=f"{name} ancestry")
+    if r_anc.returncode != 0:
+        raise ReleasePipelineError(
+            f"REFUSED: Gate 1 pin {name!r} commit {rev} is NOT an ancestor of declared ref {ref!r} ({ref_commit})"
+        )
+
+
 def verify_site_lock_git_pins(
     head_lock: Mapping[str, Any],
     *,
     pin_repos: Mapping[str, Path],
     previous_lock: Mapping[str, Any] | None = None,
 ) -> GitPinVerificationResult:
-    """Verify every `site.lock` pin against real Git objects: commit existence, tree match, and ref ancestry (`H1`).
+    """Verify every `site.lock` pin against real Git objects: URL binding, commit, tree, and exact ref ancestry (`H1`, `H8`).
 
     Also derives `non_descendant_pins` (for any shared input whose new rev is not a descendant
     of the previous release's rev) and `tools_changed` (whether `tendcf` moved across any change
@@ -207,50 +303,20 @@ def verify_site_lock_git_pins(
         if repo_path is None:
             raise ReleasePipelineError(
                 f"REFUSED: Gate 1 pin verification requires --pin-repo {name}=<git-dir> "
-                f"to verify rev={entry['rev']}, tree={entry['tree']}, and ref={entry['ref']!r}"
+                f"to verify url={entry['url']!r}, rev={entry['rev']}, tree={entry['tree']}, and ref={entry['ref']!r}"
             )
-        if not repo_path.exists():
-            raise ReleasePipelineError(f"REFUSED: Gate 1 pin repo for {name!r} does not exist: {repo_path}")
-
         rev = entry["rev"]
         tree = entry["tree"]
         ref = entry["ref"]
-
-        # 1. Verify commit exists.
-        r_commit = _run_git(repo_path, ["rev-parse", "--verify", f"{rev}^{{commit}}"], label=f"{name} commit")
-        if r_commit.returncode != 0 or r_commit.stdout.strip() != rev:
-            raise ReleasePipelineError(
-                f"REFUSED: Gate 1 pin {name!r} commit {rev} not found in verified repo {repo_path}"
-            )
-
-        # 2. Verify commit's tree matches declared tree hash!
-        r_tree = _run_git(repo_path, ["rev-parse", "--verify", f"{rev}^{{tree}}"], label=f"{name} tree")
-        if r_tree.returncode != 0 or r_tree.stdout.strip() != tree:
-            raise ReleasePipelineError(
-                f"REFUSED: Gate 1 pin {name!r} tree mismatch: commit {rev} has tree "
-                f"{r_tree.stdout.strip()!r}, site.lock declares {tree!r}"
-            )
-
-        # 3. Resolve named branch/tag ref tip (NEVER bare raw commit SHA!) and prove ancestry!
-        ref_commit: str | None = None
-        if ref.startswith(("refs/heads/", "refs/tags/", "refs/remotes/")):
-            ref_candidates: tuple[str, ...] = (ref,)
-        else:
-            ref_candidates = (f"refs/remotes/origin/{ref}", f"refs/heads/{ref}", f"refs/tags/{ref}")
-        for cand_ref in ref_candidates:
-            r_ref = _run_git(repo_path, ["rev-parse", "--verify", f"{cand_ref}^{{commit}}"], label=f"{name} ref {cand_ref}")
-            if r_ref.returncode == 0 and _TUF.GIT_HASH_RE.match(r_ref.stdout.strip()):
-                ref_commit = r_ref.stdout.strip()
-                break
-        if ref_commit is None:
-            raise ReleasePipelineError(
-                f"REFUSED: Gate 1 pin {name!r} ref {ref!r} could not be resolved in {repo_path}"
-            )
-        r_anc = _run_git(repo_path, ["merge-base", "--is-ancestor", rev, ref_commit], label=f"{name} ancestry")
-        if r_anc.returncode != 0:
-            raise ReleasePipelineError(
-                f"REFUSED: Gate 1 pin {name!r} commit {rev} is NOT an ancestor of declared ref {ref!r} ({ref_commit})"
-            )
+        _verify_single_git_pin(
+            repo_path,
+            name=name,
+            url=entry["url"],
+            ref=ref,
+            rev=rev,
+            tree=tree,
+            branch_only=(name == "tendcf"),
+        )
         verified_inputs.append(name)
 
         # 4. Compare against previous lock for non-descendant pin moves and tendcf tools changes.
@@ -289,6 +355,119 @@ def verify_site_lock_git_pins(
         non_descendant_pins=tuple(non_descendant),
         tools_changed=tools_changed,
     )
+
+
+def _snapshot_sensitive_site_files(site_root: Path) -> dict[str, str]:
+    """Pinned `O_NOFOLLOW` digest snapshot of workflow and signer config files under `site_root` (H4)."""
+    try:
+        st_root = os.lstat(os.fspath(site_root))
+    except OSError as exc:
+        raise ReleasePipelineError(f"REFUSED: cannot inspect site root {site_root}: {exc}") from exc
+    if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+        raise ReleasePipelineError(f"REFUSED: site root must be a non-symlink directory: {site_root}")
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    out: dict[str, str] = {}
+
+    def _hash_fd(fd: int, label: str) -> str:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
+            raise ReleasePipelineError(f"REFUSED: sensitive site file {label} must be a regular bounded file")
+        h = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise ReleasePipelineError(f"REFUSED: sensitive site file {label} exceeded size limit")
+            h.update(chunk)
+        return "sha256:" + h.hexdigest()
+
+    root_fd = os.open(os.fspath(site_root), dir_flags)
+    try:
+        # 1. Check tuf-root.json if present at site root.
+        try:
+            tr_fd = os.open("tuf-root.json", file_flags, dir_fd=root_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ReleasePipelineError(f"REFUSED: unsafe tuf-root.json in {site_root}: {exc}") from exc
+        else:
+            try:
+                out["tuf-root.json"] = _hash_fd(tr_fd, "tuf-root.json")
+            finally:
+                os.close(tr_fd)
+
+        # 2. Walk .github/workflows/ recursively via pinned dir-fds.
+        try:
+            gh_fd = os.open(".github", dir_flags, dir_fd=root_fd)
+        except FileNotFoundError:
+            return out
+        except OSError as exc:
+            raise ReleasePipelineError(f"REFUSED: unsafe .github directory in {site_root}: {exc}") from exc
+        try:
+            try:
+                wf_fd = os.open("workflows", dir_flags, dir_fd=gh_fd)
+            except FileNotFoundError:
+                return out
+            except OSError as exc:
+                raise ReleasePipelineError(f"REFUSED: unsafe .github/workflows in {site_root}: {exc}") from exc
+            try:
+                def _walk_wf(cur_fd: int, prefix: str) -> None:
+                    for name in sorted(os.listdir(cur_fd)):
+                        rel = f"{prefix}/{name}"
+                        st = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+                        if stat.S_ISLNK(st.st_mode):
+                            raise ReleasePipelineError(f"REFUSED: symlink forbidden under {rel}")
+                        if stat.S_ISDIR(st.st_mode):
+                            sub_fd = os.open(name, dir_flags, dir_fd=cur_fd)
+                            try:
+                                _walk_wf(sub_fd, rel)
+                            finally:
+                                os.close(sub_fd)
+                        elif stat.S_ISREG(st.st_mode):
+                            ffd = os.open(name, file_flags, dir_fd=cur_fd)
+                            try:
+                                out[rel] = _hash_fd(ffd, rel)
+                            finally:
+                                os.close(ffd)
+                        else:
+                            raise ReleasePipelineError(f"REFUSED: special file forbidden under {rel}")
+
+                _walk_wf(wf_fd, ".github/workflows")
+            finally:
+                os.close(wf_fd)
+        finally:
+            os.close(gh_fd)
+    finally:
+        os.close(root_fd)
+    return out
+
+
+def classify_site_diff_plugin_free(
+    base_site_root: Path | None,
+    head_site_root: Path | None,
+) -> str | None:
+    """Independently classify workflow/signer changes between base and head site roots (H4).
+
+    Returns canonical `sha256:<hex>` digest of the workflow/signer diff when any `.github/workflows/**`
+    file or `tuf-root.json` changed, or `None` if identical.
+    """
+    if base_site_root is None or head_site_root is None:
+        return None
+    base_map = _snapshot_sensitive_site_files(base_site_root)
+    head_map = _snapshot_sensitive_site_files(head_site_root)
+    if base_map == head_map:
+        return None
+    diff_obj = {
+        "schema_version": 1,
+        "base": base_map,
+        "head": head_map,
+    }
+    return _TUF.sha256_prefixed(_TUF.jcs_bytes(diff_obj))
 
 
 def _compute_keyring_file_digests_plugin_free(site_root: Path, keyring_rel: str) -> list[dict[str, str]]:
@@ -361,18 +540,61 @@ def _compute_keyring_file_digests_plugin_free(site_root: Path, keyring_rel: str)
         os.close(cur_fd)
 
 
+def _reject_extra_toml_keys(tbl: Mapping[str, Any], allowed: frozenset[str], *, context: str) -> None:
+    extra = sorted(set(tbl.keys()) - allowed)
+    if extra:
+        raise ReleasePipelineError(f"REFUSED: {context} contains unexpected key(s): {extra!r}")
+
+
+def _require_toml_int(value: Any, *, label: str, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum or value > maximum:
+        raise ReleasePipelineError(f"REFUSED: {label} must be an integer in {minimum}..{maximum} (got {value!r})")
+    return value
+
+
+def _normalize_fingerprint(value: Any, *, label: str) -> str:
+    if not isinstance(value, str):
+        raise ReleasePipelineError(f"REFUSED: {label} must be a string")
+    cleaned = value.strip().upper()
+    if not FINGERPRINT_RE.match(cleaned):
+        raise ReleasePipelineError(f"REFUSED: invalid {label} {value!r}")
+    return cleaned
+
+
+def _validate_keyring_filename(value: Any, *, label: str) -> str:
+    if not isinstance(value, str) or not SAFE_FILENAME_RE.match(value) or Path(value).suffix.lower() not in KEYRING_FILE_EXTS:
+        raise ReleasePipelineError(f"REFUSED: invalid {label} {value!r}")
+    return value
+
+
+def _validate_single_line_nonempty(value: Any, *, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value or "\x00" in value:
+        raise ReleasePipelineError(f"REFUSED: {label} must be a non-empty single-line string")
+    return value.strip()
+
+
+def _validate_wheel_filename(value: Any, *, dist: str, ver: str, label: str) -> str:
+    if not isinstance(value, str) or not SAFE_FILENAME_RE.match(value):
+        raise ReleasePipelineError(f"REFUSED: invalid {label} {value!r}")
+    m = WHEEL_FILENAME_RE.match(value)
+    if m is None:
+        raise ReleasePipelineError(f"REFUSED: {label} {value!r} is not a valid PEP 427 wheel filename")
+    if _normalize_dist_name(m.group("dist")) != _normalize_dist_name(dist) or m.group("ver") != ver:
+        raise ReleasePipelineError(
+            f"REFUSED: {label} {value!r} does not match distribution={dist!r} version={ver!r}"
+        )
+    return value
+
+
 def derive_plugin_set_plugin_free(
     plugins_toml_path: Path | None,
     *,
     site_root: Path | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Derive canonical plugin set & full `SitePluginsConfig.plugin_set_digest(site_root=...)` (`H7`).
+    """Derive canonical plugin set & full `SitePluginsConfig.plugin_set_digest(site_root=...)` (`H7`, `M2`).
 
-    100% plugin-free (`tomllib` + pure-stdlib JCS), exact byte-for-byte digest parity with
-    `compiler/tendcf/plugin_manifest.py` across `[external_import]`, `[trust]` (including
-    SHA-256 of every keyring file under `site_root/keyring_dir`), `[[plugins]]` (reading
-    `wheel_sha256`, `kind`, `relpath`, `release_seq`, `signer_fingerprint`,
-    `signing_subkey_fingerprint`, `dependencies`), and `[[plugin_floors]]`.
+    100% plugin-free (`tomllib` + pure-stdlib JCS), exact canonicalization AND rejection parity
+    with `compiler/tendcf/plugin_manifest.py:parse_site_plugins_toml`.
     """
     effective_site_root = site_root
     if effective_site_root is None and plugins_toml_path is not None and plugins_toml_path.exists():
@@ -415,13 +637,17 @@ def derive_plugin_set_plugin_free(
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ReleasePipelineError(f"REFUSED: invalid plugins.toml: {exc}") from exc
 
-    sv = parsed.get("schema_version", 1)
-    if isinstance(sv, bool) or sv != 1:
-        raise ReleasePipelineError(f"REFUSED: plugins.toml schema_version must be 1 (got {sv!r})")
+    _reject_extra_toml_keys(
+        parsed,
+        frozenset({"schema_version", "external_import", "trust", "plugins", "plugin_floors"}),
+        context="plugins.toml",
+    )
+    sv = _require_toml_int(parsed.get("schema_version", 1), label="plugins.toml.schema_version", minimum=1, maximum=1)
 
     ext_tbl = parsed.get("external_import", {})
     if not isinstance(ext_tbl, dict):
         raise ReleasePipelineError("REFUSED: plugins.toml [external_import] must be a table")
+    _reject_extra_toml_keys(ext_tbl, frozenset({"without_ai"}), context="plugins.toml.external_import")
     without_ai = ext_tbl.get("without_ai", "require-human-ack")
     if without_ai not in WITHOUT_AI_STRICTNESS:
         raise ReleasePipelineError(f"REFUSED: plugins.toml invalid without_ai {without_ai!r}")
@@ -429,49 +655,91 @@ def derive_plugin_set_plugin_free(
     trust_tbl = parsed.get("trust", {})
     if not isinstance(trust_tbl, dict):
         raise ReleasePipelineError("REFUSED: plugins.toml [trust] must be a table")
+    _reject_extra_toml_keys(
+        trust_tbl,
+        frozenset(
+            {
+                "keyring_dir",
+                "max_depth",
+                "marginal_threshold",
+                "full_threshold",
+                "max_validity_days",
+                "backend",
+                "anchors",
+                "revocations",
+            }
+        ),
+        context="plugins.toml.trust",
+    )
     keyring_dir = trust_tbl.get("keyring_dir", "plugins/keyring")
-    max_depth = trust_tbl.get("max_depth", 1)
-    marginal_threshold = trust_tbl.get("marginal_threshold", 2)
-    full_threshold = trust_tbl.get("full_threshold", 1)
-    max_validity_days = trust_tbl.get("max_validity_days", 365)
+    if not isinstance(keyring_dir, str) or not keyring_dir or keyring_dir.startswith("/") or "\\" in keyring_dir or "\x00" in keyring_dir or any(p in ("", ".", "..") for p in keyring_dir.split("/")):
+        raise ReleasePipelineError(f"REFUSED: plugins.toml invalid trust.keyring_dir {keyring_dir!r}")
+    max_depth = _require_toml_int(trust_tbl.get("max_depth", 1), label="plugins.toml.trust.max_depth", minimum=0, maximum=2)
+    marginal_threshold = _require_toml_int(
+        trust_tbl.get("marginal_threshold", 2), label="plugins.toml.trust.marginal_threshold", minimum=1, maximum=10
+    )
+    full_threshold = _require_toml_int(
+        trust_tbl.get("full_threshold", 1), label="plugins.toml.trust.full_threshold", minimum=1, maximum=10
+    )
+    max_validity_days = _require_toml_int(
+        trust_tbl.get("max_validity_days", 365), label="plugins.toml.trust.max_validity_days", minimum=1, maximum=3650
+    )
     backend = trust_tbl.get("backend", "auto")
     if backend not in ALLOWED_BACKENDS:
         raise ReleasePipelineError(f"REFUSED: plugins.toml invalid trust.backend {backend!r}")
 
+    raw_anchors = trust_tbl.get("anchors", [])
+    if not isinstance(raw_anchors, list):
+        raise ReleasePipelineError("REFUSED: plugins.toml trust.anchors must be an array of tables")
     anchors_out: list[dict[str, Any]] = []
-    for a in trust_tbl.get("anchors", []):
+    seen_anchor_fps: set[str] = set()
+    for idx, a in enumerate(raw_anchors):
+        ctx = f"plugins.toml.trust.anchors[{idx}]"
         if not isinstance(a, dict):
-            raise ReleasePipelineError("REFUSED: plugins.toml trust.anchors[] must be tables")
-        fp = a.get("fingerprint")
-        role = a.get("role")
-        if not isinstance(fp, str) or not FINGERPRINT_RE.match(fp) or role not in ALLOWED_ANCHOR_ROLES:
-            raise ReleasePipelineError(f"REFUSED: plugins.toml invalid trust anchor {a!r}")
-        anchors_out.append(
-            {
-                "fingerprint": fp,
-                "label": str(a.get("label", "")),
-                "role": role,
-                "key_file": str(a.get("key_file", "")),
-            }
-        )
+            raise ReleasePipelineError(f"REFUSED: {ctx} must be a table")
+        _reject_extra_toml_keys(a, frozenset({"fingerprint", "label", "role", "key_file"}), context=ctx)
+        fp = _normalize_fingerprint(a.get("fingerprint"), label=f"{ctx}.fingerprint")
+        if fp in seen_anchor_fps:
+            raise ReleasePipelineError(f"REFUSED: {ctx} duplicate trust anchor fingerprint {fp}")
+        seen_anchor_fps.add(fp)
+        label = _validate_single_line_nonempty(a.get("label"), label=f"{ctx}.label")
+        role = a.get("role", "root")
+        if role not in ALLOWED_ANCHOR_ROLES:
+            raise ReleasePipelineError(f"REFUSED: {ctx} invalid role {role!r}")
+        key_file = _validate_keyring_filename(a.get("key_file"), label=f"{ctx}.key_file")
+        anchors_out.append({"fingerprint": fp, "label": label, "role": role, "key_file": key_file})
     anchors_out.sort(key=lambda x: x["fingerprint"])
 
+    raw_revs = trust_tbl.get("revocations", [])
+    if not isinstance(raw_revs, list):
+        raise ReleasePipelineError("REFUSED: plugins.toml trust.revocations must be an array of tables")
     revs_out: list[dict[str, Any]] = []
-    for r in trust_tbl.get("revocations", []):
+    seen_rev_fps: set[str] = set()
+    for idx, r in enumerate(raw_revs):
+        ctx = f"plugins.toml.trust.revocations[{idx}]"
         if not isinstance(r, dict):
-            raise ReleasePipelineError("REFUSED: plugins.toml trust.revocations[] must be tables")
-        fp = r.get("fingerprint")
+            raise ReleasePipelineError(f"REFUSED: {ctx} must be a table")
+        _reject_extra_toml_keys(r, frozenset({"fingerprint", "mode", "revoked_at", "reason", "cert_file"}), context=ctx)
+        fp = _normalize_fingerprint(r.get("fingerprint"), label=f"{ctx}.fingerprint")
+        if fp in seen_rev_fps:
+            raise ReleasePipelineError(f"REFUSED: {ctx} duplicate revocation fingerprint {fp}")
+        seen_rev_fps.add(fp)
         mode = r.get("mode")
-        if not isinstance(fp, str) or not FINGERPRINT_RE.match(fp) or mode not in ALLOWED_REVOCATION_MODES:
-            raise ReleasePipelineError(f"REFUSED: plugins.toml invalid revocation {r!r}")
+        if mode not in ALLOWED_REVOCATION_MODES:
+            raise ReleasePipelineError(f"REFUSED: {ctx} invalid mode {mode!r}")
+        try:
+            rev_dt = _TUF.parse_utc_timestamp(r.get("revoked_at"), label=f"{ctx}.revoked_at")
+        except _TUF.TufReleaseError as exc:
+            raise ReleasePipelineError(str(exc)) from exc
+        reason = _validate_single_line_nonempty(r.get("reason"), label=f"{ctx}.reason")
         ro: dict[str, Any] = {
             "fingerprint": fp,
             "mode": mode,
-            "revoked_at": str(r.get("revoked_at", "")),
-            "reason": str(r.get("reason", "")),
+            "revoked_at": _TUF.format_utc_timestamp(rev_dt),
+            "reason": reason,
         }
-        if r.get("cert_file") is not None:
-            ro["cert_file"] = str(r["cert_file"])
+        if "cert_file" in r and r["cert_file"] is not None:
+            ro["cert_file"] = _validate_keyring_filename(r["cert_file"], label=f"{ctx}.cert_file")
         revs_out.append(ro)
     revs_out.sort(key=lambda x: x["fingerprint"])
 
@@ -502,77 +770,144 @@ def derive_plugin_set_plugin_free(
     out_of_tree: list[dict[str, str]] = []
     seen_pairs: set[tuple[str, str]] = set()
     for idx, item in enumerate(raw_plugins):
+        ctx = f"plugins.toml.plugins[{idx}]"
         if not isinstance(item, dict):
-            raise ReleasePipelineError(f"REFUSED: plugins.toml plugins[{idx}] must be a table")
-        name = item.get("name")
-        kind = item.get("kind", "frontend")
+            raise ReleasePipelineError(f"REFUSED: {ctx} must be a table")
         source = item.get("source")
-        if not isinstance(name, str) or not PLUGIN_NAME_RE.match(name):
-            raise ReleasePipelineError(f"REFUSED: plugins.toml plugins[{idx}] invalid name {name!r}")
+        if source not in ALLOWED_PLUGIN_SOURCES:
+            raise ReleasePipelineError(f"REFUSED: {ctx} invalid source {source!r}")
+        kind = item.get("kind")
         if kind not in ALLOWED_PLUGIN_KINDS:
-            raise ReleasePipelineError(f"REFUSED: plugins.toml {name!r} invalid kind {kind!r}")
+            raise ReleasePipelineError(f"REFUSED: {ctx} invalid kind {kind!r} (must be 'frontend' or 'importer')")
+        name = item.get("name")
+        if not isinstance(name, str) or not PLUGIN_NAME_RE.match(name) or len(name) > 64:
+            raise ReleasePipelineError(f"REFUSED: {ctx} invalid name {name!r}")
+        if source == "in-tree" and name not in BUILTIN_IN_TREE_PLUGINS.get(kind, frozenset()):
+            raise ReleasePipelineError(f"REFUSED: {ctx} unknown in-tree {kind} plugin {name!r}")
+        if source in ("contrib", "out-of-tree") and name in BUILTIN_IN_TREE_PLUGINS.get(kind, frozenset()):
+            raise ReleasePipelineError(f"REFUSED: {ctx} reserved built-in plugin name {name!r} forbidden for {source}")
         if (kind, name) in seen_pairs:
-            raise ReleasePipelineError(f"REFUSED: plugins.toml duplicate plugin ({kind!r}, {name!r})")
+            raise ReleasePipelineError(f"REFUSED: {ctx} duplicate plugin ({kind!r}, {name!r})")
         seen_pairs.add((kind, name))
 
         p_canon: dict[str, Any] = {"name": name, "kind": kind, "source": source}
         if source == "in-tree":
+            _reject_extra_toml_keys(item, frozenset({"name", "kind", "source"}), context=ctx)
             in_tree.append(name)
         elif source == "contrib":
+            _reject_extra_toml_keys(item, frozenset({"name", "kind", "source", "relpath"}), context=ctx)
             relpath = item.get("relpath")
-            if not isinstance(relpath, str) or not relpath.startswith("contrib/"):
-                raise ReleasePipelineError(f"REFUSED: plugins.toml contrib {name!r} invalid relpath {relpath!r}")
+            if (
+                not isinstance(relpath, str)
+                or not relpath
+                or relpath.startswith("/")
+                or "\\" in relpath
+                or "\x00" in relpath
+            ):
+                raise ReleasePipelineError(f"REFUSED: {ctx} invalid contrib relpath {relpath!r}")
+            rparts = relpath.split("/")
+            if any(p in ("", ".", "..") for p in rparts) or rparts[0] != "contrib" or len(rparts) < 2 or not rparts[-1].endswith(".py"):
+                raise ReleasePipelineError(f"REFUSED: {ctx} contrib relpath {relpath!r} must be a .py file under 'contrib/'")
             p_canon["relpath"] = relpath
             in_tree.append(name)
-        elif source == "out-of-tree":
+        else:
+            _reject_extra_toml_keys(
+                item,
+                frozenset(
+                    {
+                        "name",
+                        "kind",
+                        "source",
+                        "distribution",
+                        "version",
+                        "entry_point",
+                        "wheel_filename",
+                        "wheel_sha256",
+                        "release_seq",
+                        "issued_at",
+                        "expires_at",
+                        "manifest_sha256",
+                        "signer_fingerprint",
+                        "signing_subkey_fingerprint",
+                        "verified_at",
+                        "dependencies",
+                    }
+                ),
+                context=ctx,
+            )
             dist = item.get("distribution")
             ver = item.get("version")
+            ep = item.get("entry_point")
             wsha = item.get("wheel_sha256")
+            msha = item.get("manifest_sha256")
             if not isinstance(dist, str) or not PLUGIN_DIST_RE.match(dist):
-                raise ReleasePipelineError(f"REFUSED: plugins.toml {name!r} invalid distribution {dist!r}")
+                raise ReleasePipelineError(f"REFUSED: {ctx} invalid distribution {dist!r}")
             if _normalize_dist_name(dist) in FORBIDDEN_EXTERNAL_DISTS:
-                raise ReleasePipelineError(f"REFUSED: plugins.toml {name!r} forbids external distribution {dist!r}")
+                raise ReleasePipelineError(f"REFUSED: {ctx} forbids external distribution {dist!r}")
             if not isinstance(ver, str) or not PLUGIN_VER_RE.match(ver):
-                raise ReleasePipelineError(f"REFUSED: plugins.toml {name!r} invalid version {ver!r}")
+                raise ReleasePipelineError(f"REFUSED: {ctx} invalid version {ver!r}")
+            if not isinstance(ep, str) or not ENTRY_POINT_RE.match(ep):
+                raise ReleasePipelineError(f"REFUSED: {ctx} invalid entry_point {ep!r}")
+            wfn = _validate_wheel_filename(item.get("wheel_filename"), dist=dist, ver=ver, label=f"{ctx}.wheel_filename")
             if not isinstance(wsha, str) or not RAW_SHA256_RE.match(wsha):
-                raise ReleasePipelineError(
-                    f"REFUSED: plugins.toml {name!r} invalid wheel_sha256 {wsha!r} (expected 64 lowercase hex)"
-                )
+                raise ReleasePipelineError(f"REFUSED: {ctx} invalid wheel_sha256 {wsha!r}")
+            rseq = _require_toml_int(item.get("release_seq"), label=f"{ctx}.release_seq", minimum=1, maximum=MAX_SAFE_RELEASE_SEQ)
+            try:
+                issued_dt = _TUF.parse_utc_timestamp(item.get("issued_at"), label=f"{ctx}.issued_at")
+                expires_dt = _TUF.parse_utc_timestamp(item.get("expires_at"), label=f"{ctx}.expires_at")
+                verified_dt = _TUF.parse_utc_timestamp(item.get("verified_at"), label=f"{ctx}.verified_at")
+            except _TUF.TufReleaseError as exc:
+                raise ReleasePipelineError(str(exc)) from exc
+            if expires_dt <= issued_dt:
+                raise ReleasePipelineError(f"REFUSED: {ctx} expires_at must be strictly after issued_at")
+            if not isinstance(msha, str) or not RAW_SHA256_RE.match(msha):
+                raise ReleasePipelineError(f"REFUSED: {ctx} invalid manifest_sha256 {msha!r}")
+            sfp = _normalize_fingerprint(item.get("signer_fingerprint"), label=f"{ctx}.signer_fingerprint")
+            sub_raw = item.get("signing_subkey_fingerprint")
+            ssfp = _normalize_fingerprint(sub_raw, label=f"{ctx}.signing_subkey_fingerprint") if sub_raw is not None else sfp
+
+            raw_deps = item.get("dependencies", [])
+            if not isinstance(raw_deps, list):
+                raise ReleasePipelineError(f"REFUSED: {ctx}.dependencies must be a list")
             deps_out: list[dict[str, str]] = []
-            for dep in item.get("dependencies", []):
+            seen_d: set[str] = {_normalize_dist_name(dist)}
+            seen_f: set[str] = {wfn}
+            for didx, dep in enumerate(raw_deps):
+                dctx = f"{ctx}.dependencies[{didx}]"
                 if not isinstance(dep, dict):
-                    raise ReleasePipelineError(f"REFUSED: plugins.toml {name!r} invalid dependency entry")
+                    raise ReleasePipelineError(f"REFUSED: {dctx} must be a table")
+                _reject_extra_toml_keys(dep, frozenset({"distribution", "version", "filename", "sha256"}), context=dctx)
                 ddist = dep.get("distribution")
+                dver = dep.get("version")
                 dsha = dep.get("sha256")
-                if not isinstance(ddist, str) or _normalize_dist_name(ddist) in FORBIDDEN_EXTERNAL_DISTS:
-                    raise ReleasePipelineError(f"REFUSED: plugins.toml {name!r} forbidden dependency {ddist!r}")
+                if not isinstance(ddist, str) or not PLUGIN_DIST_RE.match(ddist) or _normalize_dist_name(ddist) in FORBIDDEN_EXTERNAL_DISTS:
+                    raise ReleasePipelineError(f"REFUSED: {dctx} invalid/forbidden distribution {ddist!r}")
+                if not isinstance(dver, str) or not PLUGIN_VER_RE.match(dver):
+                    raise ReleasePipelineError(f"REFUSED: {dctx} invalid version {dver!r}")
+                dfn = _validate_wheel_filename(dep.get("filename"), dist=ddist, ver=dver, label=f"{dctx}.filename")
                 if not isinstance(dsha, str) or not RAW_SHA256_RE.match(dsha):
-                    raise ReleasePipelineError(f"REFUSED: plugins.toml {name!r} invalid dependency sha256 {dsha!r}")
-                deps_out.append(
-                    {
-                        "distribution": ddist,
-                        "version": str(dep.get("version", "")),
-                        "filename": str(dep.get("filename", "")),
-                        "sha256": dsha,
-                    }
-                )
+                    raise ReleasePipelineError(f"REFUSED: {dctx} invalid sha256 {dsha!r}")
+                nd = _normalize_dist_name(ddist)
+                if nd in seen_d or dfn in seen_f:
+                    raise ReleasePipelineError(f"REFUSED: {dctx} duplicate dependency {ddist!r}/{dfn!r}")
+                seen_d.add(nd)
+                seen_f.add(dfn)
+                deps_out.append({"distribution": ddist, "version": dver, "filename": dfn, "sha256": dsha})
             deps_out.sort(key=lambda x: _normalize_dist_name(x["distribution"]))
-            sfp = item.get("signer_fingerprint")
-            ssfp = item.get("signing_subkey_fingerprint") or sfp
             p_canon.update(
                 {
                     "distribution": dist,
                     "version": ver,
-                    "entry_point": item.get("entry_point"),
-                    "wheel_filename": item.get("wheel_filename"),
+                    "entry_point": ep,
+                    "wheel_filename": wfn,
                     "wheel_sha256": wsha,
-                    "release_seq": item.get("release_seq"),
-                    "issued_at": item.get("issued_at"),
-                    "expires_at": item.get("expires_at"),
-                    "manifest_sha256": item.get("manifest_sha256"),
+                    "release_seq": rseq,
+                    "issued_at": _TUF.format_utc_timestamp(issued_dt),
+                    "expires_at": _TUF.format_utc_timestamp(expires_dt),
+                    "manifest_sha256": msha,
                     "signer_fingerprint": sfp,
                     "signing_subkey_fingerprint": ssfp,
-                    "verified_at": item.get("verified_at"),
+                    "verified_at": _TUF.format_utc_timestamp(verified_dt),
                     "dependencies": deps_out,
                 }
             )
@@ -584,8 +919,6 @@ def derive_plugin_set_plugin_free(
                     "sha256": f"sha256:{wsha}",
                 }
             )
-        else:
-            raise ReleasePipelineError(f"REFUSED: plugins.toml {name!r} unknown source {source!r}")
         canon_plugins.append(p_canon)
 
     canon_plugins.sort(key=lambda x: (x["kind"], x["name"]))
@@ -594,22 +927,41 @@ def derive_plugin_set_plugin_free(
     if not isinstance(raw_floors, list):
         raise ReleasePipelineError("REFUSED: plugins.toml [[plugin_floors]] must be an array of tables")
     floors_out: list[dict[str, Any]] = []
-    for f in raw_floors:
+    seen_floors: set[tuple[str, str]] = set()
+    for idx, f in enumerate(raw_floors):
+        ctx = f"plugins.toml.plugin_floors[{idx}]"
         if not isinstance(f, dict):
-            raise ReleasePipelineError("REFUSED: plugins.toml plugin_floors[] must be tables")
+            raise ReleasePipelineError(f"REFUSED: {ctx} must be a table")
+        _reject_extra_toml_keys(
+            f, frozenset({"name", "kind", "distribution", "min_release_seq", "signer_fingerprint"}), context=ctx
+        )
+        fkind = f.get("kind")
+        fname = f.get("name")
+        fdist = f.get("distribution")
+        if fkind not in ALLOWED_PLUGIN_KINDS:
+            raise ReleasePipelineError(f"REFUSED: {ctx} invalid kind {fkind!r}")
+        if not isinstance(fname, str) or not PLUGIN_NAME_RE.match(fname) or len(fname) > 64 or fname in BUILTIN_IN_TREE_PLUGINS.get(fkind, frozenset()):
+            raise ReleasePipelineError(f"REFUSED: {ctx} invalid name {fname!r}")
+        if (fkind, fname) in seen_floors:
+            raise ReleasePipelineError(f"REFUSED: {ctx} duplicate plugin_floor ({fkind!r}, {fname!r})")
+        seen_floors.add((fkind, fname))
+        if not isinstance(fdist, str) or not PLUGIN_DIST_RE.match(fdist) or _normalize_dist_name(fdist) in FORBIDDEN_EXTERNAL_DISTS:
+            raise ReleasePipelineError(f"REFUSED: {ctx} invalid distribution {fdist!r}")
+        fmin = _require_toml_int(f.get("min_release_seq"), label=f"{ctx}.min_release_seq", minimum=1, maximum=MAX_SAFE_RELEASE_SEQ)
+        ffp = _normalize_fingerprint(f.get("signer_fingerprint"), label=f"{ctx}.signer_fingerprint")
         floors_out.append(
             {
-                "name": str(f.get("name", "")),
-                "kind": str(f.get("kind", "")),
-                "distribution": str(f.get("distribution", "")),
-                "min_release_seq": f.get("min_release_seq"),
-                "signer_fingerprint": str(f.get("signer_fingerprint", "")),
+                "name": fname,
+                "kind": fkind,
+                "distribution": fdist,
+                "min_release_seq": fmin,
+                "signer_fingerprint": ffp,
             }
         )
     floors_out.sort(key=lambda x: (x["kind"], x["name"]))
 
     canon_doc = {
-        "schema_version": 1,
+        "schema_version": sv,
         "external_import": {"without_ai": without_ai},
         "trust": trust_dict,
         "plugins": canon_plugins,
@@ -726,11 +1078,14 @@ def verify_first_release_bootstrap_plugin_free(
     base_trust_root: Mapping[str, Any],
     expected_site_repo: str,
     expected_head_commit: str,
-    expected_gate_tools_rev: str,
+    expected_gate_tools_rev: str | None = None,
+    expected_gate_tools_tree: str | None = None,
+    expected_job_b_prime_run_id: str | None = None,
+    pin_repos: Mapping[str, Path] | None = None,
     max_age_seconds: int = 24 * 3600,
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
-    """Verify Ed25519-signed `first-release-bootstrap.json` binding release 1 gate tools (`H2`)."""
+    """Verify Ed25519-signed `first-release-bootstrap.json` binding release 1 gate tools (`C1`, `H2`)."""
     current_time = now or datetime.datetime.now(datetime.timezone.utc)
     try:
         raw = _TUF.read_regular_file_nofollow(path, max_bytes=1024 * 1024, label="first-release-bootstrap.json")
@@ -761,6 +1116,8 @@ def verify_first_release_bootstrap_plugin_free(
         raise ReleasePipelineError(f"REFUSED: first-release-bootstrap.json unexpected keys: {sorted(doc.keys())}")
     if not isinstance(doc["job_b_prime_run_id"], str) or not _TUF.RUN_ID_RE.match(doc["job_b_prime_run_id"]):
         raise ReleasePipelineError("REFUSED: first-release-bootstrap.json invalid job_b_prime_run_id")
+    if not isinstance(doc["resolved_tendcf_rev"], str) or not _TUF.GIT_HASH_RE.match(doc["resolved_tendcf_rev"]):
+        raise ReleasePipelineError("REFUSED: first-release-bootstrap.json invalid resolved_tendcf_rev")
     if not isinstance(doc["resolved_tendcf_tree"], str) or not _TUF.GIT_HASH_RE.match(doc["resolved_tendcf_tree"]):
         raise ReleasePipelineError("REFUSED: first-release-bootstrap.json invalid resolved_tendcf_tree")
     if doc.get("site_repo") != expected_site_repo:
@@ -775,11 +1132,36 @@ def verify_first_release_bootstrap_plugin_free(
         raise ReleasePipelineError("REFUSED: first-release-bootstrap tendcf_url != protected-base trust root")
     if doc.get("tendcf_branch") not in base_trust_root["tendcf"]["branches"]:
         raise ReleasePipelineError("REFUSED: first-release-bootstrap tendcf_branch not in protected-base trust root")
-    if doc.get("resolved_tendcf_rev") != expected_gate_tools_rev:
+    if expected_gate_tools_rev is not None and doc["resolved_tendcf_rev"] != expected_gate_tools_rev:
         raise ReleasePipelineError(
-            f"REFUSED: first-release-bootstrap resolved_tendcf_rev {doc.get('resolved_tendcf_rev')!r} "
+            f"REFUSED: first-release-bootstrap resolved_tendcf_rev {doc['resolved_tendcf_rev']!r} "
             f"!= gate_tools_tendcf_rev {expected_gate_tools_rev!r}"
         )
+    if expected_gate_tools_tree is not None and doc["resolved_tendcf_tree"] != expected_gate_tools_tree:
+        raise ReleasePipelineError(
+            f"REFUSED: first-release-bootstrap resolved_tendcf_tree {doc['resolved_tendcf_tree']!r} "
+            f"!= expected gate_tools_tree {expected_gate_tools_tree!r}"
+        )
+    if expected_job_b_prime_run_id is not None and doc["job_b_prime_run_id"] != expected_job_b_prime_run_id:
+        raise ReleasePipelineError(
+            f"REFUSED: first-release-bootstrap job_b_prime_run_id {doc['job_b_prime_run_id']!r} "
+            f"!= expected {expected_job_b_prime_run_id!r}"
+        )
+    # C1: Independently verify bootstrap rev/tree/branch against the real tendcf Git mirror!
+    if pin_repos is None or "tendcf" not in pin_repos:
+        raise ReleasePipelineError(
+            "REFUSED: first-release-bootstrap verification requires --pin-repo tendcf=<git-dir> "
+            "to independently prove resolved_tendcf_rev, resolved_tendcf_tree, and protected-branch ancestry"
+        )
+    _verify_single_git_pin(
+        pin_repos["tendcf"],
+        name="tendcf (bootstrap)",
+        url=doc["tendcf_url"],
+        ref=doc["tendcf_branch"],
+        rev=doc["resolved_tendcf_rev"],
+        tree=doc["resolved_tendcf_tree"],
+        branch_only=True,
+    )
     try:
         resolved_at = _TUF.parse_utc_timestamp(doc.get("resolved_at"), label="first-release-bootstrap.resolved_at")
     except _TUF.TufReleaseError as exc:
@@ -790,6 +1172,147 @@ def verify_first_release_bootstrap_plugin_free(
             f"REFUSED: first-release-bootstrap resolved_at outside freshness window (age={age:.0f}s)"
         )
     return doc
+
+
+def verify_recipe_verdicts_plugin_free(
+    site_lock_doc: Mapping[str, Any],
+    *,
+    base_trust_root: Mapping[str, Any],
+    recipe_verdicts_raw: Any,
+    ceremony_marker: Mapping[str, Any] | None = None,
+    max_age_seconds: int = 30 * 24 * 3600,
+    now: datetime.datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Authenticate D-b recipe verdicts covering EVERY foreign input tree in `site.lock` (H7).
+
+    Requires either an Ed25519-signed `job-b-prime-ai-review` attestation under protected-base
+    `attestation_keys` (`static_scan_status == 'pass'` and `ai_status == 'accept'`) or an explicit
+    verified Gate 5 `ceremony_marker` `admits.recipe_overrides` entry covering exact `tree`
+    (honoring `base_trust_root.external_import.without_ai`). Unconditionally refuses Guix/Guile.
+    """
+    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    foreign_inputs = {
+        name: entry for name, entry in sorted(site_lock_doc["inputs"].items()) if name != "tendcf"
+    }
+    if not foreign_inputs:
+        if recipe_verdicts_raw:
+            # Still verify any supplied attestations if present, never accept unverified dicts!
+            if not isinstance(recipe_verdicts_raw, list):
+                raise ReleasePipelineError("REFUSED: --recipe-verdicts must be a JSON array of signed attestations")
+        else:
+            return []
+
+    if foreign_inputs and not isinstance(recipe_verdicts_raw, list):
+        raise ReleasePipelineError(
+            "REFUSED: site.lock declares foreign input(s) "
+            f"{sorted(foreign_inputs.keys())!r} requiring authenticated --recipe-verdicts attestations"
+        )
+
+    required_att_keys = {
+        "schema_version",
+        "attestation_kind",
+        "tree",
+        "frontend",
+        "static_scan_status",
+        "ai_status",
+        "reviewer",
+        "summary",
+        "run_id",
+        "reviewed_at",
+        "signer",
+        "sig_alg",
+        "signature",
+    }
+    verified_by_tree: dict[str, dict[str, Any]] = {}
+    for idx, item in enumerate(recipe_verdicts_raw or []):
+        if not isinstance(item, dict):
+            raise ReleasePipelineError(f"REFUSED: recipe_verdicts[{idx}] must be an object")
+        raw_bytes = _TUF.jcs_bytes(item)
+        doc = _verify_signed_attestation_jcs(
+            raw_bytes,
+            expected_kind="job-b-prime-ai-review",
+            allowed_signers=base_trust_root.get("attestation_keys", ()),
+            label=f"recipe_verdicts[{idx}]",
+        )
+        if set(doc.keys()) != required_att_keys:
+            raise ReleasePipelineError(f"REFUSED: recipe_verdicts[{idx}] unexpected keys: {sorted(doc.keys())}")
+        if doc["frontend"] != "nix":
+            raise ReleasePipelineError(
+                f"REFUSED: recipe_verdicts[{idx}] unsupported/forbidden frontend {doc['frontend']!r} (only 'nix' allowed)"
+            )
+        if not isinstance(doc["tree"], str) or not _TUF.GIT_HASH_RE.match(doc["tree"]):
+            raise ReleasePipelineError(f"REFUSED: recipe_verdicts[{idx}] invalid tree hash")
+        if doc["static_scan_status"] not in ("pass", "fail") or doc["ai_status"] not in ("accept", "reject"):
+            raise ReleasePipelineError(f"REFUSED: recipe_verdicts[{idx}] invalid status fields")
+        if not isinstance(doc["run_id"], str) or not _TUF.RUN_ID_RE.match(doc["run_id"]):
+            raise ReleasePipelineError(f"REFUSED: recipe_verdicts[{idx}] invalid run_id")
+        try:
+            reviewed_at = _TUF.parse_utc_timestamp(doc["reviewed_at"], label=f"recipe_verdicts[{idx}].reviewed_at")
+        except _TUF.TufReleaseError as exc:
+            raise ReleasePipelineError(str(exc)) from exc
+        age = (current_time - reviewed_at).total_seconds()
+        if age < -300 or age > max_age_seconds:
+            raise ReleasePipelineError(f"REFUSED: recipe_verdicts[{idx}] reviewed_at outside freshness window")
+        verified_by_tree[doc["tree"]] = doc
+
+    override_by_tree: dict[str, Mapping[str, Any]] = {}
+    if ceremony_marker is not None:
+        for ov in ceremony_marker.get("admits", {}).get("recipe_overrides", ()):
+            if isinstance(ov, dict) and isinstance(ov.get("tree"), str):
+                override_by_tree[ov["tree"]] = ov
+
+    without_ai_policy = base_trust_root["external_import"]["without_ai"]
+    embedded_verdicts: list[dict[str, Any]] = []
+    for name, entry in sorted(foreign_inputs.items()):
+        tree = entry["tree"]
+        att = verified_by_tree.get(tree)
+        ov = override_by_tree.get(tree)
+        if att is not None and att["static_scan_status"] == "pass" and att["ai_status"] == "accept":
+            embedded_verdicts.append(
+                {
+                    "input": name,
+                    "tree": tree,
+                    "frontend": att["frontend"],
+                    "static_scan_status": att["static_scan_status"],
+                    "ai_status": att["ai_status"],
+                    "reviewer": att["reviewer"],
+                    "run_id": att["run_id"],
+                    "reviewed_at": att["reviewed_at"],
+                    "attestation_sha256": _TUF.sha256_prefixed(_TUF.jcs_bytes(att)),
+                    "ceremony_override": False,
+                }
+            )
+            continue
+        # Non-accept or missing live AI attestation: requires verified Gate 5 ceremony override (and static scan pass!).
+        if without_ai_policy == "refuse" and att is None:
+            raise ReleasePipelineError(
+                f"REFUSED: foreign input {name!r} (tree {tree}) missing signed AI review attestation "
+                "and protected-base external_import.without_ai='refuse'"
+            )
+        if ov is None:
+            raise ReleasePipelineError(
+                f"REFUSED: foreign input {name!r} (tree {tree}) lacks an authenticated passing AI review "
+                "attestation (static_scan_status='pass', ai_status='accept') and has no Gate 5 ceremony override"
+            )
+        if ov.get("static_scan_status") != "pass":
+            raise ReleasePipelineError(
+                f"REFUSED: Gate 5 recipe_override for {name!r} (tree {tree}) cannot override failed static scan"
+            )
+        embedded_verdicts.append(
+            {
+                "input": name,
+                "tree": tree,
+                "frontend": att["frontend"] if att is not None else "nix",
+                "static_scan_status": "pass",
+                "ai_status": ov.get("ai_status", "unavailable"),
+                "reviewer": att["reviewer"] if att is not None else "ceremony-override",
+                "run_id": att["run_id"] if att is not None else "ceremony",
+                "reviewed_at": att["reviewed_at"] if att is not None else _TUF.format_utc_timestamp(current_time),
+                "attestation_sha256": _TUF.sha256_prefixed(_TUF.jcs_bytes(att)) if att is not None else None,
+                "ceremony_override": True,
+            }
+        )
+    return embedded_verdicts
 
 
 def sign_job_b_prime_approval(
@@ -818,9 +1341,12 @@ def verify_job_b_prime_approval_bytes(
     expected_job_a_manifest_sha256: str,
     expected_previous_release_version: int,
     expected_gate_tools_tendcf_rev: str,
+    expected_base_commit: str | None = None,
+    expected_job_b_prime_run_id: str | None = None,
+    expected_reviewed_preview_sha256: str | None = None,
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
-    """Verify signed `job-b-prime-approval.json` binding against merge-time state (`H4`, `H5`, `H8`)."""
+    """Verify signed `job-b-prime-approval.json` binding against merge-time state (`H3`, `H4`, `H5`, `H8`, `M3`)."""
     current_time = now or datetime.datetime.now(datetime.timezone.utc)
     doc = _verify_signed_attestation_jcs(
         raw,
@@ -851,8 +1377,13 @@ def verify_job_b_prime_approval_bytes(
         "sig_alg",
         "signature",
     }
-    if set(doc.keys()) != required_keys:
+    optional_keys = {"base_commit"}
+    actual_keys = set(doc.keys())
+    if not required_keys.issubset(actual_keys) or not actual_keys.issubset(required_keys | optional_keys):
         raise ReleasePipelineError(f"REFUSED: job-b-prime-approval has unexpected keys: {sorted(doc.keys())}")
+    if "base_commit" in doc and doc["base_commit"] is not None:
+        if not isinstance(doc["base_commit"], str) or not _TUF.GIT_HASH_RE.match(doc["base_commit"]):
+            raise ReleasePipelineError("REFUSED: job-b-prime-approval invalid base_commit")
     try:
         issued = _TUF.parse_utc_timestamp(doc["issued_at"], label="approval.issued_at")
         expires = _TUF.parse_utc_timestamp(doc["expires_at"], label="approval.expires_at")
@@ -863,7 +1394,7 @@ def verify_job_b_prime_approval_bytes(
     if current_time < issued or current_time >= expires:
         raise ReleasePipelineError("REFUSED: job-b-prime-approval expired or not yet valid")
 
-    checks = (
+    checks: list[tuple[str, Any, Any]] = [
         ("site_repo", doc["site_repo"], expected_site_repo),
         ("head_commit (approved PR head)", doc["head_commit"], expected_approved_head_commit),
         ("head_tree (vs merged_tree)", doc["head_tree"], expected_merged_tree),
@@ -872,7 +1403,13 @@ def verify_job_b_prime_approval_bytes(
         ("job_a_manifest_sha256", doc["job_a_manifest_sha256"], expected_job_a_manifest_sha256),
         ("previous_release_version", doc["previous_release_version"], expected_previous_release_version),
         ("gate_tools_tendcf_rev", doc["gate_tools_tendcf_rev"], expected_gate_tools_tendcf_rev),
-    )
+    ]
+    if expected_base_commit is not None:
+        checks.append(("base_commit (immutable base)", doc.get("base_commit"), expected_base_commit))
+    if expected_job_b_prime_run_id is not None:
+        checks.append(("job_b_prime_run_id", doc["job_b_prime_run_id"], expected_job_b_prime_run_id))
+    if expected_reviewed_preview_sha256 is not None:
+        checks.append(("preview_sha256 (human-reviewed)", doc["preview_sha256"], expected_reviewed_preview_sha256))
     for field_name, actual, expected in checks:
         if actual != expected:
             raise ReleasePipelineError(
@@ -1019,6 +1556,7 @@ class PreflightResult:
     trust_root_head_sha256: str | None
     without_ai_lowered_to: str | None
     plugin_set_changed: bool
+    workflow_or_signer_change_sha256: str | None
     derived_plugin_set: Mapping[str, Any]
     plugin_set_sha256: str
     verified_git_pins: tuple[str, ...]
@@ -1043,7 +1581,7 @@ def run_job_b_prime_preflight(
     ceremony_marker_path: Path | None = None,
     now: datetime.datetime | None = None,
 ) -> PreflightResult:
-    """Plugin-free Job B' preflight: Gate 1 trust-root + Git pin verification (`H1`) + Job A hold (`H6`, `H7`)."""
+    """Plugin-free Job B' preflight: Gate 1 trust-root + Git pin verification (`H1`, `H8`) + Job A hold (`H4`, `H6`, `H7`)."""
     base_tr, base_tr_raw = load_trust_root_plugin_free(base_trust_root_path)
     head_lock, _, _ = load_site_lock_plugin_free(head_site_lock_path)
     base_lock = load_site_lock_plugin_free(base_site_lock_path)[0] if (base_site_lock_path and base_site_lock_path.exists()) else None
@@ -1061,7 +1599,7 @@ def run_job_b_prime_preflight(
             f"{base_tr['tendcf']['branches']!r}"
         )
 
-    # 2. Gate 1 independent Git commit, tree, and protected-branch ancestry verification (`H1`).
+    # 2. Gate 1 independent Git URL, commit, tree, and protected-branch ancestry verification (`H1`, `H8`).
     if pin_repos is None:
         raise ReleasePipelineError(
             "REFUSED: Gate 1 preflight requires verified --pin-repo NAME=DIR mappings for every site.lock input"
@@ -1104,10 +1642,11 @@ def run_job_b_prime_preflight(
             elif entry["url"] != base_inputs[name]["url"]:
                 changed_urls.append((name, entry["url"]))
 
-    # 5. Plugin-free canonical plugins.toml + keyring digest derivation (`H7`).
+    # 5. Plugin-free canonical plugins.toml + keyring digest derivation (`H7`, `M2`) & workflow/signer diff (`H4`).
     _, base_pset_sha = derive_plugin_set_plugin_free(base_plugins_toml_path, site_root=base_site_root)
     head_pset, head_pset_sha = derive_plugin_set_plugin_free(head_plugins_toml_path, site_root=head_site_root)
     plugin_set_changed = head_pset_sha != base_pset_sha
+    workflow_change_sha = classify_site_diff_plugin_free(base_site_root, head_site_root)
 
     hold_triggers: list[str] = []
     if added_inputs:
@@ -1120,6 +1659,8 @@ def run_job_b_prime_preflight(
         hold_triggers.append(f"without_ai_lowered_to={without_ai_lowered_to}")
     if plugin_set_changed:
         hold_triggers.append("plugin_set_changed")
+    if workflow_change_sha is not None:
+        hold_triggers.append("workflow_or_signer_change")
 
     marker_id: str | None = None
     if hold_triggers:
@@ -1165,6 +1706,11 @@ def run_job_b_prime_preflight(
                 f"REFUSED: ceremony marker {cm['marker_id']!r} plugin_set_sha256 mismatch "
                 f"(expected {head_pset_sha})"
             )
+        if workflow_change_sha is not None and admits.get("workflow_or_signer_change_sha256") != workflow_change_sha:
+            raise ReleasePipelineError(
+                f"REFUSED: ceremony marker {cm['marker_id']!r} workflow_or_signer_change_sha256 mismatch "
+                f"(expected {workflow_change_sha})"
+            )
         marker_id = str(cm["marker_id"])
 
     return PreflightResult(
@@ -1176,6 +1722,7 @@ def run_job_b_prime_preflight(
         trust_root_head_sha256=trust_root_head_sha,
         without_ai_lowered_to=without_ai_lowered_to,
         plugin_set_changed=plugin_set_changed,
+        workflow_or_signer_change_sha256=workflow_change_sha,
         derived_plugin_set=head_pset,
         plugin_set_sha256=head_pset_sha,
         verified_git_pins=pin_check.verified_inputs,
@@ -1186,7 +1733,7 @@ def run_job_b_prime_preflight(
 
 
 # ---------------------------------------------------------------------------
-# Authenticated Prior Release Baseline Loader (`H2`, `H3`)
+# Authenticated Prior Release Baseline Loader & Pre-Execution Gate-Tools Resolver (C1, H5, H6)
 # ---------------------------------------------------------------------------
 
 
@@ -1196,6 +1743,7 @@ class AuthenticatedBaseline:
     goals: Mapping[str, dict[str, Any]]
     policy_sha256: str | None
     gate_tools_tendcf_rev: str | None
+    gate_tools_tendcf_tree: str | None
     verified_release: _TUF.VerifiedRelease | None
 
 
@@ -1204,25 +1752,46 @@ def load_authenticated_previous_release(
     *,
     trusted_tuf_root_bytes: bytes,
     previous_release_version: int,
+    previous_hwm: _TUF.HighWaterMarkState | None,
     root_updates: Sequence[bytes] = (),
     now: datetime.datetime | None = None,
 ) -> AuthenticatedBaseline:
-    """Authenticate prior release via TUF (`root -> timestamp -> snapshot -> targets -> bytes`) (`H2`, `H3`)."""
+    """Authenticate prior release via TUF bound to durable HWM & consume verified bytes in memory (`H5`, `H6`).
+
+    Uses `allow_expired_online_metadata=True` strictly with mandatory `previous_hwm` so the
+    publisher can advance after >6h idle stretches without relaxing client expiry or weakening
+    root expiry, signatures, HWM metadata digests, or target hashes.
+    """
     if previous_release_version == 0:
         if previous_release_dir is not None:
             raise ReleasePipelineError(
                 "REFUSED: --previous-release-dir cannot be combined with --previous-release-version 0"
+            )
+        if previous_hwm is not None:
+            raise ReleasePipelineError(
+                "REFUSED: --previous-hwm cannot be combined with --previous-release-version 0"
             )
         return AuthenticatedBaseline(
             version=0,
             goals={},
             policy_sha256=None,
             gate_tools_tendcf_rev=None,
+            gate_tools_tendcf_tree=None,
             verified_release=None,
         )
     if previous_release_dir is None:
         raise ReleasePipelineError(
             f"REFUSED: previous_release_version={previous_release_version} requires --previous-release-dir"
+        )
+    if previous_hwm is None:
+        raise ReleasePipelineError(
+            f"REFUSED: previous_release_version={previous_release_version} requires durable --previous-hwm "
+            "binding the prior release's exact metadata digests (H5)"
+        )
+    if previous_hwm.targets_version != previous_release_version:
+        raise ReleasePipelineError(
+            f"REFUSED: previous_hwm.targets_version ({previous_hwm.targets_version}) != "
+            f"previous_release_version ({previous_release_version})"
         )
     try:
         ts_b = _TUF.read_file_in_dir_nofollow(
@@ -1241,11 +1810,14 @@ def load_authenticated_previous_release(
             targets_bytes=tgt_b,
             release_dir=previous_release_dir,
             root_updates=root_updates,
+            high_water_mark=previous_hwm,
+            allow_expired_online_metadata=True,
+            return_target_bytes=True,
             now=now,
         )
     except _TUF.TufReleaseError as exc:
         raise ReleasePipelineError(
-            f"REFUSED: authenticated prior release baseline failed TUF verification: {exc}"
+            f"REFUSED: authenticated prior release baseline failed TUF/HWM verification: {exc}"
         ) from exc
 
     if prev_verified.targets.version != previous_release_version:
@@ -1254,13 +1826,13 @@ def load_authenticated_previous_release(
             f"expected previous_release_version ({previous_release_version})"
         )
 
+    # H5: Consume ONLY the exact in-memory bytes just verified by verify_tuf_release (zero second disk read!).
     prev_goals: dict[str, dict[str, Any]] = {}
     prev_policy_sha: str | None = None
     for tpath in sorted(prev_verified.targets.targets.keys()):
-        parts = tuple(tpath.split("/"))
-        data = _TUF.read_file_in_dir_nofollow(
-            previous_release_dir, parts, max_bytes=MAX_TARGET_BYTES, label=f"authenticated prior {tpath}"
-        )
+        data = prev_verified.target_bytes.get(tpath)
+        if data is None:
+            raise ReleasePipelineError(f"REFUSED: verified prior release missing in-memory bytes for {tpath!r}")
         if tpath == "targets/policy-tree.tar":
             prev_policy_sha = _TUF.sha256_prefixed(data)
         elif tpath.endswith(".goal.json"):
@@ -1271,8 +1843,92 @@ def load_authenticated_previous_release(
         goals=prev_goals,
         policy_sha256=prev_policy_sha,
         gate_tools_tendcf_rev=str(prev_verified.targets.custom["tendcf_rev"]),
+        gate_tools_tendcf_tree=str(prev_verified.targets.custom["tendcf_tree"]),
         verified_release=prev_verified,
     )
+
+
+def resolve_authenticated_gate_tools(
+    *,
+    site_repo: str,
+    head_commit: str,
+    base_trust_root_path: Path,
+    trusted_tuf_root_path: Path,
+    previous_release_dir: Path | None,
+    previous_hwm_path: Path | None,
+    first_release_bootstrap_path: Path | None,
+    pin_repos: Mapping[str, Path],
+    expected_bootstrap_run_id: str | None = None,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Authenticate release-store state BEFORE checking out or running selected `gate-tools` (C1)."""
+    base_tr, _ = load_trust_root_plugin_free(base_trust_root_path)
+    try:
+        trusted_root_bytes = _TUF.read_regular_file_nofollow(
+            trusted_tuf_root_path, max_bytes=MAX_FILE_BYTES, label="trusted TUF root.json"
+        )
+    except _TUF.TufReleaseError as exc:
+        raise ReleasePipelineError(str(exc)) from exc
+
+    has_prev = previous_release_dir is not None and (previous_release_dir / "targets.json").exists()
+    if has_prev:
+        assert previous_release_dir is not None
+        if previous_hwm_path is None:
+            raise ReleasePipelineError(
+                "REFUSED: resolve-gate-tools requires --previous-hwm when a prior release exists"
+            )
+        prev_hwm = _TUF.load_high_water_mark(previous_hwm_path)
+        if prev_hwm is None:
+            raise ReleasePipelineError(f"REFUSED: missing durable HWM at {previous_hwm_path}")
+        baseline = load_authenticated_previous_release(
+            previous_release_dir,
+            trusted_tuf_root_bytes=trusted_root_bytes,
+            previous_release_version=prev_hwm.targets_version,
+            previous_hwm=prev_hwm,
+            now=now,
+        )
+        assert baseline.gate_tools_tendcf_rev is not None and baseline.gate_tools_tendcf_tree is not None
+        # Verify the authenticated prior release's tendcf rev/tree against the independently sourced tendcf mirror!
+        if "tendcf" not in pin_repos:
+            raise ReleasePipelineError("REFUSED: resolve-gate-tools requires --pin-repo tendcf=<git-dir>")
+        _verify_single_git_pin(
+            pin_repos["tendcf"],
+            name="tendcf (authenticated prior release)",
+            url=base_tr["tendcf"]["url"],
+            ref=base_tr["tendcf"]["branches"][0],
+            rev=baseline.gate_tools_tendcf_rev,
+            tree=baseline.gate_tools_tendcf_tree,
+            branch_only=True,
+        )
+        return {
+            "ok": True,
+            "previous_release_version": baseline.version,
+            "gate_tools_tendcf_rev": baseline.gate_tools_tendcf_rev,
+            "gate_tools_tendcf_tree": baseline.gate_tools_tendcf_tree,
+            "source": "authenticated-tuf-release",
+        }
+
+    # First release (v0): authenticate signed first-release-bootstrap.json + real tendcf mirror!
+    if first_release_bootstrap_path is None:
+        raise ReleasePipelineError(
+            "REFUSED: no prior release found; resolve-gate-tools requires signed --first-release-bootstrap"
+        )
+    bs = verify_first_release_bootstrap_plugin_free(
+        first_release_bootstrap_path,
+        base_trust_root=base_tr,
+        expected_site_repo=site_repo,
+        expected_head_commit=head_commit,
+        expected_job_b_prime_run_id=expected_bootstrap_run_id,
+        pin_repos=pin_repos,
+        now=now,
+    )
+    return {
+        "ok": True,
+        "previous_release_version": 0,
+        "gate_tools_tendcf_rev": bs["resolved_tendcf_rev"],
+        "gate_tools_tendcf_tree": bs["resolved_tendcf_tree"],
+        "source": "authenticated-first-release-bootstrap",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1295,6 +1951,22 @@ class GateEvaluationResult:
     previous_verified_release: _TUF.VerifiedRelease | None
 
 
+def _iter_decoded_json_strings(obj: Any, prefix: str = "$") -> list[tuple[str, str]]:
+    """Recursively collect every decoded JSON key and string value with its path (M1)."""
+    results: list[tuple[str, str]] = []
+    if isinstance(obj, str):
+        results.append((prefix, obj))
+    elif isinstance(obj, dict):
+        for k, v in sorted(obj.items()):
+            child_path = f"{prefix}.{k}"
+            results.append((f"{child_path}<key>", k))
+            results.extend(_iter_decoded_json_strings(v, child_path))
+    elif isinstance(obj, list):
+        for i, item in enumerate(obj):
+            results.extend(_iter_decoded_json_strings(item, f"{prefix}[{i}]"))
+    return results
+
+
 def _check_cross_host_isolation(
     goals_by_path: Mapping[str, Mapping[str, Any]],
     projections_by_path: Mapping[str, bytes],
@@ -1303,40 +1975,73 @@ def _check_cross_host_isolation(
 ) -> None:
     """Gate 4 cross-host leak check (`plugin-layout.md` §4 item 4, `M1`).
 
-    Checks both host public keys AND any per-host private inventory/allocation/secret-name
-    values declared in `host_private_values` (excluding values legitimately shared by both hosts).
+    1. Rejects duplicate host public keys independently across compiled targets.
+    2. Covers the FULL trusted inventory (`goals_by_path` union all hosts in `host_private_values`,
+       including hosts absent from the candidate).
+    3. Keeps all non-empty private values (no silent short-value drop) and inspects decoded JSON
+       keys & string values of BOTH goal files and projected host_specific documents.
+    4. Reports ONLY owning host and affected target/path — NEVER echoes the private value!
     """
     host_keys_by_path: dict[str, str] = {}
+    seen_host_keys: dict[str, str] = {}
     for tpath, goal in sorted(goals_by_path.items()):
         host_key = goal.get("host")
         if not isinstance(host_key, str) or not _TUF.ED25519_KEY_ID_RE.match(host_key):
             raise ReleasePipelineError(f"REFUSED: Gate 3 {tpath} missing valid ed25519 host key")
+        if host_key in seen_host_keys:
+            raise ReleasePipelineError(
+                f"REFUSED: Gate 4 duplicate host identity {host_key!r} declared by both "
+                f"{seen_host_keys[host_key]!r} and {tpath!r}"
+            )
+        seen_host_keys[host_key] = tpath
         host_keys_by_path[tpath] = host_key
 
-    private_sets_by_path: dict[str, set[str]] = {}
+    # Build complete inventory private-value sets keyed by owner id (host key or target path).
+    owner_values: dict[str, set[str]] = {}
     for tpath, hkey in host_keys_by_path.items():
         vals: set[str] = {hkey}
         if host_private_values is not None:
-            raw_vals = host_private_values.get(hkey, host_private_values.get(tpath, ()))
+            for lookup in (hkey, tpath):
+                for v in host_private_values.get(lookup, ()):
+                    if isinstance(v, str) and v != "":
+                        vals.add(v)
+        owner_values[hkey] = vals
+
+    if host_private_values is not None:
+        for owner_id, raw_vals in sorted(host_private_values.items()):
+            # Map target-path keyed entries to their host key if compiled; otherwise keep as absent inventory host!
+            canonical_owner = host_keys_by_path.get(owner_id, owner_id)
+            bucket = owner_values.setdefault(canonical_owner, set())
+            if _TUF.ED25519_KEY_ID_RE.match(canonical_owner):
+                bucket.add(canonical_owner)
             for v in raw_vals:
-                if isinstance(v, str) and len(v) >= 4:
-                    vals.add(v)
-        private_sets_by_path[tpath] = vals
+                if isinstance(v, str) and v != "":
+                    bucket.add(v)
 
     for target_path, proj_bytes in sorted(projections_by_path.items()):
-        proj_text = proj_bytes.decode("utf-8")
-        goal_text = _TUF.jcs_bytes(goals_by_path[target_path]).decode("utf-8")
-        own_values = private_sets_by_path[target_path]
-        for other_path, other_vals in sorted(private_sets_by_path.items()):
-            if other_path == target_path:
+        target_owner = host_keys_by_path[target_path]
+        own_values = owner_values[target_owner]
+        try:
+            proj_obj = json.loads(proj_bytes.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise ReleasePipelineError(f"REFUSED: Gate 4 invalid projection JSON for {target_path}: {exc}") from exc
+        decoded_strings = (
+            _iter_decoded_json_strings(goals_by_path[target_path], "goal")
+            + _iter_decoded_json_strings(proj_obj, "projection")
+        )
+        for other_owner, other_vals in sorted(owner_values.items()):
+            if other_owner == target_owner:
                 continue
             exclusive_other = sorted(other_vals - own_values)
-            for secret_val in exclusive_other:
-                if secret_val in proj_text or secret_val in goal_text:
-                    raise ReleasePipelineError(
-                        f"REFUSED: Gate 4 cross-host isolation failure — private value owned by "
-                        f"{other_path} ({secret_val!r}) leaked into {target_path}"
-                    )
+            if not exclusive_other:
+                continue
+            for jpath, text_val in decoded_strings:
+                for secret_val in exclusive_other:
+                    if secret_val in text_val:
+                        raise ReleasePipelineError(
+                            f"REFUSED: Gate 4 cross-host isolation failure — private value owned by "
+                            f"{other_owner!r} leaked into {target_path} at {jpath}"
+                        )
 
 
 def make_schema_lint_goal_validator(
@@ -1380,7 +2085,10 @@ def evaluate_gates_3_to_5(
     artifacts_dir: Path,
     previous_release_version: int,
     previous_release_dir: Path | None,
+    previous_hwm: _TUF.HighWaterMarkState | None = None,
     first_release_bootstrap_path: Path | None = None,
+    expected_gate_tools_tree: str | None = None,
+    expected_bootstrap_run_id: str | None = None,
     expected_job_a_run_id: str | None = None,
     plugins_toml_path: Path | None = None,
     previous_plugins_toml_path: Path | None = None,
@@ -1388,6 +2096,7 @@ def evaluate_gates_3_to_5(
     previous_site_root: Path | None = None,
     pin_repos: Mapping[str, Path] | None = None,
     previous_site_lock_doc: Mapping[str, Any] | None = None,
+    previous_site_lock_sha256: str | None = None,
     ceremony_marker_path: Path | None = None,
     host_ceilings: Mapping[str, int] | None = None,
     require_host_ceilings: bool = False,
@@ -1402,12 +2111,19 @@ def evaluate_gates_3_to_5(
     root_updates: Sequence[bytes] = (),
     now: datetime.datetime | None = None,
 ) -> GateEvaluationResult:
-    """Execute plugin-free Gates 1/3/4/5 over Job A's artifacts and emit full authoritative preview (`H1`–`H8`, `M1`)."""
-    # 1. Authenticate prior release baseline OR verify signed first-release-bootstrap.json (`H2`, `H3`).
+    """Execute plugin-free Gates 1/3/4/5 over Job A's artifacts and emit full authoritative preview (`C1`, `H1`–`H8`, `M1`–`M3`)."""
+    # 0. Mandatory Git pin repos (`H8`): every release evaluation requires real mirrors for every declared input!
+    if pin_repos is None:
+        raise ReleasePipelineError(
+            "REFUSED: Gate 1 requires independently sourced --pin-repo NAME=DIR mirrors for every site.lock input (H8)"
+        )
+
+    # 1. Authenticate prior release baseline bound to durable HWM OR verify signed first-release-bootstrap.json (`C1`, `H2`, `H5`, `H6`).
     baseline = load_authenticated_previous_release(
         previous_release_dir,
         trusted_tuf_root_bytes=trusted_tuf_root_bytes,
         previous_release_version=previous_release_version,
+        previous_hwm=previous_hwm,
         root_updates=root_updates,
         now=now,
     )
@@ -1424,6 +2140,9 @@ def evaluate_gates_3_to_5(
                 expected_site_repo=site_repo,
                 expected_head_commit=approved_head_commit,
                 expected_gate_tools_rev=gate_tools_tendcf_rev,
+                expected_gate_tools_tree=expected_gate_tools_tree,
+                expected_job_b_prime_run_id=expected_bootstrap_run_id,
+                pin_repos=pin_repos,
                 now=now,
             )
     else:
@@ -1432,8 +2151,22 @@ def evaluate_gates_3_to_5(
                 f"REFUSED: gate_tools_tendcf_rev ({gate_tools_tendcf_rev}) != authenticated prior "
                 f"release v{previous_release_version} tendcf_rev ({baseline.gate_tools_tendcf_rev})"
             )
+        if expected_gate_tools_tree is not None and baseline.gate_tools_tendcf_tree != expected_gate_tools_tree:
+            raise ReleasePipelineError(
+                f"REFUSED: expected_gate_tools_tree ({expected_gate_tools_tree}) != authenticated prior "
+                f"release v{previous_release_version} tendcf_tree ({baseline.gate_tools_tendcf_tree})"
+            )
+        # H4: If previous_site_lock was supplied, prove its SHA-256 matches the last authenticated published release!
+        assert baseline.verified_release is not None
+        prev_pub_lock_sha = baseline.verified_release.targets.custom["site_lock_sha256"]
+        if previous_site_lock_sha256 is not None and not hmac.compare_digest(previous_site_lock_sha256, prev_pub_lock_sha):
+            raise ReleasePipelineError(
+                f"REFUSED: --previous-site-lock SHA-256 ({previous_site_lock_sha256}) != last authenticated "
+                f"published release v{previous_release_version} site_lock_sha256 ({prev_pub_lock_sha}); "
+                "compare against the last published release inputs, not drifted branch files (H4)"
+            )
 
-    # 2. Gate 1 trust-root + optional Git pin verification & automatic derivation of non-descendant / tools_changed (`H1`, `H6`).
+    # 2. Gate 1 trust-root + mandatory Git pin verification & automatic derivation of non-descendant / tools_changed (`H1`, `H6`, `H8`).
     tendcf_in = site_lock_doc["inputs"]["tendcf"]
     if tendcf_in["url"] != base_trust_root["tendcf"]["url"]:
         raise ReleasePipelineError(
@@ -1446,15 +2179,14 @@ def evaluate_gates_3_to_5(
 
     effective_non_descendant: list[tuple[str, str, str]] = list(non_descendant_pins)
     effective_tools_changed = tools_changed
-    if pin_repos is not None:
-        pin_res = verify_site_lock_git_pins(
-            site_lock_doc, pin_repos=pin_repos, previous_lock=previous_site_lock_doc
-        )
-        for nd in pin_res.non_descendant_pins:
-            if nd not in effective_non_descendant:
-                effective_non_descendant.append(nd)
-        if pin_res.tools_changed:
-            effective_tools_changed = True
+    pin_res = verify_site_lock_git_pins(
+        site_lock_doc, pin_repos=pin_repos, previous_lock=previous_site_lock_doc
+    )
+    for nd in pin_res.non_descendant_pins:
+        if nd not in effective_non_descendant:
+            effective_non_descendant.append(nd)
+    if pin_res.tools_changed:
+        effective_tools_changed = True
 
     # 3. Independently verify Job A manifest & re-hash every artifact byte (`H4`).
     manifest, manifest_sha256, artifacts = load_and_verify_job_a_artifacts(
@@ -1469,18 +2201,60 @@ def evaluate_gates_3_to_5(
         expected_job_a_run_id=expected_job_a_run_id,
     )
 
-    # 4. Plugin-free canonical plugin-set derivation (`H7`).
+    # 4. Plugin-free canonical plugin-set derivation (`H7`, `M2`) & independent workflow/signer diff (`H4`).
     derived_pset, pset_sha256 = derive_plugin_set_plugin_free(plugins_toml_path, site_root=site_root)
-    prev_pset_sha = (
-        derive_plugin_set_plugin_free(previous_plugins_toml_path, site_root=previous_site_root)[1]
-        if previous_plugins_toml_path is not None
-        else (
-            baseline.verified_release.targets.custom["plugin_set"].get("canonical_digest")
-            if baseline.verified_release is not None
+    if previous_release_version > 0:
+        assert baseline.verified_release is not None
+        pub_prev_digest = baseline.verified_release.targets.custom["plugin_set"].get("canonical_digest")
+        if previous_plugins_toml_path is not None:
+            _, supplied_prev_pset_sha = derive_plugin_set_plugin_free(
+                previous_plugins_toml_path, site_root=previous_site_root
+            )
+            if pub_prev_digest is not None and not hmac.compare_digest(supplied_prev_pset_sha, pub_prev_digest):
+                raise ReleasePipelineError(
+                    f"REFUSED: --previous-plugins-toml digest ({supplied_prev_pset_sha}) != last authenticated "
+                    f"published release v{previous_release_version} plugin_set.canonical_digest ({pub_prev_digest}) (H4)"
+                )
+            prev_pset_sha: str | None = supplied_prev_pset_sha
+        else:
+            prev_pset_sha = pub_prev_digest
+    else:
+        prev_pset_sha = (
+            derive_plugin_set_plugin_free(previous_plugins_toml_path, site_root=previous_site_root)[1]
+            if previous_plugins_toml_path is not None
             else None
         )
-    )
     plugin_set_changed = prev_pset_sha is not None and pset_sha256 != prev_pset_sha
+
+    effective_workflow_change_sha = workflow_or_signer_change_sha256
+    auto_wf_sha = classify_site_diff_plugin_free(previous_site_root, site_root)
+    if auto_wf_sha is not None:
+        if effective_workflow_change_sha is not None and effective_workflow_change_sha != auto_wf_sha:
+            raise ReleasePipelineError(
+                f"REFUSED: caller workflow_or_signer_change_sha256 ({effective_workflow_change_sha}) != "
+                f"independently classified site diff ({auto_wf_sha})"
+            )
+        effective_workflow_change_sha = auto_wf_sha
+
+    # Verify optional external ceremony marker once if present (used by both H7 recipe overrides and Gate 5).
+    verified_cm: dict[str, Any] | None = None
+    if ceremony_marker_path is not None:
+        verified_cm = verify_ceremony_marker_plugin_free(
+            ceremony_marker_path,
+            base_trust_root=base_trust_root,
+            expected_site_repo=site_repo,
+            expected_head_commit=approved_head_commit,
+            now=now,
+        )
+
+    # 4b. Authenticate D-b recipe verdicts covering EVERY foreign input tree (`H7`)!
+    verified_recipe_verdicts = verify_recipe_verdicts_plugin_free(
+        site_lock_doc,
+        base_trust_root=base_trust_root,
+        recipe_verdicts_raw=recipe_verdicts,
+        ceremony_marker=verified_cm,
+        now=now,
+    )
 
     # 5. Gate 3 + Gate 4: canonical JCS, schema_version, mandatory ceilings, schema_lint, projector, cross-host isolation (`M1`).
     goals_by_path: dict[str, dict[str, Any]] = {}
@@ -1534,7 +2308,7 @@ def evaluate_gates_3_to_5(
 
     _check_cross_host_isolation(goals_by_path, projections_by_path, host_private_values=host_private_values)
 
-    # 6. Gate 5: full authoritative per-host diffs embedded in preview (`H8`) + policy-tree diff + privileged rules.
+    # 6. Gate 5: full authoritative per-host diffs embedded in preview (`H8`) + policy-tree diff + migration & privileged rules.
     prev_goals = baseline.goals
     prev_policy_sha = baseline.policy_sha256
     policy_sha = _TUF.sha256_prefixed(artifacts["targets/policy-tree.tar"])
@@ -1542,6 +2316,7 @@ def evaluate_gates_3_to_5(
 
     per_host_previews: dict[str, dict[str, Any]] = {}
     any_goal_changed = False
+    schema_version_bumped = False
     privileged_hunks_present = policy_tree_changed
 
     for tpath, goal_doc in sorted(goals_by_path.items()):
@@ -1549,11 +2324,14 @@ def evaluate_gates_3_to_5(
         if prev_goal is not None:
             prev_sv = prev_goal.get("schema_version")
             curr_sv = goal_doc.get("schema_version")
-            if isinstance(prev_sv, int) and isinstance(curr_sv, int) and curr_sv < prev_sv:
-                raise ReleasePipelineError(
-                    f"REFUSED: Gate 5 FORBIDS moving backwards across a schema_version bump "
-                    f"on {tpath} ({prev_sv} -> {curr_sv}; roll forward instead)"
-                )
+            if isinstance(prev_sv, int) and isinstance(curr_sv, int):
+                if curr_sv < prev_sv:
+                    raise ReleasePipelineError(
+                        f"REFUSED: Gate 5 FORBIDS moving backwards across a schema_version bump "
+                        f"on {tpath} ({prev_sv} -> {curr_sv}; roll forward instead)"
+                    )
+                if curr_sv > prev_sv:
+                    schema_version_bumped = True
             byte_identical = _TUF.jcs_bytes(prev_goal) == _TUF.jcs_bytes(goal_doc)
             if byte_identical:
                 per_host_previews[tpath] = {
@@ -1582,7 +2360,7 @@ def evaluate_gates_3_to_5(
                 )
                 if ceremony_class in ("privileged", "baseline"):
                     privileged_hunks_present = True
-                if migration and hunk_count > 0:
+                if (migration or schema_version_bumped) and hunk_count > 0:
                     raise ReleasePipelineError(
                         f"REFUSED: Gate 5 migration release has non-empty semantic diff ({hunk_count} hunk(s)) on {tpath}"
                     )
@@ -1613,6 +2391,11 @@ def evaluate_gates_3_to_5(
                 "projection_sha256": _TUF.sha256_prefixed(projections_by_path[tpath]),
             }
 
+    if schema_version_bumped and not migration:
+        raise ReleasePipelineError(
+            "REFUSED: Gate 5 detected a goal schema_version bump without explicit --migration classification (H4)"
+        )
+
     removed_hosts = sorted(set(prev_goals.keys()) - set(goals_by_path.keys()))
     if removed_hosts:
         any_goal_changed = True
@@ -1642,7 +2425,9 @@ def evaluate_gates_3_to_5(
         "derived_plugin_set": derived_pset,
         "policy_tree_sha256": policy_sha,
         "policy_tree_changed": policy_tree_changed,
-        "recipe_verdicts": recipe_verdicts if recipe_verdicts is not None else [],
+        "workflow_or_signer_change_sha256": effective_workflow_change_sha,
+        "migration": migration or schema_version_bumped,
+        "recipe_verdicts": verified_recipe_verdicts,
         "removed_hosts": removed_hosts,
         "hosts": per_host_previews,
     }
@@ -1653,13 +2438,13 @@ def evaluate_gates_3_to_5(
         privileged_hunks_present
         or effective_tools_changed
         or plugin_set_changed
-        or workflow_or_signer_change_sha256 is not None
+        or effective_workflow_change_sha is not None
         or bool(effective_non_descendant)
         or break_glass
     )
     marker_id: str | None = None
     if needs_marker:
-        if ceremony_marker_path is None:
+        if verified_cm is None:
             reasons: list[str] = []
             if privileged_hunks_present:
                 reasons.append("privileged_hunks_or_policy_tree_changed")
@@ -1667,7 +2452,7 @@ def evaluate_gates_3_to_5(
                 reasons.append("tools_bump")
             if plugin_set_changed:
                 reasons.append("plugin_set_changed")
-            if workflow_or_signer_change_sha256 is not None:
+            if effective_workflow_change_sha is not None:
                 reasons.append("workflow_or_signer_change")
             if effective_non_descendant:
                 reasons.append("non_descendant_pins")
@@ -1676,35 +2461,29 @@ def evaluate_gates_3_to_5(
             raise ReleasePipelineError(
                 f"REFUSED: Gate 5 requires a verified external ceremony marker for: {', '.join(reasons)}"
             )
-        cm = verify_ceremony_marker_plugin_free(
-            ceremony_marker_path,
-            base_trust_root=base_trust_root,
-            expected_site_repo=site_repo,
-            expected_head_commit=approved_head_commit,
-            now=now,
-        )
-        admits = cm["admits"]
+        admits = verified_cm["admits"]
         if privileged_hunks_present and admits.get("privileged_preview_sha256") != preview_sha256:
             raise ReleasePipelineError(
-                f"REFUSED: Gate 5 ceremony marker {cm['marker_id']!r} privileged_preview_sha256 mismatch "
+                f"REFUSED: Gate 5 ceremony marker {verified_cm['marker_id']!r} privileged_preview_sha256 mismatch "
                 f"(expected {preview_sha256})"
             )
         if effective_tools_changed and admits.get("tools_bump_tendcf_rev") != tendcf_in["rev"]:
             raise ReleasePipelineError(
-                f"REFUSED: Gate 5 ceremony marker {cm['marker_id']!r} tools_bump_tendcf_rev mismatch "
+                f"REFUSED: Gate 5 ceremony marker {verified_cm['marker_id']!r} tools_bump_tendcf_rev mismatch "
                 f"(expected {tendcf_in['rev']})"
             )
         if plugin_set_changed and admits.get("plugin_set_sha256") != pset_sha256:
             raise ReleasePipelineError(
-                f"REFUSED: Gate 5 ceremony marker {cm['marker_id']!r} plugin_set_sha256 mismatch "
+                f"REFUSED: Gate 5 ceremony marker {verified_cm['marker_id']!r} plugin_set_sha256 mismatch "
                 f"(expected {pset_sha256})"
             )
         if (
-            workflow_or_signer_change_sha256 is not None
-            and admits.get("workflow_or_signer_change_sha256") != workflow_or_signer_change_sha256
+            effective_workflow_change_sha is not None
+            and admits.get("workflow_or_signer_change_sha256") != effective_workflow_change_sha
         ):
             raise ReleasePipelineError(
-                f"REFUSED: Gate 5 ceremony marker {cm['marker_id']!r} workflow_or_signer_change_sha256 mismatch"
+                f"REFUSED: Gate 5 ceremony marker {verified_cm['marker_id']!r} workflow_or_signer_change_sha256 mismatch "
+                f"(expected {effective_workflow_change_sha})"
             )
         if effective_non_descendant:
             admitted_nd = {
@@ -1715,7 +2494,7 @@ def evaluate_gates_3_to_5(
             missing_nd = [p for p in effective_non_descendant if p not in admitted_nd]
             if missing_nd:
                 raise ReleasePipelineError(
-                    f"REFUSED: Gate 5 ceremony marker {cm['marker_id']!r} missing non_descendant_pins {missing_nd!r}"
+                    f"REFUSED: Gate 5 ceremony marker {verified_cm['marker_id']!r} missing non_descendant_pins {missing_nd!r}"
                 )
         if break_glass:
             bg = admits.get("break_glass")
@@ -1723,16 +2502,9 @@ def evaluate_gates_3_to_5(
                 raise ReleasePipelineError(
                     "REFUSED: Gate 5 break-glass release requires ceremony marker admitting break_glass.enabled=true"
                 )
-        marker_id = str(cm["marker_id"])
-    elif ceremony_marker_path is not None:
-        cm = verify_ceremony_marker_plugin_free(
-            ceremony_marker_path,
-            base_trust_root=base_trust_root,
-            expected_site_repo=site_repo,
-            expected_head_commit=approved_head_commit,
-            now=now,
-        )
-        marker_id = str(cm["marker_id"])
+        marker_id = str(verified_cm["marker_id"])
+    elif verified_cm is not None:
+        marker_id = str(verified_cm["marker_id"])
 
     return GateEvaluationResult(
         manifest=manifest,
@@ -1768,9 +2540,13 @@ def run_job_b_prime(
     artifacts_dir: Path,
     output_dir: Path,
     attestation_signer: _TUF.SignerBackend,
+    base_commit: str | None = None,
     previous_release_version: int = 0,
     previous_release_dir: Path | None = None,
+    previous_hwm: _TUF.HighWaterMarkState | None = None,
     first_release_bootstrap_path: Path | None = None,
+    expected_gate_tools_tree: str | None = None,
+    expected_bootstrap_run_id: str | None = None,
     expected_job_a_run_id: str | None = None,
     plugins_toml_path: Path | None = None,
     previous_plugins_toml_path: Path | None = None,
@@ -1797,6 +2573,8 @@ def run_job_b_prime(
         raise ReleasePipelineError(f"REFUSED: invalid job_b_prime_run_id {job_b_prime_run_id!r}")
     if not _TUF.GIT_HASH_RE.match(gate_tools_tendcf_rev):
         raise ReleasePipelineError(f"REFUSED: invalid gate_tools_tendcf_rev {gate_tools_tendcf_rev!r}")
+    if base_commit is not None and not _TUF.GIT_HASH_RE.match(base_commit):
+        raise ReleasePipelineError(f"REFUSED: invalid base_commit {base_commit!r}")
     if approval_ttl_seconds < 60:
         raise ReleasePipelineError("REFUSED: approval_ttl_seconds must be >= 60")
 
@@ -1807,11 +2585,10 @@ def run_job_b_prime(
             "protected-base site-trust-root.json attestation_keys"
         )
     site_lock_doc, _, site_lock_sha256 = load_site_lock_plugin_free(site_lock_path)
-    prev_lock_doc = (
-        load_site_lock_plugin_free(previous_site_lock_path)[0]
-        if (previous_site_lock_path is not None and previous_site_lock_path.exists())
-        else None
-    )
+    if previous_site_lock_path is not None and previous_site_lock_path.exists():
+        prev_lock_doc, _, prev_lock_sha256 = load_site_lock_plugin_free(previous_site_lock_path)
+    else:
+        prev_lock_doc, prev_lock_sha256 = None, None
     try:
         trusted_root_bytes = _TUF.read_regular_file_nofollow(
             trusted_tuf_root_path, max_bytes=MAX_FILE_BYTES, label="trusted TUF root.json"
@@ -1832,7 +2609,10 @@ def run_job_b_prime(
         artifacts_dir=artifacts_dir,
         previous_release_version=previous_release_version,
         previous_release_dir=previous_release_dir,
+        previous_hwm=previous_hwm,
         first_release_bootstrap_path=first_release_bootstrap_path,
+        expected_gate_tools_tree=expected_gate_tools_tree,
+        expected_bootstrap_run_id=expected_bootstrap_run_id,
         expected_job_a_run_id=expected_job_a_run_id,
         plugins_toml_path=plugins_toml_path,
         previous_plugins_toml_path=previous_plugins_toml_path,
@@ -1840,6 +2620,7 @@ def run_job_b_prime(
         previous_site_root=previous_site_root,
         pin_repos=pin_repos,
         previous_site_lock_doc=prev_lock_doc,
+        previous_site_lock_sha256=prev_lock_sha256,
         ceremony_marker_path=ceremony_marker_path,
         host_ceilings=host_ceilings,
         require_host_ceilings=require_host_ceilings,
@@ -1854,7 +2635,7 @@ def run_job_b_prime(
         now=current_time,
     )
 
-    unsigned_approval = {
+    unsigned_approval: dict[str, Any] = {
         "schema_version": 1,
         "attestation_kind": "job-b-prime-approval",
         "site_repo": site_repo,
@@ -1874,6 +2655,8 @@ def run_job_b_prime(
         "issued_at": _TUF.format_utc_timestamp(current_time),
         "expires_at": _TUF.format_utc_timestamp(current_time + datetime.timedelta(seconds=approval_ttl_seconds)),
     }
+    if base_commit is not None:
+        unsigned_approval["base_commit"] = base_commit
     approval_bytes = sign_job_b_prime_approval(unsigned_approval, attestation_signer)
     verify_job_b_prime_approval_bytes(
         approval_bytes,
@@ -1886,6 +2669,8 @@ def run_job_b_prime(
         expected_job_a_manifest_sha256=eval_res.manifest_sha256,
         expected_previous_release_version=previous_release_version,
         expected_gate_tools_tendcf_rev=gate_tools_tendcf_rev,
+        expected_base_commit=base_commit,
+        expected_job_b_prime_run_id=job_b_prime_run_id,
         now=current_time,
     )
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1910,7 +2695,12 @@ def run_job_b(
     targets_signers: Sequence[_TUF.SignerBackend],
     snapshot_signers: Sequence[_TUF.SignerBackend],
     timestamp_signers: Sequence[_TUF.SignerBackend],
+    expected_base_commit: str | None = None,
     expected_job_a_run_id: str | None = None,
+    expected_job_b_prime_run_id: str | None = None,
+    expected_reviewed_preview_sha256: str | None = None,
+    expected_gate_tools_tree: str | None = None,
+    expected_bootstrap_run_id: str | None = None,
     signer_backend: str = "ci-env-secret",
     signer_path: str = "job-b-ci",
     approval_path: Path | None = None,
@@ -1937,12 +2727,17 @@ def run_job_b(
     goal_validator: Callable[[str, Path], None] | None = None,
     now: datetime.datetime | None = None,
 ) -> _TUF.VerifiedRelease:
-    """Run protected plugin-free Job B: verify PR approval + merged tree (`H4`/`H5`), re-run Gates 3–5, sign TUF release."""
+    """Run protected plugin-free Job B: verify PR approval + merged tree (`C1`, `H3`–`H8`, `M3`), re-run Gates 3–5, sign TUF release."""
     current_time = now or datetime.datetime.now(datetime.timezone.utc)
     if not _TUF.GIT_HASH_RE.match(gate_tools_tendcf_rev):
         raise ReleasePipelineError(f"REFUSED: invalid gate_tools_tendcf_rev {gate_tools_tendcf_rev!r}")
     if not _TUF.GIT_HASH_RE.match(approved_head_commit) or not _TUF.GIT_HASH_RE.match(merge_commit):
         raise ReleasePipelineError("REFUSED: approved_head_commit and merge_commit must be valid git hashes")
+    if previous_release_version > 0 and previous_hwm is None:
+        raise ReleasePipelineError(
+            f"REFUSED: Job B requires explicit durable --previous-hwm for previous_release_version={previous_release_version} "
+            "(never reconstructed silently from the release directory, H5)"
+        )
     if previous_hwm is not None and previous_hwm.targets_version != previous_release_version:
         raise ReleasePipelineError(
             f"REFUSED: previous_hwm.targets_version ({previous_hwm.targets_version}) != "
@@ -1955,11 +2750,10 @@ def run_job_b(
 
     base_tr, _ = load_trust_root_plugin_free(base_trust_root_path)
     site_lock_doc, _, site_lock_sha256 = load_site_lock_plugin_free(site_lock_path)
-    prev_lock_doc = (
-        load_site_lock_plugin_free(previous_site_lock_path)[0]
-        if (previous_site_lock_path is not None and previous_site_lock_path.exists())
-        else None
-    )
+    if previous_site_lock_path is not None and previous_site_lock_path.exists():
+        prev_lock_doc, _, prev_lock_sha256 = load_site_lock_plugin_free(previous_site_lock_path)
+    else:
+        prev_lock_doc, prev_lock_sha256 = None, None
     try:
         trusted_root_bytes = _TUF.read_regular_file_nofollow(
             trusted_tuf_root_path, max_bytes=MAX_FILE_BYTES, label="trusted TUF root.json"
@@ -1980,7 +2774,10 @@ def run_job_b(
         artifacts_dir=artifacts_dir,
         previous_release_version=previous_release_version,
         previous_release_dir=previous_release_dir,
+        previous_hwm=previous_hwm,
         first_release_bootstrap_path=first_release_bootstrap_path,
+        expected_gate_tools_tree=expected_gate_tools_tree,
+        expected_bootstrap_run_id=expected_bootstrap_run_id,
         expected_job_a_run_id=expected_job_a_run_id,
         plugins_toml_path=plugins_toml_path,
         previous_plugins_toml_path=previous_plugins_toml_path,
@@ -1988,6 +2785,7 @@ def run_job_b(
         previous_site_root=previous_site_root,
         pin_repos=pin_repos,
         previous_site_lock_doc=prev_lock_doc,
+        previous_site_lock_sha256=prev_lock_sha256,
         ceremony_marker_path=ceremony_marker_path,
         host_ceilings=host_ceilings,
         require_host_ceilings=require_host_ceilings,
@@ -2001,10 +2799,6 @@ def run_job_b(
         goal_validator=goal_validator,
         now=current_time,
     )
-
-    effective_prev_hwm = previous_hwm
-    if effective_prev_hwm is None and eval_res.previous_verified_release is not None:
-        effective_prev_hwm = eval_res.previous_verified_release.next_high_water_mark
 
     job_b_prime_run_id: str | None = None
     if not break_glass:
@@ -2031,6 +2825,9 @@ def run_job_b(
             expected_job_a_manifest_sha256=eval_res.manifest_sha256,
             expected_previous_release_version=previous_release_version,
             expected_gate_tools_tendcf_rev=gate_tools_tendcf_rev,
+            expected_base_commit=expected_base_commit,
+            expected_job_b_prime_run_id=expected_job_b_prime_run_id,
+            expected_reviewed_preview_sha256=expected_reviewed_preview_sha256,
             now=current_time,
         )
         if approval["preview_sha256"] != eval_res.preview_sha256:
@@ -2092,7 +2889,7 @@ def run_job_b(
             targets_signers=targets_signers,
             snapshot_signers=snapshot_signers,
             timestamp_signers=timestamp_signers,
-            previous_hwm=effective_prev_hwm,
+            previous_hwm=previous_hwm,
             now=current_time,
         )
     except _TUF.TufReleaseError as exc:
@@ -2101,7 +2898,7 @@ def run_job_b(
 
 
 # ---------------------------------------------------------------------------
-# CLI (`python3 -I -S tools/release_pipeline.py preflight|job-b-prime|job-b`)
+# CLI (`python3 -I -S tools/release_pipeline.py resolve-gate-tools|preflight|job-b-prime|job-b`)
 # ---------------------------------------------------------------------------
 
 
@@ -2126,6 +2923,16 @@ def _load_json_optional(path: Path | None, *, label: str) -> Any:
         return json.loads(raw.decode("utf-8"))
     except Exception as exc:  # noqa: BLE001
         raise ReleasePipelineError(f"REFUSED: invalid {label}: {exc}") from exc
+
+
+def _load_required_hwm_if_set(path: Path | None) -> _TUF.HighWaterMarkState | None:
+    """Refuse a missing explicitly requested `--previous-hwm` instead of returning None silently (H5)."""
+    if path is None:
+        return None
+    hwm = _TUF.load_high_water_mark(path)
+    if hwm is None:
+        raise ReleasePipelineError(f"REFUSED: explicitly requested --previous-hwm does not exist: {path}")
+    return hwm
 
 
 def _parse_pin_repos(entries: Sequence[str] | None) -> dict[str, Path] | None:
@@ -2164,6 +2971,22 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    rg = sub.add_parser(
+        "resolve-gate-tools",
+        help="Authenticate release-store TUF/bootstrap state BEFORE checking out selected gate-tools (C1).",
+    )
+    rg.add_argument("--site-repo", required=True)
+    rg.add_argument("--head-commit", required=True)
+    rg.add_argument("--base-trust-root", type=Path, required=True)
+    rg.add_argument("--tuf-root", type=Path, required=True)
+    rg.add_argument("--previous-release-dir", type=Path, default=None)
+    rg.add_argument("--previous-hwm", type=Path, default=None)
+    rg.add_argument("--first-release-bootstrap", type=Path, default=None)
+    rg.add_argument("--expected-bootstrap-run-id", default=None)
+    rg.add_argument("--pin-repo", action="append", default=[])
+    rg.add_argument("--now", default=None)
+    rg.add_argument("--json", action="store_true", dest="as_json")
+
     pf = sub.add_parser("preflight", help="Job B' pre-Job-A Gate 1 trust-root + Git pin + hold check.")
     pf.add_argument("--site-repo", required=True)
     pf.add_argument("--head-commit", required=True)
@@ -2182,11 +3005,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     bp = sub.add_parser("job-b-prime", help="Plugin-free Job B' Gates 1/3-5 + signed approval record.")
     bp.add_argument("--site-repo", required=True)
+    bp.add_argument("--base-commit", default=None)
     bp.add_argument("--head-commit", required=True)
     bp.add_argument("--head-tree", required=True)
     bp.add_argument("--job-b-prime-run-id", required=True)
     bp.add_argument("--expected-job-a-run-id", default=None)
     bp.add_argument("--gate-tools-tendcf-rev", required=True)
+    bp.add_argument("--expected-gate-tools-tree", default=None)
+    bp.add_argument("--expected-bootstrap-run-id", default=None)
     bp.add_argument("--base-trust-root", type=Path, required=True)
     bp.add_argument("--tuf-root", type=Path, required=True)
     bp.add_argument("--site-lock", type=Path, required=True)
@@ -2197,6 +3023,7 @@ def _build_parser() -> argparse.ArgumentParser:
     bp.add_argument("--attestation-key-pem", type=Path, required=True)
     bp.add_argument("--previous-release-version", type=int, default=0)
     bp.add_argument("--previous-release-dir", type=Path, default=None)
+    bp.add_argument("--previous-hwm", type=Path, default=None)
     bp.add_argument("--first-release-bootstrap", type=Path, default=None)
     bp.add_argument("--plugins-toml", type=Path, default=None)
     bp.add_argument("--previous-plugins-toml", type=Path, default=None)
@@ -2219,11 +3046,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
     jb = sub.add_parser("job-b", help="Protected plugin-free Job B merge verification + TUF release signing.")
     jb.add_argument("--site-repo", required=True)
+    jb.add_argument("--expected-base-commit", default=None)
     jb.add_argument("--approved-head-commit", required=True)
     jb.add_argument("--merge-commit", required=True)
     jb.add_argument("--merged-tree", required=True)
     jb.add_argument("--expected-job-a-run-id", default=None)
+    jb.add_argument("--expected-job-b-prime-run-id", default=None)
+    jb.add_argument("--expected-reviewed-preview-sha256", default=None)
     jb.add_argument("--gate-tools-tendcf-rev", required=True)
+    jb.add_argument("--expected-gate-tools-tree", default=None)
+    jb.add_argument("--expected-bootstrap-run-id", default=None)
     jb.add_argument("--base-trust-root", type=Path, required=True)
     jb.add_argument("--tuf-root", type=Path, required=True)
     jb.add_argument("--site-lock", type=Path, required=True)
@@ -2269,6 +3101,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         now_dt = _TUF.parse_utc_timestamp(args.now, label="--now") if getattr(args, "now", None) else None
+        if args.cmd == "resolve-gate-tools":
+            pins = _parse_pin_repos(args.pin_repo)
+            if not pins:
+                raise ReleasePipelineError("REFUSED: resolve-gate-tools requires --pin-repo tendcf=<git-dir>")
+            payload = resolve_authenticated_gate_tools(
+                site_repo=args.site_repo,
+                head_commit=args.head_commit,
+                base_trust_root_path=args.base_trust_root,
+                trusted_tuf_root_path=args.tuf_root,
+                previous_release_dir=args.previous_release_dir,
+                previous_hwm_path=args.previous_hwm,
+                first_release_bootstrap_path=args.first_release_bootstrap,
+                pin_repos=pins,
+                expected_bootstrap_run_id=args.expected_bootstrap_run_id,
+                now=now_dt,
+            )
+            if args.as_json:
+                sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            else:
+                sys.stdout.write(
+                    f"resolve-gate-tools: OK (v{payload['previous_release_version']}, "
+                    f"rev={payload['gate_tools_tendcf_rev']})\n"
+                )
+            return 0
+
         if args.cmd == "preflight":
             res = run_job_b_prime_preflight(
                 site_repo=args.site_repo,
@@ -2291,6 +3148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "verified_git_pins": list(res.verified_git_pins),
                 "non_descendant_pins": [list(x) for x in res.non_descendant_pins],
                 "tools_changed": res.tools_changed,
+                "workflow_or_signer_change_sha256": res.workflow_or_signer_change_sha256,
                 "plugin_set_sha256": res.plugin_set_sha256,
                 "ceremony_marker_id": res.ceremony_marker_id,
             }
@@ -2302,6 +3160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.cmd == "job-b-prime":
             att_signer = _TUF.OpenSSLEd25519Signer(args.attestation_key_pem)
+            prev_hwm = _load_required_hwm_if_set(args.previous_hwm)
             gv = (
                 make_schema_lint_goal_validator(args.schema_lint_bin, python_bin=args.schema_lint_python)
                 if args.schema_lint_bin
@@ -2309,11 +3168,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             eval_res, _ = run_job_b_prime(
                 site_repo=args.site_repo,
+                base_commit=args.base_commit,
                 head_commit=args.head_commit,
                 head_tree=args.head_tree,
                 job_b_prime_run_id=args.job_b_prime_run_id,
                 expected_job_a_run_id=args.expected_job_a_run_id,
                 gate_tools_tendcf_rev=args.gate_tools_tendcf_rev,
+                expected_gate_tools_tree=args.expected_gate_tools_tree,
+                expected_bootstrap_run_id=args.expected_bootstrap_run_id,
                 base_trust_root_path=args.base_trust_root,
                 trusted_tuf_root_path=args.tuf_root,
                 site_lock_path=args.site_lock,
@@ -2324,6 +3186,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 attestation_signer=att_signer,
                 previous_release_version=args.previous_release_version,
                 previous_release_dir=args.previous_release_dir,
+                previous_hwm=prev_hwm,
                 first_release_bootstrap_path=args.first_release_bootstrap,
                 plugins_toml_path=args.plugins_toml,
                 previous_plugins_toml_path=args.previous_plugins_toml,
@@ -2359,7 +3222,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             t_signer = _TUF.OpenSSLEd25519Signer(args.targets_key_pem)
             s_signer = _TUF.OpenSSLEd25519Signer(args.snapshot_key_pem)
             ts_signer = _TUF.OpenSSLEd25519Signer(args.timestamp_key_pem)
-            prev_hwm = _TUF.load_high_water_mark(args.previous_hwm) if args.previous_hwm else None
+            prev_hwm = _load_required_hwm_if_set(args.previous_hwm)
             gv = (
                 make_schema_lint_goal_validator(args.schema_lint_bin, python_bin=args.schema_lint_python)
                 if args.schema_lint_bin
@@ -2367,11 +3230,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             verified = run_job_b(
                 site_repo=args.site_repo,
+                expected_base_commit=args.expected_base_commit,
                 approved_head_commit=args.approved_head_commit,
                 merge_commit=args.merge_commit,
                 merged_tree=args.merged_tree,
                 expected_job_a_run_id=args.expected_job_a_run_id,
+                expected_job_b_prime_run_id=args.expected_job_b_prime_run_id,
+                expected_reviewed_preview_sha256=args.expected_reviewed_preview_sha256,
                 gate_tools_tendcf_rev=args.gate_tools_tendcf_rev,
+                expected_gate_tools_tree=args.expected_gate_tools_tree,
+                expected_bootstrap_run_id=args.expected_bootstrap_run_id,
                 base_trust_root_path=args.base_trust_root,
                 trusted_tuf_root_path=args.tuf_root,
                 site_lock_path=args.site_lock,

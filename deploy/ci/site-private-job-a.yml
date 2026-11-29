@@ -2,22 +2,39 @@
 # (`tendcf-private-<site>/.github/workflows/tendcf-job-a.yml`).
 #
 # Security boundary (`docs/architecture/change-process.md` §6,
-# `docs/architecture/plugin-layout.md` §4, PR #133 C1 & M3):
-#   - Runs on `pull_request` with ZERO secrets, ZERO environments, minimal
-#     `permissions: contents: read`, and `persist-credentials: false` on every
-#     checkout so compiled plugins/recipes never see repository credentials or
-#     signing keys.
-#   - Emits ONLY unsigned `targets/*` and `job-a-manifest.json`.
-#   - All gate evaluation, preview generation, approval attestation (Job B'),
-#     and TUF release signing (Job B) run exclusively in the protected-branch
-#     workflow `tendcf-release.yml` (`workflow_run` / `push` to `master`),
-#     never from a candidate PR revision.
+# `docs/architecture/plugin-layout.md` §4, PR #133 C1, H1, H2, M3):
+#   - Triggered ONLY via `workflow_dispatch` from protected `master` AFTER
+#     protected `job-b-prime-preflight` (in `tendcf-release.yml`) has verified
+#     Gate 1 pins, trust-root rules, plugin-set digest, workflow/signer diff,
+#     and any required external Gate 5 ceremony marker (H1).
+#   - Runs with ZERO secrets, ZERO environments, minimal `permissions: contents: read`,
+#     and `persist-credentials: false` on every checkout (M3).
+#   - Checks out the explicit candidate `inputs.head_commit` (NEVER GitHub's
+#     synthetic PR merge commit) so Job A, Job B', and Job B bind the exact same
+#     approved candidate commit and tree (H2).
+#   - Emits ONLY unsigned `targets/*`, `job-a-manifest.json`, and `dispatch-context.json`.
 
 name: tendcf Job A Compile
 
 on:
-  pull_request:
-    branches: [master]
+  workflow_dispatch:
+    inputs:
+      head_commit:
+        description: "Exact PR head Git commit SHA authorized by protected preflight"
+        required: true
+        type: string
+      base_commit:
+        description: "Immutable PR base Git commit SHA authorized by protected preflight"
+        required: true
+        type: string
+      tendcf_rev:
+        description: "Pinned tendcf compiler Git commit SHA verified by protected preflight"
+        required: true
+        type: string
+      preflight_run_id:
+        description: "Protected job-b-prime-preflight run identifier"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -28,39 +45,66 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Checkout candidate head (no persisted credentials)
-        uses: actions/checkout@v4
-        with:
-          path: head
-          persist-credentials: false
-
-      - name: Resolve pinned tendcf commit and candidate tree
-        id: pin
+      - name: Validate dispatch inputs before checkout
+        id: inputs
         env:
+          HEAD_COMMIT: ${{ inputs.head_commit }}
+          BASE_COMMIT: ${{ inputs.base_commit }}
+          TENDCF_REV: ${{ inputs.tendcf_rev }}
+          PREFLIGHT_RUN_ID: ${{ inputs.preflight_run_id }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          head_commit=$(git -C head rev-parse HEAD)
-          head_tree=$(git -C head rev-parse 'HEAD^{tree}')
-          rev=$(python3 -I -S -c '
-          import json, re, sys
-          rev = json.load(open("head/site.lock"))["inputs"]["tendcf"]["rev"]
-          if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", rev):
-              sys.exit("invalid tendcf rev in head/site.lock")
-          print(rev)
-          ')
+          python3 -I -S -c '
+          import os, re, sys
+          for k in ("HEAD_COMMIT", "BASE_COMMIT", "TENDCF_REV"):
+              v = os.environ[k]
+              if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", v):
+                  sys.exit(f"REFUSED: invalid {k}: {v!r}")
+          if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z", os.environ["PREFLIGHT_RUN_ID"]):
+              sys.exit("REFUSED: invalid PREFLIGHT_RUN_ID")
+          '
           {
-            echo "tendcf_rev=$rev"
-            echo "head_commit=$head_commit"
-            echo "head_tree=$head_tree"
+            echo "head_commit=$HEAD_COMMIT"
+            echo "base_commit=$BASE_COMMIT"
+            echo "tendcf_rev=$TENDCF_REV"
+            echo "preflight_run_id=$PREFLIGHT_RUN_ID"
             echo "site_repo=https://github.com/$GH_REPO"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout exact candidate head_commit (NOT synthetic PR merge, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.inputs.outputs.head_commit }}
+          path: head
+          persist-credentials: false
+
+      - name: Compute candidate tree and verify site.lock matches dispatched tendcf_rev
+        id: pin
+        env:
+          EXPECTED_HEAD_COMMIT: ${{ steps.inputs.outputs.head_commit }}
+          EXPECTED_TENDCF_REV: ${{ steps.inputs.outputs.tendcf_rev }}
+        run: |
+          set -eu
+          actual_head=$(git -C head rev-parse HEAD)
+          if [ "$actual_head" != "$EXPECTED_HEAD_COMMIT" ]; then
+            echo "REFUSED: checked-out HEAD ($actual_head) != dispatched head_commit ($EXPECTED_HEAD_COMMIT)" >&2
+            exit 1
+          fi
+          head_tree=$(git -C head rev-parse 'HEAD^{tree}')
+          python3 -I -S -c '
+          import json, os, sys
+          rev = json.load(open("head/site.lock"))["inputs"]["tendcf"]["rev"]
+          if rev != os.environ["EXPECTED_TENDCF_REV"]:
+              sys.exit(f"REFUSED: head/site.lock tendcf rev ({rev}) != dispatched ({os.environ[\"EXPECTED_TENDCF_REV\"]})")
+          '
+          echo "head_tree=$head_tree" >> "$GITHUB_OUTPUT"
 
       - name: Checkout pinned tendcf compiler (no persisted credentials)
         uses: actions/checkout@v4
         with:
           repository: frdminc/tendcf
-          ref: ${{ steps.pin.outputs.tendcf_rev }}
+          ref: ${{ steps.inputs.outputs.tendcf_rev }}
           path: tendcf
           persist-credentials: false
 
@@ -68,9 +112,11 @@ jobs:
 
       - name: Compile fleet in strict release mode (Job A, zero secrets)
         env:
-          SITE_REPO: ${{ steps.pin.outputs.site_repo }}
-          HEAD_COMMIT: ${{ steps.pin.outputs.head_commit }}
+          SITE_REPO: ${{ steps.inputs.outputs.site_repo }}
+          HEAD_COMMIT: ${{ steps.inputs.outputs.head_commit }}
+          BASE_COMMIT: ${{ steps.inputs.outputs.base_commit }}
           HEAD_TREE: ${{ steps.pin.outputs.head_tree }}
+          PREFLIGHT_RUN_ID: ${{ steps.inputs.outputs.preflight_run_id }}
           JOB_A_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -eu
@@ -83,6 +129,18 @@ jobs:
             --head-commit "$HEAD_COMMIT" \
             --head-tree "$HEAD_TREE" \
             --job-a-run-id "$JOB_A_RUN_ID"
+          python3 -I -S -c '
+          import json, os
+          doc = {
+              "head_commit": os.environ["HEAD_COMMIT"],
+              "base_commit": os.environ["BASE_COMMIT"],
+              "head_tree": os.environ["HEAD_TREE"],
+              "preflight_run_id": os.environ["PREFLIGHT_RUN_ID"],
+              "job_a_run_id": os.environ["JOB_A_RUN_ID"],
+          }
+          with open("job-a-out/dispatch-context.json", "w", encoding="utf-8") as fh:
+              json.dump(doc, fh, sort_keys=True)
+          '
 
       - name: Upload unsigned Job A artifacts and digest manifest
         uses: actions/upload-artifact@v4

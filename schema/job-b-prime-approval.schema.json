@@ -16,6 +16,13 @@
     "site_repo": {
       "$ref": "site-lock.schema.json#/$defs/git_input/properties/url"
     },
+    "base_commit": {
+      "description": "Immutable protected-branch base Git commit SHA bound at preflight/review and re-checked at merge (HEAD~1).",
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "ceremony-marker.schema.json#/$defs/git_hash" }
+      ]
+    },
     "head_commit": {
       "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
     },

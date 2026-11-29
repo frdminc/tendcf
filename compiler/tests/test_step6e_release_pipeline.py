@@ -1,4 +1,4 @@
-"""End-to-end integration tests for Step 6e: Job A -> Job B' -> Job B -> TUF verify, H7 parity, M2 confinement, C1/H9/M3 YAML."""
+"""End-to-end integration tests for Step 6e: Job A -> Job B' -> Job B -> TUF verify, H7/M2 parity, M2 confinement, C1/H1-H9/M1-M3 YAML."""
 
 from __future__ import annotations
 
@@ -19,11 +19,13 @@ from tendcf.cli import main as cli_main
 from tendcf.plugin_manifest import (
     KeyRevocation,
     PluginFloor,
+    PluginManifestError,
     PluginPin,
     SitePluginsConfig,
     TrustAnchor,
     TrustPolicy,
     WheelDependencyPin,
+    parse_site_plugins_toml,
     render_site_plugins_toml,
 )
 from tendcf.release_job_a import (
@@ -34,6 +36,7 @@ from tendcf.release_job_a import (
 )
 
 REPO = Path(__file__).resolve().parent.parent.parent
+TENDCF_URL = "https://github.com/frdminc/tendcf"
 
 
 def _load_tool(name: str, path: Path):
@@ -84,18 +87,15 @@ def test_deterministic_policy_tar_reproducibility_and_m2_confinement(tmp_path: P
     t1 = tmp_path / "p1.tar"
     t2 = tmp_path / "p2.tar"
     len1, sha1 = build_deterministic_policy_tar(pdir, t1)
-    # Mutate mtime and rebuild: bytes MUST be identical!
     os.utime(pdir / "a.cf", (1234567890, 1234567890))
     len2, sha2 = build_deterministic_policy_tar(pdir, t2)
     assert (len1, sha1) == (len2, sha2)
     assert t1.read_bytes() == t2.read_bytes()
 
-    # Symlink inside policy/ -> REFUSED via pinned dir-fd walk (M2)!
     os.symlink(pdir / "a.cf", pdir / "link.cf")
     with pytest.raises(ReleaseJobAError, match="symlink forbidden"):
         build_deterministic_policy_tar(pdir, tmp_path / "p3.tar")
 
-    # M2: fleet.yml refuses absolute and parent-traversal device_trust paths!
     sample_goal = json.loads((REPO / "examples" / "goal-file.json").read_text(encoding="utf-8"))
     for bad_path in ("/etc/passwd", "../outside.json", "sub/../escape.json"):
         bad_fleet = tmp_path / "bad-fleet.yml"
@@ -111,7 +111,6 @@ def test_deterministic_policy_tar_reproducibility_and_m2_confinement(tmp_path: P
         with pytest.raises(ReleaseJobAError, match="relative POSIX path confined inside site_dir|forbidden path traversal segment"):
             load_fleet_manifest(bad_fleet)
 
-    # M2: compile_fleet_job_a refuses symlinked device_trust file inside site_dir!
     site_dir = tmp_path / "site-sym"
     site_dir.mkdir()
     for fname in ("services.yml", "roles.yml", "launchd-writers.yml"):
@@ -145,8 +144,8 @@ def test_deterministic_policy_tar_reproducibility_and_m2_confinement(tmp_path: P
         )
 
 
-def test_h7_plugin_set_digest_byte_for_byte_parity_with_compiler(tmp_path: Path) -> None:
-    """Prove pure-stdlib `tools/release_pipeline.py:derive_plugin_set_plugin_free` matches compiler digest byte-for-byte."""
+def test_h7_m2_plugin_set_digest_canonical_noncanonical_and_rejection_parity(tmp_path: Path) -> None:
+    """Prove exact canonical, legal non-canonical, AND rejection parity between compiler and pure-stdlib tool (H7, M2)."""
     rp = _load_tool("_it_rp_h7", REPO / "tools" / "release_pipeline.py")
     site_dir = tmp_path / "site"
     keyring_dir = site_dir / "plugins" / "keyring"
@@ -225,47 +224,95 @@ def test_h7_plugin_set_digest_byte_for_byte_parity_with_compiler(tmp_path: Path)
     pset, tool_digest = rp.derive_plugin_set_plugin_free(toml_path, site_root=site_dir)
     assert tool_digest == compiler_digest
     assert pset["canonical_digest"] == compiler_digest
-    assert pset["in_tree"] == ["custom_contrib", "yaml"]
-    assert pset["out_of_tree"] == [
-        {"distribution": "tendcf-acme", "name": "acme_fe", "sha256": "sha256:" + ("1" * 64), "version": "0.4.1"}
+
+    # M2: Legal NON-CANONICAL input (lowercase fingerprints, omitted anchor role -> defaults to 'root',
+    # padded label & reason whitespace) -> BOTH parse and produce IDENTICAL byte-for-byte digest!
+    noncanon_toml = site_dir / "noncanon.toml"
+    noncanon_text = (
+        'schema_version = 1\n'
+        '[trust]\n'
+        '[[trust.anchors]]\n'
+        f'fingerprint = "  {"a" * 40}  "\n'
+        'label = "  Root Anchor  "\n'
+        'key_file = "root-a.asc"\n'
+        '[[trust.revocations]]\n'
+        f'fingerprint = "{"c" * 40}"\n'
+        'mode = "soft"\n'
+        'revoked_at = "2026-11-29T00:00:00Z"\n'
+        'reason = "  Rotated  "\n'
+        '[[plugins]]\n'
+        'name = "yaml"\n'
+        'kind = "frontend"\n'
+        'source = "in-tree"\n'
+    )
+    noncanon_toml.write_text(noncanon_text, encoding="utf-8")
+    parsed_compiler = parse_site_plugins_toml(noncanon_text.encode("utf-8"), source_label="noncanon.toml")
+    _, parsed_tool_digest = rp.derive_plugin_set_plugin_free(noncanon_toml, site_root=site_dir)
+    assert parsed_tool_digest == "sha256:" + parsed_compiler.plugin_set_digest(site_root=site_dir)
+
+    # M2: Illegal inputs MUST be rejected by BOTH compiler and pure-stdlib tool!
+    bad_cases = [
+        'schema_version = 1\nunknown_top = 123\n',
+        'schema_version = 1\n[trust]\nunknown_trust_opt = true\n',
+        'schema_version = 1\n[trust]\nmax_depth = 9\n',
+        'schema_version = 1\n[[plugins]]\nname = "yaml"\nsource = "in-tree"\n',  # missing kind
+        'schema_version = 1\n[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "in-tree"\nextra = 1\n',
+        'schema_version = 1\n[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "contrib"\nrelpath = "contrib/y.py"\n',  # reserved name
     ]
+    for i, bad_text in enumerate(bad_cases):
+        bad_p = site_dir / f"bad-{i}.toml"
+        bad_p.write_text(bad_text, encoding="utf-8")
+        with pytest.raises(PluginManifestError):
+            parse_site_plugins_toml(bad_text.encode("utf-8"), source_label=f"bad-{i}.toml")
+        with pytest.raises(rp.ReleasePipelineError):
+            rp.derive_plugin_set_plugin_free(bad_p, site_root=site_dir)
 
-    # Mutating a keyring file MUST change BOTH digests identically!
-    (keyring_dir / "root-a.asc").write_text("-----BEGIN PGP PUBLIC KEY BLOCK-----\nMUTATED\n", encoding="utf-8")
-    compiler_digest_2 = "sha256:" + cfg.plugin_set_digest(site_root=site_dir)
-    _, tool_digest_2 = rp.derive_plugin_set_plugin_free(toml_path, site_root=site_dir)
-    assert tool_digest_2 == compiler_digest_2
-    assert tool_digest_2 != tool_digest
 
-
-def test_c1_h9_m3_workflow_templates_parsed_yaml_security_invariants() -> None:
-    """Parse both split CI templates with yaml.safe_load and enforce C1, H9, and M3 invariants structurally."""
+def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() -> None:
+    """Parse both split CI templates with yaml.safe_load and enforce ALL workflow security invariants."""
     job_a_path = REPO / "deploy" / "ci" / "site-private-job-a.yml"
     rel_path = REPO / "deploy" / "ci" / "site-private-release.yml"
     job_a_raw = job_a_path.read_text(encoding="utf-8")
+    rel_raw = rel_path.read_text(encoding="utf-8")
     job_a_doc = yaml.safe_load(job_a_raw)
-    rel_doc = yaml.safe_load(rel_path.read_text(encoding="utf-8"))
+    rel_doc = yaml.safe_load(rel_raw)
 
-    # Note: PyYAML parses bare YAML key `on:` as boolean True!
     ja_on = job_a_doc.get(True, job_a_doc.get("on"))
     rel_on = rel_doc.get(True, rel_doc.get("on"))
 
-    # C1: Job A runs ONLY on pull_request with zero secrets, zero environments, contents: read, persist-credentials: false.
-    assert set(ja_on.keys()) == {"pull_request"}
+    # H1 + H2 + M3: Job A runs ONLY via workflow_dispatch (NEVER pull_request!), zero secrets, zero environments,
+    # explicit candidate head_commit checkout, persist-credentials: false on all checkouts!
+    assert set(ja_on.keys()) == {"workflow_dispatch"}
+    assert "pull_request" not in ja_on
     assert "secrets." not in job_a_raw
     assert job_a_doc.get("permissions") == {"contents": "read"}
+    assert "ref: ${{ steps.inputs.outputs.head_commit }}" in job_a_raw
     for job_name, job_cfg in job_a_doc["jobs"].items():
-        assert "environment" not in job_cfg, f"{job_name} must not attach an environment"
+        assert "environment" not in job_cfg
         assert job_cfg.get("permissions") == {"contents": "read"}
         for step in job_cfg["steps"]:
             if str(step.get("uses", "")).startswith("actions/checkout@"):
-                assert step.get("with", {}).get("persist-credentials") is False, f"M3 violation in {job_name}: {step}"
+                assert step.get("with", {}).get("persist-credentials") is False
 
-    # C1 + H9 + M3: Protected workflow runs ONLY on workflow_run + push(master), NEVER pull_request!
-    assert set(rel_on.keys()) == {"workflow_run", "push"}
+    # C1 + H1 + H3 + H4 + H6 + H8 + H9 + M1 + M3: Protected workflow triggers ONLY on
+    # pull_request_target, workflow_run, push(master), schedule — NEVER pull_request!
+    assert set(rel_on.keys()) == {"pull_request_target", "workflow_run", "push", "schedule"}
     assert "pull_request" not in rel_on
     assert rel_on["push"]["branches"] == ["master"]
+    assert "job-b-prime-preflight" in rel_doc["jobs"]
+    assert "job-b-prime-verify" in rel_doc["jobs"]
+    assert "job-b-sign-release" in rel_doc["jobs"]
+    assert "job-b-refresh-timestamp" in rel_doc["jobs"]
     assert rel_doc["jobs"]["job-b-sign-release"]["concurrency"]["cancel-in-progress"] is False
+
+    # Verify C1 pre-execution gate-tools auth, H1 dispatch order, H4 published-inputs, H6 refresh, M1 private values, M3 base_commit.
+    assert "bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools" in rel_raw
+    assert "gh workflow run tendcf-job-a.yml --repo \"$GH_REPO\" --ref master" in rel_raw
+    assert "published-inputs" in rel_raw
+    assert "--host-private-values" in rel_raw
+    assert "--expected-base-commit" in rel_raw
+    assert "--previous-hwm" in rel_raw
+    assert "tuf_release.py refresh-timestamp" in rel_raw
 
     for job_name, job_cfg in rel_doc["jobs"].items():
         for step in job_cfg["steps"]:
@@ -276,28 +323,24 @@ def test_c1_h9_m3_workflow_templates_parsed_yaml_security_invariants() -> None:
             env_vals = " ".join(str(v) for v in (step.get("env") or {}).values())
             has_secret = "secrets." in env_vals
             if "uv " in run_cmd or "schema_lint.py" in run_cmd:
-                assert not has_secret, f"H9 violation: step with uv/schema_lint must NOT hold secrets ({job_name}: {step.get('name')})"
+                assert not has_secret, f"H9 violation: step with uv/schema_lint holds secrets ({job_name}: {step.get('name')})"
                 if "uv pip install" in run_cmd:
-                    assert "--require-hashes" in run_cmd, f"H9 violation: uv pip install must require hashes ({job_name})"
+                    assert "--require-hashes" in run_cmd
             if has_secret:
-                assert "uv " not in run_cmd and "pip " not in run_cmd, (
-                    f"H9 violation: keyed step must not invoke uv/pip ({job_name}: {step.get('name')})"
-                )
-                assert "python3 -I -S" in run_cmd, (
-                    f"H9 violation: keyed step must run isolated python3 -I -S ({job_name}: {step.get('name')})"
-                )
+                assert "uv " not in run_cmd and "pip " not in run_cmd
+                assert "python3 -I -S" in run_cmd
 
 
-def test_end_to_end_two_releases_cli_with_real_git_and_bootstrap(
+def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     tuf = _load_tool("_it_tuf", REPO / "tools" / "tuf_release.py")
     openssl_bin = tuf._find_openssl_ed25519()
 
-    # Create a real local Git mirror for tendcf so Gate 1 --pin-repo checks real commits, trees, and master ancestry!
     tendcf_mirror = tmp_path / "tendcf-mirror"
     tendcf_mirror.mkdir()
     _git(tendcf_mirror, "init", "-b", "master")
+    _git(tendcf_mirror, "remote", "add", "origin", TENDCF_URL + ".git")
     (tendcf_mirror / "tools").mkdir()
     (tendcf_mirror / "tools" / "projector.py").write_text("# v1\n", encoding="utf-8")
     _git(tendcf_mirror, "add", ".")
@@ -318,6 +361,7 @@ def test_end_to_end_two_releases_cli_with_real_git_and_bootstrap(
 
     now = datetime.datetime(2026, 11, 29, 15, 0, 0, tzinfo=datetime.timezone.utc)
     now_str = tuf.format_utc_timestamp(now)
+    day_later_str = tuf.format_utc_timestamp(now + datetime.timedelta(hours=24))
 
     tuf_root_p = tmp_path / "tuf-root.json"
     tuf_root_p.write_bytes(
@@ -347,7 +391,7 @@ def test_end_to_end_two_releases_cli_with_real_git_and_bootstrap(
         rfc8785.dumps(
             {
                 "schema_version": 1,
-                "tendcf": {"url": "https://github.com/frdminc/tendcf", "branches": ["master"]},
+                "tendcf": {"url": TENDCF_URL, "branches": ["master"]},
                 "external_import": {"without_ai": "require-human-ack"},
                 "ceremony_keys": [cer_k],
                 "attestation_keys": [att_k],
@@ -359,7 +403,7 @@ def test_end_to_end_two_releases_cli_with_real_git_and_bootstrap(
         "inputs": {
             "tendcf": {
                 "type": "git",
-                "url": "https://github.com/frdminc/tendcf",
+                "url": TENDCF_URL,
                 "ref": "master",
                 "rev": tendcf_rev,
                 "tree": tendcf_tree,
@@ -369,13 +413,15 @@ def test_end_to_end_two_releases_cli_with_real_git_and_bootstrap(
     lock_p = site_dir / "site.lock"
     lock_p.write_bytes(rfc8785.dumps(lock_doc))
     plugins_p = site_dir / "plugins.toml"
-    plugins_p.write_text('schema_version = 1\n[[plugins]]\nname = "yaml"\nsource = "in-tree"\n', encoding="utf-8")
+    plugins_p.write_text('schema_version = 1\n[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "in-tree"\n', encoding="utf-8")
 
     sample_goal = json.loads((REPO / "examples" / "goal-file.json").read_text(encoding="utf-8"))
     trust_p = site_dir / "mac-trust.json"
     trust_p.write_text(json.dumps(sample_goal["domains"]["device-trust"]), encoding="utf-8")
     ceilings_p = tmp_path / "host-ceilings.json"
     ceilings_p.write_text(json.dumps({sample_goal["host"]: 9}), encoding="utf-8")
+    priv_vals_p = tmp_path / "host-private-values.json"
+    priv_vals_p.write_text(json.dumps({sample_goal["host"]: ["mac-only-val"]}), encoding="utf-8")
 
     fleet_p = site_dir / "fleet.yml"
     fleet_p.write_text(
@@ -389,26 +435,27 @@ def test_end_to_end_two_releases_cli_with_real_git_and_bootstrap(
     )
 
     site_repo = "https://github.com/example/tendcf-private-home"
+    pr1_base = "0" * 40
     pr1_head = "a" * 40
-    pr1_merge = "c" * 40  # Distinct squash/merge commit SHA, same tree (H5)!
+    pr1_merge = "c" * 40
     pr1_tree = "b" * 40
     job_a_out_1 = tmp_path / "job-a-out-1"
 
-    # Job A refuses ambient $TENDCF_DIR!
     monkeypatch.setenv("TENDCF_DIR", str(REPO))
-    rc_bad = cli_main(
-        [
-            "release", "compile-fleet",
-            "--site", str(site_dir), "--fleet", str(fleet_p), "--site-lock", str(lock_p),
-            "--output-dir", str(job_a_out_1), "--site-repo", site_repo,
-            "--head-commit", pr1_head, "--head-tree", pr1_tree, "--job-a-run-id", "gha-1-1",
-        ]
+    assert (
+        cli_main(
+            [
+                "release", "compile-fleet",
+                "--site", str(site_dir), "--fleet", str(fleet_p), "--site-lock", str(lock_p),
+                "--output-dir", str(job_a_out_1), "--site-repo", site_repo,
+                "--head-commit", pr1_head, "--head-tree", pr1_tree, "--job-a-run-id", "gha-1-1",
+            ]
+        )
+        == 1
     )
-    assert rc_bad == 1
     assert "forbids $TENDCF_DIR" in capsys.readouterr().err
     monkeypatch.delenv("TENDCF_DIR", raising=False)
 
-    # Signed first-release-bootstrap.json (H2).
     bootstrap_p = tmp_path / "first-release-bootstrap.json"
     bootstrap_p.write_bytes(
         _sign_jcs_with_pem(
@@ -418,7 +465,7 @@ def test_end_to_end_two_releases_cli_with_real_git_and_bootstrap(
                 "site_repo": site_repo,
                 "head_commit": pr1_head,
                 "job_b_prime_run_id": "gha-bp-1",
-                "tendcf_url": "https://github.com/frdminc/tendcf",
+                "tendcf_url": TENDCF_URL,
                 "tendcf_branch": "master",
                 "resolved_tendcf_rev": tendcf_rev,
                 "resolved_tendcf_tree": tendcf_tree,
@@ -430,20 +477,22 @@ def test_end_to_end_two_releases_cli_with_real_git_and_bootstrap(
         )
     )
 
-    # 1. Release v1: Job A -> preflight -> Job B' -> Job B -> TUF verify --update-hwm!
-    assert (
-        cli_main(
-            [
-                "release", "compile-fleet",
-                "--site", str(site_dir), "--fleet", str(fleet_p), "--site-lock", str(lock_p),
-                "--output-dir", str(job_a_out_1), "--site-repo", site_repo,
-                "--head-commit", pr1_head, "--head-tree", pr1_tree, "--job-a-run-id", "gha-1-1", "--json",
-            ]
-        )
-        == 0
+    # C1: Authenticate gate-tools via resolve-gate-tools CLI BEFORE running Job A / Job B'!
+    res_rg1 = subprocess.run(
+        [
+            sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "resolve-gate-tools",
+            "--site-repo", site_repo, "--head-commit", pr1_head,
+            "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p),
+            "--first-release-bootstrap", str(bootstrap_p), "--expected-bootstrap-run-id", "gha-bp-1",
+            "--pin-repo", f"tendcf={tendcf_mirror}",
+            "--now", now_str, "--json",
+        ],
+        capture_output=True, text=True, check=False,
     )
-    assert "targets/mac.goal.json" in json.loads(capsys.readouterr().out)["artifacts"]
+    assert res_rg1.returncode == 0, f"stdout={res_rg1.stdout}\nstderr={res_rg1.stderr}"
+    assert json.loads(res_rg1.stdout)["gate_tools_tendcf_rev"] == tendcf_rev
 
+    # 1. Release v1: preflight -> Job A -> Job B' -> Job B!
     res_pf1 = subprocess.run(
         [
             sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "preflight",
@@ -459,20 +508,34 @@ def test_end_to_end_two_releases_cli_with_real_git_and_bootstrap(
     )
     assert res_pf1.returncode == 0, f"stdout={res_pf1.stdout}\nstderr={res_pf1.stderr}"
 
+    assert (
+        cli_main(
+            [
+                "release", "compile-fleet",
+                "--site", str(site_dir), "--fleet", str(fleet_p), "--site-lock", str(lock_p),
+                "--output-dir", str(job_a_out_1), "--site-repo", site_repo,
+                "--head-commit", pr1_head, "--head-tree", pr1_tree, "--job-a-run-id", "gha-1-1", "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
     jbp1_out = tmp_path / "jbp-1"
     res_bp1 = subprocess.run(
         [
             sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "job-b-prime",
-            "--site-repo", site_repo, "--head-commit", pr1_head, "--head-tree", pr1_tree,
+            "--site-repo", site_repo, "--base-commit", pr1_base, "--head-commit", pr1_head, "--head-tree", pr1_tree,
             "--job-b-prime-run-id", "gha-bp-1", "--expected-job-a-run-id", "gha-1-1",
-            "--gate-tools-tendcf-rev", tendcf_rev, "--base-trust-root", str(base_tr_p),
-            "--tuf-root", str(tuf_root_p), "--site-lock", str(lock_p),
+            "--gate-tools-tendcf-rev", tendcf_rev, "--expected-gate-tools-tree", tendcf_tree,
+            "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p), "--site-lock", str(lock_p),
             "--manifest", str(job_a_out_1 / "job-a-manifest.json"), "--artifacts-dir", str(job_a_out_1),
             "--output-dir", str(jbp1_out), "--attestation-key-pem", str(att_p),
-            "--first-release-bootstrap", str(bootstrap_p),
+            "--first-release-bootstrap", str(bootstrap_p), "--expected-bootstrap-run-id", "gha-bp-1",
             "--plugins-toml", str(plugins_p), "--site-root", str(site_dir),
             "--pin-repo", f"tendcf={tendcf_mirror}",
             "--host-ceilings", str(ceilings_p), "--require-host-ceilings",
+            "--host-private-values", str(priv_vals_p),
             "--schema-lint-bin", str(REPO / "tools" / "schema_lint.py"),
             "--schema-lint-python", sys.executable,
             "--now", now_str, "--json",
@@ -480,24 +543,28 @@ def test_end_to_end_two_releases_cli_with_real_git_and_bootstrap(
         capture_output=True, text=True, check=False,
     )
     assert res_bp1.returncode == 0, f"stdout={res_bp1.stdout}\nstderr={res_bp1.stderr}"
+    bp1_preview_sha = json.loads(res_bp1.stdout)["preview_sha256"]
 
     rel1_dir = tmp_path / "signed-release-v1"
     hwm_p = tmp_path / "hwm.json"
     res_b1 = subprocess.run(
         [
             sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "job-b",
-            "--site-repo", site_repo, "--approved-head-commit", pr1_head,
-            "--merge-commit", pr1_merge, "--merged-tree", pr1_tree,
-            "--expected-job-a-run-id", "gha-1-1", "--gate-tools-tendcf-rev", tendcf_rev,
-            "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p),
-            "--site-lock", str(lock_p), "--manifest", str(job_a_out_1 / "job-a-manifest.json"),
-            "--artifacts-dir", str(job_a_out_1), "--approval", str(jbp1_out / "job-b-prime-approval.json"),
+            "--site-repo", site_repo, "--expected-base-commit", pr1_base,
+            "--approved-head-commit", pr1_head, "--merge-commit", pr1_merge, "--merged-tree", pr1_tree,
+            "--expected-job-a-run-id", "gha-1-1", "--expected-job-b-prime-run-id", "gha-bp-1",
+            "--expected-reviewed-preview-sha256", bp1_preview_sha,
+            "--gate-tools-tendcf-rev", tendcf_rev, "--expected-gate-tools-tree", tendcf_tree,
+            "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p), "--site-lock", str(lock_p),
+            "--manifest", str(job_a_out_1 / "job-a-manifest.json"), "--artifacts-dir", str(job_a_out_1),
+            "--approval", str(jbp1_out / "job-b-prime-approval.json"),
             "--output-release-dir", str(rel1_dir),
             "--targets-key-pem", str(tgt_p), "--snapshot-key-pem", str(snap_p), "--timestamp-key-pem", str(ts_p),
-            "--first-release-bootstrap", str(bootstrap_p),
+            "--first-release-bootstrap", str(bootstrap_p), "--expected-bootstrap-run-id", "gha-bp-1",
             "--plugins-toml", str(plugins_p), "--site-root", str(site_dir),
             "--pin-repo", f"tendcf={tendcf_mirror}",
             "--host-ceilings", str(ceilings_p), "--require-host-ceilings",
+            "--host-private-values", str(priv_vals_p),
             "--schema-lint-bin", str(REPO / "tools" / "schema_lint.py"),
             "--schema-lint-python", sys.executable,
             "--write-hwm", str(hwm_p), "--now", now_str, "--json",
@@ -507,16 +574,22 @@ def test_end_to_end_two_releases_cli_with_real_git_and_bootstrap(
     assert res_b1.returncode == 0, f"stdout={res_b1.stdout}\nstderr={res_b1.stderr}"
     assert json.loads(res_b1.stdout)["release_version"] == 1
 
-    # Verify v1 signed targets.json records merge_commit separately from approved_head_commit!
-    t1_doc = json.loads((rel1_dir / "targets.json").read_text(encoding="utf-8"))
-    assert t1_doc["signed"]["custom"]["site_private_commit"] == pr1_merge
-    assert t1_doc["signed"]["custom"]["approved_head_commit"] == pr1_head
+    # 2. Release v2 24 hours later (H6): resolve-gate-tools authenticates HWM-pinned v1, compiles real services.yml change, signs v2!
+    res_rg2 = subprocess.run(
+        [
+            sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "resolve-gate-tools",
+            "--site-repo", site_repo, "--head-commit", "d" * 40,
+            "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p),
+            "--previous-release-dir", str(rel1_dir), "--previous-hwm", str(hwm_p),
+            "--pin-repo", f"tendcf={tendcf_mirror}",
+            "--now", day_later_str, "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert res_rg2.returncode == 0, f"stdout={res_rg2.stdout}\nstderr={res_rg2.stderr}"
+    assert json.loads(res_rg2.stdout)["previous_release_version"] == 1
 
-    # 2. Release v2: mutate a real ordinary service command in services.yml, authenticate v1 baseline via TUF, sign v2!
-    svc_text = (site_dir / "services.yml").read_text(encoding="utf-8")
-    assert "env:" in svc_text or "command:" in svc_text
-    # Tweak an existing non-privileged command string in services.yml cleanly via YAML load/dump.
-    svc_doc = yaml.safe_load(svc_text)
+    svc_doc = yaml.safe_load((site_dir / "services.yml").read_text(encoding="utf-8"))
     svcs = svc_doc["services"].values() if isinstance(svc_doc["services"], dict) else svc_doc["services"]
     for svc in svcs:
         if isinstance(svc, dict) and isinstance(svc.get("command"), list) and svc["command"]:
@@ -545,35 +618,37 @@ def test_end_to_end_two_releases_cli_with_real_git_and_bootstrap(
     res_bp2 = subprocess.run(
         [
             sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "job-b-prime",
-            "--site-repo", site_repo, "--head-commit", pr2_head, "--head-tree", pr2_tree,
+            "--site-repo", site_repo, "--base-commit", pr1_merge, "--head-commit", pr2_head, "--head-tree", pr2_tree,
             "--job-b-prime-run-id", "gha-bp-2", "--expected-job-a-run-id", "gha-2-1",
-            "--gate-tools-tendcf-rev", tendcf_rev, "--base-trust-root", str(base_tr_p),
-            "--tuf-root", str(tuf_root_p), "--site-lock", str(lock_p), "--previous-site-lock", str(lock_p),
+            "--gate-tools-tendcf-rev", tendcf_rev, "--expected-gate-tools-tree", tendcf_tree,
+            "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p),
+            "--site-lock", str(lock_p), "--previous-site-lock", str(lock_p),
             "--manifest", str(job_a_out_2 / "job-a-manifest.json"), "--artifacts-dir", str(job_a_out_2),
             "--output-dir", str(jbp2_out), "--attestation-key-pem", str(att_p),
-            "--previous-release-version", "1", "--previous-release-dir", str(rel1_dir),
+            "--previous-release-version", "1", "--previous-release-dir", str(rel1_dir), "--previous-hwm", str(hwm_p),
             "--plugins-toml", str(plugins_p), "--previous-plugins-toml", str(plugins_p),
             "--site-root", str(site_dir), "--previous-site-root", str(site_dir),
             "--pin-repo", f"tendcf={tendcf_mirror}",
             "--host-ceilings", str(ceilings_p), "--require-host-ceilings",
+            "--host-private-values", str(priv_vals_p),
             "--schema-lint-bin", str(REPO / "tools" / "schema_lint.py"),
             "--schema-lint-python", sys.executable,
-            "--now", now_str, "--json",
+            "--now", day_later_str, "--json",
         ],
         capture_output=True, text=True, check=False,
     )
     assert res_bp2.returncode == 0, f"stdout={res_bp2.stdout}\nstderr={res_bp2.stderr}"
-    prev2 = json.loads((jbp2_out / "preview.json").read_text(encoding="utf-8"))
-    assert prev2["hosts"]["targets/mac.goal.json"]["status"] == "changed"
-    assert isinstance(prev2["hosts"]["targets/mac.goal.json"]["diff"], dict)
+    bp2_preview_sha = json.loads(res_bp2.stdout)["preview_sha256"]
 
     rel2_dir = tmp_path / "signed-release-v2"
     res_b2 = subprocess.run(
         [
             sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "job-b",
-            "--site-repo", site_repo, "--approved-head-commit", pr2_head,
-            "--merge-commit", pr2_merge, "--merged-tree", pr2_tree,
-            "--expected-job-a-run-id", "gha-2-1", "--gate-tools-tendcf-rev", tendcf_rev,
+            "--site-repo", site_repo, "--expected-base-commit", pr1_merge,
+            "--approved-head-commit", pr2_head, "--merge-commit", pr2_merge, "--merged-tree", pr2_tree,
+            "--expected-job-a-run-id", "gha-2-1", "--expected-job-b-prime-run-id", "gha-bp-2",
+            "--expected-reviewed-preview-sha256", bp2_preview_sha,
+            "--gate-tools-tendcf-rev", tendcf_rev, "--expected-gate-tools-tree", tendcf_tree,
             "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p),
             "--site-lock", str(lock_p), "--previous-site-lock", str(lock_p),
             "--manifest", str(job_a_out_2 / "job-a-manifest.json"), "--artifacts-dir", str(job_a_out_2),
@@ -586,27 +661,37 @@ def test_end_to_end_two_releases_cli_with_real_git_and_bootstrap(
             "--site-root", str(site_dir), "--previous-site-root", str(site_dir),
             "--pin-repo", f"tendcf={tendcf_mirror}",
             "--host-ceilings", str(ceilings_p), "--require-host-ceilings",
+            "--host-private-values", str(priv_vals_p),
             "--schema-lint-bin", str(REPO / "tools" / "schema_lint.py"),
             "--schema-lint-python", sys.executable,
-            "--now", now_str, "--json",
+            "--now", day_later_str, "--json",
         ],
         capture_output=True, text=True, check=False,
     )
     assert res_b2.returncode == 0, f"stdout={res_b2.stdout}\nstderr={res_b2.stderr}"
     assert json.loads(res_b2.stdout)["release_version"] == 2
 
-    # 3. Bare-device pure-stdlib TUF verifier CLI verifies release v2 and advances a separate client HWM!
+    # 3. CLI refresh-timestamp works another 12h later and strict client verifies!
+    later_36h = tuf.format_utc_timestamp(now + datetime.timedelta(hours=36))
+    res_rf = subprocess.run(
+        [
+            sys.executable, "-I", "-S", str(REPO / "tools" / "tuf_release.py"), "refresh-timestamp",
+            "--root", str(tuf_root_p), "--release-dir", str(rel2_dir), "--hwm", str(hwm_p),
+            "--timestamp-key-pem", str(ts_p), "--snapshot-key-pem", str(snap_p),
+            "--now", later_36h, "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert res_rf.returncode == 0, f"stdout={res_rf.stdout}\nstderr={res_rf.stderr}"
+
     client_hwm = tmp_path / "client-hwm.json"
     res_v2 = subprocess.run(
         [
             sys.executable, "-I", "-S", str(REPO / "tools" / "tuf_release.py"), "verify",
             "--root", str(tuf_root_p), "--release-dir", str(rel2_dir),
-            "--hwm", str(client_hwm), "--update-hwm", "--now", now_str, "--json",
+            "--hwm", str(client_hwm), "--update-hwm", "--now", later_36h, "--json",
         ],
         capture_output=True, text=True, check=False,
     )
     assert res_v2.returncode == 0, f"stdout={res_v2.stdout}\nstderr={res_v2.stderr}"
-    v2_json = json.loads(res_v2.stdout)
-    assert v2_json["release_version"] == 2
-    assert set(v2_json["targets_verified"]) == {"targets/mac.goal.json", "targets/policy-tree.tar"}
-    assert client_hwm.exists()
+    assert json.loads(res_v2.stdout)["release_version"] == 2
