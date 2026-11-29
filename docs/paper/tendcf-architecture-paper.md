@@ -349,7 +349,7 @@ coined by Weaveworks and carried forward by Flux under the CNCF since 2019
 [22], structurally the same shape applied here to CFEngine promises across
 a heterogeneous OS/Android fleet instead of to Kubernetes manifests across
 clusters. balenaCloud also documents provisioning from offline media [24].
-Its offline update retains the device identity across a factory reset.
+Its offline update retains the device identity across the reflash.
 Persistent application data require a separate recovery plan. The tendcf design aims
 instead to converge an existing device while its update peers are offline.
 
@@ -1489,7 +1489,9 @@ the project recorded one systemd canary on one Linux operator host on
 coverage. No provisioning-time, operator-effort or reliability comparison
 is available.
 
-Two small experiments can be reproduced using only the public checkout.
+We ran two experiments locally on macOS on 29 November 2026 using the
+public fixtures at the study revision. The first uses `uv` to resolve the
+compiler's Python dependencies. The second uses the Python standard library.
 
 1. Run the Mac fixture command in the [architecture guide](tendcf-architecture-guide.md)
    twice with the supplied fixture key. Both runs produced the same 2,259 bytes
