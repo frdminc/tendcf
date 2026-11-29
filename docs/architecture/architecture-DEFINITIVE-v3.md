@@ -1557,6 +1557,13 @@ diff its owner refused, and both devices' logs are in the Mac's archive,
 with stage 8 landed. Spike lane, tiered review and the docs freeze:
 `AGENTS.md` standing rule 3 (operator ruling, 2026-11-14, B10).
 
+**Paper review after state 1.** Collect authoring, release and owner-consent
+evidence during stages 3–8. Once the Mac/Android results are recorded,
+update the guide and academic paper against a dated revision, verify the
+rendered drafts, then send the revised academic PDF to CSPaper. The
+[manuscript follow-up](https://github.com/frdminc/tendcf/issues/137)
+tracks the experiments and review. Stage 9 can proceed independently.
+
 **The earlier numbered steps** below are the names of pieces of work, kept
 for their status notes and for the references to them elsewhere (this map,
 `change-process.md`, `linux-targets.md`); the order is the stage table
