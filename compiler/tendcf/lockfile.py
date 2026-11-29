@@ -255,9 +255,9 @@ def _read_leaf_from_dir_fd(
     *,
     display_path: Path,
     label: str,
-    max_bytes: int,
+    max_bytes: int | None,
 ) -> bytes:
-    """Open `leaf_name` relative to `dir_fd` with O_NOFOLLOW | O_NONBLOCK and read bounded bytes."""
+    """Open `leaf_name` relative to `dir_fd` with O_NOFOLLOW | O_NONBLOCK and read bytes."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(leaf_name, flags, dir_fd=dir_fd)
@@ -283,7 +283,7 @@ def _read_leaf_from_dir_fd(
             if not chunk:
                 break
             total += len(chunk)
-            if total > max_bytes:
+            if max_bytes is not None and total > max_bytes:
                 raise LockfileError(
                     f"{label} {display_path} exceeds maximum size of {max_bytes} bytes"
                 )
@@ -349,9 +349,13 @@ def read_regular_file_from_dir_fd(
     *,
     display_path: Path,
     label: str,
-    max_bytes: int = MAX_FOREIGN_SERVICES_BYTES,
+    max_bytes: int | None = None,
 ) -> bytes:
-    """Public dir-fd-anchored bounded regular-file read (`O_NOFOLLOW | O_NONBLOCK`)."""
+    """Public dir-fd-anchored regular-file read (`O_NOFOLLOW | O_NONBLOCK`).
+
+    `max_bytes=None` preserves unbounded private-input size semantics; callers
+    reading lockfiles or foreign inputs pass an explicit ceiling.
+    """
     return _read_leaf_from_dir_fd(
         dir_fd,
         leaf_name,

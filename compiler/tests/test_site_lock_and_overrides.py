@@ -1517,3 +1517,273 @@ def test_r2_m2_shared_url_and_ref_parity_corpus(tmp_path: Path) -> None:
     for ok_ref in ("master", "refs/heads/main", "release/v1.2.3"):
         assert validate_site_lock_ref(ok_ref) is None
         assert lint_mod._site_lock_ref_error(ok_ref) is None
+
+
+# ---------------------------------------------------------------------------
+# 6. Round 3 frontier review regressions (R3 H1, M1, M2, L1)
+# ---------------------------------------------------------------------------
+
+
+def _write_minimal_plugins_toml(site_dir: Path) -> Path:
+    from tendcf.plugin_manifest import PluginPin, SitePluginsConfig, render_site_plugins_toml
+
+    cfg = SitePluginsConfig(
+        plugins=(PluginPin(name="yaml", kind="frontend", source="in-tree"),),
+    )
+    path = site_dir / "plugins.toml"
+    path.write_text(render_site_plugins_toml(cfg), encoding="utf-8")
+    return path
+
+
+def test_r3_h1_configured_yaml_nested_site_subdir_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import tendcf.cli as cli_mod
+
+    ops = tmp_path / "tendcf-ops"
+    priv = ops / "tendcf-private-djbclark"
+    nested = priv / "site"
+    _write_private_site(nested)
+    (nested / "services.yml").write_text(
+        (nested / "services.yml").read_text().replace("    requires:\n      - service:alice.caddy\n", ""),
+        encoding="utf-8",
+    )
+    _write_minimal_plugins_toml(priv)
+    _write_lock(priv, _make_lock_dict())
+
+    # Prepare a distinguishable rogue `site/` directory (`com.example.rogue` instead of `com.example.caddy`).
+    rogue_sub = tmp_path / "rogue-sub"
+    _write_private_site(rogue_sub)
+    (rogue_sub / "services.yml").write_text(
+        (rogue_sub / "services.yml")
+        .read_text()
+        .replace("    requires:\n      - service:alice.caddy\n", "")
+        .replace("com.example.caddy", "com.example.rogue"),
+        encoding="utf-8",
+    )
+
+    orig_load_cfg = cli_mod.load_configured_plugin
+    swapped = {"done": False}
+    moved_sub = tmp_path / "moved-orig-sub"
+
+    def _swap_nested_before_frontend(*args: Any, **kwargs: Any) -> Any:
+        if not swapped["done"]:
+            swapped["done"] = True
+            nested.rename(moved_sub)
+            rogue_sub.rename(nested)
+        return orig_load_cfg(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "load_configured_plugin", _swap_nested_before_frontend)
+    out_file = tmp_path / "r3-h1-goal.json"
+    rc = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(nested / "device-trust.json"),
+            "--ops-root", str(ops),
+            "--site-name", "djbclark",
+            "--check-releasable",
+            "-o", str(out_file),
+        ]
+    )
+    capsys.readouterr()
+    assert swapped["done"] is True
+    assert rc == 0
+    goal = json.loads(out_file.read_bytes())
+    assert set(goal["domains"]["supervision"]["entries"]["service"]) == {"com.example.caddy"}
+
+
+def test_r3_m1_partial_explicit_flag_anchors_remaining_defaults_in_release_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import tendcf.cli as cli_mod
+
+    site_dir = tmp_path / "site-partial"
+    _write_private_site(site_dir)
+    (site_dir / "services.yml").write_text(
+        (site_dir / "services.yml").read_text().replace("    requires:\n      - service:alice.caddy\n", ""),
+        encoding="utf-8",
+    )
+    _write_lock(site_dir, _make_lock_dict())
+
+    explicit_roles = tmp_path / "explicit-roles.yml"
+    explicit_roles.write_text(
+        "contract_version: 1\nroles:\n  web:\n    description: Caller-selected roles\n    main: mac\n",
+        encoding="utf-8",
+    )
+
+    rogue_site = tmp_path / "rogue-site"
+    _write_private_site(rogue_site)
+    (rogue_site / "services.yml").write_text(
+        (rogue_site / "services.yml")
+        .read_text()
+        .replace("    requires:\n      - service:alice.caddy\n", "")
+        .replace("com.example.caddy", "com.example.rogue"),
+        encoding="utf-8",
+    )
+    _write_lock(rogue_site, _make_lock_dict(foreign={"evil": _alice_entry("evil")}))
+
+    orig_load_plugin = cli_mod.load_plugin
+    swapped = {"done": False}
+    moved_orig = tmp_path / "moved-site-partial"
+
+    def _swap_before_model_read(*args: Any, **kwargs: Any) -> Any:
+        if not swapped["done"]:
+            swapped["done"] = True
+            site_dir.rename(moved_orig)
+            rogue_site.rename(site_dir)
+        return orig_load_plugin(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "load_plugin", _swap_before_model_read)
+    out_file = tmp_path / "r3-m1-goal.json"
+    rc = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(site_dir / "device-trust.json"),
+            "--site", str(site_dir),
+            "--roles", str(explicit_roles),
+            "--check-releasable",
+            "-o", str(out_file),
+        ]
+    )
+    capsys.readouterr()
+    assert swapped["done"] is True
+    assert rc == 0
+    goal = json.loads(out_file.read_bytes())
+    # Default services.yml stayed pinned to original site_root_fd (`com.example.caddy`, NOT `com.example.rogue`)!
+    assert set(goal["domains"]["supervision"]["entries"]["service"]) == {"com.example.caddy"}
+
+
+def test_r3_m2_private_services_above_2mib_accepted_on_default_and_configured_routes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import tendcf.cli as cli_mod
+    from tendcf.lockfile import MAX_FOREIGN_SERVICES_BYTES
+
+    site_dir = tmp_path / "big-private"
+    _write_private_site(site_dir)
+    base_svc = (site_dir / "services.yml").read_text().replace("    requires:\n      - service:alice.caddy\n", "")
+    # Pad valid YAML comments slightly past the 2 MiB foreign ceiling.
+    pad_line = "# " + ("p" * 100) + "\n"
+    repeats = (MAX_FOREIGN_SERVICES_BYTES // len(pad_line)) + 64
+    big_text = base_svc + (pad_line * repeats)
+    assert len(big_text.encode("utf-8")) > MAX_FOREIGN_SERVICES_BYTES
+    (site_dir / "services.yml").write_text(big_text, encoding="utf-8")
+
+    # 1. Default YAML route (no plugins.toml)
+    out_default = tmp_path / "big-default.json"
+    rc1 = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(site_dir / "device-trust.json"),
+            "--site", str(site_dir),
+            "-o", str(out_default),
+        ]
+    )
+    capsys.readouterr()
+    assert rc1 == 0
+    assert out_default.is_file()
+
+    # 2. Configured YAML route (with plugins.toml)
+    _write_minimal_plugins_toml(site_dir)
+    out_cfg = tmp_path / "big-configured.json"
+    rc2 = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(site_dir / "device-trust.json"),
+            "--site", str(site_dir),
+            "-o", str(out_cfg),
+        ]
+    )
+    capsys.readouterr()
+    assert rc2 == 0
+    assert out_cfg.read_bytes() == out_default.read_bytes()
+
+
+def test_r3_l1_legacy_yaml_plugin_without_load_document_bytes_works_via_pinned_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import tendcf.cli as cli_mod
+
+    site_dir = tmp_path / "legacy-site"
+    _write_private_site(site_dir)
+    (site_dir / "services.yml").write_text(
+        (site_dir / "services.yml").read_text().replace("    requires:\n      - service:alice.caddy\n", ""),
+        encoding="utf-8",
+    )
+
+    real_yaml = cli_mod.load_plugin("frontend", "yaml", tendcf_root=_tendcf_root())
+
+    class _LegacyYamlPlugin:
+        """Simulates a pre-R2 checkout's YAML plugin exposing only load_document & load_site_model."""
+
+        def load_document(self, path: Path) -> Any:
+            return real_yaml.load_document(path)
+
+        def load_site_model(self, services: Path, roles: Path, launchd_writers: Path) -> Any:
+            return real_yaml.load_site_model(services, roles, launchd_writers)
+
+    legacy = _LegacyYamlPlugin()
+    assert not hasattr(legacy, "load_document_bytes")
+
+    # Direct anchored helper check: logical Document.path is restored to original site path!
+    dir_fd, resolved_dir = open_trusted_dir_fd(site_dir, label="legacy site")
+    try:
+        paths = {
+            "services": resolved_dir / "services.yml",
+            "roles": resolved_dir / "roles.yml",
+            "launchd_writers": resolved_dir / "launchd-writers.yml",
+        }
+        model = cli_mod._load_site_model_anchored(
+            legacy,
+            frontend_name="yaml",
+            paths=paths,
+            explicit_attrs=set(),
+            model_dir_fd=dir_fd,
+        )
+        assert model.services.path == resolved_dir / "services.yml"
+        assert model.roles.path == resolved_dir / "roles.yml"
+        assert model.launchd_writers.path == resolved_dir / "launchd-writers.yml"
+    finally:
+        os.close(dir_fd)
+
+    # Full CLI compile using the legacy YAML plugin -> exit 0 (no AttributeError)!
+    orig_lp = cli_mod.load_plugin
+
+    def _legacy_load_plugin(kind: str, name: str, **kwargs: Any) -> Any:
+        if kind == "frontend" and name == "yaml":
+            return legacy
+        return orig_lp(kind, name, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "load_plugin", _legacy_load_plugin)
+    out_file = tmp_path / "legacy-goal.json"
+    rc = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(site_dir / "device-trust.json"),
+            "--site", str(site_dir),
+            "-o", str(out_file),
+        ]
+    )
+    capsys.readouterr()
+    assert rc == 0
+    assert out_file.is_file()
