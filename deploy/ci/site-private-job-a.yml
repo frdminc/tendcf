@@ -1,0 +1,309 @@
+# Reference untrusted Job A compile workflow for site-private repositories
+# (`tendcf-private-<site>/.github/workflows/tendcf-job-a.yml`).
+#
+# Security boundary (`docs/architecture/change-process.md` §6,
+# `docs/architecture/plugin-layout.md` §4, PR #133 C1, H1, H2, M3):
+#   - Triggered ONLY via `workflow_dispatch` from protected `master` AFTER
+#     protected `job-b-prime-preflight` (in `tendcf-release.yml`) has verified
+#     Gate 1 pins, trust-root rules, plugin-set digest, workflow/signer diff,
+#     and any required external Gate 5 ceremony marker (H1).
+#   - BEFORE checking out candidate code or running `uv`, independently verifies
+#     via GitHub API and protected `tendcf-releases` that `preflight_run_id` is
+#     an actual passing `pull_request_target` preflight run authorizing this
+#     exact `(base_commit, head_commit, tendcf_rev)` tuple (H2).
+#   - Runs with ZERO secrets, ZERO environments, minimal `permissions: contents: read`,
+#     `actions: read`, and `persist-credentials: false` on every checkout (M3).
+#   - Checks out the explicit candidate `inputs.head_commit` (NEVER GitHub's
+#     synthetic PR merge commit) so Job A, Job B', and Job B bind the exact same
+#     approved candidate commit and tree (H2).
+
+name: tendcf Job A Compile
+run-name: "tendcf Job A [${{ inputs.preflight_run_id }}:${{ inputs.dispatch_nonce }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      head_commit:
+        description: "Exact PR head Git commit SHA authorized by protected preflight"
+        required: true
+        type: string
+      base_commit:
+        description: "Immutable PR base Git commit SHA authorized by protected preflight"
+        required: true
+        type: string
+      tendcf_rev:
+        description: "Pinned tendcf compiler Git commit SHA verified by protected preflight"
+        required: true
+        type: string
+      preflight_run_id:
+        description: "Protected job-b-prime-preflight run identifier (gha-<id>-<attempt>)"
+        required: true
+        type: string
+      dispatch_nonce:
+        description: "Single-use 256-bit dispatch nonce issued by protected job-b-prime-preflight (H2)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  job-a-compile:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - name: Checkout protected release store read-only to verify preflight authorization (H1, H2, M3)
+        uses: actions/checkout@v4
+        with:
+          ref: tendcf-releases
+          path: release-store
+          persist-credentials: false
+
+      - name: Independently verify protected preflight authorization, pre-compile attempt binding, expiry, and PR state BEFORE touching candidate code (H1, H2)
+        id: inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_COMMIT: ${{ inputs.head_commit }}
+          BASE_COMMIT: ${{ inputs.base_commit }}
+          TENDCF_REV: ${{ inputs.tendcf_rev }}
+          PREFLIGHT_RUN_ID: ${{ inputs.preflight_run_id }}
+          DISPATCH_NONCE: ${{ inputs.dispatch_nonce }}
+          THIS_RUN_ID: ${{ github.run_id }}
+          THIS_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -eu
+          # Validate PREFLIGHT_RUN_ID before any path/API interpolation, then fetch pre-compile binding
+          # via scoped authenticated `gh api` (NEVER unauthenticated `git fetch`, H1/H2)!
+          python3 -I -S -c '
+          import os, re, sys
+          if not re.match(r"^gha-[0-9]+-[0-9]+\Z", os.environ["PREFLIGHT_RUN_ID"]):
+              sys.exit("REFUSED: invalid PREFLIGHT_RUN_ID")
+          '
+          mkdir -p release-store/preflight
+          bound_file="release-store/preflight/${PREFLIGHT_RUN_ID}.bound.json"
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            [ -s "$bound_file" ] && break
+            sleep 3
+            tmp_bound="${bound_file}.tmp"
+            if gh api -H "Accept: application/vnd.github.raw+json" \
+              "repos/${GH_REPO}/contents/preflight/${PREFLIGHT_RUN_ID}.bound.json?ref=tendcf-releases" \
+              > "$tmp_bound" 2>/dev/null && [ -s "$tmp_bound" ]; then
+              mv -f "$tmp_bound" "$bound_file"
+              break
+            fi
+            rm -f "$tmp_bound"
+          done
+          pf_parts=$(python3 -I -S -c '
+          import datetime, hmac, json, os, re, sys
+          for k in ("HEAD_COMMIT", "BASE_COMMIT", "TENDCF_REV"):
+              v = os.environ[k]
+              if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", v):
+                  sys.exit(f"REFUSED: invalid {k}")
+          nonce = os.environ["DISPATCH_NONCE"]
+          if not re.match(r"^[0-9a-f]{32,128}\Z", nonce):
+              sys.exit("REFUSED: invalid DISPATCH_NONCE")
+          pf_id = os.environ["PREFLIGHT_RUN_ID"]
+          m = re.match(r"^gha-([0-9]+)-([0-9]+)\Z", pf_id)
+          if not m:
+              sys.exit("REFUSED: invalid PREFLIGHT_RUN_ID")
+          auth_path = os.path.join("release-store", "preflight", f"{pf_id}.json")
+          bound_path = os.path.join("release-store", "preflight", f"{pf_id}.bound.json")
+          if not os.path.isfile(auth_path) or not os.path.isfile(bound_path):
+              sys.exit("REFUSED: missing protected preflight authorization or pre-compile bound record (H2)")
+          rec = json.load(open(auth_path, encoding="utf-8"))
+          bound = json.load(open(bound_path, encoding="utf-8"))
+          if (
+              rec.get("preflight_run_id") != pf_id
+              or rec.get("head_commit") != os.environ["HEAD_COMMIT"]
+              or rec.get("base_commit") != os.environ["BASE_COMMIT"]
+              or rec.get("tendcf_rev") != os.environ["TENDCF_REV"]
+              or not isinstance(rec.get("dispatch_nonce"), str)
+              or not hmac.compare_digest(rec["dispatch_nonce"], nonce)
+          ):
+              sys.exit("REFUSED: dispatch inputs/nonce do not match protected preflight authorization record")
+          r_id = os.environ["THIS_RUN_ID"]
+          r_att = os.environ["THIS_RUN_ATTEMPT"]
+          this_id = f"gha-{r_id}-{r_att}"
+          auth_ja = bound.get("authorized_job_a_run_id")
+          if (
+              bound.get("preflight_run_id") != pf_id
+              or auth_ja != this_id
+              or not isinstance(bound.get("dispatch_nonce"), str)
+              or not hmac.compare_digest(bound["dispatch_nonce"], nonce)
+              or any(bound.get(k) != rec.get(k) for k in ("pr_number", "base_commit", "head_commit", "head_tree", "tendcf_rev"))
+          ):
+              sys.exit(f"REFUSED: preflight bound exclusively to {auth_ja!r}, not {this_id!r} (H2/M2)")
+          now_dt = datetime.datetime.now(datetime.timezone.utc)
+          iss = datetime.datetime.strptime(rec["issued_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+          exp = datetime.datetime.strptime(rec["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+          if exp <= iss or now_dt < iss or now_dt >= exp:
+              sys.exit("REFUSED: protected preflight authorization expired or not yet valid (H1, H2)")
+          print(m.group(1), m.group(2), rec["pr_number"], rec["issued_at"], rec["expires_at"])
+          ')
+          read -r pf_num pf_att pr_num pf_iss pf_exp <<< "$pf_parts"
+          pf_meta=$(gh api "repos/${GH_REPO}/actions/runs/${pf_num}/attempts/${pf_att}" \
+            --jq '"\(.name)|\(.event)|\(.status)|\(.conclusion // "")"')
+          if [ "$pf_meta" != "tendcf Protected Release Pipeline|pull_request_target|in_progress|" ] && [ "$pf_meta" != "tendcf Protected Release Pipeline|pull_request_target|completed|success" ]; then
+            echo "REFUSED: preflight_run_id ($PREFLIGHT_RUN_ID) did not authorize compile ($pf_meta)" >&2
+            exit 1
+          fi
+          pr_meta=$(gh api "repos/${GH_REPO}/pulls/${pr_num}" \
+            --jq '"\(.state)|\(.head.sha)|\(.base.sha)"')
+          if [ "$pr_meta" != "open|${HEAD_COMMIT}|${BASE_COMMIT}" ]; then
+            echo "REFUSED: PR #${pr_num} is no longer open at (${BASE_COMMIT}, ${HEAD_COMMIT}) (got ${pr_meta})" >&2
+            exit 1
+          fi
+          ja_meta=$(gh api "repos/${GH_REPO}/actions/runs/${THIS_RUN_ID}/attempts/${THIS_RUN_ATTEMPT}" \
+            --jq '"\(.event)|\(.triggering_actor.login)|\(.created_at)"')
+          JA_META="$ja_meta" PF_ISS="$pf_iss" PF_EXP="$pf_exp" python3 -I -S -c '
+          import datetime, os, sys
+          ev, actor, created = os.environ["JA_META"].split("|", 2)
+          if ev != "workflow_dispatch" or actor != "github-actions[bot]":
+              sys.exit(f"REFUSED: Job A must be dispatched by protected preflight bot (got event={ev}, actor={actor})")
+          c_dt = datetime.datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+          iss = datetime.datetime.strptime(os.environ["PF_ISS"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+          exp = datetime.datetime.strptime(os.environ["PF_EXP"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+          if c_dt < iss or c_dt >= exp:
+              sys.exit("REFUSED: Job A dispatch timestamp outside strict preflight validity window [issued_at, expires_at)")
+          '
+          rm -rf release-store
+          {
+            echo "head_commit=$HEAD_COMMIT"
+            echo "base_commit=$BASE_COMMIT"
+            echo "tendcf_rev=$TENDCF_REV"
+            echo "preflight_run_id=$PREFLIGHT_RUN_ID"
+            echo "site_repo=https://github.com/$GH_REPO"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout exact candidate head_commit (NOT synthetic PR merge, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.inputs.outputs.head_commit }}
+          path: head
+          persist-credentials: false
+
+      - name: Compute candidate tree and verify site.lock matches dispatched tendcf_rev
+        id: pin
+        env:
+          EXPECTED_HEAD_COMMIT: ${{ steps.inputs.outputs.head_commit }}
+          EXPECTED_TENDCF_REV: ${{ steps.inputs.outputs.tendcf_rev }}
+        run: |
+          set -eu
+          actual_head=$(git -C head rev-parse HEAD)
+          if [ "$actual_head" != "$EXPECTED_HEAD_COMMIT" ]; then
+            echo "REFUSED: checked-out HEAD ($actual_head) != dispatched head_commit ($EXPECTED_HEAD_COMMIT)" >&2
+            exit 1
+          fi
+          head_tree=$(git -C head rev-parse 'HEAD^{tree}')
+          python3 -I -S -c '
+          import json, os, sys
+          rev = json.load(open("head/site.lock", encoding="utf-8"))["inputs"]["tendcf"]["rev"]
+          expected = os.environ["EXPECTED_TENDCF_REV"]
+          if rev != expected:
+              sys.exit(f"REFUSED: head/site.lock tendcf rev ({rev}) != dispatched ({expected})")
+          '
+          echo "head_tree=$head_tree" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pinned tendcf compiler (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          repository: frdminc/tendcf
+          ref: ${{ steps.inputs.outputs.tendcf_rev }}
+          path: tendcf
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Populate verified offline input-cache for pinned namespaced foreign inputs (H8, M1, M2, M3)
+        run: |
+          set -eu
+          mkdir -p -m 700 input-cache
+          mkdir -p foreign-mirrors
+          python3 -I -S -c '
+          import json, os, re, subprocess, sys, time
+          lock = json.load(open("head/site.lock", encoding="utf-8"))
+          seen_trees = set()
+          BATCH_MAX_BYTES = 128 * 1024 * 1024
+          BATCH_DEADLINE = time.monotonic() + 180.0
+          used_bytes = 0
+          for name, entry in sorted(lock["inputs"].items()):
+              if name == "tendcf" or not entry.get("namespace"):
+                  continue
+              if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
+                  sys.exit(f"REFUSED: unsafe foreign input name {name!r}")
+              url = entry["url"]
+              rev = entry["rev"]
+              tree = entry["tree"]
+              if not isinstance(url, str) or not url.startswith("https://"):
+                  sys.exit(f"REFUSED: non-HTTPS foreign input url for {name!r}")
+              if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", rev) or not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", tree):
+                  sys.exit(f"REFUSED: invalid git hash for foreign input {name!r}")
+              if tree in seen_trees:
+                  continue
+              seen_trees.add(tree)
+              rem_bytes = min(64 * 1024 * 1024, BATCH_MAX_BYTES - used_bytes)
+              rem_secs = min(120.0, BATCH_DEADLINE - time.monotonic())
+              if rem_bytes < 1024 or rem_secs <= 1.0:
+                  sys.exit(f"REFUSED: shared mirror batch byte/time budget exhausted before {name!r} (M2)")
+              mirror = os.path.join("foreign-mirrors", f"{name}.git")
+              out = subprocess.check_output(
+                  [
+                      sys.executable, "-I", "-S", "tendcf/tools/release_pipeline.py", "fetch-mirror",
+                      "--url", url, "--output-dir", mirror, "--rev", rev,
+                      "--blob-limit", "4194305", "--max-bytes", str(rem_bytes),
+                      "--timeout-seconds", f"{rem_secs:.2f}",
+                      "--json",
+                  ],
+                  text=True,
+              )
+              used_bytes += int(json.loads(out)["bytes"])
+              if used_bytes > BATCH_MAX_BYTES:
+                  sys.exit(f"REFUSED: shared mirror batch byte budget ({BATCH_MAX_BYTES}) exceeded (M2)")
+              subprocess.run(
+                  [
+                      sys.executable, "-I", "-S", "tendcf/tools/release_pipeline.py", "materialize-tree",
+                      "--repo", mirror, "--commit", rev, "--expected-tree", tree,
+                      "--output-dir", os.path.join("input-cache", tree),
+                      "--foreign-limits", "--json",
+                  ],
+                  check=True,
+              )
+          '
+
+      - name: Compile fleet in strict release mode (Job A, zero secrets)
+        env:
+          SITE_REPO: ${{ steps.inputs.outputs.site_repo }}
+          HEAD_COMMIT: ${{ steps.inputs.outputs.head_commit }}
+          HEAD_TREE: ${{ steps.pin.outputs.head_tree }}
+          PREFLIGHT_RUN_ID: ${{ steps.inputs.outputs.preflight_run_id }}
+          JOB_A_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -eu
+          uv --project tendcf/compiler run --locked tendcf release compile-fleet \
+            --site head \
+            --fleet head/fleet.yml \
+            --site-lock head/site.lock \
+            --input-cache input-cache \
+            --output-dir job-a-out \
+            --site-repo "$SITE_REPO" \
+            --head-commit "$HEAD_COMMIT" \
+            --head-tree "$HEAD_TREE" \
+            --job-a-run-id "$JOB_A_RUN_ID"
+          python3 -I -S -c '
+          import json, os
+          with open("job-a-out/preflight-ref.json", "w", encoding="utf-8") as fh:
+              json.dump({"preflight_run_id": os.environ["PREFLIGHT_RUN_ID"]}, fh, sort_keys=True)
+          '
+
+      - name: Upload unsigned Job A artifacts and digest manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: job-a-artifacts
+          path: job-a-out
+          if-no-files-found: error

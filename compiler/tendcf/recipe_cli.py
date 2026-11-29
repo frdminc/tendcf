@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -266,6 +267,9 @@ def build_step6d_verifiers(
     *,
     trust_root: SiteTrustRoot,
     schemas: Schemas | None,
+    expected_entry_relpath: str | None = None,
+    enforce_entry_relpath: bool = False,
+    entry_relpath_resolver: Callable[[StaticScanResult], str | None] | None = None,
 ) -> tuple[Callable[[StaticScanResult], AIReviewRecord] | None, CeremonyOverrideVerifier | None]:
     """Construct verified Step 6d `(live_ai_reviewer, ceremony_verifier)` callbacks from CLI args (`R2 H1`).
 
@@ -319,13 +323,16 @@ def build_step6d_verifiers(
             Path(ai_att).expanduser(),
             trust_root=trust_root,
             expected_run_id=exp_run,
+            expected_entry_relpath=expected_entry_relpath,
+            enforce_entry_relpath=enforce_entry_relpath,
+            entry_relpath_resolver=entry_relpath_resolver,
             schemas=schemas,
             max_age_seconds=max_age,
         )
     elif ai_ep is not None:
         if not model:
             raise AIReviewerError("--ai-endpoint requires --ai-model")
-        live_ai = make_https_ai_reviewer(
+        base_https_reviewer = make_https_ai_reviewer(
             AIReviewConfig(
                 endpoint_url=ai_ep,
                 model=model,
@@ -333,6 +340,15 @@ def build_step6d_verifiers(
                 timeout=float(timeout_raw) if timeout_raw is not None else DEFAULT_AI_TIMEOUT,
             )
         )
+        if entry_relpath_resolver is not None:
+            def _guarded_https_reviewer(live_scan: StaticScanResult) -> AIReviewRecord:
+                # H2: Verify site.lock tree pin and entrypoint BEFORE transmitting recipe bytes!
+                entry_relpath_resolver(live_scan)
+                return base_https_reviewer(live_scan)
+
+            live_ai = _guarded_https_reviewer
+        else:
+            live_ai = base_https_reviewer
 
     ceremony_verifier: CeremonyOverrideVerifier | None = None
     if cm_path is not None:
@@ -513,8 +529,13 @@ def cmd_recipe_verify(args: argparse.Namespace) -> int:
         )
         verdicts_path = Path(args.verdicts).expanduser()
         store = load_import_verdicts(verdicts_path, schemas=schemas, allow_missing=False)
+        norm_entry = posixpath.normpath(args.entry) if args.entry is not None else None
         live_ai, ceremony_verifier = build_step6d_verifiers(
-            args, trust_root=trust_root, schemas=schemas
+            args,
+            trust_root=trust_root,
+            schemas=schemas,
+            expected_entry_relpath=norm_entry,
+            enforce_entry_relpath=True,
         )
         check = verify_recipe_verdict(
             Path(args.recipe_dir).expanduser(),

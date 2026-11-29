@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/frdminc/tendcf/schema/tuf-timestamp.schema.json",
+  "title": "TUF-subset timestamp metadata (tuf-timestamp.json)",
+  "description": "Canonical RFC 8785 JSON TUF timestamp role metadata providing short-lived freshness and binding snapshot.json by exact version, byte length, and SHA-256 hash (docs/architecture/change-process.md §3, docs/paper/tendcf-architecture-guide.md §9.11).",
+  "type": "object",
+  "required": ["signed", "signatures"],
+  "additionalProperties": false,
+  "properties": {
+    "signed": {
+      "type": "object",
+      "required": ["_type", "spec_version", "version", "expires", "snapshot_meta"],
+      "additionalProperties": false,
+      "properties": {
+        "_type": {
+          "type": "string",
+          "const": "timestamp"
+        },
+        "spec_version": {
+          "type": "string",
+          "const": "1.0.31"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "expires": {
+          "$ref": "ceremony-marker.schema.json#/$defs/utc_timestamp"
+        },
+        "snapshot_meta": {
+          "$ref": "tuf-snapshot.schema.json#/$defs/metafile_entry"
+        }
+      }
+    },
+    "signatures": {
+      "$ref": "tuf-root.schema.json#/$defs/signature_list"
+    }
+  }
+}

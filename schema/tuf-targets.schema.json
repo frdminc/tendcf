@@ -1,0 +1,187 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/frdminc/tendcf/schema/tuf-targets.schema.json",
+  "title": "TUF-subset targets metadata (tuf-targets.json)",
+  "description": "Canonical RFC 8785 JSON TUF targets role metadata for a tendcf signed release (docs/architecture/change-process.md §3, docs/architecture/plugin-layout.md §4). Binds every per-host goal file and targets/policy-tree.tar plus release provenance (release number, site.lock SHA-256, site-private commit, tendcf rev, plugin-free derived plugin set, and signer backend/path).",
+  "type": "object",
+  "required": ["signed", "signatures"],
+  "additionalProperties": false,
+  "properties": {
+    "signed": {
+      "type": "object",
+      "required": ["_type", "spec_version", "version", "expires", "targets", "custom"],
+      "additionalProperties": false,
+      "properties": {
+        "_type": {
+          "type": "string",
+          "const": "targets"
+        },
+        "spec_version": {
+          "type": "string",
+          "const": "1.0.31"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "expires": {
+          "$ref": "ceremony-marker.schema.json#/$defs/utc_timestamp"
+        },
+        "targets": {
+          "type": "object",
+          "minProperties": 2,
+          "maxProperties": 4096,
+          "propertyNames": {
+            "$ref": "job-a-manifest.schema.json#/$defs/target_path"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/tuf_target_file"
+          }
+        },
+        "custom": {
+          "type": "object",
+          "required": [
+            "release_number",
+            "site_repo",
+            "site_private_commit",
+            "site_private_tree",
+            "site_lock_sha256",
+            "tendcf_rev",
+            "tendcf_tree",
+            "gate_tools_tendcf_rev",
+            "plugin_set",
+            "signer_backend",
+            "signer_path",
+            "break_glass",
+            "job_a_run_id",
+            "job_b_prime_run_id",
+            "ceremony_marker_id"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "release_number": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "site_repo": {
+              "$ref": "site-lock.schema.json#/$defs/git_input/properties/url"
+            },
+            "site_private_commit": {
+              "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
+            },
+            "approved_head_commit": {
+              "description": "Reviewed PR head commit whose tree matched site_private_tree when merged (distinct from merge commit SHA).",
+              "oneOf": [
+                { "type": "null" },
+                { "$ref": "ceremony-marker.schema.json#/$defs/git_hash" }
+              ]
+            },
+            "site_private_tree": {
+              "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
+            },
+            "site_lock_sha256": {
+              "$ref": "job-a-manifest.schema.json#/$defs/sha256_prefixed"
+            },
+            "tendcf_rev": {
+              "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
+            },
+            "tendcf_tree": {
+              "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
+            },
+            "gate_tools_tendcf_rev": {
+              "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
+            },
+            "plugin_set": {
+              "$ref": "job-b-prime-approval.schema.json#/$defs/plugin_set"
+            },
+            "signer_backend": {
+              "type": "string",
+              "enum": ["ci-env-secret", "hardware-token", "unix-user"]
+            },
+            "signer_path": {
+              "type": "string",
+              "enum": [
+                "job-b-ci",
+                "token-verify-job-b-prime",
+                "token-local-rerun",
+                "unix-user-local",
+                "break-glass"
+              ]
+            },
+            "break_glass": {
+              "type": "boolean"
+            },
+            "job_a_run_id": {
+              "oneOf": [
+                { "type": "null" },
+                { "$ref": "job-b-prime-approval.schema.json#/$defs/run_id" }
+              ]
+            },
+            "job_b_prime_run_id": {
+              "oneOf": [
+                { "type": "null" },
+                { "$ref": "job-b-prime-approval.schema.json#/$defs/run_id" }
+              ]
+            },
+            "ceremony_marker_id": {
+              "oneOf": [
+                { "type": "null" },
+                {
+                  "type": "string",
+                  "minLength": 6,
+                  "maxLength": 128,
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{5,127}$",
+                  "not": { "pattern": "\\n" }
+                }
+              ]
+            },
+            "revoked_versions": {
+              "type": "array",
+              "uniqueItems": true,
+              "maxItems": 1024,
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            }
+          }
+        }
+      }
+    },
+    "signatures": {
+      "$ref": "tuf-root.schema.json#/$defs/signature_list"
+    }
+  },
+  "$defs": {
+    "raw_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "not": { "pattern": "\\n" }
+    },
+    "tuf_target_file": {
+      "type": "object",
+      "required": ["length", "hashes"],
+      "additionalProperties": false,
+      "properties": {
+        "length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1073741824
+        },
+        "hashes": {
+          "type": "object",
+          "required": ["sha256"],
+          "additionalProperties": false,
+          "properties": {
+            "sha256": {
+              "$ref": "#/$defs/raw_sha256"
+            }
+          }
+        }
+      }
+    }
+  }
+}

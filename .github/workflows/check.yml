@@ -94,6 +94,11 @@ jobs:
       - name: Audit log and sink contract tests
         run: python3 -I -S -m unittest discover -s tests/audit -v
 
+      # Pure-stdlib TUF-subset signing/verification & plugin-free Job B'/Job B
+      # release pipeline contract tests (tools/tuf_release.py, tools/release_pipeline.py).
+      - name: Release pipeline and TUF contract tests
+        run: python3 -I -S -m unittest discover -s tests/release -v
+
       # Linux installer hardening contract & hermetic tests (#53, #57, #58).
       - name: Linux installer contract tests
         run: python3 -I -m unittest discover -s tests/deploy -v

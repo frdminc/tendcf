@@ -7,7 +7,7 @@
   "properties": {
     "schema_version": {
       "type": "integer",
-      "const": 1
+      "enum": [1, 2]
     },
     "attestation_kind": {
       "type": "string",
@@ -16,6 +16,19 @@
     "tree": {
       "description": "Exact Git tree hash of the verified recipe tree.",
       "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
+    },
+    "entry_relpath": {
+      "description": "Schema v2: exact committed recipe entrypoint relative POSIX path (or null for default .nix discovery).",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^(?!/)(?!.*\\\\)(?!.*//)(?!.*/$)(?!.*(?:^|/)\\.\\.?(?:/|$))[^\\u0000\\r\\n]+$",
+          "not": { "pattern": "[\\u0000\\r\\n]" }
+        }
+      ]
     },
     "frontend": {
       "description": "Recipe authoring frontend (Guile/Guix unconditionally refused).",
@@ -87,5 +100,15 @@
     "sig_alg",
     "signature"
   ],
+  "if": {
+    "properties": { "schema_version": { "const": 2 } },
+    "required": ["schema_version"]
+  },
+  "then": {
+    "required": ["entry_relpath"]
+  },
+  "else": {
+    "not": { "required": ["entry_relpath"] }
+  },
   "additionalProperties": false
 }

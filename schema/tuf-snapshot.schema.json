@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/frdminc/tendcf/schema/tuf-snapshot.schema.json",
+  "title": "TUF-subset snapshot metadata (tuf-snapshot.json)",
+  "description": "Canonical RFC 8785 JSON TUF snapshot role metadata binding targets.json by exact version, byte length, and SHA-256 hash (docs/architecture/change-process.md §3, docs/paper/tendcf-architecture-guide.md §9.11).",
+  "type": "object",
+  "required": ["signed", "signatures"],
+  "additionalProperties": false,
+  "properties": {
+    "signed": {
+      "type": "object",
+      "required": ["_type", "spec_version", "version", "expires", "meta"],
+      "additionalProperties": false,
+      "properties": {
+        "_type": {
+          "type": "string",
+          "const": "snapshot"
+        },
+        "spec_version": {
+          "type": "string",
+          "const": "1.0.31"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "expires": {
+          "$ref": "ceremony-marker.schema.json#/$defs/utc_timestamp"
+        },
+        "meta": {
+          "type": "object",
+          "required": ["targets.json"],
+          "additionalProperties": false,
+          "properties": {
+            "targets.json": {
+              "$ref": "#/$defs/metafile_entry"
+            }
+          }
+        }
+      }
+    },
+    "signatures": {
+      "$ref": "tuf-root.schema.json#/$defs/signature_list"
+    }
+  },
+  "$defs": {
+    "metafile_entry": {
+      "type": "object",
+      "required": ["version", "length", "hashes"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 67108864
+        },
+        "hashes": {
+          "type": "object",
+          "required": ["sha256"],
+          "additionalProperties": false,
+          "properties": {
+            "sha256": {
+              "$ref": "tuf-targets.schema.json#/$defs/raw_sha256"
+            }
+          }
+        }
+      }
+    }
+  }
+}

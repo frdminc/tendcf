@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/frdminc/tendcf/schema/job-b-prime-approval.schema.json",
+  "title": "Job B' signed approval-binding record (job-b-prime-approval.json)",
+  "description": "Canonical RFC 8785 JSON approval-binding attestation produced ONLY by plugin-free Job B' and verified by protected Job B before signing a release (docs/architecture/change-process.md §6 item 4, docs/architecture/plugin-layout.md §4 'Signed is what was reviewed'). Signed under an enrolled attestation_keys Ed25519 key from protected-base site-trust-root.json over domain-separated bytes.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "attestation_kind": {
+      "type": "string",
+      "const": "job-b-prime-approval"
+    },
+    "site_repo": {
+      "$ref": "site-lock.schema.json#/$defs/git_input/properties/url"
+    },
+    "base_commit": {
+      "description": "Immutable protected-branch base Git commit SHA bound at preflight/review and re-checked at merge (HEAD~1).",
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "ceremony-marker.schema.json#/$defs/git_hash" }
+      ]
+    },
+    "head_commit": {
+      "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
+    },
+    "head_tree": {
+      "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
+    },
+    "job_a_run_id": {
+      "$ref": "#/$defs/run_id"
+    },
+    "job_b_prime_run_id": {
+      "$ref": "#/$defs/run_id"
+    },
+    "site_lock_sha256": {
+      "$ref": "job-a-manifest.schema.json#/$defs/sha256_prefixed"
+    },
+    "job_a_manifest_sha256": {
+      "$ref": "job-a-manifest.schema.json#/$defs/sha256_prefixed"
+    },
+    "previous_release_version": {
+      "description": "Previous release number diffed against (0 for first release).",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "gate_tools_tendcf_rev": {
+      "description": "Exact tendcf commit whose plugin-free gate tools (tools/, schema/, projector) ran Gates 3-5.",
+      "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
+    },
+    "derived_plugin_set": {
+      "$ref": "#/$defs/plugin_set"
+    },
+    "preview_sha256": {
+      "description": "SHA-256 of the canonical JCS per-host preview diffs, policy-tree diff, and recipe verdicts.",
+      "$ref": "job-a-manifest.schema.json#/$defs/sha256_prefixed"
+    },
+    "privileged_hunks_present": {
+      "type": "boolean"
+    },
+    "ceremony_marker_id": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{5,127}$",
+          "not": { "pattern": "\\n" }
+        }
+      ]
+    },
+    "migration": {
+      "type": "boolean"
+    },
+    "issued_at": {
+      "$ref": "ceremony-marker.schema.json#/$defs/utc_timestamp"
+    },
+    "expires_at": {
+      "$ref": "ceremony-marker.schema.json#/$defs/utc_timestamp"
+    },
+    "signer": {
+      "$ref": "site-trust-root.schema.json#/$defs/ed25519_key_id"
+    },
+    "sig_alg": {
+      "type": "string",
+      "const": "ed25519"
+    },
+    "signature": {
+      "$ref": "ceremony-marker.schema.json#/$defs/ed25519_sig"
+    }
+  },
+  "required": [
+    "schema_version",
+    "attestation_kind",
+    "site_repo",
+    "head_commit",
+    "head_tree",
+    "job_a_run_id",
+    "job_b_prime_run_id",
+    "site_lock_sha256",
+    "job_a_manifest_sha256",
+    "previous_release_version",
+    "gate_tools_tendcf_rev",
+    "derived_plugin_set",
+    "preview_sha256",
+    "privileged_hunks_present",
+    "ceremony_marker_id",
+    "migration",
+    "issued_at",
+    "expires_at",
+    "signer",
+    "sig_alg",
+    "signature"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "run_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$",
+      "not": { "pattern": "\\n" }
+    },
+    "plugin_set": {
+      "type": "object",
+      "required": ["in_tree", "out_of_tree"],
+      "additionalProperties": false,
+      "properties": {
+        "canonical_digest": {
+          "description": "Full SHA-256 digest matching SitePluginsConfig.plugin_set_digest(site_root=...) across [external_import], [trust]+keyring files, [[plugins]], and [[plugin_floors]].",
+          "$ref": "job-a-manifest.schema.json#/$defs/sha256_prefixed"
+        },
+        "in_tree": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 128,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "not": { "pattern": "\\n" }
+          }
+        },
+        "out_of_tree": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "object",
+            "required": ["name", "distribution", "version", "sha256"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+                "not": { "pattern": "\\n" }
+              },
+              "distribution": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+                "not": { "pattern": "\\n" }
+              },
+              "version": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9.+!_-]{0,63}$",
+                "not": { "pattern": "\\n" }
+              },
+              "sha256": {
+                "$ref": "job-a-manifest.schema.json#/$defs/sha256_prefixed"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

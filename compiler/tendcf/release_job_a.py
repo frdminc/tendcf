@@ -1,0 +1,482 @@
+"""Job A release-compilation runner and deterministic policy-tree packager (Step 6e).
+
+Implements the untrusted, zero-secret compile half of the two-job release split
+(`docs/architecture/change-process.md` §3/§6, `docs/architecture/plugin-layout.md` §4):
+  - Runs strictly in release mode (refuses `--override-input`, `--tendcf`, and `$TENDCF_DIR`).
+  - Compiles every host declared in the site's fleet manifest using pinned inputs only.
+  - Packages `policy/` into a deterministic, bit-for-bit reproducible POSIX ustar tarball
+    (`targets/policy-tree.tar`, `mtime=0`, `uid=0`, `gid=0`, sorted POSIX paths, refusing
+    symlinks and non-regular files).
+  - Emits canonical RFC 8785 JCS `targets/<slug>.goal.json` files and unsigned
+    `job-a-manifest.json` conforming to `schema/job-a-manifest.schema.json`.
+  - Holds ZERO signing keys, computes ZERO reviewed preview diffs, and signs NOTHING.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import stat
+import sys
+import tarfile
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+import rfc8785
+import yaml
+
+from .compile import SUPERVISORS, CompileError, HostSpec, compile_host
+from .input_cache import InputCacheError, assert_isolated_input_cache_path
+from .lockfile import LockfileError, load_site_lock
+from .plugins import PluginError, in_tree_tendcf_for_file, load_plugin
+from .sitemodel import Schemas, SiteModel, SiteModelError, validate_site_model
+
+GIT_HASH_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
+TARGET_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+ED25519_KEY_RE = re.compile(r"^ed25519:[0-9a-f]{64}\Z")
+
+
+class ReleaseJobAError(ValueError):
+    """Job A release compilation or deterministic packaging failed closed."""
+
+
+@dataclass(frozen=True)
+class FleetHostEntry:
+    host: str
+    platform: str
+    supervisor: str
+    host_key: str
+    device_trust_relpath: str
+    target_slug: str
+
+
+def _validate_confined_relpath(raw_path: Any, *, label: str) -> str:
+    if not isinstance(raw_path, str) or not raw_path or raw_path.startswith("/") or "\\" in raw_path or "\x00" in raw_path:
+        raise ReleaseJobAError(f"REFUSED: {label} must be a relative POSIX path confined inside site_dir (got {raw_path!r})")
+    parts = raw_path.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ReleaseJobAError(f"REFUSED: {label} contains forbidden path traversal segment ({raw_path!r})")
+    return "/".join(parts)
+
+
+def _read_regular_file_pinned(root_dir: Path, relpath: str, *, max_bytes: int, label: str) -> bytes:
+    """Read a regular non-symlink file strictly under `root_dir` via step-by-step pinned `O_NOFOLLOW` dir-fds (`M2`)."""
+    clean_rel = _validate_confined_relpath(relpath, label=label)
+    parts = clean_rel.split("/")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        cur_fd = os.open(os.fspath(root_dir), dir_flags)
+    except OSError as exc:
+        raise ReleaseJobAError(f"REFUSED: cannot safely open root directory {root_dir} for {label}: {exc}") from exc
+    try:
+        for part in parts[:-1]:
+            nxt = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt
+        file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+        try:
+            st = os.fstat(file_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ReleaseJobAError(f"REFUSED: {label} ({clean_rel}) must be a regular file")
+            if st.st_size > max_bytes:
+                raise ReleaseJobAError(f"REFUSED: {label} ({clean_rel}) exceeds maximum {max_bytes} bytes")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                buf = os.read(file_fd, 65536)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > max_bytes:
+                    raise ReleaseJobAError(f"REFUSED: {label} ({clean_rel}) exceeded {max_bytes} bytes while reading")
+                chunks.append(buf)
+            return b"".join(chunks)
+        finally:
+            os.close(file_fd)
+    except ReleaseJobAError:
+        raise
+    except OSError as exc:
+        raise ReleaseJobAError(f"REFUSED: cannot safely read {label} ({clean_rel}) under {root_dir}: {exc}") from exc
+    finally:
+        os.close(cur_fd)
+
+
+def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=os.fspath(path.parent))
+    try:
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write returning 0 bytes")
+            written += n
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, os.fspath(path))
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def build_deterministic_policy_tar(policy_dir: Path, out_path: Path) -> tuple[int, str]:
+    """Package `policy_dir` into a deterministic ustar tarball (`targets/policy-tree.tar`) via pinned dir-fds (`M2`).
+
+    Walks the entire tree using pinned `O_DIRECTORY | O_NOFOLLOW` file descriptors so a
+    concurrently replaced ancestor directory can never redirect what bytes get packaged.
+    Refuses any symlink, FIFO, socket, or device node inside `policy_dir`. All tar headers
+    use fixed `mtime=0`, `uid=0`, `gid=0`, empty `uname`/`gname`, normalized modes, and
+    lexicographically sorted POSIX paths so two builds of the same tree produce identical bytes.
+    """
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        root_fd = os.open(os.fspath(policy_dir), dir_flags)
+    except OSError as exc:
+        raise ReleaseJobAError(f"REFUSED: cannot safely open policy directory {policy_dir}: {exc}") from exc
+
+    # Collect (posix_rel, is_dir, mode, bytes_or_none) strictly through pinned dir-fds.
+    entries: list[tuple[str, bool, int, bytes | None]] = []
+
+    def _walk_fd(dir_fd: int, rel_prefix: str) -> None:
+        names = sorted(os.listdir(dir_fd))
+        for name in names:
+            if name in (".", "..") or "\x00" in name or "/" in name:
+                raise ReleaseJobAError(f"REFUSED: unsafe filename {name!r} under policy/")
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                raise ReleaseJobAError(f"REFUSED: symlink forbidden inside policy/: {rel}")
+            if stat.S_ISDIR(st.st_mode):
+                entries.append((rel, True, 0o755, None))
+                try:
+                    sub_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    raise ReleaseJobAError(f"REFUSED: cannot safely open policy subdir {rel}: {exc}") from exc
+                try:
+                    _walk_fd(sub_fd, rel)
+                finally:
+                    os.close(sub_fd)
+            elif stat.S_ISREG(st.st_mode):
+                try:
+                    file_fd = os.open(name, file_flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    raise ReleaseJobAError(f"REFUSED: cannot safely open policy file {rel}: {exc}") from exc
+                try:
+                    fst = os.fstat(file_fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        raise ReleaseJobAError(f"REFUSED: {rel} changed to non-regular file during tar")
+                    mode = 0o755 if (fst.st_mode & 0o111) else 0o644
+                    chunks: list[bytes] = []
+                    while True:
+                        chunk = os.read(file_fd, 65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+                finally:
+                    os.close(file_fd)
+                entries.append((rel, False, mode, data))
+            else:
+                raise ReleaseJobAError(f"REFUSED: non-regular entry forbidden inside policy/: {rel}")
+
+    try:
+        _walk_fd(root_fd, "")
+    finally:
+        os.close(root_fd)
+
+    if not any(not is_dir for _, is_dir, _, _ in entries):
+        raise ReleaseJobAError(f"REFUSED: policy directory {policy_dir} contains no regular files")
+
+    entries.sort(key=lambda item: item[0])
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        for rel, is_dir, mode, data in entries:
+            arcname = f"policy/{rel}"
+            info = tarfile.TarInfo(name=arcname)
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            info.mtime = 0
+            info.mode = mode
+            if is_dir:
+                info.type = tarfile.DIRTYPE
+                info.size = 0
+                tf.addfile(info)
+            else:
+                assert data is not None
+                info.type = tarfile.REGTYPE
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+
+    tar_bytes = buf.getvalue()
+    _atomic_write_bytes(out_path, tar_bytes, mode=0o644)
+    return len(tar_bytes), "sha256:" + hashlib.sha256(tar_bytes).hexdigest()
+
+
+def load_fleet_manifest(path: Path) -> tuple[FleetHostEntry, ...]:
+    """Load fleet host specification JSON/YAML (`hosts: [{host, platform, supervisor, host_key, device_trust, target_slug?}]`)."""
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ReleaseJobAError(f"REFUSED: cannot read fleet manifest {path}: {exc}") from exc
+    try:
+        doc = yaml.safe_load(raw.decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise ReleaseJobAError(f"REFUSED: cannot parse fleet manifest {path}: {exc}") from exc
+    if not isinstance(doc, dict) or not isinstance(doc.get("hosts"), list) or not doc["hosts"]:
+        raise ReleaseJobAError("REFUSED: fleet manifest must contain a non-empty 'hosts' list")
+
+    base_dir = path.resolve().parent
+    entries: list[FleetHostEntry] = []
+    seen_hosts: set[str] = set()
+    seen_keys: set[str] = set()
+    seen_slugs: set[str] = set()
+    for idx, item in enumerate(doc["hosts"]):
+        if not isinstance(item, dict):
+            raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}] must be an object")
+        host = item.get("host")
+        platform = item.get("platform")
+        supervisor = item.get("supervisor")
+        host_key = item.get("host_key")
+        trust_raw = item.get("device_trust")
+        slug_raw = item.get("target_slug")
+        if not isinstance(host, str) or not host:
+            raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}].host invalid")
+        if not isinstance(platform, str) or not platform:
+            raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}].platform invalid")
+        if supervisor not in SUPERVISORS:
+            raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}].supervisor {supervisor!r} unsupported")
+        if not isinstance(host_key, str) or not ED25519_KEY_RE.match(host_key):
+            raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}].host_key must match ed25519:<64hex>")
+        trust_rel = _validate_confined_relpath(trust_raw, label=f"fleet.hosts[{idx}].device_trust")
+        slug = slug_raw if isinstance(slug_raw, str) and slug_raw else host
+        if not TARGET_SLUG_RE.match(slug):
+            raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}] invalid target_slug {slug!r}")
+        if host in seen_hosts or host_key in seen_keys or slug in seen_slugs:
+            raise ReleaseJobAError(
+                f"REFUSED: fleet manifest duplicate host/host_key/target_slug ({host!r}, {slug!r})"
+            )
+        seen_hosts.add(host)
+        seen_keys.add(host_key)
+        seen_slugs.add(slug)
+        entries.append(
+            FleetHostEntry(
+                host=host,
+                platform=platform,
+                supervisor=supervisor,
+                host_key=host_key,
+                device_trust_relpath=trust_rel,
+                target_slug=slug,
+            )
+        )
+    entries.sort(key=lambda e: e.target_slug)
+    return tuple(entries)
+
+
+def compile_fleet_job_a(
+    *,
+    site_dir: Path,
+    fleet_manifest_path: Path,
+    site_lock_path: Path,
+    output_dir: Path,
+    site_repo: str,
+    head_commit: str,
+    head_tree: str,
+    job_a_run_id: str,
+    input_cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Run release-mode Job A fleet compilation and emit `targets/*` + canonical `job-a-manifest.json`."""
+    if os.environ.get("TENDCF_DIR"):
+        raise ReleaseJobAError(
+            "REFUSED: Job A release compilation forbids $TENDCF_DIR override (D46 Activation step 7 / F9)"
+        )
+    if not site_repo.startswith("https://"):
+        raise ReleaseJobAError(f"REFUSED: --site-repo must be an https:// URL (got {site_repo!r})")
+    if not GIT_HASH_RE.match(head_commit) or not GIT_HASH_RE.match(head_tree):
+        raise ReleaseJobAError("REFUSED: --head-commit and --head-tree must be 40- or 64-hex git hashes")
+    if not RUN_ID_RE.match(job_a_run_id):
+        raise ReleaseJobAError(f"REFUSED: invalid --job-a-run-id {job_a_run_id!r}")
+
+    tendcf_root = in_tree_tendcf_for_file(__file__)
+    if tendcf_root is None:
+        raise ReleaseJobAError("REFUSED: Job A must run from an in-tree tendcf checkout containing schema/ and policy/")
+    try:
+        schemas = Schemas(tendcf_root / "schema")
+    except SiteModelError as exc:
+        raise ReleaseJobAError(f"REFUSED: cannot load schemas from {tendcf_root / 'schema'}: {exc}") from exc
+
+    try:
+        site_lock_raw = site_lock_path.read_bytes()
+        site_lock = load_site_lock(site_lock_path, schemas=schemas)
+    except (OSError, LockfileError) as exc:
+        raise ReleaseJobAError(f"REFUSED: cannot load canonical site.lock: {exc}") from exc
+    if "tendcf" not in site_lock.inputs:
+        raise ReleaseJobAError("REFUSED: site.lock missing required 'tendcf' pin")
+    site_lock_sha256 = "sha256:" + hashlib.sha256(site_lock_raw).hexdigest()
+    tendcf_pin = site_lock.inputs["tendcf"]
+
+    if input_cache_dir is not None:
+        try:
+            assert_isolated_input_cache_path(input_cache_dir)
+        except InputCacheError as exc:
+            raise ReleaseJobAError(f"REFUSED: invalid --input-cache: {exc}") from exc
+
+    try:
+        yaml_plugin = load_plugin("frontend", "yaml", tendcf_root=tendcf_root)
+        model = SiteModel(
+            services=yaml_plugin.load_document(site_dir / "services.yml"),
+            roles=yaml_plugin.load_document(site_dir / "roles.yml"),
+            launchd_writers=yaml_plugin.load_document(site_dir / "launchd-writers.yml"),
+        )
+    except (PluginError, SiteModelError, OSError) as exc:
+        raise ReleaseJobAError(f"REFUSED: cannot load Site Model from {site_dir}: {exc}") from exc
+
+    problems = validate_site_model(model, schemas)
+    if problems:
+        raise ReleaseJobAError(f"REFUSED: Site Model schema validation failed: {'; '.join(problems[:5])}")
+
+    fleet = load_fleet_manifest(fleet_manifest_path)
+    targets_dir = output_dir / "targets"
+    targets_dir.mkdir(parents=True, exist_ok=True)
+
+    artifacts: dict[str, dict[str, Any]] = {}
+    for entry in fleet:
+        try:
+            trust_bytes = _read_regular_file_pinned(
+                site_dir,
+                entry.device_trust_relpath,
+                max_bytes=1024 * 1024,
+                label=f"device_trust for host {entry.host!r}",
+            )
+            trust_doc = json.loads(trust_bytes.decode("utf-8"))
+        except ReleaseJobAError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise ReleaseJobAError(
+                f"REFUSED: cannot load device_trust for host {entry.host!r} ({entry.device_trust_relpath}): {exc}"
+            ) from exc
+        host_spec = HostSpec(
+            name=entry.host,
+            platform=entry.platform,
+            supervisor=entry.supervisor,
+            key=entry.host_key,
+            device_trust=trust_doc,
+        )
+        try:
+            result = compile_host(
+                model,
+                host_spec,
+                schemas,
+                overrides=None,
+                tendcf_root=tendcf_root,
+                site_lock=site_lock,
+                input_cache=input_cache_dir,
+                nofollow_input_cache=True,
+            )
+            result.assert_releasable()
+        except (CompileError, SiteModelError, LockfileError, InputCacheError, ValueError) as exc:
+            raise ReleaseJobAError(f"REFUSED: Job A compile failed for host {entry.host!r}: {exc}") from exc
+
+        goal_bytes = result.canonical
+        rel_path = f"targets/{entry.target_slug}.goal.json"
+        _atomic_write_bytes(targets_dir / f"{entry.target_slug}.goal.json", goal_bytes, mode=0o644)
+        artifacts[rel_path] = {
+            "length": len(goal_bytes),
+            "sha256": "sha256:" + hashlib.sha256(goal_bytes).hexdigest(),
+        }
+
+    # Package deterministic policy-tree.tar from verified in-tree policy/.
+    policy_len, policy_sha = build_deterministic_policy_tar(
+        tendcf_root / "policy", targets_dir / "policy-tree.tar"
+    )
+    artifacts["targets/policy-tree.tar"] = {
+        "length": policy_len,
+        "sha256": policy_sha,
+    }
+
+    manifest = {
+        "schema_version": 1,
+        "artifact_kind": "job-a-manifest",
+        "site_repo": site_repo,
+        "head_commit": head_commit,
+        "head_tree": head_tree,
+        "job_a_run_id": job_a_run_id,
+        "site_lock_sha256": site_lock_sha256,
+        "tendcf_rev": tendcf_pin.rev,
+        "tendcf_tree": tendcf_pin.tree,
+        "artifacts": artifacts,
+    }
+    manifest_bytes = rfc8785.dumps(manifest)
+    _atomic_write_bytes(output_dir / "job-a-manifest.json", manifest_bytes, mode=0o644)
+    return manifest
+
+
+def cmd_release_compile_fleet(args: argparse.Namespace) -> int:
+    try:
+        manifest = compile_fleet_job_a(
+            site_dir=Path(args.site),
+            fleet_manifest_path=Path(args.fleet),
+            site_lock_path=Path(args.site_lock),
+            output_dir=Path(args.output_dir),
+            site_repo=args.site_repo,
+            head_commit=args.head_commit,
+            head_tree=args.head_tree,
+            job_a_run_id=args.job_a_run_id,
+            input_cache_dir=Path(args.input_cache) if args.input_cache else None,
+        )
+    except ReleaseJobAError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+
+    if args.as_json:
+        sys.stdout.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    else:
+        sys.stdout.write(
+            f"release compile-fleet: OK ({len(manifest['artifacts'])} artifact(s) written to {args.output_dir})\n"
+        )
+    return 0
+
+
+def register_release_subparser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    rel = subparsers.add_parser(
+        "release",
+        help="Job A throwaway release compilation (zero secrets, zero signing)",
+    )
+    rel_sub = rel.add_subparsers(dest="release_cmd", required=True)
+
+    cf = rel_sub.add_parser(
+        "compile-fleet",
+        help="Compile all fleet hosts in strict release mode and emit targets/* + job-a-manifest.json",
+    )
+    cf.add_argument("--site", required=True, help="Site-private directory holding services.yml/roles.yml/etc.")
+    cf.add_argument("--fleet", required=True, help="Fleet manifest YAML/JSON listing hosts to compile")
+    cf.add_argument("--site-lock", dest="site_lock", required=True, help="Canonical site.lock path")
+    cf.add_argument("--output-dir", dest="output_dir", required=True, help="Output directory for targets/ and job-a-manifest.json")
+    cf.add_argument("--site-repo", dest="site_repo", required=True, help="Canonical HTTPS URL of site-private repo")
+    cf.add_argument("--head-commit", dest="head_commit", required=True, help="Git commit hash being compiled")
+    cf.add_argument("--head-tree", dest="head_tree", required=True, help="Git tree hash being compiled")
+    cf.add_argument("--job-a-run-id", dest="job_a_run_id", required=True, help="CI run identifier for Job A")
+    cf.add_argument("--input-cache", dest="input_cache", default=None, help="Offline verified input cache directory")
+    cf.add_argument("--json", action="store_true", dest="as_json", help="Emit job-a-manifest JSON to stdout")
+    cf.set_defaults(func=cmd_release_compile_fleet)
