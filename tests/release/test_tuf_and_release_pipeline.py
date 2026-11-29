@@ -3412,8 +3412,9 @@ class ReleasePipelineTests(unittest.TestCase):
             with self.assertRaisesRegex(_RP.ReleasePipelineError, "wrong casing"):
                 _RP.load_recipe_entrypoints_plugin_free(case_dir)
 
-            # R14 M1: Non-file wildcards in privileged workflow triggers (`branches: ['*']`, `release/*`, `tags: ['v*', '*.*']`,
-            # `cron: '0 */3 * * *'`) MUST NOT bind ordinary `services.yml`, while a real root bracket glob (`host-[0-9]-trust.json`) DOES!
+            # R14 M1 + R15 H1 + R15 M1: Workflow `on:` Git ref (`branches*`/`tags*`) and `cron:` wildcards AND
+            # unrelated output-directory globs (`reports/*.yml`) MUST NOT bind ordinary `services.yml`, while a real
+            # unquoted shell glob (`cat host-[0-9]-trust.json`) AND a prefix glob (`services*`) in privileged code DO!
             wc_a, wc_b = d / "r14-m1-a", d / "r14-m1-b"
             for root in (wc_a, wc_b):
                 (root / ".github" / "workflows").mkdir(parents=True)
@@ -3422,26 +3423,59 @@ class ReleasePipelineTests(unittest.TestCase):
                     "on:\n"
                     "  push:\n"
                     "    branches: ['*', 'release/*']\n"
-                    "    tags: ['v*', '*.*']\n"
+                    "    tags:\n"
+                    "      - 'v*'\n"
+                    "      - '*.*'\n"
                     "  schedule:\n"
                     "    - cron: '0 */3 * * *'\n"
                     "jobs:\n"
                     "  check:\n"
                     "    runs-on: ubuntu-latest\n"
                     "    steps:\n"
-                    "      - run: cat 'host-[0-9]-trust.json'\n",
+                    "      - run: cat host-[0-9]-trust.json\n"
+                    "      - run: cat reports/*.yml\n",
                     encoding="utf-8",
                 )
                 (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
                 (root / "host-1-trust.json").write_text('{"k": 1}\n', encoding="utf-8")
             self.assertIsNone(_RP.classify_site_diff_plugin_free(wc_a, wc_b))
-            # Ordinary service declaration change under wildcard triggers -> NO signer-admission hold!
+            # Ordinary service declaration change under wildcard triggers + `reports/*.yml` -> NO signer-admission hold!
             (wc_b / "services.yml").write_text("schema_version: 1\nservices: []\n# ordinary edit\n", encoding="utf-8")
             self.assertIsNone(_RP.classify_site_diff_plugin_free(wc_a, wc_b))
             (wc_b / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
-            # Positive root bracket-glob target change -> MUST produce workflow-change digest!
+            # Positive real unquoted shell bracket-glob target change -> MUST produce workflow-change digest!
             (wc_b / "host-1-trust.json").write_text('{"k": 2}\n', encoding="utf-8")
             self.assertIsNotNone(_RP.classify_site_diff_plugin_free(wc_a, wc_b))
+
+            # R15 H1: Prefix glob (`services*`) in a privileged helper (both quoted Python & unquoted shell) MUST bind `services.yml`!
+            for label_h1, fname_h1, body_h1 in (
+                ("py", "load.py", 'import glob; files = glob.glob("services*")\n'),
+                ("sh", "load.sh", "cat services*\n"),
+            ):
+                pg_a, pg_b = d / f"r15-h1-{label_h1}-a", d / f"r15-h1-{label_h1}-b"
+                for root in (pg_a, pg_b):
+                    (root / "scripts").mkdir(parents=True)
+                    (root / "scripts" / fname_h1).write_text(body_h1, encoding="utf-8")
+                    (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+                self.assertIsNone(_RP.classify_site_diff_plugin_free(pg_a, pg_b))
+                (pg_b / "services.yml").write_text("schema_version: 1\nservices: []\n# bump\n", encoding="utf-8")
+                self.assertIsNotNone(_RP.classify_site_diff_plugin_free(pg_a, pg_b))
+
+            # R15 H2: Command-bearing JSON string (e.g. `package.json` scripts with bracket glob) MUST bind matched trust file!
+            pj_a, pj_b = d / "r15-h2-a", d / "r15-h2-b"
+            for root in (pj_a, pj_b):
+                root.mkdir(parents=True)
+                (root / "package.json").write_text(
+                    json.dumps({"name": "site-ci", "scripts": {"build": "cat host-[0-9]-trust.json"}}) + "\n",
+                    encoding="utf-8",
+                )
+                (root / "host-1-trust.json").write_text('{"k": 1}\n', encoding="utf-8")
+                (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(pj_a, pj_b))
+            (pj_b / "services.yml").write_text("schema_version: 1\nservices: []\n# unrelated\n", encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(pj_a, pj_b))
+            (pj_b / "host-1-trust.json").write_text('{"k": 2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(pj_a, pj_b))
 
             # R14 M2: Deterministic glob comparison budget exhaustion activates include-all fallback (no wall-clock reliance),
             # while repeated submissions of the same glob pattern across passes are deduplicated!
@@ -3519,7 +3553,9 @@ class ReleasePipelineTests(unittest.TestCase):
                 (root / ".github" / "workflows" / "tendcf-release.yml").write_bytes(canon_wf_bytes)
                 (root / "site.lock").write_text('{"v": 1}\n', encoding="utf-8")
                 (root / "plugins.toml").write_text("schema_version = 1\n", encoding="utf-8")
+                (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
             (rc_b / "site.lock").write_text('{"v": 2}\n', encoding="utf-8")
+            (rc_b / "services.yml").write_text("schema_version: 1\nservices: []\n# bump\n", encoding="utf-8")
             self.assertIsNone(_RP.classify_site_diff_plugin_free(rc_a, rc_b))
             # Custom (non-canonical) `.github/workflows/tendcf-release.yml` reading `site.lock` IS caught (H3)!
             for root in (rc_a, rc_b):

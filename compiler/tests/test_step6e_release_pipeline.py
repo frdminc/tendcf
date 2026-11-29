@@ -2281,32 +2281,44 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
     assert list_calls["n"] == 1
     monkeypatch.setattr(tendcf_cli, "list_dir_fd_names", orig_list_dir)
 
-    swap_other_dir = tmp_path / "swap-other-dir"
-    swap_other_dir.mkdir()
-    (swap_other_dir / "recipe-entrypoints.json").write_bytes(rfc8785.dumps({"acme": "custom.nix"}))
-    swap_calls = {"n": 0}
+    # R15 M2: Real movable symlink swap between opening `--site-lock` parent and opening a differently named
+    # alias (`diff_cand_alias -> movable_cand`) where BOTH inode AND resolved path differ MUST be refused!
+    gen1_dir = tmp_path / "movable-gen1"
+    gen2_dir = tmp_path / "movable-gen2"
+    gen1_dir.mkdir()
+    gen2_dir.mkdir()
+    shutil.copy2(lock_p, gen1_dir / "site.lock")
+    (gen1_dir / "recipe-entrypoints.json").write_bytes(rfc8785.dumps({"acme": "custom.nix"}))
+    (gen2_dir / "recipe-entrypoints.json").write_bytes(rfc8785.dumps({"acme": "recipe.nix"}))
+    movable_cand = tmp_path / "movable-cand"
+    diff_cand_alias = tmp_path / "diff-cand-alias"
+    os.symlink(gen1_dir, movable_cand)
+    os.symlink(movable_cand, diff_cand_alias)
+    retarget_calls = {"n": 0}
 
-    def _swapping_open_dir(path: Path, **kw: object) -> tuple[int, Path]:
-        swap_calls["n"] += 1
-        if swap_calls["n"] == 2:
-            fd_alt, _ = orig_open_dir(swap_other_dir, **kw)
-            return fd_alt, cand_dir.resolve()
+    def _retargeting_open_dir(path: Path, **kw: object) -> tuple[int, Path]:
+        retarget_calls["n"] += 1
+        if retarget_calls["n"] == 2:
+            tmp_sym = tmp_path / "movable-cand.next"
+            os.symlink(gen2_dir, tmp_sym)
+            os.replace(tmp_sym, movable_cand)
         return orig_open_dir(path, **kw)
 
-    monkeypatch.setattr(tendcf_cli, "open_trusted_dir_fd", _swapping_open_dir)
+    monkeypatch.setattr(tendcf_cli, "open_trusted_dir_fd", _retargeting_open_dir)
     capsys.readouterr()
     assert (
         cli_main(
             [
-                "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
+                "eval-nix", str(acme_work / "recipe.nix"), "--recipe-dir", str(acme_work),
                 "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
-                "--site-lock", str(lock_p), "--recipe-entrypoints", str(cand_alias / "recipe-entrypoints.json"),
-                "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+                "--site-lock", str(movable_cand / "site.lock"),
+                "--recipe-entrypoints", str(diff_cand_alias / "recipe-entrypoints.json"),
+                "--ai-attestation", str(v2_other_p), "--expected-run-id", "gha-bp-r10-1",
             ]
         )
         == 1
     )
-    assert "different directory identities" in capsys.readouterr().err
+    assert "changed identity" in capsys.readouterr().err
     monkeypatch.setattr(tendcf_cli, "open_trusted_dir_fd", orig_open_dir)
 
     # R10 M3: Explicitly empty `--input-name ""` or `"tendcf"` is immediately refused (NEVER falls back to unnamed)!

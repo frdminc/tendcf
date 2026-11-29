@@ -1316,21 +1316,21 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                                         f"{ep_file.parent} resolved to the same path with different directory "
                                         "identities (directory moved or replaced during open, M4)"
                                     )
-                                if tuple(p.lower() for p in ep_parent_parts) == tuple(
-                                    p.lower() for p in lock_parent_parts
-                                ):
-                                    try:
-                                        cur_lock_stat = os.stat(lock_file.parent)
-                                    except OSError as exc:
-                                        raise ImportVerdictError(
-                                            f"candidate directory {lock_file.parent} became unavailable during open: "
-                                            f"{exc} (M4)"
-                                        ) from exc
-                                    if not os.path.samestat(cur_lock_stat, cand_stat):
-                                        raise ImportVerdictError(
-                                            f"candidate directory {lock_file.parent} changed identity during open "
-                                            f"while opening case-alias recipe-entrypoints parent {ep_file.parent} (M4)"
-                                        )
+                                # R15 M2: Recheck `lock_file.parent` against its pinned descriptor WHENEVER
+                                # differing identities would accept an external map (catches movable symlinks
+                                # swapped between opens through differently named aliases too)!
+                                try:
+                                    cur_lock_stat = os.stat(lock_file.parent)
+                                except OSError as exc:
+                                    raise ImportVerdictError(
+                                        f"candidate directory {lock_file.parent} became unavailable during open: "
+                                        f"{exc} (M4/R15 M2)"
+                                    ) from exc
+                                if not os.path.samestat(cur_lock_stat, cand_stat):
+                                    raise ImportVerdictError(
+                                        f"candidate directory {lock_file.parent} changed identity while opening "
+                                        f"external recipe-entrypoints parent {ep_file.parent} (M4/R15 M2)"
+                                    )
                                 ep_names = set(
                                     list_dir_fd_names(
                                         ep_parent_fd,
