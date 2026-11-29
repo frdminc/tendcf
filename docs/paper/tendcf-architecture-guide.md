@@ -1429,34 +1429,4 @@ Navarro, Gene Rackow, Craig Stacey, Tisha Stacey, and Joey Hagedorn.
 
 ## Further reading
 
-The technical paper has a full reference list. Load-bearing sources, with
-links where they help:
-
-1. N. Desai, A. Lusk, R. Bradshaw, and R. Evard. *BCFG: A Configuration
-   Management Tool for Heterogeneous Environments.* CLUSTER ’03.
-2. N. Desai, R. Bradshaw, et al. *A Case Study in Configuration Management
-   Tool Deployment.* [LISA ’05](https://www.usenix.org/legacy/events/lisa05/tech/full_papers/desai/desai.pdf).
-3. N. Desai, R. Bradshaw, J. Hagedorn, and C. Lueninghoener. *Directing
-   Change Using Bcfg2.* LISA ’06. (Revision stamping; FSM over releases —
-   used here as a view, not a coordinator.)
-4. N. Desai and C. Lueninghoener. *Configuration Management with Bcfg2.*
-   USENIX Short Topics #19, 2008. (Extra entries; Actions as bundle-scoped
-   guards; `buildfile`.)
-5. M. Burgess and J. A. Bergstra. *[Promise Theory](https://markburgess.org/promises.html).* 2014.
-6. L. Tratt. *[Local Reasoning for Global Properties](https://tratt.net/laurie/blog/2026/local_reasoning_for_global_properties.html).* 2026.
-7. N. F. Liu et al. *Lost in the Middle: How Language Models Use Long
-   Contexts.* TACL 2023.
-8. P. T. J. Kon et al. *IaC-Eval.* NeurIPS 2024.
-9. R. Nekrasov et al. *IaC Generation with LLMs: An Error Taxonomy.*
-   arXiv:2512.14792, 2025.
-10. J. Samuel, N. Mathewson, J. Cappos, and R. Dingledine. *Survivable Key
-    Compromise in Software Update Systems.* CCS 2010. ([The Update
-    Framework](https://theupdateframework.io/).)
-11. [Flux / GitOps Toolkit](https://fluxcd.io/).
-12. [CFEngine documentation](https://docs.cfengine.com), client-server
-    communication and self-bootstrap.
-13. [TUF specification](https://theupdateframework.github.io/specification/latest/),
-    §5 (trusted root out of band).
-14. [Termux RUN_COMMAND](https://github.com/termux/termux-app/wiki/RUN_COMMAND-Intent).
-15. [Kubernetes admission webhooks](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/)
-    (shape of the advisor slot).
+For the short version, read [the introduction](tendcf-introduction.md). The [shared references and links](tendcf-references.md) collect the Bcfg2 papers, research literature and project documentation cited in the guide and academic paper.
