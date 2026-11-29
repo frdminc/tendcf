@@ -846,6 +846,7 @@ def load_out_of_tree_plugin(
     config: Any,  # SitePluginsConfig
     plugin_env: Path,
     site_root: Path | None = None,
+    site_root_fd: int | None = None,
     keyring_site_root: Path | None = None,
     tendcf_root: Path | None = None,
     check_releasable: bool = False,
@@ -939,6 +940,7 @@ def load_out_of_tree_plugin(
             config=config,
             tendcf_root=tendcf_root,
             site_root=site_root,
+            site_root_fd=site_root_fd,
             keyring_site_root=effective_keyring_root,
             check_releasable=check_releasable,
         )
@@ -1094,6 +1096,7 @@ def load_configured_plugin(
     plugin_env: Path | None = None,
     tendcf_root: Path | None = None,
     site_root: Path | None = None,
+    site_root_fd: int | None = None,
     keyring_site_root: Path | None = None,
     check_releasable: bool = False,
     now: datetime | None = None,
@@ -1127,6 +1130,7 @@ def load_configured_plugin(
         plugin_env=plugin_env,
         tendcf_root=tendcf_root,
         site_root=site_root,
+        site_root_fd=site_root_fd,
         keyring_site_root=keyring_site_root,
         check_releasable=check_releasable,
         now=now,

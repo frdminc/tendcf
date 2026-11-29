@@ -223,6 +223,8 @@ def _snapshot_pinned_keyring_root(
 
         kr_snap = snap_root / Path(*parts)
         kr_snap.mkdir(parents=True, mode=0o700, exist_ok=True)
+        seen_folded: dict[str, str] = {}
+        create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         for name in sorted(
             list_dir_fd_names(cur_fd, label="keyring directory", display_dir=cur_display)
         ):
@@ -241,6 +243,13 @@ def _snapshot_pinned_keyring_root(
                 continue
             if Path(name).suffix.lower() not in KEYRING_FILE_EXTS:
                 continue
+            folded = name.casefold()
+            if folded in seen_folded:
+                raise PluginManifestError(
+                    f"case-colliding keyring filenames refused in {cur_display}: "
+                    f"{seen_folded[folded]!r} and {name!r}"
+                )
+            seen_folded[folded] = name
             raw = read_regular_file_from_dir_fd(
                 cur_fd,
                 name,
@@ -249,8 +258,25 @@ def _snapshot_pinned_keyring_root(
                 max_bytes=MAX_KEY_DIGEST_FILE_BYTES,
             )
             dest = kr_snap / name
-            dest.write_bytes(raw)
-            os.chmod(dest, 0o600)
+            try:
+                out_fd = os.open(dest, create_flags, 0o600)
+            except FileExistsError as exc:
+                raise PluginManifestError(
+                    f"keyring filename collision when snapshotting {entry_display}: {name!r}"
+                ) from exc
+            try:
+                fh = os.fdopen(out_fd, "wb")
+            except BaseException:
+                os.close(out_fd)
+                dest.unlink(missing_ok=True)
+                raise
+            try:
+                with fh:
+                    fh.write(raw)
+                    os.fchmod(fh.fileno(), 0o600)
+            except BaseException:
+                dest.unlink(missing_ok=True)
+                raise
     except LockfileError as exc:
         raise PluginManifestError(str(exc)) from exc
     finally:
@@ -602,6 +628,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
                                 root_st.st_ino,
                             ):
                                 plugins_dir_fd = site_root_fd
+                                plugins_site_root = site_root_resolved
                         except OSError:
                             pass
             elif site_root_fd is not None and site_root_resolved is not None:
@@ -682,6 +709,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
                         plugin_env=resolved_plugin_env,
                         tendcf_root=plugin_root,
                         site_root=plugins_site_root,
+                        site_root_fd=plugins_dir_fd,
                         keyring_site_root=effective_trust_site_root,
                         check_releasable=args.check_releasable,
                     )

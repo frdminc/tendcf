@@ -1904,9 +1904,11 @@ def test_r4_h2_pinned_keyring_snapshot_immune_to_directory_replacement(
 
     def _inspect_load_configured(*args: Any, **kwargs: Any) -> Any:
         sr = kwargs.get("site_root")
+        sfd = kwargs.get("site_root_fd")
         kr = kwargs.get("keyring_site_root")
         pe = kwargs.get("plugin_env")
         observed["site_root"] = sr
+        observed["site_root_fd"] = sfd
         observed["keyring_bytes"] = (
             (kr / "plugins" / "keyring" / "anchor.asc").read_bytes() if kr is not None else None
         )
@@ -1934,6 +1936,7 @@ def test_r4_h2_pinned_keyring_snapshot_immune_to_directory_replacement(
     assert swapped["done"] is True
     assert rc == 0
     assert observed["site_root"] == priv.resolve(strict=False)
+    assert isinstance(observed["site_root_fd"], int) and observed["site_root_fd"] >= 0
     assert observed["keyring_bytes"] == b"ORIGINAL-KEYRING-CONTENT"
     assert expected_digest[:16] in (observed["plugin_env"] or "")
     assert rogue_digest[:16] not in (observed["plugin_env"] or "")
@@ -2082,3 +2085,179 @@ def test_r4_l2_snapshot_translates_document_sources_preserving_unrelated_paths(t
         assert model.services.where(sentinel) == f"{unrelated}:99"
     finally:
         os.close(dir_fd)
+
+
+# ---------------------------------------------------------------------------
+# 8. Round 5 frontier review regressions (R5 M1, M2)
+# ---------------------------------------------------------------------------
+
+
+def test_r5_m1_keyring_snapshot_refuses_case_and_exclusive_collisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tendcf.cli as cli_mod
+    from tendcf.plugin_manifest import PluginManifestError
+
+    site_dir = tmp_path / "kr-collision-site"
+    kr_dir = site_dir / "plugins" / "keyring"
+    kr_dir.mkdir(parents=True)
+    (kr_dir / "anchor.asc").write_bytes(b"KEY-ONE")
+    (kr_dir / "other.asc").write_bytes(b"KEY-TWO")
+
+    dir_fd, resolved_dir = open_trusted_dir_fd(site_dir, label="kr-collision site")
+    try:
+        # 1. Control: distinct keyring filenames copy cleanly with 0600 permissions.
+        snap_ok = tmp_path / "snap-ok"
+        snap_ok.mkdir(mode=0o700)
+        cli_mod._snapshot_pinned_keyring_root(
+            dir_fd, "plugins/keyring", display_root=resolved_dir, snap_root=snap_ok
+        )
+        assert (snap_ok / "plugins" / "keyring" / "anchor.asc").read_bytes() == b"KEY-ONE"
+        assert (snap_ok / "plugins" / "keyring" / "other.asc").read_bytes() == b"KEY-TWO"
+
+        # 2. Case-colliding names (as possible from a case-sensitive checkout) MUST be refused
+        #    explicitly rather than silently overwriting the first copied file!
+        snap_case = tmp_path / "snap-case"
+        snap_case.mkdir(mode=0o700)
+        monkeypatch.setattr(
+            cli_mod,
+            "list_dir_fd_names",
+            lambda *_args, **_kwargs: ["Anchor.asc", "anchor.asc"],
+        )
+        orig_lstat = os.lstat
+        orig_read = cli_mod.read_regular_file_from_dir_fd
+
+        def _fake_lstat(name: Any, *args: Any, **kwargs: Any) -> Any:
+            if name == "Anchor.asc" and "dir_fd" in kwargs:
+                return orig_lstat("anchor.asc", *args, **kwargs)
+            return orig_lstat(name, *args, **kwargs)
+
+        def _fake_read(fd: int, leaf: str, **kwargs: Any) -> bytes:
+            if leaf == "Anchor.asc":
+                return b"UPPER-KEY"
+            return orig_read(fd, leaf, **kwargs)
+
+        monkeypatch.setattr(cli_mod.os, "lstat", _fake_lstat)
+        monkeypatch.setattr(cli_mod, "read_regular_file_from_dir_fd", _fake_read)
+        with pytest.raises(PluginManifestError, match="case-colliding keyring filenames"):
+            cli_mod._snapshot_pinned_keyring_root(
+                dir_fd, "plugins/keyring", display_root=resolved_dir, snap_root=snap_case
+            )
+        monkeypatch.undo()
+
+        # 3. Exclusive creation (`O_EXCL`) MUST also catch filesystem-level destination collisions!
+        snap_excl = tmp_path / "snap-excl"
+        (snap_excl / "plugins" / "keyring").mkdir(parents=True, mode=0o700)
+        (snap_excl / "plugins" / "keyring" / "anchor.asc").write_bytes(b"PREEXISTING")
+        with pytest.raises(PluginManifestError, match="keyring filename collision"):
+            cli_mod._snapshot_pinned_keyring_root(
+                dir_fd, "plugins/keyring", display_root=resolved_dir, snap_root=snap_excl
+            )
+    finally:
+        os.close(dir_fd)
+
+
+def test_r5_m2_receipt_verifier_and_isolation_refuse_symlink_replacement_of_site_root(
+    tmp_path: Path,
+) -> None:
+    from tendcf.plugin_env import (
+        PluginEnvError,
+        _site_root_binding_sha256,
+        assert_isolated_plugin_env_path,
+        discover_env_entry_points,
+        stage_plugin_env,
+    )
+    from tendcf.plugin_manifest import SitePluginsConfig
+
+    tendcf = _tendcf_root()
+    cfg = SitePluginsConfig()
+
+    # Two distinct site directories with identical plugins.toml and keyring content.
+    orig_site = tmp_path / "orig-site"
+    rogue_site = tmp_path / "rogue-site"
+    for s in (orig_site, rogue_site):
+        (s / "plugins" / "keyring").mkdir(parents=True)
+        (s / "plugins" / "keyring" / "anchor.asc").write_bytes(b"IDENTICAL-KEYRING")
+
+    orig_env = tmp_path / "env-orig"
+    rogue_env = tmp_path / "env-rogue"
+    stage_plugin_env(orig_env, config=cfg, verified_wheels=[], tendcf_root=tendcf, site_root=orig_site)
+    stage_plugin_env(rogue_env, config=cfg, verified_wheels=[], tendcf_root=tendcf, site_root=rogue_site)
+
+    orig_fd, orig_canonical = open_trusted_dir_fd(orig_site, label="orig site")
+    try:
+        orig_sha = _site_root_binding_sha256(orig_canonical, canonical=True)
+        rogue_sha = _site_root_binding_sha256(rogue_site)
+        assert orig_sha is not None and rogue_sha is not None and orig_sha != rogue_sha
+
+        # Before replacement: orig_env passes, rogue_env is refused on site_root_sha256 mismatch.
+        discover_env_entry_points(
+            orig_env,
+            config=cfg,
+            tendcf_root=tendcf,
+            site_root=orig_canonical,
+            site_root_fd=orig_fd,
+            keyring_site_root=orig_canonical,
+            check_releasable=True,
+        )
+        with pytest.raises(PluginEnvError, match="site_root_sha256 mismatch"):
+            discover_env_entry_points(
+                rogue_env,
+                config=cfg,
+                tendcf_root=tendcf,
+                site_root=orig_canonical,
+                site_root_fd=orig_fd,
+                keyring_site_root=orig_canonical,
+                check_releasable=True,
+            )
+
+        # Snapshot keyring while orig_site is intact, then replace orig_site with a symlink -> rogue_site!
+        import tendcf.cli as cli_mod
+
+        kr_snap = tmp_path / "kr-snap-m2"
+        kr_snap.mkdir(mode=0o700)
+        cli_mod._snapshot_pinned_keyring_root(
+            orig_fd, "plugins/keyring", display_root=orig_canonical, snap_root=kr_snap
+        )
+
+        moved_orig = tmp_path / "moved-orig-m2"
+        orig_site.rename(moved_orig)
+        orig_site.symlink_to(rogue_site)
+
+        # 1. Canonical binding hash stays pinned to the selection-time identity, NOT the symlink target!
+        assert _site_root_binding_sha256(orig_canonical, canonical=True) == orig_sha
+        assert _site_root_binding_sha256(orig_canonical, canonical=False) == rogue_sha
+
+        # 2. Receipt verification with pinned site_root_fd MUST fail closed after symlink replacement
+        #    for BOTH rogue_env (must never accept replacement site's receipt) and orig_env!
+        with pytest.raises(PluginEnvError, match="changed identity|symlink or directory replacement"):
+            discover_env_entry_points(
+                rogue_env,
+                config=cfg,
+                tendcf_root=tendcf,
+                site_root=orig_canonical,
+                site_root_fd=orig_fd,
+                keyring_site_root=kr_snap,
+                check_releasable=True,
+            )
+        with pytest.raises(PluginEnvError, match="changed identity|symlink or directory replacement"):
+            discover_env_entry_points(
+                orig_env,
+                config=cfg,
+                tendcf_root=tendcf,
+                site_root=orig_canonical,
+                site_root_fd=orig_fd,
+                keyring_site_root=kr_snap,
+                check_releasable=True,
+            )
+
+        # 3. Isolation check MUST also fail closed if plugin_env sits inside the moved original checkout!
+        with pytest.raises(PluginEnvError, match="changed identity|overlaps"):
+            assert_isolated_plugin_env_path(
+                moved_orig / "inside-env",
+                tendcf_root=tendcf,
+                site_root=orig_canonical,
+                site_root_fd=orig_fd,
+            )
+    finally:
+        os.close(orig_fd)
