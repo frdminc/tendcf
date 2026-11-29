@@ -138,6 +138,8 @@ class AIReviewAttestation:
     run_id: str
     reviewed_at: str
     signer: str
+    entry_relpath: str | None = None
+    schema_version: int = 1
 
 
 def _validate_git_hash(val: Any, *, label: str) -> str:
@@ -779,22 +781,44 @@ def load_and_verify_first_release_bootstrap(
     )
 
 
+def _validate_entry_relpath(val: Any, *, label: str) -> str | None:
+    if val is None:
+        return None
+    if (
+        not isinstance(val, str)
+        or not val
+        or len(val) > 512
+        or val.startswith("/")
+        or "\\" in val
+        or "\x00" in val
+        or "\n" in val
+        or any(p in ("", ".", "..") for p in val.split("/"))
+    ):
+        raise AttestationError(f"{label}: invalid entry_relpath {val!r}")
+    return val
+
+
 def verify_ai_review_attestation_bytes(
     raw: bytes,
     *,
     trust_root: SiteTrustRoot,
     expected_tree: str | None = None,
     expected_run_id: str | None = None,
+    expected_entry_relpath: str | None = None,
+    enforce_entry_relpath: bool = False,
     schemas: Schemas | None = None,
     max_age_seconds: int = DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS,
     now: datetime.datetime | None = None,
     label: str = "AI review attestation",
 ) -> AIReviewAttestation:
-    """Verify an Ed25519-signed Job B' AI recipe review attestation against `trust_root.attestation_keys`."""
+    """Verify an Ed25519-signed Job B' AI recipe review attestation (schema v1 or v2) against `trust_root.attestation_keys`."""
     _validate_max_age(max_age_seconds)
     doc = _parse_canonical_attestation_bytes(
         raw, schema_name="ai-review-attestation.schema.json", schemas=schemas, label=label
     )
+    sv = doc.get("schema_version")
+    if isinstance(sv, bool) or sv not in (1, 2):
+        raise AttestationError(f"{label}: schema_version must be 1 or 2, got {sv!r}")
     allowed_top = {
         "schema_version",
         "attestation_kind",
@@ -810,12 +834,15 @@ def verify_ai_review_attestation_bytes(
         "sig_alg",
         "signature",
     }
+    if sv == 2:
+        allowed_top.add("entry_relpath")
+        if "entry_relpath" not in doc:
+            raise AttestationError(f"{label}: schema_version 2 requires entry_relpath field")
+    elif "entry_relpath" in doc:
+        raise AttestationError(f"{label}: unexpected top-level fields: entry_relpath")
     extra_top = sorted(set(doc.keys()) - allowed_top)
     if extra_top:
         raise AttestationError(f"{label}: unexpected top-level fields: {', '.join(extra_top)}")
-    sv = doc.get("schema_version")
-    if isinstance(sv, bool) or sv != 1:
-        raise AttestationError(f"{label}: schema_version must be 1, got {sv!r}")
 
     try:
         verified_signer = verify_signed_jcs_object(
@@ -826,6 +853,19 @@ def verify_ai_review_attestation_bytes(
         )
     except Ed25519VerificationError as exc:
         raise AttestationError(str(exc)) from exc
+
+    entry_relpath = _validate_entry_relpath(doc.get("entry_relpath"), label=f"{label} entry_relpath") if sv == 2 else None
+    if enforce_entry_relpath or expected_entry_relpath is not None:
+        exp_ep = _validate_entry_relpath(expected_entry_relpath, label="expected_entry_relpath")
+        if sv == 1:
+            if exp_ep is not None:
+                raise AttestationError(
+                    f"{label}: REFUSED: schema_version 1 AI attestation cannot bind non-default entrypoint {exp_ep!r} (schema_version 2 required)"
+                )
+        elif entry_relpath != exp_ep:
+            raise AttestationError(
+                f"{label}: REFUSED: AI attestation entry_relpath {entry_relpath!r} does not match expected {exp_ep!r}"
+            )
 
     tree = _validate_git_hash(doc.get("tree"), label=f"{label} tree")
     if expected_tree is not None:
@@ -888,6 +928,8 @@ def verify_ai_review_attestation_bytes(
         run_id=run_id,
         reviewed_at=str(reviewed_raw),
         signer=verified_signer,
+        entry_relpath=entry_relpath,
+        schema_version=sv,
     )
 
 
@@ -897,6 +939,8 @@ def load_and_verify_ai_review_attestation(
     trust_root: SiteTrustRoot,
     expected_tree: str | None = None,
     expected_run_id: str | None = None,
+    expected_entry_relpath: str | None = None,
+    enforce_entry_relpath: bool = False,
     schemas: Schemas | None = None,
     max_age_seconds: int = DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS,
     now: datetime.datetime | None = None,
@@ -912,6 +956,8 @@ def load_and_verify_ai_review_attestation(
         trust_root=trust_root,
         expected_tree=expected_tree,
         expected_run_id=expected_run_id,
+        expected_entry_relpath=expected_entry_relpath,
+        enforce_entry_relpath=enforce_entry_relpath,
         schemas=schemas,
         max_age_seconds=max_age_seconds,
         now=now,
@@ -924,12 +970,14 @@ def make_attested_ai_reviewer(
     *,
     trust_root: SiteTrustRoot,
     expected_run_id: str,
+    expected_entry_relpath: str | None = None,
+    enforce_entry_relpath: bool = False,
     schemas: Schemas | None = None,
     max_age_seconds: int = DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS,
     now: datetime.datetime | None = None,
 ) -> Callable[[StaticScanResult], AIReviewRecord]:
     """Build a `live_ai_reviewer` callback backed by a verified Job B' Ed25519 AI attestation."""
-    # Pre-read file once to avoid TOCTOU; full tree/static binding runs against `live_scan`.
+    # Pre-read file once to avoid TOCTOU; full tree/static/entrypoint binding runs against `live_scan`.
     _, raw = _read_canonical_attestation_file(
         attestation_path,
         schema_name="ai-review-attestation.schema.json",
@@ -945,6 +993,8 @@ def make_attested_ai_reviewer(
                 trust_root=trust_root,
                 expected_tree=live_scan.tree,
                 expected_run_id=exp_run,
+                expected_entry_relpath=expected_entry_relpath,
+                enforce_entry_relpath=enforce_entry_relpath,
                 schemas=schemas,
                 max_age_seconds=max_age_seconds,
                 now=now,

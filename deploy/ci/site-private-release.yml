@@ -172,13 +172,21 @@ jobs:
 
           mkdir -p pin-repos
           python3 -I -S -c '
-          import json, os, re, subprocess, sys
+          import json, os, re, subprocess, sys, time
           lock = json.load(open("head/site.lock", encoding="utf-8"))
           base_lock = json.load(open("base/site.lock", encoding="utf-8")) if os.path.isfile("base/site.lock") else {"inputs": {}}
           base_tr = json.load(open("base/site-trust-root.json", encoding="utf-8"))
+          BATCH_MAX_BYTES = 384 * 1024 * 1024
+          BATCH_DEADLINE = time.monotonic() + 240.0
+          used_bytes = 0
           for name, entry in sorted(lock["inputs"].items()):
               if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
                   sys.exit(f"REFUSED: unsafe input name {name!r}")
+              per_cap = (256 if name == "tendcf" else 64) * 1024 * 1024
+              rem_bytes = min(per_cap, BATCH_MAX_BYTES - used_bytes)
+              rem_secs = min(120.0, BATCH_DEADLINE - time.monotonic())
+              if rem_bytes < 1024 or rem_secs <= 1.0:
+                  sys.exit(f"REFUSED: shared mirror batch byte/time budget exhausted before {name!r} (M2)")
               dst = os.path.join("pin-repos", f"{name}.git")
               refs = [entry["ref"]]
               prev_ref = (base_lock.get("inputs", {}).get(name) or {}).get("ref")
@@ -193,15 +201,18 @@ jobs:
                   sys.executable, "-I", "-S", "bootstrap-verifier/tools/release_pipeline.py", "fetch-mirror",
                   "--url", entry["url"], "--output-dir", dst,
                   "--blob-limit", "16777217" if name == "tendcf" else "4194305",
-                  "--max-bytes", str((256 if name == "tendcf" else 64) * 1024 * 1024),
-                  "--timeout-seconds", "120",
+                  "--max-bytes", str(rem_bytes),
+                  "--timeout-seconds", f"{rem_secs:.2f}",
                   "--json",
               ]
               if name == "tendcf":
                   cmd.append("--branch-only")
               for rf in refs:
                   cmd.extend(["--ref", rf])
-              subprocess.run(cmd, check=True)
+              out = subprocess.check_output(cmd, text=True)
+              used_bytes += int(json.loads(out)["bytes"])
+              if used_bytes > BATCH_MAX_BYTES:
+                  sys.exit(f"REFUSED: shared mirror batch byte budget ({BATCH_MAX_BYTES}) exceeded (M2)")
           '
 
           set -- python3 -I -S bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools \
@@ -531,11 +542,14 @@ jobs:
             --repo site-mirror.git --commit "$HEAD_COMMIT" --expected-tree "$EXPECTED_TREE" --output-dir head --json
           mkdir -p reviewer-work/pin-repos raw-reviews
           python3 -I -S -c '
-          import json, os, re, shutil, subprocess, sys
+          import json, os, re, shutil, subprocess, sys, time
           lock = json.load(open("head/site.lock", encoding="utf-8"))
           base_lock = json.load(open("base/site.lock", encoding="utf-8")) if os.path.isfile("base/site.lock") else {"inputs": {}}
           base_tr = json.load(open("base/site-trust-root.json", encoding="utf-8"))
-          # Fetch tendcf mirror (with all protected trust-root branches) solely to authenticate gate-tools via resolve-gate-tools (H3, M3)!
+          BATCH_MAX_BYTES = 384 * 1024 * 1024
+          BATCH_DEADLINE = time.monotonic() + 240.0
+          used_bytes = 0
+          # Fetch tendcf mirror (with all protected trust-root branches) solely to authenticate gate-tools via resolve-gate-tools (H3, M2, M3)!
           t_entry = lock["inputs"]["tendcf"]
           t_refs = [t_entry["ref"]]
           prev_t_ref = (base_lock.get("inputs", {}).get("tendcf") or {}).get("ref")
@@ -544,29 +558,40 @@ jobs:
           for br in base_tr.get("tendcf", {}).get("branches", ()):
               if isinstance(br, str) and br and br not in t_refs:
                   t_refs.append(br)
+          t_rem_secs = min(120.0, BATCH_DEADLINE - time.monotonic())
           t_cmd = [
               sys.executable, "-I", "-S", "bootstrap-verifier/tools/release_pipeline.py", "fetch-mirror",
               "--url", t_entry["url"], "--output-dir", "tendcf-auth.git", "--branch-only",
-              "--blob-limit", "16777217", "--max-bytes", str(256 * 1024 * 1024), "--timeout-seconds", "120", "--json",
+              "--blob-limit", "16777217", "--max-bytes", str(256 * 1024 * 1024),
+              "--timeout-seconds", f"{t_rem_secs:.2f}", "--json",
           ]
           for rf in t_refs:
               t_cmd.extend(["--ref", rf])
-          subprocess.run(t_cmd, check=True)
-          # Fetch ONLY public/foreign input mirrors bounded by 4 MiB+1 and 64 MiB into isolated reviewer-work/ (H2, M1, M2)!
+          t_out = subprocess.check_output(t_cmd, text=True)
+          used_bytes += int(json.loads(t_out)["bytes"])
+          # Fetch ONLY public/foreign input mirrors under shared batch byte & wall-clock caps into isolated reviewer-work/ (H2, M1, M2)!
           for name, entry in sorted(lock["inputs"].items()):
               if name == "tendcf":
                   continue
               if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
                   sys.exit(f"REFUSED: unsafe input name {name!r}")
+              rem_bytes = min(64 * 1024 * 1024, BATCH_MAX_BYTES - used_bytes)
+              rem_secs = min(120.0, BATCH_DEADLINE - time.monotonic())
+              if rem_bytes < 1024 or rem_secs <= 1.0:
+                  sys.exit(f"REFUSED: shared mirror batch byte/time budget exhausted before {name!r} (M2)")
               dst = os.path.join("reviewer-work", "pin-repos", f"{name}.git")
-              subprocess.run(
+              out = subprocess.check_output(
                   [
                       sys.executable, "-I", "-S", "bootstrap-verifier/tools/release_pipeline.py", "fetch-mirror",
                       "--url", entry["url"], "--output-dir", dst, "--rev", entry["rev"],
-                      "--blob-limit", "4194305", "--max-bytes", "67108864", "--timeout-seconds", "120", "--json",
+                      "--blob-limit", "4194305", "--max-bytes", str(rem_bytes),
+                      "--timeout-seconds", f"{rem_secs:.2f}", "--json",
                   ],
-                  check=True,
+                  text=True,
               )
+              used_bytes += int(json.loads(out)["bytes"])
+              if used_bytes > BATCH_MAX_BYTES:
+                  sys.exit(f"REFUSED: shared mirror batch byte budget ({BATCH_MAX_BYTES}) exceeded (M2)")
           shutil.copy2("head/site.lock", "reviewer-work/site.lock")
           if os.path.isfile("head/recipe-entrypoints.json"):
               shutil.copy2("head/recipe-entrypoints.json", "reviewer-work/recipe-entrypoints.json")
@@ -813,13 +838,21 @@ jobs:
 
           mkdir -p pin-repos
           python3 -I -S -c '
-          import json, os, re, subprocess, sys
+          import json, os, re, subprocess, sys, time
           lock = json.load(open("head/site.lock", encoding="utf-8"))
           base_lock = json.load(open("base/site.lock", encoding="utf-8")) if os.path.isfile("base/site.lock") else {"inputs": {}}
           base_tr = json.load(open("base/site-trust-root.json", encoding="utf-8"))
+          BATCH_MAX_BYTES = 384 * 1024 * 1024
+          BATCH_DEADLINE = time.monotonic() + 240.0
+          used_bytes = 0
           for name, entry in sorted(lock["inputs"].items()):
               if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
                   sys.exit(f"REFUSED: unsafe input name {name!r}")
+              per_cap = (256 if name == "tendcf" else 64) * 1024 * 1024
+              rem_bytes = min(per_cap, BATCH_MAX_BYTES - used_bytes)
+              rem_secs = min(120.0, BATCH_DEADLINE - time.monotonic())
+              if rem_bytes < 1024 or rem_secs <= 1.0:
+                  sys.exit(f"REFUSED: shared mirror batch byte/time budget exhausted before {name!r} (M2)")
               dst = os.path.join("pin-repos", f"{name}.git")
               refs = [entry["ref"]]
               prev_ref = (base_lock.get("inputs", {}).get(name) or {}).get("ref")
@@ -833,15 +866,18 @@ jobs:
                   sys.executable, "-I", "-S", "bootstrap-verifier/tools/release_pipeline.py", "fetch-mirror",
                   "--url", entry["url"], "--output-dir", dst,
                   "--blob-limit", "16777217" if name == "tendcf" else "4194305",
-                  "--max-bytes", str((256 if name == "tendcf" else 64) * 1024 * 1024),
-                  "--timeout-seconds", "120",
+                  "--max-bytes", str(rem_bytes),
+                  "--timeout-seconds", f"{rem_secs:.2f}",
                   "--json",
               ]
               if name == "tendcf":
                   cmd.append("--branch-only")
               for rf in refs:
                   cmd.extend(["--ref", rf])
-              subprocess.run(cmd, check=True)
+              out = subprocess.check_output(cmd, text=True)
+              used_bytes += int(json.loads(out)["bytes"])
+              if used_bytes > BATCH_MAX_BYTES:
+                  sys.exit(f"REFUSED: shared mirror batch byte budget ({BATCH_MAX_BYTES}) exceeded (M2)")
           '
           bs_run_id=""
           set -- python3 -I -S bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools \
@@ -947,15 +983,15 @@ jobs:
           sys.exit(subprocess.call(cmd))
           '
 
-      - name: Enforce <=1 MiB artifact budget BEFORE download (M4)
+      - name: Download and bounded-stream-extract <=1 MiB raw recipe reviews (H3, H4, M4)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           CUR_RUN_ID: ${{ github.run_id }}
         run: |
           set -eu
-          gh api "repos/${GH_REPO}/actions/runs/${CUR_RUN_ID}/artifacts" \
-            --jq '[.artifacts[] | {name, size_in_bytes, expired}]' \
+          art_id=$(gh api "repos/${GH_REPO}/actions/runs/${CUR_RUN_ID}/artifacts" \
+            --jq '[.artifacts[] | {id, name, size_in_bytes, expired}]' \
             | python3 -I -S -c '
           import json, sys
           arts = [a for a in json.load(sys.stdin) if a.get("name") == "job-b-prime-raw-reviews" and not a.get("expired")]
@@ -964,13 +1000,20 @@ jobs:
           sz = int(arts[0].get("size_in_bytes", -1))
           if sz < 0 or sz > 1048576:
               sys.exit(f"REFUSED: job-b-prime-raw-reviews artifact size {sz} exceeds 1 MiB budget (M4)")
-          '
-
-      - name: Download bounded raw recipe reviews from separate disposable reviewer VM (H3, H4, M4)
-        uses: actions/download-artifact@v4
-        with:
-          name: job-b-prime-raw-reviews
-          path: raw-reviews
+          aid = int(arts[0]["id"])
+          if aid <= 0:
+              sys.exit("REFUSED: invalid job-b-prime-raw-reviews artifact id")
+          print(aid)
+          ')
+          rm -rf raw-reviews raw-reviews.zip
+          mkdir -p raw-reviews
+          gh api "repos/${GH_REPO}/actions/artifacts/${art_id}/zip" > raw-reviews.zip
+          python3 -I -S gate-tools/tools/release_pipeline.py extract-raw-reviews \
+            --zip raw-reviews.zip \
+            --output raw-reviews/raw-recipe-reviews.json \
+            --max-bytes 1048576 \
+            --json
+          rm -f raw-reviews.zip
 
       - name: Verify extracted raw-reviews shape and sign foreign recipe verdicts on fresh signing VM (H3, H4, H6, M4-M6)
         env:
@@ -1228,13 +1271,21 @@ jobs:
 
           mkdir -p pin-repos
           python3 -I -S -c '
-          import json, os, re, subprocess, sys
+          import json, os, re, subprocess, sys, time
           lock = json.load(open("merged/site.lock", encoding="utf-8"))
           base_lock = json.load(open("base/site.lock", encoding="utf-8")) if os.path.isfile("base/site.lock") else {"inputs": {}}
           base_tr = json.load(open("base/site-trust-root.json", encoding="utf-8"))
+          BATCH_MAX_BYTES = 384 * 1024 * 1024
+          BATCH_DEADLINE = time.monotonic() + 240.0
+          used_bytes = 0
           for name, entry in sorted(lock["inputs"].items()):
               if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
                   sys.exit(f"REFUSED: unsafe input name {name!r}")
+              per_cap = (256 if name == "tendcf" else 64) * 1024 * 1024
+              rem_bytes = min(per_cap, BATCH_MAX_BYTES - used_bytes)
+              rem_secs = min(120.0, BATCH_DEADLINE - time.monotonic())
+              if rem_bytes < 1024 or rem_secs <= 1.0:
+                  sys.exit(f"REFUSED: shared mirror batch byte/time budget exhausted before {name!r} (M2)")
               dst = os.path.join("pin-repos", f"{name}.git")
               refs = [entry["ref"]]
               prev_ref = (base_lock.get("inputs", {}).get(name) or {}).get("ref")
@@ -1248,15 +1299,18 @@ jobs:
                   sys.executable, "-I", "-S", "bootstrap-verifier/tools/release_pipeline.py", "fetch-mirror",
                   "--url", entry["url"], "--output-dir", dst,
                   "--blob-limit", "16777217" if name == "tendcf" else "4194305",
-                  "--max-bytes", str((256 if name == "tendcf" else 64) * 1024 * 1024),
-                  "--timeout-seconds", "120",
+                  "--max-bytes", str(rem_bytes),
+                  "--timeout-seconds", f"{rem_secs:.2f}",
                   "--json",
               ]
               if name == "tendcf":
                   cmd.append("--branch-only")
               for rf in refs:
                   cmd.extend(["--ref", rf])
-              subprocess.run(cmd, check=True)
+              out = subprocess.check_output(cmd, text=True)
+              used_bytes += int(json.loads(out)["bytes"])
+              if used_bytes > BATCH_MAX_BYTES:
+                  sys.exit(f"REFUSED: shared mirror batch byte budget ({BATCH_MAX_BYTES}) exceeded (M2)")
           '
           bs_run_id=""
           set -- python3 -I -S bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools \

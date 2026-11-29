@@ -266,6 +266,8 @@ def build_step6d_verifiers(
     *,
     trust_root: SiteTrustRoot,
     schemas: Schemas | None,
+    expected_entry_relpath: str | None = None,
+    enforce_entry_relpath: bool = False,
 ) -> tuple[Callable[[StaticScanResult], AIReviewRecord] | None, CeremonyOverrideVerifier | None]:
     """Construct verified Step 6d `(live_ai_reviewer, ceremony_verifier)` callbacks from CLI args (`R2 H1`).
 
@@ -319,6 +321,8 @@ def build_step6d_verifiers(
             Path(ai_att).expanduser(),
             trust_root=trust_root,
             expected_run_id=exp_run,
+            expected_entry_relpath=expected_entry_relpath,
+            enforce_entry_relpath=enforce_entry_relpath,
             schemas=schemas,
             max_age_seconds=max_age,
         )

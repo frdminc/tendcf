@@ -471,28 +471,28 @@ class ReleasePipelineTests(unittest.TestCase):
         tree: str,
         *,
         entry_relpath: str | None = None,
+        schema_version: int = 2,
         seed_byte: int = 0x42,
         static_scan_status: str = "pass",
         ai_status: str = "accept",
         run_id: str = "gha-bp-101-1",
         now: datetime.datetime = NOW,
     ) -> dict:
-        raw = _sign_jcs_doc(
-            {
-                "schema_version": 1,
-                "attestation_kind": "job-b-prime-ai-review",
-                "tree": tree,
-                "entry_relpath": entry_relpath,
-                "frontend": "nix",
-                "static_scan_status": static_scan_status,
-                "ai_status": ai_status,
-                "reviewer": "codex-frontier",
-                "summary": "Verified D-b recipe tree.",
-                "run_id": run_id,
-                "reviewed_at": _TUF.format_utc_timestamp(now - datetime.timedelta(minutes=3)),
-            },
-            seed_byte,
-        )
+        doc: dict = {
+            "schema_version": schema_version,
+            "attestation_kind": "job-b-prime-ai-review",
+            "tree": tree,
+            "frontend": "nix",
+            "static_scan_status": static_scan_status,
+            "ai_status": ai_status,
+            "reviewer": "codex-frontier",
+            "summary": "Verified D-b recipe tree.",
+            "run_id": run_id,
+            "reviewed_at": _TUF.format_utc_timestamp(now - datetime.timedelta(minutes=3)),
+        }
+        if schema_version == 2:
+            doc["entry_relpath"] = entry_relpath
+        raw = _sign_jcs_doc(doc, seed_byte)
         return json.loads(raw.decode("utf-8"))
 
     def _write_human_review(
@@ -2272,6 +2272,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     job_b_prime_run_id="gha-bp-r6-1",
                     output_path=raw_out,
                     ai_review_cmd=f"{sys.executable} -I -S {secret_probe_py} --mode accept",
+                    gate_tools_tendcf_rev=rev1,
                     now=NOW,
                 )
             finally:
@@ -2288,6 +2289,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 job_b_prime_run_id="gha-bp-r6-1",
                 output_path=signed_out,
                 attestation_signer=self.att_s,
+                expected_gate_tools_tendcf_rev=rev1,
                 now=NOW,
             )
             self.assertEqual(len(signed_atts), 1)
@@ -2308,6 +2310,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 job_b_prime_run_id="gha-bp-r6-1",
                 output_path=raw_out,
                 ai_review_cmd=f"{sys.executable} -I -S {secret_probe_py} --mode unavailable",
+                gate_tools_tendcf_rev=rev1,
                 now=NOW,
             )
             self.assertEqual(raw_unavail, [])
@@ -2320,6 +2323,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 output_path=signed_out,
                 attestation_signer=None,
                 attestation_key_pem=None,  # M5: deferred key load!
+                expected_gate_tools_tendcf_rev=rev1,
                 now=NOW,
             )
             self.assertEqual(signed_empty, [])
@@ -2608,6 +2612,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 job_b_prime_run_id="gha-bp-old-1",
                 output_path=raw_old,
                 ai_review_cmd=f"{sys.executable} -I -S {rev_py}",
+                gate_tools_tendcf_rev=rev1,
                 now=NOW,
             )
             # Offering prior run's valid raw result to a LATER run -> REFUSED (H4)!
@@ -2619,6 +2624,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     job_b_prime_run_id="gha-bp-new-1",
                     output_path=d / "signed-replay.json",
                     attestation_signer=self.att_s,
+                    expected_gate_tools_tendcf_rev=rev1,
                     now=NOW,
                 )
             # Stale reviewed_at (2 hours old > 1800s) -> REFUSED (H4)!
@@ -2630,6 +2636,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     job_b_prime_run_id="gha-bp-old-1",
                     output_path=d / "signed-stale.json",
                     attestation_signer=self.att_s,
+                    expected_gate_tools_tendcf_rev=rev1,
                     now=NOW + datetime.timedelta(hours=2),
                 )
             # Forged static_scan_status / mismatched entry_relpath -> REFUSED (H4)!
@@ -2645,6 +2652,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     job_b_prime_run_id="gha-bp-old-1",
                     output_path=d / "signed-bad-stat.json",
                     attestation_signer=self.att_s,
+                    expected_gate_tools_tendcf_rev=rev1,
                     now=NOW,
                 )
             tampered_ep = json.loads(raw_old.read_text(encoding="utf-8"))
@@ -2659,6 +2667,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     job_b_prime_run_id="gha-bp-old-1",
                     output_path=d / "signed-bad-ep.json",
                     attestation_signer=self.att_s,
+                    expected_gate_tools_tendcf_rev=rev1,
                     now=NOW,
                 )
 
@@ -2910,6 +2919,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     output_path=d / "raw-huge.json",
                     ai_review_cmd=f"{sys.executable} -I -S {rev_huge}",
                     recipe_entrypoints={"acme": "custom.expr"},
+                    gate_tools_tendcf_rev=rev1,
                     now=NOW,
                 )
             # M5: Default signer freshness window is 3600s (tolerates 45-min batch/queue, rejects 70-min stale)!
@@ -3022,15 +3032,249 @@ class ReleasePipelineTests(unittest.TestCase):
             self.assertEqual(r_br.returncode, 0)
             self.assertEqual(r_br.stdout.strip(), rev1)
 
+    def test_r9_h2_h3_m1_to_m5_regressions(self) -> None:
+        """Direct regression suite for Round 8 findings: H2, H3, M1, M2, M3, M4, M5."""
+        import stat
+        import time
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            tendcf_repo = d / "tendcf-r9"
+            commits = _create_test_tendcf_repo(tendcf_repo)
+            rev1, tree1 = commits["c1"]
+
+            # H2: Coordinated schema_version=2 (with entry_relpath) & legacy v1 (without entry_relpath) handling!
+            acme_r9 = d / "acme-r9"
+            acme_r9.mkdir()
+            _git(acme_r9, "init", "-b", "main")
+            _git(acme_r9, "remote", "add", "origin", ACME_URL)
+            (acme_r9 / "recipe.nix").write_text("{ ok = 1; }\n", encoding="utf-8")
+            (acme_r9 / "custom.expr").write_text("{ ok = 2; }\n", encoding="utf-8")
+            _git(acme_r9, "add", ".")
+            _git(acme_r9, "commit", "-m", "v1+v2")
+            a_rev = _git(acme_r9, "rev-parse", "HEAD")
+            a_tree = _git(acme_r9, "rev-parse", "HEAD^{tree}")
+            lock_r9 = self._lock_doc(
+                rev1, tree1,
+                extra_inputs={"acme": {"type": "git", "url": ACME_URL, "ref": "main", "rev": a_rev, "tree": a_tree}},
+            )
+            lock_r9_p = d / "lock-r9.json"
+            lock_r9_p.write_bytes(_TUF.jcs_bytes(lock_r9))
+
+            # Legacy schema_version=1 (13 keys, no entry_relpath): accepted for default discovery (expected_ep=None)...
+            v1_att = self._signed_ai_verdict(a_tree, schema_version=1, run_id="gha-bp-r9-1", now=NOW)
+            self.assertNotIn("entry_relpath", v1_att)
+            v1_ok = _RP.verify_recipe_verdicts_plugin_free(
+                lock_r9,
+                base_trust_root=self.base_tr_doc,
+                pin_repos={"tendcf": tendcf_repo, "acme": acme_r9},
+                recipe_verdicts_raw=[v1_att],
+                expected_ai_review_run_id="gha-bp-r9-1",
+                now=NOW,
+            )
+            self.assertEqual(len(v1_ok), 1)
+            # ...and REFUSED when a custom entrypoint is required!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "legacy schema_version=1"):
+                _RP.verify_recipe_verdicts_plugin_free(
+                    lock_r9,
+                    base_trust_root=self.base_tr_doc,
+                    pin_repos={"tendcf": tendcf_repo, "acme": acme_r9},
+                    recipe_verdicts_raw=[v1_att],
+                    expected_ai_review_run_id="gha-bp-r9-1",
+                    recipe_entrypoints={"acme": "custom.expr"},
+                    now=NOW,
+                )
+            # Schema v2 signed by sign_foreign_recipe_verdicts_plugin_free emits schema_version=2 + entry_relpath!
+            rev_ok = d / "rev-r9.py"
+            rev_ok.write_text(
+                "import argparse, json\n"
+                "p = argparse.ArgumentParser()\n"
+                "for a in ('--input-name','--repo','--tree','--static-scan-status','--run-id','--output'):\n"
+                "    p.add_argument(a, required=True)\n"
+                "p.add_argument('--entry-relpath', default=None)\n"
+                "args = p.parse_args()\n"
+                "with open(args.output, 'w', encoding='utf-8') as fh:\n"
+                "    json.dump({'frontend': 'nix', 'ai_status': 'accept', 'reviewer': 'live', 'summary': 'ok'}, fh)\n",
+                encoding="utf-8",
+            )
+            raw_r9 = d / "raw-r9.json"
+            _RP.run_keyless_foreign_recipe_reviewers_plugin_free(
+                site_lock_path=lock_r9_p,
+                pin_repos={"tendcf": tendcf_repo, "acme": acme_r9},
+                job_b_prime_run_id="gha-bp-r9-1",
+                output_path=raw_r9,
+                ai_review_cmd=f"{sys.executable} -I -S {rev_ok}",
+                recipe_entrypoints={"acme": "custom.expr"},
+                gate_tools_tendcf_rev=rev1,
+                now=NOW,
+            )
+            signed_r9 = _RP.sign_foreign_recipe_verdicts_plugin_free(
+                site_lock_path=lock_r9_p,
+                pin_repos={"tendcf": tendcf_repo, "acme": acme_r9},
+                raw_reviews_path=raw_r9,
+                job_b_prime_run_id="gha-bp-r9-1",
+                output_path=d / "signed-r9.json",
+                attestation_signer=self.att_s,
+                recipe_entrypoints={"acme": "custom.expr"},
+                expected_gate_tools_tendcf_rev=rev1,
+                now=NOW,
+            )
+            self.assertEqual(signed_r9[0]["schema_version"], 2)
+            self.assertEqual(signed_r9[0]["entry_relpath"], "custom.expr")
+
+            # M1: Omitting gate_tools_tendcf_rev / expected_gate_tools_tendcf_rev is unconditionally REFUSED (Python + CLI)!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "gate-tools-tendcf-rev is required"):
+                _RP.run_keyless_foreign_recipe_reviewers_plugin_free(
+                    site_lock_path=lock_r9_p,
+                    pin_repos={"tendcf": tendcf_repo, "acme": acme_r9},
+                    job_b_prime_run_id="gha-bp-r9-1",
+                    output_path=d / "raw-no-rev.json",
+                    ai_review_cmd=f"{sys.executable} -I -S {rev_ok}",
+                    gate_tools_tendcf_rev=None,
+                    now=NOW,
+                )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "expected-gate-tools-tendcf-rev is required"):
+                _RP.sign_foreign_recipe_verdicts_plugin_free(
+                    site_lock_path=lock_r9_p,
+                    pin_repos={"tendcf": tendcf_repo, "acme": acme_r9},
+                    raw_reviews_path=raw_r9,
+                    job_b_prime_run_id="gha-bp-r9-1",
+                    output_path=d / "signed-no-rev.json",
+                    attestation_signer=self.att_s,
+                    expected_gate_tools_tendcf_rev=None,
+                    now=NOW,
+                )
+            cli_no_rev = subprocess.run(
+                [
+                    sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "run-foreign-reviewers",
+                    "--site-lock", str(lock_r9_p), "--job-b-prime-run-id", "gha-bp-r9-1",
+                    "--output", str(d / "raw-cli-no-rev.json"),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(cli_no_rev.returncode, 0)
+            self.assertIn("--gate-tools-tendcf-rev", cli_no_rev.stderr)
+
+            # H3: Transitive data-file references (script -> a.json -> b.json) AND dotfile `.gitignore` ref are BOTH detected!
+            sa, sb = d / "h3-a", d / "h3-b"
+            for root in (sa, sb):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / "scripts").mkdir()
+                (root / "device-trust").mkdir()
+                (root / ".github" / "workflows" / "ci.yml").write_text("run: cat .gitignore\n", encoding="utf-8")
+                (root / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+                (root / "scripts" / "signer.py").write_text('cfg = open("device-trust/a.json").read()\n', encoding="utf-8")
+                (root / "device-trust" / "a.json").write_text('{"next": "device-trust/b.json"}\n', encoding="utf-8")
+                (root / "device-trust" / "b.json").write_text('{"secret_setting": 1}\n', encoding="utf-8")
+                (root / "device-trust" / "unrelated.json").write_text('{"x": 1}\n', encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            # Unrelated exempt file still does not false-hold:
+            (sb / "device-trust" / "unrelated.json").write_text('{"x": 2}\n', encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            # Editing ONLY transitive target `device-trust/b.json` IS detected (H3)!
+            (sb / "device-trust" / "b.json").write_text('{"secret_setting": 2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            (sb / "device-trust" / "b.json").write_text('{"secret_setting": 1}\n', encoding="utf-8")
+            # Editing ONLY referenced dotfile `.gitignore` IS detected (H3)!
+            (sb / ".gitignore").write_text("*.tmp\n*.log\n", encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+
+            # M3: `fetch_git_mirror_bounded` NEVER deletes or overwrites a pre-existing `output_dir`!
+            pre_existing = d / "existing-dir"
+            pre_existing.mkdir()
+            sentinel = pre_existing / "keep.txt"
+            sentinel.write_text("DO-NOT-DELETE\n", encoding="utf-8")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "already exists"):
+                _RP.fetch_git_mirror_bounded(
+                    url=f"file://{tendcf_repo}",
+                    output_dir=pre_existing,
+                    refs=["master"],
+                    allow_file_url=True,
+                )
+            self.assertTrue(sentinel.is_file())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO-NOT-DELETE\n")
+
+            # M4: `extract_raw_reviews_zip_bounded` accepts valid <=1 MiB zip and refuses zip bomb, extra files, wrong name, symlink!
+            ok_zip = d / "ok-reviews.zip"
+            with zipfile.ZipFile(ok_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("raw-recipe-reviews.json", b"[]")
+            out_ok = d / "extracted" / "raw-recipe-reviews.json"
+            ex_res = _RP.extract_raw_reviews_zip_bounded(ok_zip, out_ok)
+            self.assertEqual(ex_res["bytes"], 2)
+            self.assertEqual(out_ok.read_bytes(), b"[]")
+
+            bomb_zip = d / "bomb.zip"
+            with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("raw-recipe-reviews.json", b"\x00" * (2 * 1024 * 1024))  # 2 MiB zeros -> tiny compressed zip!
+            self.assertLess(bomb_zip.stat().st_size, 16384)
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "exceeds|zip bomb"):
+                _RP.extract_raw_reviews_zip_bounded(bomb_zip, d / "bomb-out.json")
+
+            multi_zip = d / "multi.zip"
+            with zipfile.ZipFile(multi_zip, "w") as zf:
+                zf.writestr("raw-recipe-reviews.json", b"[]")
+                zf.writestr("extra.txt", b"hi")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "exactly 1 entry"):
+                _RP.extract_raw_reviews_zip_bounded(multi_zip, d / "multi-out.json")
+
+            wrong_zip = d / "wrong.zip"
+            with zipfile.ZipFile(wrong_zip, "w") as zf:
+                zf.writestr("other.json", b"[]")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "raw-recipe-reviews.json"):
+                _RP.extract_raw_reviews_zip_bounded(wrong_zip, d / "wrong-out.json")
+
+            sym_zip = d / "sym.zip"
+            with zipfile.ZipFile(sym_zip, "w") as zf:
+                zi = zipfile.ZipInfo("raw-recipe-reviews.json")
+                zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(zi, b"/etc/passwd")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "forbidden mode"):
+                _RP.extract_raw_reviews_zip_bounded(sym_zip, d / "sym-out.json")
+
+            # M5: `_kill_process_group_and_reap` terminates BOTH parent AND forked child processes!
+            child_pid_file = d / "child.pid"
+            spawner = (
+                "import os, sys, time\n"
+                "pid = os.fork()\n"
+                "if pid == 0:\n"
+                "    time.sleep(60)\n"
+                "else:\n"
+                f"    open({str(child_pid_file)!r}, 'w').write(str(pid))\n"
+                "    time.sleep(60)\n"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", spawner],
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            deadline = time.monotonic() + 5.0
+            while not child_pid_file.exists() or not child_pid_file.read_text(encoding="utf-8").strip():
+                if time.monotonic() > deadline:
+                    _RP._kill_process_group_and_reap(proc)
+                    self.fail("spawner did not write child pid")
+                time.sleep(0.02)
+            child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            _RP._kill_process_group_and_reap(proc)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")
         rel_text = (REPO / "deploy" / "ci" / "site-private-release.yml").read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch:", job_a_text)
         self.assertNotIn("pull_request:", job_a_text)
         self.assertNotIn("secrets.", job_a_text)
+        self.assertIn("BATCH_MAX_BYTES", job_a_text)
+        self.assertIn("BATCH_DEADLINE", job_a_text)
         self.assertIn("pull_request_target:", rel_text)
         self.assertIn("resolve-gate-tools", rel_text)
         self.assertIn("refresh-timestamp", rel_text)
+        self.assertIn("BATCH_MAX_BYTES", rel_text)
+        self.assertIn("BATCH_DEADLINE", rel_text)
+        self.assertIn("extract-raw-reviews", rel_text)
+        self.assertNotIn("actions/download-artifact", rel_text)
         self.assertNotIn("\n  pull_request:", rel_text)
 
 

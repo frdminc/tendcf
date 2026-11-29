@@ -1119,16 +1119,36 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                 )
             entry_rel = resolved_file.relative_to(resolved_dir).as_posix()
 
-            # H6/H7: Drive recipe entrypoint & locked-tree binding from the SAME committed `site.lock` + `recipe-entrypoints.json` contract as release gates!
+            # Resolve protected-base / policy trust root FIRST so `--base-trust-root` vs `--site` diagnostics are never masked (H1)!
+            schemas = Schemas(tendcf_root / "schema") if (tendcf_root / "schema").is_dir() else None
+            trust_root = resolve_release_or_policy_trust_root(args, schemas=schemas)
+            effective_without_ai = resolve_effective_without_ai(
+                site_policy=trust_root.without_ai, cli_override=args.without_ai
+            )
+
+            # H1/H6/H7: Candidate lock & entrypoint binding via independent `--site-lock` / `--recipe-entrypoints`
+            # (or `--site` fallback in non-strict mode), compatible with `--base-trust-root` + `--strict-release`!
             site_arg = getattr(args, "site", None)
+            site_lock_arg = getattr(args, "site_lock", None)
+            ep_file_arg = getattr(args, "recipe_entrypoints", None)
             input_name_arg = getattr(args, "input_name", None)
             ep_map: dict[str, str] = {}
             foreign_lock_inputs: dict[str, dict] | None = None
-            if input_name_arg and not site_arg:
-                raise ImportVerdictError("--input-name requires --site containing site.lock")
-            if site_arg:
-                site_dir_p = Path(site_arg).expanduser()
-                lock_file = site_dir_p / "site.lock"
+
+            lock_file: Path | None = (
+                Path(site_lock_arg).expanduser()
+                if site_lock_arg is not None
+                else (Path(site_arg).expanduser() / "site.lock" if site_arg else None)
+            )
+            ep_file: Path | None = (
+                Path(ep_file_arg).expanduser()
+                if ep_file_arg is not None
+                else (Path(site_arg).expanduser() / "recipe-entrypoints.json" if site_arg else None)
+            )
+
+            if input_name_arg and lock_file is None:
+                raise ImportVerdictError("--input-name requires --site-lock FILE (or --site containing site.lock)")
+            if lock_file is not None:
                 if lock_file.exists() or lock_file.is_symlink():
                     st_lk = os.lstat(lock_file)
                     if stat.S_ISLNK(st_lk.st_mode) or not stat.S_ISREG(st_lk.st_mode):
@@ -1137,9 +1157,9 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                     foreign_lock_inputs = {
                         k: v for k, v in (lock_doc.get("inputs") or {}).items() if k != "tendcf" and isinstance(v, dict)
                     }
-                elif input_name_arg or bool(args.strict_release):
-                    raise ImportVerdictError(f"site.lock required in --site ({site_dir_p}) for strict/named recipe binding")
-                ep_file = site_dir_p / "recipe-entrypoints.json"
+                elif site_lock_arg is not None or input_name_arg or bool(args.strict_release):
+                    raise ImportVerdictError(f"site.lock not found at {lock_file}")
+            if ep_file is not None:
                 if ep_file.exists() or ep_file.is_symlink():
                     st_ep = os.lstat(ep_file)
                     if stat.S_ISLNK(st_ep.st_mode) or not stat.S_ISREG(st_ep.st_mode):
@@ -1159,38 +1179,46 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                             raise ImportVerdictError(
                                 f"recipe-entrypoints.json declares unknown foreign input name(s) not in site.lock: {unknown}"
                             )
-                if input_name_arg:
-                    assert foreign_lock_inputs is not None
-                    if input_name_arg not in foreign_lock_inputs:
-                        raise ImportVerdictError(
-                            f"unknown foreign input {input_name_arg!r} not declared in site.lock (H6)"
-                        )
-                    expected_ep = ep_map.get(input_name_arg)
-                    if expected_ep is not None and entry_rel != expected_ep:
-                        raise ImportVerdictError(
-                            f"recipe entrypoint {entry_rel!r} does not match committed recipe-entrypoints.json "
-                            f"for input {input_name_arg!r} ({expected_ep!r})"
-                        )
-                    if expected_ep is None and not entry_rel.lower().endswith(".nix"):
-                        raise ImportVerdictError(
-                            f"non-.nix recipe entrypoint {entry_rel!r} for input {input_name_arg!r} must be "
-                            "registered in committed recipe-entrypoints.json"
-                        )
-            elif bool(args.strict_release) and not entry_rel.lower().endswith(".nix"):
-                raise ImportVerdictError(
-                    f"strict-release non-.nix recipe entrypoint {entry_rel!r} requires --site with "
-                    "committed site.lock and recipe-entrypoints.json"
-                )
+                elif ep_file_arg is not None:
+                    raise ImportVerdictError(f"recipe-entrypoints.json not found at {ep_file}")
 
-            schemas = Schemas(tendcf_root / "schema") if (tendcf_root / "schema").is_dir() else None
-            trust_root = resolve_release_or_policy_trust_root(args, schemas=schemas)
-            effective_without_ai = resolve_effective_without_ai(
-                site_policy=trust_root.without_ai, cli_override=args.without_ai
-            )
+            expected_att_entry: str | None = None
+            enforce_att_entry = False
+            if input_name_arg:
+                assert foreign_lock_inputs is not None
+                if input_name_arg not in foreign_lock_inputs:
+                    raise ImportVerdictError(
+                        f"unknown foreign input {input_name_arg!r} not declared in site.lock (H6)"
+                    )
+                expected_ep = ep_map.get(input_name_arg)
+                if expected_ep is not None and entry_rel != expected_ep:
+                    raise ImportVerdictError(
+                        f"recipe entrypoint {entry_rel!r} does not match committed recipe-entrypoints.json "
+                        f"for input {input_name_arg!r} ({expected_ep!r})"
+                    )
+                if expected_ep is None and not entry_rel.lower().endswith(".nix"):
+                    raise ImportVerdictError(
+                        f"non-.nix recipe entrypoint {entry_rel!r} for input {input_name_arg!r} must be "
+                        "registered in committed recipe-entrypoints.json"
+                    )
+                expected_att_entry = expected_ep
+                enforce_att_entry = True
+            elif bool(args.strict_release) and not entry_rel.lower().endswith(".nix"):
+                if foreign_lock_inputs is None:
+                    raise ImportVerdictError(
+                        f"strict-release non-.nix recipe entrypoint {entry_rel!r} requires --site-lock "
+                        "and --recipe-entrypoints"
+                    )
+                expected_att_entry = entry_rel
+                enforce_att_entry = True
 
             store = load_import_verdicts(Path(args.verdicts).expanduser(), schemas=schemas)
             live_ai, ceremony_verifier = build_step6d_verifiers(
-                args, trust_root=trust_root, schemas=schemas
+                args,
+                trust_root=trust_root,
+                schemas=schemas,
+                expected_entry_relpath=expected_att_entry,
+                enforce_entry_relpath=enforce_att_entry,
             )
             nix_plugin = load_plugin("frontend", "nix", tendcf_root=tendcf_root)
 
@@ -1561,11 +1589,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="enforce Job B' strict verdict mode (pins in-tree checkout, refuses $TENDCF_DIR, refuses advisory stored AI verdicts)",
     )
     e.add_argument("--trust-root", dest="trust_root", help="site-trust-root.json supplying external_import.without_ai floor")
-    e.add_argument("--site", help="site-private directory holding optional site-trust-root.json and recipe-entrypoints.json")
+    e.add_argument("--site", help="site-private directory holding optional site-trust-root.json (non-strict mode)")
+    e.add_argument(
+        "--site-lock",
+        dest="site_lock",
+        help="candidate site.lock binding locked foreign tree hashes (usable alongside --base-trust-root in --strict-release)",
+    )
+    e.add_argument(
+        "--recipe-entrypoints",
+        dest="recipe_entrypoints",
+        help="committed recipe-entrypoints.json mapping foreign input names to explicit entrypoints (usable alongside --base-trust-root)",
+    )
     e.add_argument(
         "--input-name",
         dest="input_name",
-        help="foreign input name in site.lock whose committed recipe-entrypoints.json mapping must match FILE",
+        help="foreign input name in site.lock whose locked tree and committed recipe-entrypoints.json mapping must match FILE",
     )
     e.add_argument(
         "--default-trust-root",

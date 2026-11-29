@@ -37,6 +37,7 @@ import errno
 import hashlib
 import hmac
 import importlib.util
+import io
 import json
 import os
 import posixpath
@@ -45,12 +46,14 @@ import secrets
 import selectors
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+import zipfile
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -272,6 +275,40 @@ def _dir_tree_bytes(root: Path) -> int:
     return total
 
 
+def _kill_process_group_and_reap(proc: subprocess.Popen[bytes], *, wait_seconds: float = 5.0) -> None:
+    """Terminate the ENTIRE process group (`start_new_session=True`) and verify all descendants exit (`M5`)."""
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=wait_seconds)
+    except Exception:
+        pass
+    # Poll until the entire process group is gone (every child/grandchild exited) before returning!
+    reap_deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < reap_deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            return
+        except OSError:
+            return
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        time.sleep(0.05)
+
+
 def fetch_git_mirror_bounded(
     *,
     url: str,
@@ -285,13 +322,15 @@ def fetch_git_mirror_bounded(
     auth_token_env: str | None = None,
     allow_file_url: bool = False,
 ) -> dict[str, Any]:
-    """Bounded, deadline-enforced bare Git mirror fetcher with canonical origin URL and ephemeral auth (`H1`, `H2`, `M1`-`M3`).
+    """Bounded, deadline-enforced bare Git mirror fetcher with private exclusive staging, full-process-group supervision, canonical origin URL, and ephemeral auth (`H1`, `H2`, `M1`-`M3`, `M5`).
 
+    - Claims an exclusive sibling private staging dir (`.fetch-mirror-<hex>`) via `0700` mkdir so
+      concurrent callers NEVER share or delete each other's mirror (`M3`).
     - Sets `remote.origin.url` strictly to the canonical URL (NEVER embedding credentials in `.git/config`!).
-    - Passes optional bearer/basic auth strictly via ephemeral `-c http.<origin>.extraheader=...`
-      from `auth_token_env` ONLY during `git fetch`.
-    - Monitors live on-disk byte usage AND elapsed wall-clock time WHILE `git fetch` is running,
-      killing `git` and wiping `output_dir` immediately if either limit is exceeded!
+    - Spawns `git fetch` in its own session/process group (`start_new_session=True`), monitors live
+      on-disk byte usage AND wall-clock deadline WHILE running, and kills + waits on the ENTIRE
+      process group before deleting ONLY our own staging dir (`M1`, `M5`).
+    - Publishes the completed mirror to `output_dir` non-replacingly (`M3`).
     """
     if not isinstance(url, str) or not url.strip():
         raise ReleasePipelineError("REFUSED: fetch-mirror requires non-empty URL")
@@ -311,7 +350,7 @@ def fetch_git_mirror_bounded(
 
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     if output_dir.exists() or output_dir.is_symlink():
-        raise ReleasePipelineError(f"REFUSED: fetch-mirror output_dir already exists: {output_dir}")
+        raise ReleasePipelineError(f"REFUSED: fetch-mirror output_dir already exists: {output_dir} (M3)")
 
     # Build ephemeral HTTP extraheader ONLY in process memory for `git fetch` (never written to .git/config!).
     auth_args: list[str] = []
@@ -333,11 +372,15 @@ def fetch_git_mirror_bounded(
     fetch_env["GIT_CONFIG_NOSYSTEM"] = "1"
     deadline = time.monotonic() + timeout_seconds
 
+    # M3: Exclusively claim a private sibling staging directory; cleanup ONLY ever deletes `stage_dir`!
+    stage_dir = output_dir.parent / f".fetch-mirror-{secrets.token_hex(12)}"
+    os.mkdir(os.fspath(stage_dir), 0o700)
+
     def _run_monitored_fetch(fetch_args: list[str]) -> tuple[int, str]:
         argv = [
             "git",
             "-C",
-            os.fspath(output_dir),
+            os.fspath(stage_dir),
             "-c",
             "fetch.fsckObjects=true",
             "-c",
@@ -348,7 +391,11 @@ def fetch_git_mirror_bounded(
             *fetch_args,
         ]
         with subprocess.Popen(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=fetch_env
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=fetch_env,
+            start_new_session=True,
         ) as proc:
             assert proc.stdout is not None and proc.stderr is not None
             out_fd = proc.stdout.fileno()
@@ -362,16 +409,16 @@ def fetch_git_mirror_bounded(
                     sel.register(err_fd, selectors.EVENT_READ, data="err")
                     while True:
                         if time.monotonic() >= deadline:
-                            _kill_and_reap(proc)
+                            _kill_process_group_and_reap(proc)
                             raise ReleasePipelineError(
-                                f"REFUSED: fetch-mirror wall-clock deadline ({timeout_seconds}s) exceeded for {url!r} (M1)"
+                                f"REFUSED: fetch-mirror wall-clock deadline ({timeout_seconds}s) exceeded for {url!r} (M1/M5)"
                             )
-                        cur_bytes = _dir_tree_bytes(output_dir)
+                        cur_bytes = _dir_tree_bytes(stage_dir)
                         if cur_bytes > max_bytes:
-                            _kill_and_reap(proc)
+                            _kill_process_group_and_reap(proc)
                             raise ReleasePipelineError(
                                 f"REFUSED: fetch-mirror disk usage ({cur_bytes} bytes) exceeded {max_bytes} byte cap "
-                                f"in progress for {url!r} (M1)"
+                                f"in progress for {url!r} (M1/M5)"
                             )
                         if sel.get_map():
                             for key, _ in sel.select(timeout=0.25):
@@ -395,12 +442,12 @@ def fetch_git_mirror_bounded(
                             time.sleep(0.05)
                 rc = proc.wait(timeout=max(0.5, deadline - time.monotonic()))
             except ReleasePipelineError:
-                _kill_and_reap(proc)
+                _kill_process_group_and_reap(proc)
                 raise
             except Exception as exc:  # noqa: BLE001
-                _kill_and_reap(proc)
+                _kill_process_group_and_reap(proc)
                 raise ReleasePipelineError(f"REFUSED: fetch-mirror failed for {url!r}: {exc}") from exc
-        final_bytes = _dir_tree_bytes(output_dir)
+        final_bytes = _dir_tree_bytes(stage_dir)
         if final_bytes > max_bytes:
             raise ReleasePipelineError(
                 f"REFUSED: fetch-mirror final disk usage ({final_bytes} bytes) exceeded {max_bytes} byte cap (M1)"
@@ -408,8 +455,8 @@ def fetch_git_mirror_bounded(
         return rc, err_buf.decode("utf-8", errors="replace").strip()
 
     try:
-        subprocess.run(["git", "init", "--bare", os.fspath(output_dir)], check=True, capture_output=True, env=fetch_env, timeout=15)
-        subprocess.run(["git", "-C", os.fspath(output_dir), "remote", "add", "origin", url], check=True, capture_output=True, env=fetch_env, timeout=15)
+        subprocess.run(["git", "init", "--bare", os.fspath(stage_dir)], check=True, capture_output=True, env=fetch_env, timeout=15)
+        subprocess.run(["git", "-C", os.fspath(stage_dir), "remote", "add", "origin", url], check=True, capture_output=True, env=fetch_env, timeout=15)
 
         fetched_specs: list[str] = []
         if rev is not None and not refs:
@@ -447,8 +494,7 @@ def fetch_git_mirror_bounded(
                         f"REFUSED: fetch-mirror failed for {url!r} ref {rf!r}: {last_err[:300]}"
                     )
             if rev is not None:
-                # Ensure explicit commit is present (e.g. site mirror PR head commit not on master).
-                r_chk = _run_git(output_dir, ["rev-parse", "--verify", f"{rev}^{{commit}}"], label="fetch-mirror check rev")
+                r_chk = _run_git(stage_dir, ["rev-parse", "--verify", f"{rev}^{{commit}}"], label="fetch-mirror check rev")
                 if r_chk.returncode != 0:
                     rc, err = _run_monitored_fetch(
                         ["fetch", "--depth=1", "--no-tags", f"--filter=blob:limit={blob_filter_limit}", "origin", rev]
@@ -458,10 +504,21 @@ def fetch_git_mirror_bounded(
                             f"REFUSED: fetch-mirror failed fetching commit {rev} from {url!r}: {err[:300]}"
                         )
                     fetched_specs.append(rev)
-        total_bytes = _dir_tree_bytes(output_dir)
+        total_bytes = _dir_tree_bytes(stage_dir)
+        os.chmod(os.fspath(stage_dir), 0o755)
+        # M3: Non-replacing publication — bare Git repos are always non-empty, so os.rename raises
+        # ENOTEMPTY/EEXIST/ENOTDIR if a concurrent caller already published `output_dir`, never overwriting it!
+        if output_dir.exists() or output_dir.is_symlink():
+            raise ReleasePipelineError(f"REFUSED: fetch-mirror destination appeared concurrently: {output_dir} (M3)")
+        try:
+            os.rename(os.fspath(stage_dir), os.fspath(output_dir))
+        except OSError as exc:
+            raise ReleasePipelineError(
+                f"REFUSED: fetch-mirror could not publish non-replacingly to {output_dir}: {exc} (M3)"
+            ) from exc
         return {"ok": True, "url": url, "output_dir": os.fspath(output_dir), "fetched": fetched_specs, "bytes": total_bytes}
     except BaseException:
-        shutil.rmtree(output_dir, ignore_errors=True)
+        shutil.rmtree(stage_dir, ignore_errors=True)
         raise
 
 
@@ -935,10 +992,12 @@ def _is_ordinary_nonexec_site_data(rel_path: str, is_exec: bool) -> bool:
 
 
 def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str], set[str]]:
-    """Scan EVERY non-exempt privileged file in `site_root` for referenced exempt files or data dirs (H5, H6).
+    """Transitively scan privileged files and every referenced exempt file/dir in `site_root` (H3, H5, H6).
 
     Returns `(exact_paths, dir_prefixes)` to force-include in `_snapshot_sensitive_site_files`.
-    Covers both `.github/**` workflows/actions AND helper scripts/configs anywhere outside `.github/`!
+    Uses pinned `O_NOFOLLOW` dir-fds, preserves leading dotfiles like `.gitignore`, and iterates to a
+    fixed point so transitive data-file references (e.g. `script.py -> device-trust/a.json -> device-trust/b.json`)
+    are all bound in the sensitive-file snapshot.
     """
     exact_refs: set[str] = set()
     dir_refs: set[str] = set()
@@ -949,7 +1008,10 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
     except OSError:
         return exact_refs, dir_refs
     try:
-        def _scan_dir(cur_fd: int, prefix: str) -> None:
+        # Phase 1: Enumerate all regular bounded files via pinned O_NOFOLLOW dir-fds.
+        all_files: dict[str, bool] = {}  # rel_path -> is_exec
+
+        def _collect_dir(cur_fd: int, prefix: str) -> None:
             for name in sorted(os.listdir(cur_fd)):
                 if prefix == "" and name == ".git":
                     continue
@@ -958,38 +1020,81 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                 if stat.S_ISDIR(st.st_mode):
                     sub_fd = os.open(name, dir_flags, dir_fd=cur_fd)
                     try:
-                        _scan_dir(sub_fd, rel)
+                        _collect_dir(sub_fd, rel)
                     finally:
                         os.close(sub_fd)
                 elif stat.S_ISREG(st.st_mode) and st.st_size <= MAX_FILE_BYTES:
                     is_exec = bool(st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
-                    if rel in _UNTRUSTED_JOB_A_WORKFLOW_PATHS or _is_ordinary_nonexec_site_data(rel, is_exec):
-                        continue
-                    ffd = os.open(name, file_flags, dir_fd=cur_fd)
-                    try:
-                        chunks: list[bytes] = []
-                        total = 0
-                        while True:
-                            c = os.read(ffd, 65536)
-                            if not c:
-                                break
-                            total += len(c)
-                            if total > MAX_FILE_BYTES:
-                                break
-                            chunks.append(c)
-                        text = b"".join(chunks).decode("utf-8", errors="ignore")
-                        for m in _PRIV_EXACT_REF_RE.finditer(text):
-                            cand = posixpath.normpath(m.group(1).strip("./"))
-                            if cand and not cand.startswith(".."):
-                                exact_refs.add(cand)
-                        for m in _PRIV_DIR_REF_RE.finditer(text):
-                            dname = m.group(1).strip("/")
-                            if dname:
-                                dir_refs.add(dname + "/")
-                    finally:
-                        os.close(ffd)
+                    all_files[rel] = is_exec
 
-        _scan_dir(root_fd, "")
+        _collect_dir(root_fd, "")
+
+        def _read_rel_pinned(rel_path: str) -> str:
+            parts = rel_path.split("/")
+            cur_fd = root_fd
+            opened_dirs: list[int] = []
+            try:
+                for comp in parts[:-1]:
+                    nxt = os.open(comp, dir_flags, dir_fd=cur_fd)
+                    opened_dirs.append(nxt)
+                    cur_fd = nxt
+                ffd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+                try:
+                    chunks: list[bytes] = []
+                    total = 0
+                    while True:
+                        c = os.read(ffd, 65536)
+                        if not c:
+                            break
+                        total += len(c)
+                        if total > MAX_FILE_BYTES:
+                            break
+                        chunks.append(c)
+                    return b"".join(chunks).decode("utf-8", errors="ignore")
+                finally:
+                    os.close(ffd)
+            except OSError:
+                return ""
+            finally:
+                for dfd in reversed(opened_dirs):
+                    os.close(dfd)
+
+        # Phase 2: Fixed-point transitive worklist seeded with every non-exempt privileged file.
+        queue: list[str] = []
+        queued: set[str] = set()
+        for rel, is_exec in sorted(all_files.items()):
+            if rel in _UNTRUSTED_JOB_A_WORKFLOW_PATHS or _is_ordinary_nonexec_site_data(rel, is_exec):
+                continue
+            queued.add(rel)
+            queue.append(rel)
+
+        idx = 0
+        while idx < len(queue):
+            rel = queue[idx]
+            idx += 1
+            text = _read_rel_pinned(rel)
+            if not text:
+                continue
+            for m in _PRIV_EXACT_REF_RE.finditer(text):
+                raw_cand = m.group(1)
+                while raw_cand.startswith("./"):
+                    raw_cand = raw_cand[2:]
+                cand = posixpath.normpath(raw_cand)
+                if cand and cand != "." and not cand.startswith(".."):
+                    exact_refs.add(cand)
+                    if cand in all_files and cand not in queued:
+                        queued.add(cand)
+                        queue.append(cand)
+            for m in _PRIV_DIR_REF_RE.finditer(text):
+                dname = m.group(1).strip("/")
+                if dname:
+                    prefix_slash = dname + "/"
+                    if prefix_slash not in dir_refs:
+                        dir_refs.add(prefix_slash)
+                        for fpath in sorted(all_files.keys()):
+                            if fpath.startswith(prefix_slash) and fpath not in queued:
+                                queued.add(fpath)
+                                queue.append(fpath)
     finally:
         os.close(root_fd)
     return exact_refs, dir_refs
@@ -1628,14 +1733,18 @@ def _verify_signed_attestation_jcs(
     expected_kind: str,
     allowed_signers: Sequence[str],
     label: str,
+    allowed_schema_versions: tuple[int, ...] = (1,),
 ) -> dict[str, Any]:
     """Verify a Step 6d/6e signed JCS attestation (matching `compiler/tendcf/ed25519_verify.py`)."""
     try:
         doc = _TUF.parse_canonical_json_bytes(raw, label=label)
     except _TUF.TufReleaseError as exc:
         raise ReleasePipelineError(str(exc)) from exc
-    if doc.get("schema_version") != 1:
-        raise ReleasePipelineError(f"REFUSED: {label} schema_version must be 1")
+    sv = doc.get("schema_version")
+    if isinstance(sv, bool) or sv not in allowed_schema_versions:
+        raise ReleasePipelineError(
+            f"REFUSED: {label} schema_version must be one of {list(allowed_schema_versions)} (got {sv!r})"
+        )
     kind = doc.get("attestation_kind")
     if not isinstance(kind, str) or not hmac.compare_digest(kind, expected_kind):
         raise ReleasePipelineError(f"REFUSED: {label} attestation_kind {kind!r} != {expected_kind!r}")
@@ -2705,6 +2814,79 @@ def _dedupe_executable_foreign_trees(
     return results
 
 
+def extract_raw_reviews_zip_bounded(
+    zip_path: Path,
+    output_path: Path,
+    *,
+    max_bytes: int = MAX_RAW_REVIEWS_TOTAL_BYTES,
+) -> dict[str, Any]:
+    """Extract `raw-recipe-reviews.json` from a zip archive under strict single-file & streaming byte limits (M4).
+
+    Defends against zip bombs, symlink entries, extra files, and forged uncompressed-size headers by:
+      1. Reading the zip file itself via `O_NOFOLLOW` bounded to `max_bytes`.
+      2. Requiring EXACTLY one archive member named `raw-recipe-reviews.json`, non-dir, non-symlink.
+      3. Streaming decompressed bytes in 64 KiB chunks and failing closed immediately if cumulative
+         decompressed bytes exceed `max_bytes`.
+      4. Writing the extracted payload atomically to `output_path`.
+    """
+    if max_bytes < 16 or max_bytes > MAX_RAW_REVIEWS_TOTAL_BYTES:
+        raise ReleasePipelineError(
+            f"REFUSED: invalid extract-raw-reviews max_bytes={max_bytes} (limit {MAX_RAW_REVIEWS_TOTAL_BYTES})"
+        )
+    try:
+        zip_bytes = _TUF.read_regular_file_nofollow(zip_path, max_bytes=max_bytes, label="raw-reviews.zip")
+    except _TUF.TufReleaseError as exc:
+        raise ReleasePipelineError(str(exc)) from exc
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            infos = zf.infolist()
+            if len(infos) != 1:
+                raise ReleasePipelineError(
+                    f"REFUSED: raw-reviews zip must contain exactly 1 entry (got {len(infos)}, M4)"
+                )
+            info = infos[0]
+            if info.is_dir() or info.filename != "raw-recipe-reviews.json":
+                raise ReleasePipelineError(
+                    f"REFUSED: raw-reviews zip member must be 'raw-recipe-reviews.json' (got {info.filename!r}, M4)"
+                )
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode == stat.S_IFLNK or (unix_mode != 0 and unix_mode != stat.S_IFREG):
+                raise ReleasePipelineError(
+                    f"REFUSED: raw-reviews zip member has forbidden mode {oct(unix_mode)} (M4)"
+                )
+            if info.file_size < 0 or info.file_size > max_bytes:
+                raise ReleasePipelineError(
+                    f"REFUSED: raw-reviews zip member declared size {info.file_size} exceeds {max_bytes} bytes (M4)"
+                )
+            chunks: list[bytes] = []
+            total = 0
+            with zf.open(info, "r") as member:
+                while True:
+                    chunk = member.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ReleasePipelineError(
+                            f"REFUSED: raw-reviews zip decompressed stream exceeded {max_bytes} bytes (zip bomb refused, M4)"
+                        )
+                    chunks.append(chunk)
+            payload = b"".join(chunks)
+    except ReleasePipelineError:
+        raise
+    except (zipfile.BadZipFile, OSError, RuntimeError, ValueError) as exc:
+        raise ReleasePipelineError(f"REFUSED: invalid raw-reviews zip archive: {exc} (M4)") from exc
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    _TUF.atomic_write_bytes(output_path, payload, mode=0o644)
+    return {
+        "ok": True,
+        "output": os.fspath(output_path),
+        "bytes": len(payload),
+        "sha256": _TUF.sha256_prefixed(payload),
+    }
+
+
 def run_keyless_foreign_recipe_reviewers_plugin_free(
     *,
     site_lock_path: Path,
@@ -2717,11 +2899,13 @@ def run_keyless_foreign_recipe_reviewers_plugin_free(
     gate_tools_tendcf_rev: str | None = None,
     now: datetime.datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Run live static scan + keyless AI reviewer in a ZERO-SECRET scrubbed env; binds run_id/gate_tools_rev/entry/static/completion-time under shared 1 MiB budget (H3, H4, M4, M5, M6)."""
+    """Run live static scan + keyless AI reviewer in a ZERO-SECRET scrubbed env; binds run_id/gate_tools_rev/entry/static/completion-time under shared 1 MiB budget (H3, H4, M1, M4-M6)."""
     if not _TUF.RUN_ID_RE.match(job_b_prime_run_id):
         raise ReleasePipelineError(f"REFUSED: invalid job_b_prime_run_id {job_b_prime_run_id!r}")
-    if gate_tools_tendcf_rev is not None and not _TUF.GIT_HASH_RE.match(gate_tools_tendcf_rev):
-        raise ReleasePipelineError(f"REFUSED: invalid gate_tools_tendcf_rev {gate_tools_tendcf_rev!r}")
+    if not isinstance(gate_tools_tendcf_rev, str) or not _TUF.GIT_HASH_RE.match(gate_tools_tendcf_rev):
+        raise ReleasePipelineError(
+            f"REFUSED: --gate-tools-tendcf-rev is required and must be a valid Git commit hash (got {gate_tools_tendcf_rev!r}, M1)"
+        )
     site_lock_doc, _, _ = load_site_lock_plugin_free(site_lock_path)
     allowed_foreign = set(site_lock_doc["inputs"].keys()) - {"tendcf"}
     merged_ep = load_recipe_entrypoints_plugin_free(
@@ -2837,11 +3021,14 @@ def sign_foreign_recipe_verdicts_plugin_free(
     max_age_seconds: int = DEFAULT_RAW_REVIEW_MAX_AGE_SECONDS,
     now: datetime.datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Protected pure-stdlib signer for keyless AI reviews: authenticates run_id/gate_tools_rev/entry/static/freshness before loading key (H3, H4, H6, M4-M6)."""
+    """Protected pure-stdlib signer for keyless AI reviews: authenticates run_id/gate_tools_rev/entry/static/freshness before loading key (H2, H3, H4, H6, M1, M4-M6)."""
     if not _TUF.RUN_ID_RE.match(job_b_prime_run_id):
         raise ReleasePipelineError(f"REFUSED: invalid job_b_prime_run_id {job_b_prime_run_id!r}")
-    if expected_gate_tools_tendcf_rev is not None and not _TUF.GIT_HASH_RE.match(expected_gate_tools_tendcf_rev):
-        raise ReleasePipelineError(f"REFUSED: invalid expected_gate_tools_tendcf_rev {expected_gate_tools_tendcf_rev!r}")
+    if not isinstance(expected_gate_tools_tendcf_rev, str) or not _TUF.GIT_HASH_RE.match(expected_gate_tools_tendcf_rev):
+        raise ReleasePipelineError(
+            f"REFUSED: --expected-gate-tools-tendcf-rev is required and must be a valid Git commit hash "
+            f"(got {expected_gate_tools_tendcf_rev!r}, M1)"
+        )
     current_time = (now or datetime.datetime.now(datetime.timezone.utc)).replace(microsecond=0)
     site_lock_doc, _, _ = load_site_lock_plugin_free(site_lock_path)
     allowed_foreign = set(site_lock_doc["inputs"].keys()) - {"tendcf"}
@@ -2879,10 +3066,10 @@ def sign_foreign_recipe_verdicts_plugin_free(
                 f"REFUSED: raw_reviews[{idx}] run_id ({item.get('run_id')!r}) != current run "
                 f"({job_b_prime_run_id!r}); cross-run replay refused (H4)"
             )
-        if expected_gate_tools_tendcf_rev is not None and item.get("gate_tools_tendcf_rev") != expected_gate_tools_tendcf_rev:
+        if item.get("gate_tools_tendcf_rev") != expected_gate_tools_tendcf_rev:
             raise ReleasePipelineError(
                 f"REFUSED: raw_reviews[{idx}] gate_tools_tendcf_rev ({item.get('gate_tools_tendcf_rev')!r}) != "
-                f"authenticated signer gate_tools ({expected_gate_tools_tendcf_rev!r}) (H3)"
+                f"authenticated signer gate_tools ({expected_gate_tools_tendcf_rev!r}) (H3, M1)"
             )
         if item.get("entry_relpath") != expected_ep:
             raise ReleasePipelineError(
@@ -2939,7 +3126,7 @@ def sign_foreign_recipe_verdicts_plugin_free(
         for tree in sorted(by_tree.keys()):
             rev = by_tree[tree]
             unsigned_att = {
-                "schema_version": 1,
+                "schema_version": 2,
                 "attestation_kind": "job-b-prime-ai-review",
                 "tree": tree,
                 "entry_relpath": rev["entry_relpath"],
@@ -3232,11 +3419,10 @@ def verify_recipe_verdicts_plugin_free(
     if recipe_verdicts_raw is not None and not isinstance(recipe_verdicts_raw, list):
         raise ReleasePipelineError("REFUSED: --recipe-verdicts must be a JSON array of signed attestations")
 
-    required_att_keys = {
+    required_att_keys_v1 = {
         "schema_version",
         "attestation_kind",
         "tree",
-        "entry_relpath",
         "frontend",
         "static_scan_status",
         "ai_status",
@@ -3248,6 +3434,7 @@ def verify_recipe_verdicts_plugin_free(
         "sig_alg",
         "signature",
     }
+    required_att_keys_v2 = required_att_keys_v1 | {"entry_relpath"}
     verified_by_tree: dict[str, dict[str, Any]] = {}
     for idx, item in enumerate(recipe_verdicts_raw or []):
         if not isinstance(item, dict):
@@ -3258,9 +3445,30 @@ def verify_recipe_verdicts_plugin_free(
             expected_kind="job-b-prime-ai-review",
             allowed_signers=base_trust_root.get("attestation_keys", ()),
             label=f"recipe_verdicts[{idx}]",
+            allowed_schema_versions=(1, 2),
         )
-        if set(doc.keys()) != required_att_keys:
-            raise ReleasePipelineError(f"REFUSED: recipe_verdicts[{idx}] unexpected keys: {sorted(doc.keys())}")
+        sv = doc["schema_version"]
+        expected_keys = required_att_keys_v2 if sv == 2 else required_att_keys_v1
+        if set(doc.keys()) != expected_keys:
+            raise ReleasePipelineError(
+                f"REFUSED: recipe_verdicts[{idx}] (schema_version={sv}) unexpected keys: {sorted(doc.keys())}"
+            )
+        if sv == 2:
+            att_ep = doc["entry_relpath"]
+            if att_ep is not None:
+                if (
+                    not isinstance(att_ep, str)
+                    or not att_ep
+                    or len(att_ep) > 512
+                    or att_ep.startswith("/")
+                    or "\\" in att_ep
+                    or "\x00" in att_ep
+                    or any(p in ("", ".", "..") for p in att_ep.split("/"))
+                    or posixpath.normpath(att_ep) != att_ep
+                ):
+                    raise ReleasePipelineError(
+                        f"REFUSED: recipe_verdicts[{idx}] invalid schema v2 entry_relpath {att_ep!r} (H2)"
+                    )
         if doc["frontend"] != "nix":
             raise ReleasePipelineError(
                 f"REFUSED: recipe_verdicts[{idx}] unsupported/forbidden frontend {doc['frontend']!r} (only 'nix' allowed)"
@@ -3306,11 +3514,18 @@ def verify_recipe_verdicts_plugin_free(
     for tree, names, expected_ep, actual_static_status, scan_findings in exec_trees:
         primary_name = names[0]
         att = verified_by_tree.get(tree)
-        if att is not None and att["entry_relpath"] != expected_ep:
-            raise ReleasePipelineError(
-                f"REFUSED: AI review attestation for {primary_name!r} (tree {tree}) binds entry_relpath="
-                f"{att['entry_relpath']!r}, expected {expected_ep!r} (H6)"
-            )
+        if att is not None:
+            if att["schema_version"] == 1:
+                if expected_ep is not None:
+                    raise ReleasePipelineError(
+                        f"REFUSED: legacy schema_version=1 AI review attestation for {primary_name!r} (tree {tree}) "
+                        f"cannot bind custom entry_relpath={expected_ep!r}; re-sign with schema_version=2 (H2)"
+                    )
+            elif att["entry_relpath"] != expected_ep:
+                raise ReleasePipelineError(
+                    f"REFUSED: AI review attestation for {primary_name!r} (tree {tree}) binds entry_relpath="
+                    f"{att['entry_relpath']!r}, expected {expected_ep!r} (H2, H6)"
+                )
         if att is not None and att["static_scan_status"] != actual_static_status:
             raise ReleasePipelineError(
                 f"REFUSED: AI review attestation for {primary_name!r} (tree {tree}) claims static_scan_status="
@@ -3367,6 +3582,7 @@ def verify_recipe_verdicts_plugin_free(
                 {
                     "input": name,
                     "tree": tree,
+                    "entry_relpath": expected_ep,
                     "frontend": att["frontend"] if att is not None else "nix",
                     "static_scan_status": actual_static_status,
                     "ai_status": actual_ai_status,
@@ -5257,15 +5473,24 @@ def _build_parser() -> argparse.ArgumentParser:
     kfr.add_argument("--pin-repo", action="append", default=[])
     kfr.add_argument("--recipe-entrypoint", action="append", default=[])
     kfr.add_argument("--job-b-prime-run-id", required=True)
-    kfr.add_argument("--gate-tools-tendcf-rev", default=None)
+    kfr.add_argument("--gate-tools-tendcf-rev", required=True)
     kfr.add_argument("--ai-review-cmd", default=None)
     kfr.add_argument("--output", type=Path, required=True)
     kfr.add_argument("--now", default=None)
     kfr.add_argument("--json", action="store_true", dest="as_json")
 
+    errz = sub.add_parser(
+        "extract-raw-reviews",
+        help="Bounded streaming extractor for raw-reviews.zip (single regular file raw-recipe-reviews.json, <=1 MiB uncompressed, M4).",
+    )
+    errz.add_argument("--zip", type=Path, required=True, dest="zip_path")
+    errz.add_argument("--output", type=Path, required=True)
+    errz.add_argument("--max-bytes", type=int, default=MAX_RAW_REVIEWS_TOTAL_BYTES)
+    errz.add_argument("--json", action="store_true", dest="as_json")
+
     srv = sub.add_parser(
         "sign-recipe-verdicts",
-        help="Protected pure-stdlib signer for keyless AI reviews (verifies run_id/gate_tools_rev/entry/static/freshness before key load, H3/H4/H6/M4-M6).",
+        help="Protected pure-stdlib signer for keyless AI reviews (verifies run_id/gate_tools_rev/entry/static/freshness before key load, H2-H4/H6/M1/M4-M6).",
     )
     srv.add_argument("--site-lock", type=Path, required=True)
     srv.add_argument("--site-root", type=Path, default=None)
@@ -5273,7 +5498,7 @@ def _build_parser() -> argparse.ArgumentParser:
     srv.add_argument("--recipe-entrypoint", action="append", default=[])
     srv.add_argument("--raw-reviews", type=Path, required=True)
     srv.add_argument("--job-b-prime-run-id", required=True)
-    srv.add_argument("--expected-gate-tools-tendcf-rev", default=None)
+    srv.add_argument("--expected-gate-tools-tendcf-rev", required=True)
     srv.add_argument("--attestation-key-pem", type=Path, default=None)
     srv.add_argument("--output", type=Path, required=True)
     srv.add_argument("--now", default=None)
@@ -5556,6 +5781,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
             else:
                 sys.stdout.write(f"run-foreign-reviewers: OK ({len(revs)} review(s))\n")
+            return 0
+
+        if args.cmd == "extract-raw-reviews":
+            payload = extract_raw_reviews_zip_bounded(
+                args.zip_path,
+                args.output,
+                max_bytes=args.max_bytes,
+            )
+            if args.as_json:
+                sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            else:
+                sys.stdout.write(f"extract-raw-reviews: OK ({payload['bytes']} bytes)\n")
             return 0
 
         if args.cmd == "sign-recipe-verdicts":

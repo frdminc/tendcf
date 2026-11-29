@@ -226,9 +226,12 @@ jobs:
           mkdir -p -m 700 input-cache
           mkdir -p foreign-mirrors
           python3 -I -S -c '
-          import json, os, re, subprocess, sys
+          import json, os, re, subprocess, sys, time
           lock = json.load(open("head/site.lock", encoding="utf-8"))
           seen_trees = set()
+          BATCH_MAX_BYTES = 128 * 1024 * 1024
+          BATCH_DEADLINE = time.monotonic() + 180.0
+          used_bytes = 0
           for name, entry in sorted(lock["inputs"].items()):
               if name == "tendcf" or not entry.get("namespace"):
                   continue
@@ -244,16 +247,24 @@ jobs:
               if tree in seen_trees:
                   continue
               seen_trees.add(tree)
+              rem_bytes = min(64 * 1024 * 1024, BATCH_MAX_BYTES - used_bytes)
+              rem_secs = min(120.0, BATCH_DEADLINE - time.monotonic())
+              if rem_bytes < 1024 or rem_secs <= 1.0:
+                  sys.exit(f"REFUSED: shared mirror batch byte/time budget exhausted before {name!r} (M2)")
               mirror = os.path.join("foreign-mirrors", f"{name}.git")
-              subprocess.run(
+              out = subprocess.check_output(
                   [
                       sys.executable, "-I", "-S", "tendcf/tools/release_pipeline.py", "fetch-mirror",
                       "--url", url, "--output-dir", mirror, "--rev", rev,
-                      "--blob-limit", "4194305", "--max-bytes", "67108864", "--timeout-seconds", "120",
+                      "--blob-limit", "4194305", "--max-bytes", str(rem_bytes),
+                      "--timeout-seconds", f"{rem_secs:.2f}",
                       "--json",
                   ],
-                  check=True,
+                  text=True,
               )
+              used_bytes += int(json.loads(out)["bytes"])
+              if used_bytes > BATCH_MAX_BYTES:
+                  sys.exit(f"REFUSED: shared mirror batch byte budget ({BATCH_MAX_BYTES}) exceeded (M2)")
               subprocess.run(
                   [
                       sys.executable, "-I", "-S", "tendcf/tools/release_pipeline.py", "materialize-tree",

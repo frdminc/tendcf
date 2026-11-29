@@ -354,6 +354,8 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     assert "--filter=blob:none" not in job_a_raw
     assert "--blob-limit\", \"4194305\"" in job_a_raw
     assert "fetch-mirror" in job_a_raw
+    assert "BATCH_MAX_BYTES" in job_a_raw  # M2: shared mirror batch byte cap!
+    assert "BATCH_DEADLINE" in job_a_raw  # M2: shared mirror batch wall-clock deadline!
     assert "--foreign-limits" in job_a_raw
     assert "git -C release-store fetch" not in job_a_raw
     assert "contents/preflight/${PREFLIGHT_RUN_ID}.bound.json?ref=tendcf-releases" in job_a_raw
@@ -402,6 +404,10 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     assert "run-foreign-reviewers" not in yaml.safe_dump(rel_doc["jobs"]["job-b-prime-verify"])
     assert "--expected-gate-tools-tendcf-rev" in rel_raw
     assert "size_in_bytes" in rel_raw  # M4: pre-download 1 MiB artifact budget!
+    assert "extract-raw-reviews" in rel_raw  # M4: bounded streaming zip extractor!
+    assert "actions/download-artifact" not in rel_raw  # M4: no unbounded download-artifact extraction!
+    assert "BATCH_MAX_BYTES" in rel_raw  # M2: shared mirror batch byte cap!
+    assert "BATCH_DEADLINE" in rel_raw  # M2: shared mirror batch wall-clock deadline!
     assert rel_doc["jobs"]["job-b-sign-release"]["environment"] == "tendcf-release-signer"
     assert rel_doc["jobs"]["job-b-refresh-timestamp"]["environment"] == "tendcf-timestamp-refresher"
     assert rel_doc["jobs"]["job-b-sign-release"]["concurrency"]["cancel-in-progress"] is False
@@ -1017,7 +1023,7 @@ def test_r5_h3_ordinary_foreign_recipe_review_through_promotion_cli(
     att_p, att_k = _gen_ed25519_pem(openssl_bin, keys_dir / "att.pem", tuf)
     cer_p, cer_k = _gen_ed25519_pem(openssl_bin, keys_dir / "cer.pem", tuf)
 
-    now = datetime.datetime(2026, 11, 29, 16, 0, 0, tzinfo=datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     now_str = tuf.format_utc_timestamp(now)
     tuf_root_p = tmp_path / "tuf-root.json"
     tuf_root_p.write_bytes(
@@ -1382,3 +1388,248 @@ def test_r5_h3_ordinary_foreign_recipe_review_through_promotion_cli(
     )
     assert res_b.returncode == 0, res_b.stderr
     assert json.loads(res_b.stdout)["release_version"] == 1
+
+
+def test_r9_h1_h2_strict_eval_nix_with_signer_produced_v2_attestation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 8 H1+H2 end-to-end proof: signer-produced schema v2 AI attestation passes compiler
+    verifier, JSON schema, AND strict `eval-nix --strict-release --base-trust-root ... --site-lock ...
+    --recipe-entrypoints ... --input-name ... --ai-attestation ...` without `--site` conflict!"""
+    import jsonschema
+    from tendcf import cli as tendcf_cli
+    from tendcf.attestation import AttestationError, verify_ai_review_attestation_bytes
+    from tendcf.import_verdict import scan_recipe_tree_dir
+
+    tuf = _load_tool("_r9_tuf", REPO / "tools" / "tuf_release.py")
+    openssl_bin = tuf._find_openssl_ed25519()
+
+    keys_dir = tmp_path / "keys"
+    keys_dir.mkdir()
+    att_p, att_k = _gen_ed25519_pem(openssl_bin, keys_dir / "att.pem", tuf)
+    _, cer_k = _gen_ed25519_pem(openssl_bin, keys_dir / "cer.pem", tuf)
+
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    now_str = tuf.format_utc_timestamp(now)
+
+    tendcf_mirror = tmp_path / "tendcf"
+    tendcf_mirror.mkdir()
+    _git(tendcf_mirror, "init", "-b", "master")
+    _git(tendcf_mirror, "remote", "add", "origin", TENDCF_URL + ".git")
+    (tendcf_mirror / "README.md").write_text("# tendcf\n", encoding="utf-8")
+    _git(tendcf_mirror, "add", ".")
+    _git(tendcf_mirror, "commit", "-m", "init")
+    t_rev = _git(tendcf_mirror, "rev-parse", "HEAD")
+    t_tree = _git(tendcf_mirror, "rev-parse", "HEAD^{tree}")
+
+    acme_mirror = tmp_path / "acme"
+    acme_mirror.mkdir()
+    _git(acme_mirror, "init", "-b", "main")
+    _git(acme_mirror, "remote", "add", "origin", "https://github.com/acme/recipes")
+    (acme_mirror / "custom.expr").write_text("{ ok = 1; }\n", encoding="utf-8")
+    (acme_mirror / "other.expr").write_text("{ ok = 2; }\n", encoding="utf-8")
+    _git(acme_mirror, "add", ".")
+    _git(acme_mirror, "commit", "-m", "custom expr")
+    a_rev = _git(acme_mirror, "rev-parse", "HEAD")
+    a_tree = _git(acme_mirror, "rev-parse", "HEAD^{tree}")
+
+    # Materialize clean working tree without `.git` for `eval-nix --recipe-dir`
+    acme_work = tmp_path / "acme-work"
+    acme_work.mkdir()
+    shutil.copy2(acme_mirror / "custom.expr", acme_work / "custom.expr")
+    shutil.copy2(acme_mirror / "other.expr", acme_work / "other.expr")
+    assert scan_recipe_tree_dir(acme_work, entry_relpath="custom.expr").tree == a_tree
+
+    base_tr_p = tmp_path / "base-site-trust-root.json"
+    base_tr_doc = {
+        "schema_version": 1,
+        "tendcf": {"url": TENDCF_URL, "branches": ["master"]},
+        "external_import": {"without_ai": "require-human-ack"},
+        "ceremony_keys": [cer_k],
+        "attestation_keys": [att_k],
+    }
+    base_tr_p.write_bytes(rfc8785.dumps(base_tr_doc))
+
+    lock_p = tmp_path / "candidate-site.lock"
+    lock_p.write_bytes(
+        rfc8785.dumps(
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {"type": "git", "url": TENDCF_URL, "ref": "master", "rev": t_rev, "tree": t_tree},
+                    "acme": {
+                        "type": "git",
+                        "url": "https://github.com/acme/recipes",
+                        "ref": "main",
+                        "rev": a_rev,
+                        "tree": a_tree,
+                    },
+                },
+            }
+        )
+    )
+    ep_p = tmp_path / "candidate-recipe-entrypoints.json"
+    ep_p.write_bytes(rfc8785.dumps({"acme": "custom.expr"}))
+
+    # 1. Produce REAL signed attestation via release_pipeline.py run-foreign-reviewers -> sign-recipe-verdicts!
+    rev_py = tmp_path / "rev.py"
+    rev_py.write_text(
+        "import argparse, json\n"
+        "p = argparse.ArgumentParser()\n"
+        "for a in ('--input-name','--repo','--tree','--static-scan-status','--run-id','--output'):\n"
+        "    p.add_argument(a, required=True)\n"
+        "p.add_argument('--entry-relpath', default=None)\n"
+        "args = p.parse_args()\n"
+        "with open(args.output, 'w', encoding='utf-8') as fh:\n"
+        "    json.dump({'frontend': 'nix', 'ai_status': 'accept', 'reviewer': 'r9-live', 'summary': 'clean'}, fh)\n",
+        encoding="utf-8",
+    )
+    raw_rv_p = tmp_path / "raw-reviews.json"
+    signed_rv_p = tmp_path / "recipe-verdicts.json"
+    r_run = subprocess.run(
+        [
+            sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "run-foreign-reviewers",
+            "--site-lock", str(lock_p),
+            "--pin-repo", f"tendcf={tendcf_mirror}",
+            "--pin-repo", f"acme={acme_mirror}",
+            "--recipe-entrypoint", "acme=custom.expr",
+            "--job-b-prime-run-id", "gha-bp-r9-1",
+            "--gate-tools-tendcf-rev", t_rev,
+            "--ai-review-cmd", f"{sys.executable} -I -S {rev_py}",
+            "--output", str(raw_rv_p),
+            "--now", now_str,
+            "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_run.returncode == 0, r_run.stderr
+    r_sign = subprocess.run(
+        [
+            sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "sign-recipe-verdicts",
+            "--site-lock", str(lock_p),
+            "--pin-repo", f"tendcf={tendcf_mirror}",
+            "--pin-repo", f"acme={acme_mirror}",
+            "--recipe-entrypoint", "acme=custom.expr",
+            "--raw-reviews", str(raw_rv_p),
+            "--job-b-prime-run-id", "gha-bp-r9-1",
+            "--expected-gate-tools-tendcf-rev", t_rev,
+            "--attestation-key-pem", str(att_p),
+            "--output", str(signed_rv_p),
+            "--now", now_str,
+            "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_sign.returncode == 0, r_sign.stderr
+    signed_list = json.loads(signed_rv_p.read_text(encoding="utf-8"))
+    assert len(signed_list) == 1
+    att_obj = signed_list[0]
+    assert att_obj["schema_version"] == 2
+    assert att_obj["entry_relpath"] == "custom.expr"
+    att_bytes = rfc8785.dumps(att_obj)
+    att_file = tmp_path / "single-att.json"
+    att_file.write_bytes(att_bytes)
+
+    # 2. Validate against `schema/ai-review-attestation.schema.json` AND `compiler/tendcf/attestation.py`!
+    from tendcf.sitemodel import Schemas
+    from tendcf.trust_root import load_site_trust_root
+
+    schemas = Schemas(REPO / "schema")
+    trust_root = load_site_trust_root(base_tr_p, schemas=schemas)
+    verified = verify_ai_review_attestation_bytes(
+        att_bytes,
+        trust_root=trust_root,
+        expected_tree=a_tree,
+        expected_run_id="gha-bp-r9-1",
+        expected_entry_relpath="custom.expr",
+        enforce_entry_relpath=True,
+        schemas=schemas,
+        now=now,
+    )
+    assert verified.schema_version == 2
+    assert verified.entry_relpath == "custom.expr"
+
+    with pytest.raises(AttestationError, match="entry_relpath"):
+        verify_ai_review_attestation_bytes(
+            att_bytes,
+            trust_root=trust_root,
+            expected_tree=a_tree,
+            expected_run_id="gha-bp-r9-1",
+            expected_entry_relpath="other.expr",
+            enforce_entry_relpath=True,
+            schemas=schemas,
+            now=now,
+        )
+
+    # 3. H1: FULL SUCCESSFUL strict `eval-nix` combining `--strict-release`, `--base-trust-root`,
+    # `--site-lock`, `--recipe-entrypoints`, `--input-name`, `--verdicts`, AND signer-produced v2 `--ai-attestation`!
+    verdicts_p = tmp_path / "import-verdicts.json"
+    verdicts_p.write_bytes(
+        rfc8785.dumps(
+            {
+                "schema_version": 1,
+                "verdicts": {
+                    a_tree: {
+                        "tree": a_tree,
+                        "frontend": "nix",
+                        "input_name": "acme",
+                        "namespace": "acme",
+                        "recorded_at": now_str,
+                        "static_scan": {"findings": [], "scanner_version": 1, "status": "pass"},
+                        "ai_review": {
+                            "human_ack": False,
+                            "reviewer": "r9-live",
+                            "status": "accept",
+                            "summary": "clean",
+                            "without_ai_mode": None,
+                        },
+                    }
+                },
+            }
+        )
+    )
+
+    class _StubNixPlugin:
+        def eval_nix_file(self, path: Path, *, recipe_dir: Path | None = None) -> dict[str, object]:
+            assert recipe_dir is not None and path.is_relative_to(recipe_dir)
+            return {"evaluated": path.name}
+
+    monkeypatch.setattr(tendcf_cli, "load_plugin", lambda *a, **kw: _StubNixPlugin())
+    capsys.readouterr()
+    rc_ok = cli_main(
+        [
+            "eval-nix",
+            str(acme_work / "custom.expr"),
+            "--recipe-dir", str(acme_work),
+            "--strict-release",
+            "--verdicts", str(verdicts_p),
+            "--base-trust-root", str(base_tr_p),
+            "--site-lock", str(lock_p),
+            "--recipe-entrypoints", str(ep_p),
+            "--input-name", "acme",
+            "--ai-attestation", str(att_file),
+            "--expected-run-id", "gha-bp-r9-1",
+        ]
+    )
+    out_ok = capsys.readouterr()
+    assert rc_ok == 0, out_ok.err
+    assert json.loads(out_ok.out) == {"evaluated": "custom.expr"}
+
+    # Wrong entrypoint under strict release is REFUSED BEFORE eval!
+    rc_bad_ep = cli_main(
+        [
+            "eval-nix",
+            str(acme_work / "other.expr"),
+            "--recipe-dir", str(acme_work),
+            "--strict-release",
+            "--verdicts", str(verdicts_p),
+            "--base-trust-root", str(base_tr_p),
+            "--site-lock", str(lock_p),
+            "--recipe-entrypoints", str(ep_p),
+            "--input-name", "acme",
+            "--ai-attestation", str(att_file),
+            "--expected-run-id", "gha-bp-r9-1",
+        ]
+    )
+    assert rc_bad_ep == 1
+    assert "does not match committed recipe-entrypoints.json" in capsys.readouterr().err
