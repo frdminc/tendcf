@@ -343,6 +343,11 @@ def open_trusted_child_dir_fd(
         raise
 
 
+def list_dir_fd_names(dir_fd: int, *, label: str, display_dir: Path) -> list[str]:
+    """List exact entry names directly from an open directory descriptor."""
+    return _scandir_fd_names(dir_fd, label=label, display_dir=display_dir)
+
+
 def read_regular_file_from_dir_fd(
     dir_fd: int,
     leaf_name: str,

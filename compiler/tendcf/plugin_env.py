@@ -1783,6 +1783,7 @@ def _discover_env_entry_points_and_wheels(
     config: SitePluginsConfig,
     tendcf_root: Path | None = None,
     site_root: Path | None = None,
+    keyring_site_root: Path | None = None,
     check_releasable: bool = False,
 ) -> tuple[dict[str, dict[str, DiscoveredEntryPoint]], dict[tuple[str, str], VerifiedWheel]]:
     """Internal implementation returning both discovered entry points and in-memory verified wheels."""
@@ -1794,10 +1795,11 @@ def _discover_env_entry_points_and_wheels(
 
     # Verify receipt matches current plugins.toml + keyring digest (M4).
     receipt_path = resolved_env / RECEIPT_FILENAME
+    digest_root = keyring_site_root if keyring_site_root is not None else site_root
     try:
         receipt_bytes = read_regular_file_bytes(receipt_path, max_bytes=MAX_WHEEL_BYTES, label="plugin env receipt")
         receipt = json.loads(receipt_bytes.decode("utf-8"))
-        expected_digest = config.plugin_set_digest(site_root=site_root)
+        expected_digest = config.plugin_set_digest(site_root=digest_root)
     except (PluginManifestError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PluginEnvError(f"invalid or missing plugin env receipt {receipt_path}: {exc}") from exc
     if not isinstance(receipt, dict) or receipt.get("schema_version") != RECEIPT_SCHEMA_VERSION:
@@ -2029,6 +2031,7 @@ def discover_env_entry_points(
     config: SitePluginsConfig,
     tendcf_root: Path | None = None,
     site_root: Path | None = None,
+    keyring_site_root: Path | None = None,
     check_releasable: bool = False,
 ) -> dict[str, dict[str, DiscoveredEntryPoint]]:
     """Anchor an isolated plugin env byte-for-byte to `plugins.toml` pins and scan `*.dist-info` (H1, M3, M4)."""
@@ -2037,6 +2040,7 @@ def discover_env_entry_points(
         config=config,
         tendcf_root=tendcf_root,
         site_root=site_root,
+        keyring_site_root=keyring_site_root,
         check_releasable=check_releasable,
     )
     return discovered
@@ -2050,6 +2054,7 @@ def load_verified_plugin_closure(
     config: SitePluginsConfig,
     tendcf_root: Path | None = None,
     site_root: Path | None = None,
+    keyring_site_root: Path | None = None,
     check_releasable: bool = False,
 ) -> tuple[DiscoveredEntryPoint, tuple[VerifiedWheel, ...]]:
     """Verify `plugin_env` and return the entry point + in-memory verified wheel closure STRICTLY for `(kind, name)` (H2, H4)."""
@@ -2058,6 +2063,7 @@ def load_verified_plugin_closure(
         config=config,
         tendcf_root=tendcf_root,
         site_root=site_root,
+        keyring_site_root=keyring_site_root,
         check_releasable=check_releasable,
     )
     pin = config.get_plugin(kind, name)

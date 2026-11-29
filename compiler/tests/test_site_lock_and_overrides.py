@@ -1787,3 +1787,298 @@ def test_r3_l1_legacy_yaml_plugin_without_load_document_bytes_works_via_pinned_s
     capsys.readouterr()
     assert rc == 0
     assert out_file.is_file()
+
+
+# ---------------------------------------------------------------------------
+# 7. Round 4 frontier review regressions (R4 H1, H2, M1, L1, L2)
+# ---------------------------------------------------------------------------
+
+
+def _write_empty_plugins_toml(site_dir: Path) -> Path:
+    from tendcf.plugin_manifest import SitePluginsConfig, render_site_plugins_toml
+
+    cfg = SitePluginsConfig(plugins=())
+    path = site_dir / "plugins.toml"
+    path.write_text(render_site_plugins_toml(cfg), encoding="utf-8")
+    return path
+
+
+def test_r4_h1_nested_plugins_toml_discovery_and_root_precedence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import tendcf.cli as cli_mod
+
+    ops = tmp_path / "tendcf-ops"
+    priv = ops / "tendcf-private-djbclark"
+    nested = priv / "site"
+    _write_private_site(nested)
+    (nested / "services.yml").write_text(
+        (nested / "services.yml").read_text().replace("    requires:\n      - service:alice.caddy\n", ""),
+        encoding="utf-8",
+    )
+    _write_lock(priv, _make_lock_dict())
+
+    # 1. Nested-only `site/plugins.toml` omitting YAML -> MUST be discovered and REFUSE default YAML!
+    _write_empty_plugins_toml(nested)
+    rc_nested = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(nested / "device-trust.json"),
+            "--ops-root", str(ops),
+            "--site-name", "djbclark",
+            "--check-releasable",
+        ]
+    )
+    err_nested = capsys.readouterr().err
+    assert rc_nested != 0
+    assert "plugins.toml" in err_nested or "not enabled" in err_nested or "not pinned" in err_nested
+
+    # 2. Root-plus-nested precedence: root `plugins.toml` pins YAML -> root wins and compile succeeds!
+    _write_minimal_plugins_toml(priv)
+    out_file = tmp_path / "r4-h1-root-wins.json"
+    rc_root = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(nested / "device-trust.json"),
+            "--ops-root", str(ops),
+            "--site-name", "djbclark",
+            "--check-releasable",
+            "-o", str(out_file),
+        ]
+    )
+    capsys.readouterr()
+    assert rc_root == 0
+    assert out_file.is_file()
+
+
+def test_r4_h2_pinned_keyring_snapshot_immune_to_directory_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import tendcf.cli as cli_mod
+    from tendcf.plugin_manifest import load_site_plugins_config
+
+    ops = tmp_path / "tendcf-ops"
+    priv = ops / "tendcf-private-djbclark"
+    _write_private_site(priv)
+    (priv / "services.yml").write_text(
+        (priv / "services.yml").read_text().replace("    requires:\n      - service:alice.caddy\n", ""),
+        encoding="utf-8",
+    )
+    _write_minimal_plugins_toml(priv)
+    _write_lock(priv, _make_lock_dict())
+    (priv / "plugins" / "keyring").mkdir(parents=True)
+    (priv / "plugins" / "keyring" / "anchor.asc").write_bytes(b"ORIGINAL-KEYRING-CONTENT")
+    expected_digest = load_site_plugins_config(priv / "plugins.toml").plugin_set_digest(site_root=priv)
+
+    rogue = tmp_path / "rogue-priv"
+    _write_private_site(rogue)
+    _write_minimal_plugins_toml(rogue)
+    (rogue / "plugins" / "keyring").mkdir(parents=True)
+    (rogue / "plugins" / "keyring" / "anchor.asc").write_bytes(b"ROGUE-KEYRING-CONTENT")
+    rogue_digest = load_site_plugins_config(rogue / "plugins.toml").plugin_set_digest(site_root=rogue)
+    assert expected_digest != rogue_digest
+
+    # Swap `priv` with `rogue` RIGHT AFTER plugins.toml is parsed and BEFORE keyring snapshotting,
+    # digesting, and load_configured_plugin() run!
+    orig_parse = cli_mod.parse_site_plugins_toml
+    orig_load_cfg = cli_mod.load_configured_plugin
+    swapped = {"done": False}
+    observed: dict[str, Any] = {}
+    moved_orig = tmp_path / "moved-priv-h2"
+
+    def _swap_after_manifest_parse(*args: Any, **kwargs: Any) -> Any:
+        cfg = orig_parse(*args, **kwargs)
+        if not swapped["done"]:
+            swapped["done"] = True
+            priv.rename(moved_orig)
+            rogue.rename(priv)
+        return cfg
+
+    def _inspect_load_configured(*args: Any, **kwargs: Any) -> Any:
+        sr = kwargs.get("site_root")
+        kr = kwargs.get("keyring_site_root")
+        pe = kwargs.get("plugin_env")
+        observed["site_root"] = sr
+        observed["keyring_bytes"] = (
+            (kr / "plugins" / "keyring" / "anchor.asc").read_bytes() if kr is not None else None
+        )
+        observed["plugin_env"] = str(pe) if pe is not None else None
+        return orig_load_cfg(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "parse_site_plugins_toml", _swap_after_manifest_parse)
+    monkeypatch.setattr(cli_mod, "load_configured_plugin", _inspect_load_configured)
+    out_file = tmp_path / "r4-h2-goal.json"
+    rc = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(priv / "device-trust.json"),
+            "--ops-root", str(ops),
+            "--site-name", "djbclark",
+            "--check-releasable",
+            "-o", str(out_file),
+        ]
+    )
+    capsys.readouterr()
+    assert swapped["done"] is True
+    assert rc == 0
+    assert observed["site_root"] == priv.resolve(strict=False)
+    assert observed["keyring_bytes"] == b"ORIGINAL-KEYRING-CONTENT"
+    assert expected_digest[:16] in (observed["plugin_env"] or "")
+    assert rogue_digest[:16] not in (observed["plugin_env"] or "")
+
+
+def test_r4_m1_custom_frontend_with_all_three_methods_runs_load_site_model(tmp_path: Path) -> None:
+    import tendcf.cli as cli_mod
+
+    site_dir = tmp_path / "custom-fe"
+    _write_private_site(site_dir)
+    real_yaml = cli_mod.load_plugin("frontend", "yaml", tendcf_root=_tendcf_root())
+    calls = {"load_site_model": 0}
+
+    class _CustomThreeMethodFrontend:
+        def load_document(self, path: Path) -> Any:
+            raise AssertionError("custom frontend must not bypass load_site_model via load_document")
+
+        def load_document_bytes(self, path: Path, raw_bytes: bytes) -> Any:
+            raise AssertionError("custom frontend must not bypass load_site_model via load_document_bytes")
+
+        def load_site_model(self, services: Path, roles: Path, launchd_writers: Path) -> Any:
+            calls["load_site_model"] += 1
+            m = real_yaml.load_site_model(services, roles, launchd_writers)
+            m.services.data["services"][0]["description"] = "normalized-by-custom-frontend"
+            return m
+
+    dir_fd, resolved_dir = open_trusted_dir_fd(site_dir, label="custom-fe site")
+    try:
+        paths = {
+            "services": resolved_dir / "services.yml",
+            "roles": resolved_dir / "roles.yml",
+            "launchd_writers": resolved_dir / "launchd-writers.yml",
+        }
+        model = cli_mod._load_site_model_anchored(
+            _CustomThreeMethodFrontend(),
+            frontend_name="custom",
+            paths=paths,
+            explicit_attrs=set(),
+            model_dir_fd=dir_fd,
+            allow_doc_shortcut=False,
+        )
+        assert calls["load_site_model"] == 1
+        assert model.services.data["services"][0]["description"] == "normalized-by-custom-frontend"
+    finally:
+        os.close(dir_fd)
+
+
+def test_r4_l1_legacy_yaml_plugin_works_with_foreign_override_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import tendcf.cli as cli_mod
+    import tendcf.sitemodel as sm_mod
+
+    priv = tmp_path / "priv-legacy-ov"
+    _write_private_site(priv)
+    _write_lock(priv, _make_lock_dict(foreign={"alice": _alice_entry("alice")}))
+    alice = tmp_path / "alice-legacy-ov"
+    _write_foreign_alice(alice, with_interlock=False)
+
+    real_yaml = cli_mod.load_plugin("frontend", "yaml", tendcf_root=_tendcf_root())
+
+    class _LegacyYamlOnlyPlugin:
+        def load_document(self, path: Path) -> Any:
+            return real_yaml.load_document(path)
+
+        def load_site_model(self, services: Path, roles: Path, launchd_writers: Path) -> Any:
+            return real_yaml.load_site_model(services, roles, launchd_writers)
+
+    legacy = _LegacyYamlOnlyPlugin()
+    assert not hasattr(legacy, "load_document_bytes")
+
+    orig_cli_lp = cli_mod.load_plugin
+    orig_sm_lp = sm_mod.load_plugin
+
+    def _cli_lp(kind: str, name: str, **kwargs: Any) -> Any:
+        return legacy if (kind == "frontend" and name == "yaml") else orig_cli_lp(kind, name, **kwargs)
+
+    def _sm_lp(kind: str, name: str, **kwargs: Any) -> Any:
+        return legacy if (kind == "frontend" and name == "yaml") else orig_sm_lp(kind, name, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "load_plugin", _cli_lp)
+    monkeypatch.setattr(sm_mod, "load_plugin", _sm_lp)
+
+    out_file = tmp_path / "legacy-ov-goal.json"
+    rc = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(priv / "device-trust.json"),
+            "--site", str(priv),
+            "--override-input", f"alice={alice}",
+            "--allow-tainted",
+            "-o", str(out_file),
+        ]
+    )
+    capsys.readouterr()
+    assert rc == 0
+    goal = json.loads(out_file.read_bytes())
+    assert set(goal["domains"]["supervision"]["entries"]["service"]) == {
+        "com.example.caddy",
+        "com.alice.caddy",
+        "com.alice.helper",
+    }
+
+
+def test_r4_l2_snapshot_translates_document_sources_preserving_unrelated_paths(tmp_path: Path) -> None:
+    import tendcf.cli as cli_mod
+
+    site_dir = tmp_path / "sources-fe"
+    _write_private_site(site_dir)
+    real_yaml = cli_mod.load_plugin("frontend", "yaml", tendcf_root=_tendcf_root())
+    unrelated = Path("/external/imported-recipe.yml")
+
+    class _SourceBearingFrontend:
+        def load_site_model(self, services: Path, roles: Path, launchd_writers: Path) -> Any:
+            m = real_yaml.load_site_model(services, roles, launchd_writers)
+            rec0 = m.services.data["services"][0]
+            sentinel = {"extra": True}
+            m.services.sources[id(rec0)] = (services, 11)
+            m.services.sources[id(sentinel)] = (unrelated, 99)
+            m.services.data["_sentinel"] = sentinel
+            return m
+
+    dir_fd, resolved_dir = open_trusted_dir_fd(site_dir, label="sources-fe site")
+    try:
+        logical_svc = resolved_dir / "services.yml"
+        paths = {
+            "services": logical_svc,
+            "roles": resolved_dir / "roles.yml",
+            "launchd_writers": resolved_dir / "launchd-writers.yml",
+        }
+        model = cli_mod._load_site_model_anchored(
+            _SourceBearingFrontend(),
+            frontend_name="source-bearing",
+            paths=paths,
+            explicit_attrs=set(),
+            model_dir_fd=dir_fd,
+            allow_doc_shortcut=False,
+        )
+        rec0 = model.services.data["services"][0]
+        sentinel = model.services.data["_sentinel"]
+        assert model.services.where(rec0) == f"{logical_svc}:11"
+        assert model.services.where(sentinel) == f"{unrelated}:99"
+    finally:
+        os.close(dir_fd)

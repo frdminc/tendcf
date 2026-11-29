@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -84,9 +85,31 @@ def load_document(path: Path, *, tendcf_root: Path | None = None) -> Document:
 def load_document_bytes(
     path: Path, raw_bytes: bytes, *, tendcf_root: Path | None = None
 ) -> Document:
-    """Parse already-read bounded bytes via the in-tree YAML frontend plugin."""
+    """Parse already-read bounded bytes via the in-tree YAML frontend plugin.
+
+    Falls back to a private 0700 temp snapshot + `load_document()` when running
+    against an older `--tendcf` checkout whose YAML plugin lacks `load_document_bytes`.
+    """
     yaml_plugin = load_plugin("frontend", "yaml", tendcf_root=tendcf_root)
-    return yaml_plugin.load_document_bytes(path, raw_bytes)
+    if hasattr(yaml_plugin, "load_document_bytes"):
+        return yaml_plugin.load_document_bytes(path, raw_bytes)
+    suffix = path.suffix if path.suffix in (".yml", ".yaml", ".json") else ".yml"
+    with tempfile.TemporaryDirectory(prefix="tendcf-legacy-doc-") as tmp_dir:
+        os.chmod(tmp_dir, 0o700)
+        snap = Path(tmp_dir) / f"document{suffix}"
+        snap.write_bytes(raw_bytes)
+        try:
+            doc: Document = yaml_plugin.load_document(snap)
+        except (UnicodeDecodeError, RecursionError) as exc:
+            raise SiteModelError(f"{path} could not be parsed: {exc}") from exc
+    snap_keys = {snap, snap.resolve(strict=False)}
+    doc.path = path
+    if hasattr(doc, "sources") and isinstance(doc.sources, dict):
+        doc.sources = {
+            k: (path if (sp in snap_keys or sp.resolve(strict=False) in snap_keys) else sp, ln)
+            for k, (sp, ln) in doc.sources.items()
+        }
+    return doc
 
 
 def load_site_model(
