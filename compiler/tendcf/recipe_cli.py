@@ -117,8 +117,88 @@ def resolve_policy_trust_root(
     return find_and_load_site_trust_root(ws.private_dir, schemas=schemas)
 
 
+def resolve_release_or_policy_trust_root(
+    args: argparse.Namespace,
+    *,
+    schemas: Schemas | None,
+) -> SiteTrustRoot:
+    """Resolve authoritative trust root (`H1`): protected-base required for strict/signed checks.
+
+    Whenever `--strict-release`, `--ceremony-marker`, or `--ai-attestation` is requested,
+    the caller MUST supply an explicit protected-base `--base-trust-root FILE` (or
+    `--base-trust-root-absent`) sourced outside the PR under test; `--site`, `--trust-root`,
+    `--default-trust-root`, and active-workspace auto-discovery are REFUSED so a proposed
+    key enrollment inside the PR checkout can never authenticate its own signatures
+    (`docs/architecture/plugin-layout.md` §4).
+    """
+    base_tr_path = getattr(args, "base_trust_root", None)
+    base_tr_absent = bool(getattr(args, "base_trust_root_absent", False))
+    if base_tr_path is not None and base_tr_absent:
+        raise TrustRootError("pass at most one of --base-trust-root FILE or --base-trust-root-absent")
+
+    has_base_flag = base_tr_path is not None or base_tr_absent
+    local_flags = any(
+        [
+            getattr(args, "trust_root", None) is not None,
+            getattr(args, "site", None) is not None,
+            bool(getattr(args, "default_trust_root", False)),
+        ]
+    )
+    if has_base_flag and local_flags:
+        raise TrustRootError(
+            "--base-trust-root / --base-trust-root-absent cannot be combined with "
+            "--trust-root, --site, or --default-trust-root"
+        )
+
+    needs_protected_base = bool(
+        getattr(args, "strict_release", False)
+        or getattr(args, "ceremony_marker", None) is not None
+        or getattr(args, "ai_attestation", None) is not None
+    )
+    if needs_protected_base:
+        if not has_base_flag:
+            raise TrustRootError(
+                "REFUSED: --strict-release, --ceremony-marker, and --ai-attestation require "
+                "explicit protected-base --base-trust-root FILE (or --base-trust-root-absent); "
+                "--site, --trust-root, and active-workspace auto-discovery are forbidden so a "
+                "proposed PR cannot authenticate its own keys (plugin-layout.md §4)"
+            )
+        if base_tr_path is not None:
+            return load_site_trust_root(Path(base_tr_path).expanduser(), schemas=schemas)
+        return DEFAULT_TRUST_ROOT
+
+    if has_base_flag:
+        if base_tr_path is not None:
+            return load_site_trust_root(Path(base_tr_path).expanduser(), schemas=schemas)
+        return DEFAULT_TRUST_ROOT
+
+    return resolve_policy_trust_root(
+        trust_root_path=getattr(args, "trust_root", None),
+        site_dir=getattr(args, "site", None),
+        default_trust_root=bool(getattr(args, "default_trust_root", False)),
+        schemas=schemas,
+    )
+
+
 def add_step6d_verifier_args(parser: argparse.ArgumentParser) -> None:
     """Attach shared Step 6d Gate 5 ceremony-marker and Job B' live AI reviewer CLI flags."""
+    parser.add_argument(
+        "--base-trust-root",
+        dest="base_trust_root",
+        help=(
+            "protected-base site-trust-root.json sourced outside the PR under test "
+            "(required for --strict-release, --ceremony-marker, and --ai-attestation)"
+        ),
+    )
+    parser.add_argument(
+        "--base-trust-root-absent",
+        dest="base_trust_root_absent",
+        action="store_true",
+        help=(
+            "explicitly declare site-trust-root.json is absent on the protected base "
+            "(uses built-in default with empty ceremony_keys/attestation_keys)"
+        ),
+    )
     parser.add_argument(
         "--ceremony-marker",
         dest="ceremony_marker",
@@ -294,12 +374,7 @@ def cmd_recipe_record(args: argparse.Namespace) -> int:
     try:
         validate_recipe_frontend(args.frontend)
         schemas = _resolve_schemas(args.tendcf)
-        trust_root = resolve_policy_trust_root(
-            trust_root_path=args.trust_root,
-            site_dir=args.site,
-            default_trust_root=bool(args.default_trust_root),
-            schemas=schemas,
-        )
+        trust_root = resolve_release_or_policy_trust_root(args, schemas=schemas)
         effective_without_ai = resolve_effective_without_ai(
             site_policy=trust_root.without_ai, cli_override=args.without_ai
         )
@@ -409,12 +484,7 @@ def cmd_recipe_verify(args: argparse.Namespace) -> int:
     try:
         validate_recipe_frontend(args.frontend)
         schemas = _resolve_schemas(args.tendcf)
-        trust_root = resolve_policy_trust_root(
-            trust_root_path=args.trust_root,
-            site_dir=args.site,
-            default_trust_root=bool(args.default_trust_root),
-            schemas=schemas,
-        )
+        trust_root = resolve_release_or_policy_trust_root(args, schemas=schemas)
         effective_without_ai = resolve_effective_without_ai(
             site_policy=trust_root.without_ai, cli_override=args.without_ai
         )
@@ -528,6 +598,17 @@ def register_recipe_subparser(subparsers: argparse._SubParsersAction) -> None:
     )
     rr.add_argument("--input-name", dest="input_name", help="optional site.lock input slug provenance")
     rr.add_argument("--namespace", help="optional foreign namespace provenance")
+    rr.add_argument(
+        "--base-trust-root",
+        dest="base_trust_root",
+        help="protected-base site-trust-root.json (required when recording with --ceremony-marker)",
+    )
+    rr.add_argument(
+        "--base-trust-root-absent",
+        dest="base_trust_root_absent",
+        action="store_true",
+        help="declare site-trust-root.json is absent on the protected base",
+    )
     rr.add_argument(
         "--ceremony-marker",
         dest="ceremony_marker",

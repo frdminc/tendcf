@@ -533,11 +533,12 @@ def verify_ceremony_marker_covers_gate1(
 
 
 class CeremonyOverrideVerifier:
-    """Authenticated Gate 5 callback for `import_verdict.verify_recipe_verdict` (`H6` / Step 6d).
+    """Authenticated Gate 5 callback for `import_verdict.verify_recipe_verdict` (`H6` / Step 6d / M1).
 
     Verifies that a `CeremonyOverrideRecord` in `import-verdicts.json` matches a
-    cryptographically verified `CeremonyMarker` (`marker_id`, exact `tree`, AND exact
-    `(static_scan_status, ai_status)` being overridden).
+    cryptographically verified `CeremonyMarker` (`marker_id`, exact `tree`, exact
+    `(static_scan_status, ai_status)` being overridden, AND exact signed `reason`
+    so unsigned store edits cannot alter the explanation shown to reviewers).
     """
 
     def __init__(self, marker: CeremonyMarker) -> None:
@@ -545,6 +546,35 @@ class CeremonyOverrideVerifier:
         self._by_tree: dict[str, RecipeOverrideAdmission] = {
             r.tree: r for r in marker.admits.recipe_overrides
         }
+
+    def authenticated_reason(
+        self,
+        override: CeremonyOverrideRecord,
+        tree: str,
+        *,
+        static_scan_status: str,
+        ai_status: str,
+    ) -> str | None:
+        """Return the signed admission reason iff override matches marker id, tree, statuses, and reason."""
+        if not hmac.compare_digest(
+            override.marker_id.encode("ascii"), self.marker.marker_id.encode("ascii")
+        ):
+            return None
+        if not hmac.compare_digest(override.bound_tree.encode("ascii"), tree.encode("ascii")):
+            return None
+        admission = self._by_tree.get(tree)
+        if admission is None:
+            return None
+        if (
+            admission.static_scan_status != static_scan_status
+            or admission.ai_status != ai_status
+        ):
+            return None
+        if not hmac.compare_digest(
+            override.reason.encode("utf-8"), admission.reason.encode("utf-8")
+        ):
+            return None
+        return admission.reason
 
     def verify_override(
         self,
@@ -554,18 +584,14 @@ class CeremonyOverrideVerifier:
         static_scan_status: str,
         ai_status: str,
     ) -> bool:
-        if not hmac.compare_digest(
-            override.marker_id.encode("ascii"), self.marker.marker_id.encode("ascii")
-        ):
-            return False
-        if not hmac.compare_digest(override.bound_tree.encode("ascii"), tree.encode("ascii")):
-            return False
-        admission = self._by_tree.get(tree)
-        if admission is None:
-            return False
         return (
-            admission.static_scan_status == static_scan_status
-            and admission.ai_status == ai_status
+            self.authenticated_reason(
+                override,
+                tree,
+                static_scan_status=static_scan_status,
+                ai_status=ai_status,
+            )
+            is not None
         )
 
     def __call__(self, override: CeremonyOverrideRecord, tree: str) -> bool:
@@ -575,7 +601,12 @@ class CeremonyOverrideVerifier:
             return False
         if not hmac.compare_digest(override.bound_tree.encode("ascii"), tree.encode("ascii")):
             return False
-        return tree in self._by_tree
+        admission = self._by_tree.get(tree)
+        if admission is None:
+            return False
+        return hmac.compare_digest(
+            override.reason.encode("utf-8"), admission.reason.encode("utf-8")
+        )
 
 
 def verify_first_release_bootstrap_bytes(

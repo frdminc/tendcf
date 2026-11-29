@@ -18,6 +18,7 @@ import rfc8785
 from tendcf.ai_reviewer import (
     AIReviewConfig,
     AIReviewerError,
+    _read_bounded_response_with_deadline,
     build_untrusted_recipe_review_payload,
     make_https_ai_reviewer,
     parse_ai_review_response_json,
@@ -50,6 +51,7 @@ from tendcf.import_verdict import (
     CeremonyOverrideRecord,
     ImportVerdictError,
     ImportVerdictStore,
+    StaticScanResult,
     load_import_verdicts,
     record_recipe_verdict,
     save_import_verdicts,
@@ -520,7 +522,7 @@ def test_h6_authenticated_recipe_ceremony_override_and_status_binding(
             str(bad_rec),
             "--verdicts",
             str(verdicts_p),
-            "--trust-root",
+            "--base-trust-root",
             str(tr_path),
             "--ai-status",
             "reject",
@@ -568,7 +570,7 @@ def test_h6_authenticated_recipe_ceremony_override_and_status_binding(
         )
     )
 
-    # Record authenticated override via CLI
+    # Record authenticated override via CLI (requires --base-trust-root per H1!)
     rc_rec = cli_main(
         [
             "recipe",
@@ -576,7 +578,7 @@ def test_h6_authenticated_recipe_ceremony_override_and_status_binding(
             str(bad_rec),
             "--verdicts",
             str(verdicts_p),
-            "--trust-root",
+            "--base-trust-root",
             str(tr_path),
             "--ai-status",
             "reject",
@@ -612,15 +614,16 @@ def test_h6_authenticated_recipe_ceremony_override_and_status_binding(
     assert rc_no_cm == 1
     assert "unauthenticated ceremony_override" in capsys.readouterr().err
 
-    # With verified --ceremony-marker at verify time -> ACCEPTED with overridden=True!
-    rc_ok_cm = cli_main(
+    # R1 H2: In --strict-release WITHOUT live AI, a (fail, reject) marker CANNOT authorize
+    # an unavailable live review!
+    rc_unavail_refused = cli_main(
         [
             "recipe",
             "verify",
             str(bad_rec),
             "--verdicts",
             str(verdicts_p),
-            "--trust-root",
+            "--base-trust-root",
             str(tr_path),
             "--ceremony-marker",
             str(good_cm_p),
@@ -629,6 +632,52 @@ def test_h6_authenticated_recipe_ceremony_override_and_status_binding(
             "--head-commit",
             head_commit,
             "--strict-release",
+        ]
+    )
+    assert rc_unavail_refused == 1
+    assert "ai=unavailable" in capsys.readouterr().err
+
+    # With a signed Job B' AI attestation confirming (fail, reject), --strict-release ACCEPTS!
+    bad_ai_att_p = tmp_path / "ai-att-fail-reject.json"
+    bad_ai_att_p.write_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "job-b-prime-ai-review",
+                "tree": scan.tree,
+                "frontend": "nix",
+                "static_scan_status": "fail",
+                "ai_status": "reject",
+                "reviewer": "codex/gpt-6.2-astra",
+                "summary": "Live Job B' AI rejected exec call.",
+                "run_id": "run-bad-1",
+                "reviewed_at": _now_utc_str(-15),
+                "signer": ATTEST_PUB,
+                "sig_alg": "ed25519",
+            },
+            ATTEST_SEED,
+        )
+    )
+    rc_ok_cm = cli_main(
+        [
+            "recipe",
+            "verify",
+            str(bad_rec),
+            "--verdicts",
+            str(verdicts_p),
+            "--base-trust-root",
+            str(tr_path),
+            "--ceremony-marker",
+            str(good_cm_p),
+            "--site-repo",
+            site_repo,
+            "--head-commit",
+            head_commit,
+            "--ai-attestation",
+            str(bad_ai_att_p),
+            "--expected-run-id",
+            "run-bad-1",
+            "--strict-release",
             "--json",
         ]
     )
@@ -636,6 +685,10 @@ def test_h6_authenticated_recipe_ceremony_override_and_status_binding(
     ok_out = json.loads(capsys.readouterr().out)
     assert ok_out["ok"] is True
     assert ok_out["overridden"] is True
+    assert ok_out["advisory_ai_verdict"] is False
+    assert ok_out["ai_review"]["status"] == "reject"
+    assert ok_out["ai_review"]["reviewer"] == "codex/gpt-6.2-astra"
+    assert "Explicitly approved in Gate 5 ceremony." in ok_out["warnings"][0]
 
     # Advisory-accept spoof in strict_release: stored JSON claims ai=accept on failed static scan,
     # marker admits (fail, accept), NO live AI reviewer -> MUST BE REFUSED (effective ai is unavailable)!
@@ -968,7 +1021,7 @@ def test_job_b_prime_signed_ai_attestation_and_live_https_transport(
         )
     )
 
-    # 4a. Signed AI attestation passes --strict-release!
+    # 4a. Signed AI attestation passes --strict-release (anchored to --base-trust-root per H1)!
     rc_att = cli_main(
         [
             "recipe",
@@ -976,7 +1029,7 @@ def test_job_b_prime_signed_ai_attestation_and_live_https_transport(
             str(rec_dir),
             "--verdicts",
             str(verdicts_p),
-            "--trust-root",
+            "--base-trust-root",
             str(tr_path),
             "--strict-release",
             "--ai-attestation",
@@ -1000,7 +1053,7 @@ def test_job_b_prime_signed_ai_attestation_and_live_https_transport(
             str(rec_dir),
             "--verdicts",
             str(verdicts_p),
-            "--trust-root",
+            "--base-trust-root",
             str(tr_path),
             "--strict-release",
             "--ai-attestation",
@@ -1086,7 +1139,7 @@ def test_job_b_prime_signed_ai_attestation_and_live_https_transport(
             str(rec_dir),
             "--verdicts",
             str(verdicts_p),
-            "--trust-root",
+            "--base-trust-root",
             str(tr_path),
             "--strict-release",
             "--ai-endpoint",
@@ -1130,7 +1183,7 @@ def test_job_b_prime_signed_ai_attestation_and_live_https_transport(
             str(rec_dir),
             "--verdicts",
             str(verdicts_p),
-            "--trust-root",
+            "--base-trust-root",
             str(tr_path),
             "--strict-release",
             "--ai-endpoint",
@@ -1317,3 +1370,394 @@ def test_tendcf_attest_cli_subcommands(tmp_path: Path, capsys: pytest.CaptureFix
         == 0
     )
     assert json.loads(capsys.readouterr().out)["ai_status"] == "accept"
+
+
+# ---------------------------------------------------------------------------
+# 6. Round 1 regressions: H1, H2, M1, M2, M3
+# ---------------------------------------------------------------------------
+
+
+def test_round1_regressions_h1_h2_m1_m2_m3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import time
+    import types
+
+    # H1: Key rotation — protected-base trust root has CEREMONY_PUB/ATTEST_PUB; PR head site
+    # proposes ROGUE_PUB. Both `recipe verify` and `eval-nix` MUST refuse `--site` / `--trust-root`
+    # and MUST anchor strict/signature checks strictly to `--base-trust-root`!
+    base_tr_p, base_tr = _trust_root_with_keys(tmp_path, name="protected-base-tr.json")
+    head_site_dir = tmp_path / "pr-head-site"
+    rogue_attest_seed = bytes([0x77] * 32)
+    rogue_attest_pub = "ed25519:" + test_signer.public_key_from_seed(rogue_attest_seed).hex()
+    _write_jcs(
+        head_site_dir / "site-trust-root.json",
+        {
+            "schema_version": 1,
+            "tendcf": {"url": "https://github.com/frdminc/tendcf", "branches": ["master"]},
+            "external_import": {"without_ai": "require-human-ack"},
+            "ceremony_keys": [ROGUE_PUB],
+            "attestation_keys": [rogue_attest_pub],
+        },
+    )
+
+    rec_dir = tmp_path / "r1-recipe"
+    shutil.copytree(NIX_FIXTURES / "positive", rec_dir)
+    scan = scan_recipe_tree_dir(rec_dir)
+    store_dir = _make_private_dir(tmp_path / "r1-store")
+    verdicts_p = store_dir / "import-verdicts.json"
+    st, _, _ = record_recipe_verdict(
+        rec_dir,
+        ImportVerdictStore(verdicts={}),
+        ai_status="accept",
+        ai_reviewer="local",
+        ai_summary="Clean.",
+    )
+    save_import_verdicts(verdicts_p, st, schemas=SCHEMAS)
+
+    run_id = "r1-keyrot-run"
+    rogue_ai_att_p = tmp_path / "rogue-ai-att.json"
+    rogue_ai_att_p.write_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "job-b-prime-ai-review",
+                "tree": scan.tree,
+                "frontend": "nix",
+                "static_scan_status": "pass",
+                "ai_status": "accept",
+                "reviewer": "codex",
+                "summary": "Signed by PR-proposed rogue key!",
+                "run_id": run_id,
+                "reviewed_at": _now_utc_str(-10),
+                "signer": rogue_attest_pub,
+                "sig_alg": "ed25519",
+            },
+            rogue_attest_seed,
+        )
+    )
+    good_ai_att_p = tmp_path / "good-ai-att.json"
+    good_ai_att_p.write_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "job-b-prime-ai-review",
+                "tree": scan.tree,
+                "frontend": "nix",
+                "static_scan_status": "pass",
+                "ai_status": "accept",
+                "reviewer": "codex",
+                "summary": "Signed by protected-base attestation key.",
+                "run_id": run_id,
+                "reviewed_at": _now_utc_str(-10),
+                "signer": ATTEST_PUB,
+                "sig_alg": "ed25519",
+            },
+            ATTEST_SEED,
+        )
+    )
+
+    # Mock nix plugin so eval-nix CLI tests run hermetically without requiring nix-instantiate!
+    fake_nix_plugin = types.SimpleNamespace(eval_nix_file=lambda entry, recipe_dir: {"ok": True})
+    monkeypatch.setattr("tendcf.cli.load_plugin", lambda *a, **kw: fake_nix_plugin)
+
+    # Passing --site <PR head checkout> with --strict-release MUST BE REFUSED on BOTH CLIs!
+    for argv in (
+        [
+            "recipe",
+            "verify",
+            str(rec_dir),
+            "--verdicts",
+            str(verdicts_p),
+            "--site",
+            str(head_site_dir),
+            "--strict-release",
+            "--ai-attestation",
+            str(rogue_ai_att_p),
+            "--expected-run-id",
+            run_id,
+        ],
+        [
+            "eval-nix",
+            str(rec_dir / "recipe.nix"),
+            "--verdicts",
+            str(verdicts_p),
+            "--site",
+            str(head_site_dir),
+            "--strict-release",
+            "--ai-attestation",
+            str(rogue_ai_att_p),
+            "--expected-run-id",
+            run_id,
+        ],
+    ):
+        assert cli_main(argv) == 1
+        assert "--base-trust-root" in capsys.readouterr().err
+
+    # Passing --base-trust-root <protected base> REFUSES PR-proposed rogue key and ACCEPTS base key on BOTH CLIs!
+    for argv in (
+        [
+            "recipe",
+            "verify",
+            str(rec_dir),
+            "--verdicts",
+            str(verdicts_p),
+            "--base-trust-root",
+            str(base_tr_p),
+            "--strict-release",
+            "--ai-attestation",
+            str(rogue_ai_att_p),
+            "--expected-run-id",
+            run_id,
+        ],
+        [
+            "eval-nix",
+            str(rec_dir / "recipe.nix"),
+            "--verdicts",
+            str(verdicts_p),
+            "--base-trust-root",
+            str(base_tr_p),
+            "--strict-release",
+            "--ai-attestation",
+            str(rogue_ai_att_p),
+            "--expected-run-id",
+            run_id,
+        ],
+    ):
+        assert cli_main(argv) == 1
+        assert "not enrolled" in capsys.readouterr().err
+
+    for argv in (
+        [
+            "recipe",
+            "verify",
+            str(rec_dir),
+            "--verdicts",
+            str(verdicts_p),
+            "--base-trust-root",
+            str(base_tr_p),
+            "--strict-release",
+            "--ai-attestation",
+            str(good_ai_att_p),
+            "--expected-run-id",
+            run_id,
+            "--json",
+        ],
+        [
+            "eval-nix",
+            str(rec_dir / "recipe.nix"),
+            "--verdicts",
+            str(verdicts_p),
+            "--base-trust-root",
+            str(base_tr_p),
+            "--strict-release",
+            "--ai-attestation",
+            str(good_ai_att_p),
+            "--expected-run-id",
+            run_id,
+        ],
+    ):
+        assert cli_main(argv) == 0
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    # H2 + M1: Strict override uses LIVE results, never skips live_ai_reviewer, never reports stored
+    # advisory accept as effective non-advisory when live AI is unavailable, and enforces signed reason!
+    site_repo = "https://github.com/example/site-private"
+    head_commit = "a" * 40
+    signed_reason_rej = "Signed Gate 5 explanation for reject."
+    cm_pass_rej = verify_ceremony_marker_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "gate5-ceremony-marker",
+                "marker_id": "ceremony-pass-rej-h2",
+                "site_repo": site_repo,
+                "head_commit": head_commit,
+                "issued_at": _now_utc_str(-30),
+                "expires_at": _now_utc_str(3600),
+                "admits": {
+                    "recipe_overrides": [
+                        {
+                            "tree": scan.tree,
+                            "static_scan_status": "pass",
+                            "ai_status": "reject",
+                            "reason": signed_reason_rej,
+                        }
+                    ]
+                },
+                "signer": CEREMONY_PUB,
+                "sig_alg": "ed25519",
+            },
+            CEREMONY_SEED,
+        ),
+        trust_root=base_tr,
+        expected_site_repo=site_repo,
+        expected_head_commit=head_commit,
+        schemas=SCHEMAS,
+    )
+    st_rec_rej, _, _ = record_recipe_verdict(
+        rec_dir,
+        ImportVerdictStore(verdicts={}),
+        ai_status="reject",
+        ai_reviewer="local",
+        ai_summary="Rejected locally.",
+        ceremony_override=CeremonyOverrideRecord(
+            marker_id="ceremony-pass-rej-h2",
+            bound_tree=scan.tree,
+            reason=signed_reason_rej,
+        ),
+    )
+
+    # H2a: Passing scan + recorded AI reject + (pass, reject) marker + NO live AI -> MUST BE REFUSED!
+    with pytest.raises(ImportVerdictError, match="ai=unavailable"):
+        verify_recipe_verdict(
+            rec_dir,
+            st_rec_rej,
+            strict_release=True,
+            live_ai_reviewer=None,
+            ceremony_verifier=CeremonyOverrideVerifier(cm_pass_rej),
+        )
+
+    # H2b: Passing scan + recorded AI reject + (pass, reject) marker + BAD live AI callback -> MUST invoke callback and fail!
+    live_called = {"n": 0}
+
+    def _failing_live_ai(_scan: StaticScanResult) -> AIReviewRecord:
+        live_called["n"] += 1
+        raise ImportVerdictError("bad AI attestation signature")
+
+    with pytest.raises(ImportVerdictError, match="bad AI attestation signature"):
+        verify_recipe_verdict(
+            rec_dir,
+            st_rec_rej,
+            strict_release=True,
+            live_ai_reviewer=_failing_live_ai,
+            ceremony_verifier=CeremonyOverrideVerifier(cm_pass_rej),
+        )
+    assert live_called["n"] == 1
+
+    # H2c: Unavailable-review override on stored advisory 'accept' MUST report effective_ai_review.status == 'unavailable'
+    # (NEVER the stored advisory 'accept' as effective non-advisory)!
+    signed_reason_unavail = "Approved without live AI during outage."
+    cm_pass_unavail = verify_ceremony_marker_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "gate5-ceremony-marker",
+                "marker_id": "ceremony-pass-unavail-h2",
+                "site_repo": site_repo,
+                "head_commit": head_commit,
+                "issued_at": _now_utc_str(-30),
+                "expires_at": _now_utc_str(3600),
+                "admits": {
+                    "recipe_overrides": [
+                        {
+                            "tree": scan.tree,
+                            "static_scan_status": "pass",
+                            "ai_status": "unavailable",
+                            "reason": signed_reason_unavail,
+                        }
+                    ]
+                },
+                "signer": CEREMONY_PUB,
+                "sig_alg": "ed25519",
+            },
+            CEREMONY_SEED,
+        ),
+        trust_root=base_tr,
+        expected_site_repo=site_repo,
+        expected_head_commit=head_commit,
+        schemas=SCHEMAS,
+    )
+    st_acc_override, _, _ = record_recipe_verdict(
+        rec_dir,
+        ImportVerdictStore(verdicts={}),
+        ai_status="accept",
+        ai_reviewer="advisory-local",
+        ai_summary="Advisory accept.",
+        ceremony_override=CeremonyOverrideRecord(
+            marker_id="ceremony-pass-unavail-h2",
+            bound_tree=scan.tree,
+            reason=signed_reason_unavail,
+        ),
+    )
+    res_unavail = verify_recipe_verdict(
+        rec_dir,
+        st_acc_override,
+        strict_release=True,
+        live_ai_reviewer=None,
+        ceremony_verifier=CeremonyOverrideVerifier(cm_pass_unavail),
+    )
+    assert res_unavail.accepted is True
+    assert res_unavail.overridden is True
+    assert res_unavail.advisory_ai_verdict is False
+    assert res_unavail.effective_ai_review.status == "unavailable"
+    assert res_unavail.effective_ai_review.reviewer is None
+    assert res_unavail.needs_ai_rescan is True
+    assert signed_reason_unavail in res_unavail.warnings[0]
+
+    # M1: Tampered unsigned ceremony_override.reason in store MUST BE REFUSED even when id/tree/statuses match!
+    st_tampered_reason, _, _ = record_recipe_verdict(
+        rec_dir,
+        ImportVerdictStore(verdicts={}),
+        ai_status="accept",
+        ai_reviewer="advisory-local",
+        ai_summary="Advisory accept.",
+        ceremony_override=CeremonyOverrideRecord(
+            marker_id="ceremony-pass-unavail-h2",
+            bound_tree=scan.tree,
+            reason="TAMPERED UNSIGNED EXPLANATION",
+        ),
+    )
+    with pytest.raises(ImportVerdictError, match="signed reason"):
+        verify_recipe_verdict(
+            rec_dir,
+            st_tampered_reason,
+            strict_release=True,
+            live_ai_reviewer=None,
+            ceremony_verifier=CeremonyOverrideVerifier(cm_pass_unavail),
+        )
+
+    # M2: Request budget enforced incrementally during encoding (both raw overflow and escaping expansion)!
+    huge_raw_scan = StaticScanResult(
+        frontend="nix",
+        tree=scan.tree,
+        hash_alg="sha1",
+        scanned_nix_files=("big.nix",),
+        findings=(),
+        verified_files=(("big.nix", b"a" * (600 * 1024)),),
+    )
+    with pytest.raises(AIReviewerError, match="budget"):
+        build_untrusted_recipe_review_payload(huge_raw_scan, model="gpt-6.2-astra")
+
+    # Escaping-heavy payload (300 KiB of `"` expands > 2x under double JSON escaping -> exceeds 512 KiB!)
+    escape_heavy_scan = StaticScanResult(
+        frontend="nix",
+        tree=scan.tree,
+        hash_alg="sha1",
+        scanned_nix_files=("quotes.nix",),
+        findings=(),
+        verified_files=(("quotes.nix", b'"' * (300 * 1024)),),
+    )
+    with pytest.raises(AIReviewerError, match="escaped recipe AI review request exceeds"):
+        build_untrusted_recipe_review_payload(escape_heavy_scan, model="gpt-6.2-astra")
+
+    # M3: Overall monotonic deadline aborts intermittent slow-drip HTTPS responses!
+    class _SlowDripResponse:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def read(self, _n: int) -> bytes:
+            self.calls += 1
+            time.sleep(0.06)
+            return b"0123456789" if self.calls <= 20 else b""
+
+    slow_resp = _SlowDripResponse()
+    t0 = time.monotonic()
+    with pytest.raises(AIReviewerError, match="exceeded total deadline"):
+        _read_bounded_response_with_deadline(
+            slow_resp,
+            max_response_bytes=4096,
+            deadline=t0 + 0.14,
+            timeout=0.14,
+        )
+    assert slow_resp.calls <= 4

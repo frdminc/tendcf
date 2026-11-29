@@ -66,6 +66,7 @@ from .recipe_cli import (
     build_step6d_verifiers,
     register_recipe_subparser,
     resolve_policy_trust_root,
+    resolve_release_or_policy_trust_root,
 )
 from .trust_root import (
     TrustRootError,
@@ -1099,12 +1100,7 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
             entry_rel = resolved_file.relative_to(resolved_dir).as_posix()
 
             schemas = Schemas(tendcf_root / "schema") if (tendcf_root / "schema").is_dir() else None
-            trust_root = resolve_policy_trust_root(
-                trust_root_path=args.trust_root,
-                site_dir=args.site,
-                default_trust_root=bool(args.default_trust_root),
-                schemas=schemas,
-            )
+            trust_root = resolve_release_or_policy_trust_root(args, schemas=schemas)
             effective_without_ai = resolve_effective_without_ai(
                 site_policy=trust_root.without_ai, cli_override=args.without_ai
             )

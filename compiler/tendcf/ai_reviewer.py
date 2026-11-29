@@ -18,6 +18,7 @@ import json
 import math
 import os
 import stat
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,6 +36,7 @@ MAX_AI_TIMEOUT = 300.0
 MAX_AI_REQUEST_BYTES = 512 * 1024
 MAX_AI_RESPONSE_BYTES = 256 * 1024
 MAX_AI_TOKEN_BYTES = 4096
+_AI_READ_CHUNK_BYTES = 16 * 1024
 
 _SYSTEM_PROMPT = (
     "You are tendcf Job B' automated security reviewer for D-b external Nix recipes. "
@@ -166,29 +168,97 @@ def build_untrusted_recipe_review_payload(
     *,
     model: str,
 ) -> bytes:
-    """Build bounded JSON chat-completions payload strictly from verified in-memory snapshot bytes."""
+    """Build bounded JSON chat-completions payload strictly from verified in-memory snapshot bytes (`M2`).
+
+    Enforces `MAX_AI_REQUEST_BYTES` incrementally BEFORE decoding or escaping oversized trees
+    so a multi-megabyte recipe cannot multiply memory usage in Job B' prior to refusal.
+    """
     norm_model = validate_ai_model(model)
     if not live_scan.verified_files:
         raise AIReviewerError(
             "REFUSED: live AI reviewer requires verified in-memory snapshot files "
             "(refusing to re-read mutable source directory)"
         )
-    files_payload: list[dict[str, Any]] = []
+
+    # 1. Measure fixed outer + metadata envelope overhead first.
+    empty_user = json.dumps(
+        {
+            "untrusted_recipe_data": True,
+            "frontend": live_scan.frontend,
+            "tree": live_scan.tree,
+            "hash_alg": live_scan.hash_alg,
+            "static_scan_status": live_scan.status,
+            "scanned_files": list(live_scan.scanned_nix_files),
+            "files": [],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    empty_outer = json.dumps(
+        {
+            "model": norm_model,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": empty_user},
+            ],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    remaining = MAX_AI_REQUEST_BYTES - len(empty_outer)
+    if remaining <= 0:
+        raise AIReviewerError(
+            f"REFUSED: AI review request metadata alone exceeds maximum {MAX_AI_REQUEST_BYTES} bytes"
+        )
+
+    # 2. Fast preflight on total raw byte length before touching/decoding any file bytes.
+    raw_total = 0
     for rel, raw in live_scan.verified_files:
+        raw_total += len(rel.encode("utf-8")) + len(raw)
+        if raw_total > remaining:
+            raise AIReviewerError(
+                f"REFUSED: recipe tree raw bytes exceed maximum AI review request budget "
+                f"({MAX_AI_REQUEST_BYTES} bytes)"
+            )
+
+    # 3. Incrementally encode each file and deduct its exact double-JSON-escaped UTF-8 byte cost.
+    files_payload: list[dict[str, Any]] = []
+    for idx, (rel, raw) in enumerate(live_scan.verified_files):
+        if len(raw) > remaining:
+            raise AIReviewerError(
+                f"REFUSED: recipe file {rel!r} exceeds remaining AI review request budget "
+                f"({MAX_AI_REQUEST_BYTES} bytes)"
+            )
         try:
             content_text = raw.decode("utf-8")
             encoding = "utf-8"
         except UnicodeDecodeError:
+            if 2 * len(raw) > remaining:
+                raise AIReviewerError(
+                    f"REFUSED: binary recipe file {rel!r} exceeds remaining AI review request budget "
+                    f"({MAX_AI_REQUEST_BYTES} bytes)"
+                )
             content_text = raw.hex()
             encoding = "hex"
-        files_payload.append(
-            {
-                "path": rel,
-                "encoding": encoding,
-                "bytes": len(raw),
-                "content": content_text,
-            }
-        )
+        entry = {
+            "path": rel,
+            "encoding": encoding,
+            "bytes": len(raw),
+            "content": content_text,
+        }
+        # Account for inner JSON serialization + outer JSON string escaping (+ comma separator).
+        inner_entry_str = json.dumps(entry, sort_keys=True, separators=(",", ":"))
+        escaped_cost = len(json.dumps(inner_entry_str).encode("utf-8")) - 2 + (1 if idx > 0 else 0)
+        remaining -= escaped_cost
+        if remaining < 0:
+            raise AIReviewerError(
+                f"REFUSED: escaped recipe AI review request exceeds maximum "
+                f"{MAX_AI_REQUEST_BYTES} bytes at file {rel!r}"
+            )
+        files_payload.append(entry)
+
     user_envelope = {
         "untrusted_recipe_data": True,
         "frontend": live_scan.frontend,
@@ -290,6 +360,60 @@ def parse_ai_review_response_json(
     )
 
 
+def _set_response_socket_timeout(resp: Any, remaining: float) -> None:
+    """Best-effort update of underlying socket timeout on an HTTPResponse so chunk reads respect total deadline."""
+    for attr_chain in (
+        ("fp", "raw", "_sock"),
+        ("raw", "_fp", "fp", "raw", "_sock"),
+    ):
+        cur = resp
+        for attr in attr_chain:
+            cur = getattr(cur, attr, None)
+            if cur is None:
+                break
+        if cur is not None and hasattr(cur, "settimeout"):
+            try:
+                cur.settimeout(max(0.001, remaining))
+            except OSError:
+                pass
+            return
+
+
+def _read_bounded_response_with_deadline(
+    resp: Any,
+    *,
+    max_response_bytes: int,
+    deadline: float,
+    timeout: float,
+) -> bytes:
+    """Read HTTP response body in bounded chunks enforcing an overall monotonic deadline (`M3`)."""
+    chunks: list[bytes] = []
+    total = 0
+    limit = max_response_bytes + 1
+    while total < limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise AIReviewerError(
+                f"REFUSED: AI reviewer HTTPS response exceeded total deadline ({timeout:.2f}s)"
+            )
+        _set_response_socket_timeout(resp, remaining)
+        to_read = min(_AI_READ_CHUNK_BYTES, limit - total)
+        chunk = resp.read(to_read)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_response_bytes:
+            raise AIReviewerError(
+                f"REFUSED: AI reviewer response exceeded maximum {max_response_bytes} bytes"
+            )
+        if time.monotonic() > deadline:
+            raise AIReviewerError(
+                f"REFUSED: AI reviewer HTTPS response exceeded total deadline ({timeout:.2f}s)"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _post_https_ai_request(
     endpoint_url: str,
     payload: bytes,
@@ -307,14 +431,25 @@ def _post_https_ai_request(
         headers["Authorization"] = f"Bearer {bearer_token}"
     req = urllib.request.Request(endpoint_url, data=payload, headers=headers, method="POST")
     opener = urllib.request.build_opener(_NoRedirectHandler())
+    deadline = time.monotonic() + timeout
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        rem_open = deadline - time.monotonic()
+        if rem_open <= 0.0:
+            raise AIReviewerError(
+                f"REFUSED: AI reviewer HTTPS request exceeded total deadline ({timeout:.2f}s)"
+            )
+        with opener.open(req, timeout=rem_open) as resp:
             status_code = getattr(resp, "status", None)
             if status_code != 200:
                 raise AIReviewerError(
                     f"REFUSED: AI reviewer endpoint returned HTTP {status_code} (expected 200)"
                 )
-            raw = resp.read(max_response_bytes + 1)
+            return _read_bounded_response_with_deadline(
+                resp,
+                max_response_bytes=max_response_bytes,
+                deadline=deadline,
+                timeout=timeout,
+            )
     except AIReviewerError:
         raise
     except urllib.error.HTTPError as exc:
@@ -323,12 +458,6 @@ def _post_https_ai_request(
         ) from exc
     except Exception as exc:  # noqa: BLE001
         raise AIReviewerError(f"REFUSED: AI reviewer HTTPS request failed: {exc}") from exc
-
-    if len(raw) > max_response_bytes:
-        raise AIReviewerError(
-            f"REFUSED: AI reviewer response exceeded maximum {max_response_bytes} bytes"
-        )
-    return raw
 
 
 def make_https_ai_reviewer(
