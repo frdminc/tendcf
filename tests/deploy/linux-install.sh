@@ -67,45 +67,132 @@ owned_by_root_unwritable() {  # no entry under PATH is non-root or group/other-w
 }
 unit_prop() { systemctl show -p "$1" --value "$unit"; }
 
-wait_execd_drained() {  # wait_execd_drained CGROUP_PATH [TIMEOUT_SECS] [CGROUP_ROOT]
+wait_execd_drained() {  # wait_execd_drained CGROUP_PATH [TIMEOUT_SECS] [CGROUP_ROOT] [INSTALL_PREFIX]
     # tendcf-execd.service uses KillMode=process so stopping the scheduler
     # never interrupts an in-flight cf-agent mid-actuation. When step 3 runs
     # during cf-execd's default 5-minute schedule (Min00/Min05/...), a forked
-    # LocalExecInFork -> cf-agent can still hold cf_lock.lmdb locks after
-    # `systemctl stop tendcf-execd.service`, causing `cf-execd --once` to skip
-    # restoring the stopped canary (issue #127). Drain both the service cgroup
-    # (reading cgroup.procs directly — stat/test -s always reports 0 on
-    # cgroupfs) and any live cf-execd/cf-agent processes before stopping the
-    # canary.
-    local cg="${1:-}" timeout_s="${2:-60}" cg_root="${3:-/sys/fs/cgroup}"
-    local cg_procs="" deadline=$((SECONDS + timeout_s))
-    if [ -n "$cg" ] && [ "$cg" != "/" ]; then
+    # LocalExecInFork -> cf-agent is suspected of staying live after
+    # `systemctl stop tendcf-execd.service` and contending on cf_lock.lmdb
+    # locks with `cf-execd --once` (issue #127). Prefer the captured cgroup v2
+    # unit cgroup (reading cgroup.procs directly — stat/test -s always reports
+    # 0 on cgroupfs); fall back to a scoped, non-zombie process scan for this
+    # installation prefix only when the unit cgroup is unavailable.
+    local cg="${1:-}" timeout_s="${2:-60}" cg_root="${3:-/sys/fs/cgroup}" install_prefix="${4:-/opt/tendcf}"
+    if [[ ! "$timeout_s" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: wait_execd_drained: invalid timeout '$timeout_s'" >&2
+        return 2
+    fi
+    local deadline=$((SECONDS + timeout_s))
+    local mode="cgroup" cg_procs="" fallback_reason=""
+    if [ -z "$cg" ] || [ "$cg" = "/" ]; then
+        mode="ps"
+        fallback_reason="unit cgroup path unavailable ('${cg:-empty}')"
+    elif [ ! -d "$cg_root" ]; then
+        mode="ps"
+        fallback_reason="cgroup root '$cg_root' not present"
+    else
         cg_procs="${cg_root}${cg}/cgroup.procs"
     fi
+    if [ "$mode" = "ps" ]; then
+        echo "INFO: wait_execd_drained: ${fallback_reason}; falling back to scoped process scan (${install_prefix}/)" >&2
+    fi
     while :; do
-        local busy=0 cg_pids=""
-        if [ -n "$cg_procs" ] && [ -r "$cg_procs" ]; then
-            cg_pids="$(cat "$cg_procs" 2>/dev/null || true)"
-            if [ -n "${cg_pids//[[:space:]]/}" ]; then
-                busy=1
+        local cg_pids="" ps_out="" ps_matches=""
+        if [ "$mode" = "cgroup" ]; then
+            if [ ! -e "$cg_procs" ]; then
+                return 0
+            fi
+            if [ ! -r "$cg_procs" ]; then
+                echo "WARN: wait_execd_drained: '$cg_procs' is unreadable; falling back to scoped process scan (${install_prefix}/)" >&2
+                mode="ps"
+            elif cg_pids="$(cat "$cg_procs" 2>/dev/null)"; then
+                if [ -z "${cg_pids//[[:space:]]/}" ]; then
+                    return 0
+                fi
+            elif [ ! -e "$cg_procs" ]; then
+                return 0
+            else
+                echo "WARN: wait_execd_drained: failed reading '$cg_procs'; falling back to scoped process scan (${install_prefix}/)" >&2
+                mode="ps"
             fi
         fi
-        if [ -n "$(ps -o pid= -C cf-execd 2>/dev/null || true)" ] || [ -n "$(ps -o pid= -C cf-agent 2>/dev/null || true)" ]; then
-            busy=1
-        fi
-        if [ "$busy" -eq 0 ]; then
-            return 0
+        if [ "$mode" = "ps" ]; then
+            if ! ps_out="$(ps -e -o pid=,stat=,comm=,args= 2>/dev/null)"; then
+                echo "WARN: wait_execd_drained: ps inspection failed while draining tendcf-execd.service" >&2
+                return 1
+            fi
+            ps_matches="$(printf '%s\n' "$ps_out" | awk -v pfx="${install_prefix}/" '
+                NF >= 4 {
+                    stat = $2
+                    comm = $3
+                    if (substr(stat, 1, 1) == "Z") next
+                    if (comm != "cf-execd" && comm != "cf-agent") next
+                    line = $0
+                    sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]*/, "", line)
+                    if (index(line, pfx) == 1) print $0
+                }
+            ')"
+            if [ -z "${ps_matches//[[:space:]]/}" ]; then
+                return 0
+            fi
         fi
         if [ "$SECONDS" -ge "$deadline" ]; then
-            echo "WARN: cf-execd/cf-agent still running after ${timeout_s}s:" >&2
-            ps -o pid=,ppid=,user=,comm=,args= -C cf-execd,cf-agent >&2 || true
+            echo "WARN: tendcf-execd.service children still running after ${timeout_s}s (mode=${mode}):" >&2
             if [ -n "${cg_pids//[[:space:]]/}" ]; then
                 echo "WARN: ${cg_procs}: $(printf '%s' "$cg_pids" | tr '\n' ' ')" >&2
+            fi
+            if [ -n "${ps_matches//[[:space:]]/}" ]; then
+                printf '%s\n' "$ps_matches" >&2
             fi
             return 1
         fi
         sleep 0.1
     done
+}
+
+run_execd_drift_check() {  # run_execd_drift_check EXECD_CG UNIT WORKDIR [TIMEOUT_SECS] [CGROUP_ROOT] [INSTALL_PREFIX]
+    local execd_cg="$1" drift_unit="$2" drift_wd="$3"
+    local drain_timeout="${4:-60}" cg_root="${5:-/sys/fs/cgroup}" install_prefix="${6:-/opt/tendcf}"
+    if ! wait_execd_drained "$execd_cg" "$drain_timeout" "$cg_root" "$install_prefix"; then
+        echo "FAIL tendcf-execd.service drained before drift test"
+        fail=1
+        return 1
+    fi
+    echo "ok   tendcf-execd.service drained before drift test"
+    systemctl stop "$drift_unit" || return 1
+    if ! systemctl is-active --quiet "$drift_unit"; then
+        echo "ok   canary stopped for the drift test"
+    else
+        echo "FAIL canary stopped for the drift test"
+        fail=1
+    fi
+    execd_once_out="$(mktemp /tmp/tendcf-execd-once.XXXXXX)" || return 1
+    local execd_once_rc=0 restored_ok=0
+    timeout 300 env LD_LIBRARY_PATH="${install_prefix}/lib" "${install_prefix}/bin/cf-execd" --once -v >"$execd_once_out" 2>&1 || execd_once_rc=$?
+    if systemctl is-active --quiet "$drift_unit"; then
+        echo "ok   cf-execd's own run restored the canary"
+        restored_ok=1
+    else
+        echo "FAIL cf-execd's own run restored the canary"
+        fail=1
+    fi
+    if [ "$restored_ok" -eq 0 ] || [ "$execd_once_rc" -ne 0 ]; then
+        echo "--- cf-execd --once exit status: $execd_once_rc ---"
+        echo "--- cf-execd --once output ---"
+        head -c 65536 "$execd_once_out" || true
+        echo ""
+        echo "--- $drift_wd/outputs ---"
+        if [ -d "$drift_wd/outputs" ]; then
+            local f=""
+            while IFS= read -r -d '' f; do
+                echo "=== $f ==="
+                head -c 65536 "$f" || true
+                echo ""
+            done < <(find "$drift_wd/outputs" -maxdepth 1 -type f -print0 2>/dev/null || true)
+        fi
+    fi
+    rm -f "$execd_once_out"
+    execd_once_out=""
 }
 
 echo "# 1. install"
@@ -144,28 +231,12 @@ echo "# 3. cf-execd"
 "$installer" enable
 check "tendcf-execd.service active" systemctl is-active --quiet tendcf-execd.service
 check "cf-execd runs as root" bash -c "[ \"\$(ps -o user= -C cf-execd | sort -u | tr -d ' ')\" = root ]"
-execd_cg="$(systemctl show -p ControlGroup --value tendcf-execd.service 2>/dev/null || true)"
+execd_cg="$(systemctl show -p ControlGroup --value tendcf-execd.service 2>/dev/null)" || {
+    echo "WARN: systemctl show ControlGroup failed for tendcf-execd.service; will fall back to scoped process scan" >&2
+    execd_cg=""
+}
 systemctl stop tendcf-execd.service
-check "tendcf-execd.service drained before drift test" wait_execd_drained "$execd_cg" 60
-systemctl stop "$unit"
-check "canary stopped for the drift test" bash -c "! systemctl is-active --quiet $unit"
-execd_once_out="$(mktemp /tmp/tendcf-execd-once.XXXXXX)"
-pre_execd_fail="$fail"
-timeout 300 env LD_LIBRARY_PATH=/opt/tendcf/lib /opt/tendcf/bin/cf-execd --once -v >"$execd_once_out" 2>&1 || true
-check "cf-execd's own run restored the canary" systemctl is-active --quiet "$unit"
-if [ "$fail" != "$pre_execd_fail" ]; then
-    echo "--- cf-execd --once output ---"
-    cat "$execd_once_out"
-    echo "--- $wd/outputs ---"
-    if [ -d "$wd/outputs" ]; then
-        while IFS= read -r -d '' f; do
-            echo "=== $f ==="
-            cat "$f"
-        done < <(find "$wd/outputs" -maxdepth 1 -type f -print0 2>/dev/null)
-    fi
-fi
-rm -f "$execd_once_out"
-execd_once_out=""
+run_execd_drift_check "$execd_cg" "$unit" "$wd"
 
 echo "# 4. tombstone"
 "$installer" data "$canary/host_specific-absent.json"
