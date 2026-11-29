@@ -1,40 +1,45 @@
 """Offline content-addressed input cache and single-pass Git tree hash verifier.
 
 Implements Step 6b (`docs/architecture/change-process.md` §2, §6):
-  - **Strictly offline at compile time:** `tendcf compile` never touches the
-    network. Pinned foreign inputs declared in `site.lock` are loaded from a
-    local content-addressed cache directory (`$XDG_CACHE_HOME/tendcf/inputs/<tree>/`
-    or explicit `--input-cache DIR`).
+  - **Strictly offline at compile and import time:** neither `tendcf compile` nor
+    `tendcf lock cache-input` ever touches the network. Git subprocesses strip
+    ambient `GIT_*` / proxy environment variables, set `GIT_NO_LAZY_FETCH=1`,
+    `GIT_NO_REPLACE_OBJECTS=1`, `GIT_ALLOW_PROTOCOL=none`, `GIT_CEILING_DIRECTORIES`,
+    `--no-lazy-fetch`, `--no-replace-objects`, and `protocol.allow=never` so partial
+    clones fail locally with zero transport invocations and ambient `GIT_DIR` or
+    `refs/replace/*` cannot redirect provenance.
   - **Zero-TOCTOU single-pass verification:** walks `<input_cache>/<tree>/`
     strictly through anchored directory descriptors (`O_DIRECTORY | O_NOFOLLOW`
     on subdirectories, `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat` regular-file
-    checks on leaves), computes the exact Git tree object hash (40-hex SHA-1 or
-    64-hex SHA-256, matching Git's exact `100644`/`100755`/`40000` modes and
-    directory-trailing-slash sort order), and captures `services.yml` bytes in
+    checks on leaves), enforcing a streaming total entry budget (files + dirs)
+    while iterating, computing the exact Git tree object hash (40-hex SHA-1 or
+    64-hex SHA-256, using `stat.S_IXUSR` for `100755` vs `100644` and Git's
+    directory trailing-slash sort order), and capturing `services.yml` bytes in
     memory during that exact same pass. Bytes are returned ONLY after
     `hmac.compare_digest(actual_tree, locked.tree)` succeeds.
-  - **Safe offline local-git staging (`cache_input_from_local_git_repo`):**
-    imports a pinned `LockedInput` from a local git repository/mirror (zero
-    network access), verifying `rev^{commit}`, `rev^{tree} == locked.tree`,
-    optional Gate-1 `rev` reachability from `ref` (`--verify-ref`), streaming
-    `git archive --format=tar <tree>` with strict tar member hardening,
-    re-verifying the staged tree via the pure-Python dir-fd verifier, and
-    promoting atomically into `<input_cache>/<tree>/`.
+  - **Raw-object dir-fd-anchored local-git staging (`cache_input_from_local_git_repo`):**
+    enumerates raw Git tree entries via `git ls-tree -r -z --full-tree` and reads
+    raw blobs via `git cat-file --batch` (independent of `.gitattributes`
+    `export-ignore` / filters) under a single monotonic deadline with concurrent
+    stdout/stderr draining. Pins the cache directory descriptor (`cache_fd`),
+    verifies kernel-inode ancestry disjointness against `site_root_fd`, and
+    performs all staging, verification, promotion, and cleanup strictly via
+    `dir_fd`-relative operations.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import hmac
-import io
 import os
-import shutil
+import secrets
+import selectors
 import stat
 import subprocess
-import tarfile
-import tempfile
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,18 +50,19 @@ from .lockfile import (
     MAX_FOREIGN_SERVICES_BYTES,
     LockedInput,
     LockfileError,
-    list_dir_fd_names,
     open_trusted_child_dir_fd,
     open_trusted_dir_fd,
 )
 from .workspace import cache_dir
 
 INPUT_CACHE_SUBDIR = "inputs"
-MAX_CACHED_TREE_FILES = 4096
+MAX_CACHED_TREE_ENTRIES = 4096  # total files + subdirectories across the tree
+MAX_CACHED_TREE_FILES = MAX_CACHED_TREE_ENTRIES  # alias for backwards compatibility
 MAX_CACHED_TREE_DEPTH = 32
 MAX_CACHED_TREE_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB per file
 MAX_CACHED_TREE_TOTAL_BYTES = 32 * 1024 * 1024  # 32 MiB total tree payload
-MAX_TAR_STREAM_BYTES = MAX_CACHED_TREE_TOTAL_BYTES * 2 + 1024 * 1024
+MAX_LS_TREE_BYTES = 4 * 1024 * 1024
+MAX_GIT_STDERR_BYTES = 64 * 1024
 GIT_SUBPROCESS_TIMEOUT = 30.0
 
 
@@ -116,6 +122,92 @@ def _git_tree_digest(entries: list[tuple[bytes, bytes, bytes]], hash_fn) -> byte
     return h.digest()
 
 
+def _walk_fd_ancestor_inodes(start_fd: int) -> set[tuple[int, int]]:
+    """Return `(st_dev, st_ino)` for `start_fd` and every directory ancestor up to `/`."""
+    inodes: set[tuple[int, int]] = set()
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    cur_fd = os.dup(start_fd)
+    try:
+        while True:
+            st = os.fstat(cur_fd)
+            key = (st.st_dev, st.st_ino)
+            if key in inodes:
+                break
+            inodes.add(key)
+            try:
+                parent_fd = os.open("..", dir_flags, dir_fd=cur_fd)
+            except OSError:
+                break
+            os.close(cur_fd)
+            cur_fd = parent_fd
+    finally:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+    return inodes
+
+
+def _verify_cache_fd_disjoint_from_site(
+    cache_fd: int,
+    resolved_cache: Path,
+    *,
+    site_root: Path | None = None,
+    site_root_fd: int | None = None,
+) -> None:
+    """Prove `cache_fd` is non-symlink, matches `resolved_cache`, and is disjoint from site-private."""
+    try:
+        st_cache_fd = os.fstat(cache_fd)
+        st_cache_live = os.lstat(resolved_cache)
+    except OSError as exc:
+        raise InputCacheError(f"cannot inspect input cache directory {resolved_cache}: {exc}") from exc
+    if (
+        stat.S_ISLNK(st_cache_live.st_mode)
+        or not stat.S_ISDIR(st_cache_live.st_mode)
+        or (st_cache_live.st_dev, st_cache_live.st_ino) != (st_cache_fd.st_dev, st_cache_fd.st_ino)
+    ):
+        raise InputCacheError(
+            f"input cache directory {resolved_cache} changed identity during open (refused)"
+        )
+    try:
+        if resolved_cache.resolve(strict=True) != resolved_cache:
+            raise InputCacheError(
+                f"input cache directory {resolved_cache} contains a symlinked ancestor (refused)"
+            )
+    except (OSError, RuntimeError) as exc:
+        raise InputCacheError(f"cannot resolve input cache directory {resolved_cache}: {exc}") from exc
+
+    if site_root_fd is not None:
+        try:
+            st_site = os.fstat(site_root_fd)
+        except OSError as exc:
+            raise InputCacheError(f"cannot inspect site directory descriptor: {exc}") from exc
+        site_id = (st_site.st_dev, st_site.st_ino)
+        cache_id = (st_cache_fd.st_dev, st_cache_fd.st_ino)
+        cache_ancestors = _walk_fd_ancestor_inodes(cache_fd)
+        site_ancestors = _walk_fd_ancestor_inodes(site_root_fd)
+        if site_id in cache_ancestors or cache_id in site_ancestors:
+            raise InputCacheError(
+                f"input cache directory {resolved_cache} overlaps site-private directory "
+                f"({site_root or '<pinned site>'}); keep the offline input cache outside site-private"
+            )
+
+    if site_root is not None:
+        try:
+            site_cmp = site_root if site_root_fd is not None else site_root.resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise InputCacheError(f"cannot resolve site directory {site_root}: {exc}") from exc
+        if (
+            resolved_cache == site_cmp
+            or resolved_cache.is_relative_to(site_cmp)
+            or site_cmp.is_relative_to(resolved_cache)
+        ):
+            raise InputCacheError(
+                f"input cache directory {resolved_cache} overlaps site-private directory ({site_cmp}); "
+                "keep the offline input cache outside site-private"
+            )
+
+
 def assert_isolated_input_cache_path(
     input_cache_dir: Path,
     *,
@@ -170,6 +262,39 @@ def assert_isolated_input_cache_path(
     return resolved
 
 
+def _iter_dir_fd_names_bounded(
+    dir_fd: int,
+    *,
+    label: str,
+    display_dir: Path,
+    remaining_budget: int,
+) -> list[str]:
+    """Stream directory entry names from `dir_fd`, aborting immediately if budget is exceeded."""
+    dup_fd = os.dup(dir_fd)
+    names: list[str] = []
+    try:
+        with os.scandir(dup_fd) as it:
+            for entry in it:
+                if len(names) >= remaining_budget:
+                    raise InputCacheError(
+                        f"{label} ({display_dir}): exceeds maximum of {MAX_CACHED_TREE_ENTRIES} "
+                        "total tree entries (files + directories)"
+                    )
+                names.append(entry.name)
+    except InputCacheError:
+        raise
+    except OSError as exc:
+        raise InputCacheError(f"cannot read {label} {display_dir}: {exc}") from exc
+    finally:
+        try:
+            os.fstat(dup_fd)
+        except OSError:
+            pass
+        else:
+            os.close(dup_fd)
+    return names
+
+
 def verify_and_read_tree_fd(
     root_fd: int,
     *,
@@ -183,14 +308,13 @@ def verify_and_read_tree_fd(
 
     Computes the exact Git tree object hash (SHA-1 for 40-hex, SHA-256 for 64-hex)
     strictly through anchored directory descriptors and captures `services.yml`
-    (or `site/services.yml`) bytes during that exact same read pass. Fails closed
-    if the computed root hash differs from `expected_tree`, if any unsafe entry
-    (symlink, FIFO, `.git`, empty dir, case-colliding sibling, size/file/depth
-    overflow) is encountered, or if `services.yml` layout is missing/ambiguous.
+    (or `site/services.yml`) bytes during that exact same read pass. Uses
+    `stat.S_IXUSR` for Git `100755` vs `100644` mode parity and bounds total
+    entries (files + directories) while iterating before sorting.
     """
     hash_fn = _hash_factory(expected_tree)
 
-    file_count = 0
+    entry_count = 0
     total_bytes = 0
     root_services: tuple[Path, bytes] | None = None
     sub_services: tuple[Path, bytes] | None = None
@@ -200,7 +324,7 @@ def verify_and_read_tree_fd(
     ignored_private: list[str] = []
 
     def _walk(cur_fd: int, cur_display: Path, rel_parts: tuple[str, ...]) -> bytes:
-        nonlocal file_count, total_bytes, root_services, sub_services
+        nonlocal entry_count, total_bytes, root_services, sub_services
         nonlocal wrong_case_root_services, wrong_case_site_dir, wrong_case_sub_services
 
         if len(rel_parts) > MAX_CACHED_TREE_DEPTH:
@@ -208,13 +332,23 @@ def verify_and_read_tree_fd(
                 f"cached input {namespace!r} ({cur_display}): exceeds maximum tree depth of {MAX_CACHED_TREE_DEPTH}"
             )
 
-        names = list_dir_fd_names(
-            cur_fd, label=f"cached input {namespace!r}", display_dir=cur_display
+        remaining = MAX_CACHED_TREE_ENTRIES - entry_count
+        if remaining <= 0:
+            raise InputCacheError(
+                f"cached input {namespace!r} ({display_root}): exceeds maximum of "
+                f"{MAX_CACHED_TREE_ENTRIES} total tree entries (files + directories)"
+            )
+        names = _iter_dir_fd_names_bounded(
+            cur_fd,
+            label=f"cached input {namespace!r}",
+            display_dir=cur_display,
+            remaining_budget=remaining,
         )
         if not names:
             raise InputCacheError(
                 f"cached input {namespace!r} ({cur_display}): empty directory is not a valid Git tree"
             )
+        entry_count += len(names)
 
         seen_folded: dict[str, str] = {}
         entries: list[tuple[bytes, bytes, bytes]] = []
@@ -274,13 +408,6 @@ def verify_and_read_tree_fd(
                     os.close(child_fd)
                 entries.append((b"40000", name_bytes, child_digest))
             elif stat.S_ISREG(st.st_mode):
-                file_count += 1
-                if file_count > MAX_CACHED_TREE_FILES:
-                    raise InputCacheError(
-                        f"cached input {namespace!r} ({display_root}): exceeds maximum of "
-                        f"{MAX_CACHED_TREE_FILES} files"
-                    )
-                # Open once via O_NOFOLLOW | O_NONBLOCK and inspect mode via fstat on the exact fd.
                 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
                 try:
                     file_fd = os.open(name, flags, dir_fd=cur_fd)
@@ -294,7 +421,8 @@ def verify_and_read_tree_fd(
                         raise InputCacheError(
                             f"cached input {namespace!r}: {entry_display} is not a regular file"
                         )
-                    mode_bytes = b"100755" if (fst.st_mode & 0o111) else b"100644"
+                    # Git index regular-file mode tracks the owner execute bit (S_IXUSR).
+                    mode_bytes = b"100755" if (fst.st_mode & stat.S_IXUSR) else b"100644"
                     chunks: list[bytes] = []
                     fsize = 0
                     while True:
@@ -457,76 +585,162 @@ def read_verified_cached_foreign_input(
         os.close(cache_fd)
 
 
-def _git_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env["GIT_TERMINAL_PROMPT"] = "0"
+def _offline_git_env(resolved_repo: Path) -> dict[str, str]:
+    """Minimal environment stripping ambient `GIT_*`/proxy vars and disabling all transports."""
+    env: dict[str, str] = {}
+    for key in ("PATH", "HOME", "TMPDIR", "USER", "LOGNAME"):
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
     env["LC_ALL"] = "C"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["GIT_ALLOW_PROTOCOL"] = "none"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CEILING_DIRECTORIES"] = str(resolved_repo.parent)
     return env
 
 
-def _run_git_stdout(repo_path: Path, args: list[str], *, label: str) -> str:
-    cmd = ["git", "-C", str(repo_path), "-c", "protocol.ext.allow=never", *args]
-    try:
-        proc = subprocess.run(
-            cmd,
-            env=_git_env(),
-            capture_output=True,
-            text=True,
-            timeout=GIT_SUBPROCESS_TIMEOUT,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise InputCacheError(f"failed running git for {label}: {exc}") from exc
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise InputCacheError(f"git {label} failed (exit {proc.returncode}): {detail}")
-    return proc.stdout.strip()
-
-
-def _run_git_archive_tar(repo_path: Path, tree_hash: str, *, label: str) -> bytes:
-    cmd = [
+def _offline_git_base_cmd(resolved_repo: Path) -> list[str]:
+    return [
         "git",
+        "--no-lazy-fetch",
+        "--no-replace-objects",
         "-C",
-        str(repo_path),
+        str(resolved_repo),
+        "-c",
+        "protocol.allow=never",
         "-c",
         "protocol.ext.allow=never",
-        "archive",
-        "--format=tar",
-        "--",
-        tree_hash,
+        "-c",
+        "protocol.file.allow=never",
+        "-c",
+        "protocol.http.allow=never",
+        "-c",
+        "protocol.https.allow=never",
+        "-c",
+        "protocol.ssh.allow=never",
+        "-c",
+        "protocol.git.allow=never",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
     ]
+
+
+def _run_git_bounded(
+    resolved_repo: Path,
+    args: list[str],
+    *,
+    label: str,
+    stdin_bytes: bytes | None = None,
+    max_stdout_bytes: int = 1024 * 1024,
+    max_stderr_bytes: int = MAX_GIT_STDERR_BYTES,
+    timeout: float = GIT_SUBPROCESS_TIMEOUT,
+) -> tuple[int, bytes, bytes]:
+    """Run an offline Git subprocess draining stdout/stderr concurrently under ONE monotonic deadline."""
+    cmd = [*_offline_git_base_cmd(resolved_repo), *args]
     try:
         proc = subprocess.Popen(
             cmd,
-            env=_git_env(),
+            env=_offline_git_env(resolved_repo),
+            stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
     except OSError as exc:
-        raise InputCacheError(f"failed spawning git archive for {label}: {exc}") from exc
+        raise InputCacheError(f"failed spawning git for {label}: {exc}") from exc
 
     assert proc.stdout is not None and proc.stderr is not None
-    chunks: list[bytes] = []
-    total = 0
+    sel = selectors.DefaultSelector()
+    stdout_chunks: list[bytes] = []
+    stdout_total = 0
+    stderr_chunks: list[bytes] = []
+    stderr_retained = 0
+    stdin_view = memoryview(stdin_bytes) if stdin_bytes is not None else None
+    stdin_offset = 0
+    deadline = time.monotonic() + timeout
+
     try:
-        while True:
-            chunk = proc.stdout.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_TAR_STREAM_BYTES:
+        os.set_blocking(proc.stdout.fileno(), False)
+        os.set_blocking(proc.stderr.fileno(), False)
+        sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        if proc.stdin is not None and stdin_view is not None:
+            if len(stdin_view) == 0:
+                proc.stdin.close()
+                proc.stdin = None
+            else:
+                os.set_blocking(proc.stdin.fileno(), False)
+                sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 proc.kill()
                 proc.wait(timeout=5.0)
-                raise InputCacheError(
-                    f"git archive stream for {label} exceeded {MAX_TAR_STREAM_BYTES} bytes"
-                )
-            chunks.append(chunk)
-        stderr_bytes = proc.stderr.read(65536)
-        rc = proc.wait(timeout=GIT_SUBPROCESS_TIMEOUT)
-    except subprocess.TimeoutExpired as exc:
-        proc.kill()
-        proc.wait(timeout=5.0)
-        raise InputCacheError(f"git archive timed out for {label}") from exc
+                raise InputCacheError(f"git {label} timed out after {timeout:.0f}s")
+            events = sel.select(timeout=min(remaining, 0.25))
+            for key, _ in events:
+                tag = key.data
+                fileobj = key.fileobj
+                if tag == "stdin":
+                    assert stdin_view is not None
+                    try:
+                        written = os.write(fileobj.fileno(), stdin_view[stdin_offset : stdin_offset + 65536])
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        sel.unregister(fileobj)
+                        fileobj.close()
+                        continue
+                    stdin_offset += written
+                    if stdin_offset >= len(stdin_view):
+                        sel.unregister(fileobj)
+                        fileobj.close()
+                elif tag == "stdout":
+                    try:
+                        chunk = os.read(fileobj.fileno(), 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        sel.unregister(fileobj)
+                        fileobj.close()
+                        continue
+                    stdout_total += len(chunk)
+                    if stdout_total > max_stdout_bytes:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
+                        raise InputCacheError(
+                            f"git {label} stdout exceeded {max_stdout_bytes} bytes"
+                        )
+                    stdout_chunks.append(chunk)
+                elif tag == "stderr":
+                    try:
+                        chunk = os.read(fileobj.fileno(), 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        sel.unregister(fileobj)
+                        fileobj.close()
+                        continue
+                    # Always drain stderr completely to prevent pipe deadlock, bounding retained bytes.
+                    if stderr_retained < max_stderr_bytes:
+                        take = min(len(chunk), max_stderr_bytes - stderr_retained)
+                        stderr_chunks.append(chunk[:take])
+                        stderr_retained += take
+
+        remaining = max(0.05, deadline - time.monotonic())
+        try:
+            rc = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.wait(timeout=5.0)
+            raise InputCacheError(f"git {label} timed out after {timeout:.0f}s") from exc
+        return rc, b"".join(stdout_chunks), b"".join(stderr_chunks)
     except BaseException:
         try:
             proc.kill()
@@ -534,154 +748,350 @@ def _run_git_archive_tar(repo_path: Path, tree_hash: str, *, label: str) -> byte
         except Exception:  # noqa: BLE001
             pass
         raise
-
-    if rc != 0:
-        err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-        raise InputCacheError(f"git archive for {label} failed (exit {rc}): {err_text}")
-    return b"".join(chunks)
-
-
-def _extract_tar_to_staging(tar_bytes: bytes, stage_dir: Path, *, label: str) -> None:
-    """Safely extract regular files & dirs from a `git archive` tar stream into `stage_dir`."""
-    try:
-        tf = tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:")
-    except (tarfile.TarError, OSError) as exc:
-        raise InputCacheError(f"invalid git archive tar stream for {label}: {exc}") from exc
-
-    create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    seen_folded_by_dir: dict[tuple[str, ...], dict[str, str]] = {}
-    file_count = 0
-    total_bytes = 0
-
-    with tf:
-        for member in tf.getmembers():
-            raw_name = member.name
-            if not raw_name or "\x00" in raw_name or raw_name.startswith("/"):
-                raise InputCacheError(f"{label}: unsafe tar member path {raw_name!r}")
-            cleaned = raw_name.rstrip("/")
-            if not cleaned:
-                continue
-            parts = tuple(cleaned.split("/"))
-            if any(p in ("", ".", "..") for p in parts):
-                raise InputCacheError(f"{label}: path traversal in tar member {raw_name!r}")
-            if any(p.casefold() == ".git" for p in parts):
-                raise InputCacheError(f"{label}: forbidden '.git' entry in tar member {raw_name!r}")
-            if len(parts) > MAX_CACHED_TREE_DEPTH + 1:
-                raise InputCacheError(
-                    f"{label}: tar member {raw_name!r} exceeds maximum depth of {MAX_CACHED_TREE_DEPTH}"
-                )
-
-            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-                raise InputCacheError(
-                    f"{label}: unsupported non-regular tar member {raw_name!r} "
-                    "(symlinks, hardlinks, FIFOs, and devices are forbidden in cached inputs)"
-                )
-            if not (member.isdir() or member.isreg()):
-                raise InputCacheError(f"{label}: unsupported tar member type for {raw_name!r}")
-
-            # Register every ancestor and leaf component for cross-OS case-collision refusal.
-            for idx in range(len(parts)):
-                parent_key = parts[:idx]
-                comp = parts[idx]
-                folded = comp.casefold()
-                dir_map = seen_folded_by_dir.setdefault(parent_key, {})
-                prev = dir_map.get(folded)
-                if prev is not None and prev != comp:
-                    raise InputCacheError(
-                        f"{label}: case-colliding entries {prev!r} and {comp!r} under "
-                        f"{'/'.join(parent_key) or '<root>'}"
-                    )
-                dir_map[folded] = comp
-
-            dest = stage_dir.joinpath(*parts)
+    finally:
+        for key in list(sel.get_map().values()):
             try:
-                if member.isdir():
-                    dest.mkdir(parents=True, mode=0o700, exist_ok=True)
-                    continue
+                sel.unregister(key.fileobj)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                key.fileobj.close()
+            except Exception:  # noqa: BLE001
+                pass
+        sel.close()
 
-                file_count += 1
-                if file_count > MAX_CACHED_TREE_FILES:
-                    raise InputCacheError(
-                        f"{label}: archive exceeds maximum of {MAX_CACHED_TREE_FILES} files"
-                    )
-                if member.size > MAX_CACHED_TREE_FILE_BYTES:
-                    raise InputCacheError(
-                        f"{label}: archive member {raw_name!r} exceeds {MAX_CACHED_TREE_FILE_BYTES} bytes"
-                    )
-                total_bytes += member.size
-                if total_bytes > MAX_CACHED_TREE_TOTAL_BYTES:
-                    raise InputCacheError(
-                        f"{label}: total extracted archive size exceeds {MAX_CACHED_TREE_TOTAL_BYTES} bytes"
-                    )
 
-                dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-                extracted = tf.extractfile(member)
-                if extracted is None:
-                    raise InputCacheError(f"{label}: cannot extract regular file {raw_name!r}")
-                with extracted:
-                    data = extracted.read(MAX_CACHED_TREE_FILE_BYTES + 1)
-                if len(data) > MAX_CACHED_TREE_FILE_BYTES:
-                    raise InputCacheError(
-                        f"{label}: archive member {raw_name!r} exceeded {MAX_CACHED_TREE_FILE_BYTES} bytes"
-                    )
-                file_mode = 0o700 if (member.mode & 0o111) else 0o600
-                try:
-                    out_fd = os.open(dest, create_flags, file_mode)
-                except FileExistsError as exc:
-                    raise InputCacheError(
-                        f"{label}: duplicate or colliding file {raw_name!r} in archive"
-                    ) from exc
-                try:
-                    fh = os.fdopen(out_fd, "wb")
-                except BaseException:
-                    os.close(out_fd)
-                    dest.unlink(missing_ok=True)
-                    raise
-                with fh:
-                    fh.write(data)
-                    os.fchmod(fh.fileno(), file_mode)
+def _run_git_stdout(resolved_repo: Path, args: list[str], *, label: str) -> str:
+    rc, out, err = _run_git_bounded(resolved_repo, args, label=label)
+    if rc != 0:
+        detail = (err or out).decode("utf-8", errors="replace").strip()
+        raise InputCacheError(f"git {label} failed (exit {rc}): {detail}")
+    return out.decode("utf-8", errors="replace").strip()
+
+
+def _enumerate_raw_tree_blobs(
+    resolved_repo: Path, tree_hash: str, *, expected_hash_len: int, label: str
+) -> list[tuple[bytes, bytes, tuple[str, ...]]]:
+    """Enumerate raw Git tree blobs via `git ls-tree -r -z --full-tree` (ignores `.gitattributes`).
+
+    Returns `[(mode_bytes, oid_bytes, path_parts), ...]`, enforcing the exact same
+    `MAX_CACHED_TREE_ENTRIES` (files + distinct dirs), `MAX_CACHED_TREE_DEPTH`,
+    non-symlink/non-submodule, non-`.git`, and case-collision rules as on-disk verification.
+    """
+    rc, out, err = _run_git_bounded(
+        resolved_repo,
+        ["ls-tree", "-r", "-z", "--full-tree", "--", tree_hash],
+        label=f"ls-tree {label}",
+        max_stdout_bytes=MAX_LS_TREE_BYTES,
+    )
+    if rc != 0:
+        detail = (err or out).decode("utf-8", errors="replace").strip()
+        raise InputCacheError(f"git ls-tree for {label} failed (exit {rc}): {detail}")
+    if not out:
+        raise InputCacheError(f"{label}: Git tree {tree_hash} is empty")
+    if not out.endswith(b"\x00"):
+        raise InputCacheError(f"{label}: malformed git ls-tree output (missing NUL terminator)")
+
+    blobs: list[tuple[bytes, bytes, tuple[str, ...]]] = []
+    seen_dirs: set[tuple[str, ...]] = set()
+    seen_files: set[tuple[str, ...]] = set()
+    seen_folded_by_dir: dict[tuple[str, ...], dict[str, str]] = {}
+    entry_count = 0
+
+    pos = 0
+    end = len(out)
+    while pos < end:
+        nul = out.find(b"\x00", pos)
+        if nul == -1:
+            break
+        rec = out[pos:nul]
+        pos = nul + 1
+        if not rec:
+            continue
+        tab = rec.find(b"\t")
+        if tab == -1:
+            raise InputCacheError(f"{label}: malformed ls-tree record {rec!r}")
+        meta = rec[:tab].split(b" ")
+        path_bytes = rec[tab + 1 :]
+        if len(meta) != 3 or not path_bytes:
+            raise InputCacheError(f"{label}: malformed ls-tree metadata {rec!r}")
+        mode_b, obj_type_b, oid_b = meta
+        if obj_type_b != b"blob" or mode_b not in (b"100644", b"100755"):
+            raise InputCacheError(
+                f"{label}: unsupported Git tree entry {os.fsdecode(path_bytes)!r} "
+                f"(mode={mode_b.decode('ascii', 'replace')} type={obj_type_b.decode('ascii', 'replace')}; "
+                "only 100644 and 100755 regular blobs are allowed)"
+            )
+        oid_str = oid_b.decode("ascii", errors="replace")
+        if not GIT_HASH_RE.match(oid_str) or len(oid_str) != expected_hash_len:
+            raise InputCacheError(f"{label}: invalid blob object id {oid_str!r}")
+        if b"\x00" in path_bytes or path_bytes.startswith(b"/"):
+            raise InputCacheError(f"{label}: unsafe Git path {path_bytes!r}")
+
+        path_str = os.fsdecode(path_bytes)
+        parts = tuple(path_str.split("/"))
+        if any(p in ("", ".", "..") for p in parts):
+            raise InputCacheError(f"{label}: invalid path segments in {path_str!r}")
+        if any(p.casefold() == ".git" for p in parts):
+            raise InputCacheError(f"{label}: forbidden '.git' path component in {path_str!r}")
+        if len(parts) - 1 > MAX_CACHED_TREE_DEPTH:
+            raise InputCacheError(
+                f"{label}: path {path_str!r} exceeds maximum tree depth of {MAX_CACHED_TREE_DEPTH}"
+            )
+        if parts in seen_files:
+            raise InputCacheError(f"{label}: duplicate path {path_str!r} in Git tree")
+        seen_files.add(parts)
+
+        # Register ancestor directories + leaf and enforce unified entry count budget incrementally.
+        for idx in range(len(parts)):
+            parent_key = parts[:idx]
+            comp = parts[idx]
+            folded = comp.casefold()
+            dir_map = seen_folded_by_dir.setdefault(parent_key, {})
+            prev = dir_map.get(folded)
+            if prev is not None and prev != comp:
+                raise InputCacheError(
+                    f"{label}: case-colliding entries {prev!r} and {comp!r} under "
+                    f"{'/'.join(parent_key) or '<root>'}"
+                )
+            dir_map[folded] = comp
+            if idx < len(parts) - 1:
+                dir_key = parts[: idx + 1]
+                if dir_key not in seen_dirs:
+                    seen_dirs.add(dir_key)
+                    entry_count += 1
+                    if entry_count > MAX_CACHED_TREE_ENTRIES:
+                        raise InputCacheError(
+                            f"{label}: exceeds maximum of {MAX_CACHED_TREE_ENTRIES} "
+                            "total tree entries (files + directories)"
+                        )
+        entry_count += 1
+        if entry_count > MAX_CACHED_TREE_ENTRIES:
+            raise InputCacheError(
+                f"{label}: exceeds maximum of {MAX_CACHED_TREE_ENTRIES} "
+                "total tree entries (files + directories)"
+            )
+        blobs.append((mode_b, oid_b, parts))
+
+    if not blobs:
+        raise InputCacheError(f"{label}: Git tree {tree_hash} contains no regular files")
+    return blobs
+
+
+def _read_raw_git_blobs_batch(
+    resolved_repo: Path,
+    blobs: list[tuple[bytes, bytes, tuple[str, ...]]],
+    *,
+    label: str,
+) -> list[tuple[bytes, tuple[str, ...], bytes]]:
+    """Read exact raw blob contents from `resolved_repo` via one offline `git cat-file --batch` call."""
+    stdin_payload = b"".join(oid_b + b"\n" for _, oid_b, _ in blobs)
+    max_batch_out = MAX_CACHED_TREE_TOTAL_BYTES + len(blobs) * 160 + 65536
+    rc, out, err = _run_git_bounded(
+        resolved_repo,
+        ["cat-file", "--batch"],
+        label=f"cat-file --batch {label}",
+        stdin_bytes=stdin_payload,
+        max_stdout_bytes=max_batch_out,
+    )
+    if rc != 0:
+        detail = (err or out).decode("utf-8", errors="replace").strip()
+        raise InputCacheError(f"git cat-file --batch for {label} failed (exit {rc}): {detail}")
+
+    results: list[tuple[bytes, tuple[str, ...], bytes]] = []
+    pos = 0
+    total_bytes = 0
+    out_len = len(out)
+
+    for mode_b, expected_oid_b, parts in blobs:
+        nl = out.find(b"\n", pos)
+        if nl == -1:
+            raise InputCacheError(f"{label}: truncated git cat-file --batch stream for {'/'.join(parts)!r}")
+        header = out[pos:nl]
+        pos = nl + 1
+        if header.endswith(b" missing"):
+            raise InputCacheError(
+                f"{label}: local repository {resolved_repo} is missing object "
+                f"{expected_oid_b.decode('ascii')} for {'/'.join(parts)!r} "
+                "(offline mode; lazy fetching disabled)"
+            )
+        h_parts = header.split(b" ")
+        if len(h_parts) != 3 or h_parts[0] != expected_oid_b or h_parts[1] != b"blob":
+            raise InputCacheError(
+                f"{label}: unexpected git cat-file header {header!r} for {'/'.join(parts)!r}"
+            )
+        try:
+            size = int(h_parts[2])
+        except ValueError as exc:
+            raise InputCacheError(f"{label}: invalid blob size in header {header!r}") from exc
+        if size < 0 or size > MAX_CACHED_TREE_FILE_BYTES:
+            raise InputCacheError(
+                f"{label}: blob {'/'.join(parts)!r} size ({size} bytes) exceeds "
+                f"limit of {MAX_CACHED_TREE_FILE_BYTES} bytes"
+            )
+        total_bytes += size
+        if total_bytes > MAX_CACHED_TREE_TOTAL_BYTES:
+            raise InputCacheError(
+                f"{label}: total tree payload exceeds {MAX_CACHED_TREE_TOTAL_BYTES} bytes"
+            )
+        if pos + size + 1 > out_len or out[pos + size : pos + size + 1] != b"\n":
+            raise InputCacheError(
+                f"{label}: truncated blob payload in git cat-file stream for {'/'.join(parts)!r}"
+            )
+        raw = out[pos : pos + size]
+        pos += size + 1
+        results.append((mode_b, parts, raw))
+
+    if pos != out_len:
+        raise InputCacheError(f"{label}: unexpected trailing bytes in git cat-file --batch stream")
+    return results
+
+
+def _write_blob_under_dir_fd(
+    stage_fd: int,
+    stage_display: Path,
+    parts: tuple[str, ...],
+    mode_b: bytes,
+    raw: bytes,
+    *,
+    label: str,
+) -> None:
+    """Write a single file strictly relative to `stage_fd` using `O_DIRECTORY | O_NOFOLLOW` and `O_EXCL`."""
+    opened_fds: list[int] = []
+    cur_fd = stage_fd
+    cur_display = stage_display
+    try:
+        for comp in parts[:-1]:
+            cur_display = cur_display / comp
+            try:
+                os.mkdir(comp, 0o700, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
             except OSError as exc:
-                raise InputCacheError(f"{label}: failed extracting tar member {raw_name!r}: {exc}") from exc
+                raise InputCacheError(f"{label}: cannot create directory {cur_display}: {exc}") from exc
+            next_fd = open_trusted_child_dir_fd(
+                cur_fd, comp, display_path=cur_display, label=label, nofollow=True
+            )
+            opened_fds.append(next_fd)
+            cur_fd = next_fd
+
+        leaf = parts[-1]
+        leaf_display = cur_display / leaf
+        file_mode = 0o700 if mode_b == b"100755" else 0o600
+        create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            out_fd = os.open(leaf, create_flags, file_mode, dir_fd=cur_fd)
+        except FileExistsError as exc:
+            raise InputCacheError(f"{label}: colliding file {leaf_display}") from exc
+        except OSError as exc:
+            raise InputCacheError(f"{label}: cannot create {leaf_display}: {exc}") from exc
+        try:
+            fh = os.fdopen(out_fd, "wb")
+        except BaseException:
+            os.close(out_fd)
+            try:
+                os.unlink(leaf, dir_fd=cur_fd)
+            except OSError:
+                pass
+            raise
+        with fh:
+            fh.write(raw)
+            os.fchmod(fh.fileno(), file_mode)
+    finally:
+        for fd in reversed(opened_fds):
+            os.close(fd)
+
+
+def _rmtree_dir_fd(parent_fd: int, name: str) -> None:
+    """Recursively remove `name` strictly relative to `parent_fd` without following symlinks."""
+    try:
+        st = os.lstat(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        try:
+            os.unlink(name, dir_fd=parent_fd)
+        except OSError:
+            pass
+        return
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        child_fd = os.open(name, dir_flags, dir_fd=parent_fd)
+    except OSError:
+        return
+    try:
+        dup_fd = os.dup(child_fd)
+        entries: list[str] = []
+        try:
+            with os.scandir(dup_fd) as it:
+                entries = [e.name for e in it]
+        finally:
+            try:
+                os.fstat(dup_fd)
+            except OSError:
+                pass
+            else:
+                os.close(dup_fd)
+        for child_name in entries:
+            _rmtree_dir_fd(child_fd, child_name)
+    finally:
+        os.close(child_fd)
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+    except OSError:
+        pass
 
 
 @contextlib.contextmanager
-def _input_cache_lock(input_cache_dir: Path) -> Iterator[None]:
-    """Serialize promotions inside `input_cache_dir` via a private `O_NOFOLLOW` lockfile."""
-    if input_cache_dir.is_symlink():
-        raise InputCacheError(f"refusing symlinked input cache directory: {input_cache_dir}")
+def _input_cache_lock(
+    input_cache_dir: Path,
+    *,
+    site_root: Path | None = None,
+    site_root_fd: int | None = None,
+) -> Iterator[tuple[int, Path]]:
+    """Pin `input_cache_dir` as `cache_fd`, verify disjointness from site-private, and hold `.cache.lock`."""
+    assert_isolated_input_cache_path(
+        input_cache_dir, site_root=site_root, site_root_fd=site_root_fd
+    )
     try:
         input_cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError as exc:
         raise InputCacheError(f"cannot create input cache directory {input_cache_dir}: {exc}") from exc
 
-    dir_fd, _ = open_trusted_dir_fd(
+    cache_fd, resolved_cache = open_trusted_dir_fd(
         input_cache_dir, label="offline input cache directory", nofollow=True
     )
     lock_fd: int | None = None
     try:
+        _verify_cache_fd_disjoint_from_site(
+            cache_fd, resolved_cache, site_root=site_root, site_root_fd=site_root_fd
+        )
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         try:
-            lock_fd = os.open(".cache.lock", flags, 0o600, dir_fd=dir_fd)
+            lock_fd = os.open(".cache.lock", flags, 0o600, dir_fd=cache_fd)
         except OSError as exc:
             raise InputCacheError(
-                f"cannot open input cache lock under {input_cache_dir}: {exc}"
+                f"cannot open input cache lock under {resolved_cache}: {exc}"
             ) from exc
         st = os.fstat(lock_fd)
         if not stat.S_ISREG(st.st_mode):
-            raise InputCacheError(f"input cache lock under {input_cache_dir} is not a regular file")
+            raise InputCacheError(f"input cache lock under {resolved_cache} is not a regular file")
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        yield
+        yield cache_fd, resolved_cache
     finally:
         if lock_fd is not None:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
             finally:
                 os.close(lock_fd)
-        os.close(dir_fd)
+        os.close(cache_fd)
 
 
-def _verify_ref_ancestry(repo_path: Path, locked: LockedInput) -> None:
-    """Gate-1 provenance check: verify `locked.rev` is an ancestor of `locked.ref` in `repo_path`."""
+def _verify_ref_ancestry(resolved_repo: Path, locked: LockedInput) -> None:
+    """Gate-1 provenance check: verify `locked.rev` is an ancestor of `locked.ref` in `resolved_repo`."""
     candidates: list[str]
     if locked.ref.startswith("refs/"):
         candidates = [f"{locked.ref}^{{commit}}"]
@@ -693,7 +1103,7 @@ def _verify_ref_ancestry(repo_path: Path, locked: LockedInput) -> None:
     for spec in candidates:
         try:
             ref_commit = _run_git_stdout(
-                repo_path,
+                resolved_repo,
                 ["rev-parse", "--verify", "--end-of-options", spec],
                 label=f"resolve ref {locked.ref!r}",
             )
@@ -702,42 +1112,49 @@ def _verify_ref_ancestry(repo_path: Path, locked: LockedInput) -> None:
             last_err = exc
     if ref_commit is None:
         raise InputCacheError(
-            f"pinned input {locked.name!r}: ref {locked.ref!r} not found in local repo {repo_path}"
+            f"pinned input {locked.name!r}: ref {locked.ref!r} not found in local repo {resolved_repo}"
         ) from last_err
 
-    cmd = [
-        "git",
-        "-C",
-        str(repo_path),
-        "-c",
-        "protocol.ext.allow=never",
-        "merge-base",
-        "--is-ancestor",
-        "--",
-        locked.rev,
-        ref_commit,
-    ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            env=_git_env(),
-            capture_output=True,
-            text=True,
-            timeout=GIT_SUBPROCESS_TIMEOUT,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise InputCacheError(f"failed checking ref ancestry for {locked.name!r}: {exc}") from exc
-    if proc.returncode == 1:
+    rc, out, err = _run_git_bounded(
+        resolved_repo,
+        ["merge-base", "--is-ancestor", "--", locked.rev, ref_commit],
+        label=f"check ref ancestry for {locked.name!r}",
+    )
+    if rc == 1:
         raise InputCacheError(
             f"pinned input {locked.name!r}: rev {locked.rev} is NOT an ancestor of ref "
-            f"{locked.ref!r} ({ref_commit}) in {repo_path} (change-process.md §2 rule 3)"
+            f"{locked.ref!r} ({ref_commit}) in {resolved_repo} (change-process.md §2 rule 3)"
         )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
+    if rc != 0:
+        detail = (err or out).decode("utf-8", errors="replace").strip()
         raise InputCacheError(
-            f"pinned input {locked.name!r}: git merge-base failed (exit {proc.returncode}): {detail}"
+            f"pinned input {locked.name!r}: git merge-base failed (exit {rc}): {detail}"
         )
+
+
+def _verify_existing_entry_in_fd(
+    cache_fd: int, resolved_cache: Path, locked: LockedInput
+) -> VerifiedCachedInput:
+    assert locked.namespace is not None
+    tree_display = resolved_cache / locked.tree
+    tree_fd = open_trusted_child_dir_fd(
+        cache_fd,
+        locked.tree,
+        display_path=tree_display,
+        label=f"cached tree for foreign input {locked.namespace!r}",
+        nofollow=True,
+    )
+    try:
+        return verify_and_read_tree_fd(
+            tree_fd,
+            display_root=tree_display,
+            expected_tree=locked.tree,
+            namespace=locked.namespace,
+            input_name=locked.name,
+            rev=locked.rev,
+        )
+    finally:
+        os.close(tree_fd)
 
 
 def cache_input_from_local_git_repo(
@@ -746,8 +1163,20 @@ def cache_input_from_local_git_repo(
     input_cache_dir: Path,
     *,
     verify_ref: bool = False,
+    site_root: Path | None = None,
+    site_root_fd: int | None = None,
 ) -> VerifiedCachedInput:
-    """Verify `locked` against local git repository `repo_path` and atomically cache `<tree>`."""
+    """Verify `locked` against local git repository `repo_path` and stage `<tree>` via `cache_fd`.
+
+    Availability / recovery semantics (corrupt-entry repair):
+      - Valid existing cache entries are never moved or disrupted.
+      - When repairing an already-corrupt destination directory under `_input_cache_lock`,
+        the corrupt directory is renamed to a hidden `.replace-*` sibling before the
+        verified staging directory is renamed into place. Concurrent lock-free readers
+        may transiently observe a missing entry during that brief repair window (never
+        unauthenticated bytes), and an interrupted repair can be retried cleanly by
+        re-running `tendcf lock cache-input`.
+    """
     if locked.namespace is None:
         raise InputCacheError(
             f"site.lock input {locked.name!r} has no foreign namespace (only foreign inputs cache services.yml)"
@@ -764,7 +1193,7 @@ def cache_input_from_local_git_repo(
     if not resolved_repo.is_dir():
         raise InputCacheError(f"local git repository path is not a directory: {resolved_repo}")
 
-    # 1. Verify commit exists and its tree matches locked.tree exactly.
+    # 1. Verify commit exists and its tree matches locked.tree exactly (strictly offline, no replace-objects).
     actual_rev = _run_git_stdout(
         resolved_repo,
         ["rev-parse", "--verify", "--end-of-options", f"{locked.rev}^{{commit}}"],
@@ -788,34 +1217,41 @@ def cache_input_from_local_git_repo(
     if verify_ref:
         _verify_ref_ancestry(resolved_repo, locked)
 
-    # 2. Export tree via bounded tar stream, extract safely into a private staging dir, and re-verify.
-    tar_bytes = _run_git_archive_tar(
-        resolved_repo, locked.tree, label=f"input {locked.name!r} tree {locked.tree}"
+    # 2. Enumerate raw tree entries & read raw blob objects directly (immune to .gitattributes/export-ignore).
+    label = f"input {locked.name!r} tree {locked.tree}"
+    blobs = _enumerate_raw_tree_blobs(
+        resolved_repo, locked.tree, expected_hash_len=len(locked.tree), label=label
     )
+    blob_payloads = _read_raw_git_blobs_batch(resolved_repo, blobs, label=label)
 
-    assert_isolated_input_cache_path(input_cache_dir)
-    with _input_cache_lock(input_cache_dir):
-        resolved_cache = input_cache_dir.resolve(strict=True)
-        dest_dir = resolved_cache / locked.tree
-        if dest_dir.is_symlink():
-            raise InputCacheError(f"refusing symlinked cache entry at {dest_dir}")
-
-        stage_dir = Path(
-            tempfile.mkdtemp(prefix=f".stage-{locked.tree[:12]}-", dir=str(resolved_cache))
-        )
-        os.chmod(stage_dir, 0o700)
-        backup_dir: Path | None = None
+    # 3. Pin `cache_fd`, verify disjointness from site-private, and perform ALL writes via `cache_fd`!
+    with _input_cache_lock(
+        input_cache_dir, site_root=site_root, site_root_fd=site_root_fd
+    ) as (cache_fd, resolved_cache):
+        dest_display = resolved_cache / locked.tree
         try:
-            _extract_tar_to_staging(
-                tar_bytes, stage_dir, label=f"input {locked.name!r} tree {locked.tree}"
-            )
-            stage_fd, stage_resolved = open_trusted_dir_fd(
-                stage_dir, label=f"staged tree {locked.tree}", nofollow=True
+            dest_st = os.lstat(locked.tree, dir_fd=cache_fd)
+        except FileNotFoundError:
+            dest_st = None
+        except OSError as exc:
+            raise InputCacheError(f"cannot inspect cache destination {dest_display}: {exc}") from exc
+        if dest_st is not None and stat.S_ISLNK(dest_st.st_mode):
+            raise InputCacheError(f"refusing symlinked cache entry at {dest_display}")
+
+        stage_name = f".stage-{locked.tree[:12]}-{secrets.token_hex(6)}"
+        stage_display = resolved_cache / stage_name
+        backup_name: str | None = None
+        try:
+            os.mkdir(stage_name, 0o700, dir_fd=cache_fd)
+            stage_fd = open_trusted_child_dir_fd(
+                cache_fd, stage_name, display_path=stage_display, label=f"staged tree {locked.tree}", nofollow=True
             )
             try:
+                for mode_b, parts, raw in blob_payloads:
+                    _write_blob_under_dir_fd(stage_fd, stage_display, parts, mode_b, raw, label=label)
                 verify_and_read_tree_fd(
                     stage_fd,
-                    display_root=stage_resolved,
+                    display_root=stage_display,
                     expected_tree=locked.tree,
                     namespace=locked.namespace,
                     input_name=locked.name,
@@ -824,41 +1260,38 @@ def cache_input_from_local_git_repo(
             finally:
                 os.close(stage_fd)
 
-            if dest_dir.exists():
-                # Keep an already-valid entry untouched; atomically replace a corrupt one.
+            if dest_st is not None:
                 try:
-                    existing = read_verified_cached_foreign_input(
-                        resolved_cache, locked, nofollow_cache_root=True
-                    )
-                except InputCacheError:
-                    backup_dir = Path(
-                        tempfile.mkdtemp(
-                            prefix=f".replace-{locked.tree[:12]}-", dir=str(resolved_cache)
-                        )
-                    )
-                    backup_dir.rmdir()
-                    os.replace(dest_dir, backup_dir)
-                    os.replace(stage_dir, dest_dir)
+                    existing = _verify_existing_entry_in_fd(cache_fd, resolved_cache, locked)
+                except LockfileError:
+                    backup_name = f".replace-{locked.tree[:12]}-{secrets.token_hex(6)}"
+                    os.rename(locked.tree, backup_name, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
+                    os.rename(stage_name, locked.tree, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
                 else:
-                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    _rmtree_dir_fd(cache_fd, stage_name)
                     return existing
             else:
-                os.replace(stage_dir, dest_dir)
-        except BaseException:
-            if backup_dir is not None and backup_dir.exists() and not dest_dir.exists():
                 try:
-                    os.replace(backup_dir, dest_dir)
-                except OSError:
-                    pass
-            shutil.rmtree(stage_dir, ignore_errors=True)
+                    os.rename(stage_name, locked.tree, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                        existing = _verify_existing_entry_in_fd(cache_fd, resolved_cache, locked)
+                        _rmtree_dir_fd(cache_fd, stage_name)
+                        return existing
+                    raise InputCacheError(f"cannot promote cached tree {dest_display}: {exc}") from exc
+        except BaseException:
+            if backup_name is not None:
+                try:
+                    os.lstat(locked.tree, dir_fd=cache_fd)
+                except FileNotFoundError:
+                    try:
+                        os.rename(backup_name, locked.tree, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
+                    except OSError:
+                        pass
+            _rmtree_dir_fd(cache_fd, stage_name)
             raise
         else:
-            if backup_dir is not None and backup_dir.exists():
-                if backup_dir.is_dir() and not backup_dir.is_symlink():
-                    shutil.rmtree(backup_dir, ignore_errors=True)
-                else:
-                    backup_dir.unlink(missing_ok=True)
+            if backup_name is not None:
+                _rmtree_dir_fd(cache_fd, backup_name)
 
-        return read_verified_cached_foreign_input(
-            resolved_cache, locked, nofollow_cache_root=True
-        )
+        return _verify_existing_entry_in_fd(cache_fd, resolved_cache, locked)

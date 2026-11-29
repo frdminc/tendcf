@@ -549,7 +549,7 @@ def test_cache_input_provenance_verify_ref_and_symlink_repo_refusal(tmp_path: Pa
         },
     )
     locked_sym = load_site_lock(lock_sym_p).foreign_by_namespace["alice"]
-    with pytest.raises(InputCacheError, match="unsupported non-regular tar member"):
+    with pytest.raises(InputCacheError, match="unsupported Git tree entry|only 100644 and 100755"):
         cache_input_from_local_git_repo(sym_repo, locked_sym, cache)
 
 
@@ -836,3 +836,319 @@ def test_mixed_pinned_and_dev_override_foreign_inputs_and_missing_cache_refusal(
             site_lock=site_lock,
             input_cache=cache,
         )
+
+
+# ---------------------------------------------------------------------------
+# 5. PR #130 Round 1 frontier review regressions (H1, H2, M1, M2, M3, M4, M5)
+# ---------------------------------------------------------------------------
+
+
+def test_r1_h1_cache_root_replacement_during_staging_stays_pinned_to_original_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tendcf.input_cache as ic_mod
+
+    priv = tmp_path / "site-private"
+    priv.mkdir()
+    alice_repo = tmp_path / "alice-h1"
+    rev, tree = _init_git_repo(alice_repo, {"services.yml": (_alice_services_yaml(), 0o644)})
+    lock_p = _write_canonical_lock(
+        priv,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev,
+                "tree": tree,
+                "namespace": "alice",
+            }
+        },
+    )
+    locked = load_site_lock(lock_p).foreign_by_namespace["alice"]
+    cache = tmp_path / "live-cache"
+    moved_cache = tmp_path / "moved-orig-cache"
+
+    site_fd, site_canonical = open_trusted_dir_fd(priv, label="priv site")
+    try:
+        # 1. Kernel-inode disjointness rejects cache nested inside site_root_fd.
+        nested_cache = priv / "nested-cache"
+        nested_cache.mkdir()
+        with pytest.raises(InputCacheError, match="overlaps site-private"):
+            cache_input_from_local_git_repo(
+                alice_repo, locked, nested_cache, site_root=site_canonical, site_root_fd=site_fd
+            )
+
+        # 2. Swap `cache` to a symlink -> `priv` RIGHT AFTER `_input_cache_lock` pins `cache_fd`
+        #    and BEFORE `_write_blob_under_dir_fd` writes staged files!
+        orig_write = ic_mod._write_blob_under_dir_fd
+        swapped = {"done": False}
+
+        def _swap_before_write(*args: Any, **kwargs: Any) -> Any:
+            if not swapped["done"]:
+                swapped["done"] = True
+                cache.rename(moved_cache)
+                cache.symlink_to(priv)
+            return orig_write(*args, **kwargs)
+
+        monkeypatch.setattr(ic_mod, "_write_blob_under_dir_fd", _swap_before_write)
+        verified = cache_input_from_local_git_repo(
+            alice_repo, locked, cache, site_root=site_canonical, site_root_fd=site_fd
+        )
+        assert swapped["done"] is True
+        assert verified.tree == tree
+        # ALL writes landed strictly inside the original moved_cache inode, NEVER inside site-private!
+        assert (moved_cache / tree / "services.yml").is_file()
+        assert not (priv / tree).exists()
+        assert not any(p.name.startswith(".stage-") for p in priv.iterdir())
+    finally:
+        os.close(site_fd)
+
+
+def test_r1_h2_partial_clone_missing_promised_object_fails_locally_without_fetching(
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "src-repo"
+    rev, tree = _init_git_repo(src, {"services.yml": (_alice_services_yaml(), 0o644)})
+    _git(src, "config", "uploadpack.allowFilter", "true")
+
+    partial = tmp_path / "partial-clone"
+    _git(tmp_path, "clone", "--filter=blob:none", "--no-checkout", f"file://{src}", str(partial))
+    missing_before = _git(partial, "rev-list", "--objects", "--all", "--missing=print")
+    assert "?" in missing_before, f"expected promised missing blob in partial clone, got: {missing_before}"
+
+    lock_dir = tmp_path / "priv-h2"
+    lock_dir.mkdir()
+    lock_p = _write_canonical_lock(
+        lock_dir,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev,
+                "tree": tree,
+                "namespace": "alice",
+            }
+        },
+    )
+    locked = load_site_lock(lock_p).foreign_by_namespace["alice"]
+    cache = tmp_path / "cache-h2"
+
+    with pytest.raises(InputCacheError, match="missing object|lazy fetching disabled"):
+        cache_input_from_local_git_repo(partial, locked, cache)
+
+    # Promised object MUST still be missing (zero transport fetches, zero repo mutation)!
+    missing_after = _git(partial, "rev-list", "--objects", "--all", "--missing=print")
+    assert missing_after == missing_before
+
+
+def test_r1_m1_bounded_git_drains_heavy_stderr_and_enforces_monotonic_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import tendcf.input_cache as ic_mod
+
+    # 1. Heavy stderr (>256 KiB) alongside stdout drains concurrently with zero deadlock and bounded diagnostics.
+    monkeypatch.setattr(ic_mod, "_offline_git_base_cmd", lambda _repo: [sys.executable, "-c"])
+    rc, out, err = ic_mod._run_git_bounded(
+        tmp_path,
+        [
+            "import sys; sys.stderr.buffer.write(b'E' * 262144); sys.stderr.buffer.flush(); "
+            "sys.stdout.buffer.write(b'OK-STDOUT'); sys.stdout.buffer.flush()"
+        ],
+        label="stderr-drain-test",
+        timeout=5.0,
+    )
+    assert rc == 0
+    assert out == b"OK-STDOUT"
+    assert len(err) == ic_mod.MAX_GIT_STDERR_BYTES
+
+    # 2. Stalled process holding stdout open is killed cleanly within one monotonic deadline.
+    with pytest.raises(InputCacheError, match="timed out"):
+        ic_mod._run_git_bounded(
+            tmp_path,
+            ["import time; time.sleep(10)"],
+            label="timeout-test",
+            timeout=0.3,
+        )
+
+
+def test_r1_m2_export_ignore_gitattributes_repo_imports_cleanly_with_exact_tree_hash(
+    tmp_path: Path,
+) -> None:
+    files = {
+        ".gitattributes": (b"secret-ignored.txt export-ignore\nservices.yml export-ignore\n", 0o644),
+        "secret-ignored.txt": (b"tracked even though export-ignore is set\n", 0o644),
+        "services.yml": (_alice_services_yaml(), 0o644),
+    }
+    repo = tmp_path / "alice-export-ignore"
+    rev, tree = _init_git_repo(repo, files)
+
+    lock_dir = tmp_path / "priv-m2"
+    lock_dir.mkdir()
+    lock_p = _write_canonical_lock(
+        lock_dir,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev,
+                "tree": tree,
+                "namespace": "alice",
+            }
+        },
+    )
+    locked = load_site_lock(lock_p).foreign_by_namespace["alice"]
+    cache = tmp_path / "cache-m2"
+
+    verified = cache_input_from_local_git_repo(repo, locked, cache, verify_ref=True)
+    assert verified.tree == tree
+    assert (cache / tree / "secret-ignored.txt").read_bytes() == files["secret-ignored.txt"][0]
+    assert verified.services_bytes == files["services.yml"][0]
+
+
+def test_r1_m3_ambient_git_dir_and_replace_objects_cannot_redirect_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Genuine repo
+    repo = tmp_path / "alice-genuine"
+    rev_real, tree_real = _init_git_repo(repo, {"services.yml": (_alice_services_yaml(), 0o644)})
+
+    # Create a second commit with different content, then install a `git replace` mapping rev_real -> rev_fake!
+    (repo / "extra.txt").write_text("replaced-payload\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "second commit")
+    rev_fake = _git(repo, "rev-parse", "HEAD")
+    tree_fake = _git(repo, "rev-parse", "HEAD^{tree}")
+    assert tree_fake != tree_real
+    _git(repo, "replace", rev_real, rev_fake)
+
+    # Also create an unrelated repo and poison ambient GIT_DIR pointing to it!
+    decoy = tmp_path / "decoy-repo"
+    _init_git_repo(decoy, {"services.yml": (b"decoy: true\n", 0o644)})
+    monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
+
+    lock_dir = tmp_path / "priv-m3"
+    lock_dir.mkdir()
+    # 1. Pinning the REAL rev + REAL tree succeeds despite poisoned GIT_DIR and git-replace!
+    lock_real_p = _write_canonical_lock(
+        lock_dir,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev_real,
+                "tree": tree_real,
+                "namespace": "alice",
+            }
+        },
+    )
+    locked_real = load_site_lock(lock_real_p).foreign_by_namespace["alice"]
+    cache = tmp_path / "cache-m3"
+    verified = cache_input_from_local_git_repo(repo, locked_real, cache, verify_ref=True)
+    assert verified.tree == tree_real
+    assert not (cache / tree_real / "extra.txt").exists()
+
+    # 2. Pinning rev_real with tree_fake (which only matches via git-replace!) MUST BE REFUSED!
+    lock_fake_p = _write_canonical_lock(
+        lock_dir,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev_real,
+                "tree": tree_fake,
+                "namespace": "alice",
+            }
+        },
+    )
+    locked_fake = load_site_lock(lock_fake_p).foreign_by_namespace["alice"]
+    with pytest.raises(InputCacheError, match="has tree"):
+        cache_input_from_local_git_repo(repo, locked_fake, cache, verify_ref=True)
+
+
+def test_r1_m4_streaming_entry_budget_enforced_on_disk_and_git_tree_including_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tendcf.input_cache as ic_mod
+
+    # 3 directories (`d1`, `d2`, `d3`) + 3 files = 6 total entries (> cap of 5).
+    files = {
+        "services.yml": (_alice_services_yaml(), 0o644),
+        "d1/a.txt": (b"a\n", 0o644),
+        "d2/b.txt": (b"b\n", 0o644),
+        "d3/c.txt": (b"c\n", 0o644),
+    }
+    repo = tmp_path / "alice-m4"
+    rev, tree = _init_git_repo(repo, files)
+    lock_dir = tmp_path / "priv-m4"
+    lock_dir.mkdir()
+    lock_p = _write_canonical_lock(
+        lock_dir,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev,
+                "tree": tree,
+                "namespace": "alice",
+            }
+        },
+    )
+    locked = load_site_lock(lock_p).foreign_by_namespace["alice"]
+    cache = tmp_path / "cache-m4"
+    # Stage while normal budget holds.
+    cache_input_from_local_git_repo(repo, locked, cache)
+
+    # Lower cap to 5 -> BOTH on-disk streaming verifier AND git ls-tree enumerator MUST refuse!
+    monkeypatch.setattr(ic_mod, "MAX_CACHED_TREE_ENTRIES", 5)
+    with pytest.raises(InputCacheError, match="total tree entries"):
+        read_verified_cached_foreign_input(cache, locked)
+    with pytest.raises(InputCacheError, match="total tree entries"):
+        cache_input_from_local_git_repo(repo, locked, tmp_path / "cache-m4-b")
+
+
+def test_r1_m5_git_mode_parity_uses_owner_exec_bit_s_ixusr_only(tmp_path: Path) -> None:
+    files = {
+        "services.yml": (_alice_services_yaml(), 0o644),
+        "data.txt": (b"non-exec payload\n", 0o644),
+        "exec.sh": (b"#!/bin/sh\nexit 0\n", 0o755),
+    }
+    repo = tmp_path / "alice-m5"
+    rev, tree = _init_git_repo(repo, files)
+    lock_dir = tmp_path / "priv-m5"
+    lock_dir.mkdir()
+    lock_p = _write_canonical_lock(
+        lock_dir,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev,
+                "tree": tree,
+                "namespace": "alice",
+            }
+        },
+    )
+    locked = load_site_lock(lock_p).foreign_by_namespace["alice"]
+    cache = tmp_path / "cache-m5"
+    cache_input_from_local_git_repo(repo, locked, cache)
+
+    # 1. Mode 0o641 (other-execute only, owner-execute clear) MUST still hash as 100644!
+    data_f = cache / tree / "data.txt"
+    os.chmod(data_f, 0o641)
+    assert read_verified_cached_foreign_input(cache, locked).tree == tree
+
+    # 2. Mode 0o641 on a pinned 100755 file MUST fail hash verification (not treated as 100755)!
+    exec_f = cache / tree / "exec.sh"
+    os.chmod(exec_f, 0o641)
+    with pytest.raises(InputCacheError, match="cached tree hash mismatch"):
+        read_verified_cached_foreign_input(cache, locked)
+    os.chmod(exec_f, 0o700)
+    assert read_verified_cached_foreign_input(cache, locked).tree == tree
