@@ -1,6 +1,7 @@
 # Who decides what runs on a device?
 
-*An introduction to tendcf*  
+*An introduction to tendcf*
+
 Daniel Joseph Barnhart Clark · November 2026
 
 Suppose you ask a colleague to change which programs start on your Mac. You want to know two things before you agree. Will the change do what your colleague intended? And do you want it on *this* Mac? The first question still matters if an AI assistant wrote the change. The second still belongs to you.
