@@ -1,59 +1,35 @@
 # tendcf: A Configuration Management Architecture for AI-Authored Configuration
 
-**Draft, circulated for comment. Not submitted for publication.**
-Daniel Joseph Barnhart Clark (djbclark@mit.edu).
-Drafted 2026-08-13; facts re-checked against the vetted current-state guide
-and against the repository on 2026-08-18. Sections are numbered so comments
-can cite them. Every count and measurement below was re-derived for this
-revision rather than carried forward — an earlier pass asserted several
-numbers it had not re-run, and an audit caught them.
+Daniel Joseph Barnhart Clark (djbclark@mit.edu). Revised 29 November 2026.
 
-The vetted current-state description is
-[`tendcf-architecture-guide.md`](tendcf-architecture-guide.md). The
-implementer map is
-[`docs/architecture/architecture-DEFINITIVE-v3.md`](../architecture/architecture-DEFINITIVE-v3.md)
-and must agree with that guide. Where this paper and the guide disagree
-on the current design, the guide wins.
+Implementation and validation claims refer to the [source revision](https://github.com/frdminc/tendcf/tree/bb992d8d8d5c4af21aa41a02242e0d5ee9ac3d36). Historical
+observations carry their own dates. The [architecture guide](tendcf-architecture-guide.md)
+explains the design, and the [implementer map](../architecture/architecture-DEFINITIVE-v3.md)
+records its decisions and rollout order.
 
 ---
 
 ## Abstract
 
-We describe the architecture of `tendcf`, a configuration management
-system for a heterogeneous, intermittently-connected fleet — Apple Silicon
-macOS, Linux on x86_64 and aarch64, and Android devices running Termux —
-built on an explicit premise: **most of this system's configuration will be written
-by AI agents rather than by hand.** We treat that premise as a first-order
-design constraint and derive a decision rule from it: prefer designs whose
-correctness follows from information *local* to the file being edited over
-designs that require *global* knowledge of what everyone else declared.
-That rule shapes the Site Model: types state what they provide and require,
-and domains are comprehensive unless they opt out with a reason.
+Configuration written by AI agents still has to converge when a device
+is offline, and its owner needs to know what a proposed change will do.
+We describe tendcf, which compiles layered site declarations into a
+canonical goal file for one device and projects it into CFEngine's
+native JSON data layer. The design lets an author declare locally what
+a service provides and requires. An owner-approved difference between
+successive goal files defines what the device may adopt.
 
-The architecture is a data spine (the Site Model), a pure compiler from that
-spine to CFEngine's native JSON augments layer, append-only JSONL as the
-durable local capture with a rebuildable SQLite index (in tendcf-agent on
-Android, the one platform that agent runs on), and a
-signed release carrying a typed operation plan that the on-device executor
-mechanically refuses to exceed. Bcfg2 supplies four of its load-bearing
-ideas, credited in §6.
-
-**Nothing described here is deployed**, apart from a canary service on
-one operator host. No device has been provisioned from
-factory reset by this automation; we have no operational numbers of any
-kind, and one of our central negative results (§5.4) rests on reasoning
-about a code path that has never been executed. What we do have is an
-unplanned empirical result, and it is about the substrate rather than about
-us: putting real weight on CFEngine's JSON data-injection layer — the layer
-this whole design compiles into — surfaced defects in it faster than we
-could build on it. Twenty-three defect fixes are now open as pull requests
-against `cfengine/core` and `NorthernTechHQ/libntech`, ten of them in that
-data layer, three of which stop the run before a single promise is
-evaluated — dropping the host to failsafe — on input this design's compiler
-would legitimately emit (§7). The paper's purpose is to
-expose the design to an expert reader who is likely to find the holes, not
-to argue that it is right. §9 is a list of the places we think it is
-weakest.
+We evaluate the implemented compiler and policy separately from the
+proposed release and consent path. At the study revision, hosted checks
+covered 16 schemas and rejected 316 negative fixtures across three
+validation layers. Linux virtual machines exercised a systemd service
+lifecycle, and the project recorded one Linux host canary. Integration
+work in August produced 23 proposed upstream defect fixes, 22 with
+discriminating tests. These observations show where a typed configuration
+can lose its intended meaning between compiler and execution engine.
+They do not measure fleet reliability, operator effort or the effectiveness
+of owner consent. The first planned deployment pairs a macOS server
+with an Android client.
 
 ---
 
@@ -67,8 +43,9 @@ stated goals are to extend software freedom to configuration glue — the
 generic layer is publishable, and an adopter should be able to supply their
 own facts and run it unmodified — and to give the eventual users of managed
 devices the ability to *understand and refuse* a proposed change to their own
-computer — using **their** AI, not ours. We never run their model, see their
-prompt, or see the conversation.
+computer — using **their** AI, not ours. An adopter may work directly on configuration or use an AI to propose
+and explain changes. The first intended adopters are administrators who
+already share Nix configurations.
 
 That framing produces the usual requirements (portability, no permanent
 control node, a signed update path) and one unusual one.
@@ -119,23 +96,13 @@ architecture — not a variant of this one — is the better choice.
   server's live knowledge of what each client needs is exactly what this
   design gives up.
 
-The second group bounds the trust and consent layer — the part with no prior
-art, and the part with the most to lose. These are less comfortable, and one
-of them is a standing limit rather than one this fleet grows into.
+The second group concerns the trust and consent layer.
 
-- **The consent gate does not yet mean what §2.5 says it means.** Every
-  control in the gate is authored, delivered, and evaluated by the party it
-  exists to constrain: the trust policy arrives in the release, the advisor
-  key is enrolled in site-private, the briefing is generated upstream, and
-  the nonce and the validator ship from the same place as the change. The
-  one artifact the consenting person genuinely contributes is a signature.
-  That defeats a network attacker and produces an honest audit trail; it is
-  not sovereignty against the proposer. The smallest change that fixes the
-  class rather than the instances is a **device-local trust root the release
-  path cannot write** — advisor key, consent policy and peer allowlist
-  established at first run into storage the validator reads and no release
-  can modify. Until that exists, a site that needs the property §2.5
-  describes needs a different trust architecture, not a better schema.
+- **Device-local consent is a requirement with a test still outstanding.**
+  Ordinary releases must be unable to replace the owner's trust root.
+  Reference tests can check decisions against an existing root. They cannot
+  show who controlled enrollment on an actual device. Standing approval
+  delegates root-equivalent authority within the grant (§2.5).
 - **Refusal is offered, not exercised.** Every mechanism converges toward one
   authored intent; the stated purpose is to let people diverge from it. There
   is no reconciliation path, no skew budget, and no re-entry of a personal
@@ -236,19 +203,14 @@ source. launchd is one adapter, not the model.
 
 Schemas and types belong in tendcf (`schema/`, `examples/`,
 `tools/schema_lint.py`). The compiler (`tendcf compile`, §2.2) is a tool;
-its code is not the home of the contract, even though the two are moving
-into one repository. A schema change is a tendcf interface change; a
-hostname change is site data.
+its code and the schemas now share a repository. A schema change affects
+the interface available to every site. A hostname change is site data.
 
-The Site Model *may* be authored in the Nix module system — `mkOption`,
-`types.*`, `mkIf`/`mkDefault`/`mkMerge` — and rendered to the same JSON
-everything else consumes. That is an authoring frontend only; the rendered
-JSON is what is schema-validated, signed, and read downstream, and a person
-adopting the project is never required to know Nix to read or fork their own
-site data. We use the Nix *language* and not the Nix *build system*: a
-service that should be running is typed data, and nothing about it needs to
-become a derivation. That frontend, not yet built, will carry the name
-`nix2cf` (§2.2).
+NixOS-style modules are the intended authoring interface, and the rendered
+data can also be written directly as YAML or JSON. The shipped `nix2cf`
+frontend supports restricted plain Nix expressions via `tendcf eval-nix`.
+Options such as `mkOption` and `mkIf` and import of existing module
+configurations with matching option names remain design work.
 
 ### 2.2 The compiler: a pure function into CFEngine's own data layer
 
@@ -258,32 +220,28 @@ goal file, which the device projects, after approval, into the
 `host_specific.json` — CFEngine's native JSON data-injection layer (§2.5).
 The compiler is a tool, not the home of schemas.
 
-It was built as the separate repository `frdminc/nix2cf`, whose
-`nix2cf buildfile` command is its first piece. On 2026-11-13 it was decided
-to fold that repository into tendcf with its history, under `compiler/`
-(done the same day, and the old repository archived), to replace
-`nix2cf buildfile` with `tendcf compile` outright in a later
-restructure, with no alias, and to give the name
-`nix2cf` to what it describes: the optional Nix module frontend of §2.1.
-Frontends, supervisor renderers and one-shot importers from other tools
-become plugins; third-party frontends and importers are found through
-Python entry points, plugins in the repository through a static import
-table, and supervisor renderers stay in tree. Plugins run at compile time
-only.
+The compiler merges the site, role and host declarations, checks for
+conflicts, and renders a canonical version-9 goal file for one named host.
+It requires the host key, platform and supervisor. For macOS, the launchd
+renderer accepts selected services. On Linux, the systemd and runit
+renderers record the supervisor when no service is selected and refuse
+selected services. A NixOS host can receive a deliberately unmanaged
+supervision goal and must keep its services in its Nix configuration.
+Android has no compiler target at this revision. Dependency inference is
+deferred. The device policy and the compiler have different coverage:
+the policy can run a systemd service from already-projected data.
 
-A plugin is trusted build-time code that the operator explicitly allows,
-not sandboxed code, and the guarantee is correspondingly narrow. A plugin
-cannot make a device accept anything that device's own diff does not
-show (§2.5; `tendcf-validate`, the device-side command for Linux and macOS, is planned, not built), and it cannot
-emit a shape the schema forbids. It can make the goal file say something
-other than what the Site Model says, and it sees the site's private data.
-The release gates (schema lint, projector, preview diff) and signing are
-therefore to run in a separate environment with no plugin installed, the
-compile step is to hold no signing key, and a release is to load only the
-plugins site-private names, in-tree ones only until out-of-tree plugins
-can be pinned. All of this is planned (Step 6 and the restructure): none
-of it is enforced today. The rules and the layout are in
-[`plugin-layout.md`](../architecture/plugin-layout.md).
+In-tree plugins use a static import table. Out-of-tree plugins require
+a site-private pin, verification against an offline OpenPGP trust policy,
+and isolated wheel staging. The compiler can select one site from a
+multi-site workspace and resolve pinned foreign inputs from a local
+content-addressed cache. Release checks reject development overrides.
+The build tools verify trust roots, digest-bound recipe verdicts,
+ceremony markers and signed attestations. These checks establish properties
+of the inputs they examine. They do not establish the provenance of a
+deployed release. At the cutoff, the two-job pipeline and TUF signing
+were under review in [Step 6e](https://github.com/frdminc/tendcf/pull/133). A plugin executes trusted code on the
+builder and can misrepresent site intent even when its output validates.
 
 Two details of that layer are load-bearing and neither is obvious from the
 documentation; we state them because we got both wrong first. **The version
@@ -313,30 +271,23 @@ data-driven on top of that layer, so for the common case the compiler emits
 package is present and pinned, these directories exist, this service is
 loaded" for any entry in the data. Only promise types the stock library does
 not cover need policy text, and that is templated from typed option values
-rather than synthesized. A first version of that bundle now exists and runs
-(§8); it is launchd-only, which is a real limit and not a placeholder.
+rather than synthesized. The generic policy has launchd and systemd branches (§8).
 
 Merging of the site → role → host layers happens once, in the compiler,
 before render — we do not additionally use CFEngine's `mergedata()`, on the
 same grounds we do not hand-maintain two type systems.
 
-The pipeline has four stages: merge, conflict check, dependency inference,
-render. The conflict check is deliberately a *separate stage over
-already-merged declarations* rather than logic fused into the type
+The intended pipeline has four stages: merge, conflict check, dependency
+inference (deferred), and render. The conflict check is a separate stage over
+already-merged declarations rather than logic fused into the type
 definitions, so that adopting the Nix module system's priority algebra
 (`mkDefault`/`mkForce`/`mkOverride`) later is a policy change at one stage
 and not a schema redesign.
 
-Because the render is a pure function of the Site Model — the same purity
-Nix's own build model is named for [27] — "show me exactly what device X
-would receive, without touching device X" is nearly free. (That purity is
-a design goal: it also needs a fixed dependency and toolchain
-closure and controlled external inputs, which are not specified yet;
-[`plugin-layout.md`](../architecture/plugin-layout.md) §7.) We built that
-affordance *first*, before the pipeline is finished — `buildfile` merges,
-conflict-checks and renders one host's goal file, with service units for
-launchd only and no inference yet — and §6.2 explains why it earns its place
-three separate times over.
+A reviewer can render one host's proposed goal offline and compare it
+with the stored baseline. The compiler now implements merge, conflict
+checking and rendering. This enables the self-checking workflow of §6.2.
+A stronger reproducibility claim requires a fixed toolchain as well as pinned inputs.
 
 **Where it runs:** operator machine or CI. Consented devices receive a
 signed artifact. They do not run the compiler or any of its plugins; Nix
@@ -350,20 +301,21 @@ is an established pattern: NixOS's own module system compiles down to
 agents and macOS `defaults` [19], and `cdk8s` synthesizes typed code into
 Kubernetes YAML [20] (`cdktf` did the same into Terraform JSON before
 HashiCorp deprecated it in December 2025 [21]). The pairing here is Site
-Model (YAML/JSON, or an optional Nix frontend) into CFEngine Augments,
-because of Promise Theory and disconnected multi-owner operation (§2.3) —
-not because the compiler mechanism is new. NixOS / nix-darwin remain
-optional Mac *substrate*, Step 7, not a runtime dependency of the compiler.
+Model data into CFEngine's existing execution environment. CFEngine is
+an implementation choice motivated by offline convergence.
 
 ### 2.3 Deployment shape: no policy server, push and pull as one mechanism
 
-Every host runs its own `cf-serverd` and reads policy synced via git as part
-of the ordinary signed-release mechanism. There is no dedicated central
-policy host, no SSH dependency, and no push requirement. Push exists — a
-host holding a deploy role can trigger an immediate convergence run on
-**operator** (and operator-chosen `managed`) hosts rather than waiting for
-the next cycle. Push to a `consented` device still requires that device's
-consent grant. Push and pull are two modes of the same mechanism.
+In the proposed deployment each device converges locally. A service
+provider can archive logs or relay updates without becoming a required
+control node. Push and pull are delivery modes. A recipient must verify
+the update handshake and enforce its own approval policy. The end-to-end
+path remains to be demonstrated.
+
+The proposed first handshake checks a trusted signature, freshness,
+the intended device and owner approval. Transport authentication alone
+cannot establish those properties. The first protocol is scoped to signed
+goal bytes and a counter; the longer-term release design uses TUF metadata.
 
 **Supervisors are adapters.** A service record is one fact. The host's
 `supervisor` field (or a platform default) selects the renderer: systemd,
@@ -399,20 +351,17 @@ a heterogeneous OS/Android fleet instead of to Kubernetes manifests across
 clusters. For the often-off-device half specifically, balenaCloud is the
 closest working system solving the same problem — offline-tolerant
 updates, connectivity-degradation tracking [24] — with one real
-architectural difference from what we do: it is centralized, and devices
-phone home to it; this design has no equivalent to phone home to at all.
+architectural difference: tendcf aims to let a device converge offline,
+even when its archive and update peers cannot be reached.
 
 ### 2.4 The record of truth is local
 
 Capture and index are different files. The durable capture is append-only
 JSONL, one `write()` per event, filled from CFEngine's local promise-outcome
 log. The queryable index is SQLite, rebuildable from JSONL; on Android it
-lives inside tendcf-agent. tendcf-agent is Android-only (operator ruling,
-2026-11-02): Linux and macOS hosts run CFEngine plus a small
-validate-and-project command, `tendcf-validate`, and no daemon, and who
-owns the index there is open. CFEngine never opens SQLite. If the index is
-corrupt, history still exists. Any central or shared view is optional and
-eventually consistent.
+is intended to live inside the thin Kotlin agent. Linux and macOS are
+designed to run a small validate-and-project command. The reference
+projector exists; on-device integration and index ownership remain open.
 
 The grounds are narrower than the local-first literature's [25], and one of them
 is an operational fact about this fleet rather than a principle. On CFEngine
@@ -423,11 +372,14 @@ over wireless, Android boot-recovery failures, offline peers — so any central
 copy fed by best-effort sync is incomplete during exactly the windows one
 would want it.
 
-On Android, Termux and tendcf-agent are different UIDs; the APK cannot read
-Termux private directories as files. The agent owns both JSONL and SQLite in
-app-private storage. Either cf-agent runs as a native helper of the agent, or
-a Termux-side reporter pushes lines to the agent. Never "the agent opens
-Termux's files."
+The first Android deployment is designed to run CFEngine inside Termux.
+A thin Kotlin agent owns the Android-side log and index. The two apps have
+separate identities and private storage. This division of labor has been
+chosen; the complete Android data path has yet to be demonstrated.
+For security events, the repository includes a hash-chained log, offline
+spool, root-owned shipper and append-only SSH sink. An archive on the Mac
+is part of the first deployment milestone. The device remains the source
+for its own convergence state, and an offline device can be ahead of the archive.
 
 We keep the outcome vocabulary of `ncf` — Rudder's library of parameterized
 CFEngine generic methods, which we vendor as a reference corpus rather than
@@ -437,7 +389,7 @@ structured vocabulary and only the sink is changing.
 
 ### 2.5 Releases carry a goal file; the device applies only an approved diff
 
-Configuration reaches devices only as a versioned, signed release. The
+The release design distributes versioned, signed goals to devices. The
 per-host payload of that release is the device's **complete canonical goal
 file**: one fully resolved JSON document describing the whole managed state
 of that host. The device computes the **diff** between the goal file it has
@@ -480,10 +432,19 @@ out of band: install shows the fingerprint, and the person compares it to a
 channel they already trust. TOFU is not used for consented devices. Later
 root rotation is in-band (threshold of old **and** new keys). Threshold
 compromise of root is again out of band. Revocation, freeze detection, and
-high-water rejection tighten what may run and do not need a local yes;
-installing new targets on a consented device still does. An optional enrolled
-policy "I pre-grant emergency security patches from role E" may exist;
-**default off**.
+high-water rejection tighten what may run.
+
+The design lets an owner enroll standing approval, wait-for-user, or refusal. Enrollment
+is optional. Under ruling R9 the owner knowingly delegates root-equivalent
+authority within the grant. A reference engine checks the grant, its scope,
+the current baseline and the replay state. Some changes require a fresh
+owner decision. The repository tests the engine in isolation. An end-to-end
+device validator and an owner-facing consent flow are still milestones.
+
+The planned review interface shows the owner the affected entries and a
+safety score on a 0–100 scale. Mechanical checks set a ceiling (initially
+95), and an AI reviewer can lower it. The score is advisory. Measuring
+false alarms and missed findings requires a labeled corpus.
 
 Layered on the verifiable plan is a *semantic* layer — generated, cached,
 and written for a language model to read: "this bumps a TLS library across a
@@ -528,7 +489,7 @@ systemd unit or a runit service on another host. The *outputs* — the
 CFEngine augments and the rendered promise text — are hand-authored by us
 to show the target shape, as is the Nix rendering of the same input shown
 partway through Example A. The compiler's inference stage, which Example A
-needs, and its Nix authoring frontend do not exist yet (§6.5, §8), so
+needs, and the illustrated Nix module frontend are deferred (§6.5, §8), so
 nothing in Example A except the YAML was produced mechanically.
 
 **One further warning, and it is the kind of thing this paper exists to
@@ -601,7 +562,7 @@ as typed options rather than as YAML, `mkOption`/`types.*` and all:
 ```nix
 # site/services/edge-http.nix — the same caddy record via the Nix authoring
 # frontend §2.1 describes; would render to the identical YAML/JSON above.
-# ILLUSTRATIVE — the frontend is unbuilt (§6.5), values match the fixture.
+# ILLUSTRATIVE — the NixOS-style module frontend is planned.
 { lib, ... }:
 let
   inherit (lib) mkOption types;
@@ -838,55 +799,13 @@ several releases. And `env` maps a variable name to a secret *name*, never
 a value; the projector treats a resolved secret in that position as a
 load-breaking error rather than a warning.
 
-The bundle that reads it,
-[`policy/tendcf_services.cf`](../../policy/tendcf_services.cf), is where
-every decision lives, because the projection makes none. Its two
-non-obvious mechanics were both forced by the substrate rather than chosen:
-
-```cfengine
-# policy/tendcf_services.cf — real, runs. Abbreviated.
-  vars:
-      "service_ids"   slist => getindices("data:variables.tendcf_service");
-      # Entry ids are launchd labels ("com.tendcf.caddy.main") and bundle
-      # tags are kebab-case; CFEngine class names accept neither dots nor
-      # hyphens. Anything that becomes part of a class name is canonified
-      # first; the raw id is kept for data lookups and the plist Label.
-      "service_canon[$(service_ids)]" string => canonify("$(service_ids)");
-
-  classes:
-      "service_$(service_canon[$(service_ids)])_present"
-        expression => strcmp(
-          "$(data:variables.tendcf_service[$(service_ids)][state])", "present");
-
-      # Blast radius is the bundle tag, not the referencing service, so N
-      # interlocks sharing a tag OR together with no join against the
-      # service list. This is §6.1's "enclosing-bundle" const, mechanically.
-      "interlock_blocked_$(interlock_bundle_canon[$(interlock_ids)])"
-        expression => "!interlock_ok_$(interlock_canon[$(interlock_ids)])";
-```
-
-**The refusal was tested for real, not simulated.**
-[`examples/policy/host_specific-interlock-blocked.json`](../../examples/policy/host_specific-interlock-blocked.json)
-declares a service whose bundle carries an interlock whose `pre_action` is
-`/bin/false` — a command that genuinely fails, not a mocked failure — and a
-non-dry-run `cf-agent` run confirms the gated service's promises are
-skipped and the refusal reported. That is a small result, and it is the
-only place in this paper where a mechanism is demonstrated rather than
-argued.
-
-Three limits, stated because the bundle is v1 and the temptation is to
-report it as more than it is. It is **launchd-only**: systemd, runit and
-Jobber are unwritten, so "supervisors are adapters" (§2.3) remains a claim
-about a design and not about running code. It renders the plist through
-`edit_template`/mustache, which does **not** perform CFEngine's own `$()`
-substitution, so anything needing expansion must be expanded before it
-reaches the template. And `pre_action.command` is reassembled into a
-shell string via `join()`, because CFEngine will not accept an indexed
-container element as a non-scalar attribute — an argv element containing a
-space or a shell metacharacter is not currently isolated. That input comes
-from our own schema-validated goal file rather than from an attacker, so it
-is a limitation rather than a vulnerability, but it is a limitation we
-would rather a reader find here than in the code.
+The [generic policy](../../policy/tendcf_services.cf) computes the
+interlock result before evaluating dependent services. With the passing
+fixture the eligible service proceeds. With the failing fixture the bundle
+records a refusal and skips actuation. The policy runs the absolute
+executable with a separate argument list and shell execution disabled.
+This example exercises the launchd branch. The independent systemd
+lifecycle result and the dates of the hosted runs appear in §8.
 
 ### 2.7 Peer actions: help without a global lock
 
@@ -920,7 +839,7 @@ in site-private). It does not phone home to ask.
 | Axis | Question | Default |
 | --- | --- | --- |
 | **Release** | Whose signatures may change me? | Site TUF root enrolled at the first-run ceremony |
-| **Consent** | Do I also need a local yes? | `operator`: no. `consented`: yes (advisor key). `managed`: operator-chosen |
+| **Consent** | How does the owner decide? | Per-change approval or the owner’s enrolled standing mode, including wait or refusal, on every tier |
 | **Peer** | Who may act *on* me (ADB, SSH, peer-help)? | Nobody, unless listed. Prefer groups plus allowed verbs |
 | **Attestation** | Whose "I applied this" counts for my advisor tools? | Only sets that person configured |
 | **Secrets / cache** | Who may receive this secret or substitute this store path? | secretspec resolver; cache keys `operator` only |
@@ -1054,29 +973,13 @@ description as a way of telling a generator what correct output looks like
 concrete, validated example file with every schema it defines — a
 convention adopted before this literature search, for ordinary
 documentation reasons, that turns out to be exactly the intervention the
-literature says matters most. The pairing lives in this repository
-(`schema/` next to `examples/`). The gap this closes is not that the pairing
-is missing; it is that nothing currently stops the pairing from silently
-lapsing as new schemas are added. Making the build fail when a schema
-arrives without its paired example is the same move §3 makes generally:
-convert a habit that depends on someone remembering into a check that
-does not.
+literature motivates. The schema lint checks this pairing in the build,
+with an explicit allowance for schemas containing only shared definitions.
 
-**3. A document's warning about itself should be a check, not prose.** The
-architecture document this paper describes (`architecture-DEFINITIVE-v3.md`)
-carries, at its own top, an
-instruction telling any AI agent reading it not to modify the document
-without a human's explicit approval. That instruction is exactly the
-shape of thing §3's second clause warns about: a convention a reader must
-remember, stated in prose, with nothing enforcing it. The fix is not
-subtle — a repository-level check that refuses any change to that file
-unless the commit carries an explicit marker recording that a human
-approved it, mechanically the same treatment already given to a separate,
-unrelated incident earlier in the project's history, where an agent's
-edit landed in another agent's unreviewed workspace. What makes this
-instance worth naming on its own is not the mechanism, which is ordinary,
-but where it was found: the rule caught a document failing to apply the
-rule to itself, in the document that states the rule.
+**3. Review instructions need an enforcement mechanism.** An early version
+of the architecture map asked authors to obtain approval before editing it.
+The project later removed that restriction. The episode illustrates a limit
+of prose controls: reading an instruction leaves no evidence of compliance.
 
 **4. Guardrail investment should match the measured error distribution,
 not intuition.** The error taxonomy already cited in §3.1 [13] does not
@@ -1087,7 +990,7 @@ something invalid, outdated, or nonexistent are the largest category by a
 wide margin, at roughly two-thirds of all technical errors; errors of
 simple omission are the second-largest, at roughly a quarter; syntax and
 structural errors — the category schema validation is best at catching —
-are the smallest, at under two percent. This produces two findings, not
+are the smallest, at under two percent [13, Table 6]. This produces two findings, not
 one. First, the mechanical checks worth adding next are the ones that
 verify a referenced value actually exists and is current, since that is
 where most real errors are, not additional structural strictness, since
@@ -1365,26 +1268,13 @@ recovers enough of that. We are not certain it does.
 
 ### 5.3 Local-first record, where the papers centralized statistics
 
-Bcfg2 uploads client statistics to the server, which is what makes nightly
-network-wide reports possible and, per LISA '05, what actually bought
-administrator trust. Here the device's JSONL capture (and its rebuildable
-SQLite index, the agent's on Android) is authoritative and any central view
-is an optional, best-effort push.
-
-We are aware this is the decision most likely to be wrong. The grounds are in
-§2.4, and the honest summary is that we currently have *no consumer* for a
-central copy: no compliance requirement obliges a queryable fleet-wide view,
-so building one out would be infrastructure without a customer at this
-design's scale (§1.1) — not that one is unbuildable. A path to a fleet-wide
-view already exists and costs nothing new to stand up: a subset of each
-device's local index pushes, best-effort and eventually consistent, into
-the observability stack (Vector/OpenObserve/Grafana) this fleet already
-runs for other purposes. What makes the device the record of truth is that
-this path is optional and never authoritative, not that it is absent. "No
-consumer yet" is exactly the reasoning that LISA '05 argues against
-elsewhere, which is why §6.4 records the same paper telling us to build
-reporting *early*. We may be applying one of its findings and ignoring
-another.
+Bcfg2 collected client statistics at its server. In tendcf the device
+retains the authoritative local event history. A Mac-side archive gives
+operators a second record for investigating security events. During a
+disconnection its completeness is necessarily bounded by the last
+successful delivery. The architecture therefore distinguishes a missing
+report from an observed failure. Measuring the delay after reconnection
+is one evaluation the first deployment can support.
 
 ### 5.4 A negative result we have not earned
 
@@ -1441,16 +1331,16 @@ author who could narrow either one could reintroduce the bug the mechanism
 exists to close. §2.6, Example B renders this one end to end, from the
 schema instance to the guard, and Example C is the same mechanism executing:
 a real, non-dry-run `cf-agent` run refusing a gated service because its
-precondition genuinely failed. It is the only claim in this paper that has
-been demonstrated rather than argued.
+precondition genuinely failed. Section 8 places this result beside the
+compiler tests and the dated Linux canary.
 
 ### 6.2 `buildfile`, which turned out to earn its place three times
 
 `bcfg2-info buildfile` renders exactly the artifact a named client would
 receive, server-side, without touching the client; the `buildall` variant
-diffs every client's output across server upgrades. For a pure compiler this
-is nearly free, and we built it first (`nix2cf buildfile`, §2.2) because
-three separate justifications converge on it:
+diffs every client's output across server upgrades. That comparison is
+also useful to a reviewer. The tendcf equivalent is `tendcf compile` (§2.2).
+Three uses motivated its inclusion:
 
 - It is the **agent self-check loop.** An agent that can ask "what does my
   change actually do to device X" verifies its own work locally instead of
@@ -1488,16 +1378,7 @@ administrator *trust*, not tool correctness — with the stated pivot being
 that client-side functionality was not sufficient, and that nearly all
 subsequent development went into information presentation.
 
-Two practices follow and we adopt both. Their production servers ran in
-dry-run nightly and mailed the resulting state to the responsible
-administrator, auto-apply reserved for workstations; we make dry-run the
-standing posture for the first platform class brought under management: the
-primary workstation, which is also the machine that cannot easily be
-reimaged. And "deploy reporting early, not last" reframes our local JSONL
-capture plus a trivial "what changed, what is dirty, what am I converged to"
-view as an **adoption requirement rather than an observability nicety** —
-which is the argument against sequencing it last because nothing consumes it
-yet.
+Bcfg2 used nightly dry runs and mailed reports to operators. The tendcf roadmap similarly keeps the primary workstation in dry-run mode. It permits early enforcement on one canary in a macOS VM. Reporting is part of the first Mac–Android milestone.
 
 ### 6.5 What did not transfer
 
@@ -1539,95 +1420,30 @@ thin slice of variables. Each time we leaned on the layer, it broke.
 
 ### 7.1 What we found
 
-Between 2026-08-15 and 2026-08-18 we opened **twenty-six pull requests**
-against `cfengine/core` (twenty) and `NorthernTechHQ/libntech` (six), tracked
-as `CFE-4715`–`CFE-4740` in the upstream Jira. Twenty-three carry a defect fix;
-two are features (`--simulate-json`, and retaining the simulate chroot) and
-one is pure test coverage. **On 2026-08-19 upstream closed all twenty-six
-pull requests and rejected all twenty-six tickets**, on grounds of review
-volume rather than of any technical finding: the maintainer asked that we
-restart with a single bug report and a single small pull request, and that a
-human rather than an LLM be in the loop for each one. That is a fair thing to
-ask of a submitter who has just put twenty-six items in front of a small team,
-and we do not dispute it. It does leave the defects below in an unusual state:
-not one was rebutted, reproduced-and-denied, or shown to be a non-issue. The
-fixes and their discrimination tests still exist; they now live on our fork
-rather than in front of upstream. Every count in this section is therefore a
-count of what we found and submitted, not of what is pending review — the open
-count upstream is zero. **Twenty-two of the twenty-three defect fixes ship
-a test.** The single exception is documented on the pull request rather than
-quietly left, and it is worth a sentence because we tried to close it and
-could not: the fix clears an alarm that a callee then unconditionally re-arms
-before any of its own early returns, so patched and unpatched builds are
-indistinguishable to any observer outside the function. A test there could
-only assert something the program cannot tell apart — the same fault as the
-codec in §7.2, committed deliberately instead of accidentally. The fix stands
-as fragility removal rather than as a bug fix, and the audit stays at
-twenty-two. One of the twenty-two is a category of its own
-and worth naming: it adds no new test, but removes an existing upstream test
-from the macOS expected-failure list, so the project's own suite now guards
-the change — arguably a better outcome than writing another one. The bar
-throughout has been **discrimination** — showing the test fails without the
-fix and passes with it, recorded per item — rather than the test's mere
-existence. The complete register, with measurements, branches, review panels
-and the corrections our own claims needed, is
-[`docs/architecture/upstream-register.md`](../architecture/upstream-register.md).
+During 15–18 August 2026 we submitted 26 upstream pull requests.
+Twenty-three proposed defect fixes, two proposed features and one added
+coverage. For 22 of the fixes the project recorded a test that distinguished
+the patched behavior from the original. Ten findings concerned the data
+layer, including three that could prevent policy evaluation. These are
+historical development observations, with no comparison group or defect
+rate denominator. Upstream closed the original batch on 19 August.
+A [resubmission](https://github.com/cfengine/core/pull/6507) from that batch merged on 24 November. A separate
+[simulate-mode fix](https://github.com/cfengine/core/pull/6332) merged on 2 September. The latter is outside the August
+count. The revision used here carries 13 overlay patches, four for core
+and nine for libntech. The overlay and the August submission count
+describe different sets.
 
-**Ten of the defects are in the data path this design depends on.** Three of
-those stop the run before a single promise is evaluated, dropping the host to
-failsafe, on input a correct compiler would legitimately emit:
+The [upstream register](../architecture/upstream-register.md) records the historical submissions, their tests and the later dispositions.
 
-| Ticket | Defect | Offered as |
-| --- | --- | --- |
-| CFE-4738 | A JSON `null` value in `host_specific.json` segfaults `cf-promises` and `cf-agent` *before any promise is evaluated*, so the host falls to failsafe. Valid JSON; passes CFEngine's own unresolved-variable check | core#6316 |
-| CFE-4739 | The same root cause in the `def.json` augments loader, at three separate sites, plus silent array truncation at three more | core#6319 |
-| CFE-4724 | A **valid** JSON number in exponent form without a decimal point (`1e-8`, `2e0`) is misclassified as an integer and reaches an exit-on-error path; integers past `long` do the same. Measured on stock 3.27.1: `cf-promises` dies and `cf-agent` falls back to failsafe | libntech#294 |
-| CFE-4724 | JSON reals are rendered `%.2f`, so `0.00049` becomes `0.00` — including through mustache templating, which is how this design renders unit files | libntech#294 |
-| — | `JsonCopy()` rebuilt reals through a `%.4f` constructor, so *copying* a document changed its values: `3.14159265` → `3.1416` | libntech#294 |
-| CFE-4720 | One malformed CMDB entry discards **every other entry in its section**, and the agent then reports no promise failures | core#6320 |
-| CFE-4719 | Rejected CMDB data names no key, no value and no file path — the operator is told something was wrong, not what | core#6315 |
-| CFE-4722 | A CMDB key containing a dot silently becomes a scope path, with no warning; the verbose log that would reveal the address double-printed the scope | core#6317 |
-| CFE-4730 | The JSON string codec is non-conformant in **both** directions: `\uXXXX` above U+00FF is rejected, the escape arm fails to advance the cursor so `{"city":"中国"}` reads back as the literal `u4e2du56fd`, and the writer escapes each UTF-8 *byte* rather than the code point | libntech#293 |
-| CFE-4731 | The JSON parser decodes string escapes **twice**, so `{"p": "C:\\temp\\new"}` — valid JSON for an ordinary Windows path — parses to `C:<TAB>emp<NL>ew` | libntech#297 |
+### 7.2 Why the integration tests found them
 
-The rest are outside the data layer and were found the same way, by needing
-something to work: `exec_timeout` not bounding a `commands:` promise on
-macOS at all, a promise reported *compliant* after its timeout fired, macOS
-having no `process_darwin.c` (which, as a reviewer found and we had not,
-means custom promise modules cannot run on macOS at all), and a family of
-alarm-lifetime defects around process termination.
-
-### 7.2 Why they were there
-
-The uncomfortable part is not the count. It is that most of these defects
-are old, shallow, and in code with tests.
-
-Two mechanisms explain it, and both are instances of this paper's own §3
-corollary — prefer machine-checkable to conventional — observed from the
-outside rather than applied by us.
-
-**A codec tested only against itself cannot detect a fault its two halves
-share.** CFE-4730's reader and writer are exact inverses: the writer emits
-per-byte `\uXXXX` escapes and the reader decodes them back to the same
-bytes. The library therefore round-trips its own output perfectly, and *no
-write-then-read test can catch either half*. The bug is only visible from
-outside, against a conformant decoder. There was a test suite; it was
-measuring self-consistency and reporting it as correctness. We hold this as
-the sharpest practical lesson of the whole exercise, and it generalizes well
-past JSON.
-
-**Coverage was absent exactly where this design leans hardest.**
-`libutils/mustache.c` is 916 lines with a single entry point, and had **zero
-unit tests** — while being the renderer our generic bundle uses to
-materialize every unit file. Writing seventeen test cases for it (offered as
-libntech#296) surfaced two further defects immediately, which is roughly
-what one should expect of any untested nine hundred lines.
-
-Neither observation is a criticism of the maintainers, who have been
-responsive; both are observations about where testing effort lands. Paths a
-project's own deployment shape exercises heavily get tested. A design that
-routes its traffic differently is, in effect, a new test suite — and ours
-ran red.
+A serializer can read its own output and still disagree with another
+implementation. Independent reference data exercise a different property
+from a round trip. Likewise, testing the configuration engine on ordinary
+policy does not necessarily exercise its data-loading paths. Routing each
+host goal through that interface gave the project a reason to check it
+systematically. These mechanisms help explain the findings. The sample cannot
+establish how often comparable defects arise in another engine.
 
 ### 7.3 What this does to the argument
 
@@ -1638,15 +1454,9 @@ there, and none of the defects above is architectural. But the choice now
 carries a cost line it did not carry when §2.3 was written, and a reader
 weighing the same decision deserves both halves:
 
-- **The design currently depends on a fork.** Our builds are made from a
-  branch that merges all twenty-three fixes. If none of them merge, `tendcf`
-  ships against a patched CFEngine, and that is a maintenance liability we
-  would be taking on permanently rather than temporarily.
-- **The channel is open but slow.** For weeks the pull requests drew nothing
-  but bots. On 2026-08-18 two Northern.tech maintainers reviewed
-  substantively, which is the first real engagement and makes the earlier
-  "no upstream response" framing false. Both, independently, asked for less
-  verbosity. Neither has merged anything yet.
+- **Maintenance costs persist.** The pinned overlay permits repeatable
+  policy tests but requires ongoing reconciliation with upstream. A merged
+  resubmission reduces that burden only when the pinned build picks it up.
 - **We cannot tell you whether twenty-three is a lot.** We have no base
   rate — no comparable count for what a similarly intense month against any
   other mature configuration engine would produce. Anyone reading this as
@@ -1682,18 +1492,18 @@ produce twenty-three reviewable patches to a mature C codebase, which is more
 than we would have predicted. They also produced a steady stream of
 confident, plausible, wrong assertions — about severity, about line numbers,
 about what had been tested and what merely looked tested. That is precisely
-the failure mode §3 names, showing up in prose rather than in configuration,
-and it is why this paper's front matter says every number here was
-re-derived. The thing that worked was not better authorship. It was making
-each claim mechanically checkable and then actually running the check.
+the failure mode §3 names, showing up in prose as well as configuration.
+AI agents also assisted with revising and checking this manuscript.
+The historical counts describe the submission register. The artifact
+counts in §8 are taken from the hosted check at the study revision.
 
 ### 7.5 The honest reading
 
 Two of this paper's weaknesses got worse, not better, in light of the above.
 
 The first is scheduling. Every hour spent on the substrate is an hour not
-spent on the compiler, the executor, or the consent surface — the parts §8
-says do not exist. A single unfunded builder who responds to every defect
+spent on completing the compiler, the executor, or the consent surface.
+A single unfunded builder who responds to every defect
 by fixing it upstream has chosen a research contribution over a working
 system, and §9.10's worry about mechanisms that are "the first thing dropped
 under pressure" applies with equal force to the schedule itself.
@@ -1711,72 +1521,37 @@ bugs.
 
 ## 8. Status and validation
 
-**Implemented.** Eight schemas in this repository (`schema/`, `examples/`,
-`tools/schema_lint.py`). Five are the Site Model and its reporting — including
-the fields §4 argues for (`provides`/`requires` per type, `interlocks` per
-bundle, `comprehensive` plus `opt_out_reason` per domain) and the report-row
-schema of §6.3. Three are the consent contract of §2.5: the goal file, the
-structural diff, and the approval record. A lint carries the cross-file
-rules JSON Schema cannot state alone — reference resolution, launchd labels
-checked against the declared writer prefixes, no prefix nested inside
-another — and a second lint checks that every cross-reference in the
-document corpus resolves.
+At the 29 November 2026 [source revision](https://github.com/frdminc/tendcf/tree/bb992d8d8d5c4af21aa41a02242e0d5ee9ac3d36), the [contract and compiler checks](https://github.com/frdminc/tendcf/actions/runs/46240523407) covered 16 schemas and
+316 negative fixtures. Of these, 272 exercise schema and cross-file rules,
+six exercise the serialized bytes, and 38 exercise the projection into
+CFEngine data. A rejection at one layer says little about the others.
+For example, parsing can erase a difference in byte representation before
+the projector sees it. The counts describe the cases exercised in this run.
 
-Beyond the schemas, two pieces of running code: the **reference projector**
-(`tools/projector.py`), which performs §2.5's goal-file-to-augments projection
-and is gated in CI against golden bytes; it is to be promoted to the
-`tendcf-validate` command Linux and macOS hosts run, and the Android agent's
-Kotlin port must agree with the same goldens; and the **generic bundle**
-(`policy/tendcf_services.cf`; a launchd branch and, since 2026-10-31, a
-systemd branch), which is the first thing in this project that CFEngine
-actually executes.
+The [Linux CI](https://github.com/frdminc/tendcf/actions/runs/46240523384) run at the same revision exercised the pinned fork on Debian
+and Ubuntu, including a real systemd service lifecycle and interlock
+refusal. The [manual macOS run](https://github.com/frdminc/tendcf/actions/runs/45454885717) on 24 November predates this revision. Separately,
+the project recorded one systemd canary on one Linux operator host on
+31 October. That observation measures neither current uptime nor fleet
+coverage. No provisioning-time, operator-effort or reliability comparison
+is available.
 
-**Validated in the following narrow but no longer trivial sense.** A lint
-that passes on correct input demonstrates nothing about whether it catches
-incorrect input, so the contracts are tested against **one hundred and
-fifty-nine deliberately broken fixtures** (counted 2026-11-13), each of
-which must be caught, and the lint fails if any is accepted: a hundred and
-twenty-five schema-level negatives (an opt-out with
-no reason, a rogue launchd label, a nested writer prefix, a literal secret
-where a key name belongs, a typo'd token kind, an enforce-mode row carrying
-an audit-mode outcome, a proposer setting a privileged flag, a migration
-that is not a no-op), six byte-level negatives that exist because
-canonicalization violations are invisible after a parse (a pretty-printed
-twin, duplicate keys, a non-NFC path, `15.0` where `15` belongs), and
-twenty-eight projection negatives (a resolved secret value where a name
-belongs, a canonified interlock id, a goal file smuggled under `vars`, an
-`env` that is not an object). Each rule in the projector's checker has a
-fixture that trips **it alone**, which is a stronger property than
-per-fixture coverage and was built deliberately: a negative suite where one
-fixture trips three rules cannot tell you the other two work.
+Examples A and B illustrate proposed renderings. Example C exercises
+actual policy against a fixture. The results above establish acceptance
+and refusal on known cases. They leave the reliability of disconnected
+updates, the effectiveness of owner review and the cost of machine
+authorship unmeasured. A useful next measurement is the elapsed time
+from an owner-approved change to confirmed service state on a Mac and
+an Android client, including an interval with the client offline.
 
-Two of the original twelve fixtures exposed error messages that were useless
-(`is not valid under any of the given schemas`, with no field pointer): the
-failure §3 rules out for the compiler, which we had not applied to the
-compiler's own tooling.
-
-**Not implemented, and this is still most of it:** the rest of the compiler
-— inference, extra-entry reporting, service units for any supervisor but
-launchd, the Nix module frontend and the plugin layout (its first piece,
-`buildfile`, exists, §2.2) — the signed release path,
-the on-device validator, the consent surface, peer-action runtime, and the
-device-side supervisor adapters other than launchd and systemd (runit and
-the rest), plus the open parts of those two. Remaining Step 0 work:
-`peer_actions`, trust-policy shape, generic unit-writers, lookup stub, YAML
-canonicalize, and transcribing existing reality as `not-yet-migrated`.
-
-**Nothing is deployed** beyond that one operator-host canary. No device has been provisioned from factory reset by
-this automation. We have no deployment time, no effort figure, no
-managed/unmanaged ratio, and no failure data. Examples A and B in §2.6 remain
-hand-authored to show the target rendering; only Example C is real.
-
-That gap is not incidental to how this paper should be read. The Bcfg2 papers
-report deployment experience with numbers — four months, one person, roughly
-three FTE of maintenance before and between a third and a half of an FTE
-after, across a division of about two hundred people. We have the design, the
-schemas, one bundle, and the substrate findings of §7. On the question that
-actually matters — whether any of this is cheaper or more reliable under
-machine authorship — we still have an argument and not evidence.
+Ordering inference is deferred. The first deployment milestone pairs a macOS server with an Android
+client. Both must converge from Nix-authored configuration, authenticate
+updates and archive logs on the Mac. The platform order then proceeds to
+macOS as a client, Linux as a server and Linux as a client. The Linux
+canary is earlier experimental evidence. The sequencing and its exceptions
+are recorded in [decision D48 and the state-1 stages](../architecture/architecture-DEFINITIVE-v3.md).
+Later milestones cover the operator's fleet and independent adoption
+from the public instructions. None of the three milestones is claimed here.
 
 ---
 
@@ -1810,9 +1585,8 @@ per-client and by convention. We chose per-domain to make partial adoption
 survivable, but a domain is a boundary someone has to draw, and a badly drawn
 one hides drift inside itself just as effectively as opting out would.
 
-**9.5 Is local-first the wrong call?** §5.3. We have no consumer for a
-central copy today, but "no consumer yet" is precisely the reasoning LISA '05
-warns against, and we are taking one of its findings while declining another.
+**9.5 How complete is the archive?** §5.3. Compare timestamped device
+records with the Mac's archived stream before, during and after disconnection.
 
 **9.6 When a genuinely global question arrives, is querying reachable
 devices and treating the rest as unknown enough?** The design already
@@ -1875,18 +1649,15 @@ diff and launders an arbitrary state through the ceremony meant for day one.
 Integrity-protected storage is easy to write down and platform-specific to
 build, and Android under Termux is the awkward case.
 
-**9.14 What holds the policy tree — which is code — inside the reviewed
-state?** The generic bundle of §2.6, and any hand-written policy alongside it,
-are what turn a goal file into promises. Nothing about the diff constrains
-them unless the goal file carries the policy tree's digest as a privileged
-region. That is an obligation on a schema not yet written, not a property the
-design has today — and §7 makes it sharper, since that policy tree now sits on
-top of a patched substrate.
+**9.14 What binds the executable policy to the approved goal?** Schema
+version 9 requires the policy-tree digest. The remaining question is whether
+the device verifies the actual policy tree it will load against the
+approved bytes throughout the update lifecycle.
 
-**9.15 Can the consent gate be made to mean what it says?** §1.1 states the
-limit and names the smallest fix. Whether a device-local trust root the
-release path cannot write is buildable across macOS, Linux and Android by one
-person is open, and the rest of the consent layer rests on the answer.
+**9.15 Can the consent gate be demonstrated on a device?** The trust root
+must be controlled by the device owner. The open experiment is whether
+the implemented validator preserves that boundary during enrollment,
+disconnection and subsequent updates.
 
 **9.16 What confirms that a change took effect?** A device can compare
 documents, and CFEngine can show what a run would change to files and
@@ -1903,39 +1674,22 @@ the error catalog is still untested.
 
 ## 10. Conclusion
 
-We have described a configuration management architecture built on treating
-machine authorship as a first-order design constraint, and deriving from it
-a rule: prefer local knowledge to global. That rule itself is not novel: it is a
-machine-authorship instance of a local-reasoning-for-global-properties
-pattern with decades of standing in programming-language theory [9], and
-Tratt [10] argues the same design move for AI-generated code in general,
-independently of and roughly concurrently with this draft (§3.1). What we
-claim as new is narrower — applying that rule to a concrete
-configuration-management architecture for a heterogeneous fleet. The rest is
-composition:
-a data spine in layered repos, a pure compiler into CFEngine's own data
-layer, per-device JSONL capture with a rebuildable SQLite index
-(agent-owned on Android, owner open elsewhere), a signed
-plan the executor may not exceed, per-device trust, peer actions, and a
-BYO advisor slot, with four of its load-bearing ideas taken from Bcfg2 and
-credited above. We do not claim
-that composition itself as novel, only as uncommon: compiling into an
-existing tool's native data layer, rather than shipping a new client, is not
-the path most configuration-management projects take.
+A configuration compiler can expose an error to an AI author before it
+reaches a device. Whether that helps depends on what survives the trip
+from the source declaration to the execution engine. Our compiler makes
+the per-host goal inspectable, and the checks in §8 distinguish errors
+in its schema, its byte representation and its projection. Exercising the
+engine exposed a further class of faults below those checks. The August
+upstream submissions document this integration cost.
 
-One thing did change while this was being written, and it was not something
-the design predicted. §7 reports twenty-three defect fixes we found in the
-substrate, ten of them in the exact data layer this architecture compiles
-into and three of them fatal to a run before it evaluates anything. We offer that less as a result
-about CFEngine — we have no base rate, and say so — than as a result about
-compile-to-data as a strategy: routing a tool's traffic through a path its own
-deployment model uses lightly is, in practice, a way of discovering that path
-was under-tested. If there is a transferable finding in this paper, it is
-probably that one and not §3's rule.
-
-We think §4's rule is right and §5.1's departure is the honest cost of it. We
-would rather be told otherwise now, while the schemas are days old and nothing
-is deployed, than after a fleet is running on it.
+The evidence is strongest for the artifact: the negative fixtures and
+Linux service lifecycle have repeatable outcomes at a named revision.
+One Linux canary does not establish deployment reliability. The next
+milestone tests a different claim: that an owner can review a change,
+have a disconnected Android client adopt only the approved goal, and later
+reconcile its record with a Mac archive. Until that experiment is run,
+the architecture offers a testable consent model and an implemented
+compiler, with user effort and operational benefit still open.
 
 ---
 
