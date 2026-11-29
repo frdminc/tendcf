@@ -2345,17 +2345,17 @@ class LinuxInstallTestDrainContract(unittest.TestCase):
             self.assertIn("unit cgroup unobserved", r_cg_unobserved_live.stderr)
             self.assertIn("6161", r_cg_unobserved_live.stderr)
 
-            # (a4) Previously observed cgroup that disappears mid-wait counts as drained (even without relying on ps).
+            # (a4) Previously observed cgroup that disappears mid-wait counts as drained (even with live ps shim).
+            # Override sleep() so removal fires deterministically on the first poll delay after cg_procs is observed.
             svc_cg.mkdir(parents=True)
             cg_procs.write_text("5150\n", encoding="utf-8")
             r_cg_observed_gone = subprocess.run(
                 [
                     "/bin/bash", "-c",
                     f"set -euo pipefail\nexport PATH='{shim_dir}':\"$PATH\"\n"
+                    f'sleep() {{ rm -f "{cg_procs}"; rmdir "{svc_cg}" 2>/dev/null || true; }}\n'
                     f"{self.fn_drain}\n"
-                    f'(sleep 0.25; rm -f "{cg_procs}"; rmdir "{svc_cg}") &\n'
-                    f'wait_execd_drained "/system.slice/tendcf-execd.service" 5 "{cg_root}" "/opt/tendcf"\n'
-                    "wait\n",
+                    f'wait_execd_drained "/system.slice/tendcf-execd.service" 5 "{cg_root}" "/opt/tendcf"\n',
                 ],
                 capture_output=True, text=True, check=False, timeout=15,
             )
