@@ -207,22 +207,69 @@ _FORBIDDEN_BARE_IDENTS = frozenset(
     }
 )
 
-_URI_SCHEME_RE = re.compile(
-    r"(?i)\b(?:https?|ftp|ssh|file|tarball\+https?|git\+[a-z][a-z0-9+.-]*)://"
+_EXACT_URI_SCHEMES = frozenset(
+    {"http", "https", "ftp", "ssh", "file", "tarball+http", "tarball+https"}
 )
 _SEARCH_PATH_RE = re.compile(r"<[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*>")
-_BARE_URI_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9%/?:@&=+$,_.!~*'()-]+")
 _MARKER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{5,127}\Z")
 _RFC3339_UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
 
 _PATH_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-")
 _IDENT_START_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
 _IDENT_CONT_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_'-")
+_DIGIT_CHARS = frozenset("0123456789")
 _URI_SCHEME_CONT_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
 _URI_BODY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789%/?:@&=+$,_.!~*'()-")
 _MAX_URI_SCHEME_LEN = 24
 _EXPR_START_OPS = frozenset({"=", "(", "{", ";", ",", ":", "->", "//", "+", "?", "!", "${", "&&", "||", "==", "!="})
-_EXPR_START_KEYWORDS = frozenset({"in", "then", "else", "assert", "let", "rec", "inherit"})
+_EXPR_START_KEYWORDS = frozenset({"if", "in", "then", "else", "assert", "let", "rec", "inherit"})
+_SAFE_POST_PATH_OPS = frozenset({")", "}", "]", ";", ",", "//", "==", "!=", "&&", "||", "->", "?"})
+_SAFE_POST_PATH_KEYWORDS = frozenset({"in", "then", "else"})
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _contains_forbidden_uri_scheme(value: str) -> bool:
+    """Strictly O(n) check for forbidden URI schemes inside decoded string literals (`A5`).
+
+    Scans forward for `://` and inspects only the disjoint contiguous run of
+    `_URI_SCHEME_CONT_CHARS` immediately before each separator (since `:` and `/` are
+    excluded from `_URI_SCHEME_CONT_CHARS`, each character is visited at most O(1) times).
+    """
+    start = 0
+    n = len(value)
+    max_exact = max(len(s) for s in _EXACT_URI_SCHEMES)
+    while start < n:
+        sep = value.find("://", start)
+        if sep == -1:
+            return False
+        start = sep + 3
+        # 1. Fixed schemes at a word boundary.
+        lo = max(0, sep - max_exact)
+        tail = value[lo:sep].lower()
+        for scheme in _EXACT_URI_SCHEMES:
+            if tail.endswith(scheme):
+                before_idx = sep - len(scheme) - 1
+                if before_idx < 0 or not _is_word_char(value[before_idx]):
+                    return True
+        # 2. `git+<transport>://` where `<transport>` starts with `[a-z]` over disjoint scheme run.
+        k = sep
+        while k > 0 and value[k - 1] in _URI_SCHEME_CONT_CHARS:
+            k -= 1
+        sub = value[k:sep].lower()
+        pos = 0
+        while True:
+            g = sub.find("git+", pos)
+            if g == -1:
+                break
+            abs_g = k + g
+            if abs_g == 0 or not _is_word_char(value[abs_g - 1]):
+                if g + 4 < len(sub) and "a" <= sub[g + 4] <= "z":
+                    return True
+            pos = g + 4
+    return False
 
 
 class ImportVerdictError(LockfileError):
@@ -703,12 +750,35 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
             i += 1
             continue
 
+        if ch in _DIGIT_CHARS:
+            j = i + 1
+            while j < n and text[j] in _DIGIT_CHARS:
+                j += 1
+            if j < n and text[j] == "/" and j + 1 < n and text[j + 1] in _PATH_CHARS:
+                k = j + 1
+                while k < n and (text[k] == "/" or text[k] in _PATH_CHARS):
+                    k += 1
+                if not _emit("PATH", text[i:k], line):
+                    break
+                i = k
+                continue
+            if j + 1 < n and text[j] == "." and text[j + 1] in _DIGIT_CHARS:
+                j += 2
+                while j < n and text[j] in _DIGIT_CHARS:
+                    j += 1
+            if not _emit("NUM", text[i:j], line):
+                break
+            i = j
+            continue
+
         if ch in ".+-*=;:?,@!":
             if not _emit("OP", ch, line):
                 break
             i += 1
             continue
 
+        if not _emit("OTHER", ch, line):
+            break
         i += 1
 
     return tokens
@@ -757,17 +827,37 @@ def _scan_nix_source_with_imports(
             return True
         return False
 
-    def _is_isolated_safe_path_at(pos: int) -> bool:
+    def _is_isolated_safe_path_at(pos: int, *, allow_curried_call: bool) -> bool:
+        """Verify `toks[pos]` is a complete, unextended static relative path argument (`A3`).
+
+        Uses a strict positive allowlist for `toks[pos + 1]` so Nix attribute selection
+        with fallback (`./marker . missing or ./evil.nix`), bare `or` continuations,
+        path interpolation (`${`), path arithmetic (`+`), or unknown continuations fail closed.
+        """
         if pos >= nt or toks[pos].kind != "PATH":
             return False
         if not _is_safe_static_rel_path(toks[pos].value):
             return False
-        if pos + 1 < nt and (
-            (toks[pos + 1].kind == "OP" and toks[pos + 1].value == "+")
-            or toks[pos + 1].kind == "LBRACE"
-        ):
-            return False
-        return True
+        if pos + 1 >= nt:
+            return True
+        nxt = toks[pos + 1]
+        if nxt.kind == "RBRACE":
+            return True
+        if nxt.kind == "OP" and nxt.value in _SAFE_POST_PATH_OPS:
+            return True
+        if nxt.kind == "IDENT" and nxt.value in _SAFE_POST_PATH_KEYWORDS:
+            return True
+        if allow_curried_call:
+            # In Nix grammar, `expr_app ::= expr_app expr_select` is left-associative and
+            # ONLY `.`, `or`, or `${` can extend `expr_select` starting from a PATH literal.
+            # Any other `expr_simple` start begins a separate second argument to `(import ./p)`.
+            if nxt.kind in ("STRING", "NUM", "PATH"):
+                return True
+            if nxt.kind == "OP" and nxt.value in ("{", "(", "["):
+                return True
+            if nxt.kind == "IDENT" and nxt.value != "or":
+                return True
+        return False
 
     for idx, tok in enumerate(toks):
         if tok.kind == "SEARCH_PATH":
@@ -779,7 +869,7 @@ def _scan_nix_source_with_imports(
             continue
 
         if tok.kind == "STRING":
-            if _URI_SCHEME_RE.search(tok.value):
+            if _contains_forbidden_uri_scheme(tok.value):
                 _flag("network-uri", tok.line, "forbidden URI scheme in string literal")
             if "/nix/store/" in tok.value:
                 _flag("outside-store-path", tok.line, "forbidden /nix/store/ path reference in string")
@@ -842,7 +932,7 @@ def _scan_nix_source_with_imports(
                                     tok.line,
                                     f"builtins.{bname} must be a direct function application, not a list element or first-class value",
                                 )
-                            elif not _is_isolated_safe_path_at(idx + 3):
+                            elif not _is_isolated_safe_path_at(idx + 3, allow_curried_call=False):
                                 _flag(
                                     "unproven-fs-arg",
                                     nxt.line,
@@ -872,7 +962,7 @@ def _scan_nix_source_with_imports(
                         tok.line,
                         "import must be a direct function application, not a list element or first-class value",
                     )
-                elif not _is_isolated_safe_path_at(idx + 1):
+                elif not _is_isolated_safe_path_at(idx + 1, allow_curried_call=True):
                     _flag(
                         "dynamic-import",
                         tok.line,
@@ -889,7 +979,7 @@ def _scan_nix_source_with_imports(
                         tok.line,
                         f"{ident} must be a direct function application, not a list element or first-class value",
                     )
-                elif not _is_isolated_safe_path_at(idx + 1):
+                elif not _is_isolated_safe_path_at(idx + 1, allow_curried_call=False):
                     _flag(
                         "unproven-fs-arg",
                         tok.line,

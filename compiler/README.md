@@ -148,7 +148,11 @@ uv run tendcf compile \
   promoting into the offline cache (`tendcf compile` and `tendcf lock verify`
   stay strictly offline). `tendcf lock gate1` enforces the protected-base
   `site-trust-root.json` (`tendcf.url`, `tendcf.branches`, dual-change refusal,
-  and four-rule branch protection verification). `tendcf recipe scan|record|verify`
+  PR-relative and release-relative change detection, previous-release descent,
+  and four-rule branch protection verification; offline
+  `--branch-protection-file` snapshots and `--first-release` bootstrap stay
+  `--allow-partial` until Step 6d adds signed attestation and Job B′ first-release
+  bootstrap binding). `tendcf recipe scan|record|verify`
   and `tendcf eval-nix --verdicts FILE [--strict-release]` enforce D-b
   whole-tree dir-fd digesting, deterministic Nix static scanning, advisory
   `import-verdicts.json` verification, `external_import.without_ai` handling,

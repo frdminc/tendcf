@@ -74,6 +74,16 @@ _WITHOUT_AI_STRICTNESS: dict[str, int] = {
     "refuse": 2,
 }
 _RFC3339_UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}\Z")
+
+
+def _validate_run_id(value: Any, *, label: str) -> str:
+    if not isinstance(value, str) or not _RUN_ID_RE.match(value):
+        raise TrustRootError(
+            f"{label} must be a 1..128-char ASCII identifier matching "
+            f"[A-Za-z0-9][A-Za-z0-9._:@/-]* with no whitespace, got {value!r}"
+        )
+    return value
 
 
 class TrustRootError(LockfileError):
@@ -491,20 +501,28 @@ def verify_gate1_pr_invariants(
     base_lock: SiteLock,
     head_lock: SiteLock,
     release_lock: SiteLock | None = None,
+    first_release: bool = False,
     descent_verified: Mapping[str, bool] | None = None,
 ) -> tuple[str, Gate1PrivilegedChanges]:
     """Verify Gate 1 PR invariants strictly reading the trust root from the protected base.
 
     Requires explicit `base_lock` and explicit base/head trust-root state (`None` means the
     declaration file was explicitly absent at that revision, using `DEFAULT_TRUST_ROOT`).
-    Descent is verified against `release_lock` (the previous release's lockfile, per
-    `docs/architecture/change-process.md` §6 gate 5) even when `head_lock == base_lock`
-    (protected branch may have merged commits since the last release). When `release_lock`
-    is omitted, descent against the previous release cannot be proven (`unresolved`).
+    Input additions and URL changes are detected against BOTH `base_lock` (the PR's own
+    changes, `change-process.md` §6 gate 2) and `release_lock` (unreleased changes since the
+    previous release, `change-process.md` §6 gate 5). Descent is verified against
+    `release_lock` even when `head_lock == base_lock`. When `release_lock` is omitted and
+    `first_release` is False, descent against the previous release cannot be proven
+    (`unresolved`); `first_release=True` represents an authenticated bootstrap release with no
+    prior release lock (mutually exclusive with `release_lock`).
     """
     if base_lock is None:
         raise TrustRootError(
             "Gate 1 PR verification requires protected-base site.lock (missing comparison evidence)"
+        )
+    if first_release and release_lock is not None:
+        raise TrustRootError(
+            "Gate 1 REFUSED: first_release=True is mutually exclusive with release_lock"
         )
 
     base_present = base_trust_root is not None
@@ -536,38 +554,55 @@ def verify_gate1_pr_invariants(
             "change first, then move the tendcf pin in a later PR)"
         )
 
-    # Compare additions/removals/URL changes/descent against the previous release lock
-    # when provided (falls back to base_lock for diffing, but flags unresolved descent if
-    # previous release lock is absent).
-    ref_lock = release_lock if release_lock is not None else base_lock
-    ref_names = set(ref_lock.inputs.keys())
+    # Preserve PR-relative (base -> head) additions/URL changes alongside release-relative
+    # (release -> head) additions/URL changes and descent (`A1`).
+    base_names = set(base_lock.inputs.keys())
     head_names = set(head_lock.inputs.keys())
-    added_inputs = sorted(head_names - ref_names)
-    removed_inputs = sorted(ref_names - head_names)
-    changed_urls: list[str] = []
-    changed_revs: list[str] = []
+    rel_names = set(release_lock.inputs.keys()) if release_lock is not None else set()
+
+    added_set = set(head_names - base_names)
+    removed_set = set(base_names - head_names)
+    if release_lock is not None:
+        added_set |= head_names - rel_names
+        removed_set |= rel_names - head_names
+    added_inputs = sorted(added_set)
+    removed_inputs = sorted(removed_set)
+
+    changed_urls_set: set[str] = set()
+    changed_revs_set: set[str] = set()
     non_descendant: list[str] = []
     unresolved_descent: list[str] = []
     descent_map = descent_verified or {}
 
-    for name in sorted(ref_names & head_names):
-        r = ref_lock.inputs[name]
+    for name in sorted(base_names & head_names):
+        b = base_lock.inputs[name]
         h = head_lock.inputs[name]
-        if canonicalize_git_https_url(r.url) != canonicalize_git_https_url(h.url):
-            changed_urls.append(name)
-        if r.rev != h.rev or r.tree != h.tree:
-            changed_revs.append(name)
-            if release_lock is None:
-                unresolved_descent.append(name)
-            elif name in descent_map:
-                if descent_map[name] is False:
-                    non_descendant.append(name)
-            else:
-                unresolved_descent.append(name)
-        elif release_lock is None:
-            # Even when head == base, without the previous release lock we cannot prove
-            # that base itself descends from the last release!
+        if canonicalize_git_https_url(b.url) != canonicalize_git_https_url(h.url):
+            changed_urls_set.add(name)
+        if b.rev != h.rev or b.tree != h.tree:
+            changed_revs_set.add(name)
+
+    if release_lock is not None:
+        for name in sorted(rel_names & head_names):
+            r = release_lock.inputs[name]
+            h = head_lock.inputs[name]
+            if canonicalize_git_https_url(r.url) != canonicalize_git_https_url(h.url):
+                changed_urls_set.add(name)
+            if r.rev != h.rev or r.tree != h.tree:
+                changed_revs_set.add(name)
+                if name in descent_map:
+                    if descent_map[name] is False:
+                        non_descendant.append(name)
+                else:
+                    unresolved_descent.append(name)
+    elif not first_release:
+        # Even when head == base, without the previous release lock (and not an
+        # authenticated first release) we cannot prove that head descends from the last release.
+        for name in sorted(head_names):
             unresolved_descent.append(name)
+
+    changed_urls = sorted(changed_urls_set)
+    changed_revs = sorted(changed_revs_set)
 
     return matched_branch, Gate1PrivilegedChanges(
         trust_root_changed=trust_root_changed,
@@ -751,16 +786,13 @@ def verify_branch_protection_envelope(
             f"{trust_root.tendcf_url!r}"
         )
 
-    run_id = envelope.get("run_id")
-    if not isinstance(run_id, str) or not run_id.strip():
-        raise TrustRootError("branch protection envelope requires non-empty 'run_id'")
+    run_id = _validate_run_id(envelope.get("run_id"), label="branch protection envelope run_id")
     if expected_run_id is not None:
-        if not expected_run_id.strip():
-            raise TrustRootError("expected_run_id must be a non-empty string")
-        if not hmac.compare_digest(run_id.strip(), expected_run_id.strip()):
+        exp_run_id = _validate_run_id(expected_run_id, label="expected_run_id")
+        if not hmac.compare_digest(run_id.encode("ascii"), exp_run_id.encode("ascii")):
             raise TrustRootError(
-                f"Gate 1 REFUSED: branch protection envelope run_id {run_id.strip()!r} "
-                f"does not match expected consuming run_id {expected_run_id.strip()!r}"
+                f"Gate 1 REFUSED: branch protection envelope run_id {run_id!r} "
+                f"does not match expected consuming run_id {exp_run_id!r}"
             )
 
     checked_at_raw = envelope.get("checked_at")
@@ -798,7 +830,7 @@ def verify_branch_protection_envelope(
             repo=repo_id,
             branch=br,
             checked_at=checked_at_raw,
-            run_id=run_id.strip(),
+            run_id=run_id,
             require_payload_identity=True,
         )
         if not chk.ok:

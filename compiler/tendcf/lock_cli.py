@@ -497,11 +497,23 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
                 head_trust_root_opt = effective_base_tr
                 incomplete_checks.append("pr_base_comparison")
 
-            # 1b. Previous release lockfile (A2: descent is against the previous release, NOT just PR base!).
+            # 1b. Previous release lockfile (A2, A4: descent is against the previous release;
+            # authenticated first-release bootstrap belongs to Step 6d Job B').
             release_lock: SiteLock | None = None
-            if args.previous_release_lock is not None and args.base_is_previous_release:
+            release_baseline = "missing"
+            baseline_flags = sum(
+                1
+                for flag in (
+                    args.previous_release_lock is not None,
+                    bool(args.base_is_previous_release),
+                    bool(args.first_release),
+                )
+                if flag
+            )
+            if baseline_flags > 1:
                 raise TrustRootError(
-                    "pass at most one of --previous-release-lock FILE or --base-is-previous-release"
+                    "pass at most one of --previous-release-lock FILE, "
+                    "--base-is-previous-release, or --first-release"
                 )
             if args.previous_release_lock is not None:
                 release_lock = load_site_lock(
@@ -509,13 +521,20 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
                     schemas=schemas,
                     enforce_exact_name=False,
                 )
+                release_baseline = "previous_release_lock"
             elif args.base_is_previous_release:
                 if base_lock is None:
                     raise TrustRootError("--base-is-previous-release requires --base-site-lock")
                 release_lock = base_lock
+                release_baseline = "base_is_previous_release"
+            elif args.first_release:
+                if base_lock is None:
+                    raise TrustRootError("--first-release requires --base-site-lock")
+                release_baseline = "first_release_unauthenticated"
 
-            # 2. Branch protection covering ALL declared branches in effective_base_tr (H3, A1).
+            # 2. Branch protection covering ALL declared branches in effective_base_tr (H3, A1, A2).
             bp_payload: dict[str, dict[str, Any]] | None = None
+            bp_source = "absent"
             if args.branch_protection_file is not None and args.check_branch_protection:
                 raise TrustRootError(
                     "pass at most one of --branch-protection-file or --check-branch-protection"
@@ -547,8 +566,11 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
                     expected_run_id=args.expected_run_id,
                     max_age_seconds=max_age,
                 )
-                # A1: An offline envelope without an independently expected consuming run_id
-                # lacks producer/run provenance and cannot count toward a full Gate 1 pass.
+                bp_source = "offline_snapshot_unauthenticated"
+                # A2: An offline JSON file lacks cryptographic producer provenance even when
+                # run_id correlates with --expected-run-id; keep offline snapshots partial
+                # until Step 6d signed attestation provenance exists (online API path is full).
+                incomplete_checks.append("branch_protection_provenance")
                 if args.expected_run_id is None:
                     incomplete_checks.append("branch_protection_run_binding")
                 bp_payload = {
@@ -566,6 +588,7 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
                 }
             elif args.check_branch_protection:
                 bp_results = fetch_all_github_branch_protections(effective_base_tr)
+                bp_source = "online_api"
                 bp_payload = {
                     br: {
                         "repo": chk.repo,
@@ -625,9 +648,12 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
                     base_lock=base_lock,
                     head_lock=head_lock,
                     release_lock=release_lock,
+                    first_release=bool(args.first_release),
                     descent_verified=descent_verified,
                 )
-                if release_lock is None:
+                if args.first_release:
+                    incomplete_checks.append("first_release_bootstrap_attestation")
+                elif release_lock is None:
                     incomplete_checks.append("previous_release_lock")
                 if priv.unresolved_descent_pins:
                     incomplete_checks.append("previous_pin_descent")
@@ -687,6 +713,8 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
         "declared_tendcf_branches": list(effective_base_tr.tendcf_branches),
         "matched_tendcf_branch": matched_branch,
         "without_ai": effective_base_tr.without_ai,
+        "release_baseline": release_baseline,
+        "branch_protection_source": bp_source,
         "privileged_changes": priv_payload,
         "branch_protection": bp_payload,
         "fetched": fetched_rows,
@@ -813,14 +841,30 @@ def register_lock_subparser(subparsers: argparse._SubParsersAction) -> None:
         help="explicitly attest that --base-site-lock equals the previous release's site.lock",
     )
     g1.add_argument(
+        "--first-release",
+        dest="first_release",
+        action="store_true",
+        help=(
+            "declare first-release bootstrap with no prior release lock (marks "
+            "first_release_bootstrap_attestation incomplete; full authenticated first-release "
+            "bootstrap via Job B' belongs to Step 6d)"
+        ),
+    )
+    g1.add_argument(
         "--branch-protection-file",
         dest="branch_protection_file",
-        help="offline multi-branch protection envelope JSON bound to repo, run_id, checked_at, and all declared branches",
+        help=(
+            "offline multi-branch protection envelope JSON for partial inspection "
+            "(lacks cryptographic producer provenance; requires --allow-partial)"
+        ),
     )
     g1.add_argument(
         "--expected-run-id",
         dest="expected_run_id",
-        help="independently expected verification run_id that --branch-protection-file must match for a full pass",
+        help=(
+            "exact ASCII run_id that --branch-protection-file must match "
+            "(establishes run correlation only; offline snapshots still require --allow-partial)"
+        ),
     )
     g1.add_argument(
         "--branch-protection-max-age",

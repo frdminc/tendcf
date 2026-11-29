@@ -181,8 +181,13 @@ establish the local workspace resolver (`tendcf/workspace.py`) and
   site's accepted `tendcf.url`, protected `tendcf.branches`, and
   `external_import.without_ai` policy; `tendcf lock gate1` always evaluates PR
   locks against the protected-base trust root, refuses PRs that change the
-  trust root and move the `tendcf` pin together, and verifies all four
-  operator-ruled branch protection properties. `tendcf lock fetch` is strictly
+  trust root and move the `tendcf` pin together, detects input additions and
+  URL changes against both the protected base and the previous release, and
+  verifies all four operator-ruled branch protection properties across every
+  declared branch (live `--check-branch-protection` is required for a full
+  Gate 1 pass; offline `--branch-protection-file` snapshots lack cryptographic
+  producer provenance and `--first-release` bootstrap lacks Job B′ tip binding,
+  so both stay `--allow-partial` until Step 6d). `tendcf lock fetch` is strictly
   opt-in HTTPS-only (`GIT_ALLOW_PROTOCOL=https`, `fsckObjects=true`, no hooks)
   and verifies Gate 1 Rule 3 `rev` ancestry before promoting into the offline
   cache. `tendcf recipe scan|record|verify` and `tendcf eval-nix --verdicts`

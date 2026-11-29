@@ -44,6 +44,7 @@ from tendcf.lockfile import load_site_lock
 from tendcf.sitemodel import Schemas
 from tendcf.trust_root import (
     DEFAULT_TRUST_ROOT,
+    BranchProtectionCheck,
     SiteTrustRoot,
     TrustRootError,
     canonicalize_git_https_url,
@@ -550,7 +551,8 @@ def test_online_fetch_descent_and_full_gate1_pass_vs_partial_h2_h4(
     assert part_out["gate1_complete"] is False
     assert part_out["privileged_changes"]["requires_ceremony_marker"] == "unresolved"
 
-    # A1: Offline branch protection envelope WITHOUT --expected-run-id is classified partial!
+    # A1 + R3 A2: Offline branch protection envelope ALWAYS lacks cryptographic producer provenance;
+    # without --expected-run-id both provenance and run_binding are incomplete!
     rc_no_run = cli_main(
         [
             "lock",
@@ -574,10 +576,13 @@ def test_online_fetch_descent_and_full_gate1_pass_vs_partial_h2_h4(
     assert rc_no_run == 0
     no_run_out = json.loads(capsys.readouterr().out)
     assert no_run_out["status"] == "partial"
+    assert no_run_out["branch_protection_source"] == "offline_snapshot_unauthenticated"
+    assert "branch_protection_provenance" in no_run_out["incomplete_checks"]
     assert "branch_protection_run_binding" in no_run_out["incomplete_checks"]
 
-    # H2 + H4 + A1 + A2: Full Gate 1 fast-forward (v1 -> v2) with fetch + bound run_id + release lock -> PASSED!
-    rc_pass = cli_main(
+    # R3 A2: Even WITH matching --expected-run-id, an offline JSON file refuses full pass
+    # without --allow-partial (matching run_id is correlation, NOT producer provenance).
+    rc_off_strict = cli_main(
         [
             "lock",
             "gate1",
@@ -595,6 +600,72 @@ def test_online_fetch_descent_and_full_gate1_pass_vs_partial_h2_h4(
             "--fetch",
             "--input-cache",
             str(cache_dir),
+        ]
+    )
+    assert rc_off_strict == 1
+    assert "branch_protection_provenance" in capsys.readouterr().err
+
+    # With --allow-partial and matching --expected-run-id, run_binding clears while provenance stays partial.
+    rc_off_part = cli_main(
+        [
+            "lock",
+            "gate1",
+            "--site-lock",
+            str(lock_v2_p),
+            "--base-site-lock",
+            str(lock_v1_p),
+            "--base-is-previous-release",
+            "--base-trust-root-absent",
+            "--head-trust-root-absent",
+            "--branch-protection-file",
+            str(bp_env_p),
+            "--expected-run-id",
+            "run-1",
+            "--fetch",
+            "--input-cache",
+            str(cache_dir),
+            "--allow-partial",
+            "--json",
+        ]
+    )
+    assert rc_off_part == 0
+    off_part_out = json.loads(capsys.readouterr().out)
+    assert off_part_out["status"] == "partial"
+    assert off_part_out["gate1_complete"] is False
+    assert off_part_out["incomplete_checks"] == ["branch_protection_provenance"]
+
+    # R3 A2 + H2 + H4: Full Gate 1 fast-forward (v1 -> v2) WITH live online --check-branch-protection -> PASSED!
+    monkeypatch.setattr(
+        "tendcf.lock_cli.fetch_all_github_branch_protections",
+        lambda tr: {
+            "master": BranchProtectionCheck(
+                repo="frdminc/tendcf",
+                branch="master",
+                required_review=True,
+                no_force_push=True,
+                no_deletion=True,
+                no_admin_bypass=True,
+                missing=(),
+                checked_at=_now_utc_str(),
+                run_id=None,
+            )
+        },
+    )
+    rc_pass = cli_main(
+        [
+            "lock",
+            "gate1",
+            "--site-lock",
+            str(lock_v2_p),
+            "--base-site-lock",
+            str(lock_v1_p),
+            "--base-is-previous-release",
+            "--base-trust-root-absent",
+            "--head-trust-root-absent",
+            "--check-branch-protection",
+            "--fetch",
+            "--input-cache",
+            str(cache_dir),
             "--json",
         ]
     )
@@ -602,6 +673,9 @@ def test_online_fetch_descent_and_full_gate1_pass_vs_partial_h2_h4(
     pass_out = json.loads(capsys.readouterr().out)
     assert pass_out["status"] == "passed"
     assert pass_out["gate1_complete"] is True
+    assert pass_out["incomplete_checks"] == []
+    assert pass_out["branch_protection_source"] == "online_api"
+    assert pass_out["release_baseline"] == "base_is_previous_release"
     assert pass_out["privileged_changes"]["requires_ceremony_marker"] is False
 
     # H4 + A2: Rollback (release=v2, base=v1, head=v1) proves non-descendant pin even when head == base!
@@ -617,10 +691,7 @@ def test_online_fetch_descent_and_full_gate1_pass_vs_partial_h2_h4(
             str(lock_v2_p),
             "--base-trust-root-absent",
             "--head-trust-root-absent",
-            "--branch-protection-file",
-            str(bp_env_p),
-            "--expected-run-id",
-            "run-1",
+            "--check-branch-protection",
             "--fetch",
             "--input-cache",
             str(cache_dir),
@@ -629,8 +700,80 @@ def test_online_fetch_descent_and_full_gate1_pass_vs_partial_h2_h4(
     )
     assert rc_rb == 0
     rb_out = json.loads(capsys.readouterr().out)
+    assert rb_out["release_baseline"] == "previous_release_lock"
     assert rb_out["privileged_changes"]["non_descendant_pins"] == ["tendcf"]
     assert rb_out["privileged_changes"]["requires_ceremony_marker"] is True
+
+    # R3 A4: --first-release distinguishes unauthenticated first-release bootstrap from missing prior release!
+    rc_first_fail = cli_main(
+        [
+            "lock",
+            "gate1",
+            "--site-lock",
+            str(lock_v1_p),
+            "--base-site-lock",
+            str(lock_v1_p),
+            "--first-release",
+            "--base-trust-root-absent",
+            "--head-trust-root-absent",
+            "--check-branch-protection",
+            "--fetch",
+            "--input-cache",
+            str(cache_dir),
+        ]
+    )
+    assert rc_first_fail == 1
+    assert "first_release_bootstrap_attestation" in capsys.readouterr().err
+
+    rc_first_part = cli_main(
+        [
+            "lock",
+            "gate1",
+            "--site-lock",
+            str(lock_v1_p),
+            "--base-site-lock",
+            str(lock_v1_p),
+            "--first-release",
+            "--base-trust-root-absent",
+            "--head-trust-root-absent",
+            "--check-branch-protection",
+            "--fetch",
+            "--input-cache",
+            str(cache_dir),
+            "--allow-partial",
+            "--json",
+        ]
+    )
+    assert rc_first_part == 0
+    first_out = json.loads(capsys.readouterr().out)
+    assert first_out["status"] == "partial"
+    assert first_out["release_baseline"] == "first_release_unauthenticated"
+    assert first_out["incomplete_checks"] == ["first_release_bootstrap_attestation"]
+    assert first_out["privileged_changes"]["unresolved_descent_pins"] == []
+    assert first_out["privileged_changes"]["requires_ceremony_marker"] is False
+
+    # R3 A6: Unicode or whitespace in --expected-run-id returns clean exit 1 (no uncaught TypeError)!
+    for bad_run_id in ("run-é", " run-1", "run-1 "):
+        rc_bad_id = cli_main(
+            [
+                "lock",
+                "gate1",
+                "--site-lock",
+                str(lock_v2_p),
+                "--base-site-lock",
+                str(lock_v1_p),
+                "--base-is-previous-release",
+                "--base-trust-root-absent",
+                "--head-trust-root-absent",
+                "--branch-protection-file",
+                str(bp_env_p),
+                "--expected-run-id",
+                bad_run_id,
+                "--allow-partial",
+            ]
+        )
+        assert rc_bad_id == 1
+        assert "REFUSED" in capsys.readouterr().err
 
     # A5: Missing old release commit (merge-base exit 128) -> is_descendant=None (unresolved, NOT False)!
     missing_rev = "f" * 40
@@ -1085,3 +1228,213 @@ def test_m2_m3_m4_m6_h10_cli_roundtrips_rescan_concurrency_and_strict_env(
     assert errors == []
     final_store = load_import_verdicts(conc_file, schemas=SCHEMAS)
     assert len(final_store.verdicts) == 2
+
+
+def test_round3_regressions_a1_a3_a4_a5_a6(tmp_path: Path) -> None:
+    """Dedicated regressions for PR #131 Round 3 findings A1, A3, A4, A5, A6."""
+    # R3 A1: Three-revision restoration where head == release but PR adds an input or restores a URL removed/changed on base.
+    rel_lock_p = _write_jcs(
+        tmp_path / "r3-rel.json",
+        {
+            "schema_version": 1,
+            "inputs": {
+                "tendcf": {
+                    "type": "git",
+                    "url": "https://github.com/frdminc/tendcf",
+                    "ref": "refs/heads/master",
+                    "rev": "1" * 40,
+                    "tree": "2" * 40,
+                },
+                "ext": {
+                    "type": "git",
+                    "url": "https://github.com/example/ext-a",
+                    "ref": "refs/heads/main",
+                    "rev": "3" * 40,
+                    "tree": "4" * 40,
+                },
+            },
+        },
+    )
+    base_removed_p = _write_jcs(
+        tmp_path / "r3-base-removed.json",
+        {
+            "schema_version": 1,
+            "inputs": {
+                "tendcf": {
+                    "type": "git",
+                    "url": "https://github.com/frdminc/tendcf",
+                    "ref": "refs/heads/master",
+                    "rev": "1" * 40,
+                    "tree": "2" * 40,
+                },
+            },
+        },
+    )
+    base_url_changed_p = _write_jcs(
+        tmp_path / "r3-base-url.json",
+        {
+            "schema_version": 1,
+            "inputs": {
+                "tendcf": {
+                    "type": "git",
+                    "url": "https://github.com/frdminc/tendcf",
+                    "ref": "refs/heads/master",
+                    "rev": "1" * 40,
+                    "tree": "2" * 40,
+                },
+                "ext": {
+                    "type": "git",
+                    "url": "https://github.com/example/ext-b",
+                    "ref": "refs/heads/main",
+                    "rev": "3" * 40,
+                    "tree": "4" * 40,
+                },
+            },
+        },
+    )
+    rel_lock = load_site_lock(rel_lock_p, schemas=SCHEMAS, enforce_exact_name=False)
+    base_removed = load_site_lock(base_removed_p, schemas=SCHEMAS, enforce_exact_name=False)
+    base_url_changed = load_site_lock(base_url_changed_p, schemas=SCHEMAS, enforce_exact_name=False)
+
+    # Head is identical to release_lock, yet PR restores removed foreign input `ext` relative to base!
+    _, priv_restore_in = verify_gate1_pr_invariants(
+        base_trust_root=None,
+        head_trust_root=None,
+        base_lock=base_removed,
+        head_lock=rel_lock,
+        release_lock=rel_lock,
+        descent_verified={"tendcf": True, "ext": True},
+    )
+    assert priv_restore_in.added_inputs == ("ext",)
+    assert priv_restore_in.requires_ceremony_marker is True
+
+    # Head is identical to release_lock, yet PR restores `ext` URL from ext-b back to ext-a relative to base!
+    _, priv_restore_url = verify_gate1_pr_invariants(
+        base_trust_root=None,
+        head_trust_root=None,
+        base_lock=base_url_changed,
+        head_lock=rel_lock,
+        release_lock=rel_lock,
+        descent_verified={"tendcf": True, "ext": True},
+    )
+    assert priv_restore_url.changed_urls == ("ext",)
+    assert priv_restore_url.requires_ceremony_marker is True
+
+    # R3 A4: first_release=True mutually exclusive with release_lock; distinguishes first release from missing.
+    with pytest.raises(TrustRootError, match="mutually exclusive"):
+        verify_gate1_pr_invariants(
+            base_trust_root=None,
+            head_trust_root=None,
+            base_lock=base_removed,
+            head_lock=base_removed,
+            release_lock=base_removed,
+            first_release=True,
+        )
+    _, priv_first = verify_gate1_pr_invariants(
+        base_trust_root=None,
+        head_trust_root=None,
+        base_lock=base_removed,
+        head_lock=base_removed,
+        release_lock=None,
+        first_release=True,
+    )
+    assert priv_first.unresolved_descent_pins == ()
+    assert priv_first.requires_ceremony_marker is False
+
+    # R3 A6: Unicode and whitespace run_id / expected_run_id raise TrustRootError (never TypeError)!
+    now = datetime.datetime(2026, 11, 29, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    good_branch = {
+        "url": "https://api.github.com/repos/frdminc/tendcf/branches/master/protection",
+        "required_pull_request_reviews": {"required_approving_review_count": 1},
+        "allow_force_pushes": {"enabled": False},
+        "allow_deletions": {"enabled": False},
+        "enforce_admins": {"enabled": True},
+    }
+    for bad_env_id in ("run-é", " run-1", "run-1 ", ""):
+        with pytest.raises(TrustRootError, match="run_id"):
+            verify_branch_protection_envelope(
+                {
+                    "schema_version": 1,
+                    "repo": "https://github.com/frdminc/tendcf",
+                    "run_id": bad_env_id,
+                    "checked_at": "2026-11-29T11:55:00Z",
+                    "branches": {"master": good_branch},
+                },
+                trust_root=DEFAULT_TRUST_ROOT,
+                expected_run_id="run-1",
+                now=now,
+            )
+    for bad_exp_id in ("run-é", " run-1", "run-1 ", ""):
+        with pytest.raises(TrustRootError, match="expected_run_id"):
+            verify_branch_protection_envelope(
+                {
+                    "schema_version": 1,
+                    "repo": "https://github.com/frdminc/tendcf",
+                    "run_id": "run-1",
+                    "checked_at": "2026-11-29T11:55:00Z",
+                    "branches": {"master": good_branch},
+                },
+                trust_root=DEFAULT_TRUST_ROOT,
+                expected_run_id=bad_exp_id,
+                now=now,
+            )
+
+    # R3 A3: Nix argument continuation after path literal (select-with-default, bare `or`, extra arg on readFile).
+    for bad_import_expr in (
+        "import ./marker . missing or ./evil.nix",
+        'import ./marker . "missing" or ./evil.nix',
+        "import ./marker /* comment */ . missing or ./evil.nix",
+        "import ./marker or ./evil.nix",
+    ):
+        rules = {f.rule for f in scan_nix_source(bad_import_expr, "a3.nix")}
+        assert "dynamic-import" in rules, f"failed to reject {bad_import_expr!r}: {rules}"
+
+    # Full tree scan rejects select-with-default fallback targeting an unscanned non-.nix file!
+    a3_tree = tmp_path / "a3-tree"
+    a3_tree.mkdir()
+    (a3_tree / "marker").write_text("{}\n", encoding="utf-8")
+    (a3_tree / "evil.txt").write_text('builtins.exec ["sh"]\n', encoding="utf-8")
+    (a3_tree / "recipe.nix").write_text("import ./marker . missing or ./evil.txt\n", encoding="utf-8")
+    a3_res = scan_recipe_tree_dir(a3_tree)
+    assert a3_res.ok is False
+    assert any(f.rule == "dynamic-import" for f in a3_res.findings)
+
+    for bad_fs_expr in (
+        "builtins.readFile ./marker . missing or ./secret.txt",
+        "builtins.readDir ./marker . missing or ./secret",
+        "builtins.pathExists ./marker or ./secret",
+        "builtins.readFile ./marker ./extra",
+    ):
+        rules = {f.rule for f in scan_nix_source(bad_fs_expr, "a3-fs.nix")}
+        assert "unproven-fs-arg" in rules, f"failed to reject {bad_fs_expr!r}: {rules}"
+
+    # Verify legitimate curried import calls and readFile expressions still scan cleanly!
+    for ok_expr in (
+        "{ a = import ./helper.nix { x = 1; }; }",
+        "{ a = import ./helper.nix pkgs; }",
+        "{ a = [ (import ./helper.nix) ]; }",
+        'let s = builtins.readFile ./data.txt; in { ok = s == "hi"; }',
+        "if builtins.pathExists ./data.txt then 1 else 2",
+    ):
+        assert scan_nix_source(ok_expr, "a3-ok.nix") == [], f"unexpected finding on {ok_expr!r}"
+
+    # R3 A5: Strictly O(n) string URI scan (no regex backtracking on repeated `git+a ` prefixes) + full positive coverage.
+    t0 = time.monotonic()
+    adversarial_str = '{ msg = "' + ("git+a " * 30_000) + '"; }\n'
+    assert scan_nix_source(adversarial_str, "a5-linear.nix") == []
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0, f"non-linear string URI scan took {elapsed:.2f}s"
+
+    for bad_uri_str in (
+        '{ u = "https://example.com/x"; }',
+        '{ u = "tarball+https://example.com/a.tgz"; }',
+        '{ u = "git+ssh://git.example.com/repo"; }',
+        '{ u = "git+' + ("a" * 30) + '://git.example.com/repo"; }',
+    ):
+        assert any(f.rule == "network-uri" for f in scan_nix_source(bad_uri_str, "a5-bad.nix"))
+
+    for benign_str in (
+        '{ u = "notgit+custom://example.com/x"; }',
+        '{ u = "myhttps://example.com/x"; }',
+    ):
+        assert scan_nix_source(benign_str, "a5-ok.nix") == []
