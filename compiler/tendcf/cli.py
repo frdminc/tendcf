@@ -47,7 +47,13 @@ from typing import Any
 
 from . import __version__
 from .compile import SUPERVISORS, CompileError, HostSpec, compile_host
-from .lockfile import LockfileError, SiteLock, find_site_lock, load_site_lock
+from .lockfile import (
+    LockfileError,
+    SiteLock,
+    find_and_load_site_lock,
+    load_site_lock,
+    open_trusted_dir_fd,
+)
 from .plugin_cli import register_plugin_subparser
 from .plugin_env import PluginEnvError, default_plugin_env_dir
 from .plugin_manifest import PluginManifestError, SitePluginsConfig, load_site_plugins_config
@@ -276,8 +282,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
     if overrides:
         print(
             f"tendcf: WARNING: dev-only --override-input active ({format_overrides_summary(overrides)}): "
-            "paths validated, foreign services.yml substituted from local checkout(s) against "
-            "site.lock, and build marked TAINTED (not releasable)",
+            "build will be marked TAINTED (not releasable)",
             file=sys.stderr,
         )
 
@@ -424,32 +429,62 @@ def cmd_compile(args: argparse.Namespace) -> int:
             return 1
 
     # Load and validate site.lock (explicit --site-lock, else auto-discovered from site-private).
+    # Anchor release-mode confinement and auto-discovery to an open directory descriptor
+    # (`dir_fd`) so concurrent directory rebinding cannot redirect the lockfile read.
     site_lock: SiteLock | None = None
     try:
         if args.site_lock is not None:
             lock_p = Path(args.site_lock).expanduser()
-            lock_site_root: Path | None = None
             if args.check_releasable:
                 expected_site_root = workspace.private_dir if workspace is not None else (
                     site.resolve(strict=False) if site is not None else None
                 )
-                if expected_site_root is None or lock_p.resolve(strict=False).parent != expected_site_root:
+                if expected_site_root is None:
                     print(
                         "tendcf: REFUSED: --check-releasable forbids --site-lock outside the resolved "
                         "site-private directory",
                         file=sys.stderr,
                     )
                     return 1
-                lock_site_root = expected_site_root
-            site_lock = load_site_lock(lock_p, schemas=schemas, site_root=lock_site_root)
+                root_fd, root_resolved = open_trusted_dir_fd(
+                    expected_site_root,
+                    label="site-private directory",
+                    nofollow=(workspace is not None),
+                )
+                try:
+                    try:
+                        parent_st = os.stat(lock_p.parent)
+                        root_st = os.fstat(root_fd)
+                    except OSError:
+                        parent_st = None
+                        root_st = None
+                    if (
+                        parent_st is None
+                        or root_st is None
+                        or (parent_st.st_dev, parent_st.st_ino) != (root_st.st_dev, root_st.st_ino)
+                    ):
+                        print(
+                            "tendcf: REFUSED: --check-releasable forbids --site-lock outside the resolved "
+                            "site-private directory",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    site_lock = load_site_lock(
+                        lock_p,
+                        schemas=schemas,
+                        site_root=root_resolved,
+                        site_root_fd=root_fd,
+                    )
+                finally:
+                    os.close(root_fd)
+            else:
+                site_lock = load_site_lock(lock_p, schemas=schemas)
         elif workspace is not None:
-            found_lock = find_site_lock(workspace.private_dir)
-            if found_lock is not None:
-                site_lock = load_site_lock(found_lock, schemas=schemas, site_root=workspace.private_dir)
+            site_lock = find_and_load_site_lock(
+                workspace.private_dir, schemas=schemas, nofollow_root=True
+            )
         elif site is not None:
-            found_lock = find_site_lock(site)
-            if found_lock is not None:
-                site_lock = load_site_lock(found_lock, schemas=schemas, site_root=site)
+            site_lock = find_and_load_site_lock(site, schemas=schemas, nofollow_root=False)
     except (LockfileError, OSError) as exc:
         print(f"tendcf: ERROR: {exc}", file=sys.stderr)
         return 2
@@ -476,8 +511,6 @@ def cmd_compile(args: argparse.Namespace) -> int:
         print(f"tendcf: {len(exc.findings)} finding(s); no goal file written", file=sys.stderr)
         return 1
     for d in result.diagnostics:
-        if d.startswith("TAINTED (not releasable):"):
-            continue
         print(f"tendcf: note: {d}", file=sys.stderr)
 
     out = result.canonical

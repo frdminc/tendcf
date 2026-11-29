@@ -27,7 +27,7 @@ from typing import Any
 
 import rfc8785
 
-from .lockfile import LockfileError, SiteLock, resolve_foreign_services_path
+from .lockfile import LockfileError, SiteLock, read_foreign_services
 from .plugins import PluginError, load_plugin
 from .sitemodel import (
     GOAL_FILE_SCHEMA,
@@ -36,7 +36,7 @@ from .sitemodel import (
     Schemas,
     SiteModel,
     SiteModelError,
-    load_document,
+    load_document_bytes,
 )
 from .workspace import (
     OverrideInput,
@@ -188,11 +188,25 @@ def select_services(model: SiteModel, host: HostSpec) -> tuple[list[Selected], l
         name = record.get("name", "<unnamed>")
         where = model.services.where(record)
         reason: str | None = None
-        hosts = record.get("hosts") or []
+        raw_hosts = record.get("hosts")
+        if raw_hosts is None:
+            hosts: list[str] = []
+        elif isinstance(raw_hosts, list) and all(isinstance(h, str) for h in raw_hosts):
+            hosts = raw_hosts
+        else:
+            errors.append(
+                f"{where}: service {name!r} has invalid `hosts` {raw_hosts!r} (expected list of strings)"
+            )
+            continue
         if host.name in hosts:
             reason = "hosts"
         role = record.get("role")
         if role is not None:
+            if not isinstance(role, str) or not role:
+                errors.append(
+                    f"{where}: service {name!r} has invalid `role` {role!r} (expected non-empty string)"
+                )
+                continue
             if role not in roles:
                 errors.append(
                     f"{where}: service {name!r} binds role {role!r}, which "
@@ -297,22 +311,23 @@ def conflict_check(model: SiteModel, host: HostSpec, selected: list[Selected]) -
         else:
             by_systemd_unit[unit_id] = sel
 
-    providers: dict[str, list[Selected]] = {}
+    token_owners: dict[str, list[Selected]] = {}
     for sel in selected:
+        own_tokens: set[str] = {f"service:{sel.record['name']}"}  # auto-provide, guide §10
         for token in sel.record.get("provides") or []:
-            providers.setdefault(token, []).append(sel)
-    for token, sels in sorted(providers.items()):
+            own_tokens.add(token)
+        for token in sorted(own_tokens):
+            token_owners.setdefault(token, []).append(sel)
+    for token, sels in sorted(token_owners.items()):
         if len(sels) > 1:
             writers = ", ".join(f"{s.record['name']!r} ({s.where})" for s in sels)
             errors.append(
                 f"token {token!r} on host {host.name!r} is provided by {len(sels)} "
                 f"services: {writers}. Resolution: only one may provide it — remove "
-                "the duplicate `provides` entry, or move one service to another host"
+                "the duplicate `provides` entry, or rename/move one service"
             )
 
-    provided = set(providers)
-    for sel in selected:
-        provided.add(f"service:{sel.record['name']}")  # auto-provide, guide §10
+    provided = set(token_owners)
     roles = model.roles.data.get("roles", {})
     for role in roles.values():
         provided.update(role.get("provides") or [])
@@ -621,8 +636,75 @@ def canonical_bytes(doc: dict[str, Any]) -> bytes:
         raise CompileError([f"goal file carries a value JCS cannot represent: {type(exc).__name__}: {exc}"]) from exc
 
 
+_VALID_SERVICE_PLATFORMS = frozenset({"macos", "linux", "android", "any"})
+_VALID_MANAGED_BY = frozenset({"cfengine", "mise", "nix", "external", "unmanaged"})
+
+
+def _validate_foreign_service_fields(
+    rec: dict[str, Any], *, ns: str, raw_name: str, where: str
+) -> list[str]:
+    """Validate structural field types of a foreign service record (even when schemas=None)."""
+    errs: list[str] = []
+    domain = rec.get("domain")
+    if not isinstance(domain, str) or not IDENTIFIER_RE.match(domain):
+        errs.append(f"{where}: override {ns!r} service {raw_name!r} has invalid `domain` {domain!r}")
+    platform = rec.get("platform")
+    if not isinstance(platform, str) or platform not in _VALID_SERVICE_PLATFORMS:
+        errs.append(
+            f"{where}: override {ns!r} service {raw_name!r} has invalid `platform` {platform!r}"
+        )
+    managed_by = rec.get("managed_by")
+    if not isinstance(managed_by, str) or managed_by not in _VALID_MANAGED_BY:
+        errs.append(
+            f"{where}: override {ns!r} service {raw_name!r} has invalid `managed_by` {managed_by!r}"
+        )
+    runs_as = rec.get("runs_as")
+    if not isinstance(runs_as, str) or not runs_as:
+        errs.append(
+            f"{where}: override {ns!r} service {raw_name!r} has invalid `runs_as` {runs_as!r}"
+        )
+    command = rec.get("command")
+    if not isinstance(command, list) or not command or not all(isinstance(c, str) for c in command):
+        errs.append(
+            f"{where}: override {ns!r} service {raw_name!r} has invalid `command` (expected non-empty string list)"
+        )
+    hosts = rec.get("hosts")
+    if hosts is not None and (
+        not isinstance(hosts, list) or not all(isinstance(h, str) and h for h in hosts)
+    ):
+        errs.append(
+            f"{where}: override {ns!r} service {raw_name!r} has invalid `hosts` {hosts!r} (expected string list)"
+        )
+    role = rec.get("role")
+    if role is not None and (not isinstance(role, str) or not role):
+        errs.append(
+            f"{where}: override {ns!r} service {raw_name!r} has invalid `role` {role!r} (expected non-empty string)"
+        )
+    for list_field in ("provides", "requires"):
+        val = rec.get(list_field)
+        if val is not None and (
+            not isinstance(val, list) or not all(isinstance(item, str) and item for item in val)
+        ):
+            errs.append(
+                f"{where}: override {ns!r} service {raw_name!r} has invalid `{list_field}` (expected string list)"
+            )
+    for map_field in ("launchd", "systemd", "termux"):
+        val = rec.get(map_field)
+        if val is not None and not isinstance(val, dict):
+            errs.append(
+                f"{where}: override {ns!r} service {raw_name!r} has invalid `{map_field}` (expected mapping)"
+            )
+    working_dir = rec.get("working_dir")
+    if working_dir is not None and not isinstance(working_dir, str):
+        errs.append(
+            f"{where}: override {ns!r} service {raw_name!r} has invalid `working_dir` (expected string)"
+        )
+    return errs
+
+
 def _compose_foreign_overrides(
     model: SiteModel,
+    host: HostSpec,
     overrides: tuple[OverrideInput, ...],
     site_lock: SiteLock | None,
     schemas: Schemas | None,
@@ -718,15 +800,25 @@ def _compose_foreign_overrides(
 
     diagnostics: list[str] = []
     substituted: list[str] = []
+    foreign_host_claims: dict[str, list[tuple[str, str, str]]] = {}
 
     for ov in overrides:
         ns = ov.namespace
         try:
-            foreign_services_path, ignored_private = resolve_foreign_services_path(
+            foreign_services_path, raw_bytes, ignored_private = read_foreign_services(
                 ov.path, namespace=ns
             )
-            foreign_doc = load_document(foreign_services_path, tendcf_root=tendcf_root)
-        except (LockfileError, SiteModelError, PluginError, OSError) as exc:
+            foreign_doc = load_document_bytes(
+                foreign_services_path, raw_bytes, tendcf_root=tendcf_root
+            )
+        except (
+            LockfileError,
+            SiteModelError,
+            PluginError,
+            OSError,
+            UnicodeDecodeError,
+            RecursionError,
+        ) as exc:
             errors.append(str(exc))
             continue
 
@@ -895,9 +987,18 @@ def _compose_foreign_overrides(
                 )
                 continue
 
+            field_errs = _validate_foreign_service_fields(
+                rec, ns=ns, raw_name=raw_name, where=where
+            )
+            if field_errs:
+                errors.extend(field_errs)
+                continue
+
             rec_copy = copy.deepcopy(rec)
             rec_copy["name"] = f"{ns}.{raw_name}"
             rec_copy["bundle"] = foreign_bundle_map[raw_bundle]
+            for hname in rec_copy.get("hosts") or []:
+                foreign_host_claims.setdefault(hname, []).append((ns, rec_copy["name"], where))
             if "depends_on" in rec_copy and rec_copy["depends_on"] is not None:
                 if not isinstance(rec_copy["depends_on"], list):
                     errors.append(
@@ -929,6 +1030,22 @@ def _compose_foreign_overrides(
             merged_services.append(rec_copy)
 
         substituted.append(ns)
+
+    # Multi-foreign direct hostname collision check (architecture-DEFINITIVE-v3.md §3):
+    # Two foreign inputs both claiming the same target host via `hosts:` is a compile
+    # error unless bound through private site roles/bindings.
+    host_claims = foreign_host_claims.get(host.name) or []
+    claiming_namespaces = sorted({ns for ns, _, _ in host_claims})
+    if len(claiming_namespaces) > 1:
+        claim_details = ", ".join(
+            f"{svc_name!r} ({claim_where})" for _, svc_name, claim_where in host_claims
+        )
+        errors.append(
+            f"ambiguous foreign host placement for host {host.name!r}: multiple foreign "
+            f"inputs {claiming_namespaces} declare direct `hosts:` claims ({claim_details}). "
+            "Resolution: bind foreign services through private site roles or remove the "
+            "conflicting direct host claim (architecture-DEFINITIVE-v3.md §3)"
+        )
 
     if errors:
         raise CompileError(errors)
@@ -980,6 +1097,7 @@ def compile_host(
 
     effective_model, comp_diag, substituted_inputs = _compose_foreign_overrides(
         model,
+        host,
         override_tuple,
         site_lock,
         schemas,

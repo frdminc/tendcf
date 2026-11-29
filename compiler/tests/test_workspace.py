@@ -625,7 +625,7 @@ def test_cli_compile_workspace_end_to_end_and_mutual_exclusion(tmp_path: Path) -
     assert "tendcf: workspace: site=djbclark-lab source=cli" in err
     assert "WARNING: dev-only --override-input active" in err
     assert "TAINTED (not releasable)" in err
-    assert "foreign services.yml substituted" in err
+    assert "substituted foreign services.yml" in err
 
     # Mutual exclusion: --site with --site-name or --ops-root or --workspace exits 2
     for extra in (["--site-name", "djbclark-lab"], ["--ops-root", str(ops)], ["--workspace"]):
@@ -1095,7 +1095,7 @@ def test_override_taint_output_gate_check_releasable_and_compile_host_mapping(tm
     )
     assert allowed_out.returncode == 0, allowed_out.stderr.decode()
     assert out_file.is_file()
-    assert b"foreign services.yml substituted" in allowed_out.stderr
+    assert b"substituted foreign services.yml" in allowed_out.stderr
 
     # --check-releasable with --override-input -> exit 1!
     refused_rel = _run_cli(

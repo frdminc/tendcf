@@ -81,6 +81,14 @@ def load_document(path: Path, *, tendcf_root: Path | None = None) -> Document:
     return yaml_plugin.load_document(path)
 
 
+def load_document_bytes(
+    path: Path, raw_bytes: bytes, *, tendcf_root: Path | None = None
+) -> Document:
+    """Parse already-read bounded bytes via the in-tree YAML frontend plugin."""
+    yaml_plugin = load_plugin("frontend", "yaml", tendcf_root=tendcf_root)
+    return yaml_plugin.load_document_bytes(path, raw_bytes)
+
+
 def load_site_model(
     services: Path,
     roles: Path,

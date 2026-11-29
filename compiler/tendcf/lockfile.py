@@ -1,18 +1,23 @@
-"""Canonical `site.lock` loader/validator and safe foreign-input file discovery.
+"""Canonical `site.lock` loader/validator and dir-fd-anchored foreign-input reader.
 
 Implements Step 6a (`docs/architecture/change-process.md` §2):
-  - Loads `site.lock` from a real, non-symlink regular file (`O_NOFOLLOW | O_NONBLOCK`,
-    exact casing, optional `site_root` containment, bounded size).
+  - **Trust-anchor model:** caller-selected directory roots (`--site DIR`, explicit
+    `--override-input NS=PATH`) resolve once at the caller-specified trust anchor;
+    workspace-resolved `private_dir` opens with `O_NOFOLLOW` (`nofollow_root=True`).
+    Once the trusted directory descriptor (`dir_fd`) is open, ALL subsequent
+    operations — exact-case `os.scandir(dir_fd)`, optional `site/` traversal
+    (`O_DIRECTORY | O_NOFOLLOW`), leaf open (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`),
+    `fstat` regular-file verification, and bounded reads — remain pinned to that
+    exact open directory inode, eliminating pathname-rebind TOCTOU windows.
   - Enforces raw-bytes canonical RFC 8785 (JCS) JSON discipline before parsing:
-    strict UTF-8, duplicate-key refusal, NFC normalization on every key and string,
-    and byte-identical JCS re-serialization, computing the lockfile's SHA-256 digest.
-  - Validates against `schema/site-lock.schema.json` (when `Schemas` is provided)
-    plus built-in structural and semantic invariants (`schema_version == 1`,
-    required `tendcf` input with no `namespace`, unique non-`tendcf` foreign
-    `namespace` slugs, and matching `rev`/`tree` git hash lengths).
-  - Resolves a dev-only overridden foreign input's `services.yml` safely without
-    following symlinks, accepting wrong casing, or loading private-only files
-    (`roles.yml`, `launchd-writers.yml`).
+    strict UTF-8, duplicate-key refusal, bounded nesting depth (iterative NFC
+    traversal), and byte-identical JCS re-serialization, computing the lockfile's
+    SHA-256 digest.
+  - Enforces one shared HTTPS authority/port/path and `git check-ref-format`
+    refname contract with `schema/site-lock.schema.json` and `tools/schema_lint.py`.
+  - Reads dev-only overridden foreign `services.yml` strictly as bounded bytes
+    through anchored directory descriptors, never following internal symlinks and
+    never loading private-only files (`roles.yml`, `launchd-writers.yml`).
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import rfc8785
 
@@ -35,13 +41,16 @@ SITE_LOCK_FILENAME = "site.lock"
 SITE_LOCK_SCHEMA = "site-lock.schema.json"
 SITE_LOCK_SCHEMA_VERSION = 1
 MAX_SITE_LOCK_BYTES = 1024 * 1024  # 1 MiB ceiling
+MAX_SITE_LOCK_DEPTH = 16
+MAX_FOREIGN_SERVICES_BYTES = 2 * 1024 * 1024  # 2 MiB ceiling
 
 INPUT_SLUG_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*\Z")
 GIT_HASH_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
-HTTPS_URL_RE = re.compile(
-    r"^https://[^/\s\u0000-\u001f\u007f\ufffe\uffff]+/[^\s\u0000-\u001f\u007f\ufffe\uffff]+\Z"
+HTTPS_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z"
 )
-GIT_REF_RE = re.compile(r"^[^\s\u0000-\u001f\u007f\ufffe\uffff]+\Z")
+GIT_REF_FORBIDDEN_RE = re.compile(r"[\s~^:?*\[\\\u0000-\u001f\u007f\ufffe\uffff]")
 MAX_SLUG_LENGTH = 64
 MAX_URL_LENGTH = 2048
 MAX_REF_LENGTH = 256
@@ -106,46 +115,155 @@ class SiteLock:
         }
 
 
-def _scandir_entries(directory: Path, *, label: str) -> list[os.DirEntry[str]]:
+def validate_site_lock_url(url: str) -> str | None:
+    """Validate HTTPS git repository URL authority, port, and path (parity with schema_lint.py)."""
+    if not isinstance(url, str) or not url.startswith("https://") or len(url) < 10 or len(url) > MAX_URL_LENGTH:
+        return f"must be an https:// URL (10..{MAX_URL_LENGTH} chars)"
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) in (0x7F, 0xFFFE, 0xFFFF) for ch in url):
+        return "contains whitespace or control/noncharacter code points"
+    parsed = urlsplit(url)
+    if parsed.scheme != "https":
+        return "scheme must be https"
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return "userinfo is forbidden in repository URLs"
+    if parsed.query or parsed.fragment or "?" in url or "#" in url:
+        return "query and fragment are forbidden in repository URLs"
     try:
-        with os.scandir(directory) as it:
-            return list(it)
+        port = parsed.port
+    except ValueError:
+        return "invalid port number"
+    if port is not None and not (1 <= port <= 65535):
+        return "port must be in 1..65535"
+    host = parsed.hostname
+    if not host or len(host) > 253 or not HTTPS_HOST_RE.match(host):
+        return "invalid hostname authority"
+    if not parsed.path.startswith("/") or parsed.path == "/" or "//" in parsed.path:
+        return "path must contain non-empty repository path segments without '//'"
+    segments = parsed.path.lstrip("/").split("/")
+    if any(not seg or seg in (".", "..") for seg in segments):
+        return "path must not contain empty, '.', or '..' segments"
+    return None
+
+
+def validate_site_lock_ref(ref: str) -> str | None:
+    """Validate Git refname per `git check-ref-format` (parity with schema_lint.py)."""
+    if not isinstance(ref, str) or not ref or len(ref) > MAX_REF_LENGTH:
+        return f"must be 1..{MAX_REF_LENGTH} chars"
+    if GIT_REF_FORBIDDEN_RE.search(ref):
+        return "contains forbidden git ref characters"
+    if ref == "@" or ref.startswith("-") or ref.startswith("/") or ref.endswith("/") or ref.endswith("."):
+        return "violates git ref boundary rules"
+    if ".." in ref or "//" in ref or "@{" in ref:
+        return "contains forbidden git ref sequence ('..', '//', or '@{')"
+    for part in ref.split("/"):
+        if not part or part.startswith(".") or part.endswith(".lock"):
+            return f"invalid git ref component {part!r}"
+    return None
+
+
+def open_trusted_dir_fd(
+    directory: Path, *, label: str, nofollow: bool = False
+) -> tuple[int, Path]:
+    """Open `directory` as an anchored directory descriptor (`O_RDONLY | O_DIRECTORY`).
+
+    Caller-selected roots (`--site`, `--override-input`) pass `nofollow=False`;
+    workspace-verified `private_dir` passes `nofollow=True`.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    if nofollow:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(directory, flags)
     except OSError as exc:
-        raise LockfileError(f"cannot read {label} {directory}: {exc}") from exc
+        if nofollow:
+            try:
+                st_link = os.lstat(directory)
+            except OSError:
+                st_link = None
+            if st_link is not None and stat.S_ISLNK(st_link.st_mode):
+                raise LockfileError(
+                    f"{label} {directory} is a symlink (refused; must be a real directory)"
+                ) from exc
+        raise LockfileError(f"cannot open {label} {directory}: {exc}") from exc
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            os.close(dir_fd)
+            raise LockfileError(f"{label} {directory} is not a directory")
+        try:
+            resolved = directory.resolve(strict=True)
+        except (OSError, RuntimeError):
+            resolved = directory
+        return dir_fd, resolved
+    except BaseException:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+        raise
 
 
-def _find_exact_entry(
-    directory: Path, expected: str, *, label: str
-) -> tuple[os.DirEntry[str] | None, os.DirEntry[str] | None]:
-    exact: os.DirEntry[str] | None = None
-    case_mismatch: os.DirEntry[str] | None = None
+def _scandir_fd_names(dir_fd: int, *, label: str, display_dir: Path) -> list[str]:
+    """List exact entry names directly from an open directory descriptor."""
+    dup_fd = os.dup(dir_fd)
+    try:
+        with os.scandir(dup_fd) as it:
+            return [entry.name for entry in it]
+    except OSError as exc:
+        raise LockfileError(f"cannot read {label} {display_dir}: {exc}") from exc
+    finally:
+        # os.scandir(fd) closes the fd passed to it on exit in CPython >= 3.7,
+        # so only close dup_fd if scandir failed before taking ownership.
+        try:
+            os.fstat(dup_fd)
+        except OSError:
+            pass
+        else:
+            os.close(dup_fd)
+
+
+def _find_exact_name_in_fd(
+    dir_fd: int, expected: str, *, label: str, display_dir: Path
+) -> tuple[bool, str | None]:
+    """Return `(exact_present, first_case_mismatch)` from an anchored directory descriptor."""
     expected_lower = expected.lower()
-    for entry in _scandir_entries(directory, label=label):
-        if entry.name == expected:
-            exact = entry
-        elif entry.name.lower() == expected_lower and case_mismatch is None:
-            case_mismatch = entry
+    exact = False
+    case_mismatch: str | None = None
+    for name in _scandir_fd_names(dir_fd, label=label, display_dir=display_dir):
+        if name == expected:
+            exact = True
+        elif name.lower() == expected_lower and case_mismatch is None:
+            case_mismatch = name
     return exact, case_mismatch
 
 
-def _read_regular_file_nofollow(path: Path, *, label: str, max_bytes: int) -> bytes:
-    """Open `path` with O_NOFOLLOW | O_NONBLOCK and read bounded bytes from a regular file."""
+def _read_leaf_from_dir_fd(
+    dir_fd: int,
+    leaf_name: str,
+    *,
+    display_path: Path,
+    label: str,
+    max_bytes: int,
+) -> bytes:
+    """Open `leaf_name` relative to `dir_fd` with O_NOFOLLOW | O_NONBLOCK and read bounded bytes."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(leaf_name, flags, dir_fd=dir_fd)
     except OSError as exc:
         try:
-            st_link = os.lstat(path)
+            st_link = os.lstat(leaf_name, dir_fd=dir_fd)
         except OSError:
             st_link = None
         if st_link is not None and stat.S_ISLNK(st_link.st_mode):
-            raise LockfileError(f"{label} {path} is a symlink (refused; must be a regular file)") from exc
-        raise LockfileError(f"cannot open {label} {path}: {exc}") from exc
+            raise LockfileError(
+                f"{label} {display_path} is a symlink (refused; must be a regular file)"
+            ) from exc
+        raise LockfileError(f"cannot open {label} {display_path}: {exc}") from exc
 
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise LockfileError(f"{label} {path} is not a regular file (refused)")
+            raise LockfileError(f"{label} {display_path} is not a regular file (refused)")
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -155,12 +273,12 @@ def _read_regular_file_nofollow(path: Path, *, label: str, max_bytes: int) -> by
             total += len(chunk)
             if total > max_bytes:
                 raise LockfileError(
-                    f"{label} {path} exceeds maximum size of {max_bytes} bytes"
+                    f"{label} {display_path} exceeds maximum size of {max_bytes} bytes"
                 )
             chunks.append(chunk)
         return b"".join(chunks)
     except OSError as exc:
-        raise LockfileError(f"cannot read {label} {path}: {exc}") from exc
+        raise LockfileError(f"cannot read {label} {display_path}: {exc}") from exc
     finally:
         os.close(fd)
 
@@ -174,67 +292,34 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def _find_non_nfc(node: Any, pointer: str = "") -> list[str]:
-    found: list[str] = []
-    if isinstance(node, dict):
-        for k, v in node.items():
-            if isinstance(k, str) and not unicodedata.is_normalized("NFC", k):
-                found.append(f"{pointer}/{k} (key)")
-            found.extend(_find_non_nfc(v, f"{pointer}/{k}"))
-    elif isinstance(node, list):
-        for i, v in enumerate(node):
-            found.extend(_find_non_nfc(v, f"{pointer}/{i}"))
-    elif isinstance(node, str) and not unicodedata.is_normalized("NFC", node):
-        found.append(pointer or "<root>")
-    return found
-
-
-def find_site_lock(site_root: Path) -> Path | None:
-    """Locate `<site_root>/site.lock` with exact-case non-symlink verification.
-
-    Returns the resolved Path if present and valid, `None` if absent, and raises
-    `LockfileError` on symlink, wrong casing (e.g. `Site.lock`), or non-regular file.
-    """
-    try:
-        root_resolved = site_root.resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise LockfileError(f"cannot resolve site directory {site_root}: {exc}") from exc
-    if not root_resolved.is_dir():
-        raise LockfileError(f"site directory is not a directory: {root_resolved}")
-
-    exact, case_mismatch = _find_exact_entry(
-        root_resolved, SITE_LOCK_FILENAME, label="site directory"
-    )
-    if exact is None:
-        if case_mismatch is not None:
+def _check_depth_and_nfc(root: Any, *, max_depth: int, path: Path) -> None:
+    """Iteratively enforce max JSON nesting depth and NFC normalization on all keys/strings."""
+    stack: list[tuple[Any, str, int]] = [(root, "", 0)]
+    while stack:
+        node, pointer, depth = stack.pop()
+        if depth > max_depth:
             raise LockfileError(
-                f"site lockfile under {root_resolved} has wrong casing: "
-                f"found {case_mismatch.name!r}, expected exact {SITE_LOCK_FILENAME!r}"
+                f"{path}: site.lock exceeds maximum nesting depth of {max_depth} at {pointer or '<root>'}"
             )
-        return None
-
-    candidate = Path(exact.path)
-    try:
-        if exact.is_symlink():
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(k, str) and not unicodedata.is_normalized("NFC", k):
+                    raise LockfileError(
+                        f"{path}: site.lock contains non-NFC-normalized text at {pointer}/{k} (key)"
+                    )
+                stack.append((v, f"{pointer}/{k}", depth + 1))
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                stack.append((v, f"{pointer}/{i}", depth + 1))
+        elif isinstance(node, str) and not unicodedata.is_normalized("NFC", node):
             raise LockfileError(
-                f"site lockfile {candidate} is a symlink (refused; must be a regular file)"
+                f"{path}: site.lock contains non-NFC-normalized text at {pointer or '<root>'}"
             )
-        if not exact.is_file(follow_symlinks=False):
-            raise LockfileError(
-                f"site lockfile {candidate} exists but is not a regular file"
-            )
-    except OSError as exc:
-        raise LockfileError(f"cannot inspect site lockfile {candidate}: {exc}") from exc
-
-    resolved = candidate.resolve(strict=True)
-    if resolved.parent != root_resolved:
-        raise LockfileError(
-            f"site lockfile {candidate} resolves outside {root_resolved}: {resolved}"
-        )
-    return resolved
 
 
-def _validate_site_lock_structure(data: Any, *, path: Path) -> tuple[dict[str, LockedInput], dict[str, LockedInput]]:
+def _validate_site_lock_structure(
+    data: Any, *, path: Path
+) -> tuple[dict[str, LockedInput], dict[str, LockedInput]]:
     if not isinstance(data, dict):
         raise LockfileError(f"{path}: site.lock must be a JSON object")
 
@@ -289,27 +374,17 @@ def _validate_site_lock_structure(data: Any, *, path: Path) -> tuple[dict[str, L
             )
 
         url = entry["url"]
-        if (
-            not isinstance(url, str)
-            or len(url) < 10
-            or len(url) > MAX_URL_LENGTH
-            or not HTTPS_URL_RE.match(url)
-        ):
+        url_err = validate_site_lock_url(url)
+        if url_err is not None:
             raise LockfileError(
-                f"{path}: site.lock input {name!r} has invalid HTTPS url {url!r}"
+                f"{path}: site.lock input {name!r} has invalid HTTPS url {url!r}: {url_err}"
             )
 
         ref = entry["ref"]
-        if (
-            not isinstance(ref, str)
-            or not ref
-            or len(ref) > MAX_REF_LENGTH
-            or not GIT_REF_RE.match(ref)
-            or ".." in ref
-            or ref.startswith("-")
-        ):
+        ref_err = validate_site_lock_ref(ref)
+        if ref_err is not None:
             raise LockfileError(
-                f"{path}: site.lock input {name!r} has invalid git ref {ref!r}"
+                f"{path}: site.lock input {name!r} has invalid git ref {ref!r}: {ref_err}"
             )
 
         rev = entry["rev"]
@@ -374,73 +449,35 @@ def _validate_site_lock_structure(data: Any, *, path: Path) -> tuple[dict[str, L
     return inputs, foreign_by_ns
 
 
-def load_site_lock(
-    path: Path,
+def _parse_site_lock_bytes(
+    raw: bytes,
     *,
-    schemas: Schemas | None = None,
-    site_root: Path | None = None,
-    require_canonical: bool = True,
+    display_path: Path,
+    schemas: Schemas | None,
+    require_canonical: bool,
 ) -> SiteLock:
-    """Read, canonical-check, and validate a `site.lock` file."""
-    if site_root is not None:
-        try:
-            root_resolved = site_root.resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
-            raise LockfileError(f"cannot resolve site directory {site_root}: {exc}") from exc
-        if path.name != SITE_LOCK_FILENAME:
-            raise LockfileError(
-                f"site lockfile must be named {SITE_LOCK_FILENAME!r}, got {path.name!r}: {path}"
-            )
-        exact, case_mismatch = _find_exact_entry(
-            root_resolved, SITE_LOCK_FILENAME, label="site directory"
-        )
-        if exact is None and case_mismatch is not None:
-            raise LockfileError(
-                f"site lockfile under {root_resolved} has wrong casing: "
-                f"found {case_mismatch.name!r}, expected exact {SITE_LOCK_FILENAME!r}"
-            )
-        try:
-            parent_resolved = path.parent.resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
-            raise LockfileError(f"cannot resolve parent of {path}: {exc}") from exc
-        if parent_resolved != root_resolved:
-            raise LockfileError(
-                f"site lockfile {path} must live directly inside {root_resolved}"
-            )
-
-    raw = _read_regular_file_nofollow(path, label="site lockfile", max_bytes=MAX_SITE_LOCK_BYTES)
-    resolved_path = path.resolve(strict=True)
-    if site_root is not None and resolved_path.parent != site_root.resolve(strict=True):
-        raise LockfileError(
-            f"site lockfile {path} resolves outside {site_root}: {resolved_path}"
-        )
-
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise LockfileError(f"{path}: site.lock is not valid UTF-8: {exc}") from exc
+        raise LockfileError(f"{display_path}: site.lock is not valid UTF-8: {exc}") from exc
 
     try:
         data = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
-    except ValueError as exc:
-        raise LockfileError(f"{path}: invalid JSON in site.lock: {exc}") from exc
+    except (ValueError, RecursionError) as exc:
+        raise LockfileError(f"{display_path}: invalid JSON in site.lock: {exc}") from exc
 
-    non_nfc = _find_non_nfc(data)
-    if non_nfc:
-        raise LockfileError(
-            f"{path}: site.lock contains non-NFC-normalized text at {non_nfc[0]}"
-        )
+    _check_depth_and_nfc(data, max_depth=MAX_SITE_LOCK_DEPTH, path=display_path)
 
     if require_canonical:
         try:
             canon = rfc8785.dumps(data)
         except Exception as exc:  # noqa: BLE001
             raise LockfileError(
-                f"{path}: site.lock cannot be represented in RFC 8785 JCS: {exc}"
+                f"{display_path}: site.lock cannot be represented in RFC 8785 JCS: {exc}"
             ) from exc
         if canon != raw:
             raise LockfileError(
-                f"{path}: site.lock is not RFC 8785 canonical JSON bytes "
+                f"{display_path}: site.lock is not RFC 8785 canonical JSON bytes "
                 "(re-serialize with JCS and no trailing newline; change-process.md §2 rule 1)"
             )
 
@@ -448,13 +485,13 @@ def load_site_lock(
         problems = schemas.errors(SITE_LOCK_SCHEMA, data)
         if problems:
             raise LockfileError(
-                f"{path}: site.lock fails {SITE_LOCK_SCHEMA}: {'; '.join(problems)}"
+                f"{display_path}: site.lock fails {SITE_LOCK_SCHEMA}: {'; '.join(problems)}"
             )
 
-    inputs, foreign_by_ns = _validate_site_lock_structure(data, path=resolved_path)
+    inputs, foreign_by_ns = _validate_site_lock_structure(data, path=display_path)
     digest = hashlib.sha256(raw).hexdigest()
     return SiteLock(
-        path=resolved_path,
+        path=display_path,
         schema_version=SITE_LOCK_SCHEMA_VERSION,
         sha256=digest,
         inputs=inputs,
@@ -462,24 +499,230 @@ def load_site_lock(
     )
 
 
-def _inspect_foreign_services_in_dir(
-    directory: Path, override_root: Path, *, namespace: str
-) -> tuple[Path | None, list[str]]:
-    """Inspect `directory` for exact-case non-symlink `services.yml` and note ignored private files."""
-    exact, case_mismatch = _find_exact_entry(
-        directory, "services.yml", label=f"override input {namespace!r}"
+def find_site_lock(site_root: Path, *, nofollow_root: bool = False) -> Path | None:
+    """Locate `<site_root>/site.lock` using an anchored directory descriptor.
+
+    Returns the resolved Path if present and valid, `None` if absent, and raises
+    `LockfileError` on symlink, wrong casing (e.g. `Site.lock`), or non-regular file.
+    """
+    dir_fd, root_resolved = open_trusted_dir_fd(
+        site_root, label="site directory", nofollow=nofollow_root
     )
-    if exact is None:
+    try:
+        exact, case_mismatch = _find_exact_name_in_fd(
+            dir_fd, SITE_LOCK_FILENAME, label="site directory", display_dir=root_resolved
+        )
+        if not exact:
+            if case_mismatch is not None:
+                raise LockfileError(
+                    f"site lockfile under {root_resolved} has wrong casing: "
+                    f"found {case_mismatch!r}, expected exact {SITE_LOCK_FILENAME!r}"
+                )
+            return None
+        candidate = root_resolved / SITE_LOCK_FILENAME
+        try:
+            st = os.lstat(SITE_LOCK_FILENAME, dir_fd=dir_fd)
+        except OSError as exc:
+            raise LockfileError(f"cannot inspect site lockfile {candidate}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise LockfileError(
+                f"site lockfile {candidate} is a symlink (refused; must be a regular file)"
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise LockfileError(
+                f"site lockfile {candidate} exists but is not a regular file"
+            )
+        return candidate
+    finally:
+        os.close(dir_fd)
+
+
+def find_and_load_site_lock(
+    site_root: Path,
+    *,
+    schemas: Schemas | None = None,
+    site_root_fd: int | None = None,
+    nofollow_root: bool = False,
+    require_canonical: bool = True,
+) -> SiteLock | None:
+    """Discover, verify exact casing, and read `<site_root>/site.lock` pinned to ONE dir_fd.
+
+    If `site_root_fd` is supplied, the caller owns its lifetime and all operations run
+    against that exact open directory inode (immune to concurrent directory replacement).
+    """
+    owns_fd = site_root_fd is None
+    if site_root_fd is None:
+        dir_fd, root_resolved = open_trusted_dir_fd(
+            site_root, label="site directory", nofollow=nofollow_root
+        )
+    else:
+        dir_fd = site_root_fd
+        root_resolved = site_root
+    try:
+        exact, case_mismatch = _find_exact_name_in_fd(
+            dir_fd, SITE_LOCK_FILENAME, label="site directory", display_dir=root_resolved
+        )
+        if not exact:
+            if case_mismatch is not None:
+                raise LockfileError(
+                    f"site lockfile under {root_resolved} has wrong casing: "
+                    f"found {case_mismatch!r}, expected exact {SITE_LOCK_FILENAME!r}"
+                )
+            return None
+        display_path = root_resolved / SITE_LOCK_FILENAME
+        raw = _read_leaf_from_dir_fd(
+            dir_fd,
+            SITE_LOCK_FILENAME,
+            display_path=display_path,
+            label="site lockfile",
+            max_bytes=MAX_SITE_LOCK_BYTES,
+        )
+        return _parse_site_lock_bytes(
+            raw,
+            display_path=display_path,
+            schemas=schemas,
+            require_canonical=require_canonical,
+        )
+    finally:
+        if owns_fd:
+            os.close(dir_fd)
+
+
+def load_site_lock(
+    path: Path,
+    *,
+    schemas: Schemas | None = None,
+    site_root: Path | None = None,
+    site_root_fd: int | None = None,
+    nofollow_root: bool = False,
+    require_canonical: bool = True,
+) -> SiteLock:
+    """Read, canonical-check, and validate a `site.lock` file anchored to a parent dir_fd.
+
+    When `site_root` or `site_root_fd` is provided, enforces exact basename `site.lock`,
+    exact casing in the anchored directory, and reads strictly via `dir_fd` so concurrent
+    directory rebinds cannot redirect the open to an external file.
+    """
+    if site_root_fd is not None:
+        if path.name != SITE_LOCK_FILENAME:
+            raise LockfileError(
+                f"site lockfile must be named {SITE_LOCK_FILENAME!r}, got {path.name!r}: {path}"
+            )
+        display_root = site_root if site_root is not None else path.parent
+        exact, case_mismatch = _find_exact_name_in_fd(
+            site_root_fd, SITE_LOCK_FILENAME, label="site directory", display_dir=display_root
+        )
+        if not exact:
+            if case_mismatch is not None:
+                raise LockfileError(
+                    f"site lockfile under {display_root} has wrong casing: "
+                    f"found {case_mismatch!r}, expected exact {SITE_LOCK_FILENAME!r}"
+                )
+            raise LockfileError(f"cannot open site lockfile {display_root / SITE_LOCK_FILENAME}: not found")
+        display_path = display_root / SITE_LOCK_FILENAME
+        raw = _read_leaf_from_dir_fd(
+            site_root_fd,
+            SITE_LOCK_FILENAME,
+            display_path=display_path,
+            label="site lockfile",
+            max_bytes=MAX_SITE_LOCK_BYTES,
+        )
+        return _parse_site_lock_bytes(
+            raw,
+            display_path=display_path,
+            schemas=schemas,
+            require_canonical=require_canonical,
+        )
+
+    if site_root is not None:
+        if path.name != SITE_LOCK_FILENAME:
+            raise LockfileError(
+                f"site lockfile must be named {SITE_LOCK_FILENAME!r}, got {path.name!r}: {path}"
+            )
+        dir_fd, root_resolved = open_trusted_dir_fd(
+            site_root, label="site directory", nofollow=nofollow_root
+        )
+        try:
+            try:
+                parent_st = os.stat(path.parent)
+                root_st = os.fstat(dir_fd)
+            except OSError as exc:
+                raise LockfileError(f"cannot inspect parent of {path}: {exc}") from exc
+            if (parent_st.st_dev, parent_st.st_ino) != (root_st.st_dev, root_st.st_ino):
+                raise LockfileError(
+                    f"site lockfile {path} must live directly inside {root_resolved}"
+                )
+            exact, case_mismatch = _find_exact_name_in_fd(
+                dir_fd, SITE_LOCK_FILENAME, label="site directory", display_dir=root_resolved
+            )
+            if not exact:
+                if case_mismatch is not None:
+                    raise LockfileError(
+                        f"site lockfile under {root_resolved} has wrong casing: "
+                        f"found {case_mismatch!r}, expected exact {SITE_LOCK_FILENAME!r}"
+                    )
+                raise LockfileError(f"cannot open site lockfile {root_resolved / SITE_LOCK_FILENAME}: not found")
+            display_path = root_resolved / SITE_LOCK_FILENAME
+            raw = _read_leaf_from_dir_fd(
+                dir_fd,
+                SITE_LOCK_FILENAME,
+                display_path=display_path,
+                label="site lockfile",
+                max_bytes=MAX_SITE_LOCK_BYTES,
+            )
+            return _parse_site_lock_bytes(
+                raw,
+                display_path=display_path,
+                schemas=schemas,
+                require_canonical=require_canonical,
+            )
+        finally:
+            os.close(dir_fd)
+
+    # Unconfined standalone path (e.g. dev explicit --site-lock): open parent dir_fd,
+    # then open the exact leaf name with O_NOFOLLOW | O_NONBLOCK.
+    if not path.name or path.name in (".", ".."):
+        raise LockfileError(f"invalid site lockfile path: {path}")
+    dir_fd, parent_resolved = open_trusted_dir_fd(
+        path.parent, label="site lockfile parent directory", nofollow=False
+    )
+    try:
+        display_path = parent_resolved / path.name
+        raw = _read_leaf_from_dir_fd(
+            dir_fd,
+            path.name,
+            display_path=display_path,
+            label="site lockfile",
+            max_bytes=MAX_SITE_LOCK_BYTES,
+        )
+        return _parse_site_lock_bytes(
+            raw,
+            display_path=display_path,
+            schemas=schemas,
+            require_canonical=require_canonical,
+        )
+    finally:
+        os.close(dir_fd)
+
+
+def _inspect_foreign_dir_fd(
+    dir_fd: int, display_dir: Path, *, namespace: str
+) -> tuple[bool, list[str]]:
+    """Inspect anchored `dir_fd` for exact-case non-symlink regular `services.yml`."""
+    exact, case_mismatch = _find_exact_name_in_fd(
+        dir_fd, "services.yml", label=f"override input {namespace!r}", display_dir=display_dir
+    )
+    has_services = False
+    if not exact:
         if case_mismatch is not None:
             raise LockfileError(
-                f"--override-input {namespace!r}: services file under {directory} has wrong casing: "
-                f"found {case_mismatch.name!r}, expected exact 'services.yml'"
+                f"--override-input {namespace!r}: services file under {display_dir} has wrong casing: "
+                f"found {case_mismatch!r}, expected exact 'services.yml'"
             )
-        found_path = None
     else:
-        candidate = Path(exact.path)
+        candidate = display_dir / "services.yml"
         try:
-            st = os.lstat(candidate)
+            st = os.lstat("services.yml", dir_fd=dir_fd)
         except OSError as exc:
             raise LockfileError(
                 f"--override-input {namespace!r}: cannot inspect {candidate}: {exc}"
@@ -487,100 +730,124 @@ def _inspect_foreign_services_in_dir(
         if stat.S_ISLNK(st.st_mode):
             raise LockfileError(
                 f"--override-input {namespace!r}: {candidate} is a symlink "
-                f"(refused; foreign services.yml must be a regular file inside {override_root})"
+                f"(refused; foreign services.yml must be a regular file inside {display_dir})"
             )
         if not stat.S_ISREG(st.st_mode):
             raise LockfileError(
                 f"--override-input {namespace!r}: {candidate} is not a regular file"
             )
-        resolved = candidate.resolve(strict=True)
-        if not resolved.is_relative_to(override_root):
-            raise LockfileError(
-                f"--override-input {namespace!r}: {candidate} resolves outside {override_root}: {resolved}"
-            )
-        found_path = resolved
+        has_services = True
 
     ignored: list[str] = []
     for private_only in FOREIGN_IGNORED_FILES:
-        p_exact, _ = _find_exact_entry(
-            directory, private_only, label=f"override input {namespace!r}"
+        p_exact, _ = _find_exact_name_in_fd(
+            dir_fd, private_only, label=f"override input {namespace!r}", display_dir=display_dir
         )
-        if p_exact is not None:
-            ignored.append(str(Path(p_exact.path)))
-    return found_path, ignored
+        if p_exact:
+            ignored.append(str(display_dir / private_only))
+    return has_services, ignored
+
+
+def read_foreign_services(
+    override_dir: Path,
+    *,
+    namespace: str,
+    max_bytes: int = MAX_FOREIGN_SERVICES_BYTES,
+) -> tuple[Path, bytes, list[str]]:
+    """Discover and read `<override_dir>/{,site/}services.yml` pinned to anchored dir_fds.
+
+    Eliminates pathname TOCTOU, FIFO hangs, and unbounded reads by opening `override_dir`,
+    optional `site/` (`O_DIRECTORY | O_NOFOLLOW`), and `services.yml`
+    (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`) through directory descriptors, verifying
+    `fstat` regular-file type, and capping read size at `max_bytes`.
+    """
+    root_fd, root_resolved = open_trusted_dir_fd(
+        override_dir, label=f"--override-input {namespace!r} directory", nofollow=False
+    )
+    sub_fd: int | None = None
+    try:
+        has_root_svc, ignored = _inspect_foreign_dir_fd(
+            root_fd, root_resolved, namespace=namespace
+        )
+
+        sub_exact, sub_case_mismatch = _find_exact_name_in_fd(
+            root_fd, "site", label=f"override input {namespace!r}", display_dir=root_resolved
+        )
+        if not sub_exact and sub_case_mismatch is not None:
+            raise LockfileError(
+                f"--override-input {namespace!r}: site subdirectory under {root_resolved} has wrong casing: "
+                f"found {sub_case_mismatch!r}, expected exact 'site'"
+            )
+
+        has_sub_svc = False
+        sub_display = root_resolved / "site"
+        if sub_exact:
+            try:
+                st_sub = os.lstat("site", dir_fd=root_fd)
+            except OSError as exc:
+                raise LockfileError(
+                    f"--override-input {namespace!r}: cannot inspect {sub_display}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(st_sub.st_mode):
+                raise LockfileError(
+                    f"--override-input {namespace!r}: {sub_display} is a symlink "
+                    f"(refused; keep foreign services.yml inside {root_resolved})"
+                )
+            if stat.S_ISDIR(st_sub.st_mode):
+                try:
+                    sub_fd = os.open(
+                        "site",
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                        dir_fd=root_fd,
+                    )
+                except OSError as exc:
+                    raise LockfileError(
+                        f"--override-input {namespace!r}: cannot open {sub_display}: {exc}"
+                    ) from exc
+                has_sub_svc, sub_ignored = _inspect_foreign_dir_fd(
+                    sub_fd, sub_display, namespace=namespace
+                )
+                ignored.extend(sub_ignored)
+
+        if has_root_svc and has_sub_svc:
+            raise LockfileError(
+                f"--override-input {namespace!r}: ambiguous layout in {root_resolved}: "
+                "found services.yml in both root and site/; keep it in one location"
+            )
+        if has_root_svc:
+            chosen_path = root_resolved / "services.yml"
+            raw = _read_leaf_from_dir_fd(
+                root_fd,
+                "services.yml",
+                display_path=chosen_path,
+                label=f"--override-input {namespace!r}",
+                max_bytes=max_bytes,
+            )
+            return chosen_path, raw, ignored
+        if has_sub_svc and sub_fd is not None:
+            chosen_path = sub_display / "services.yml"
+            raw = _read_leaf_from_dir_fd(
+                sub_fd,
+                "services.yml",
+                display_path=chosen_path,
+                label=f"--override-input {namespace!r}",
+                max_bytes=max_bytes,
+            )
+            return chosen_path, raw, ignored
+
+        raise LockfileError(
+            f"--override-input {namespace!r}: no services.yml found under {root_resolved} "
+            "(expected <path>/services.yml or <path>/site/services.yml)"
+        )
+    finally:
+        if sub_fd is not None:
+            os.close(sub_fd)
+        os.close(root_fd)
 
 
 def resolve_foreign_services_path(
     override_dir: Path, *, namespace: str
 ) -> tuple[Path, list[str]]:
-    """Locate `<override_dir>/services.yml` or `<override_dir>/site/services.yml` fail-closed.
-
-    Refuses missing `services.yml`, ambiguous layout (present in both root and `site/`),
-    wrong casing, symlinks, and paths escaping `override_dir`. Returns
-    `(resolved_services_path, ignored_private_only_paths)` so callers can report ignored
-    `roles.yml` / `launchd-writers.yml` files that foreign inputs are never permitted to supply.
-    """
-    try:
-        root_resolved = override_dir.resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise LockfileError(
-            f"--override-input {namespace!r}: override path does not exist or is unreadable: "
-            f"{override_dir} ({exc})"
-        ) from exc
-    if not root_resolved.is_dir():
-        raise LockfileError(
-            f"--override-input {namespace!r}: override path is not a directory: {root_resolved}"
-        )
-
-    root_svc, ignored = _inspect_foreign_services_in_dir(
-        root_resolved, root_resolved, namespace=namespace
-    )
-
-    sub_entry, sub_case_mismatch = _find_exact_entry(
-        root_resolved, "site", label=f"override input {namespace!r}"
-    )
-    if sub_entry is None and sub_case_mismatch is not None:
-        raise LockfileError(
-            f"--override-input {namespace!r}: site subdirectory under {root_resolved} has wrong casing: "
-            f"found {sub_case_mismatch.name!r}, expected exact 'site'"
-        )
-
-    sub_svc: Path | None = None
-    if sub_entry is not None:
-        sub_path = Path(sub_entry.path)
-        try:
-            sub_is_link = sub_entry.is_symlink()
-            sub_is_dir = sub_entry.is_dir(follow_symlinks=False)
-        except OSError as exc:
-            raise LockfileError(
-                f"--override-input {namespace!r}: cannot inspect {sub_path}: {exc}"
-            ) from exc
-        if sub_is_link:
-            raise LockfileError(
-                f"--override-input {namespace!r}: {sub_path} is a symlink "
-                f"(refused; keep foreign services.yml inside {root_resolved})"
-            )
-        if sub_is_dir:
-            sub_resolved = sub_path.resolve(strict=True)
-            if sub_resolved.parent != root_resolved:
-                raise LockfileError(
-                    f"--override-input {namespace!r}: site subdirectory resolves outside "
-                    f"{root_resolved}: {sub_resolved}"
-                )
-            sub_svc, sub_ignored = _inspect_foreign_services_in_dir(
-                sub_resolved, root_resolved, namespace=namespace
-            )
-            ignored.extend(sub_ignored)
-
-    if root_svc is not None and sub_svc is not None:
-        raise LockfileError(
-            f"--override-input {namespace!r}: ambiguous layout in {root_resolved}: "
-            "found services.yml in both root and site/; keep it in one location"
-        )
-    chosen = root_svc or sub_svc
-    if chosen is None:
-        raise LockfileError(
-            f"--override-input {namespace!r}: no services.yml found under {root_resolved} "
-            "(expected <path>/services.yml or <path>/site/services.yml)"
-        )
-    return chosen, ignored
+    """Locate `<override_dir>/services.yml` or `<override_dir>/site/services.yml` fail-closed."""
+    chosen_path, _, ignored = read_foreign_services(override_dir, namespace=namespace)
+    return chosen_path, ignored

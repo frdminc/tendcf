@@ -16,12 +16,22 @@ from typing import Any
 import pytest
 import rfc8785
 
-from tendcf.compile import CompileError, HostSpec, compile_host
+from tendcf.compile import (
+    CompileError,
+    HostSpec,
+    Selected,
+    _compose_foreign_overrides,
+    compile_host,
+    conflict_check,
+)
 from tendcf.lockfile import (
     MAX_SITE_LOCK_BYTES,
     LockfileError,
+    find_and_load_site_lock,
     find_site_lock,
     load_site_lock,
+    open_trusted_dir_fd,
+    read_foreign_services,
     resolve_foreign_services_path,
 )
 from tendcf.sitemodel import Schemas, load_document, load_site_model
@@ -322,8 +332,23 @@ def test_load_site_lock_rejects_non_canonical_bytes(tmp_path: Path) -> None:
         (lambda d: d["inputs"].update({"bob": _alice_entry("alice")}), "duplicate namespace"),
         (lambda d: d["inputs"]["alice"].update({"tree": "c" * 64}), "hash lengths"),
         (lambda d: d["inputs"]["alice"].update({"url": "http://example.com/a/b"}), "url|pattern"),
+        (lambda d: d["inputs"]["alice"].update({"url": "https://:/repo"}), "url|pattern|authority"),
+        (lambda d: d["inputs"]["alice"].update({"url": "https://user@github.com/a/b"}), "url|pattern|userinfo"),
+        (lambda d: d["inputs"]["alice"].update({"url": "https://github.com:99999/a/b"}), "port"),
+        (lambda d: d["inputs"]["alice"].update({"url": "https://github.com/a//b"}), "url|pattern|path"),
+        (lambda d: d["inputs"]["alice"].update({"url": "https://github.com/a/../b"}), "path"),
+        (lambda d: d["inputs"]["alice"].update({"url": "https://github.com/a/b?q=1"}), "url|pattern|query"),
+        (lambda d: d["inputs"]["alice"].update({"url": "https://github.com/a/b#frag"}), "url|pattern|fragment"),
         (lambda d: d["inputs"]["alice"].update({"ref": "main..evil"}), "ref|not"),
-        (lambda d: d["inputs"]["alice"].update({"ref": "--upload-pack=sh"}), "ref|not"),
+        (lambda d: d["inputs"]["alice"].update({"ref": "--upload-pack=sh"}), "ref|pattern|boundary"),
+        (lambda d: d["inputs"]["alice"].update({"ref": "refs/heads/main.lock"}), "ref|component"),
+        (lambda d: d["inputs"]["alice"].update({"ref": "refs/heads/foo.lock/bar"}), "ref|not|component"),
+        (lambda d: d["inputs"]["alice"].update({"ref": "refs/heads/.hidden"}), "ref|not|component"),
+        (lambda d: d["inputs"]["alice"].update({"ref": "main@{0}"}), "ref|not|sequence"),
+        (lambda d: d["inputs"]["alice"].update({"ref": "a//b"}), "ref|not|sequence"),
+        (lambda d: d["inputs"]["alice"].update({"ref": "a~1"}), "ref|pattern|forbidden"),
+        (lambda d: d["inputs"]["alice"].update({"ref": "@"}), "ref|not|boundary"),
+        (lambda d: d["inputs"]["alice"].update({"ref": "main."}), "ref|pattern|boundary"),
         (lambda d: d["inputs"]["alice"].update({"rev": "z" * 40}), "rev|pattern"),
         (lambda d: d["inputs"]["alice"].update({"type": "tarball"}), "git|const"),
     ],
@@ -517,25 +542,35 @@ def test_compile_host_override_refusals_and_conflict_attribution(tmp_path: Path)
     with pytest.raises(CompileError, match="not declared as a foreign input"):
         compile_host(model, host, schemas, overrides={"eve": d_any}, site_lock=site_lock)
 
-    # 3. Foreign service claiming private launchd.label -> conflict names BOTH files
+    # 3. Foreign service claiming private launchd.label -> conflict names BOTH files WITH exact line numbers
     alice_dup_label = tmp_path / "alice-dup-label"
     f_dup = _write_foreign_alice(alice_dup_label, with_interlock=False)
     f_dup.write_text(f_dup.read_text().replace("com.alice.caddy", "com.example.caddy"), encoding="utf-8")
+    priv_caddy_line = next(
+        idx for idx, line in enumerate((priv / "services.yml").read_text().splitlines(), 1)
+        if "- name: caddy" in line
+    )
+    foreign_caddy_line = next(
+        idx for idx, line in enumerate(f_dup.read_text().splitlines(), 1)
+        if "- name: caddy" in line
+    )
     with pytest.raises(CompileError) as exc_info:
         compile_host(model, host, schemas, overrides={"alice": alice_dup_label}, site_lock=site_lock)
     msg = str(exc_info.value)
     assert "com.example.caddy" in msg
-    assert str(priv / "services.yml") in msg
-    assert str(f_dup.resolve()) in msg
+    assert f"{priv / 'services.yml'}:{priv_caddy_line}" in msg
+    assert f"{f_dup.resolve()}:{foreign_caddy_line}" in msg
 
-    # 4. Foreign service claiming private provides token (`port:8080`) -> conflict names BOTH files
+    # 4. Foreign service claiming private provides token (`port:8080`) -> conflict names BOTH files + exact lines
     alice_dup_port = tmp_path / "alice-dup-port"
     f_port = _write_foreign_alice(alice_dup_port, with_interlock=False)
     f_port.write_text(f_port.read_text().replace("port:8443", "port:8080"), encoding="utf-8")
     with pytest.raises(CompileError) as exc_info:
         compile_host(model, host, schemas, overrides={"alice": alice_dup_port}, site_lock=site_lock)
     msg = str(exc_info.value)
-    assert "port:8080" in msg and str(priv / "services.yml") in msg and str(f_port.resolve()) in msg
+    assert "port:8080" in msg
+    assert f"{priv / 'services.yml'}:{priv_caddy_line}" in msg
+    assert f"{f_port.resolve()}:{foreign_caddy_line}" in msg
 
     # 5. Foreign service targeting uncovered launchd prefix (even if foreign launchd-writers.yml allows it) -> refused!
     alice_uncovered = tmp_path / "alice-uncovered"
@@ -575,15 +610,19 @@ def test_compile_host_override_refusals_and_conflict_attribution(tmp_path: Path)
     with pytest.raises(CompileError, match="alice--core.*collides"):
         compile_host(model_bcoll, host, schemas, overrides={"alice": alice_ok}, site_lock=site_lock)
 
-    # 9. Multiple foreign inputs (alice + bob) colliding on launchd.label -> refused!
-    bob_coll = tmp_path / "bob-coll"
-    _write_foreign_alice(bob_coll, with_interlock=False)
+    # 9. Multiple foreign inputs (alice + bob), both private-role-bound, colliding on launchd.label -> refused!
+    alice_role = tmp_path / "alice-role"
+    f_ar = _write_foreign_alice(alice_role, with_interlock=False)
+    f_ar.write_text(f_ar.read_text().replace("hosts: [mac]", "role: web"), encoding="utf-8")
+    bob_role = tmp_path / "bob-role"
+    f_br = _write_foreign_alice(bob_role, with_interlock=False)
+    f_br.write_text(f_br.read_text().replace("hosts: [mac]", "role: web"), encoding="utf-8")
     with pytest.raises(CompileError, match="com.alice.caddy"):
         compile_host(
             model,
             host,
             schemas,
-            overrides={"alice": alice_ok, "bob": bob_coll},
+            overrides={"alice": alice_role, "bob": bob_role},
             site_lock=site_lock,
         )
 
@@ -686,3 +725,535 @@ def test_cli_workspace_auto_discovers_site_lock_and_substitutes_override(tmp_pat
     bad_canon = _run_cli(base_cmd, env)
     assert bad_canon.returncode == 2
     assert b"not RFC 8785 canonical" in bad_canon.stderr
+
+
+# ---------------------------------------------------------------------------
+# 4. Round 1 frontier review regressions (H1-H2, M1-M4, L1-L3)
+# ---------------------------------------------------------------------------
+
+
+def test_h1_foreign_services_fifo_size_cap_and_dir_fd_anchored_read(tmp_path: Path) -> None:
+    # FIFO at root services.yml -> refused without blocking
+    fifo_root = tmp_path / "fifo-root"
+    fifo_root.mkdir()
+    os.mkfifo(fifo_root / "services.yml")
+    with pytest.raises(LockfileError, match="not a regular file"):
+        read_foreign_services(fifo_root, namespace="alice")
+
+    # FIFO at nested site/services.yml -> refused without blocking
+    fifo_sub = tmp_path / "fifo-sub"
+    (fifo_sub / "site").mkdir(parents=True)
+    os.mkfifo(fifo_sub / "site" / "services.yml")
+    with pytest.raises(LockfileError, match="not a regular file"):
+        read_foreign_services(fifo_sub, namespace="alice")
+
+    # Oversized regular file -> refused at bounded cap
+    big_dir = tmp_path / "big-foreign"
+    big_dir.mkdir()
+    (big_dir / "services.yml").write_bytes(b"a" * 512)
+    with pytest.raises(LockfileError, match="exceeds maximum size"):
+        read_foreign_services(big_dir, namespace="alice", max_bytes=256)
+
+    # Change between inspection and consumption: swap leaf to symlink inside dir_fd -> O_NOFOLLOW refuses!
+    swap_dir = tmp_path / "swap-foreign"
+    swap_dir.mkdir()
+    outside = tmp_path / "secret.yml"
+    outside.write_text("leaked: true\n", encoding="utf-8")
+    (swap_dir / "services.yml").write_text("ok: true\n", encoding="utf-8")
+
+    import tendcf.lockfile as lf
+
+    orig_inspect = lf._inspect_foreign_dir_fd
+
+    def _swap_after_inspect(dir_fd: int, display_dir: Path, *, namespace: str) -> tuple[bool, list[str]]:
+        res = orig_inspect(dir_fd, display_dir, namespace=namespace)
+        if res[0]:
+            (display_dir / "services.yml").unlink()
+            (display_dir / "services.yml").symlink_to(outside)
+        return res
+
+    old = lf._inspect_foreign_dir_fd
+    lf._inspect_foreign_dir_fd = _swap_after_inspect
+    try:
+        with pytest.raises(LockfileError, match="symlink"):
+            read_foreign_services(swap_dir, namespace="alice")
+    finally:
+        lf._inspect_foreign_dir_fd = old
+
+
+def test_h2_dir_fd_anchored_site_lock_immune_to_directory_replacement(tmp_path: Path) -> None:
+    schemas = Schemas(_tendcf_root() / "schema")
+    priv = tmp_path / "tendcf-private-djbclark"
+    priv.mkdir()
+    orig_lock_path = _write_lock(priv, _make_lock_dict(foreign={"alice": _alice_entry("alice")}))
+    orig_sha = hashlib.sha256(orig_lock_path.read_bytes()).hexdigest()
+
+    rogue = tmp_path / "rogue-dir"
+    rogue.mkdir()
+    rogue_lock_path = _write_lock(rogue, _make_lock_dict(foreign={"evil": _alice_entry("evil")}))
+    rogue_sha = hashlib.sha256(rogue_lock_path.read_bytes()).hexdigest()
+    assert orig_sha != rogue_sha
+
+    # Acquire trusted directory descriptor BEFORE replacing priv on disk.
+    root_fd, root_resolved = open_trusted_dir_fd(priv, label="private site", nofollow=True)
+    try:
+        moved_away = tmp_path / "moved-orig"
+        priv.rename(moved_away)
+        rogue.rename(priv)
+
+        # Both find_and_load_site_lock and load_site_lock stay pinned to the original inode!
+        loaded_auto = find_and_load_site_lock(
+            root_resolved, schemas=schemas, site_root_fd=root_fd
+        )
+        assert loaded_auto is not None
+        assert loaded_auto.sha256 == orig_sha
+        assert loaded_auto.declared_namespaces() == ("alice",)
+
+        loaded_explicit = load_site_lock(
+            priv / "site.lock",
+            schemas=schemas,
+            site_root=root_resolved,
+            site_root_fd=root_fd,
+        )
+        assert loaded_explicit.sha256 == orig_sha
+        assert loaded_explicit.declared_namespaces() == ("alice",)
+    finally:
+        os.close(root_fd)
+
+
+def test_m1_multi_foreign_direct_host_claim_refused_unless_private_role_bound(tmp_path: Path) -> None:
+    tendcf = _tendcf_root()
+    schemas = Schemas(tendcf / "schema")
+    priv = tmp_path / "priv"
+    _write_private_site(priv)
+    # Remove private `requires: [service:alice.caddy]` so private compiles standalone cleanly.
+    (priv / "services.yml").write_text(
+        (priv / "services.yml").read_text().replace("    requires:\n      - service:alice.caddy\n", ""),
+        encoding="utf-8",
+    )
+    lock_path = _write_lock(
+        priv,
+        _make_lock_dict(foreign={"alice": _alice_entry("alice"), "bob": _alice_entry("bob")}),
+    )
+    site_lock = load_site_lock(lock_path, schemas=schemas, site_root=priv)
+    model = load_site_model(priv / "services.yml", priv / "roles.yml", priv / "launchd-writers.yml")
+    host = HostSpec(
+        name="mac",
+        platform="macos",
+        supervisor="launchd",
+        key=HOST_KEY,
+        device_trust=load_document(priv / "device-trust.json").data,
+    )
+
+    # Distinct service names, distinct launchd labels, distinct ports — ONLY direct `hosts: [mac]` overlaps!
+    alice = tmp_path / "alice"
+    alice.mkdir()
+    (alice / "services.yml").write_text(
+        "contract_version: 4\n"
+        "domains:\n  supervision:\n    description: d\n"
+        "bundles:\n  web:\n    description: b\n    domain: supervision\n"
+        "services:\n"
+        "  - name: alpha\n"
+        "    domain: supervision\n"
+        "    bundle: web\n"
+        "    platform: macos\n"
+        "    hosts: [mac]\n"
+        "    runs_as: _www\n"
+        "    command: [/usr/bin/true]\n"
+        "    managed_by: cfengine\n"
+        "    launchd:\n      label: com.alice.alpha\n",
+        encoding="utf-8",
+    )
+    bob = tmp_path / "bob"
+    bob.mkdir()
+    (bob / "services.yml").write_text(
+        "contract_version: 4\n"
+        "domains:\n  supervision:\n    description: d\n"
+        "bundles:\n  web:\n    description: b\n    domain: supervision\n"
+        "services:\n"
+        "  - name: beta\n"
+        "    domain: supervision\n"
+        "    bundle: web\n"
+        "    platform: macos\n"
+        "    hosts: [mac]\n"
+        "    runs_as: _www\n"
+        "    command: [/usr/bin/true]\n"
+        "    managed_by: cfengine\n"
+        "    launchd:\n      label: com.bob.beta\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(CompileError) as exc_info:
+        compile_host(
+            model,
+            host,
+            schemas,
+            overrides={"alice": alice, "bob": bob},
+            site_lock=site_lock,
+        )
+    msg = str(exc_info.value)
+    assert "ambiguous foreign host placement" in msg
+    assert "['alice', 'bob']" in msg
+    assert f"{(alice / 'services.yml').resolve()}:10" in msg
+    assert f"{(bob / 'services.yml').resolve()}:10" in msg
+
+    # Positive control: when bound via private site role (`role: web`), BOTH render cleanly!
+    (alice / "services.yml").write_text(
+        (alice / "services.yml").read_text().replace("hosts: [mac]", "role: web"), encoding="utf-8"
+    )
+    (bob / "services.yml").write_text(
+        (bob / "services.yml").read_text().replace("hosts: [mac]", "role: web"), encoding="utf-8"
+    )
+    ok = compile_host(
+        model,
+        host,
+        schemas,
+        overrides={"alice": alice, "bob": bob},
+        site_lock=site_lock,
+    )
+    assert set(ok.goal_file["domains"]["supervision"]["entries"]["service"]) == {
+        "com.example.caddy",
+        "com.alice.alpha",
+        "com.bob.beta",
+    }
+
+
+def test_m2_auto_and_explicit_service_token_conflicts_and_self_provide_control(tmp_path: Path) -> None:
+    tendcf = _tendcf_root()
+    schemas = Schemas(tendcf / "schema")
+    priv = tmp_path / "priv"
+    _write_private_site(priv)
+    lock_path = _write_lock(priv, _make_lock_dict(foreign={"alice": _alice_entry("alice")}))
+    site_lock = load_site_lock(lock_path, schemas=schemas, site_root=priv)
+    host = HostSpec(
+        name="mac",
+        platform="macos",
+        supervisor="launchd",
+        key=HOST_KEY,
+        device_trust=load_document(priv / "device-trust.json").data,
+    )
+
+    # 1. Foreign service explicitly providing private auto-token `service:caddy` -> CompileError with both lines!
+    alice_hijack = tmp_path / "alice-hijack"
+    f_hj = _write_foreign_alice(alice_hijack, with_interlock=False)
+    f_hj.write_text(
+        f_hj.read_text().replace("- port:8443", "- port:8443\n      - service:caddy"),
+        encoding="utf-8",
+    )
+    model = load_site_model(priv / "services.yml", priv / "roles.yml", priv / "launchd-writers.yml")
+    with pytest.raises(CompileError) as exc_info:
+        compile_host(model, host, schemas, overrides={"alice": alice_hijack}, site_lock=site_lock)
+    msg = str(exc_info.value)
+    assert "token 'service:caddy'" in msg
+    assert f"{priv / 'services.yml'}:11" in msg
+    assert f"{f_hj.resolve()}:" in msg
+
+    # 2. Private service explicitly providing foreign auto-token `service:alice.caddy` -> CompileError!
+    priv_hijack = tmp_path / "priv-hijack"
+    _write_private_site(priv_hijack)
+    (priv_hijack / "services.yml").write_text(
+        (priv_hijack / "services.yml").read_text().replace("- port:8080", "- port:8080\n      - service:alice.caddy"),
+        encoding="utf-8",
+    )
+    alice_clean = tmp_path / "alice-clean"
+    f_cl = _write_foreign_alice(alice_clean, with_interlock=False)
+    model_ph = load_site_model(
+        priv_hijack / "services.yml", priv_hijack / "roles.yml", priv_hijack / "launchd-writers.yml"
+    )
+    with pytest.raises(CompileError) as exc_info:
+        compile_host(model_ph, host, schemas, overrides={"alice": alice_clean}, site_lock=site_lock)
+    assert "token 'service:alice.caddy'" in str(exc_info.value)
+    assert f"{f_cl.resolve()}:" in str(exc_info.value)
+
+    # 3. Self-provide control: a service explicitly providing its own `service:<self>` is deduplicated cleanly!
+    priv_self = tmp_path / "priv-self"
+    _write_private_site(priv_self)
+    (priv_self / "services.yml").write_text(
+        (priv_self / "services.yml").read_text().replace("- port:8080", "- port:8080\n      - service:caddy"),
+        encoding="utf-8",
+    )
+    model_self = load_site_model(
+        priv_self / "services.yml", priv_self / "roles.yml", priv_self / "launchd-writers.yml"
+    )
+    ok = compile_host(model_self, host, schemas, overrides={"alice": alice_clean}, site_lock=site_lock)
+    assert "com.example.caddy" in ok.goal_file["domains"]["supervision"]["entries"]["service"]
+
+
+def test_m3_malformed_foreign_records_and_platform_any_missing_launchd_raise_compile_error(tmp_path: Path) -> None:
+    tendcf = _tendcf_root()
+    schemas = Schemas(tendcf / "schema")
+    priv = tmp_path / "priv"
+    _write_private_site(priv)
+    (priv / "services.yml").write_text(
+        (priv / "services.yml").read_text().replace("    requires:\n      - service:alice.caddy\n", ""),
+        encoding="utf-8",
+    )
+    lock_path = _write_lock(priv, _make_lock_dict(foreign={"alice": _alice_entry("alice")}))
+    site_lock = load_site_lock(lock_path, schemas=schemas, site_root=priv)
+    model = load_site_model(priv / "services.yml", priv / "roles.yml", priv / "launchd-writers.yml")
+    host = HostSpec(
+        name="mac",
+        platform="macos",
+        supervisor="launchd",
+        key=HOST_KEY,
+        device_trust=load_document(priv / "device-trust.json").data,
+    )
+
+    # 1. schemas=None + unhashable `role: [bad]` -> CompileError with source path:line (never TypeError!)
+    alice_bad_role = tmp_path / "alice-bad-role"
+    alice_bad_role.mkdir()
+    bad_role_yml = alice_bad_role / "services.yml"
+    bad_role_yml.write_text(
+        "contract_version: 4\n"
+        "domains:\n  supervision:\n    description: d\n"
+        "bundles:\n  web:\n    description: b\n    domain: supervision\n"
+        "services:\n"
+        "  - name: broken\n"
+        "    domain: supervision\n"
+        "    bundle: web\n"
+        "    platform: macos\n"
+        "    role: [unhashable]\n"
+        "    runs_as: _www\n"
+        "    command: [/usr/bin/true]\n"
+        "    managed_by: cfengine\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CompileError) as exc_info:
+        compile_host(
+            model,
+            host,
+            schemas=None,
+            overrides={"alice": alice_bad_role},
+            tendcf_root=tendcf,
+            site_lock=site_lock,
+        )
+    assert f"{bad_role_yml.resolve()}:10" in str(exc_info.value)
+    assert "invalid `role`" in str(exc_info.value)
+
+    # 2. schemas=schemas + `platform: any` omitting `launchd:` on macOS -> CompileError with path:line (never KeyError!)
+    alice_any = tmp_path / "alice-any"
+    alice_any.mkdir()
+    any_yml = alice_any / "services.yml"
+    any_yml.write_text(
+        "contract_version: 4\n"
+        "domains:\n  supervision:\n    description: d\n"
+        "bundles:\n  web:\n    description: b\n    domain: supervision\n"
+        "services:\n"
+        "  - name: portable\n"
+        "    domain: supervision\n"
+        "    bundle: web\n"
+        "    platform: any\n"
+        "    hosts: [mac]\n"
+        "    runs_as: _www\n"
+        "    command: [/usr/bin/true]\n"
+        "    managed_by: cfengine\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CompileError) as exc_info:
+        compile_host(
+            model,
+            host,
+            schemas=schemas,
+            overrides={"alice": alice_any},
+            tendcf_root=tendcf,
+            site_lock=site_lock,
+        )
+    assert f"{any_yml.resolve()}:10" in str(exc_info.value)
+    assert "missing a valid `launchd.label` block" in str(exc_info.value)
+
+
+def test_l1_deep_json_nesting_and_invalid_utf8_yaml_translated_cleanly(tmp_path: Path) -> None:
+    # 1. Deep JSON nesting below 1 MiB ceiling -> LockfileError (never RecursionError!)
+    deep_dir = tmp_path / "deep-lock"
+    deep_dir.mkdir()
+    deep_payload = (b"[" * 1500) + (b"]" * 1500)
+    assert len(deep_payload) < MAX_SITE_LOCK_BYTES
+    (deep_dir / "site.lock").write_bytes(deep_payload)
+    with pytest.raises(LockfileError, match="invalid JSON|maximum nesting depth"):
+        load_site_lock(deep_dir / "site.lock")
+
+    # 2. Moderate nesting exceeding MAX_SITE_LOCK_DEPTH (20 levels) -> LockfileError
+    mod_dir = tmp_path / "mod-depth"
+    mod_dir.mkdir()
+    nested: Any = "x"
+    for _ in range(20):
+        nested = {"a": nested}
+    (mod_dir / "site.lock").write_bytes(rfc8785.dumps(nested))
+    with pytest.raises(LockfileError, match="maximum nesting depth"):
+        load_site_lock(mod_dir / "site.lock")
+
+    # 3. Invalid UTF-8 in foreign services.yml -> CompileError with path (never UnicodeDecodeError!)
+    tendcf = _tendcf_root()
+    schemas = Schemas(tendcf / "schema")
+    priv = tmp_path / "priv"
+    _write_private_site(priv)
+    lock_path = _write_lock(priv, _make_lock_dict(foreign={"alice": _alice_entry("alice")}))
+    site_lock = load_site_lock(lock_path, schemas=schemas, site_root=priv)
+    model = load_site_model(priv / "services.yml", priv / "roles.yml", priv / "launchd-writers.yml")
+    host = HostSpec(
+        name="mac",
+        platform="macos",
+        supervisor="launchd",
+        key=HOST_KEY,
+        device_trust=load_document(priv / "device-trust.json").data,
+    )
+    bad_utf8 = tmp_path / "bad-utf8"
+    bad_utf8.mkdir()
+    bad_file = bad_utf8 / "services.yml"
+    bad_file.write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(CompileError) as exc_info:
+        compile_host(model, host, schemas, overrides={"alice": bad_utf8}, site_lock=site_lock)
+    assert str(bad_file.resolve()) in str(exc_info.value)
+    assert "UTF-8" in str(exc_info.value)
+
+
+def test_l2_cli_does_not_claim_substitution_when_site_lock_missing(tmp_path: Path) -> None:
+    priv = tmp_path / "priv-nolock"
+    _write_private_site(priv)
+    alice = tmp_path / "alice"
+    _write_foreign_alice(alice, with_interlock=False)
+
+    env = _clean_env(tmp_path)
+    proc = _run_cli(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(priv / "device-trust.json"),
+            "--site", str(priv),
+            "--override-input", f"alice={alice}",
+        ],
+        env,
+    )
+    assert proc.returncode == 1
+    err = proc.stderr.decode()
+    assert "TAINTED (not releasable)" in err
+    assert "requires a validated site.lock" in err
+    assert "substituted foreign services.yml" not in err
+
+
+def test_l3_depends_on_rewriting_control_interlock_collisions_and_systemd_conflict(tmp_path: Path) -> None:
+    tendcf = _tendcf_root()
+    schemas = Schemas(tendcf / "schema")
+    priv = tmp_path / "priv-dep"
+    _write_private_site(priv)
+    # Add a private `helper` service AND private `caddy` `depends_on: [helper]` as a control!
+    priv_yml = priv / "services.yml"
+    priv_yml.write_text(
+        priv_yml.read_text()
+        + "    depends_on: [helper]\n"
+        + "  - name: helper\n"
+        + "    domain: supervision\n"
+        + "    bundle: core\n"
+        + "    platform: macos\n"
+        + "    hosts: [mac]\n"
+        + "    runs_as: _www\n"
+        + "    command: [/usr/bin/true]\n"
+        + "    managed_by: cfengine\n"
+        + "    launchd:\n      label: com.example.helper\n",
+        encoding="utf-8",
+    )
+    lock_path = _write_lock(priv, _make_lock_dict(foreign={"alice": _alice_entry("alice")}))
+    site_lock = load_site_lock(lock_path, schemas=schemas, site_root=priv)
+    model = load_site_model(priv_yml, priv / "roles.yml", priv / "launchd-writers.yml")
+    host = HostSpec(
+        name="mac",
+        platform="macos",
+        supervisor="launchd",
+        key=HOST_KEY,
+        device_trust=load_document(priv / "device-trust.json").data,
+    )
+    alice = tmp_path / "alice"
+    _write_foreign_alice(alice, with_interlock=True)
+
+    # 1. Verify private `caddy` keeps `depends_on: ["helper"]` while foreign `alice.caddy` rewrites to `["alice.helper"]`!
+    composed, _, sub = _compose_foreign_overrides(
+        model,
+        host,
+        parse_override_inputs([f"alice={alice}"]),
+        site_lock,
+        schemas,
+        tendcf_root=tendcf,
+    )
+    assert sub == ("alice",)
+    by_name = {s["name"]: s for s in composed.services.data["services"]}
+    assert by_name["caddy"]["depends_on"] == ["helper"]
+    assert by_name["alice.caddy"]["depends_on"] == ["alice.helper"]
+
+    # 2. Direct interlock `id` collision (literal private `alice--net-ready`)
+    priv_il_id = tmp_path / "priv-il-id"
+    _write_private_site(priv_il_id)
+    (priv_il_id / "services.yml").write_text(
+        (priv_il_id / "services.yml").read_text().replace(
+            "    domain: supervision\nservices:",
+            "    domain: supervision\n"
+            "    interlocks:\n"
+            "      - id: alice--net-ready\n"
+            "        description: Private colliding id\n"
+            "        pre_action:\n"
+            "          command: [/usr/bin/true]\n"
+            "        defines_class: priv_other\n"
+            "        blocks: enclosing-bundle\n"
+            "        report: true\n"
+            "services:",
+        ),
+        encoding="utf-8",
+    )
+    m_il_id = load_site_model(
+        priv_il_id / "services.yml", priv_il_id / "roles.yml", priv_il_id / "launchd-writers.yml"
+    )
+    with pytest.raises(CompileError, match="namespaced interlock id 'alice--net-ready' collides"):
+        compile_host(m_il_id, host, schemas, overrides={"alice": alice}, site_lock=site_lock)
+
+    # 3. Direct interlock `defines_class` collision (literal private `alice__net_ready`)
+    priv_il_cls = tmp_path / "priv-il-cls"
+    _write_private_site(priv_il_cls)
+    (priv_il_cls / "services.yml").write_text(
+        (priv_il_cls / "services.yml").read_text().replace(
+            "    domain: supervision\nservices:",
+            "    domain: supervision\n"
+            "    interlocks:\n"
+            "      - id: priv-unique-id\n"
+            "        description: Private colliding class\n"
+            "        pre_action:\n"
+            "          command: [/usr/bin/true]\n"
+            "        defines_class: alice__net_ready\n"
+            "        blocks: enclosing-bundle\n"
+            "        report: true\n"
+            "services:",
+        ),
+        encoding="utf-8",
+    )
+    m_il_cls = load_site_model(
+        priv_il_cls / "services.yml", priv_il_cls / "roles.yml", priv_il_cls / "launchd-writers.yml"
+    )
+    with pytest.raises(CompileError, match="namespaced defines_class 'alice__net_ready' collides"):
+        compile_host(m_il_cls, host, schemas, overrides={"alice": alice}, site_lock=site_lock)
+
+    # 4. Direct `conflict_check` systemd.unit collision test (unmasked by systemd renderer stub!)
+    linux_host = HostSpec(
+        name="srv",
+        platform="linux",
+        supervisor="systemd",
+        key=HOST_KEY,
+        device_trust=load_document(priv / "device-trust.json").data,
+    )
+    sel_a = Selected(
+        record={"name": "web", "systemd": {"unit": "caddy.service"}},
+        reason="hosts",
+        where="/priv/services.yml:10",
+    )
+    sel_b = Selected(
+        record={"name": "alice.web", "systemd": {"unit": "caddy.service"}},
+        reason="role:web",
+        where="/alice/services.yml:22",
+    )
+    errs, _ = conflict_check(model, linux_host, [sel_a, sel_b])
+    assert any(
+        "systemd unit 'caddy.service'" in e
+        and "/priv/services.yml:10" in e
+        and "/alice/services.yml:22" in e
+        for e in errs
+    ), errs

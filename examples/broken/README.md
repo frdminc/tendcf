@@ -611,6 +611,8 @@ Step 6a (`site.lock`, `docs/architecture/change-process.md` §2): canonical RFC 
 | 283 | `283-site-lock-unknown-field` | `site-lock.json` with extra `$comment` field on an input | schema (`additionalProperties`) |
 | 284 | `284-site-lock-duplicate-namespace` | `site-lock.json` with two inputs declaring the same `namespace` | cross-file |
 | 285 | `285-site-lock-mixed-hash-lengths` | `site-lock.json` input mixing 40-char `rev` and 64-char `tree` | cross-file |
+| 286 | `286-site-lock-bad-url-authority` | `site-lock.json` input with invalid HTTPS authority (`https://:/repo`) | schema (`pattern`) |
+| 287 | `287-site-lock-ref-dot-lock` | `site-lock.json` input with Git ref ending in `.lock` (`refs/heads/main.lock`) | cross-file |
 
 ## Every class has a fixture
 

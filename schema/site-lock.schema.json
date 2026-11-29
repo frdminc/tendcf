@@ -54,21 +54,25 @@
           "const": "git"
         },
         "url": {
-          "description": "HTTPS git repository URL with host and path.",
+          "description": "HTTPS git repository URL with valid hostname (optional port), no userinfo/query/fragment, and non-empty path.",
           "type": "string",
-          "pattern": "^https://[^/\\s\\u0000-\\u001f\\u007f\\ufffe\\uffff]+/[^\\s\\u0000-\\u001f\\u007f\\ufffe\\uffff]+$",
+          "pattern": "^https://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::[1-9][0-9]{0,4})?/(?:[^\\s/?#\\u0000-\\u001f\\u007f\\ufffe\\uffff]+)(?:/[^\\s/?#\\u0000-\\u001f\\u007f\\ufffe\\uffff]+)*$",
           "not": { "pattern": "\\n" },
           "minLength": 10,
           "maxLength": 2048
         },
         "ref": {
-          "description": "Branch or ref name checked for provenance (no whitespace, control/noncharacters, `..`, or leading `-`).",
+          "description": "Git refname checked for provenance (`git check-ref-format` rules: no whitespace, control/noncharacters, git-forbidden chars `~^:?*[\\`, leading `-`/`.`/`/`, trailing `.`/`/`, `..`, `//`, `@{`, lone `@`, component starting with `.`, or component ending in `.lock`).",
           "type": "string",
-          "pattern": "^[^\\s\\u0000-\\u001f\\u007f\\ufffe\\uffff]+$",
+          "pattern": "^[^-/.\\s~^:?*\\[\\\\\\u0000-\\u001f\\u007f\\ufffe\\uffff](?:[^\\s~^:?*\\[\\\\\\u0000-\\u001f\\u007f\\ufffe\\uffff]*[^/.\\s~^:?*\\[\\\\\\u0000-\\u001f\\u007f\\ufffe\\uffff])?$",
           "not": { "pattern": "\\n" },
           "allOf": [
+            { "not": { "const": "@" } },
             { "not": { "pattern": "\\.\\." } },
-            { "not": { "pattern": "^-" } }
+            { "not": { "pattern": "//" } },
+            { "not": { "pattern": "@\\{" } },
+            { "not": { "pattern": "/\\." } },
+            { "not": { "pattern": "\\.lock/" } }
           ],
           "minLength": 1,
           "maxLength": 256

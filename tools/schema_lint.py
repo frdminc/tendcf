@@ -74,6 +74,7 @@ import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 
 import rfc8785
 import yaml
@@ -88,7 +89,7 @@ BYTE_CLASS_DIR = EXAMPLE_DIR / "broken-bytes"
 PROJECTION_DIR = EXAMPLE_DIR / "broken-projection"
 GOLDEN = EXAMPLE_DIR / "host_specific.json"
 PROJECTOR = Path(__file__).resolve().with_name("projector.py")
-EXPECTED_BROKEN = 252
+EXPECTED_BROKEN = 254
 EXPECTED_BYTE_CLASS = 6
 EXPECTED_PROJECTION = 38
 
@@ -1972,6 +1973,22 @@ def check_cross_file(loaded: dict[str, Any]) -> None:
             for input_name, entry in sorted(lock_inputs.items()):
                 if not isinstance(entry, dict):
                     continue
+                url = entry.get("url")
+                if isinstance(url, str):
+                    url_err = _site_lock_url_error(url)
+                    if url_err is not None:
+                        fail(
+                            f"site-lock: input {input_name!r} invalid url {url!r}: {url_err}",
+                            rule=RULE_CROSS_FILE,
+                        )
+                ref = entry.get("ref")
+                if isinstance(ref, str):
+                    ref_err = _site_lock_ref_error(ref)
+                    if ref_err is not None:
+                        fail(
+                            f"site-lock: input {input_name!r} invalid ref {ref!r}: {ref_err}",
+                            rule=RULE_CROSS_FILE,
+                        )
                 rev = entry.get("rev")
                 tree = entry.get("tree")
                 if (
@@ -1996,6 +2013,59 @@ def check_cross_file(loaded: dict[str, Any]) -> None:
                         )
                     else:
                         seen_ns[ns] = input_name
+
+
+_SITE_LOCK_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z"
+)
+_SITE_LOCK_REF_FORBIDDEN_RE = re.compile(r"[\s~^:?*\[\\\u0000-\u001f\u007f\ufffe\uffff]")
+
+
+def _site_lock_url_error(url: str) -> str | None:
+    """Validate HTTPS repository URL authority/port/path (mirrors compiler/tendcf/lockfile.py)."""
+    if not url.startswith("https://") or len(url) > 2048:
+        return "must be an https:// URL <= 2048 chars"
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) in (0x7F, 0xFFFE, 0xFFFF) for ch in url):
+        return "contains whitespace or control/noncharacter code points"
+    parsed = urlsplit(url)
+    if parsed.scheme != "https":
+        return "scheme must be https"
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return "userinfo is forbidden in repository URLs"
+    if parsed.query or parsed.fragment or "?" in url or "#" in url:
+        return "query and fragment are forbidden in repository URLs"
+    try:
+        port = parsed.port
+    except ValueError:
+        return "invalid port number"
+    if port is not None and not (1 <= port <= 65535):
+        return "port must be in 1..65535"
+    host = parsed.hostname
+    if not host or len(host) > 253 or not _SITE_LOCK_HOST_RE.match(host):
+        return "invalid hostname authority"
+    if not parsed.path.startswith("/") or parsed.path == "/" or "//" in parsed.path:
+        return "path must contain non-empty repository path segments without '//'"
+    segments = parsed.path.lstrip("/").split("/")
+    if any(not seg or seg in (".", "..") for seg in segments):
+        return "path must not contain empty, '.', or '..' segments"
+    return None
+
+
+def _site_lock_ref_error(ref: str) -> str | None:
+    """Validate Git refname per `git check-ref-format` (mirrors compiler/tendcf/lockfile.py)."""
+    if not ref or len(ref) > 256:
+        return "must be 1..256 chars"
+    if _SITE_LOCK_REF_FORBIDDEN_RE.search(ref):
+        return "contains forbidden git ref characters"
+    if ref == "@" or ref.startswith("-") or ref.startswith("/") or ref.endswith("/") or ref.endswith("."):
+        return "violates git ref boundary rules"
+    if ".." in ref or "//" in ref or "@{" in ref:
+        return "contains forbidden git ref sequence ('..', '//', or '@{')"
+    for part in ref.split("/"):
+        if not part or part.startswith(".") or part.endswith(".lock"):
+            return f"invalid git ref component {part!r}"
+    return None
 
 
 # A template key (`getty@.service`) names the instances of one template.
