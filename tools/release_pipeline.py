@@ -1143,13 +1143,17 @@ MAX_PRIV_DEP_SCAN_FILES = 512
 MAX_PRIV_DEP_MAX_ENUM_FILES = 16384
 MAX_PRIV_DEP_JSON_BYTES = 1 * 1024 * 1024
 MAX_PRIV_DEP_JSON_NODES = 50000
+MAX_PRIV_DEP_YAML_LINES = 50000
 MAX_PRIV_DEP_GLOB_COMPARISONS = 100000
 MAX_PRIV_DEP_RESOLVE_STEPS = 200000
 _PRIV_QUOTED_STR_RE = re.compile(r'"((?:[^"\\\r\n]|\\.){1,512})"|\'((?:[^\'\\\r\n]|\\.){1,512})\'')
 _PRIV_YAML_VAL_RE = re.compile(r":\s+([^\r\n#]+)")
 _PRIV_NONSPACE_RE = re.compile(r"\S+")
-_WF_NONFILE_TRIGGER_KEYS: frozenset[str] = frozenset(
-    {"branches", "branches-ignore", "tags", "tags-ignore", "cron"}
+_WF_REF_FILTER_EVENTS: frozenset[str] = frozenset(
+    {"push", "pull_request", "pull_request_target", "workflow_run"}
+)
+_WF_REF_FILTER_KEYS: frozenset[str] = frozenset(
+    {"branches", "branches-ignore", "tags", "tags-ignore"}
 )
 _WF_GITHUB_REPO_EXPR_RE = re.compile(r"^\$\{\{\s*github\.repository\s*\}\}$", re.IGNORECASE)
 _CHECKOUT_PREFIX_NAMES: frozenset[str] = frozenset(
@@ -1169,6 +1173,21 @@ _CHECKOUT_PREFIX_NAMES: frozenset[str] = frozenset(
         "src",
     }
 )
+
+
+def _normalize_site_repo_slug(site_repo: str | None) -> str | None:
+    """Normalize a repository URL or `owner/repo` string to lowercase `owner/repo` (R18 H1)."""
+    if not site_repo:
+        return None
+    s = site_repo.strip()
+    if "://" in s:
+        s = s.split("://", 1)[1]
+        if "/" in s:
+            s = s.split("/", 1)[1]
+    s = s.strip("/")
+    if s.lower().endswith(".git"):
+        s = s[:-4]
+    return s.lower() if s else None
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -1200,12 +1219,17 @@ class _WorkflowYamlUnsupported(Exception):
     """Raised when a workflow YAML uses unsupported/invalid syntax or exceeds node budget (fail-closed)."""
 
 
-def _parse_workflow_yaml_strict(text: str, *, max_nodes: int = MAX_PRIV_DEP_JSON_NODES) -> dict[str, Any]:
-    """Bounded, pure-stdlib structural YAML parser for GitHub Actions workflows (R17 H2, M1, M2).
+def _parse_workflow_yaml_strict(
+    text: str,
+    *,
+    max_nodes: int = MAX_PRIV_DEP_JSON_NODES,
+    max_lines: int = MAX_PRIV_DEP_YAML_LINES,
+) -> dict[str, Any]:
+    """Bounded, pure-stdlib structural YAML parser for GitHub Actions workflows (R17 H2/M1/M2, R18 M1).
 
     Supports block mappings, indented & indentless block sequences, single/multiline flow `{...}` & `[...]`,
     single/double quoted strings, and literal/folded block scalars (`|`, `>`). Raises `_WorkflowYamlUnsupported`
-    on anchors/aliases/tags/tabs/duplicate keys/syntax errors/node overflow so callers fail closed cleanly.
+    on anchors/aliases/tags/tabs/duplicate keys/syntax errors/line or node overflow so callers fail closed cleanly.
     """
     n_len = len(text)
     nodes = 0
@@ -1217,10 +1241,12 @@ def _parse_workflow_yaml_strict(text: str, *, max_nodes: int = MAX_PRIV_DEP_JSON
         if nodes > max_nodes:
             raise _WorkflowYamlUnsupported("workflow YAML node budget exceeded")
 
-    # Precompute line start/end offsets once (O(len(text)) offsets, no copied slices until scalar extract).
+    # Precompute line start/end offsets with strict cap BEFORE appending (R18 M1).
     line_bounds: list[tuple[int, int]] = []
     pos = 0
     while pos <= n_len:
+        if len(line_bounds) >= max_lines:
+            raise _WorkflowYamlUnsupported(f"workflow YAML exceeds maximum {max_lines} physical lines")
         nl = text.find("\n", pos)
         if nl == -1:
             end = n_len - 1 if (n_len > pos and text[n_len - 1] == "\r") else n_len
@@ -1649,23 +1675,48 @@ def _checkout_stripped_candidates(
     foreign_prefixes: frozenset[str] | set[str] = frozenset(),
     budget_left: int = MAX_PRIV_DEP_RESOLVE_STEPS,
 ) -> tuple[list[str], int, bool]:
-    """Return `(candidates, steps_used, exhausted)` by peeling indexed checkout/env prefixes in O(depth) (R15 M1, R16 H2, R17 M1/M3)."""
+    """Return `(candidates, steps_used, exhausted)` by peeling indexed checkout/env prefixes in O(depth) (R15 M1, R16 H2, R17 M1/M3, R18 M2).
+
+    Enforces a strict 1,024-char path cap before component indexing and charges BOTH trie steps AND
+    every allocated suffix character against `budget_left` BEFORE slicing.
+    """
+    if len(cand_root) > 1024:
+        return [], 1, True
     out: list[str] = [cand_root]
-    if "/" not in cand_root:
+    slash0 = cand_root.find("/")
+    if slash0 == -1:
         return out, 0, False
-    parts = cand_root.split("/")
-    n_parts = len(parts)
+    n_len = len(cand_root)
+    comp_bounds: list[tuple[int, int]] = []
+    pos_c = 0
     steps = 0
+    while True:
+        steps += 1
+        if steps > budget_left:
+            return out, steps, True
+        sl = cand_root.find("/", pos_c)
+        if sl == -1:
+            comp_bounds.append((pos_c, n_len))
+            break
+        comp_bounds.append((pos_c, sl))
+        pos_c = sl + 1
+    n_parts = len(comp_bounds)
     pending: list[int] = [0]
     seen_pos: set[int] = {0}
 
-    def _enqueue(nxt: int) -> None:
+    def _enqueue(nxt: int) -> bool:
+        nonlocal steps
         if nxt < n_parts and nxt not in seen_pos:
             seen_pos.add(nxt)
+            suffix_start = comp_bounds[nxt][0]
+            alloc_chars = n_len - suffix_start
+            steps += max(1, alloc_chars)
+            if steps > budget_left:
+                return True
             pending.append(nxt)
-            suffix = "/".join(parts[nxt:])
-            if suffix:
-                out.append(suffix)
+            if alloc_chars > 0:
+                out.append(cand_root[suffix_start:])
+        return False
 
     p_idx = 0
     while p_idx < len(pending):
@@ -1676,13 +1727,18 @@ def _checkout_stripped_candidates(
             return out, steps, True
         if pos >= n_parts - 1:
             continue
-        comp = parts[pos]
+        cs, ce = comp_bounds[pos]
+        comp = cand_root[cs:ce]
         comp_low = comp.lower()
         # 1. Leading slash, dynamic env prefix (`${WORKSPACE}`, `$SITE_ROOT`), or `github/workspace`
         if comp == "" or any(ch in comp for ch in "${}%"):
-            _enqueue(pos + 1)
-        elif comp_low == "github" and pos + 1 < n_parts - 1 and parts[pos + 1].lower() == "workspace":
-            _enqueue(pos + 2)
+            if _enqueue(pos + 1):
+                return out, steps, True
+        elif comp_low == "github" and pos + 1 < n_parts - 1:
+            ns, ne = comp_bounds[pos + 1]
+            if cand_root[ns:ne].lower() == "workspace":
+                if _enqueue(pos + 2):
+                    return out, steps, True
         # 2. Component-indexed trie walk for declared + built-in checkout prefixes (zero scan over destination list!)
         node: Mapping[str, Any] | None = trie
         j = pos
@@ -1690,7 +1746,8 @@ def _checkout_stripped_candidates(
             steps += 1
             if steps > budget_left:
                 return out, steps, True
-            c_part = parts[j]
+            js, je = comp_bounds[j]
+            c_part = cand_root[js:je]
             nxt_node = node.get(c_part)
             if nxt_node is None and j == pos:
                 c_low = c_part.lower()
@@ -1699,14 +1756,17 @@ def _checkout_stripped_candidates(
             if nxt_node is None:
                 break
             if None in nxt_node:
-                _enqueue(j + 1)
+                if _enqueue(j + 1):
+                    return out, steps, True
             node = nxt_node
             j += 1
     return out, steps, False
 
 
-def _extract_job_checkout_scope(job_obj: Any) -> tuple[set[str], set[str]]:
-    """Return `(candidate_paths, foreign_paths)` for all `actions/checkout` steps in one workflow job (R17 H2, M1)."""
+def _extract_job_checkout_scope(
+    job_obj: Any, *, site_repo_slug: str | None = None
+) -> tuple[set[str], set[str]]:
+    """Return `(candidate_paths, foreign_paths)` for all `actions/checkout` steps in one workflow job (R17 H2/M1, R18 H1)."""
     cand_paths: set[str] = set()
     foreign_paths: set[str] = set()
     if not isinstance(job_obj, dict):
@@ -1736,12 +1796,16 @@ def _extract_job_checkout_scope(job_obj: Any) -> tuple[set[str], set[str]]:
         if not norm_p or norm_p in (".", "..") or norm_p.startswith("../"):
             continue
         raw_repo = with_map.get("repository")
-        is_foreign_repo = False
+        is_confirmed_foreign = False
         if isinstance(raw_repo, str):
             repo_s = raw_repo.strip()
             if repo_s and not _WF_GITHUB_REPO_EXPR_RE.match(repo_s) and "${{" not in repo_s:
-                is_foreign_repo = True
-        if is_foreign_repo:
+                repo_slug = _normalize_site_repo_slug(repo_s)
+                # R18 H1: Only classify as foreign when `site_repo_slug` is known AND differs from `repo_slug`.
+                # Explicit self-checkouts (matching `site_repo_slug`) and unknown-site calls fail closed as candidate!
+                if site_repo_slug is not None and repo_slug is not None and repo_slug != site_repo_slug:
+                    is_confirmed_foreign = True
+        if is_confirmed_foreign:
             foreign_paths.add(norm_p)
             foreign_paths.add(norm_p.lower())
         else:
@@ -1765,7 +1829,11 @@ def _decode_quoted_literal(raw_inner: str, *, is_double: bool) -> str:
         return raw_inner
 
 
-def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str], set[str], bool]:
+def _extract_privileged_referenced_site_paths(
+    site_root: Path,
+    *,
+    site_repo: str | None = None,
+) -> tuple[set[str], set[str], bool]:
     """Deterministic, bounded, O(bytes), format-aware transitive scan of privileged site dependencies (H1, H2, M1-M3).
 
     Returns `(exact_paths, dir_prefixes, include_all)` to feed into `_snapshot_sensitive_site_files`.
@@ -1919,8 +1987,41 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                 queued.add(cand)
                 queue.append(cand)
 
+        site_repo_slug = _normalize_site_repo_slug(site_root_repo := site_repo)
+        del site_root_repo
         resolve_steps = 0
-        file_checkout_prefixes: dict[str, set[str]] = {}
+        file_cand_prefixes: dict[str, set[str]] = {}
+        file_foreign_prefixes: dict[str, set[str]] = {}
+        file_has_scope: set[str] = set()
+        scanned_files: set[str] = set()
+        scoped_pending: list[str] = []
+        in_scoped_pending: set[str] = set()
+
+        def _propagate_scope(
+            target: str,
+            cand_paths: frozenset[str] | set[str],
+            foreign_paths: frozenset[str] | set[str],
+        ) -> None:
+            """Propagate both candidate checkout prefixes (union) and foreign exclusions (intersection) transitively through helper calls (R18 H2)."""
+            if not cand_paths and not foreign_paths:
+                return
+            if target not in file_has_scope:
+                file_has_scope.add(target)
+                file_cand_prefixes[target] = set(cand_paths)
+                file_foreign_prefixes[target] = set(foreign_paths)
+                changed = True
+            else:
+                old_c = file_cand_prefixes[target]
+                old_f = file_foreign_prefixes[target]
+                new_c = old_c | set(cand_paths)
+                new_f = old_f & set(foreign_paths)
+                changed = (new_c != old_c) or (new_f != old_f)
+                if changed:
+                    file_cand_prefixes[target] = new_c
+                    file_foreign_prefixes[target] = new_f
+            if changed and target not in in_scoped_pending:
+                in_scoped_pending.add(target)
+                scoped_pending.append(target)
 
         def _record_dir(dname: str) -> None:
             prefix_slash = dname.strip("/") + "/"
@@ -1938,6 +2039,8 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             foreign_prefixes: frozenset[str] | set[str],
         ) -> tuple[list[str], bool]:
             nonlocal resolve_steps
+            if len(cand_root) > 1024:
+                return [], True
             budget_left = MAX_PRIV_DEP_RESOLVE_STEPS - resolve_steps
             if budget_left <= 0:
                 resolve_steps = MAX_PRIV_DEP_RESOLVE_STEPS + 1
@@ -1962,10 +2065,12 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             trie: Mapping[str, Any],
             foreign_prefixes: frozenset[str] | set[str],
         ) -> bool:
-            """Resolve a regex-matched path through indexed checkout-prefix stripping; returns True iff resolve budget exhausted (R16 M1, R17 M3)."""
+            """Resolve a regex-matched path through indexed checkout-prefix stripping; returns True iff resolve budget exhausted (R16 M1, R17 M3, R18 M2)."""
             trimmed = raw_cand.strip()
             while trimmed.startswith("./"):
                 trimmed = trimmed[2:]
+            if len(trimmed) > 1024:
+                return True
             cand_root = posixpath.normpath(trimmed)
             cand_rel = posixpath.normpath(posixpath.join(rel_dir, trimmed)) if rel_dir else None
             cands, exhausted = _peel_checkout_budgeted(
@@ -1992,6 +2097,8 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             trimmed = raw_dir.strip().rstrip("/")
             while trimmed.startswith("./"):
                 trimmed = trimmed[2:]
+            if len(trimmed) > 1024:
+                return True
             cand_root = posixpath.normpath(trimmed)
             cand_rel = posixpath.normpath(posixpath.join(rel_dir, trimmed)) if rel_dir else None
             cands, exhausted = _peel_checkout_budgeted(
@@ -2015,9 +2122,9 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             trie: Mapping[str, Any],
             foreign_prefixes: frozenset[str] | set[str],
             from_structured: bool = False,
-            job_cand_paths: frozenset[str] | set[str] = frozenset(),
+            scope_cand_paths: frozenset[str] | set[str] = frozenset(),
         ) -> bool:
-            """Match `cand_raw` against exempt site files/dirs; returns True iff any deterministic budget exhausted (R14-R17)."""
+            """Match `cand_raw` against exempt site files/dirs; returns True iff any deterministic budget exhausted (R14-R18)."""
             nonlocal glob_comparisons
             s = cand_raw.strip()
             if not s or len(s) > 1024 or "\x00" in s or "\n" in s or "\r" in s:
@@ -2033,10 +2140,13 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             if exhausted:
                 return True
 
-            if job_cand_paths:
-                for cand_opt in stripped_candidates:
+            if scope_cand_paths or foreign_prefixes:
+                helper_targets = list(stripped_candidates)
+                if cand_rel is not None and not cand_rel.startswith("..") and cand_rel not in helper_targets:
+                    helper_targets.append(cand_rel)
+                for cand_opt in helper_targets:
                     if cand_opt in all_files and cand_opt not in exempt_exact_set and cand_opt != source_rel:
-                        file_checkout_prefixes.setdefault(cand_opt, set()).update(job_cand_paths)
+                        _propagate_scope(cand_opt, scope_cand_paths, foreign_prefixes)
 
             if any(ch in cand_root for ch in "$*?{%[]"):
                 matched_dyn_dir = False
@@ -2105,6 +2215,68 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                             _record_exact(cand_opt, is_authenticated_canon_release_wf=is_canon_wf)
             return False
 
+        def _scan_command_string_tokens(
+            cmd_str: str,
+            *,
+            rel_dir: str,
+            source_rel: str,
+            is_canon_wf: bool,
+            trie: Mapping[str, Any],
+            foreign_prefixes: frozenset[str] | set[str],
+            scope_cand_paths: frozenset[str] | set[str],
+        ) -> bool:
+            """Extract nested quotes and streaming shell/whitespace tokens from a quoted or JSON command string (R15 H2, R18 H3)."""
+            for m in _PRIV_QUOTED_STR_RE.finditer(cmd_str):
+                decoded_sub = (
+                    _decode_quoted_literal(m.group(1), is_double=True)
+                    if m.group(1) is not None
+                    else _decode_quoted_literal(m.group(2), is_double=False)
+                )
+                if _match_candidate_str(
+                    decoded_sub,
+                    rel_dir=rel_dir,
+                    source_rel=source_rel,
+                    is_canon_wf=is_canon_wf,
+                    trie=trie,
+                    foreign_prefixes=foreign_prefixes,
+                    from_structured=True,
+                    scope_cand_paths=scope_cand_paths,
+                ):
+                    return True
+            try:
+                for tok in _stream_shlex_tokens(cmd_str):
+                    if tok and tok != cmd_str and (
+                        "." in tok or "/" in tok or any(ch in tok for ch in "$*?{%[]")
+                    ):
+                        if _match_candidate_str(
+                            tok,
+                            rel_dir=rel_dir,
+                            source_rel=source_rel,
+                            is_canon_wf=is_canon_wf,
+                            trie=trie,
+                            foreign_prefixes=foreign_prefixes,
+                            scope_cand_paths=scope_cand_paths,
+                        ):
+                            return True
+            except ValueError:
+                pass
+            for m in _PRIV_NONSPACE_RE.finditer(cmd_str):
+                clean = _strip_token_punctuation(m.group(0))
+                if clean and clean != cmd_str and (
+                    "." in clean or "/" in clean or any(ch in clean for ch in "$*?{%[]")
+                ):
+                    if _match_candidate_str(
+                        clean,
+                        rel_dir=rel_dir,
+                        source_rel=source_rel,
+                        is_canon_wf=is_canon_wf,
+                        trie=trie,
+                        foreign_prefixes=foreign_prefixes,
+                        scope_cand_paths=scope_cand_paths,
+                    ):
+                        return True
+            return False
+
         def _scan_text_chunk(
             chunk: str,
             *,
@@ -2115,9 +2287,9 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             foreign_prefixes: frozenset[str] | set[str],
             is_py: bool,
             is_yaml: bool,
-            job_cand_paths: frozenset[str] | set[str] = frozenset(),
+            scope_cand_paths: frozenset[str] | set[str] = frozenset(),
         ) -> bool:
-            """Streaming O(1)-memory dependency scan of one text chunk; returns True iff a deterministic budget exhausted (R17 H1/M3/M4)."""
+            """Streaming O(1)-memory dependency scan of one text chunk; returns True iff a deterministic budget exhausted (R17 H1/M3/M4, R18 H2/H3)."""
             for m in _PRIV_EXACT_REF_RE.finditer(chunk):
                 if _record_resolved_exact_ref(
                     m.group(1),
@@ -2150,9 +2322,22 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                     trie=trie,
                     foreign_prefixes=foreign_prefixes,
                     from_structured=True,
-                    job_cand_paths=job_cand_paths,
+                    scope_cand_paths=scope_cand_paths,
                 ):
                     return True
+                # R18 H3: Multi-token quoted command strings (e.g. Python `subprocess.run("cat *", shell=True)`)
+                # preserve shell-command wildcards inside string literals while keeping bare `*` skipped outside quotes!
+                if any(ch.isspace() for ch in decoded):
+                    if _scan_command_string_tokens(
+                        decoded,
+                        rel_dir=rel_dir,
+                        source_rel=source_rel,
+                        is_canon_wf=is_canon_wf,
+                        trie=trie,
+                        foreign_prefixes=foreign_prefixes,
+                        scope_cand_paths=scope_cand_paths,
+                    ):
+                        return True
             if is_yaml:
                 for m in _PRIV_YAML_VAL_RE.finditer(chunk):
                     if _match_candidate_str(
@@ -2162,7 +2347,7 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                         is_canon_wf=is_canon_wf,
                         trie=trie,
                         foreign_prefixes=foreign_prefixes,
-                        job_cand_paths=job_cand_paths,
+                        scope_cand_paths=scope_cand_paths,
                     ):
                         return True
             for m in _PRIV_NONSPACE_RE.finditer(chunk):
@@ -2179,7 +2364,7 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                         is_canon_wf=is_canon_wf,
                         trie=trie,
                         foreign_prefixes=foreign_prefixes,
-                        job_cand_paths=job_cand_paths,
+                        scope_cand_paths=scope_cand_paths,
                     ):
                         return True
             return False
@@ -2191,8 +2376,7 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             source_rel: str,
             trie: Mapping[str, Any],
             foreign_prefixes: frozenset[str] | set[str],
-            skip_trigger_keys: bool = False,
-            job_cand_paths: frozenset[str] | set[str] = frozenset(),
+            scope_cand_paths: frozenset[str] | set[str] = frozenset(),
         ) -> bool:
             stack: list[Any] = [root_obj]
             wf_nodes = 0
@@ -2210,7 +2394,7 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                         trie=trie,
                         foreign_prefixes=foreign_prefixes,
                         from_structured=True,
-                        job_cand_paths=job_cand_paths,
+                        scope_cand_paths=scope_cand_paths,
                     ):
                         return True
                     if _scan_text_chunk(
@@ -2222,15 +2406,13 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                         foreign_prefixes=foreign_prefixes,
                         is_py=False,
                         is_yaml=False,
-                        job_cand_paths=job_cand_paths,
+                        scope_cand_paths=scope_cand_paths,
                     ):
                         return True
                 elif isinstance(cur, dict):
                     if wf_nodes + len(stack) + len(cur) * 2 > MAX_PRIV_DEP_JSON_NODES:
                         return True
-                    for k, v in cur.items():
-                        if skip_trigger_keys and isinstance(k, str) and k.lower() in _WF_NONFILE_TRIGGER_KEYS:
-                            continue
+                    for _k, v in cur.items():
                         stack.append(v)
                 elif isinstance(cur, list):
                     if wf_nodes + len(stack) + len(cur) > MAX_PRIV_DEP_JSON_NODES:
@@ -2238,17 +2420,113 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                     stack.extend(cur)
             return False
 
-        # Scan `.github/workflows/` first so job-scoped `actions/checkout` `path:` prefixes are attached
-        # to any local helper scripts referenced by those jobs (R16 H2, R17 M1).
-        queue.sort(key=lambda r: (0 if r.startswith(".github/workflows/") else 1, r))
+        def _scan_workflow_on_section(
+            on_obj: Any, *, rel_dir: str, source_rel: str
+        ) -> bool:
+            """Scan workflow `on:` section, excluding ONLY actual event-filter (`branches*`/`tags*`) and `schedule[].cron` fields (R18 H4)."""
+            if not isinstance(on_obj, dict):
+                return _scan_workflow_node(
+                    on_obj,
+                    rel_dir=rel_dir,
+                    source_rel=source_rel,
+                    trie=_DEFAULT_CHECKOUT_TRIE,
+                    foreign_prefixes=frozenset(),
+                )
+            for ev_name, ev_val in on_obj.items():
+                ev_low = ev_name.lower() if isinstance(ev_name, str) else ""
+                if ev_low in _WF_REF_FILTER_EVENTS and isinstance(ev_val, dict):
+                    for k, v in ev_val.items():
+                        if isinstance(k, str) and k.lower() in _WF_REF_FILTER_KEYS:
+                            continue
+                        if _scan_workflow_node(
+                            v,
+                            rel_dir=rel_dir,
+                            source_rel=source_rel,
+                            trie=_DEFAULT_CHECKOUT_TRIE,
+                            foreign_prefixes=frozenset(),
+                        ):
+                            return True
+                elif ev_low == "schedule" and isinstance(ev_val, list):
+                    for item in ev_val:
+                        if isinstance(item, dict):
+                            for k, v in item.items():
+                                if isinstance(k, str) and k.lower() == "cron":
+                                    continue
+                                if _scan_workflow_node(
+                                    v,
+                                    rel_dir=rel_dir,
+                                    source_rel=source_rel,
+                                    trie=_DEFAULT_CHECKOUT_TRIE,
+                                    foreign_prefixes=frozenset(),
+                                ):
+                                    return True
+                        elif _scan_workflow_node(
+                            item,
+                            rel_dir=rel_dir,
+                            source_rel=source_rel,
+                            trie=_DEFAULT_CHECKOUT_TRIE,
+                            foreign_prefixes=frozenset(),
+                        ):
+                            return True
+                else:
+                    # `workflow_dispatch`, `workflow_call`, etc. — NEVER strip `inputs.tags` / `inputs.branches` defaults!
+                    if _scan_workflow_node(
+                        ev_val,
+                        rel_dir=rel_dir,
+                        source_rel=source_rel,
+                        trie=_DEFAULT_CHECKOUT_TRIE,
+                        foreign_prefixes=frozenset(),
+                    ):
+                        return True
+            return False
 
+        # Scan `.github/workflows/` first, then scoped helpers (so inherited candidate+foreign checkout
+        # scopes propagate transitively before unscoped helpers run), then remaining files (R16 H2, R18 H2).
+        wf_queue: list[str] = [r for r in queue if r.startswith(".github/workflows/")]
+        rest_queue: list[str] = [r for r in queue if not r.startswith(".github/workflows/")]
+        wf_idx = 0
+        rest_idx = 0
+        scoped_idx = 0
+        files_scanned = 0
         scanned_bytes = 0
-        idx = 0
-        while idx < len(queue):
-            if idx >= MAX_PRIV_DEP_SCAN_FILES:
+
+        while True:
+            rel: str | None = None
+            if wf_idx < len(wf_queue):
+                rel = wf_queue[wf_idx]
+                wf_idx += 1
+            elif scoped_idx < len(scoped_pending):
+                rel = scoped_pending[scoped_idx]
+                scoped_idx += 1
+                in_scoped_pending.discard(rel)
+            else:
+                while rest_idx < len(rest_queue) and rest_queue[rest_idx] in scanned_files:
+                    rest_idx += 1
+                if rest_idx < len(rest_queue):
+                    rel = rest_queue[rest_idx]
+                    rest_idx += 1
+                else:
+                    # Drain any newly queued files appended to `queue` during scanning.
+                    while len(wf_queue) + len(rest_queue) < len(queue):
+                        new_r = queue[len(wf_queue) + len(rest_queue)]
+                        if new_r.startswith(".github/workflows/"):
+                            wf_queue.append(new_r)
+                        else:
+                            rest_queue.append(new_r)
+                    if wf_idx < len(wf_queue):
+                        continue
+                    while rest_idx < len(rest_queue) and rest_queue[rest_idx] in scanned_files:
+                        rest_idx += 1
+                    if rest_idx < len(rest_queue):
+                        rel = rest_queue[rest_idx]
+                        rest_idx += 1
+            if rel is None:
+                break
+            if files_scanned >= MAX_PRIV_DEP_SCAN_FILES:
                 return _bind_all_conservatively()
-            rel = queue[idx]
-            idx += 1
+            files_scanned += 1
+            scanned_files.add(rel)
+
             _, declared_size = all_files[rel]
             remaining_bytes = MAX_PRIV_DEP_SCAN_BYTES - scanned_bytes
             if declared_size > MAX_FILE_BYTES or declared_size > remaining_bytes:
@@ -2279,9 +2557,6 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                 and canon_release_wf_sha is not None
                 and hmac.compare_digest(hashlib.sha256(raw_bytes).hexdigest(), canon_release_wf_sha)
             )
-            # Canonical in-tree `deploy/ci/site-private-release.yml` is cryptographically authenticated by exact
-            # SHA-256 and has audited inputs (`site-trust-root.json`, `tuf-root.json`, `recipe-entrypoints.json`,
-            # all non-exempt; `site.lock`/`plugins.toml` handled by dedicated Gate 1/5 verifiers).
             if is_canon_wf:
                 continue
 
@@ -2289,27 +2564,22 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             is_workflow_yaml = rel.startswith(".github/workflows/") and rel.lower().endswith((".yml", ".yaml"))
 
             if is_workflow_yaml:
-                # R17 H2/M1/M2: Parse custom workflow YAML structurally (handles block, indentless sequence,
-                # single/multiline flow `on: { ... }`, and block/flow `actions/checkout` `with: { path, repository }`)
-                # per job; fail closed to `_bind_all_conservatively()` on any unsupported/malformed workflow YAML!
+                # R17 H2/M1/M2 + R18 H1/H4/M1: Parse custom workflow YAML structurally with bounded lines & nodes.
                 try:
-                    wf_doc = _parse_workflow_yaml_strict(text, max_nodes=MAX_PRIV_DEP_JSON_NODES)
+                    wf_doc = _parse_workflow_yaml_strict(
+                        text, max_nodes=MAX_PRIV_DEP_JSON_NODES, max_lines=MAX_PRIV_DEP_YAML_LINES
+                    )
                 except _WorkflowYamlUnsupported:
                     return _bind_all_conservatively()
                 for top_k, top_v in wf_doc.items():
                     if top_k == "on":
-                        if _scan_workflow_node(
-                            top_v,
-                            rel_dir=rel_dir,
-                            source_rel=rel,
-                            trie=_DEFAULT_CHECKOUT_TRIE,
-                            foreign_prefixes=frozenset(),
-                            skip_trigger_keys=True,
-                        ):
+                        if _scan_workflow_on_section(top_v, rel_dir=rel_dir, source_rel=rel):
                             return _bind_all_conservatively()
                     elif top_k == "jobs" and isinstance(top_v, dict):
                         for _job_id, job_obj in top_v.items():
-                            job_cand_paths, job_foreign_paths = _extract_job_checkout_scope(job_obj)
+                            job_cand_paths, job_foreign_paths = _extract_job_checkout_scope(
+                                job_obj, site_repo_slug=site_repo_slug
+                            )
                             if job_cand_paths or job_foreign_paths:
                                 job_trie: Mapping[str, Any] = _build_checkout_trie(
                                     (_CHECKOUT_PREFIX_NAMES - job_foreign_paths) | job_cand_paths
@@ -2322,8 +2592,7 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                                 source_rel=rel,
                                 trie=job_trie,
                                 foreign_prefixes=job_foreign_paths,
-                                skip_trigger_keys=False,
-                                job_cand_paths=job_cand_paths,
+                                scope_cand_paths=job_cand_paths,
                             ):
                                 return _bind_all_conservatively()
                     else:
@@ -2333,21 +2602,20 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                             source_rel=rel,
                             trie=_DEFAULT_CHECKOUT_TRIE,
                             foreign_prefixes=frozenset(),
-                            skip_trigger_keys=False,
                         ):
                             return _bind_all_conservatively()
                 continue
 
-            inherited_prefixes = file_checkout_prefixes.get(rel)
-            file_trie: Mapping[str, Any] = (
-                _build_checkout_trie(_CHECKOUT_PREFIX_NAMES | inherited_prefixes)
-                if inherited_prefixes
-                else _DEFAULT_CHECKOUT_TRIE
-            )
+            inherited_cand = file_cand_prefixes.get(rel, set())
+            inherited_foreign = file_foreign_prefixes.get(rel, set())
+            if inherited_cand or inherited_foreign:
+                file_trie: Mapping[str, Any] = _build_checkout_trie(
+                    (_CHECKOUT_PREFIX_NAMES - inherited_foreign) | inherited_cand
+                )
+            else:
+                file_trie = _DEFAULT_CHECKOUT_TRIE
 
             if is_json_file:
-                # 2. Format-aware JSON string extraction (decodes \uXXXX Unicode escapes & spaces, H2, M2, M3)
-                # with streaming O(1)-memory command-token extraction (R15 H2, R16 H1, R17 M4)!
                 stack: list[Any] = [parsed_json]
                 nodes = 0
                 while stack:
@@ -2362,8 +2630,9 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                             source_rel=rel,
                             is_canon_wf=False,
                             trie=file_trie,
-                            foreign_prefixes=frozenset(),
+                            foreign_prefixes=inherited_foreign,
                             from_structured=True,
+                            scope_cand_paths=inherited_cand,
                         ):
                             return _bind_all_conservatively()
                         for m in _PRIV_EXACT_REF_RE.finditer(obj):
@@ -2373,7 +2642,7 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                                 source_rel=rel,
                                 is_canon_wf=False,
                                 trie=file_trie,
-                                foreign_prefixes=frozenset(),
+                                foreign_prefixes=inherited_foreign,
                             ):
                                 return _bind_all_conservatively()
                         for m in _PRIV_DIR_REF_RE.finditer(obj):
@@ -2381,56 +2650,20 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                                 m.group(1),
                                 rel_dir=rel_dir,
                                 trie=file_trie,
-                                foreign_prefixes=frozenset(),
+                                foreign_prefixes=inherited_foreign,
                             ):
                                 return _bind_all_conservatively()
                         if any(ch.isspace() for ch in obj):
-                            for m in _PRIV_QUOTED_STR_RE.finditer(obj):
-                                decoded_sub = (
-                                    _decode_quoted_literal(m.group(1), is_double=True)
-                                    if m.group(1) is not None
-                                    else _decode_quoted_literal(m.group(2), is_double=False)
-                                )
-                                if _match_candidate_str(
-                                    decoded_sub,
-                                    rel_dir=rel_dir,
-                                    source_rel=rel,
-                                    is_canon_wf=False,
-                                    trie=file_trie,
-                                    foreign_prefixes=frozenset(),
-                                    from_structured=True,
-                                ):
-                                    return _bind_all_conservatively()
-                            try:
-                                for tok in _stream_shlex_tokens(obj):
-                                    if tok and tok != obj and (
-                                        "." in tok or "/" in tok or any(ch in tok for ch in "$*?{%[]")
-                                    ):
-                                        if _match_candidate_str(
-                                            tok,
-                                            rel_dir=rel_dir,
-                                            source_rel=rel,
-                                            is_canon_wf=False,
-                                            trie=file_trie,
-                                            foreign_prefixes=frozenset(),
-                                        ):
-                                            return _bind_all_conservatively()
-                            except ValueError:
-                                pass
-                            for m in _PRIV_NONSPACE_RE.finditer(obj):
-                                clean = _strip_token_punctuation(m.group(0))
-                                if clean and clean != obj and (
-                                    "." in clean or "/" in clean or any(ch in clean for ch in "$*?{%[]")
-                                ):
-                                    if _match_candidate_str(
-                                        clean,
-                                        rel_dir=rel_dir,
-                                        source_rel=rel,
-                                        is_canon_wf=False,
-                                        trie=file_trie,
-                                        foreign_prefixes=frozenset(),
-                                    ):
-                                        return _bind_all_conservatively()
+                            if _scan_command_string_tokens(
+                                obj,
+                                rel_dir=rel_dir,
+                                source_rel=rel,
+                                is_canon_wf=False,
+                                trie=file_trie,
+                                foreign_prefixes=inherited_foreign,
+                                scope_cand_paths=inherited_cand,
+                            ):
+                                return _bind_all_conservatively()
                     elif isinstance(obj, dict):
                         if nodes + len(stack) + len(obj) * 2 > MAX_PRIV_DEP_JSON_NODES:
                             return _bind_all_conservatively()
@@ -2449,9 +2682,10 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                     source_rel=rel,
                     is_canon_wf=False,
                     trie=file_trie,
-                    foreign_prefixes=frozenset(),
+                    foreign_prefixes=inherited_foreign,
                     is_py=rel.lower().endswith(".py"),
                     is_yaml=rel.lower().endswith((".yml", ".yaml")),
+                    scope_cand_paths=inherited_cand,
                 ):
                     return _bind_all_conservatively()
     finally:
@@ -2540,12 +2774,14 @@ def _snapshot_sensitive_site_files(
 def classify_site_diff_plugin_free(
     base_site_root: Path | None,
     head_site_root: Path | None,
+    *,
+    site_repo: str | None = None,
 ) -> str | None:
-    """Independently classify workflow/signer/executable changes between base and head site roots (H4, H5, H6)."""
+    """Independently classify workflow/signer/executable changes between base and head site roots (H4, H5, H6, R18 H1)."""
     if base_site_root is None or head_site_root is None:
         return None
-    b_exact, b_dirs, b_all = _extract_privileged_referenced_site_paths(base_site_root)
-    h_exact, h_dirs, h_all = _extract_privileged_referenced_site_paths(head_site_root)
+    b_exact, b_dirs, b_all = _extract_privileged_referenced_site_paths(base_site_root, site_repo=site_repo)
+    h_exact, h_dirs, h_all = _extract_privileged_referenced_site_paths(head_site_root, site_repo=site_repo)
     forced_exact = b_exact | h_exact
     forced_dirs = b_dirs | h_dirs
     inc_all = b_all or h_all
@@ -4647,7 +4883,7 @@ def verify_signer_admission_plugin_free(
             now=current_time,
         )
 
-        wf_change_sha = classify_site_diff_plugin_free(base_dir, merged_dir)
+        wf_change_sha = classify_site_diff_plugin_free(base_dir, merged_dir, site_repo=site_repo)
         marker_id: str | None = None
         if wf_change_sha is not None:
             cm_path = release_store_path / "ceremony-markers" / f"{approved_head_commit}.json"
@@ -4767,7 +5003,7 @@ def verify_refresh_admission_plugin_free(
         materialize_git_tree_exact(site_mirror_path, pub_commit, pub_dir, expected_tree=pub_tree)
         dep_tree = materialize_git_tree_exact(site_mirror_path, deployment_sha, dep_dir)
 
-        wf_diff = classify_site_diff_plugin_free(pub_dir, dep_dir)
+        wf_diff = classify_site_diff_plugin_free(pub_dir, dep_dir, site_repo=pub_site_repo)
         if wf_diff is not None:
             raise ReleasePipelineError(
                 f"REFUSED: refresh-admission deployment_sha ({deployment_sha}) modifies protected workflow/signer/trust-root "
@@ -5332,7 +5568,7 @@ def run_job_b_prime_preflight(
     _, base_pset_sha = derive_plugin_set_plugin_free(base_plugins_toml_path, site_root=base_site_root)
     head_pset, head_pset_sha = derive_plugin_set_plugin_free(head_plugins_toml_path, site_root=head_site_root)
     plugin_set_changed = head_pset_sha != base_pset_sha
-    workflow_change_sha = classify_site_diff_plugin_free(base_site_root, head_site_root)
+    workflow_change_sha = classify_site_diff_plugin_free(base_site_root, head_site_root, site_repo=site_repo)
 
     # 6. Compile-side static scan hold for EVERY executable foreign input tree BEFORE Job A compiles (`H4`, `H5`, `H7`, `H8`, `plugin-layout.md` §4 D-b 2.4).
     allowed_foreign_pf = set(head_lock["inputs"].keys()) - {"tendcf"}
@@ -5996,7 +6232,7 @@ def evaluate_gates_3_to_5(
     plugin_set_changed = prev_pset_sha is not None and pset_sha256 != prev_pset_sha
 
     effective_workflow_change_sha = workflow_or_signer_change_sha256
-    auto_wf_sha = classify_site_diff_plugin_free(previous_site_root, site_root)
+    auto_wf_sha = classify_site_diff_plugin_free(previous_site_root, site_root, site_repo=site_repo)
     if auto_wf_sha is not None:
         if effective_workflow_change_sha is not None and effective_workflow_change_sha != auto_wf_sha:
             raise ReleasePipelineError(

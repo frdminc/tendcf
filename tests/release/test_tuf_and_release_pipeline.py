@@ -3586,8 +3586,9 @@ class ReleasePipelineTests(unittest.TestCase):
             self.assertEqual(refs_flow, {"host-1-trust.json"})
             self.assertFalse(inc_flow)
 
-            # R17 M1: Checkouts of OTHER repositories (`repository: org/other-repo`) and other jobs' checkout
-            # destinations MUST NOT be treated as candidate-site roots in unrelated jobs!
+            # R17 M1 + R18 H1: Confirmed foreign checkouts (`repository: org/other-repo` with authenticated `site_repo`)
+            # and other jobs' checkout destinations MUST NOT be treated as candidate-site roots in unrelated jobs,
+            # while an EXPLICIT self-checkout of the site's own repository (`repository: <site_owner/site_repo>`) IS!
             fr_a, fr_b = d / "r17-m1-a", d / "r17-m1-b"
             for root in (fr_a, fr_b):
                 (root / ".github" / "workflows").mkdir(parents=True)
@@ -3621,7 +3622,98 @@ class ReleasePipelineTests(unittest.TestCase):
                 (root / "host-1-trust.json").write_text('{"k": 1}\n', encoding="utf-8")
             (fr_b / "services.yml").write_text("schema_version: 1\nservices: []\n# ordinary\n", encoding="utf-8")
             (fr_b / "host-1-trust.json").write_text('{"k": 2}\n', encoding="utf-8")
-            self.assertIsNone(_RP.classify_site_diff_plugin_free(fr_a, fr_b))
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(fr_a, fr_b, site_repo=SITE_REPO))
+
+            # R18 H1: Explicit self-checkout naming the site's own `owner/repo` binds root trust files under that path!
+            self_slug = _RP._normalize_site_repo_slug(SITE_REPO)
+            assert self_slug is not None
+            sc_a, sc_b = d / "r18-h1-a", d / "r18-h1-b"
+            for root in (sc_a, sc_b):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / ".github" / "workflows" / "self-co.yml").write_text(
+                    "name: Explicit Self Checkout\n"
+                    "on:\n  push:\n    branches: ['*']\n"
+                    "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n"
+                    "      - uses: actions/checkout@v4\n"
+                    "        with:\n"
+                    f"          repository: {self_slug}\n"
+                    "          path: explicit-self-dest\n"
+                    "      - run: cat explicit-self-dest/host-[0-9]-trust.json\n",
+                    encoding="utf-8",
+                )
+                (root / "host-1-trust.json").write_text('{"k": 1}\n', encoding="utf-8")
+                (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            (sc_b / "services.yml").write_text("schema_version: 1\nservices: []\n# ordinary\n", encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(sc_a, sc_b, site_repo=SITE_REPO))
+            (sc_b / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            (sc_b / "host-1-trust.json").write_text('{"k": 2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sc_a, sc_b, site_repo=SITE_REPO))
+
+            # R18 H2: BOTH candidate checkout prefixes AND foreign exclusions propagate transitively through
+            # nested helper chains (`workflow -> scripts/b_helper1.sh -> scripts/a_helper2.sh`, regardless of
+            # alphabetical sort order!), binding `host-1-trust.json` while leaving foreign `site/services.yml` unbound!
+            nh_a, nh_b = d / "r18-h2-a", d / "r18-h2-b"
+            for root in (nh_a, nh_b):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / "scripts").mkdir(parents=True)
+                (root / ".github" / "workflows" / "nested.yml").write_text(
+                    "name: Nested Helpers\n"
+                    "on:\n  push:\n    branches: ['*']\n"
+                    "jobs:\n  run:\n    runs-on: ubuntu-latest\n    steps:\n"
+                    "      - uses: actions/checkout@v4\n"
+                    "        with: {path: nested-site-dest}\n"
+                    "      - uses: actions/checkout@v4\n"
+                    "        with: {repository: org/other-repo, path: site}\n"
+                    "      - run: sh scripts/b_helper1.sh\n",
+                    encoding="utf-8",
+                )
+                (root / "scripts" / "b_helper1.sh").write_text("sh ./a_helper2.sh\n", encoding="utf-8")
+                (root / "scripts" / "a_helper2.sh").write_text(
+                    "cat nested-site-dest/host-[0-9]-trust.json\ncat site/services.yml\n", encoding="utf-8"
+                )
+                (root / "host-1-trust.json").write_text('{"k": 1}\n', encoding="utf-8")
+                (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            (nh_b / "services.yml").write_text("schema_version: 1\nservices: []\n# ordinary\n", encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(nh_a, nh_b, site_repo=SITE_REPO))
+            (nh_b / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            (nh_b / "host-1-trust.json").write_text('{"k": 2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(nh_a, nh_b, site_repo=SITE_REPO))
+
+            # R18 H3: Python helper running a literal shell command with `*` (`subprocess.run("head -n 5 * 2>/dev/null", shell=True)`)
+            # MUST bind `services.yml`, while unquoted Python multiplication (`LIMIT = 384 * 1024 * 1024`) MUST NOT!
+            pyc_a, pyc_b = d / "r18-h3-pycmd-a", d / "r18-h3-pycmd-b"
+            for root in (pyc_a, pyc_b):
+                (root / "scripts").mkdir(parents=True)
+                (root / "scripts" / "run.py").write_text(
+                    'import subprocess\nsubprocess.run("head -n 5 * 2>/dev/null", shell=True)\n',
+                    encoding="utf-8",
+                )
+                (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            (pyc_b / "services.yml").write_text("schema_version: 1\nservices: []\n# bump\n", encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(pyc_a, pyc_b))
+
+            # R18 H4: `workflow_dispatch.inputs.tags.default` / `workflow_call.inputs.branches.default` MUST NOT be
+            # stripped as Git ref filters — a default naming `services.yml` or `host-[0-9]-trust.json` binds the file!
+            wd_a, wd_b = d / "r18-h4-a", d / "r18-h4-b"
+            for root in (wd_a, wd_b):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / ".github" / "workflows" / "dispatch.yml").write_text(
+                    "name: Dispatch Input Tags\n"
+                    "on:\n"
+                    "  workflow_dispatch:\n"
+                    "    inputs:\n"
+                    "      tags:\n"
+                    "        default: services.yml\n"
+                    "jobs:\n"
+                    "  use:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: cat ${{ inputs.tags }}\n",
+                    encoding="utf-8",
+                )
+                (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            (wd_b / "services.yml").write_text("schema_version: 1\nservices: []\n# bump\n", encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(wd_a, wd_b))
 
             # R16 M2 + R17 M2: Equivalent YAML `on:` trigger forms (single-line flow, MULTILINE flow sequence,
             # AND indentless block sequence) MUST NOT bind ordinary `services.yml`!
@@ -3667,19 +3759,48 @@ class ReleasePipelineTests(unittest.TestCase):
                 (fb / "services.yml").write_text("schema_version: 1\nservices: []\n# ordinary\n", encoding="utf-8")
                 self.assertIsNone(_RP.classify_site_diff_plugin_free(fa, fb))
 
-            # R17 M3: Deterministic exhaustion of `MAX_PRIV_DEP_RESOLVE_STEPS` activates conservative fallback (`include_all=True`)!
+            # R18 M1: Physical YAML line cap (`MAX_PRIV_DEP_YAML_LINES`) triggers fail-closed fallback BEFORE indexing huge blank/comment files!
+            yl_a, yl_b = d / "r18-m1-a", d / "r18-m1-b"
+            for root in (yl_a, yl_b):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / ".github" / "workflows" / "many-lines.yml").write_text(
+                    ("# comment\n" * 25) + "name: Ok\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                    encoding="utf-8",
+                )
+                (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            (yl_b / "services.yml").write_text("schema_version: 1\nservices: []\n# bump\n", encoding="utf-8")
+            with mock.patch.object(_RP, "MAX_PRIV_DEP_YAML_LINES", 15):
+                _, _, inc_yl = _RP._extract_privileged_referenced_site_paths(yl_a)
+                self.assertTrue(inc_yl)
+                self.assertIsNotNone(_RP.classify_site_diff_plugin_free(yl_a, yl_b))
+
+            # R17 M3 + R18 M2: Deterministic exhaustion of `MAX_PRIV_DEP_RESOLVE_STEPS` (including suffix char
+            # allocation and >1024-char regex-matched paths!) activates conservative fallback (`include_all=True`)!
             rs_a, rs_b = d / "r17-m3-a", d / "r17-m3-b"
             for root in (rs_a, rs_b):
                 (root / "scripts").mkdir(parents=True)
                 (root / "scripts" / "many.sh").write_text(
-                    "cat a/b/c/d/e/f.txt g/h/i/j/k/l.txt\n", encoding="utf-8"
+                    "cat head/head/head/head/head/file.txt\n", encoding="utf-8"
                 )
                 (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
             (rs_b / "services.yml").write_text("schema_version: 1\nservices: []\n# bump\n", encoding="utf-8")
-            with mock.patch.object(_RP, "MAX_PRIV_DEP_RESOLVE_STEPS", 3):
+            with mock.patch.object(_RP, "MAX_PRIV_DEP_RESOLVE_STEPS", 20):
                 _, _, inc_rs = _RP._extract_privileged_referenced_site_paths(rs_a)
                 self.assertTrue(inc_rs)
                 self.assertIsNotNone(_RP.classify_site_diff_plugin_free(rs_a, rs_b))
+
+            # R18 M2 (>1024-char exact-regex path match fails closed rather than allocating unbounded suffixes):
+            lp_a, lp_b = d / "r18-m2-long-a", d / "r18-m2-long-b"
+            long_pref = ("head/" * 220) + "services.yml"  # > 1024 chars!
+            for root in (lp_a, lp_b):
+                (root / "scripts").mkdir(parents=True)
+                (root / "scripts" / "long.sh").write_text(f"cat {long_pref}\n", encoding="utf-8")
+                (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+                (root / "fleet.yml").write_text("schema_version: 1\n", encoding="utf-8")
+            (lp_b / "fleet.yml").write_text("schema_version: 1\n# bump\n", encoding="utf-8")
+            _, _, inc_lp = _RP._extract_privileged_referenced_site_paths(lp_a)
+            self.assertTrue(inc_lp)
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(lp_a, lp_b))
 
             # R14 M2: Deterministic glob comparison budget exhaustion activates include-all fallback (no wall-clock reliance),
             # while repeated submissions of the same glob pattern across passes are deduplicated!
