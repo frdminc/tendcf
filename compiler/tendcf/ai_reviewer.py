@@ -13,12 +13,15 @@ Hardened, provider-neutral OpenAI-compatible `/v1/chat/completions` HTTPS client
 
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import math
 import os
+import signal
 import stat
-import threading
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -424,9 +427,8 @@ def _read_bounded_response_with_deadline(
     max_response_bytes: int,
     deadline: float,
     timeout: float,
-    cancel_event: threading.Event | None = None,
 ) -> bytes:
-    """Read HTTP response body using single-read chunks (`read1` when available) enforcing an overall deadline (`R2 M3`)."""
+    """Read HTTP response body using single-read chunks (`read1` when available) enforcing an overall deadline (`R2/R3 M3`)."""
     chunks: list[bytes] = []
     total = 0
     limit = max_response_bytes + 1
@@ -435,10 +437,6 @@ def _read_bounded_response_with_deadline(
         read_fn = resp.read
 
     while total < limit:
-        if cancel_event is not None and cancel_event.is_set():
-            raise AIReviewerError(
-                f"REFUSED: AI reviewer HTTPS response exceeded total deadline ({timeout:.2f}s)"
-            )
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
             raise AIReviewerError(
@@ -447,7 +445,7 @@ def _read_bounded_response_with_deadline(
         _set_response_socket_timeout(resp, remaining)
         to_read = min(_AI_READ_CHUNK_BYTES, limit - total)
         chunk = read_fn(to_read)
-        if time.monotonic() > deadline or (cancel_event is not None and cancel_event.is_set()):
+        if time.monotonic() > deadline:
             raise AIReviewerError(
                 f"REFUSED: AI reviewer HTTPS response exceeded total deadline ({timeout:.2f}s)"
             )
@@ -462,7 +460,7 @@ def _read_bounded_response_with_deadline(
     return b"".join(chunks)
 
 
-def _post_https_ai_request(
+def _perform_https_request_in_process(
     endpoint_url: str,
     payload: bytes,
     *,
@@ -470,12 +468,7 @@ def _post_https_ai_request(
     timeout: float,
     max_response_bytes: int,
 ) -> bytes:
-    """Execute HTTPS POST under an independently enforced overall monotonic deadline (`R2 M3`).
-
-    Guards connect, TLS, response header parsing (`opener.open`), chunked body reading,
-    EOF, and cleanup via a cancellable worker thread + socket teardown so slow-drip
-    servers cannot hold Job B' past `timeout`.
-    """
+    """Execute the HTTPS POST directly inside the isolated terminable worker process."""
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -486,63 +479,177 @@ def _post_https_ai_request(
     req = urllib.request.Request(endpoint_url, data=payload, headers=headers, method="POST")
     opener = urllib.request.build_opener(_NoRedirectHandler())
     deadline = time.monotonic() + timeout
-    cancel_event = threading.Event()
-    state: dict[str, Any] = {"resp": None, "result": None, "error": None}
+    resp = None
+    try:
+        rem_open = deadline - time.monotonic()
+        if rem_open <= 0.0:
+            raise AIReviewerError(
+                f"REFUSED: AI reviewer HTTPS request exceeded total deadline ({timeout:.2f}s)"
+            )
+        resp = opener.open(req, timeout=rem_open)
+        if time.monotonic() > deadline:
+            raise AIReviewerError(
+                f"REFUSED: AI reviewer HTTPS request exceeded total deadline ({timeout:.2f}s)"
+            )
+        status_code = getattr(resp, "status", None)
+        if status_code != 200:
+            raise AIReviewerError(
+                f"REFUSED: AI reviewer endpoint returned HTTP {status_code} (expected 200)"
+            )
+        return _read_bounded_response_with_deadline(
+            resp,
+            max_response_bytes=max_response_bytes,
+            deadline=deadline,
+            timeout=timeout,
+        )
+    except AIReviewerError:
+        raise
+    except urllib.error.HTTPError as exc:
+        raise AIReviewerError(f"REFUSED: AI reviewer endpoint returned HTTP {exc.code}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise AIReviewerError(f"REFUSED: AI reviewer HTTPS request failed: {exc}") from exc
+    finally:
+        _close_response_best_effort(resp)
 
-    def _run_io() -> None:
-        resp = None
+
+def _https_worker_main() -> int:
+    """Isolated worker entrypoint: reads request JSON from stdin, writes raw HTTP response bytes to stdout."""
+    try:
+        raw_in = sys.stdin.buffer.read(MAX_AI_REQUEST_BYTES * 2 + 65536)
+        cfg = json.loads(raw_in.decode("utf-8"))
+        endpoint_url = validate_ai_endpoint_url(cfg["endpoint_url"])
+        payload = base64.b64decode(cfg["payload_b64"].encode("ascii"), validate=True)
+        bearer_token = cfg.get("bearer_token")
+        timeout = validate_ai_timeout(cfg["timeout"])
+        max_response_bytes = int(cfg["max_response_bytes"])
+        out_bytes = _perform_https_request_in_process(
+            endpoint_url,
+            payload,
+            bearer_token=bearer_token,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+        )
+        sys.stdout.buffer.write(out_bytes)
+        sys.stdout.buffer.flush()
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"{exc}\n")
+        sys.stderr.flush()
+        return 1
+
+
+def _https_worker_command() -> list[str]:
+    return [
+        sys.executable,
+        "-c",
+        "import sys; from tendcf.ai_reviewer import _https_worker_main; sys.exit(_https_worker_main())",
+    ]
+
+
+def _kill_worker_process_group(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
         try:
-            rem_open = deadline - time.monotonic()
-            if rem_open <= 0.0 or cancel_event.is_set():
-                raise AIReviewerError(
-                    f"REFUSED: AI reviewer HTTPS request exceeded total deadline ({timeout:.2f}s)"
-                )
-            resp = opener.open(req, timeout=rem_open)
-            state["resp"] = resp
-            if time.monotonic() > deadline or cancel_event.is_set():
-                raise AIReviewerError(
-                    f"REFUSED: AI reviewer HTTPS request exceeded total deadline ({timeout:.2f}s)"
-                )
-            status_code = getattr(resp, "status", None)
-            if status_code != 200:
-                raise AIReviewerError(
-                    f"REFUSED: AI reviewer endpoint returned HTTP {status_code} (expected 200)"
-                )
-            state["result"] = _read_bounded_response_with_deadline(
-                resp,
-                max_response_bytes=max_response_bytes,
-                deadline=deadline,
-                timeout=timeout,
-                cancel_event=cancel_event,
-            )
-        except AIReviewerError as exc:
-            state["error"] = exc
-        except urllib.error.HTTPError as exc:
-            state["error"] = AIReviewerError(
-                f"REFUSED: AI reviewer endpoint returned HTTP {exc.code}"
-            )
-        except Exception as exc:  # noqa: BLE001
-            state["error"] = AIReviewerError(f"REFUSED: AI reviewer HTTPS request failed: {exc}")
-        finally:
-            _close_response_best_effort(resp)
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
 
-    worker = threading.Thread(target=_run_io, name="tendcf-ai-https", daemon=True)
-    worker.start()
-    wait_s = max(0.0, deadline - time.monotonic())
-    worker.join(timeout=wait_s)
-    if worker.is_alive():
-        cancel_event.set()
-        _close_response_best_effort(state["resp"])
-        worker.join(timeout=0.05)
+
+def _post_https_ai_request(
+    endpoint_url: str,
+    payload: bytes,
+    *,
+    bearer_token: str | None,
+    timeout: float,
+    max_response_bytes: int,
+) -> bytes:
+    """Execute HTTPS POST inside a terminable worker process enforcing an overall deadline (`R3 M3`).
+
+    Isolates DNS, connect, TLS, header parsing, body reads, and close cleanup in a dedicated
+    process group (`start_new_session=True`), passing bearer tokens strictly over stdin (never
+    argv/env). On timeout or failure, kills the entire worker process group via `SIGKILL` and
+    reaps it before returning so no threads, sockets, or credentials survive the caller.
+    """
+    worker_input = json.dumps(
+        {
+            "endpoint_url": endpoint_url,
+            "payload_b64": base64.b64encode(payload).decode("ascii"),
+            "bearer_token": bearer_token,
+            "timeout": timeout,
+            "max_response_bytes": max_response_bytes,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    # Minimal sanitized environment for the worker process (never leaks ambient secrets).
+    worker_env: dict[str, str] = {}
+    for k in (
+        "PATH",
+        "PYTHONPATH",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "SYSTEMROOT",
+    ):
+        v = os.environ.get(k)
+        if v is not None:
+            worker_env[k] = v
+    pkg_parent = str(Path(__file__).resolve().parent.parent)
+    existing_pp = worker_env.get("PYTHONPATH", "")
+    worker_env["PYTHONPATH"] = (
+        f"{pkg_parent}{os.pathsep}{existing_pp}" if existing_pp else pkg_parent
+    )
+
+    proc = subprocess.Popen(
+        _https_worker_command(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=worker_env,
+        start_new_session=True,
+    )
+    try:
+        stdout_b, stderr_b = proc.communicate(input=worker_input, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _kill_worker_process_group(proc)
         raise AIReviewerError(
             f"REFUSED: AI reviewer HTTPS request exceeded total deadline ({timeout:.2f}s)"
+        ) from exc
+    except BaseException:
+        _kill_worker_process_group(proc)
+        raise
+    finally:
+        if proc.poll() is None:
+            _kill_worker_process_group(proc)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    if proc.returncode != 0:
+        err_msg = stderr_b.decode("utf-8", errors="replace").strip()
+        if err_msg.startswith("REFUSED:"):
+            raise AIReviewerError(err_msg)
+        raise AIReviewerError(
+            f"REFUSED: AI reviewer HTTPS worker failed (exit {proc.returncode}): {err_msg[:300]}"
         )
-    if state["error"] is not None:
-        raise state["error"]
-    result = state["result"]
-    if not isinstance(result, bytes):
-        raise AIReviewerError("REFUSED: AI reviewer HTTPS request produced no response bytes")
-    return result
+    if len(stdout_b) > max_response_bytes:
+        raise AIReviewerError(
+            f"REFUSED: AI reviewer response exceeded maximum {max_response_bytes} bytes"
+        )
+    return stdout_b
 
 
 def make_https_ai_reviewer(

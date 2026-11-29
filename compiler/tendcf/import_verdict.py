@@ -1876,6 +1876,18 @@ def _evaluate_verdict_against_live_scan(
                 "ceremony verifier (CeremonyOverrideVerifier); legacy 2-argument callbacks are "
                 "rejected in strict mode"
             )
+        verify_with_status = getattr(ceremony_verifier, "verify_override", None)
+        if callable(verify_with_status):
+            ok = (
+                verify_with_status(
+                    verdict.ceremony_override,
+                    live_scan.tree,
+                    static_scan_status=static_status,
+                    ai_status=ai_status,
+                )
+                is True
+            )
+            return verdict.ceremony_override.reason if ok else None
         if ceremony_verifier(verdict.ceremony_override, live_scan.tree) is True:
             return verdict.ceremony_override.reason
         return None
@@ -1921,18 +1933,15 @@ def _evaluate_verdict_against_live_scan(
                 warnings=tuple(warnings),
             )
 
-        # R2 H2: Collect EVERY distinct (static, ai) status pair that MUST be authorized so a
-        # live negative (e.g. ai='unavailable') can NEVER suppress a distinct recorded veto
-        # (e.g. recorded ai='reject' or recorded static='fail').
+        # R2 H2 + R3 H2: Collect the EXACT actual live pair (when negative/non-accept) AND the
+        # EXACT actual recorded pair (when it contains a static failure or AI rejection veto).
+        # Never mix live static with recorded AI (or vice versa): if the two pairs are distinct,
+        # a single-admission-per-tree marker cannot authorize both and fails closed.
         required_pairs: set[tuple[str, str]] = set()
         if live_static_status != "pass" or live_ai.status != "accept":
             required_pairs.add((live_static_status, live_ai.status))
-        if recorded_static_fail:
-            required_pairs.add(("fail", live_ai.status))
-            if recorded_ai_reject:
-                required_pairs.add(("fail", "reject"))
-        if recorded_ai_reject:
-            required_pairs.add((live_static_status, "reject"))
+        if recorded_static_fail or recorded_ai_reject:
+            required_pairs.add((verdict.static_scan_status, verdict.ai_review.status))
 
         ordered_pairs = sorted(required_pairs)
         signed_reason: str | None = None

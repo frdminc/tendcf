@@ -741,7 +741,7 @@ def test_h6_authenticated_recipe_ceremony_override_and_status_binding(
         expected_head_commit=head_commit,
         schemas=SCHEMAS,
     )
-    with pytest.raises(ImportVerdictError, match="failed D-b static scan"):
+    with pytest.raises(ImportVerdictError, match="static=fail, ai=unavailable"):
         verify_recipe_verdict(
             bad_rec,
             load_import_verdicts(spoof_verdicts, schemas=SCHEMAS),
@@ -1866,25 +1866,39 @@ def test_round1_regressions_h1_h2_m1_m2_m3(
     with pytest.raises(AIReviewerError, match="scanned_files path metadata exceeds"):
         build_untrusted_recipe_review_payload(meta_heavy_scan, model="gpt-6.2-astra")
 
-    # R2 M3: Independently enforced overall deadline aborts BOTH blocking opener.open AND late EOF!
-    import urllib.request as _urlreq
+    # R2 M3 + R3 M3: Real terminable worker subprocess is SIGKILL'd and reaped on deadline expiry
+    # (zero surviving threads, sockets, or credentials), plus late-EOF deadline check!
+    import tendcf.ai_reviewer as ai_mod
 
-    class _BlockingOpener:
-        def open(self, req: Any, timeout: float = 0) -> Any:
-            time.sleep(1.5)
-            raise AssertionError("should have been aborted by deadline")
-
-    monkeypatch.setattr(_urlreq, "build_opener", lambda *a, **kw: _BlockingOpener())
+    pid_file = tmp_path / "worker.pid"
+    monkeypatch.setattr(
+        ai_mod,
+        "_https_worker_command",
+        lambda: [
+            sys.executable,
+            "-c",
+            (
+                "import os, sys, time; "
+                f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
+                "sys.stdin.read(); "
+                "time.sleep(30)"
+            ),
+        ],
+    )
     t_open = time.monotonic()
     with pytest.raises(AIReviewerError, match="exceeded total deadline"):
         _post_https_ai_request(
             "https://ai.example.com/v1/chat/completions",
             b"{}",
-            bearer_token=None,
-            timeout=0.12,
+            bearer_token="sk-ephemeral",
+            timeout=0.25,
             max_response_bytes=4096,
         )
-    assert time.monotonic() - t_open < 0.7
+    assert time.monotonic() - t_open < 1.5
+    assert pid_file.exists()
+    killed_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(killed_pid, 0)
 
     class _LateEofResp:
         def read1(self, _n: int) -> bytes:
@@ -1897,4 +1911,126 @@ def test_round1_regressions_h1_h2_m1_m2_m3(
             max_response_bytes=4096,
             deadline=time.monotonic() + 0.03,
             timeout=0.03,
+        )
+
+    # R3 H2: Mixed-static strict override cases!
+    # (a) Recorded (pass, reject) + live (fail, reject) + marker for ONLY (fail, reject) -> REFUSED!
+    # (b) Recorded (fail, reject) + live (pass, accept) + marker for (fail, reject) -> ACCEPTED!
+    bad_rec_r3 = tmp_path / "r3-bad-rec"
+    bad_rec_r3.mkdir()
+    (bad_rec_r3 / "recipe.nix").write_text('builtins.exec ["id"]\n', encoding="utf-8")
+    bad_scan_r3 = scan_recipe_tree_dir(bad_rec_r3)
+    cm_fail_rej_r3 = verify_ceremony_marker_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "gate5-ceremony-marker",
+                "marker_id": "ceremony-r3-fail-rej",
+                "site_repo": site_repo,
+                "head_commit": head_commit,
+                "issued_at": _now_utc_str(-30),
+                "expires_at": _now_utc_str(3600),
+                "admits": {
+                    "recipe_overrides": [
+                        {
+                            "tree": bad_scan_r3.tree,
+                            "static_scan_status": "fail",
+                            "ai_status": "reject",
+                            "reason": "Signed R3 fail+reject reason.",
+                        },
+                        {
+                            "tree": scan.tree,
+                            "static_scan_status": "fail",
+                            "ai_status": "reject",
+                            "reason": "Signed R3 recorded fail+reject reason.",
+                        },
+                    ]
+                },
+                "signer": CEREMONY_PUB,
+                "sig_alg": "ed25519",
+            },
+            CEREMONY_SEED,
+        ),
+        trust_root=base_tr,
+        expected_site_repo=site_repo,
+        expected_head_commit=head_commit,
+        schemas=SCHEMAS,
+    )
+    from tendcf.import_verdict import RecipeVerdict
+
+    # (a) Recorded (pass, reject) vs live (fail, reject) -> marker for (fail, reject) MUST NOT clear recorded (pass, reject)!
+    st_rec_pass_rej_on_bad = ImportVerdictStore(
+        verdicts={
+            bad_scan_r3.tree: RecipeVerdict(
+                tree=bad_scan_r3.tree,
+                frontend="nix",
+                recorded_at=_now_utc_str(-10),
+                static_scan_status="pass",
+                scanner_version=1,
+                static_scan_findings=(),
+                ai_review=AIReviewRecord("reject", "local", "Recorded reject.", None, False),
+                ceremony_override=CeremonyOverrideRecord(
+                    marker_id="ceremony-r3-fail-rej",
+                    bound_tree=bad_scan_r3.tree,
+                    reason="Signed R3 fail+reject reason.",
+                ),
+            )
+        }
+    )
+    with pytest.raises(ImportVerdictError, match="distinct live status"):
+        verify_recipe_verdict(
+            bad_rec_r3,
+            st_rec_pass_rej_on_bad,
+            strict_release=True,
+            live_ai_reviewer=lambda _s: AIReviewRecord("reject", "live", "Live reject.", None, False),
+            ceremony_verifier=CeremonyOverrideVerifier(cm_fail_rej_r3),
+        )
+
+    # (b) Recorded (fail, reject) vs live (pass, accept) -> marker for (fail, reject) ACCEPTS cleanly!
+    st_rec_fail_rej_on_good = ImportVerdictStore(
+        verdicts={
+            scan.tree: RecipeVerdict(
+                tree=scan.tree,
+                frontend="nix",
+                recorded_at=_now_utc_str(-10),
+                static_scan_status="fail",
+                scanner_version=1,
+                static_scan_findings=(),
+                ai_review=AIReviewRecord("reject", "local", "Recorded reject.", None, False),
+                ceremony_override=CeremonyOverrideRecord(
+                    marker_id="ceremony-r3-fail-rej",
+                    bound_tree=scan.tree,
+                    reason="Signed R3 recorded fail+reject reason.",
+                ),
+            )
+        }
+    )
+    res_rec_fail_rej = verify_recipe_verdict(
+        rec_dir,
+        st_rec_fail_rej_on_good,
+        strict_release=True,
+        live_ai_reviewer=lambda _s: AIReviewRecord("accept", "live", "Live accept.", None, False),
+        ceremony_verifier=CeremonyOverrideVerifier(cm_fail_rej_r3),
+    )
+    assert res_rec_fail_rej.accepted is True
+    assert res_rec_fail_rej.overridden is True
+    assert res_rec_fail_rej.effective_ai_review.status == "accept"
+    assert "Signed R3 recorded fail+reject reason." in res_rec_fail_rej.warnings[0]
+
+    # R3 M1: Advisory verifier implementing BOTH verify_override (False) and __call__ (True) MUST REFUSE!
+    class _DualMethodAdvisoryVerifier:
+        def verify_override(
+            self, override: CeremonyOverrideRecord, tree: str, *, static_scan_status: str, ai_status: str
+        ) -> bool:
+            return False
+
+        def __call__(self, override: CeremonyOverrideRecord, tree: str) -> bool:
+            return True
+
+    with pytest.raises(ImportVerdictError, match="unauthenticated ceremony_override"):
+        verify_recipe_verdict(
+            rec_dir,
+            st_rec_rej,
+            strict_release=False,
+            ceremony_verifier=_DualMethodAdvisoryVerifier(),
         )
