@@ -4982,6 +4982,109 @@ class ReleasePipelineTests(unittest.TestCase):
             )
             self.assertTrue(inc_missing, "R23 M2: genuinely omitted required checkout input must still fail closed")
 
+    def test_r24_h1_h2_m1_regressions(self) -> None:
+        """Direct regression suite for ALL Round 24 findings: H1, H2, M1."""
+
+        class _NoEncodeStr(str):
+            def encode(self, *args: object, **kwargs: object) -> bytes:
+                raise AssertionError("must not call .encode() during bounded input interpolation")
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # R24 H1: Mixed callable families (`subprocess.run if cond else pty.spawn`) with named vector
+            # must evaluate BOTH families instead of letting `subprocess` shadow `pty.spawn`!
+            h1a, h1b = d / "r24-h1-a", d / "r24-h1-b"
+            h1_py = (
+                "import pty\n"
+                "import subprocess\n"
+                "cond = False\n"
+                'cmd = ["sh", "-c", "cat *"]\n'
+                "fn = subprocess.run if cond else pty.spawn\n"
+                "fn(cmd)\n"
+            )
+            for root, tv in ((h1a, '{"v": 1}\n'), (h1b, '{"v": 2}\n')):
+                (root / "scripts").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                (root / "scripts" / "mixed.py").write_text(h1_py, encoding="utf-8")
+            _ex, _dr, inc_h1 = _RP._extract_privileged_referenced_site_paths(h1a)
+            self.assertTrue(inc_h1, "R24 H1: mixed subprocess/pty callable with variable vector must fail closed")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(h1a, h1b))
+
+            # R24 H2: `env` launcher with intervening assignments, flags, `-S`, or computed executable
+            # must bind shell operands (or fail closed), while direct & `env` non-shell controls stay clean!
+            for env_case, env_py in (
+                ("pty_env_assign", 'import pty\npty.spawn(["env", "FOO=bar", "sh", "-c", "cat *"])\n'),
+                ("pty_env_flags", 'import pty\npty.spawn(["env", "-i", "-u", "HOME", "bash", "-c", "cat *"])\n'),
+                ("pty_env_split", 'import pty\npty.spawn(["env", "-S", "sh -c \'cat *\'"])\n'),
+                ("pty_env_computed", 'import pty\nprog = "sh"\npty.spawn(["env", prog, "-c", "cat *"])\n'),
+                ("subproc_env_assign", 'import subprocess\nsubprocess.run(["env", "FOO=bar", "sh", "-c", "cat *"])\n'),
+            ):
+                sa, sb = d / f"r24-h2-{env_case}-a", d / f"r24-h2-{env_case}-b"
+                for root, tv in ((sa, '{"v": 1}\n'), (sb, '{"v": 2}\n')):
+                    (root / "scripts").mkdir(parents=True)
+                    (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                    (root / "scripts" / "env_run.py").write_text(env_py, encoding="utf-8")
+                self.assertIsNotNone(
+                    _RP.classify_site_diff_plugin_free(sa, sb),
+                    f"R24 H2 ({env_case}): env launcher must resolve shell or fail closed",
+                )
+
+            h2_na, h2_nb = d / "r24-h2-neg-a", d / "r24-h2-neg-b"
+            for root, tv in ((h2_na, '{"v": 1}\n'), (h2_nb, '{"v": 2}\n')):
+                (root / "scripts").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                (root / "scripts" / "env_echo.py").write_text(
+                    'import pty\npty.spawn(["/bin/echo", "ok"])\npty.spawn(["env", "FOO=1", "/bin/echo", "ok"])\n',
+                    encoding="utf-8",
+                )
+            self.assertIsNone(
+                _RP.classify_site_diff_plugin_free(h2_na, h2_nb),
+                "R24 H2 negative control: direct and env-wrapped non-shell literals must not trigger hold",
+            )
+
+            # R24 M1: Lazy zero-encode UTF-8 byte counting — unused inputs are never encoded/measured,
+            # referenced sizes are cached lazily, and oversized literals reject before copying!
+            unused_huge = _NoEncodeStr("é" * 50000)
+            used_val = _NoEncodeStr("é€😀")  # 2 + 3 + 4 = 9 UTF-8 bytes
+            idx_pair: tuple[dict[str, str], dict[str, int]] = (
+                {"used": used_val, "unused": unused_huge},
+                {},
+            )
+            out_m1, bytes_m1, ex_m1 = _RP._interpolate_workflow_inputs_bounded(
+                _NoEncodeStr("${{ inputs.used }}"),
+                None,
+                budget_left=9,
+                single_cap=9,
+                inputs_index=idx_pair,
+            )
+            self.assertFalse(ex_m1)
+            self.assertEqual(out_m1, "é€😀")
+            self.assertEqual(bytes_m1, 9)
+            self.assertEqual(idx_pair[1], {"used": 9})
+            self.assertNotIn("unused", idx_pair[1])
+
+            out_over, _b_over, ex_over = _RP._interpolate_workflow_inputs_bounded(
+                _NoEncodeStr("A" * 5000 + "${{ inputs.used }}"),
+                None,
+                budget_left=16,
+                single_cap=16,
+                inputs_index=idx_pair,
+            )
+            self.assertTrue(ex_over)
+            self.assertEqual(out_over, "")
+
+            out_tight, b_tight, ex_tight = _RP._interpolate_workflow_inputs_bounded(
+                _NoEncodeStr("${{ inputs.used }}"),
+                None,
+                budget_left=8,
+                single_cap=8,
+                inputs_index=({"used": used_val, "unused": unused_huge}, {}),
+            )
+            self.assertTrue(ex_tight)
+            self.assertEqual(out_tight, "")
+            self.assertEqual(b_tight, 9)
+
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")
         rel_text = (REPO / "deploy" / "ci" / "site-private-release.yml").read_text(encoding="utf-8")

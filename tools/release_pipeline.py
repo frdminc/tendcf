@@ -1273,57 +1273,95 @@ _PY_QUALIFIED_EXEC_FUNCS: frozenset[tuple[str, str]] = (
 )
 
 
+def _utf8_span_bytes_bounded(s: str, start: int, end: int, limit: int) -> tuple[int, bool]:
+    """Count exact UTF-8 byte length of `s[start:end]` without slicing or encoding past `limit` (R24 M1)."""
+    n_chars = end - start
+    if n_chars <= 0:
+        return 0, False
+    if n_chars > limit:
+        return n_chars, True
+    if s.isascii():
+        return n_chars, False
+    total = 0
+    for idx in range(start, end):
+        cp = ord(s[idx])
+        if cp < 0x80:
+            total += 1
+        elif cp < 0x800:
+            total += 2
+        elif cp < 0x10000:
+            total += 3
+        else:
+            total += 4
+        if total > limit:
+            return total, True
+    return total, False
+
+
 def _interpolate_workflow_inputs_bounded(
     s: str,
     inputs_map: Mapping[str, str] | None,
     *,
     budget_left: int = MAX_PRIV_DEP_INPUT_EXPANSION_BYTES,
     single_cap: int = MAX_PRIV_DEP_SINGLE_EXPANSION_BYTES,
+    inputs_index: tuple[dict[str, str], dict[str, int]] | None = None,
 ) -> tuple[str, int, bool]:
-    """Expand inline `${{ inputs.<name> }}` references charging UTF-8 byte lengths BEFORE allocating (R22 H1/M1, R23 M1).
+    """Expand inline `${{ inputs.<name> }}` references lazily charging UTF-8 bytes BEFORE slicing or allocating (R22-R24 M1).
 
     Returns `(expanded_str, expanded_utf8_bytes_charged, exhausted)`.
     """
-    if "${{" not in s or not inputs_map:
+    if "${{" not in s or (not inputs_map and inputs_index is None):
         return s, 0, False
-    lower_map: dict[str, tuple[str, int]] = {
-        k.lower(): (v, len(v.encode("utf-8"))) for k, v in inputs_map.items()
-    }
     cap = min(budget_left, single_cap)
     if cap < 0:
         return "", 0, True
+    if inputs_index is not None:
+        lower_vals, size_cache = inputs_index
+    else:
+        assert inputs_map is not None
+        lower_vals = {k.lower(): v for k, v in inputs_map.items()}
+        size_cache = {}
     pieces: list[str] = []
     out_bytes = 0
     last_end = 0
     matched_any = False
     for m in _WF_INPUT_INLINE_RE.finditer(s):
-        lit = s[last_end : m.start()]
-        lit_b = len(lit.encode("utf-8")) if lit else 0
-        if out_bytes + lit_b > cap:
+        lit_b, lit_ex = _utf8_span_bytes_bounded(s, last_end, m.start(), cap - out_bytes)
+        if lit_ex:
             return "", out_bytes + lit_b, True
-        if lit:
-            pieces.append(lit)
+        if m.start() > last_end:
+            pieces.append(s[last_end : m.start()])
             out_bytes += lit_b
-        entry = lower_map.get(m.group(1).lower())
-        if entry is not None:
-            repl, repl_b = entry
+        key_low = m.group(1).lower()
+        val = lower_vals.get(key_low)
+        if val is not None:
             matched_any = True
+            cached_b = size_cache.get(key_low)
+            if cached_b is not None:
+                repl_b = cached_b
+                if repl_b > cap - out_bytes:
+                    return "", out_bytes + repl_b, True
+            else:
+                repl_b, repl_ex = _utf8_span_bytes_bounded(val, 0, len(val), cap - out_bytes)
+                if repl_ex:
+                    return "", out_bytes + repl_b, True
+                size_cache[key_low] = repl_b
+            pieces.append(val)
+            out_bytes += repl_b
         else:
-            repl = m.group(0)
-            repl_b = len(repl.encode("utf-8"))
-        if out_bytes + repl_b > cap:
-            return "", out_bytes + repl_b, True
-        pieces.append(repl)
-        out_bytes += repl_b
+            m_b, m_ex = _utf8_span_bytes_bounded(s, m.start(), m.end(), cap - out_bytes)
+            if m_ex:
+                return "", out_bytes + m_b, True
+            pieces.append(s[m.start() : m.end()])
+            out_bytes += m_b
         last_end = m.end()
     if not matched_any:
         return s, 0, False
-    tail = s[last_end:]
-    tail_b = len(tail.encode("utf-8")) if tail else 0
-    if out_bytes + tail_b > cap:
+    tail_b, tail_ex = _utf8_span_bytes_bounded(s, last_end, len(s), cap - out_bytes)
+    if tail_ex:
         return "", out_bytes + tail_b, True
-    if tail:
-        pieces.append(tail)
+    if last_end < len(s):
+        pieces.append(s[last_end:])
         out_bytes += tail_b
     return "".join(pieces), out_bytes, False
 _PY_SHELL_MODULES: frozenset[str] = frozenset(
@@ -2018,8 +2056,9 @@ def _extract_step_checkout(
     site_repo_slug: str | None = None,
     inputs_map: Mapping[str, str] | None = None,
     expansion_budget_left: int = MAX_PRIV_DEP_INPUT_EXPANSION_BYTES,
+    inputs_index: tuple[dict[str, str], dict[str, int]] | None = None,
 ) -> tuple[str | None, bool, int, bool]:
-    """Return `(norm_checkout_path, is_confirmed_foreign, expansion_bytes, unresolved_or_exhausted)` for an `actions/checkout` step (R17-R22 H1/M1)."""
+    """Return `(norm_checkout_path, is_confirmed_foreign, expansion_bytes, unresolved_or_exhausted)` for an `actions/checkout` step (R17-R24)."""
     if not isinstance(step, dict):
         return None, False, 0, False
     uses = step.get("uses")
@@ -2037,7 +2076,10 @@ def _extract_step_checkout(
     raw_repo: str | None = None
     if isinstance(raw_repo_val, str):
         exp_repo, b_repo, ex_repo = _interpolate_workflow_inputs_bounded(
-            raw_repo_val.strip(), inputs_map, budget_left=expansion_budget_left
+            raw_repo_val.strip(),
+            inputs_map,
+            budget_left=expansion_budget_left,
+            inputs_index=inputs_index,
         )
         used_bytes += b_repo
         if ex_repo:
@@ -2058,6 +2100,7 @@ def _extract_step_checkout(
         raw_path_val.strip(),
         inputs_map,
         budget_left=max(0, expansion_budget_left - used_bytes),
+        inputs_index=inputs_index,
     )
     used_bytes += b_path
     if ex_path:
@@ -3062,7 +3105,7 @@ def _extract_privileged_referenced_site_paths(
                 return "none"
 
             def _scan_argv_shell_invocation(elts: Sequence[ast.AST]) -> bool:
-                """Check whether argv list starts with a shell interpreter; if so tokenize literal elements or fail closed."""
+                """Check whether argv list launches a shell (handling `env` flags/assignments/computed programs); tokenize literal args or fail closed (R21 H5, R24 H2)."""
                 if not elts:
                     return False
                 e0 = elts[0]
@@ -3073,13 +3116,48 @@ def _extract_privileged_referenced_site_paths(
                     b0 = posixpath.basename(e0.value).lower()
                     if b0 in _SHELL_INTERPRETER_BASENAMES:
                         invokes_shell = True
-                    elif b0 == "env" and len(elts) >= 2:
-                        e1 = elts[1]
-                        if isinstance(e1, ast.Starred):
-                            return True
-                        if isinstance(e1, ast.Constant) and isinstance(e1.value, str):
-                            if posixpath.basename(e1.value).lower() in _SHELL_INTERPRETER_BASENAMES:
+                    elif b0 == "env":
+                        idx_e = 1
+                        after_ddash = False
+                        while idx_e < len(elts):
+                            cur_e = elts[idx_e]
+                            if not (isinstance(cur_e, ast.Constant) and isinstance(cur_e.value, str)):
+                                # Computed/non-literal argument before the launched executable is resolved -> fail closed!
+                                return True
+                            tok_s = cur_e.value
+                            if not after_ddash:
+                                if tok_s == "--":
+                                    after_ddash = True
+                                    idx_e += 1
+                                    continue
+                                if (
+                                    tok_s in ("-S", "--split-string")
+                                    or tok_s.startswith("--split-string=")
+                                    or (tok_s.startswith("-") and not tok_s.startswith("--") and "S" in tok_s[1:])
+                                ):
+                                    invokes_shell = True
+                                    break
+                                if tok_s in ("-u", "--unset", "-C", "--chdir", "-P"):
+                                    if idx_e + 1 < len(elts):
+                                        nxt_e = elts[idx_e + 1]
+                                        if not (isinstance(nxt_e, ast.Constant) and isinstance(nxt_e.value, str)):
+                                            return True
+                                    idx_e += 2
+                                    continue
+                                if tok_s.startswith("-"):
+                                    idx_e += 1
+                                    continue
+                                if "=" in tok_s and not tok_s.startswith("="):
+                                    idx_e += 1
+                                    continue
+                            prog_base = posixpath.basename(tok_s).lower()
+                            if prog_base == "env":
+                                after_ddash = False
+                                idx_e += 1
+                                continue
+                            if prog_base in _SHELL_INTERPRETER_BASENAMES:
                                 invokes_shell = True
+                            break
                 if not invokes_shell:
                     return False
                 if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in elts):
@@ -3313,10 +3391,12 @@ def _extract_privileged_referenced_site_paths(
                                     ):
                                         return True
                     targets_c, dyn_hazard_c = _resolve_call_targets(node.func)
-                    ck = _call_kind(node)
-                    if ck == "shell_hazard" or dyn_hazard_c:
+                    if dyn_hazard_c:
                         return True
-                    if ck == "always_shell":
+                    # R24 H1: Evaluate EVERY applicable shell/subprocess/exec/PTY family independently
+                    # so mixed callable sets (e.g. `subprocess.run if cond else pty.spawn`) never shadow
+                    # another applicable family!
+                    if targets_c & _PY_QUALIFIED_ALWAYS_SHELL:
                         has_starred_args = any(isinstance(a, ast.Starred) for a in node.args)
                         has_unpacked_kw = any(kw.arg is None for kw in node.keywords)
                         cmd_node: ast.AST | None = (
@@ -3342,7 +3422,7 @@ def _extract_privileged_referenced_site_paths(
                                 return True
                         else:
                             return True
-                    elif ck == "subprocess":
+                    if targets_c & _PY_QUALIFIED_SUBPROCESS:
                         explicit_shell_false = False
                         could_be_shell = False
                         has_dynamic_kw = False
@@ -3421,7 +3501,7 @@ def _extract_privileged_referenced_site_paths(
                             if isinstance(cmd_node, (ast.List, ast.Tuple)):
                                 if _scan_argv_shell_invocation(cmd_node.elts):
                                     return True
-                    elif ck == "exec":
+                    if targets_c & _PY_QUALIFIED_EXEC_FUNCS:
                         if _scan_exec_or_spawn_call(node, targets_c):
                             return True
             return False
@@ -3507,17 +3587,36 @@ def _extract_privileged_referenced_site_paths(
             return False
 
         input_expansion_bytes = 0
+        inputs_index_cache: dict[int, tuple[Mapping[str, str], dict[str, str], dict[str, int]]] = {}
+
+        def _get_inputs_index(
+            inputs_map: Mapping[str, str] | None,
+        ) -> tuple[dict[str, str], dict[str, int]] | None:
+            if not inputs_map:
+                return None
+            mid = id(inputs_map)
+            cached = inputs_index_cache.get(mid)
+            if cached is not None and cached[0] is inputs_map:
+                return cached[1], cached[2]
+            lower_vals = {k.lower(): v for k, v in inputs_map.items()}
+            size_cache: dict[str, int] = {}
+            if len(inputs_index_cache) < 512:
+                inputs_index_cache[mid] = (inputs_map, lower_vals, size_cache)
+            return lower_vals, size_cache
 
         def _expand_inputs_budgeted(
             raw: str, inputs_map: Mapping[str, str] | None
         ) -> tuple[str, bool]:
-            """Expand `${{ inputs.<k> }}` under the shared cumulative `MAX_PRIV_DEP_INPUT_EXPANSION_BYTES` budget (R22 H1, M1)."""
+            """Expand `${{ inputs.<k> }}` lazily under the shared cumulative `MAX_PRIV_DEP_INPUT_EXPANSION_BYTES` budget (R22-R24 M1)."""
             nonlocal input_expansion_bytes
             if "${{" not in raw or not inputs_map:
                 return raw, False
             budget_left = MAX_PRIV_DEP_INPUT_EXPANSION_BYTES - input_expansion_bytes
             expanded, used_b, exhausted = _interpolate_workflow_inputs_bounded(
-                raw, inputs_map, budget_left=budget_left
+                raw,
+                inputs_map,
+                budget_left=budget_left,
+                inputs_index=_get_inputs_index(inputs_map),
             )
             input_expansion_bytes += used_b
             if exhausted or input_expansion_bytes > MAX_PRIV_DEP_INPUT_EXPANSION_BYTES:
@@ -3833,6 +3932,7 @@ def _extract_privileged_referenced_site_paths(
                     site_repo_slug=site_repo_slug,
                     inputs_map=inputs_map,
                     expansion_budget_left=exp_left,
+                    inputs_index=_get_inputs_index(inputs_map),
                 )
                 input_expansion_bytes += co_exp_bytes
                 if co_unresolved or input_expansion_bytes > MAX_PRIV_DEP_INPUT_EXPANSION_BYTES:
