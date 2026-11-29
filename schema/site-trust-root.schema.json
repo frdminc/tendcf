@@ -44,12 +44,38 @@
       },
       "required": ["without_ai"],
       "additionalProperties": false
+    },
+    "ceremony_keys": {
+      "description": "Optional allowlist of enrolled Ed25519 public keys authorized to sign Gate 5 ceremony markers (schema/ceremony-marker.schema.json; change-process.md §10, plugin-layout.md §4 item 5). Strictly disjoint from attestation_keys; when absent, zero ceremony markers can verify (fail closed).",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/ed25519_key_id"
+      }
+    },
+    "attestation_keys": {
+      "description": "Optional allowlist of enrolled Ed25519 public keys authorized to sign protected-job attestations (branch-protection snapshots, Job B' first-release bootstrap records, and Job B' AI review attestations). Strictly disjoint from ceremony_keys so a CI attestation key can never forge a Gate 5 ceremony marker.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/ed25519_key_id"
+      }
     }
   },
   "required": ["schema_version", "tendcf"],
   "additionalProperties": false,
 
   "$defs": {
+    "ed25519_key_id": {
+      "description": "Typed canonical RFC 8032 Ed25519 public key identifier (`ed25519:<64 lowercase hex>`).",
+      "type": "string",
+      "pattern": "^ed25519:[0-9a-f]{64}$",
+      "not": { "pattern": "\\n" }
+    },
     "branch_name": {
       "description": "Short git branch name (not a full refs/ path, tag, or glob; obeys git check-ref-format rules).",
       "type": "string",

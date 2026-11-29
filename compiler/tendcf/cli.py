@@ -60,7 +60,14 @@ from .input_cache import (
     default_input_cache_dir,
 )
 from .lock_cli import register_lock_subparser
-from .recipe_cli import register_recipe_subparser, resolve_policy_trust_root
+from .attest_cli import register_attest_subparser
+from .recipe_cli import (
+    add_step6d_verifier_args,
+    build_step6d_verifiers,
+    register_recipe_subparser,
+    resolve_policy_trust_root,
+    resolve_release_or_policy_trust_root,
+)
 from .trust_root import (
     TrustRootError,
     WITHOUT_AI_VALUES,
@@ -1063,12 +1070,31 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
             print(f"tendcf: ERROR: {exc}", file=sys.stderr)
             return 2
 
-    need_verdict = bool(args.require_verdict or args.strict_release or args.verdicts is not None)
+    has_step6d_flags = any(
+        [
+            getattr(args, "base_trust_root", None) is not None,
+            bool(getattr(args, "base_trust_root_absent", False)),
+            getattr(args, "ceremony_marker", None) is not None,
+            getattr(args, "site_repo", None) is not None,
+            getattr(args, "head_commit", None) is not None,
+            getattr(args, "ai_attestation", None) is not None,
+            getattr(args, "expected_run_id", None) is not None,
+            getattr(args, "ai_attestation_max_age", None) is not None,
+            getattr(args, "ai_endpoint", None) is not None,
+            getattr(args, "ai_model", None) is not None,
+            getattr(args, "ai_token_file", None) is not None,
+            getattr(args, "ai_timeout", None) is not None,
+        ]
+    )
+    need_verdict = bool(
+        args.require_verdict or args.strict_release or args.verdicts is not None or has_step6d_flags
+    )
     if need_verdict:
         if args.verdicts is None:
             print(
-                "tendcf: REFUSED: --require-verdict / --strict-release requires --verdicts FILE "
-                "(decision D-b; external recipes must have a digest-bound accepting verdict)",
+                "tendcf: REFUSED: --require-verdict, --strict-release, and Step 6d attestation/AI "
+                "verification flags require --verdicts FILE (decision D-b; refusing to silently "
+                "ignore signed/strict verification flags)",
                 file=sys.stderr,
             )
             return 1
@@ -1093,17 +1119,15 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
             entry_rel = resolved_file.relative_to(resolved_dir).as_posix()
 
             schemas = Schemas(tendcf_root / "schema") if (tendcf_root / "schema").is_dir() else None
-            trust_root = resolve_policy_trust_root(
-                trust_root_path=args.trust_root,
-                site_dir=args.site,
-                default_trust_root=bool(args.default_trust_root),
-                schemas=schemas,
-            )
+            trust_root = resolve_release_or_policy_trust_root(args, schemas=schemas)
             effective_without_ai = resolve_effective_without_ai(
                 site_policy=trust_root.without_ai, cli_override=args.without_ai
             )
 
             store = load_import_verdicts(Path(args.verdicts).expanduser(), schemas=schemas)
+            live_ai, ceremony_verifier = build_step6d_verifiers(
+                args, trust_root=trust_root, schemas=schemas
+            )
             nix_plugin = load_plugin("frontend", "nix", tendcf_root=tendcf_root)
 
             # H8: Evaluate ONLY the verified private read-only snapshot (zero TOCTOU)!
@@ -1114,6 +1138,8 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                 frontend=args.frontend,
                 without_ai=effective_without_ai,
                 strict_release=bool(args.strict_release),
+                live_ai_reviewer=live_ai,
+                ceremony_verifier=ceremony_verifier,
             ) as (snap_root, snap_entry, verdict_res):
                 for warn in verdict_res.warnings:
                     print(f"tendcf: {warn}", file=sys.stderr)
@@ -1457,6 +1483,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="optional tightening override for external_import.without_ai (cannot weaken site policy)",
     )
+    add_step6d_verifier_args(e)
     e.set_defaults(func=cmd_eval_nix)
 
     imp = sub.add_parser("import", help="run a site-pinned importer plugin (in-tree, contrib, or out-of-tree)")
@@ -1476,6 +1503,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     register_lock_subparser(sub)
     register_recipe_subparser(sub)
+    register_attest_subparser(sub)
     register_plugin_subparser(sub)
     return parser
 

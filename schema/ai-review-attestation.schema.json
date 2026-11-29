@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/frdminc/tendcf/schema/ai-review-attestation.schema.json",
+  "title": "Job B' signed AI recipe review attestation (ai-review-attestation.json)",
+  "description": "Canonical RFC 8785 JSON attestation signed by an enrolled attestation_keys Ed25519 key from protected-base site-trust-root.json, binding a Job B' live AI review verdict to a verified D-b recipe tree digest and run_id (docs/architecture/plugin-layout.md §4 D-b item 2.4).",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "attestation_kind": {
+      "type": "string",
+      "const": "job-b-prime-ai-review"
+    },
+    "tree": {
+      "description": "Exact Git tree hash of the verified recipe tree.",
+      "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
+    },
+    "frontend": {
+      "description": "Recipe authoring frontend (Guile/Guix unconditionally refused).",
+      "type": "string",
+      "const": "nix"
+    },
+    "static_scan_status": {
+      "description": "Result of Job B's deterministic static scan on the same tree digest.",
+      "type": "string",
+      "enum": ["pass", "fail"]
+    },
+    "ai_status": {
+      "description": "Live AI reviewer decision ('unavailable' is never a valid signed Job B' verdict).",
+      "type": "string",
+      "enum": ["accept", "reject"]
+    },
+    "reviewer": {
+      "description": "Identifier of the AI reviewer model/service that inspected the recipe tree.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "\\S",
+      "not": { "pattern": "\\n" }
+    },
+    "summary": {
+      "description": "Concise single-line human-readable summary of the AI review.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500,
+      "pattern": "\\S",
+      "not": { "pattern": "\\n" }
+    },
+    "run_id": {
+      "description": "Strict ASCII run identifier of the Job B' run that executed the AI review.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$",
+      "not": { "pattern": "\\n" }
+    },
+    "reviewed_at": {
+      "description": "RFC 3339 UTC timestamp when Job B' completed the live AI review.",
+      "$ref": "ceremony-marker.schema.json#/$defs/utc_timestamp"
+    },
+    "signer": {
+      "description": "Enrolled attestation_keys Ed25519 public key identifier from protected-base site-trust-root.json.",
+      "$ref": "site-trust-root.schema.json#/$defs/ed25519_key_id"
+    },
+    "sig_alg": {
+      "type": "string",
+      "const": "ed25519"
+    },
+    "signature": {
+      "$ref": "ceremony-marker.schema.json#/$defs/ed25519_sig"
+    }
+  },
+  "required": [
+    "schema_version",
+    "attestation_kind",
+    "tree",
+    "frontend",
+    "static_scan_status",
+    "ai_status",
+    "reviewer",
+    "summary",
+    "run_id",
+    "reviewed_at",
+    "signer",
+    "sig_alg",
+    "signature"
+  ],
+  "additionalProperties": false
+}

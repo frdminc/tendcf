@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/frdminc/tendcf/schema/first-release-bootstrap.schema.json",
+  "title": "Job B' first-release bootstrap attestation (first-release-bootstrap.json)",
+  "description": "Canonical RFC 8785 JSON attestation signed by an enrolled attestation_keys Ed25519 key from protected-base site-trust-root.json, recording the single protected-branch tendcf rev resolved once by Job B' for a site's first release (docs/architecture/change-process.md §6 'Which tendcf rev the gate tools come from').",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "attestation_kind": {
+      "type": "string",
+      "const": "job-b-prime-first-release-bootstrap"
+    },
+    "site_repo": {
+      "description": "Canonical HTTPS URL of the site-private repository.",
+      "$ref": "site-lock.schema.json#/$defs/git_input/properties/url"
+    },
+    "head_commit": {
+      "description": "Exact first-release PR head Git commit hash.",
+      "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
+    },
+    "job_b_prime_run_id": {
+      "description": "Strict ASCII run identifier of the Job B' run that resolved the bootstrap rev once.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$",
+      "not": { "pattern": "\\n" }
+    },
+    "tendcf_url": {
+      "description": "Canonical HTTPS URL matching protected-base site-trust-root.json tendcf.url.",
+      "$ref": "site-lock.schema.json#/$defs/git_input/properties/url"
+    },
+    "tendcf_branch": {
+      "description": "Protected tendcf branch declared in protected-base site-trust-root.json.",
+      "$ref": "site-trust-root.schema.json#/$defs/branch_name"
+    },
+    "resolved_tendcf_rev": {
+      "description": "Exact Git commit SHA resolved once by Job B' at the tip of tendcf_branch.",
+      "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
+    },
+    "resolved_tendcf_tree": {
+      "description": "Exact Git tree SHA of resolved_tendcf_rev.",
+      "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
+    },
+    "resolved_at": {
+      "description": "RFC 3339 UTC timestamp when Job B' resolved the protected branch tip.",
+      "$ref": "ceremony-marker.schema.json#/$defs/utc_timestamp"
+    },
+    "signer": {
+      "description": "Enrolled attestation_keys Ed25519 public key identifier from protected-base site-trust-root.json.",
+      "$ref": "site-trust-root.schema.json#/$defs/ed25519_key_id"
+    },
+    "sig_alg": {
+      "type": "string",
+      "const": "ed25519"
+    },
+    "signature": {
+      "$ref": "ceremony-marker.schema.json#/$defs/ed25519_sig"
+    }
+  },
+  "required": [
+    "schema_version",
+    "attestation_kind",
+    "site_repo",
+    "head_commit",
+    "job_b_prime_run_id",
+    "tendcf_url",
+    "tendcf_branch",
+    "resolved_tendcf_rev",
+    "resolved_tendcf_tree",
+    "resolved_at",
+    "signer",
+    "sig_alg",
+    "signature"
+  ],
+  "additionalProperties": false
+}

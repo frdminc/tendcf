@@ -1,0 +1,1 @@
+{"attestation_keys":["ed25519:d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"],"ceremony_keys":["ed25519:d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"],"external_import":{"without_ai":"require-human-ack"},"schema_version":1,"tendcf":{"branches":["master"],"url":"https://github.com/frdminc/tendcf"}}

@@ -89,7 +89,7 @@ BYTE_CLASS_DIR = EXAMPLE_DIR / "broken-bytes"
 PROJECTION_DIR = EXAMPLE_DIR / "broken-projection"
 GOLDEN = EXAMPLE_DIR / "host_specific.json"
 PROJECTOR = Path(__file__).resolve().with_name("projector.py")
-EXPECTED_BROKEN = 262
+EXPECTED_BROKEN = 272
 EXPECTED_BYTE_CLASS = 6
 EXPECTED_PROJECTION = 38
 
@@ -104,6 +104,10 @@ EXAMPLES: dict[str, tuple[str, bool]] = {
     "site-lock.json": ("site-lock.schema.json", False),
     "site-trust-root.json": ("site-trust-root.schema.json", False),
     "import-verdicts.json": ("import-verdicts.schema.json", False),
+    "ceremony-marker.json": ("ceremony-marker.schema.json", False),
+    "branch-protection-attestation.json": ("branch-protection-attestation.schema.json", False),
+    "first-release-bootstrap.json": ("first-release-bootstrap.schema.json", False),
+    "ai-review-attestation.json": ("ai-review-attestation.schema.json", False),
     "report-rows.yml": ("report-row.schema.json", True),
     "audit-envelopes.yml": ("audit-envelope.schema.json", True),
     "goal-file.json": ("goal-file.schema.json", False),
@@ -152,7 +156,17 @@ OUTPUT_ONLY_EXAMPLES = frozenset({"host_specific.json"})
 # family artifacts. They still pass Layer 3 (canonical JCS bytes, NFC, no
 # duplicate keys), Layer 4 (schema), and Layer 5 (cross-file), and are excluded
 # only from the per-host `host` agreement check in `check_goal_file_family()`.
-SITE_WIDE_JSON_EXAMPLES = frozenset({"site-lock.json", "site-trust-root.json", "import-verdicts.json"})
+SITE_WIDE_JSON_EXAMPLES = frozenset(
+    {
+        "site-lock.json",
+        "site-trust-root.json",
+        "import-verdicts.json",
+        "ceremony-marker.json",
+        "branch-protection-attestation.json",
+        "first-release-bootstrap.json",
+        "ai-review-attestation.json",
+    }
+)
 
 # Both answers to one ceremony, held to the same rules. §11 requires a
 # reject-with-annotations fixture, and one accept fixture cannot supply it:
@@ -2039,6 +2053,67 @@ def check_cross_file(loaded: dict[str, Any]) -> None:
                                 f"site-trust-root: invalid tendcf branch {br!r}: {ref_err}",
                                 rule=RULE_CROSS_FILE,
                             )
+        c_keys = trust_root.get("ceremony_keys")
+        a_keys = trust_root.get("attestation_keys")
+        if isinstance(c_keys, list) and isinstance(a_keys, list):
+            overlap = sorted(set(k for k in c_keys if isinstance(k, str)) & set(k for k in a_keys if isinstance(k, str)))
+            if overlap:
+                fail(
+                    f"site-trust-root: ceremony_keys and attestation_keys must be disjoint (overlap: {overlap!r})",
+                    rule=RULE_CROSS_FILE,
+                )
+
+    # --- ceremony-marker.json -----------------------------------------------
+    ceremony_doc = loaded.get("ceremony-marker.json")
+    if isinstance(ceremony_doc, dict):
+        cm_repo = ceremony_doc.get("site_repo")
+        if isinstance(cm_repo, str):
+            url_err = _site_lock_url_error(cm_repo)
+            if url_err is not None:
+                fail(
+                    f"ceremony-marker: invalid site_repo {cm_repo!r}: {url_err}",
+                    rule=RULE_CROSS_FILE,
+                )
+        cm_issued = ceremony_doc.get("issued_at")
+        cm_expires = ceremony_doc.get("expires_at")
+        if isinstance(cm_issued, str) and isinstance(cm_expires, str) and cm_expires <= cm_issued:
+            fail(
+                f"ceremony-marker: expires_at {cm_expires!r} must be strictly after issued_at {cm_issued!r}",
+                rule=RULE_CROSS_FILE,
+            )
+
+    # --- branch-protection-attestation.json ---------------------------------
+    bp_doc = loaded.get("branch-protection-attestation.json")
+    if isinstance(bp_doc, dict):
+        bp_repo = bp_doc.get("repo")
+        if isinstance(bp_repo, str):
+            url_err = _site_lock_url_error(bp_repo)
+            if url_err is not None:
+                fail(
+                    f"branch-protection-attestation: invalid repo {bp_repo!r}: {url_err}",
+                    rule=RULE_CROSS_FILE,
+                )
+
+    # --- first-release-bootstrap.json ---------------------------------------
+    fb_doc = loaded.get("first-release-bootstrap.json")
+    if isinstance(fb_doc, dict):
+        for fld in ("site_repo", "tendcf_url"):
+            val = fb_doc.get(fld)
+            if isinstance(val, str):
+                url_err = _site_lock_url_error(val)
+                if url_err is not None:
+                    fail(
+                        f"first-release-bootstrap: invalid {fld} {val!r}: {url_err}",
+                        rule=RULE_CROSS_FILE,
+                    )
+        fb_branch = fb_doc.get("tendcf_branch")
+        if isinstance(fb_branch, str):
+            ref_err = _site_lock_ref_error(fb_branch)
+            if ref_err is not None:
+                fail(
+                    f"first-release-bootstrap: invalid tendcf_branch {fb_branch!r}: {ref_err}",
+                    rule=RULE_CROSS_FILE,
+                )
 
     # --- import-verdicts.json ----------------------------------------------
     verdicts_doc = loaded.get("import-verdicts.json")

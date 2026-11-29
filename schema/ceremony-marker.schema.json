@@ -1,0 +1,201 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/frdminc/tendcf/schema/ceremony-marker.schema.json",
+  "title": "Gate 5 cryptographic ceremony marker (ceremony-marker.json)",
+  "description": "Canonical RFC 8785 JSON attestation signed by an enrolled ceremony_keys Ed25519 key declared in the protected-base site-trust-root.json (docs/architecture/change-process.md §6 gate 5, §10; docs/architecture/plugin-layout.md §4 item 5). Bound to one site-private repository, one head commit, an expiry window, and the exact named privileged changes it admits. Signed payload is the RFC 8785 JCS bytes of this object with top-level `signature` removed.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "description": "Exact ceremony-marker schema version pin.",
+      "type": "integer",
+      "const": 1
+    },
+    "attestation_kind": {
+      "description": "Domain-separation tag inside the signed JCS bytes.",
+      "type": "string",
+      "const": "gate5-ceremony-marker"
+    },
+    "marker_id": {
+      "description": "Unique identifier for this ceremony marker (matched by import-verdicts.json ceremony_override.marker_id).",
+      "type": "string",
+      "minLength": 6,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{5,127}$",
+      "not": { "pattern": "\\n" }
+    },
+    "site_repo": {
+      "description": "Canonical HTTPS URL of the site-private repository (prevents cross-site replay).",
+      "$ref": "site-lock.schema.json#/$defs/git_input/properties/url"
+    },
+    "head_commit": {
+      "description": "Exact PR head Git commit hash (40-hex SHA-1 or 64-hex SHA-256) this marker is bound to.",
+      "$ref": "#/$defs/git_hash"
+    },
+    "issued_at": {
+      "description": "RFC 3339 UTC timestamp when the ceremony marker was signed.",
+      "$ref": "#/$defs/utc_timestamp"
+    },
+    "expires_at": {
+      "description": "RFC 3339 UTC expiry timestamp strictly after issued_at.",
+      "$ref": "#/$defs/utc_timestamp"
+    },
+    "admits": {
+      "description": "Exact privileged changes admitted by this ceremony marker. Never wildcarded; every field is verified against Gate 1 / Gate 5 / D-b detections.",
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "added_inputs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/input_name"
+          }
+        },
+        "changed_urls": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": ["input", "url"],
+            "additionalProperties": false,
+            "properties": {
+              "input": { "$ref": "#/$defs/input_name" },
+              "url": { "$ref": "site-lock.schema.json#/$defs/git_input/properties/url" }
+            }
+          }
+        },
+        "non_descendant_pins": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": ["input", "rev", "tree"],
+            "additionalProperties": false,
+            "properties": {
+              "input": { "$ref": "#/$defs/input_name" },
+              "rev": { "$ref": "#/$defs/git_hash" },
+              "tree": { "$ref": "#/$defs/git_hash" }
+            }
+          }
+        },
+        "trust_root_change_sha256": {
+          "description": "SHA-256 digest of the exact proposed site-trust-root.json bytes, or 'absent' when removing the file.",
+          "oneOf": [
+            { "type": "string", "const": "absent" },
+            { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$", "not": { "pattern": "\\n" } }
+          ]
+        },
+        "without_ai_lowered_to": {
+          "description": "Target external_import.without_ai level when lowering the site policy.",
+          "type": "string",
+          "enum": ["warn", "require-human-ack"]
+        },
+        "recipe_overrides": {
+          "description": "Exact D-b recipe negative-result overrides bound to recipe tree digest and exact negative statuses.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": ["tree", "static_scan_status", "ai_status", "reason"],
+            "additionalProperties": false,
+            "properties": {
+              "tree": { "$ref": "#/$defs/git_hash" },
+              "static_scan_status": {
+                "type": "string",
+                "enum": ["pass", "fail"]
+              },
+              "ai_status": {
+                "type": "string",
+                "enum": ["accept", "reject", "unavailable"]
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500,
+                "pattern": "\\S",
+                "not": { "pattern": "\\n" }
+              }
+            }
+          }
+        },
+        "plugin_set_sha256": {
+          "description": "SHA-256 digest of the canonical plugin set admitted by this marker.",
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "not": { "pattern": "\\n" }
+        },
+        "break_glass": {
+          "description": "Explicit break-glass admission for a release without a merged pull request (operator ruling 19).",
+          "type": "object",
+          "required": ["enabled", "reason"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "const": true },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500,
+              "pattern": "\\S",
+              "not": { "pattern": "\\n" }
+            }
+          }
+        }
+      }
+    },
+    "signer": {
+      "description": "Enrolled ceremony_keys Ed25519 public key identifier from protected-base site-trust-root.json.",
+      "$ref": "site-trust-root.schema.json#/$defs/ed25519_key_id"
+    },
+    "sig_alg": {
+      "description": "Signature algorithm (must match signer prefix).",
+      "type": "string",
+      "const": "ed25519"
+    },
+    "signature": {
+      "description": "Canonical RFC 8032 pure Ed25519 signature over the RFC 8785 JCS bytes of this object with `signature` removed.",
+      "$ref": "#/$defs/ed25519_sig"
+    }
+  },
+  "required": [
+    "schema_version",
+    "attestation_kind",
+    "marker_id",
+    "site_repo",
+    "head_commit",
+    "issued_at",
+    "expires_at",
+    "admits",
+    "signer",
+    "sig_alg",
+    "signature"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "input_name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,62}$",
+      "not": { "pattern": "\\n" }
+    },
+    "git_hash": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+      "not": { "pattern": "\\n" }
+    },
+    "utc_timestamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "not": { "pattern": "\\n" }
+    },
+    "ed25519_sig": {
+      "type": "string",
+      "pattern": "^ed25519-sig:[0-9a-f]{128}$",
+      "not": { "pattern": "\\n" }
+    }
+  }
+}

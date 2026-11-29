@@ -24,6 +24,14 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from .attestation import (
+    AttestationError,
+    CeremonyMarker,
+    FirstReleaseBootstrapRecord,
+    load_and_verify_ceremony_marker,
+    load_and_verify_first_release_bootstrap,
+    verify_ceremony_marker_covers_gate1,
+)
 from .input_cache import (
     InputCacheError,
     assert_isolated_input_cache_path,
@@ -46,15 +54,18 @@ from .sitemodel import SCHEMA_FOR, Schemas, SiteModelError, load_document_bytes
 from .trust_root import (
     DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS,
     DEFAULT_TRUST_ROOT,
+    DEFAULT_WITHOUT_AI,
     MAX_BRANCH_PROTECTION_RESPONSE_BYTES,
     SiteTrustRoot,
     TrustRootError,
     fetch_all_github_branch_protections,
     find_and_load_site_trust_root,
+    is_signed_branch_protection_envelope,
     load_site_trust_root,
     verify_branch_protection_envelope,
     verify_gate1_pr_invariants,
     verify_gate1_tendcf_pin,
+    verify_signed_branch_protection_attestation,
 )
 from .workspace import WorkspaceError, WorkspaceResolution, resolve_workspace
 
@@ -497,9 +508,9 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
                 head_trust_root_opt = effective_base_tr
                 incomplete_checks.append("pr_base_comparison")
 
-            # 1b. Previous release lockfile (A2, A4: descent is against the previous release;
-            # authenticated first-release bootstrap belongs to Step 6d Job B').
+            # 1b. Previous release lockfile or authenticated Job B' first-release bootstrap (A2, A4, Step 6d).
             release_lock: SiteLock | None = None
+            bootstrap_rec: FirstReleaseBootstrapRecord | None = None
             release_baseline = "missing"
             baseline_flags = sum(
                 1
@@ -507,14 +518,20 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
                     args.previous_release_lock is not None,
                     bool(args.base_is_previous_release),
                     bool(args.first_release),
+                    args.first_release_bootstrap is not None,
                 )
                 if flag
             )
             if baseline_flags > 1:
                 raise TrustRootError(
                     "pass at most one of --previous-release-lock FILE, "
-                    "--base-is-previous-release, or --first-release"
+                    "--base-is-previous-release, --first-release, or --first-release-bootstrap FILE"
                 )
+            max_age = (
+                int(args.branch_protection_max_age)
+                if args.branch_protection_max_age is not None
+                else DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS
+            )
             if args.previous_release_lock is not None:
                 release_lock = load_site_lock(
                     Path(args.previous_release_lock).expanduser(),
@@ -531,10 +548,32 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
                 if base_lock is None:
                     raise TrustRootError("--first-release requires --base-site-lock")
                 release_baseline = "first_release_unauthenticated"
+            elif args.first_release_bootstrap is not None:
+                if base_lock is None:
+                    raise TrustRootError("--first-release-bootstrap requires --base-site-lock")
+                if not args.site_repo or not args.head_commit:
+                    raise TrustRootError(
+                        "--first-release-bootstrap requires --site-repo URL and --head-commit SHA"
+                    )
+                bootstrap_rec = load_and_verify_first_release_bootstrap(
+                    Path(args.first_release_bootstrap).expanduser(),
+                    trust_root=effective_base_tr,
+                    expected_site_repo=args.site_repo,
+                    expected_head_commit=args.head_commit,
+                    expected_run_id=args.expected_run_id,
+                    expected_tendcf_rev=head_lock.inputs["tendcf"].rev,
+                    expected_tendcf_tree=head_lock.inputs["tendcf"].tree,
+                    schemas=schemas,
+                    max_age_seconds=max_age,
+                )
+                release_baseline = "first_release_authenticated"
+                if args.expected_run_id is None:
+                    incomplete_checks.append("first_release_bootstrap_run_binding")
 
-            # 2. Branch protection covering ALL declared branches in effective_base_tr (H3, A1, A2).
+            # 2. Branch protection covering ALL declared branches in effective_base_tr (H3, A1, A2, Step 6d).
             bp_payload: dict[str, dict[str, Any]] | None = None
             bp_source = "absent"
+            bp_signer: str | None = None
             if args.branch_protection_file is not None and args.check_branch_protection:
                 raise TrustRootError(
                     "pass at most one of --branch-protection-file or --check-branch-protection"
@@ -555,24 +594,31 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
                 finally:
                     os.close(bp_fd)
                 envelope = json.loads(raw_bp.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-                max_age = (
-                    int(args.branch_protection_max_age)
-                    if args.branch_protection_max_age is not None
-                    else DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS
-                )
-                bp_results = verify_branch_protection_envelope(
-                    envelope,
-                    trust_root=effective_base_tr,
-                    expected_run_id=args.expected_run_id,
-                    max_age_seconds=max_age,
-                )
-                bp_source = "offline_snapshot_unauthenticated"
-                # A2: An offline JSON file lacks cryptographic producer provenance even when
-                # run_id correlates with --expected-run-id; keep offline snapshots partial
-                # until Step 6d signed attestation provenance exists (online API path is full).
-                incomplete_checks.append("branch_protection_provenance")
-                if args.expected_run_id is None:
-                    incomplete_checks.append("branch_protection_run_binding")
+                if isinstance(envelope, dict) and is_signed_branch_protection_envelope(envelope):
+                    bp_results, bp_signer = verify_signed_branch_protection_attestation(
+                        raw_bp,
+                        trust_root=effective_base_tr,
+                        expected_run_id=args.expected_run_id,
+                        schemas=schemas,
+                        max_age_seconds=max_age,
+                        label=str(bp_path),
+                    )
+                    bp_source = "signed_attestation"
+                    if args.expected_run_id is None:
+                        incomplete_checks.append("branch_protection_run_binding")
+                else:
+                    bp_results = verify_branch_protection_envelope(
+                        envelope,
+                        trust_root=effective_base_tr,
+                        expected_run_id=args.expected_run_id,
+                        max_age_seconds=max_age,
+                    )
+                    bp_source = "offline_snapshot_unauthenticated"
+                    # A2: An unsigned offline JSON file lacks cryptographic producer provenance
+                    # even when run_id correlates with --expected-run-id.
+                    incomplete_checks.append("branch_protection_provenance")
+                    if args.expected_run_id is None:
+                        incomplete_checks.append("branch_protection_run_binding")
                 bp_payload = {
                     br: {
                         "repo": chk.repo,
@@ -640,23 +686,66 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
             else:
                 incomplete_checks.append("remote_fetch_provenance")
 
-            # 4. Evaluate PR invariants or single-revision tendcf pin allowlist.
+            # 4. Evaluate PR invariants or single-revision tendcf pin allowlist (+ optional Gate 5 marker).
+            verified_marker: CeremonyMarker | None = None
             if base_lock is not None:
+                is_first_release = bool(args.first_release or bootstrap_rec is not None)
                 matched_branch, priv = verify_gate1_pr_invariants(
                     base_trust_root=base_trust_root_opt,
                     head_trust_root=head_trust_root_opt,
                     base_lock=base_lock,
                     head_lock=head_lock,
                     release_lock=release_lock,
-                    first_release=bool(args.first_release),
+                    first_release=is_first_release,
                     descent_verified=descent_verified,
                 )
+                if bootstrap_rec is not None and bootstrap_rec.tendcf_branch != matched_branch:
+                    raise AttestationError(
+                        f"Gate 1 REFUSED: first-release bootstrap tendcf_branch "
+                        f"{bootstrap_rec.tendcf_branch!r} does not match head site.lock tendcf "
+                        f"branch {matched_branch!r}"
+                    )
                 if args.first_release:
                     incomplete_checks.append("first_release_bootstrap_attestation")
-                elif release_lock is None:
+                elif release_lock is None and bootstrap_rec is None:
                     incomplete_checks.append("previous_release_lock")
                 if priv.unresolved_descent_pins:
                     incomplete_checks.append("previous_pin_descent")
+
+                if args.ceremony_marker is not None:
+                    if not args.site_repo or not args.head_commit:
+                        raise TrustRootError(
+                            "--ceremony-marker requires --site-repo URL and --head-commit SHA"
+                        )
+                    verified_marker = load_and_verify_ceremony_marker(
+                        Path(args.ceremony_marker).expanduser(),
+                        trust_root=effective_base_tr,
+                        expected_site_repo=args.site_repo,
+                        expected_head_commit=args.head_commit,
+                        schemas=schemas,
+                    )
+                    if priv.requires_ceremony_marker is True:
+                        head_tr_sha = (
+                            head_trust_root_opt.sha256 if head_trust_root_opt is not None else None
+                        )
+                        head_wai = (
+                            head_trust_root_opt.without_ai
+                            if head_trust_root_opt is not None
+                            else DEFAULT_WITHOUT_AI
+                        )
+                        verify_ceremony_marker_covers_gate1(
+                            verified_marker,
+                            priv,
+                            head_lock=head_lock,
+                            head_trust_root_sha256=head_tr_sha,
+                            head_without_ai=head_wai,
+                        )
+                elif args.require_ceremony_marker and priv.requires_ceremony_marker is True:
+                    raise AttestationError(
+                        "Gate 5 REFUSED: privileged changes detected and --require-ceremony-marker "
+                        "was set, but no --ceremony-marker FILE was provided"
+                    )
+
                 priv_payload: dict[str, Any] | None = {
                     "trust_root_changed": priv.trust_root_changed,
                     "without_ai_lowered": priv.without_ai_lowered,
@@ -672,8 +761,14 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
                         if priv.requires_ceremony_marker is None
                         else priv.requires_ceremony_marker
                     ),
+                    "ceremony_marker_verified": verified_marker is not None,
+                    "ceremony_marker_id": verified_marker.marker_id if verified_marker else None,
                 }
             else:
+                if args.ceremony_marker is not None or args.require_ceremony_marker:
+                    raise TrustRootError(
+                        "--ceremony-marker and --require-ceremony-marker require PR mode (--base-site-lock)"
+                    )
                 matched_branch = verify_gate1_tendcf_pin(
                     head_lock.inputs["tendcf"], effective_base_tr
                 )
@@ -715,6 +810,8 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
         "without_ai": effective_base_tr.without_ai,
         "release_baseline": release_baseline,
         "branch_protection_source": bp_source,
+        "branch_protection_signer": bp_signer,
+        "first_release_bootstrap_signer": bootstrap_rec.signer if bootstrap_rec else None,
         "privileged_changes": priv_payload,
         "branch_protection": bp_payload,
         "fetched": fetched_rows,
@@ -845,17 +942,42 @@ def register_lock_subparser(subparsers: argparse._SubParsersAction) -> None:
         dest="first_release",
         action="store_true",
         help=(
-            "declare first-release bootstrap with no prior release lock (marks "
-            "first_release_bootstrap_attestation incomplete; full authenticated first-release "
-            "bootstrap via Job B' belongs to Step 6d)"
+            "declare unauthenticated first-release bootstrap (marks "
+            "first_release_bootstrap_attestation incomplete; use --first-release-bootstrap FILE "
+            "for a Job B'-signed first-release pass)"
         ),
     )
+    g1.add_argument(
+        "--first-release-bootstrap",
+        dest="first_release_bootstrap",
+        help=(
+            "Ed25519-signed Job B' first-release-bootstrap.json attestation verified against "
+            "protected-base attestation_keys (requires --site-repo and --head-commit)"
+        ),
+    )
+    g1.add_argument(
+        "--ceremony-marker",
+        dest="ceremony_marker",
+        help=(
+            "Ed25519-signed Gate 5 ceremony-marker.json verified against protected-base "
+            "ceremony_keys covering detected privileged changes (requires --site-repo and --head-commit)"
+        ),
+    )
+    g1.add_argument(
+        "--require-ceremony-marker",
+        dest="require_ceremony_marker",
+        action="store_true",
+        help="fail closed (exit 1) if privileged changes are detected without a covering --ceremony-marker",
+    )
+    g1.add_argument("--site-repo", dest="site_repo", help="canonical HTTPS URL of site-private (for attestation binding)")
+    g1.add_argument("--head-commit", dest="head_commit", help="PR head Git commit hash (for attestation binding)")
     g1.add_argument(
         "--branch-protection-file",
         dest="branch_protection_file",
         help=(
-            "offline multi-branch protection envelope JSON for partial inspection "
-            "(lacks cryptographic producer provenance; requires --allow-partial)"
+            "offline branch-protection JSON: Ed25519-signed branch-protection-attestation.json "
+            "verified against attestation_keys (full pass with --expected-run-id), or unsigned "
+            "snapshot (partial only; requires --allow-partial)"
         ),
     )
     g1.add_argument(

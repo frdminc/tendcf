@@ -40,6 +40,11 @@ from typing import Any
 
 import rfc8785
 
+from .ed25519_verify import (
+    Ed25519VerificationError,
+    parse_ed25519_public_key,
+    verify_signed_jcs_object,
+)
 from .lockfile import (
     LockfileError,
     LockedInput,
@@ -86,6 +91,10 @@ def _validate_run_id(value: Any, *, label: str) -> str:
     return value
 
 
+MAX_TRUST_ROOT_KEYS = 32
+BRANCH_PROTECTION_ATTESTATION_KIND = "gate1-branch-protection"
+
+
 class TrustRootError(LockfileError):
     """Site trust-root loading or Gate 1 trust-root verification failed closed."""
 
@@ -97,12 +106,14 @@ class SiteTrustRoot:
     tendcf_url: str
     tendcf_branches: tuple[str, ...]
     without_ai: str = DEFAULT_WITHOUT_AI
+    ceremony_keys: tuple[str, ...] = ()
+    attestation_keys: tuple[str, ...] = ()
     schema_version: int = TRUST_ROOT_SCHEMA_VERSION
     path: Path | None = None
     sha256: str | None = None
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "tendcf": {
                 "url": self.tendcf_url,
@@ -112,15 +123,22 @@ class SiteTrustRoot:
                 "without_ai": self.without_ai,
             },
         }
+        if self.ceremony_keys:
+            out["ceremony_keys"] = list(self.ceremony_keys)
+        if self.attestation_keys:
+            out["attestation_keys"] = list(self.attestation_keys)
+        return out
 
     def canonical_bytes(self) -> bytes:
         return rfc8785.dumps(self.to_canonical_dict())
 
-    def policy_key(self) -> tuple[str, tuple[str, ...], str]:
+    def policy_key(self) -> tuple[str, tuple[str, ...], str, tuple[str, ...], tuple[str, ...]]:
         return (
             canonicalize_git_https_url(self.tendcf_url),
             tuple(sorted(self.tendcf_branches)),
             self.without_ai,
+            tuple(sorted(self.ceremony_keys)),
+            tuple(sorted(self.attestation_keys)),
         )
 
 
@@ -309,7 +327,7 @@ def _parse_trust_root_bytes(
         if schema_errs:
             raise TrustRootError(f"{path}: " + "; ".join(schema_errs))
 
-    allowed_top = {"schema_version", "tendcf", "external_import"}
+    allowed_top = {"schema_version", "tendcf", "external_import", "ceremony_keys", "attestation_keys"}
     extra_top = sorted(set(data.keys()) - allowed_top)
     if extra_top:
         raise TrustRootError(f"{path}: unexpected top-level fields: {', '.join(extra_top)}")
@@ -361,10 +379,45 @@ def _parse_trust_root_bytes(
             raise TrustRootError(f"{path}: external_import requires 'without_ai'")
         without_ai = validate_without_ai_mode(ext_imp["without_ai"])
 
+    def _parse_key_list(field_name: str) -> tuple[str, ...]:
+        raw_list = data.get(field_name)
+        if raw_list is None:
+            return ()
+        if not isinstance(raw_list, list) or not raw_list:
+            raise TrustRootError(f"{path}: {field_name} must be a non-empty array when present")
+        if len(raw_list) > MAX_TRUST_ROOT_KEYS:
+            raise TrustRootError(
+                f"{path}: {field_name} exceeds maximum {MAX_TRUST_ROOT_KEYS} keys"
+            )
+        seen_k: set[str] = set()
+        out_k: list[str] = []
+        for k in raw_list:
+            try:
+                parse_ed25519_public_key(k, label=f"{path} {field_name}")
+            except Ed25519VerificationError as exc:
+                raise TrustRootError(str(exc)) from exc
+            assert isinstance(k, str)
+            if k in seen_k:
+                raise TrustRootError(f"{path}: duplicate key {k!r} in {field_name}")
+            seen_k.add(k)
+            out_k.append(k)
+        return tuple(out_k)
+
+    ceremony_keys = _parse_key_list("ceremony_keys")
+    attestation_keys = _parse_key_list("attestation_keys")
+    key_overlap = sorted(set(ceremony_keys) & set(attestation_keys))
+    if key_overlap:
+        raise TrustRootError(
+            f"{path}: ceremony_keys and attestation_keys must be strictly disjoint "
+            f"(overlapping key(s): {', '.join(key_overlap)})"
+        )
+
     return SiteTrustRoot(
         tendcf_url=url,
         tendcf_branches=tuple(branches),
         without_ai=without_ai,
+        ceremony_keys=ceremony_keys,
+        attestation_keys=attestation_keys,
         schema_version=TRUST_ROOT_SCHEMA_VERSION,
         path=path,
         sha256=hashlib.sha256(raw).hexdigest(),
@@ -797,6 +850,8 @@ def verify_branch_protection_envelope(
 
     checked_at_raw = envelope.get("checked_at")
     checked_dt = _parse_utc_timestamp(checked_at_raw, label="branch protection envelope checked_at")
+    if isinstance(max_age_seconds, bool) or not isinstance(max_age_seconds, int) or max_age_seconds < 0:
+        raise TrustRootError(f"max_age_seconds must be a non-negative integer, got {max_age_seconds!r}")
     cur_now = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
     age_s = (cur_now - checked_dt).total_seconds()
     if age_s < -MAX_CLOCK_FUTURE_SKEW_SECONDS:
@@ -840,6 +895,95 @@ def verify_branch_protection_envelope(
             )
         results[br] = chk
     return results
+
+
+def is_signed_branch_protection_envelope(envelope: Mapping[str, Any]) -> bool:
+    """Return True if the envelope carries any signed-attestation provenance fields."""
+    return any(k in envelope for k in ("attestation_kind", "signer", "sig_alg", "signature"))
+
+
+def verify_signed_branch_protection_attestation(
+    raw_bytes: bytes,
+    *,
+    trust_root: SiteTrustRoot,
+    expected_run_id: str | None = None,
+    schemas: Schemas | None = None,
+    max_age_seconds: int = DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS,
+    now: datetime.datetime | None = None,
+    label: str = "branch protection attestation",
+) -> tuple[dict[str, BranchProtectionCheck], str]:
+    """Verify a canonical JCS Ed25519-signed Gate 1 branch-protection attestation (`Step 6d`).
+
+    Returns `(branch_checks_by_branch, verified_signer)`. Refuses non-canonical bytes,
+    untrusted signers (must be in protected-base `trust_root.attestation_keys`), wrong
+    `attestation_kind`, bad signature, stale `checked_at`, mismatched `expected_run_id`,
+    or any missing/weak protection rule across all declared branches.
+    """
+    if len(raw_bytes) > MAX_BRANCH_PROTECTION_RESPONSE_BYTES:
+        raise TrustRootError(
+            f"{label}: size {len(raw_bytes)} exceeds maximum {MAX_BRANCH_PROTECTION_RESPONSE_BYTES} bytes"
+        )
+    if raw_bytes.endswith((b"\n", b"\r")):
+        raise TrustRootError(
+            f"{label}: canonical RFC 8785 attestation must not have a trailing newline"
+        )
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise TrustRootError(f"{label}: invalid UTF-8: {exc}") from exc
+    try:
+        doc = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+    except (json.JSONDecodeError, LockfileError) as exc:
+        raise TrustRootError(f"{label}: invalid JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise TrustRootError(f"{label}: root must be a JSON object")
+
+    _check_depth_and_nfc(doc, max_depth=MAX_TRUST_ROOT_DEPTH, path=Path(label))
+    try:
+        canon = rfc8785.dumps(doc)
+    except Exception as exc:
+        raise TrustRootError(f"{label}: cannot serialize RFC 8785 JCS: {exc}") from exc
+    if raw_bytes != canon:
+        raise TrustRootError(f"{label}: bytes are not canonical RFC 8785 (JCS) JSON")
+
+    if schemas is not None:
+        errs = schemas.errors("branch-protection-attestation.schema.json", doc)
+        if errs:
+            raise TrustRootError(f"{label}: " + "; ".join(errs))
+
+    allowed_top = {
+        "schema_version",
+        "attestation_kind",
+        "repo",
+        "run_id",
+        "checked_at",
+        "branches",
+        "signer",
+        "sig_alg",
+        "signature",
+    }
+    extra_top = sorted(set(doc.keys()) - allowed_top)
+    if extra_top:
+        raise TrustRootError(f"{label}: unexpected top-level fields: {', '.join(extra_top)}")
+
+    try:
+        verified_signer = verify_signed_jcs_object(
+            doc,
+            expected_kind=BRANCH_PROTECTION_ATTESTATION_KIND,
+            allowed_signers=trust_root.attestation_keys,
+            label=label,
+        )
+    except Ed25519VerificationError as exc:
+        raise TrustRootError(str(exc)) from exc
+
+    results = verify_branch_protection_envelope(
+        doc,
+        trust_root=trust_root,
+        expected_run_id=expected_run_id,
+        max_age_seconds=max_age_seconds,
+        now=now,
+    )
+    return results, verified_signer
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
