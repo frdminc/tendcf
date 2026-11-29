@@ -2077,15 +2077,27 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
     err_mal = capsys.readouterr().err
     assert "REFUSED:" in err_mal
 
-    # R10 H2: Unpinned tree with `--ai-endpoint` MUST refuse BEFORE transmitting a single byte over HTTPS!
+    # R10 H2 + R11 M3: Patch REAL parent-side transport `tendcf.ai_reviewer._post_https_ai_request`
+    # (`raising=True`), proving ZERO calls for an unpinned tree AND 1 call for a pinned control!
     http_calls = {"n": 0}
 
-    def _boom_https(*a: object, **kw: object) -> object:
+    def _mock_https_post(*a: object, **kw: object) -> bytes:
         http_calls["n"] += 1
-        raise AssertionError("HTTPS AI reviewer must NEVER be called for an unpinned recipe tree!")
+        return json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"verdict": "accept", "tree": a_tree, "summary": "clean live review"}
+                            )
+                        }
+                    }
+                ]
+            }
+        ).encode("utf-8")
 
-    monkeypatch.setattr("tendcf.ai_reviewer._send_https_json_request", _boom_https, raising=False)
-    monkeypatch.setattr("urllib.request.urlopen", _boom_https)
+    monkeypatch.setattr("tendcf.ai_reviewer._post_https_ai_request", _mock_https_post, raising=True)
     capsys.readouterr()
     assert (
         cli_main(
@@ -2101,6 +2113,39 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
     )
     assert "not pinned by any foreign input in site.lock" in capsys.readouterr().err
     assert http_calls["n"] == 0
+
+    # Pinned control: transport mock IS invoked exactly once and strict eval-nix succeeds!
+    capsys.readouterr()
+    rc_https_ok = cli_main(
+        [
+            "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
+            "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+            "--site-lock", str(lock_p),
+            "--ai-endpoint", "https://reviewer.example/v1/chat/completions",
+            "--ai-model", "test-model",
+        ]
+    )
+    out_https = capsys.readouterr()
+    assert rc_https_ok == 0, out_https.err
+    assert json.loads(out_https.out) == {"evaluated": "custom.nix"}
+    assert http_calls["n"] == 1
+
+    # R11 M2: Oversized >256 KiB `recipe-entrypoints.json` rejected by descriptor-based bounded reader!
+    huge_ep_p = tmp_path / "huge-entrypoints.json"
+    huge_ep_p.write_bytes(b"{" + b" " * (260 * 1024) + b"}")
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
+                "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+                "--site-lock", str(lock_p), "--recipe-entrypoints", str(huge_ep_p),
+                "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+            ]
+        )
+        == 1
+    )
+    assert "REFUSED:" in capsys.readouterr().err
 
     # R10 M2: Schema & compiler BOTH refuse NUL, newline, CR, and >512-char `entry_relpath`!
     for bad_m2 in ("a\x00b.nix", "a\nb.nix", "a\rb.nix", "a" * 513):

@@ -1203,12 +1203,21 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                     raise ImportVerdictError(f"site.lock not found at {lock_file}")
             if ep_file is not None:
                 if ep_file.exists() or ep_file.is_symlink():
-                    st_ep = os.lstat(ep_file)
-                    if stat.S_ISLNK(st_ep.st_mode) or not stat.S_ISREG(st_ep.st_mode):
-                        raise ImportVerdictError("recipe-entrypoints.json must be a regular non-symlink file")
-                    if st_ep.st_size > 256 * 1024:
-                        raise ImportVerdictError("recipe-entrypoints.json exceeds 256 KiB limit")
-                    raw_ep = json.loads(ep_file.read_bytes().decode("utf-8"))
+                    # M2: Descriptor-based bounded no-follow read (zero TOCTOU between size/type check and read!)
+                    ep_parent_fd, _ = open_trusted_dir_fd(
+                        ep_file.parent, label="recipe-entrypoints.json parent"
+                    )
+                    try:
+                        ep_bytes = read_regular_file_from_dir_fd(
+                            ep_parent_fd,
+                            ep_file.name,
+                            display_path=ep_file,
+                            label="recipe-entrypoints.json",
+                            max_bytes=256 * 1024,
+                        )
+                    finally:
+                        os.close(ep_parent_fd)
+                    raw_ep = json.loads(ep_bytes.decode("utf-8"))
                     if not isinstance(raw_ep, dict):
                         raise ImportVerdictError("recipe-entrypoints.json must be a JSON object")
                     for ek, ev in raw_ep.items():

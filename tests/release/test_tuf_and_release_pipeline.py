@@ -3309,17 +3309,49 @@ class ReleasePipelineTests(unittest.TestCase):
             (sb / "plugins.toml").write_text("schema_version = 1\n# edit\n", encoding="utf-8")
             self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
             (sb / "plugins.toml").write_text("schema_version = 1\n", encoding="utf-8")
-            # H3: Relative sibling with SPACES & UTF-8 (`my host café.json`) is ALSO detected!
-            for root in (sa, sb):
-                (root / "device-trust" / "a.json").write_text(
-                    '{"sibling": "b.json", "parent": "../mac-trust.json", "spaced": "my host café.json"}\n',
-                    encoding="utf-8",
-                )
-                (root / "device-trust" / "my host café.json").write_text('{"c": 1}\n', encoding="utf-8")
-            self.assertIsNone(_RP.classify_site_diff_plugin_free(sa, sb))
-            (sb / "device-trust" / "my host café.json").write_text('{"c": 2}\n', encoding="utf-8")
-            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
-            (sb / "device-trust" / "my host café.json").write_text('{"c": 1}\n', encoding="utf-8")
+            # H3 + R11 H2: Relative sibling with SPACES & UTF-8 (`my host café.json`) is detected BOTH when
+            # serialized literally AND when JSON-encoded with Unicode escape `caf\u00e9`!
+            for json_payload in (
+                '{"sibling": "b.json", "parent": "../mac-trust.json", "spaced": "my host café.json"}\n',
+                '{"sibling": "b.json", "parent": "../mac-trust.json", "spaced": "my host caf\\u00e9.json"}\n',
+            ):
+                for root in (sa, sb):
+                    (root / "device-trust" / "a.json").write_text(json_payload, encoding="utf-8")
+                    (root / "device-trust" / "my host café.json").write_text('{"c": 1}\n', encoding="utf-8")
+                self.assertIsNone(_RP.classify_site_diff_plugin_free(sa, sb))
+                (sb / "device-trust" / "my host café.json").write_text('{"c": 2}\n', encoding="utf-8")
+                self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+                (sb / "device-trust" / "my host café.json").write_text('{"c": 1}\n', encoding="utf-8")
+
+            # R11 M1: Scan budget exceeded falls back conservatively (binds all exempt files without hanging)!
+            with mock.patch.object(_RP, "MAX_PRIV_DEP_SCAN_FILES", 1):
+                (sb / "device-trust" / "unused.json").write_text('{"u": 99}\n', encoding="utf-8")
+                self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+                (sb / "device-trust" / "unused.json").write_text('{"u": 1}\n', encoding="utf-8")
+
+            # R11 H1: Template-only tendcf update touching `deploy/ci/site-private-release.yml` sets `tools_changed=True`!
+            t_repo = d / "tendcf-tpl-h1"
+            t_commits = _create_test_tendcf_repo(t_repo)
+            t_rev1, t_tree1 = t_commits["c1"]
+            (t_repo / "deploy" / "ci").mkdir(parents=True, exist_ok=True)
+            (t_repo / "deploy" / "ci" / "site-private-release.yml").write_text("# v1\n", encoding="utf-8")
+            _git(t_repo, "add", ".")
+            _git(t_repo, "commit", "-m", "add template")
+            t_rev_tpl1 = _git(t_repo, "rev-parse", "HEAD")
+            t_tree_tpl1 = _git(t_repo, "rev-parse", "HEAD^{tree}")
+            (t_repo / "deploy" / "ci" / "site-private-release.yml").write_text("# v2\n", encoding="utf-8")
+            _git(t_repo, "add", ".")
+            _git(t_repo, "commit", "-m", "template-only update")
+            t_rev_tpl2 = _git(t_repo, "rev-parse", "HEAD")
+            t_tree_tpl2 = _git(t_repo, "rev-parse", "HEAD^{tree}")
+            prev_tpl_lock = self._lock_doc(t_rev_tpl1, t_tree_tpl1)
+            head_tpl_lock = self._lock_doc(t_rev_tpl2, t_tree_tpl2)
+            pin_res_tpl = _RP.verify_site_lock_git_pins(
+                head_tpl_lock,
+                pin_repos={"tendcf": t_repo},
+                previous_lock=prev_tpl_lock,
+            )
+            self.assertTrue(pin_res_tpl.tools_changed)
 
             # H3: ONLY exact canonical `deploy/ci/site-private-release.yml` bytes at `.github/workflows/tendcf-release.yml`
             # exempt `site.lock`/`plugins.toml`; ANY customized workflow at that path DOES catch `site.lock` edits!
@@ -3448,6 +3480,35 @@ class ReleasePipelineTests(unittest.TestCase):
                     )
             self.assertEqual(reap_calls["n"], 1)
             self.assertEqual([p for p in d.iterdir() if p.name.startswith(".fetch-mirror-")], [])
+
+            # R11 M4: Completed Git leader whose final post-wait `os.killpg(pgid, 0)` raises EPERM STILL attempts
+            # `_kill_process_group_and_reap`, preserves `stage_dir`, and names both `retained stage_dir=` and `pgid=`!
+            reap_m4_calls = {"n": 0}
+
+            def _eperm_reap(proc: subprocess.Popen[bytes], *, wait_seconds: float = 5.0) -> None:
+                reap_m4_calls["n"] += 1
+                proc.wait(timeout=wait_seconds)
+                raise _RP.ReleasePipelineError(f"could not confirm process group {proc.pid} termination")
+
+            with (
+                mock.patch("os.killpg", side_effect=PermissionError(errno.EPERM, "final probe denied")),
+                mock.patch.object(_RP, "_kill_process_group_and_reap", side_effect=_eperm_reap),
+            ):
+                with self.assertRaises(_RP.ReleasePipelineError) as ctx_m4:
+                    _RP.fetch_git_mirror_bounded(
+                        url=f"file://{src_m2}",
+                        output_dir=d / "m4-postwait.git",
+                        refs=["main"],
+                        allow_file_url=True,
+                    )
+            self.assertEqual(reap_m4_calls["n"], 1)
+            m4_err = str(ctx_m4.exception)
+            self.assertIn("cleanup UNCONFIRMED", m4_err)
+            self.assertIn("retained stage_dir=", m4_err)
+            self.assertIn("pgid=", m4_err)
+            m4_staged = [p for p in d.iterdir() if p.name.startswith(".fetch-mirror-")]
+            self.assertEqual(len(m4_staged), 1)
+            shutil.rmtree(m4_staged[0], ignore_errors=True)
 
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")

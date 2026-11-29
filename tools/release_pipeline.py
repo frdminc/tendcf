@@ -528,23 +528,27 @@ def fetch_git_mirror_bounded(
                             break
                         time.sleep(0.05)
             rc = proc.wait(timeout=max(0.5, deadline - time.monotonic()))
-            # Confirm no lingering child remains in process group before re-enabling stage_dir cleanup!
+            # M4: Confirm no lingering child remains in process group before re-enabling stage_dir cleanup;
+            # route ANY non-ESRCH probe error or surviving descendant through `_terminate_or_preserve`!
             try:
                 os.killpg(proc.pid, 0)
             except ProcessLookupError:
                 cleanup_confirmed = True
             except OSError as probe_exc:
-                raise ReleasePipelineError(
-                    f"REFUSED: could not confirm process group {proc.pid} exited after fetch: {probe_exc} (M1/M2)"
-                ) from probe_exc
-            else:
-                _terminate_or_preserve(
-                    proc,
-                    f"REFUSED: fetch-mirror process group {proc.pid} retained live descendants after exit (M1/M2)",
+                reason = (
+                    f"REFUSED: could not confirm process group {proc.pid} exited after fetch: {probe_exc} (M1/M2/M4)"
                 )
-        except ReleasePipelineError:
-            if not cleanup_confirmed and proc.poll() is None:
-                _terminate_or_preserve(proc, f"REFUSED: fetch-mirror aborted for {url!r}")
+                _terminate_or_preserve(proc, reason)
+                raise ReleasePipelineError(reason) from probe_exc
+            else:
+                reason = (
+                    f"REFUSED: fetch-mirror process group {proc.pid} retained live descendants after exit (M1/M2/M4)"
+                )
+                _terminate_or_preserve(proc, reason)
+                raise ReleasePipelineError(reason)
+        except ReleasePipelineError as exc:
+            if not cleanup_confirmed and "cleanup UNCONFIRMED" not in str(exc):
+                _terminate_or_preserve(proc, str(exc))
             raise
         except BaseException as exc:
             # M1: Covers pipe setup errors, KeyboardInterrupt, SystemExit, and unexpected failures!
@@ -782,12 +786,21 @@ def verify_site_lock_git_pins(
                 if name == "tendcf":
                     r_diff = _run_git(
                         repo_path,
-                        ["diff", "--name-only", prev_rev, rev, "--", "tools/", "schema/"],
-                        label="tendcf tools/schema diff",
+                        [
+                            "diff",
+                            "--name-only",
+                            prev_rev,
+                            rev,
+                            "--",
+                            "tools/",
+                            "schema/",
+                            "deploy/ci/site-private-release.yml",
+                        ],
+                        label="tendcf tools/schema/release-template diff",
                     )
                     if r_diff.returncode != 0:
                         raise ReleasePipelineError(
-                            f"REFUSED: Gate 5 cannot diff tendcf tools/schema between {prev_rev} and {rev}"
+                            f"REFUSED: Gate 5 cannot diff tendcf tools/schema/release-template between {prev_rev} and {rev}"
                         )
                     if r_diff.stdout.strip():
                         tools_changed = True
@@ -1124,14 +1137,40 @@ def _canonical_release_workflow_sha256() -> str | None:
     return hashlib.sha256(data).hexdigest()
 
 
+MAX_PRIV_DEP_SCAN_BYTES = 16 * 1024 * 1024
+MAX_PRIV_DEP_SCAN_FILES = 512
+MAX_PRIV_DEP_SCAN_SECONDS = 5.0
+_PRIV_QUOTED_STR_RE = re.compile(r'"((?:[^"\\\r\n]|\\.){1,512})"|\'((?:[^\'\\\r\n]|\\.){1,512})\'')
+_PRIV_YAML_VAL_RE = re.compile(r":\s+([^\r\n#]+)")
+
+
+def _decode_quoted_literal(raw_inner: str, *, is_double: bool) -> str:
+    if "\\" not in raw_inner:
+        return raw_inner
+    if is_double:
+        try:
+            decoded = json.loads(f'"{raw_inner}"')
+            if isinstance(decoded, str):
+                return decoded
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        return bytes(raw_inner, "utf-8").decode("unicode_escape")
+    except Exception:  # noqa: BLE001
+        return raw_inner
+
+
 def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str], set[str]]:
-    """Transitively scan privileged files and every referenced exempt file/dir in `site_root` (H3, H4, H5, H6).
+    """Bounded, O(bytes), format-aware transitive scan of privileged site dependencies (H2, H3, H5, H6, M1).
 
     Returns `(exact_paths, dir_prefixes)` to force-include in `_snapshot_sensitive_site_files`.
-    Uses pinned `O_NOFOLLOW` dir-fds, preserves dotfiles like `.gitignore`, authenticates the
-    standard `.github/workflows/tendcf-release.yml` lock/plugin exemption strictly by exact SHA-256
-    match against canonical `deploy/ci/site-private-release.yml`, and checks every exempt site file's
-    exact path AND relative path from `dirname(rel)` directly (supporting arbitrary UTF-8 and spaces!).
+    - Uses pinned `O_NOFOLLOW` dir-fds and O(1) set lookup (never O(N*M) nested substring scans, M1).
+    - Authenticates the standard `.github/workflows/tendcf-release.yml` lock/plugin exemption strictly
+      by exact SHA-256 match against canonical `deploy/ci/site-private-release.yml`.
+    - Parses JSON documents (decoding `\\uXXXX` escapes & spaces, H2), quoted string literals,
+      unquoted YAML values, and whitespace tokens against the indexed exempt file set.
+    - Enforces cumulative file, byte, and wall-clock budgets with conservative fail-closed fallback
+      (binding all exempt data when a budget or malformed JSON parse limit is hit, M1).
     """
     exact_refs: set[str] = set()
     dir_refs: set[str] = set()
@@ -1163,11 +1202,11 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                     all_files[rel] = is_exec
 
         _collect_dir(root_fd, "")
-        exempt_files: tuple[str, ...] = tuple(
+        exempt_exact_set: set[str] = {
             rel
-            for rel, is_exec in sorted(all_files.items())
+            for rel, is_exec in all_files.items()
             if rel not in _UNTRUSTED_JOB_A_WORKFLOW_PATHS and _is_ordinary_nonexec_site_data(rel, is_exec)
-        )
+        }
 
         def _read_rel_bytes_pinned(rel_path: str) -> bytes:
             parts = rel_path.split("/")
@@ -1199,7 +1238,7 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                 for dfd in reversed(opened_dirs):
                     os.close(dfd)
 
-        # Phase 2: Fixed-point transitive worklist seeded with every non-exempt privileged file.
+        # Phase 2: Bounded O(bytes) fixed-point worklist seeded with every non-exempt privileged file.
         queue: list[str] = []
         queued: set[str] = set()
         for rel, is_exec in sorted(all_files.items()):
@@ -1220,13 +1259,56 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                 queued.add(cand)
                 queue.append(cand)
 
+        def _record_dir(dname: str) -> None:
+            prefix_slash = dname.strip("/") + "/"
+            if prefix_slash != "/" and prefix_slash not in dir_refs:
+                dir_refs.add(prefix_slash)
+                for fpath in sorted(all_files.keys()):
+                    if fpath.startswith(prefix_slash) and fpath not in queued:
+                        queued.add(fpath)
+                        queue.append(fpath)
+
+        def _match_candidate_str(
+            cand_raw: str,
+            *,
+            rel_dir: str,
+            source_rel: str,
+            is_canon_wf: bool,
+        ) -> None:
+            s = cand_raw.strip()
+            if not s or len(s) > 1024 or "\x00" in s or "\n" in s or "\r" in s:
+                return
+            trimmed = s
+            while trimmed.startswith("./"):
+                trimmed = trimmed[2:]
+            cand_root = posixpath.normpath(trimmed)
+            if cand_root != source_rel and cand_root in exempt_exact_set:
+                _record_exact(cand_root, is_authenticated_canon_release_wf=is_canon_wf)
+            if rel_dir:
+                cand_rel = posixpath.normpath(posixpath.join(rel_dir, s))
+                if cand_rel != source_rel and cand_rel in exempt_exact_set:
+                    _record_exact(cand_rel, is_authenticated_canon_release_wf=is_canon_wf)
+
+        def _bind_all_conservatively() -> None:
+            exact_refs.update(exempt_exact_set)
+            dir_refs.update({"device-trust/", "policy/", "plugins/keyring/"})
+
+        scan_deadline = time.monotonic() + MAX_PRIV_DEP_SCAN_SECONDS
+        scanned_bytes = 0
         idx = 0
         while idx < len(queue):
+            if idx >= MAX_PRIV_DEP_SCAN_FILES or time.monotonic() >= scan_deadline:
+                _bind_all_conservatively()
+                break
             rel = queue[idx]
             idx += 1
             raw_bytes = _read_rel_bytes_pinned(rel)
             if not raw_bytes:
                 continue
+            scanned_bytes += len(raw_bytes)
+            if scanned_bytes > MAX_PRIV_DEP_SCAN_BYTES:
+                _bind_all_conservatively()
+                break
             is_canon_wf = bool(
                 rel in _STANDARD_RELEASE_WORKFLOW_PATHS
                 and canon_release_wf_sha is not None
@@ -1234,6 +1316,8 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             )
             text = raw_bytes.decode("utf-8", errors="ignore")
             rel_dir = posixpath.dirname(rel)
+
+            # 1. Regex pass for root/data-dir refs (O(len(text))).
             for m in _PRIV_EXACT_REF_RE.finditer(text):
                 raw_cand = m.group(1)
                 while raw_cand.startswith("./"):
@@ -1243,27 +1327,59 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                     is_authenticated_canon_release_wf=is_canon_wf,
                 )
             for m in _PRIV_DIR_REF_RE.finditer(text):
-                dname = m.group(1).strip("/")
-                if dname:
-                    prefix_slash = dname + "/"
-                    if prefix_slash not in dir_refs:
-                        dir_refs.add(prefix_slash)
-                        for fpath in sorted(all_files.keys()):
-                            if fpath.startswith(prefix_slash) and fpath not in queued:
-                                queued.add(fpath)
-                                queue.append(fpath)
-            # H3: Check EVERY actual exempt file path directly (exact path + relative path from `dirname(rel)`),
-            # supporting spaces, UTF-8 filenames, sibling basenames, and `../` parent references without ASCII splitting!
-            for fpath in exempt_files:
-                if fpath == rel:
-                    continue
-                if fpath in text:
-                    _record_exact(fpath, is_authenticated_canon_release_wf=is_canon_wf)
-                    continue
-                if rel_dir:
-                    rel_to_cur = posixpath.relpath(fpath, rel_dir)
-                    if rel_to_cur in text:
-                        _record_exact(fpath, is_authenticated_canon_release_wf=is_canon_wf)
+                _record_dir(m.group(1))
+
+            # 2. Format-aware JSON string extraction (decodes \uXXXX Unicode escapes & spaces, H2!).
+            if rel.lower().endswith(".json"):
+                try:
+                    parsed = json.loads(text)
+                except Exception:  # noqa: BLE001
+                    # Conservative fallback if a privileged-referenced JSON file is malformed:
+                    for pref in ("device-trust/", "policy/", "plugins/keyring/"):
+                        if rel.startswith(pref):
+                            _record_dir(pref)
+                else:
+                    stack: list[Any] = [parsed]
+                    nodes = 0
+                    while stack:
+                        nodes += 1
+                        if nodes > 50000:
+                            _bind_all_conservatively()
+                            break
+                        obj = stack.pop()
+                        if isinstance(obj, str):
+                            _match_candidate_str(obj, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf)
+                            for m in _PRIV_EXACT_REF_RE.finditer(obj):
+                                raw_cand = m.group(1)
+                                while raw_cand.startswith("./"):
+                                    raw_cand = raw_cand[2:]
+                                _record_exact(posixpath.normpath(raw_cand), is_authenticated_canon_release_wf=is_canon_wf)
+                            for m in _PRIV_DIR_REF_RE.finditer(obj):
+                                _record_dir(m.group(1))
+                        elif isinstance(obj, dict):
+                            for k, v in obj.items():
+                                if isinstance(k, str):
+                                    stack.append(k)
+                                stack.append(v)
+                        elif isinstance(obj, list):
+                            stack.extend(obj)
+
+            # 3. Quoted string literals (decodes \uXXXX / escapes & preserves spaces in Python/YAML/TOML/shell, O(len(text))).
+            for m in _PRIV_QUOTED_STR_RE.finditer(text):
+                if m.group(1) is not None:
+                    decoded = _decode_quoted_literal(m.group(1), is_double=True)
+                else:
+                    decoded = _decode_quoted_literal(m.group(2), is_double=False)
+                _match_candidate_str(decoded, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf)
+
+            # 4. Unquoted YAML `key: value` strings (preserves spaces) & whitespace tokens (O(1) set lookup).
+            if rel.lower().endswith((".yml", ".yaml")):
+                for m in _PRIV_YAML_VAL_RE.finditer(text):
+                    _match_candidate_str(m.group(1), rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf)
+            for tok in text.split():
+                clean = tok.strip("\"'`(),;[]{}")
+                if clean and "." in clean:
+                    _match_candidate_str(clean, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf)
     finally:
         os.close(root_fd)
     return exact_refs, dir_refs
