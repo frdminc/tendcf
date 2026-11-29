@@ -3136,105 +3136,105 @@ def _extract_privileged_referenced_site_paths(
                 if not elts:
                     return False
                 e0 = elts[0]
-                if isinstance(e0, ast.Starred):
+                if not (isinstance(e0, ast.Constant) and isinstance(e0.value, str)):
+                    # Non-literal executable (`[prog_var, ...]`, `[*args, ...]`, etc.) cannot be proven non-shell -> fail closed!
                     return True
                 invokes_shell = False
-                if isinstance(e0, ast.Constant) and isinstance(e0.value, str):
-                    b0 = posixpath.basename(e0.value).lower()
-                    if b0 in _SHELL_INTERPRETER_BASENAMES:
-                        invokes_shell = True
-                    elif b0 == "env":
-                        idx_e = 1
-                        after_ddash = False
-                        while idx_e < len(elts):
-                            cur_e = elts[idx_e]
-                            if not (isinstance(cur_e, ast.Constant) and isinstance(cur_e.value, str)):
-                                # Computed/non-literal argument before the launched executable is resolved -> fail closed!
+                b0 = posixpath.basename(e0.value).lower()
+                if b0 in _SHELL_INTERPRETER_BASENAMES:
+                    invokes_shell = True
+                elif b0 == "env":
+                    idx_e = 1
+                    after_ddash = False
+                    while idx_e < len(elts):
+                        cur_e = elts[idx_e]
+                        if not (isinstance(cur_e, ast.Constant) and isinstance(cur_e.value, str)):
+                            # Computed/non-literal argument before the launched executable is resolved -> fail closed!
+                            return True
+                        tok_s = cur_e.value
+                        if not after_ddash:
+                            if tok_s == "--":
+                                after_ddash = True
+                                idx_e += 1
+                                continue
+                            if tok_s == "-":
+                                # POSIX synonym for `-i`
+                                idx_e += 1
+                                continue
+                            if tok_s.startswith("--"):
+                                if tok_s == "--split-string" or tok_s.startswith("--split-string="):
+                                    invokes_shell = True
+                                    break
+                                if tok_s in ("--unset", "--chdir", "--argv0"):
+                                    if idx_e + 1 < len(elts):
+                                        nxt_e = elts[idx_e + 1]
+                                        if not (isinstance(nxt_e, ast.Constant) and isinstance(nxt_e.value, str)):
+                                            return True
+                                    idx_e += 2
+                                    continue
+                                # GNU `env` signal options are `optional_argument`: bare forms consume NO
+                                # following argv element; only `=SIG` carries a signal list (R26 H1)!
+                                if tok_s in (
+                                    "--ignore-environment",
+                                    "--null",
+                                    "--debug",
+                                    "--block-signal",
+                                    "--default-signal",
+                                    "--ignore-signal",
+                                ) or tok_s.startswith(
+                                    (
+                                        "--unset=",
+                                        "--chdir=",
+                                        "--block-signal=",
+                                        "--default-signal=",
+                                        "--ignore-signal=",
+                                        "--argv0=",
+                                    )
+                                ):
+                                    idx_e += 1
+                                    continue
+                                # Unknown long option: cannot determine whether next token is an operand -> fail closed!
                                 return True
-                            tok_s = cur_e.value
-                            if not after_ddash:
-                                if tok_s == "--":
-                                    after_ddash = True
-                                    idx_e += 1
-                                    continue
-                                if tok_s == "-":
-                                    # POSIX synonym for `-i`
-                                    idx_e += 1
-                                    continue
-                                if tok_s.startswith("--"):
-                                    if tok_s == "--split-string" or tok_s.startswith("--split-string="):
-                                        invokes_shell = True
+                            if tok_s.startswith("-") and len(tok_s) >= 2:
+                                # Parse short option clusters per POSIX/BSD/GNU `env` (R25 H1):
+                                # `-i`/`-0`/`-v` take no operand; `-u`/`-C`/`-P`/`-a` take an operand (either
+                                # the remainder of the cluster or the next argv element if at cluster end);
+                                # `-S` splits a command string; unknown short flags fail closed!
+                                flags = tok_s[1:]
+                                consumed_next = False
+                                found_split = False
+                                for fi, fch in enumerate(flags):
+                                    if fch == "S":
+                                        found_split = True
                                         break
-                                    if tok_s in ("--unset", "--chdir", "--argv0"):
-                                        if idx_e + 1 < len(elts):
-                                            nxt_e = elts[idx_e + 1]
-                                            if not (isinstance(nxt_e, ast.Constant) and isinstance(nxt_e.value, str)):
-                                                return True
-                                        idx_e += 2
+                                    if fch in ("i", "0", "v"):
                                         continue
-                                    # GNU `env` signal options are `optional_argument`: bare forms consume NO
-                                    # following argv element; only `=SIG` carries a signal list (R26 H1)!
-                                    if tok_s in (
-                                        "--ignore-environment",
-                                        "--null",
-                                        "--debug",
-                                        "--block-signal",
-                                        "--default-signal",
-                                        "--ignore-signal",
-                                    ) or tok_s.startswith(
-                                        (
-                                            "--unset=",
-                                            "--chdir=",
-                                            "--block-signal=",
-                                            "--default-signal=",
-                                            "--ignore-signal=",
-                                            "--argv0=",
-                                        )
-                                    ):
-                                        idx_e += 1
-                                        continue
-                                    # Unknown long option: cannot determine whether next token is an operand -> fail closed!
+                                    if fch in ("u", "C", "P", "a"):
+                                        if fi + 1 == len(flags):
+                                            if idx_e + 1 < len(elts):
+                                                nxt_e = elts[idx_e + 1]
+                                                if not (isinstance(nxt_e, ast.Constant) and isinstance(nxt_e.value, str)):
+                                                    return True
+                                            consumed_next = True
+                                        break
                                     return True
-                                if tok_s.startswith("-") and len(tok_s) >= 2:
-                                    # Parse short option clusters per POSIX/BSD/GNU `env` (R25 H1):
-                                    # `-i`/`-0`/`-v` take no operand; `-u`/`-C`/`-P`/`-a` take an operand (either
-                                    # the remainder of the cluster or the next argv element if at cluster end);
-                                    # `-S` splits a command string; unknown short flags fail closed!
-                                    flags = tok_s[1:]
-                                    consumed_next = False
-                                    found_split = False
-                                    for fi, fch in enumerate(flags):
-                                        if fch == "S":
-                                            found_split = True
-                                            break
-                                        if fch in ("i", "0", "v"):
-                                            continue
-                                        if fch in ("u", "C", "P", "a"):
-                                            if fi + 1 == len(flags):
-                                                if idx_e + 1 < len(elts):
-                                                    nxt_e = elts[idx_e + 1]
-                                                    if not (isinstance(nxt_e, ast.Constant) and isinstance(nxt_e.value, str)):
-                                                        return True
-                                                consumed_next = True
-                                            break
-                                        return True
-                                    if found_split:
-                                        invokes_shell = True
-                                        break
-                                    idx_e += 2 if consumed_next else 1
-                                    continue
-                            # Both macOS/BSD and GNU `env` continue consuming `NAME=VALUE` assignments AFTER `--` (R25 H1)!
-                            if "=" in tok_s and not tok_s.startswith("="):
-                                idx_e += 1
+                                if found_split:
+                                    invokes_shell = True
+                                    break
+                                idx_e += 2 if consumed_next else 1
                                 continue
-                            prog_base = posixpath.basename(tok_s).lower()
-                            if prog_base == "env":
-                                after_ddash = False
-                                idx_e += 1
-                                continue
-                            if prog_base in _SHELL_INTERPRETER_BASENAMES:
-                                invokes_shell = True
-                            break
+                        # Both macOS/BSD and GNU `env` continue consuming `NAME=VALUE` assignments AFTER `--` (R25 H1)!
+                        if "=" in tok_s and not tok_s.startswith("="):
+                            idx_e += 1
+                            continue
+                        prog_base = posixpath.basename(tok_s).lower()
+                        if prog_base == "env":
+                            after_ddash = False
+                            idx_e += 1
+                            continue
+                        if prog_base in _SHELL_INTERPRETER_BASENAMES:
+                            invokes_shell = True
+                        break
                 if not invokes_shell:
                     return False
                 if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in elts):
@@ -3261,7 +3261,7 @@ def _extract_privileged_referenced_site_paths(
 
             def _scan_prog_and_argv_vec(prog_node: ast.AST, argv_node: ast.AST | None) -> bool:
                 """Decode `(executable, argv_sequence)` for `os.spawnv*` and `os.execv*` (R21 H5)."""
-                if isinstance(prog_node, ast.Starred):
+                if not (isinstance(prog_node, ast.Constant) and isinstance(prog_node.value, str)):
                     return True
                 if isinstance(argv_node, (ast.List, ast.Tuple)):
                     # Effective invocation uses `prog_node` as executable and `argv_node.elts[1:]` as arguments
@@ -3269,7 +3269,12 @@ def _extract_privileged_referenced_site_paths(
                     tail_elts = list(argv_node.elts[1:]) if argv_node.elts else []
                     if _scan_argv_shell_invocation([prog_node, *tail_elts]):
                         return True
-                    if _scan_argv_shell_invocation(argv_node.elts):
+                    if (
+                        argv_node.elts
+                        and isinstance(argv_node.elts[0], ast.Constant)
+                        and isinstance(argv_node.elts[0].value, str)
+                        and _scan_argv_shell_invocation(argv_node.elts)
+                    ):
                         return True
                     return False
                 if _is_shell_or_env_prog(prog_node):
@@ -3504,12 +3509,16 @@ def _extract_privileged_referenced_site_paths(
                         could_be_shell = False
                         has_dynamic_kw = False
                         dict_args_node: ast.AST | None = None
+                        exec_kw_node: ast.AST | None = None
                         for kw in node.keywords:
                             if kw.arg == "shell":
                                 if isinstance(kw.value, ast.Constant) and kw.value.value is False:
                                     explicit_shell_false = True
                                 else:
                                     could_be_shell = True
+                            elif kw.arg == "executable":
+                                if not (isinstance(kw.value, ast.Constant) and kw.value.value is None):
+                                    exec_kw_node = kw.value
                             elif kw.arg is None:
                                 # R20 H2: Conservatively inspect unpacked `**kwargs` mappings!
                                 if isinstance(kw.value, ast.Dict) and all(
@@ -3522,6 +3531,9 @@ def _extract_privileged_referenced_site_paths(
                                                 could_be_shell = True
                                         elif dk.value == "args" and dict_args_node is None:
                                             dict_args_node = dv
+                                        elif dk.value == "executable" and exec_kw_node is None:
+                                            if not (isinstance(dv, ast.Constant) and dv.value is None):
+                                                exec_kw_node = dv
                                 else:
                                     has_dynamic_kw = True
                                     could_be_shell = True
@@ -3575,9 +3587,33 @@ def _extract_privileged_referenced_site_paths(
                                 cmd_node is None and has_dynamic_kw
                             ):
                                 return True
-                            if isinstance(cmd_node, (ast.List, ast.Tuple)):
-                                if _scan_argv_shell_invocation(cmd_node.elts):
+                            if cmd_node is None:
+                                if node.keywords:
                                     return True
+                            elif isinstance(cmd_node, (ast.List, ast.Tuple)):
+                                if cmd_node.elts:
+                                    if exec_kw_node is not None:
+                                        if _scan_argv_shell_invocation([exec_kw_node, *cmd_node.elts[1:]]):
+                                            return True
+                                        if (
+                                            isinstance(cmd_node.elts[0], ast.Constant)
+                                            and isinstance(cmd_node.elts[0].value, str)
+                                            and _scan_argv_shell_invocation(cmd_node.elts)
+                                        ):
+                                            return True
+                                    elif _scan_argv_shell_invocation(cmd_node.elts):
+                                        return True
+                                elif exec_kw_node is not None and _scan_argv_shell_invocation([exec_kw_node]):
+                                    return True
+                            elif isinstance(cmd_node, ast.Constant) and isinstance(cmd_node.value, str):
+                                if exec_kw_node is not None and _scan_argv_shell_invocation([exec_kw_node]):
+                                    return True
+                                if _scan_argv_shell_invocation([cmd_node]):
+                                    return True
+                            else:
+                                # Non-literal argv (e.g. `argv = [...]; subprocess.run(argv)` or `subprocess.run(get_cmd())`)
+                                # cannot be proven non-shell statically -> fail closed (consistent with `pty.spawn` R23 H2)!
+                                return True
                     if targets_c & _PY_QUALIFIED_EXEC_FUNCS:
                         if _scan_exec_or_spawn_call(node, targets_c):
                             return True

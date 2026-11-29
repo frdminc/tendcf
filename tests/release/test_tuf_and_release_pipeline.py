@@ -5231,6 +5231,80 @@ class ReleasePipelineTests(unittest.TestCase):
                 "R26 H1 negative control: bare and =SIG GNU env signal options launching /usr/bin/printf must not hold",
             )
 
+    def test_pr133_bot_p1_nonliteral_subprocess_argv_regression(self) -> None:
+        """Direct regression suite for PR #133 Codex bot P1: fail closed when subprocess/exec argv or executable is non-literal."""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for case_name, py_body, expect_inc_all in (
+                (
+                    "bot_exact_repro",
+                    "import subprocess\nargv = ['bash', '-c', 'source *.yml']\nsubprocess.run(argv)\n",
+                    True,
+                ),
+                (
+                    "kw_args_var",
+                    "import subprocess\nargv = ['bash', '-c', 'source *.yml']\nsubprocess.run(args=argv)\n",
+                    True,
+                ),
+                (
+                    "dynamic_call_argv",
+                    "import subprocess\ndef get_cmd(): return ['bash', '-c', 'source *.yml']\nsubprocess.run(get_cmd())\n",
+                    True,
+                ),
+                (
+                    "nonliteral_prog_in_list",
+                    "import subprocess\nprog = 'bash'\nsubprocess.run([prog, '-c', 'source *.yml'])\n",
+                    True,
+                ),
+                (
+                    "executable_override_shell",
+                    'import subprocess\nsubprocess.run(["/bin/echo", "-c", "source *.yml"], executable="/bin/sh")\n',
+                    False,
+                ),
+                (
+                    "nonliteral_spawnv_prog",
+                    'import os\nprog = "/bin/sh"\nos.spawnv(os.P_WAIT, prog, ["sh", "-c", "source *.yml"])\n',
+                    True,
+                ),
+            ):
+                sa, sb = d / f"p1-{case_name}-a", d / f"p1-{case_name}-b"
+                for root, sv in ((sa, "a: 1\n"), (sb, "a: 2\n")):
+                    (root / "scripts").mkdir(parents=True)
+                    (root / "services.yml").write_text(sv, encoding="utf-8")
+                    (root / "scripts" / "helper.py").write_text(py_body, encoding="utf-8")
+                exact_s, _dirs_s, inc_s = _RP._extract_privileged_referenced_site_paths(sa)
+                self.assertEqual(
+                    inc_s,
+                    expect_inc_all,
+                    f"PR133 P1 ({case_name}): unexpected include_all={inc_s} (expected {expect_inc_all})",
+                )
+                if not expect_inc_all:
+                    self.assertIn("services.yml", exact_s)
+                self.assertIsNotNone(
+                    _RP.classify_site_diff_plugin_free(sa, sb),
+                    f"PR133 P1 ({case_name}): must hold when services.yml changes",
+                )
+
+            # Negative controls: literal non-shell subprocess argv (including dynamic non-shell argument) must not hold!
+            na, nb = d / "p1-neg-a", d / "p1-neg-b"
+            for root, sv in ((na, "a: 1\n"), (nb, "a: 2\n")):
+                (root / "scripts").mkdir(parents=True)
+                (root / "services.yml").write_text(sv, encoding="utf-8")
+                (root / "scripts" / "ok.py").write_text(
+                    "import subprocess\n"
+                    "msg = 'hello'\n"
+                    'subprocess.run(["/bin/echo", msg])\n'
+                    'subprocess.run("/bin/echo")\n'
+                    'subprocess.run(["/bin/echo", "ok"], executable=None)\n',
+                    encoding="utf-8",
+                )
+            _ex_n, _dr_n, inc_n = _RP._extract_privileged_referenced_site_paths(na)
+            self.assertFalse(inc_n, "PR133 P1 negative control: literal non-shell subprocess must not fail closed")
+            self.assertIsNone(
+                _RP.classify_site_diff_plugin_free(na, nb),
+                "PR133 P1 negative control: literal non-shell subprocess must not hold on unrelated services.yml diff",
+            )
+
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")
         rel_text = (REPO / "deploy" / "ci" / "site-private-release.yml").read_text(encoding="utf-8")
