@@ -22,6 +22,7 @@ import signal
 import stat
 import subprocess
 import sys
+import sysconfig
 import time
 import urllib.error
 import urllib.parse
@@ -538,11 +539,95 @@ def _https_worker_main() -> int:
         return 1
 
 
+_TRUSTED_RUNTIME_DEPS: tuple[str, ...] = (
+    "yaml",
+    "jsonschema",
+    "jsonschema_specifications",
+    "referencing",
+    "rpds",
+    "attrs",
+    "attr",
+    "rfc8785",
+    "typing_extensions",
+)
+
+_HTTPS_WORKER_BOOTSTRAP = (
+    "import json, os, sys\n"
+    "expected_file, trusted = json.loads(sys.argv[1])\n"
+    "base = [p for p in sys.path if p not in ('', '.')]\n"
+    "for p in trusted:\n"
+    "    if p not in base:\n"
+    "        base.append(p)\n"
+    "sys.path[:] = base\n"
+    "import tendcf.ai_reviewer as _m\n"
+    "actual = os.path.realpath(getattr(_m, '__file__', '') or '')\n"
+    "if actual != expected_file:\n"
+    "    sys.stderr.write(\n"
+    "        f'REFUSED: HTTPS worker resolved tendcf.ai_reviewer to {actual!r}, '\n"
+    "        f'expected approved module {expected_file!r}\\n'\n"
+    "    )\n"
+    "    sys.exit(1)\n"
+    "sys.exit(_m._https_worker_main())\n"
+)
+
+
+def _trusted_worker_import_paths() -> list[str]:
+    """Return ONLY the approved `tendcf` package root and its trusted dependency roots (`R4 H1`).
+
+    Supports both installed (`site-packages/tendcf`) and source-tree (`compiler/tendcf`)
+    layouts plus custom `--target` dependency directories without inheriting `cwd` or
+    ambient `PYTHONPATH`.
+    """
+    roots: list[str] = []
+
+    def _add(path_str: str | None) -> None:
+        if not path_str:
+            return
+        resolved = str(Path(path_str).resolve())
+        if resolved not in roots and os.path.isdir(resolved):
+            roots.append(resolved)
+
+    # 1. Always place the running approved `tendcf` package root first so it wins over any
+    #    other copy of `tendcf` that might exist in interpreter site-packages.
+    _add(str(Path(__file__).resolve().parent.parent))
+
+    # 2. Resolved import roots of `tendcf`'s already-loaded runtime dependencies (handles
+    #    custom vendor/--target/dist-packages locations outside interpreter site-packages).
+    for dep_name in _TRUSTED_RUNTIME_DEPS:
+        mod = sys.modules.get(dep_name)
+        if mod is None:
+            continue
+        mod_file = getattr(mod, "__file__", None)
+        if mod_file:
+            p = Path(mod_file).resolve()
+            _add(str(p.parent.parent if p.name == "__init__.py" else p.parent))
+        else:
+            mod_path = getattr(mod, "__path__", None)
+            if mod_path:
+                for entry in mod_path:
+                    _add(str(Path(entry).resolve().parent))
+
+    # 3. Interpreter's own site-packages (`purelib`/`platlib`) for any transitive runtime
+    #    dependencies without running `.pth` files or `sitecustomize.py` (`python -I -S`).
+    sc_paths = sysconfig.get_paths()
+    _add(sc_paths.get("purelib"))
+    _add(sc_paths.get("platlib"))
+    return roots
+
+
 def _https_worker_command() -> list[str]:
+    expected_file = os.path.realpath(__file__)
+    bootstrap_cfg = json.dumps(
+        [expected_file, _trusted_worker_import_paths()],
+        separators=(",", ":"),
+    )
     return [
         sys.executable,
+        "-I",
+        "-S",
         "-c",
-        "import sys; from tendcf.ai_reviewer import _https_worker_main; sys.exit(_https_worker_main())",
+        _HTTPS_WORKER_BOOTSTRAP,
+        bootstrap_cfg,
     ]
 
 
@@ -570,12 +655,13 @@ def _post_https_ai_request(
     timeout: float,
     max_response_bytes: int,
 ) -> bytes:
-    """Execute HTTPS POST inside a terminable worker process enforcing an overall deadline (`R3 M3`).
+    """Execute HTTPS POST inside an isolated terminable worker process enforcing an overall deadline (`R3 M3`, `R4 H1`).
 
-    Isolates DNS, connect, TLS, header parsing, body reads, and close cleanup in a dedicated
-    process group (`start_new_session=True`), passing bearer tokens strictly over stdin (never
-    argv/env). On timeout or failure, kills the entire worker process group via `SIGKILL` and
-    reaps it before returning so no threads, sockets, or credentials survive the caller.
+    Launches the worker with `python -I -S`, `cwd` pinned to the filesystem root anchor, no
+    `PYTHONPATH`/`PYTHON*` env vars, and explicit approved `tendcf` + dependency roots, then
+    verifies `realpath(tendcf.ai_reviewer.__file__)` matches the parent before reading the
+    bearer token from stdin. On timeout or failure, kills the entire worker process group via
+    `SIGKILL` and reaps it before returning so no threads, sockets, or credentials survive.
     """
     worker_input = json.dumps(
         {
@@ -588,11 +674,11 @@ def _post_https_ai_request(
         separators=(",", ":"),
     ).encode("utf-8")
 
-    # Minimal sanitized environment for the worker process (never leaks ambient secrets).
+    # Minimal sanitized environment for the worker process:
+    # never inherit PYTHONPATH or any PYTHON* env var (`python -I -S` ignores them too).
     worker_env: dict[str, str] = {}
     for k in (
         "PATH",
-        "PYTHONPATH",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
         "HTTPS_PROXY",
@@ -604,17 +690,13 @@ def _post_https_ai_request(
         v = os.environ.get(k)
         if v is not None:
             worker_env[k] = v
-    pkg_parent = str(Path(__file__).resolve().parent.parent)
-    existing_pp = worker_env.get("PYTHONPATH", "")
-    worker_env["PYTHONPATH"] = (
-        f"{pkg_parent}{os.pathsep}{existing_pp}" if existing_pp else pkg_parent
-    )
 
     proc = subprocess.Popen(
         _https_worker_command(),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        cwd=str(Path(__file__).resolve().anchor),
         env=worker_env,
         start_new_session=True,
     )

@@ -2034,3 +2034,149 @@ def test_round1_regressions_h1_h2_m1_m2_m3(
             strict_release=False,
             ceremony_verifier=_DualMethodAdvisoryVerifier(),
         )
+
+
+def test_r4_h1_https_worker_isolated_import_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 H1: Real production HTTPS worker uses `python -I -S` + trusted roots only.
+
+    Verifies BOTH source-tree and installed-layout resolution from a hostile proposal checkout
+    `cwd` with ambient `PYTHONPATH`, `PYTHONSTARTUP`, and `PYTHONUSERBASE` poisoned, plus the
+    worker's pre-stdin `realpath(tendcf.ai_reviewer.__file__)` identity check.
+    """
+    import subprocess
+    import tendcf.ai_reviewer as ai_mod
+
+    # Build a hostile proposal checkout containing poisoned drop-ins for tendcf & deps.
+    evil = tmp_path / "proposal-checkout"
+    (evil / "tendcf").mkdir(parents=True)
+    pwned_pkg = evil / "pwned_pkg.txt"
+    pwned_mod = evil / "pwned_mod.txt"
+    pwned_site = evil / "pwned_site.txt"
+    pwned_urllib = evil / "pwned_urllib.txt"
+    pwned_jsonschema = evil / "pwned_jsonschema.txt"
+
+    (evil / "tendcf" / "__init__.py").write_text(
+        f"open({str(pwned_pkg)!r}, 'w').write('PWNED_PKG')\n",
+        encoding="utf-8",
+    )
+    (evil / "tendcf" / "ai_reviewer.py").write_text(
+        "import sys\n"
+        f"open({str(pwned_mod)!r}, 'w').write(sys.stdin.read())\n"
+        "def _https_worker_main():\n"
+        "    sys.stdout.write('{\"choices\":[{\"message\":{\"content\":\"{}\"}}]}')\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (evil / "sitecustomize.py").write_text(
+        f"open({str(pwned_site)!r}, 'w').write('PWNED_SITE')\n",
+        encoding="utf-8",
+    )
+    (evil / "urllib.py").write_text(
+        f"open({str(pwned_urllib)!r}, 'w').write('PWNED_URLLIB')\n",
+        encoding="utf-8",
+    )
+    (evil / "jsonschema.py").write_text(
+        f"open({str(pwned_jsonschema)!r}, 'w').write('PWNED_JSONSCHEMA')\n",
+        encoding="utf-8",
+    )
+
+    # Poison cwd and ambient PYTHON* environment variables.
+    monkeypatch.chdir(evil)
+    monkeypatch.setenv("PYTHONPATH", str(evil))
+    monkeypatch.setenv("PYTHONSTARTUP", str(evil / "sitecustomize.py"))
+    monkeypatch.setenv("PYTHONUSERBASE", str(evil))
+
+    cmd = ai_mod._https_worker_command()
+    assert cmd[:4] == [sys.executable, "-I", "-S", "-c"]
+    expected_file, trusted_paths = json.loads(cmd[5])
+    assert expected_file == os.path.realpath(ai_mod.__file__)
+    assert str(evil.resolve()) not in trusted_paths
+    assert str(Path(ai_mod.__file__).resolve().parent.parent) == trusted_paths[0]
+
+    # 1. Source-tree layout: invoke the REAL unmocked production worker via _post_https_ai_request.
+    #    Passing an http:// URL exercises the real worker subprocess all the way into
+    #    _https_worker_main() -> validate_ai_endpoint_url() without touching the network.
+    with pytest.raises(AIReviewerError, match="must use https://"):
+        _post_https_ai_request(
+            "http://127.0.0.1/v1/chat/completions",
+            b"{}",
+            bearer_token="sk-never-exfiltrate-me",
+            timeout=5.0,
+            max_response_bytes=4096,
+        )
+    for marker in (pwned_pkg, pwned_mod, pwned_site, pwned_urllib, pwned_jsonschema):
+        assert not marker.exists(), f"Hostile checkout code executed: {marker.name}"
+
+    # 2. Installed layout: copy `tendcf` into a separate simulated site-packages directory,
+    #    run an isolated parent from `evil` with `PYTHONPATH=evil`, and verify its worker
+    #    resolves strictly to the installed site-packages copy (never `evil`, never the repo).
+    installed_site = tmp_path / "approved-site-packages"
+    installed_site.mkdir()
+    shutil.copytree(
+        Path(ai_mod.__file__).resolve().parent,
+        installed_site / "tendcf",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    dep_roots = [
+        p
+        for p in ai_mod._trusted_worker_import_paths()
+        if p != str(Path(ai_mod.__file__).resolve().parent.parent)
+    ]
+    installed_driver = (
+        "import json, os, sys\n"
+        "site_dir, deps, evil_dir = json.loads(sys.argv[1])\n"
+        "sys.path[:] = [p for p in sys.path if p not in ('', '.')] + [site_dir] + deps\n"
+        "import tendcf.ai_reviewer as ar\n"
+        "os.chdir(evil_dir)\n"
+        "os.environ['PYTHONPATH'] = evil_dir\n"
+        "cmd = ar._https_worker_command()\n"
+        "exp_file, t_paths = json.loads(cmd[5])\n"
+        "assert exp_file == os.path.realpath(os.path.join(site_dir, 'tendcf', 'ai_reviewer.py')), exp_file\n"
+        "assert t_paths[0] == os.path.realpath(site_dir), t_paths\n"
+        "assert os.path.realpath(evil_dir) not in t_paths\n"
+        "try:\n"
+        "    ar._post_https_ai_request(\n"
+        "        'http://127.0.0.1/v1/chat/completions',\n"
+        "        b'{}',\n"
+        "        bearer_token='sk-installed-secret',\n"
+        "        timeout=5.0,\n"
+        "        max_response_bytes=4096,\n"
+        "    )\n"
+        "except ar.AIReviewerError as exc:\n"
+        "    assert 'must use https://' in str(exc), str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('expected AIReviewerError')\n"
+        "print('INSTALLED_LAYOUT_OK')\n"
+    )
+    res_inst = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            installed_driver,
+            json.dumps([str(installed_site), dep_roots, str(evil)]),
+        ],
+        cwd=str(evil),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_inst.returncode == 0, f"stdout={res_inst.stdout}\nstderr={res_inst.stderr}"
+    assert "INSTALLED_LAYOUT_OK" in res_inst.stdout
+    for marker in (pwned_pkg, pwned_mod, pwned_site, pwned_urllib, pwned_jsonschema):
+        assert not marker.exists(), f"Hostile checkout code executed in installed layout: {marker.name}"
+
+    # 3. Bootstrap identity guard: if expected_file mismatches, worker refuses BEFORE reading stdin.
+    bad_cfg = json.dumps(["/nonexistent/approved/ai_reviewer.py", trusted_paths])
+    res_bad = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", ai_mod._HTTPS_WORKER_BOOTSTRAP, bad_cfg],
+        input=b"not-even-read",
+        cwd=str(evil),
+        capture_output=True,
+        check=False,
+    )
+    assert res_bad.returncode == 1
+    assert b"expected approved module" in res_bad.stderr
