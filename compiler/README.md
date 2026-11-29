@@ -142,6 +142,17 @@ uv run tendcf compile \
   `--check-releasable`). Populate and verify the offline cache from a local git
   checkout or mirror with `tendcf lock cache-input --namespace NS --repo PATH`
   (optional `--verify-ref` for Gate 1 ancestry) and `tendcf lock verify`.
+- **Gate 1 trust-root checks, opt-in network fetch, and D-b recipe verdicts (`tendcf lock fetch|gate1`, `tendcf recipe`, `tendcf eval-nix --verdicts`):**
+  `tendcf lock fetch` opts into HTTPS-only fetching into an ephemeral `0700`
+  bare repo with Gate 1 Rule 3 `rev` ancestry and `tree` verification before
+  promoting into the offline cache (`tendcf compile` and `tendcf lock verify`
+  stay strictly offline). `tendcf lock gate1` enforces the protected-base
+  `site-trust-root.json` (`tendcf.url`, `tendcf.branches`, dual-change refusal,
+  and four-rule branch protection verification). `tendcf recipe scan|record|verify`
+  and `tendcf eval-nix --verdicts FILE [--strict-release]` enforce D-b
+  whole-tree dir-fd digesting, deterministic Nix static scanning, advisory
+  `import-verdicts.json` verification, `external_import.without_ai` handling,
+  and fail-closed Guix/Guile refusal.
 - **XDG runtime state:** `workspace.state_dir()` (`$XDG_STATE_HOME/tendcf` or
   `~/.local/state/tendcf`) and `workspace.cache_dir()` (`$XDG_CACHE_HOME/tendcf`
   or `~/.cache/tendcf`) keep mutable state out of git checkouts.

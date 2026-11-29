@@ -267,8 +267,11 @@ Development happens in task worktrees, not in a deploy checkout.
   `--allow-tainted`, and fails `--check-releasable` / `assert_releasable()`
   (offline content-addressed `site.lock` tree verification and untainted pinned
   foreign `services.yml` composition are implemented in `tendcf/input_cache.py`
-  and `tendcf lock`; network fetching, Gate 1 trust-root checks, and D-b
-  executable Nix/Guile import verdict enforcement remain Step 6c).
+  and `tendcf lock`; opt-in HTTPS-only network fetching, Gate 1 trust-root and
+  branch-protection checks, and D-b executable Nix/Guile import verdict
+  enforcement are implemented in `tendcf/trust_root.py`, `tendcf/lock_fetch.py`,
+  `tendcf/import_verdict.py`, `tendcf lock fetch|gate1`, `tendcf recipe`, and
+  `tendcf eval-nix --verdicts`; full two-job CI signing pipelines remain Step 6d).
   Future release/signing pipelines (§9.11) MUST call the release
   gate and MUST NOT accept artifacts from an override build (an override path
   is unpinned, and D46 amendment (9)(b) (D-b) requires release compiles to

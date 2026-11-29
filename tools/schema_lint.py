@@ -89,7 +89,7 @@ BYTE_CLASS_DIR = EXAMPLE_DIR / "broken-bytes"
 PROJECTION_DIR = EXAMPLE_DIR / "broken-projection"
 GOLDEN = EXAMPLE_DIR / "host_specific.json"
 PROJECTOR = Path(__file__).resolve().with_name("projector.py")
-EXPECTED_BROKEN = 254
+EXPECTED_BROKEN = 262
 EXPECTED_BYTE_CLASS = 6
 EXPECTED_PROJECTION = 38
 
@@ -102,6 +102,8 @@ EXAMPLES: dict[str, tuple[str, bool]] = {
     "roles.yml": ("roles.schema.json", False),
     "launchd-writers.yml": ("launchd-writers.schema.json", False),
     "site-lock.json": ("site-lock.schema.json", False),
+    "site-trust-root.json": ("site-trust-root.schema.json", False),
+    "import-verdicts.json": ("import-verdicts.schema.json", False),
     "report-rows.yml": ("report-row.schema.json", True),
     "audit-envelopes.yml": ("audit-envelope.schema.json", True),
     "goal-file.json": ("goal-file.schema.json", False),
@@ -150,7 +152,7 @@ OUTPUT_ONLY_EXAMPLES = frozenset({"host_specific.json"})
 # family artifacts. They still pass Layer 3 (canonical JCS bytes, NFC, no
 # duplicate keys), Layer 4 (schema), and Layer 5 (cross-file), and are excluded
 # only from the per-host `host` agreement check in `check_goal_file_family()`.
-SITE_WIDE_JSON_EXAMPLES = frozenset({"site-lock.json"})
+SITE_WIDE_JSON_EXAMPLES = frozenset({"site-lock.json", "site-trust-root.json", "import-verdicts.json"})
 
 # Both answers to one ceremony, held to the same rules. §11 requires a
 # reject-with-annotations fixture, and one accept fixture cannot supply it:
@@ -2013,6 +2015,54 @@ def check_cross_file(loaded: dict[str, Any]) -> None:
                         )
                     else:
                         seen_ns[ns] = input_name
+
+    # --- site-trust-root.json ----------------------------------------------
+    trust_root = loaded.get("site-trust-root.json")
+    if isinstance(trust_root, dict):
+        tr_tendcf = trust_root.get("tendcf")
+        if isinstance(tr_tendcf, dict):
+            tr_url = tr_tendcf.get("url")
+            if isinstance(tr_url, str):
+                url_err = _site_lock_url_error(tr_url)
+                if url_err is not None:
+                    fail(
+                        f"site-trust-root: invalid tendcf.url {tr_url!r}: {url_err}",
+                        rule=RULE_CROSS_FILE,
+                    )
+            tr_branches = tr_tendcf.get("branches")
+            if isinstance(tr_branches, list):
+                for br in tr_branches:
+                    if isinstance(br, str):
+                        ref_err = _site_lock_ref_error(br)
+                        if ref_err is not None:
+                            fail(
+                                f"site-trust-root: invalid tendcf branch {br!r}: {ref_err}",
+                                rule=RULE_CROSS_FILE,
+                            )
+
+    # --- import-verdicts.json ----------------------------------------------
+    verdicts_doc = loaded.get("import-verdicts.json")
+    if isinstance(verdicts_doc, dict):
+        vmap = verdicts_doc.get("verdicts")
+        if isinstance(vmap, dict):
+            for key, entry in sorted(vmap.items()):
+                if not isinstance(entry, dict):
+                    continue
+                tree_val = entry.get("tree")
+                if isinstance(tree_val, str) and tree_val != key:
+                    fail(
+                        f"import-verdicts: key {key!r} does not match entry.tree {tree_val!r}",
+                        rule=RULE_CROSS_FILE,
+                    )
+                override = entry.get("ceremony_override")
+                if isinstance(override, dict):
+                    bound_tree = override.get("bound_tree")
+                    if isinstance(bound_tree, str) and bound_tree != key:
+                        fail(
+                            f"import-verdicts: entry {key!r} ceremony_override.bound_tree "
+                            f"{bound_tree!r} does not match entry tree",
+                            rule=RULE_CROSS_FILE,
+                        )
 
 
 _SITE_LOCK_URL_RE = re.compile(

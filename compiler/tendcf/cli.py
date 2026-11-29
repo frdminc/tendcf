@@ -48,12 +48,20 @@ from typing import Any
 
 from . import __version__
 from .compile import SUPERVISORS, CompileError, HostSpec, compile_host
+from .import_verdict import (
+    ImportVerdictError,
+    load_import_verdicts,
+    validate_recipe_frontend,
+    verify_recipe_verdict,
+)
 from .input_cache import (
     InputCacheError,
     assert_isolated_input_cache_path,
     default_input_cache_dir,
 )
 from .lock_cli import register_lock_subparser
+from .recipe_cli import register_recipe_subparser
+from .trust_root import DEFAULT_WITHOUT_AI, WITHOUT_AI_VALUES
 from .lockfile import (
     LockfileError,
     SiteLock,
@@ -1022,6 +1030,39 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
         print("tendcf: ERROR: --recipe-dir must not be empty or contain NUL bytes", file=sys.stderr)
         return 2
     try:
+        validate_recipe_frontend(args.frontend)
+    except ImportVerdictError as exc:
+        print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
+        return 1
+
+    need_verdict = bool(args.require_verdict or args.strict_release or args.verdicts is not None)
+    if need_verdict:
+        if args.verdicts is None:
+            print(
+                "tendcf: REFUSED: --require-verdict / --strict-release requires --verdicts FILE "
+                "(decision D-b; external recipes must have a digest-bound accepting verdict)",
+                file=sys.stderr,
+            )
+            return 1
+        target_dir = Path(args.recipe_dir).expanduser() if args.recipe_dir is not None else Path(args.file).expanduser().parent
+        try:
+            tendcf_root = _resolve_dev_plugin_root(_tendcf_dir(None))
+            schemas = Schemas(tendcf_root / "schema") if (tendcf_root / "schema").is_dir() else None
+            store = load_import_verdicts(Path(args.verdicts).expanduser(), schemas=schemas)
+            verdict_res = verify_recipe_verdict(
+                target_dir,
+                store,
+                frontend=args.frontend,
+                without_ai=args.without_ai,
+                strict_release=bool(args.strict_release),
+            )
+        except (ImportVerdictError, LockfileError, PluginError, OSError) as exc:
+            print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
+            return 1
+        for warn in verdict_res.warnings:
+            print(f"tendcf: {warn}", file=sys.stderr)
+
+    try:
         nix_plugin = load_plugin(
             "frontend",
             "nix",
@@ -1316,6 +1357,34 @@ def build_parser() -> argparse.ArgumentParser:
         dest="recipe_dir",
         help="allowed recipe directory passed to nix-instantiate -I (default: parent directory of FILE)",
     )
+    e.add_argument(
+        "--frontend",
+        default="nix",
+        help="executable recipe frontend (only 'nix' allowed; 'guile'/'guix' refused fail-closed)",
+    )
+    e.add_argument(
+        "--verdicts",
+        help="canonical import-verdicts.json store enforcing D-b digest-bound recipe verdict before evaluation",
+    )
+    e.add_argument(
+        "--require-verdict",
+        dest="require_verdict",
+        action="store_true",
+        help="require a verified D-b verdict bound to the complete -I recipe tree before launching nix-instantiate",
+    )
+    e.add_argument(
+        "--strict-release",
+        dest="strict_release",
+        action="store_true",
+        help="enforce Job B' strict verdict mode (implies --require-verdict; refuses unavailable AI without ceremony override)",
+    )
+    e.add_argument(
+        "--without-ai",
+        dest="without_ai",
+        choices=list(WITHOUT_AI_VALUES),
+        default=DEFAULT_WITHOUT_AI,
+        help="external_import.without_ai policy for local runs when AI review is unavailable",
+    )
     e.set_defaults(func=cmd_eval_nix)
 
     imp = sub.add_parser("import", help="run a site-pinned importer plugin (in-tree, contrib, or out-of-tree)")
@@ -1334,6 +1403,7 @@ def build_parser() -> argparse.ArgumentParser:
     imp.set_defaults(func=cmd_import)
 
     register_lock_subparser(sub)
+    register_recipe_subparser(sub)
     register_plugin_subparser(sub)
     return parser
 
