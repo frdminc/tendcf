@@ -1185,8 +1185,11 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                     "--input-name and --recipe-entrypoints require --site-lock FILE (or --site containing site.lock)"
                 )
 
+            def _reject_ep_const(token: str) -> Any:
+                raise ImportVerdictError(f"recipe-entrypoints.json contains forbidden JSON constant {token!r}")
+
             def _parse_ep_bytes(ep_bytes: bytes) -> None:
-                raw_ep = json.loads(ep_bytes.decode("utf-8"))
+                raw_ep = json.loads(ep_bytes.decode("utf-8"), parse_constant=_reject_ep_const)
                 if not isinstance(raw_ep, dict):
                     raise ImportVerdictError("recipe-entrypoints.json must be a JSON object")
                 for ek, ev in raw_ep.items():
@@ -1205,9 +1208,15 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                         raise ImportVerdictError(f"unsafe entrypoint path in recipe-entrypoints.json: {ev!r}")
                     ep_map[ek] = ev
 
-            # M3 + M4: Open candidate directory ONCE and read BOTH `site.lock` AND any sibling
-            # `recipe-entrypoints.json` (implicit OR explicitly named in the same directory!) through
-            # that exact same `dir_fd`, enforcing exact filename casing (refusing case-only aliases)!
+            # M3 + M4 (R13/R14): Open candidate directory ONCE for unambiguous sibling spellings
+            # (never lexically cancelling `..` across symlinks); for any other spelling, anchor the
+            # requested parent while `cand_dir_fd` is still open and compare `(st_dev, st_ino)`
+            # directory identity so parent traversals read the requested map and same-directory
+            # aliases reuse `cand_dir_fd` (refusing mid-open directory swaps)!
+            def _raw_parent_components(dir_path: Path) -> tuple[str, ...]:
+                raw_parts = dir_path.parts if dir_path.is_absolute() else Path(os.getcwd()).parts + dir_path.parts
+                return tuple(part for part in raw_parts if part != ".")
+
             def _load_ep_from_dir_fd(
                 dir_fd: int,
                 dir_resolved: Path,
@@ -1235,16 +1244,14 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                 if required:
                     raise ImportVerdictError(f"recipe-entrypoints.json not found at {dir_resolved / leaf_name}")
 
-            ep_loaded_via_cand_fd = False
             if lock_file is not None:
-                ep_is_sibling = (
-                    ep_file_arg is None
-                    or (
-                        ep_file is not None
-                        and os.path.abspath(os.fspath(ep_file.parent))
-                        == os.path.abspath(os.fspath(lock_file.parent))
-                    )
+                lock_parent_parts = _raw_parent_components(lock_file.parent)
+                ep_parent_parts = (
+                    _raw_parent_components(ep_file.parent)
+                    if (ep_file_arg is not None and ep_file is not None)
+                    else lock_parent_parts
                 )
+                unambiguous_sibling = ep_file_arg is None or ep_parent_parts == lock_parent_parts
                 cand_dir_fd, cand_dir_resolved = open_trusted_dir_fd(
                     lock_file.parent, label="candidate site directory"
                 )
@@ -1273,8 +1280,12 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                     ):
                         raise ImportVerdictError(f"site.lock not found at {lock_file}")
 
-                    if ep_is_sibling:
-                        ep_leaf = ep_file.name if (ep_file_arg is not None and ep_file is not None) else "recipe-entrypoints.json"
+                    if unambiguous_sibling:
+                        ep_leaf = (
+                            ep_file.name
+                            if (ep_file_arg is not None and ep_file is not None)
+                            else "recipe-entrypoints.json"
+                        )
                         _load_ep_from_dir_fd(
                             cand_dir_fd,
                             cand_dir_resolved,
@@ -1282,30 +1293,62 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                             ep_leaf,
                             required=(ep_file_arg is not None),
                         )
-                        ep_loaded_via_cand_fd = True
+                    else:
+                        assert ep_file is not None
+                        ep_parent_fd, ep_parent_resolved = open_trusted_dir_fd(
+                            ep_file.parent, label="recipe-entrypoints.json parent"
+                        )
+                        try:
+                            cand_stat = os.fstat(cand_dir_fd)
+                            ep_parent_stat = os.fstat(ep_parent_fd)
+                            if os.path.samestat(cand_stat, ep_parent_stat):
+                                _load_ep_from_dir_fd(
+                                    cand_dir_fd,
+                                    cand_dir_resolved,
+                                    cand_names,
+                                    ep_file.name,
+                                    required=True,
+                                )
+                            else:
+                                if ep_parent_resolved == cand_dir_resolved:
+                                    raise ImportVerdictError(
+                                        f"candidate directory {cand_dir_resolved} and recipe-entrypoints parent "
+                                        f"{ep_file.parent} resolved to the same path with different directory "
+                                        "identities (directory moved or replaced during open, M4)"
+                                    )
+                                if tuple(p.lower() for p in ep_parent_parts) == tuple(
+                                    p.lower() for p in lock_parent_parts
+                                ):
+                                    try:
+                                        cur_lock_stat = os.stat(lock_file.parent)
+                                    except OSError as exc:
+                                        raise ImportVerdictError(
+                                            f"candidate directory {lock_file.parent} became unavailable during open: "
+                                            f"{exc} (M4)"
+                                        ) from exc
+                                    if not os.path.samestat(cur_lock_stat, cand_stat):
+                                        raise ImportVerdictError(
+                                            f"candidate directory {lock_file.parent} changed identity during open "
+                                            f"while opening case-alias recipe-entrypoints parent {ep_file.parent} (M4)"
+                                        )
+                                ep_names = set(
+                                    list_dir_fd_names(
+                                        ep_parent_fd,
+                                        label="recipe-entrypoints.json parent",
+                                        display_dir=ep_parent_resolved,
+                                    )
+                                )
+                                _load_ep_from_dir_fd(
+                                    ep_parent_fd,
+                                    ep_parent_resolved,
+                                    ep_names,
+                                    ep_file.name,
+                                    required=True,
+                                )
+                        finally:
+                            os.close(ep_parent_fd)
                 finally:
                     os.close(cand_dir_fd)
-
-            if ep_file_arg is not None and not ep_loaded_via_cand_fd:
-                assert ep_file is not None
-                ep_parent_fd, ep_parent_resolved = open_trusted_dir_fd(
-                    ep_file.parent, label="recipe-entrypoints.json parent"
-                )
-                try:
-                    ep_names = set(
-                        list_dir_fd_names(
-                            ep_parent_fd, label="recipe-entrypoints.json parent", display_dir=ep_parent_resolved
-                        )
-                    )
-                    _load_ep_from_dir_fd(
-                        ep_parent_fd,
-                        ep_parent_resolved,
-                        ep_names,
-                        ep_file.name,
-                        required=True,
-                    )
-                finally:
-                    os.close(ep_parent_fd)
 
             if foreign_lock_trees is not None and ep_map:
                 unknown = sorted(set(ep_map.keys()) - set(foreign_lock_trees.keys()))

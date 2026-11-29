@@ -1143,9 +1143,60 @@ MAX_PRIV_DEP_SCAN_FILES = 512
 MAX_PRIV_DEP_MAX_ENUM_FILES = 16384
 MAX_PRIV_DEP_JSON_BYTES = 1 * 1024 * 1024
 MAX_PRIV_DEP_JSON_NODES = 50000
+MAX_PRIV_DEP_GLOB_COMPARISONS = 100000
 _PRIV_QUOTED_STR_RE = re.compile(r'"((?:[^"\\\r\n]|\\.){1,512})"|\'((?:[^\'\\\r\n]|\\.){1,512})\'')
 _PRIV_YAML_VAL_RE = re.compile(r":\s+([^\r\n#]+)")
 _PRIV_NONSPACE_RE = re.compile(r"\S+")
+_PRIV_BRACKET_RE = re.compile(r"\[[^\]]*\]")
+_EXEMPT_SITE_GLOB_EXTENSIONS: tuple[str, ...] = (
+    ".yml",
+    ".lock",
+    ".toml",
+    ".md",
+    ".json",
+    ".cf",
+    ".asc",
+    ".gpg",
+    ".pgp",
+    ".rev",
+)
+_EXEMPT_SITE_ROOT_STEM_DOTS: tuple[str, ...] = (
+    "services.",
+    "roles.",
+    "launchd-writers.",
+    "fleet.",
+    "site.",
+    "plugins.",
+    "readme.",
+)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"forbidden non-JSON numeric constant {token!r}")
+
+
+def _is_known_site_file_glob_pattern(pat: str) -> bool:
+    """Return True iff wildcard/glob `pat` plausibly targets exempt site files rather than Git refs/cron/generic wildcards (R14 M1)."""
+    if not pat or not any(ch in pat for ch in "*?["):
+        return False
+    base = pat.rsplit("/", 1)[-1]
+    if not base or set(base) <= set("*?."):
+        return False
+    base_low = base.lower()
+    if base_low.endswith(_EXEMPT_SITE_GLOB_EXTENSIONS):
+        return True
+    if "-trust." in base_low or base_low.startswith(".git"):
+        return True
+    if any(base_low.startswith(prefix) for prefix in _EXEMPT_SITE_ROOT_STEM_DOTS):
+        return True
+    if "." in base_low:
+        ext_pat = base_low.rsplit(".", 1)[-1]
+        if ext_pat and "*" not in ext_pat and "/" not in ext_pat:
+            stripped_ext = _PRIV_BRACKET_RE.sub("", ext_pat)
+            lit_alpha = sum(1 for ch in stripped_ext if ch.isalpha())
+            if lit_alpha >= 2 and any(fnmatch.fnmatchcase(ext[1:], ext_pat) for ext in _EXEMPT_SITE_GLOB_EXTENSIONS):
+                return True
+    return False
 
 
 def _decode_quoted_literal(raw_inner: str, *, is_double: bool) -> str:
@@ -1243,6 +1294,11 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             for rel, (is_exec, _) in all_files.items()
             if rel not in _UNTRUSTED_JOB_A_WORKFLOW_PATHS and _is_ordinary_nonexec_site_data(rel, is_exec)
         }
+        ordered_all_files: tuple[str, ...] = tuple(sorted(all_files.keys()))
+        ordered_exempt_all: tuple[str, ...] = tuple(sorted(exempt_exact_set))
+        ordered_exempt_root: tuple[str, ...] = tuple(p for p in ordered_exempt_all if "/" not in p)
+        seen_glob_patterns: set[tuple[str, bool]] = set()
+        glob_comparisons = 0
 
         def _bind_all_conservatively() -> tuple[set[str], set[str], bool]:
             exact_refs.update(exempt_exact_set)
@@ -1294,7 +1350,8 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
         # Phase 2: Deterministic bounded O(bytes) fixed-point worklist seeded with every non-exempt privileged file.
         queue: list[str] = []
         queued: set[str] = set()
-        for rel, (is_exec, _) in sorted(all_files.items()):
+        for rel in ordered_all_files:
+            is_exec, _ = all_files[rel]
             if rel in _UNTRUSTED_JOB_A_WORKFLOW_PATHS or _is_ordinary_nonexec_site_data(rel, is_exec):
                 continue
             queued.add(rel)
@@ -1316,7 +1373,7 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             prefix_slash = dname.strip("/") + "/"
             if prefix_slash != "/" and prefix_slash not in dir_refs:
                 dir_refs.add(prefix_slash)
-                for fpath in sorted(all_files.keys()):
+                for fpath in ordered_all_files:
                     if fpath.startswith(prefix_slash) and fpath not in queued:
                         queued.add(fpath)
                         queue.append(fpath)
@@ -1328,34 +1385,70 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             source_rel: str,
             is_canon_wf: bool,
             from_structured: bool = False,
-        ) -> None:
+        ) -> bool:
+            """Match `cand_raw` against exempt site files/dirs; returns True iff deterministic glob budget exhausted (R14 M1, M2)."""
+            nonlocal glob_comparisons
             s = cand_raw.strip()
             if not s or len(s) > 1024 or "\x00" in s or "\n" in s or "\r" in s:
-                return
+                return False
             trimmed = s
             while trimmed.startswith("./"):
                 trimmed = trimmed[2:]
             cand_root = posixpath.normpath(trimmed)
+            cand_rel = posixpath.normpath(posixpath.join(rel_dir, s)) if rel_dir else None
 
-            # H1: Check dynamic/glob expressions (`$*?{%[]`) BEFORE any exact-match shortcut!
+            # H1 + R14 M1/M2: Check dynamic/glob expressions (`$*?{%[]`) BEFORE any exact-match shortcut,
+            # restrict glob expansion to known site-file path patterns, reuse ordered inventories, deduplicate
+            # patterns, and enforce deterministic `MAX_PRIV_DEP_GLOB_COMPARISONS` with include-all fallback!
             if any(ch in cand_root for ch in "$*?{%[]"):
                 matched_dyn_dir = False
                 for data_dir in ("device-trust", "policy", "plugins/keyring"):
                     needle = f"{data_dir}/"
-                    if cand_root.startswith(needle) or f"/{needle}" in cand_root:
+                    if (
+                        cand_root.startswith(needle)
+                        or f"/{needle}" in cand_root
+                        or (cand_rel is not None and (cand_rel.startswith(needle) or f"/{needle}" in cand_rel))
+                    ):
                         _record_dir(data_dir)
                         matched_dyn_dir = True
                 if not matched_dyn_dir and any(ch in cand_root for ch in "*?["):
-                    # Match bracket/wildcard globs against repo-root or sibling exempt paths (e.g. `host-[0-9]-trust.json`, `host-[0-9].json`)!
                     patterns = [cand_root]
-                    if rel_dir:
-                        patterns.append(posixpath.normpath(posixpath.join(rel_dir, s)))
+                    if cand_rel is not None:
+                        patterns.append(cand_rel)
                     if "/" in cand_root:
                         p_parts = cand_root.split("/")
                         for start_i in range(1, len(p_parts)):
                             patterns.append("/".join(p_parts[start_i:]))
                     for pat in patterns:
-                        for fpath in sorted(exempt_exact_set):
+                        if not _is_known_site_file_glob_pattern(pat):
+                            continue
+                        if "/" in pat and "**" not in pat:
+                            first_comp = pat.split("/", 1)[0]
+                            if not any(ch in first_comp for ch in "*?[") and first_comp not in (
+                                "device-trust",
+                                "policy",
+                                "plugins",
+                            ):
+                                continue
+                        pat_key = (pat, is_canon_wf)
+                        if pat_key in seen_glob_patterns:
+                            continue
+                        seen_glob_patterns.add(pat_key)
+                        candidates = (
+                            ordered_exempt_all
+                            if ("**" in pat or "/" in pat)
+                            else ordered_exempt_root
+                        )
+                        if not candidates:
+                            glob_comparisons += 1
+                            if glob_comparisons > MAX_PRIV_DEP_GLOB_COMPARISONS:
+                                return True
+                            continue
+                        if glob_comparisons + len(candidates) > MAX_PRIV_DEP_GLOB_COMPARISONS:
+                            glob_comparisons = MAX_PRIV_DEP_GLOB_COMPARISONS + 1
+                            return True
+                        for fpath in candidates:
+                            glob_comparisons += 1
                             if fpath != source_rel and fnmatch.fnmatchcase(fpath, pat):
                                 _record_exact(fpath, is_authenticated_canon_release_wf=is_canon_wf)
 
@@ -1363,11 +1456,9 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             if cand_root != source_rel and cand_root in exempt_exact_set:
                 _record_exact(cand_root, is_authenticated_canon_release_wf=is_canon_wf)
                 matched_exact = True
-            if rel_dir:
-                cand_rel = posixpath.normpath(posixpath.join(rel_dir, s))
-                if cand_rel != source_rel and cand_rel in exempt_exact_set:
-                    _record_exact(cand_rel, is_authenticated_canon_release_wf=is_canon_wf)
-                    matched_exact = True
+            if cand_rel is not None and cand_rel != source_rel and cand_rel in exempt_exact_set:
+                _record_exact(cand_rel, is_authenticated_canon_release_wf=is_canon_wf)
+                matched_exact = True
             # H1: Also match checkout-directory-prefixed paths (e.g. `head/device-trust/my host café.json`,
             # `${WORKSPACE}/merged/fleet.yml`) by checking each slash-delimited suffix in O(depth)!
             if "/" in cand_root:
@@ -1386,6 +1477,7 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                             cand_root[idx_n:],
                             is_authenticated_canon_release_wf=is_canon_wf,
                         )
+            return False
 
         scanned_bytes = 0
         idx = 0
@@ -1404,7 +1496,8 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             scanned_bytes += len(raw_bytes)
             rel_dir = posixpath.dirname(rel)
 
-            # M2: Validate `.json` sources strictly BEFORE empty-file skip OR lossy UTF-8 decoding!
+            # M2 + R14 M3: Validate `.json` sources strictly (rejecting empty, non-UTF-8, and non-JSON
+            # numeric constants `NaN`/`Infinity`/`-Infinity`) BEFORE empty-file skip OR lossy decoding!
             is_json_file = rel.lower().endswith(".json")
             parsed_json: Any = None
             if is_json_file:
@@ -1412,7 +1505,7 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                     return _bind_all_conservatively()
                 try:
                     strict_json_text = raw_bytes.decode("utf-8")
-                    parsed_json = json.loads(strict_json_text)
+                    parsed_json = json.loads(strict_json_text, parse_constant=_reject_json_constant)
                 except Exception:  # noqa: BLE001
                     return _bind_all_conservatively()
             elif not raw_bytes:
@@ -1438,6 +1531,8 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                 _record_dir(m.group(1))
 
             # 2. Format-aware JSON string extraction (decodes \uXXXX Unicode escapes & spaces, H2, M2, M3!).
+            # Valid JSON files were already strictly parsed above, so skip redundant regex/token passes on them
+            # (avoiding spurious bracketed JSON-array tokens like `["host-[0-1]-trust.json`).
             if is_json_file:
                 stack: list[Any] = [parsed_json]
                 nodes = 0
@@ -1447,9 +1542,10 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                         return _bind_all_conservatively()
                     obj = stack.pop()
                     if isinstance(obj, str):
-                        _match_candidate_str(
+                        if _match_candidate_str(
                             obj, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf, from_structured=True
-                        )
+                        ):
+                            return _bind_all_conservatively()
                         for m in _PRIV_EXACT_REF_RE.finditer(obj):
                             raw_cand = m.group(1)
                             while raw_cand.startswith("./"):
@@ -1468,25 +1564,32 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                         if nodes + len(stack) + len(obj) > MAX_PRIV_DEP_JSON_NODES:
                             return _bind_all_conservatively()
                         stack.extend(obj)
+            else:
+                # 3. Quoted string literals (decodes \uXXXX / escapes & preserves spaces in Python/YAML/TOML/shell, O(len(text))).
+                for m in _PRIV_QUOTED_STR_RE.finditer(text):
+                    if m.group(1) is not None:
+                        decoded = _decode_quoted_literal(m.group(1), is_double=True)
+                    else:
+                        decoded = _decode_quoted_literal(m.group(2), is_double=False)
+                    if _match_candidate_str(
+                        decoded, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf, from_structured=True
+                    ):
+                        return _bind_all_conservatively()
 
-            # 3. Quoted string literals (decodes \uXXXX / escapes & preserves spaces in Python/YAML/TOML/shell, O(len(text))).
-            for m in _PRIV_QUOTED_STR_RE.finditer(text):
-                if m.group(1) is not None:
-                    decoded = _decode_quoted_literal(m.group(1), is_double=True)
-                else:
-                    decoded = _decode_quoted_literal(m.group(2), is_double=False)
-                _match_candidate_str(
-                    decoded, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf, from_structured=True
-                )
-
-            # 4. Unquoted YAML `key: value` strings (preserves spaces) & streaming whitespace tokens (O(1) memory, M3).
-            if rel.lower().endswith((".yml", ".yaml")):
-                for m in _PRIV_YAML_VAL_RE.finditer(text):
-                    _match_candidate_str(m.group(1), rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf)
-            for m in _PRIV_NONSPACE_RE.finditer(text):
-                clean = m.group(0).strip("\"'`(),;{}")
-                if clean and ("." in clean or "/" in clean):
-                    _match_candidate_str(clean, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf)
+                # 4. Unquoted YAML `key: value` strings (preserves spaces) & streaming whitespace tokens (O(1) memory, M3).
+                if rel.lower().endswith((".yml", ".yaml")):
+                    for m in _PRIV_YAML_VAL_RE.finditer(text):
+                        if _match_candidate_str(m.group(1), rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf):
+                            return _bind_all_conservatively()
+                for m in _PRIV_NONSPACE_RE.finditer(text):
+                    clean = m.group(0).strip("\"'`(),;{}")
+                    while len(clean) >= 2 and clean[0] == "[" and clean[1] in "\"'":
+                        clean = clean[1:].lstrip("\"'")
+                    while len(clean) >= 2 and clean[-1] == "]" and clean[-2] in "\"'":
+                        clean = clean[:-1].rstrip("\"'")
+                    if clean and ("." in clean or "/" in clean):
+                        if _match_candidate_str(clean, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf):
+                            return _bind_all_conservatively()
     finally:
         os.close(root_fd)
     return exact_refs, dir_refs, False

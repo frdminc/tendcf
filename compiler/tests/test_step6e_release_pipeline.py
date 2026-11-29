@@ -2221,6 +2221,94 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
     )
     assert "wrong casing" in capsys.readouterr().err
 
+    # R14 M4 (1): Explicit `--recipe-entrypoints` traversing a directory symlink followed by `..`
+    # (`cand_dir/sublink/../recipe-entrypoints.json` where `sublink -> other_ep_dir/nested`) MUST read
+    # `other_ep_dir/recipe-entrypoints.json` (`recipe.nix`), NEVER silently substituting `cand_dir/recipe-entrypoints.json` (`custom.nix`)!
+    other_ep_dir = tmp_path / "other-ep-dir"
+    (other_ep_dir / "nested").mkdir(parents=True)
+    (other_ep_dir / "recipe-entrypoints.json").write_bytes(rfc8785.dumps({"acme": "recipe.nix"}))
+    os.symlink(other_ep_dir / "nested", cand_dir / "sublink")
+    traversed_ep = cand_dir / "sublink" / ".." / "recipe-entrypoints.json"
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
+                "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+                "--site-lock", str(lock_p), "--recipe-entrypoints", str(traversed_ep),
+                "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+            ]
+        )
+        == 1
+    )
+    assert "does not match committed recipe-entrypoints.json" in capsys.readouterr().err
+    capsys.readouterr()
+    rc_trav_ok = cli_main(
+        [
+            "eval-nix", str(acme_work / "recipe.nix"), "--recipe-dir", str(acme_work),
+            "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+            "--site-lock", str(lock_p), "--recipe-entrypoints", str(traversed_ep),
+            "--ai-attestation", str(v2_other_p), "--expected-run-id", "gha-bp-r10-1",
+        ]
+    )
+    out_trav = capsys.readouterr()
+    assert rc_trav_ok == 0, out_trav.err
+    assert json.loads(out_trav.out) == {"evaluated": "recipe.nix"}
+
+    # R14 M4 (2): Same-directory alias (`cand-alias -> cand_dir`) proves directory identity via `samestat`
+    # and reuses `cand_dir_fd` (zero second `list_dir_fd_names` call), while a simulated mid-open swap
+    # returning different directory inodes for the same resolved path is explicitly refused!
+    cand_alias = tmp_path / "cand-alias"
+    os.symlink(cand_dir, cand_alias)
+    orig_list_dir = tendcf_cli.list_dir_fd_names
+    list_calls = {"n": 0}
+
+    def _counting_list_dir(dir_fd: int, **kw: object) -> list[str]:
+        list_calls["n"] += 1
+        return orig_list_dir(dir_fd, **kw)
+
+    monkeypatch.setattr(tendcf_cli, "list_dir_fd_names", _counting_list_dir)
+    capsys.readouterr()
+    rc_alias_ok = cli_main(
+        [
+            "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
+            "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+            "--site-lock", str(lock_p), "--recipe-entrypoints", str(cand_alias / "recipe-entrypoints.json"),
+            "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+        ]
+    )
+    assert rc_alias_ok == 0, capsys.readouterr().err
+    assert list_calls["n"] == 1
+    monkeypatch.setattr(tendcf_cli, "list_dir_fd_names", orig_list_dir)
+
+    swap_other_dir = tmp_path / "swap-other-dir"
+    swap_other_dir.mkdir()
+    (swap_other_dir / "recipe-entrypoints.json").write_bytes(rfc8785.dumps({"acme": "custom.nix"}))
+    swap_calls = {"n": 0}
+
+    def _swapping_open_dir(path: Path, **kw: object) -> tuple[int, Path]:
+        swap_calls["n"] += 1
+        if swap_calls["n"] == 2:
+            fd_alt, _ = orig_open_dir(swap_other_dir, **kw)
+            return fd_alt, cand_dir.resolve()
+        return orig_open_dir(path, **kw)
+
+    monkeypatch.setattr(tendcf_cli, "open_trusted_dir_fd", _swapping_open_dir)
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
+                "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+                "--site-lock", str(lock_p), "--recipe-entrypoints", str(cand_alias / "recipe-entrypoints.json"),
+                "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+            ]
+        )
+        == 1
+    )
+    assert "different directory identities" in capsys.readouterr().err
+    monkeypatch.setattr(tendcf_cli, "open_trusted_dir_fd", orig_open_dir)
+
     # R10 M3: Explicitly empty `--input-name ""` or `"tendcf"` is immediately refused (NEVER falls back to unnamed)!
     for bad_inp in ("", "tendcf"):
         capsys.readouterr()

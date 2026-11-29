@@ -3412,6 +3412,80 @@ class ReleasePipelineTests(unittest.TestCase):
             with self.assertRaisesRegex(_RP.ReleasePipelineError, "wrong casing"):
                 _RP.load_recipe_entrypoints_plugin_free(case_dir)
 
+            # R14 M1: Non-file wildcards in privileged workflow triggers (`branches: ['*']`, `release/*`, `tags: ['v*', '*.*']`,
+            # `cron: '0 */3 * * *'`) MUST NOT bind ordinary `services.yml`, while a real root bracket glob (`host-[0-9]-trust.json`) DOES!
+            wc_a, wc_b = d / "r14-m1-a", d / "r14-m1-b"
+            for root in (wc_a, wc_b):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / ".github" / "workflows" / "ci-wildcard.yml").write_text(
+                    "name: Wildcard CI\n"
+                    "on:\n"
+                    "  push:\n"
+                    "    branches: ['*', 'release/*']\n"
+                    "    tags: ['v*', '*.*']\n"
+                    "  schedule:\n"
+                    "    - cron: '0 */3 * * *'\n"
+                    "jobs:\n"
+                    "  check:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: cat 'host-[0-9]-trust.json'\n",
+                    encoding="utf-8",
+                )
+                (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+                (root / "host-1-trust.json").write_text('{"k": 1}\n', encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(wc_a, wc_b))
+            # Ordinary service declaration change under wildcard triggers -> NO signer-admission hold!
+            (wc_b / "services.yml").write_text("schema_version: 1\nservices: []\n# ordinary edit\n", encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(wc_a, wc_b))
+            (wc_b / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            # Positive root bracket-glob target change -> MUST produce workflow-change digest!
+            (wc_b / "host-1-trust.json").write_text('{"k": 2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(wc_a, wc_b))
+
+            # R14 M2: Deterministic glob comparison budget exhaustion activates include-all fallback (no wall-clock reliance),
+            # while repeated submissions of the same glob pattern across passes are deduplicated!
+            gb_a, gb_b = d / "r14-m2-a", d / "r14-m2-b"
+            for root in (gb_a, gb_b):
+                (root / "ci").mkdir(parents=True)
+                (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+                for i_h in range(4):
+                    (root / f"host-{i_h}-trust.json").write_text(f'{{"h": {i_h}}}\n', encoding="utf-8")
+                # Same pattern repeated 20 times in JSON: deduplication evaluates it ONCE (5 root exempt files = 5 comparisons).
+                (root / "ci" / "dedup.json").write_text(
+                    json.dumps({"globs": ["host-[0-1]-trust.json"] * 20}), encoding="utf-8"
+                )
+            (gb_b / "services.yml").write_text("schema_version: 1\nservices: []\n# unrelated\n", encoding="utf-8")
+            with mock.patch.object(_RP, "MAX_PRIV_DEP_GLOB_COMPARISONS", 8):
+                _, _, inc_dedup = _RP._extract_privileged_referenced_site_paths(gb_a)
+                self.assertFalse(inc_dedup)
+                self.assertIsNone(_RP.classify_site_diff_plugin_free(gb_a, gb_b))
+                # Adding distinct glob patterns so total comparisons (3 * 5 = 15) exceed budget (8) -> include_all=True!
+                for root in (gb_a, gb_b):
+                    (root / "ci" / "dedup.json").write_text(
+                        json.dumps({"globs": ["host-[0-1]-trust.json", "host-[2-3]-trust.json", "host-[4-5]-trust.json"]}),
+                        encoding="utf-8",
+                    )
+                _, _, inc_over = _RP._extract_privileged_referenced_site_paths(gb_a)
+                self.assertTrue(inc_over)
+                self.assertIsNotNone(_RP.classify_site_diff_plugin_free(gb_a, gb_b))
+
+            # R14 M3: Non-JSON numeric constants (`NaN`, `Infinity`, `-Infinity`) in privileged JSON activate full conservative binding!
+            for label_m3, raw_const in (
+                ("nan", b'{"n": NaN}\n'),
+                ("inf", b'{"n": Infinity}\n'),
+                ("neginf", b'{"n": -Infinity}\n'),
+            ):
+                ca, cb = d / f"r14-m3-{label_m3}-a", d / f"r14-m3-{label_m3}-b"
+                for root in (ca, cb):
+                    (root / "ci").mkdir(parents=True)
+                    (root / "ci" / "cfg.json").write_bytes(raw_const)
+                    (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+                (cb / "services.yml").write_text("schema_version: 1\nservices: []\n# change\n", encoding="utf-8")
+                _, _, inc_m3 = _RP._extract_privileged_referenced_site_paths(ca)
+                self.assertTrue(inc_m3)
+                self.assertIsNotNone(_RP.classify_site_diff_plugin_free(ca, cb))
+
             # R11 H1: Template-only tendcf update touching `deploy/ci/site-private-release.yml` sets `tools_changed=True`!
             t_repo = d / "tendcf-tpl-h1"
             t_commits = _create_test_tendcf_repo(t_repo)
