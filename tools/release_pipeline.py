@@ -31,6 +31,7 @@ Implements `docs/architecture/change-process.md` §3/§6/§8 and
 from __future__ import annotations
 
 import argparse
+import ctypes
 import dataclasses
 import datetime
 import errno
@@ -276,37 +277,103 @@ def _dir_tree_bytes(root: Path) -> int:
 
 
 def _kill_process_group_and_reap(proc: subprocess.Popen[bytes], *, wait_seconds: float = 5.0) -> None:
-    """Terminate the ENTIRE process group (`start_new_session=True`) and verify all descendants exit (`M5`)."""
+    """Terminate the ENTIRE process group (`start_new_session=True`) and CONFIRM all members exited (`M2`, `M5`).
+
+    Raises `ReleasePipelineError` if the leader cannot be reaped OR if `os.killpg(pgid, 0)` does not
+    confirm `ProcessLookupError` (including `PermissionError`, other probe `OSError`, or timeout while
+    any process remains alive in `pgid`), so callers NEVER delete a staging dir underneath surviving processes!
+    """
     pgid = proc.pid
+    kill_err: OSError | None = None
     try:
         os.killpg(pgid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    except OSError:
+    except OSError as exc:
+        kill_err = exc
         try:
             proc.kill()
         except OSError:
             pass
-    try:
-        proc.wait(timeout=wait_seconds)
-    except Exception:
-        pass
-    # Poll until the entire process group is gone (every child/grandchild exited) before returning!
+
+    leader_reaped = False
     reap_deadline = time.monotonic() + wait_seconds
-    while time.monotonic() < reap_deadline:
+    try:
+        proc.wait(timeout=max(0.05, reap_deadline - time.monotonic()))
+        leader_reaped = True
+    except subprocess.TimeoutExpired:
+        leader_reaped = proc.poll() is not None
+    except OSError as exc:
+        raise ReleasePipelineError(
+            f"REFUSED: failed waiting on process-group leader pid={pgid}: {exc} (M2/M5)"
+        ) from exc
+
+    last_probe_err: OSError | None = kill_err
+    group_gone = False
+    while True:
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
-            return
-        except PermissionError:
-            return
-        except OSError:
-            return
+            group_gone = True
+            break
+        except OSError as exc:
+            # M2: Never mistake EPERM or other probe errors for confirmed group termination!
+            raise ReleasePipelineError(
+                f"REFUSED: could not confirm process group {pgid} termination (probe error: {exc}, "
+                f"leader_rc={proc.poll()!r}, M2/M5)"
+            ) from exc
+        if time.monotonic() >= reap_deadline:
+            break
         try:
             os.killpg(pgid, signal.SIGKILL)
-        except OSError:
-            pass
+        except ProcessLookupError:
+            group_gone = True
+            break
+        except OSError as exc:
+            last_probe_err = exc
+        if not leader_reaped:
+            leader_reaped = proc.poll() is not None
         time.sleep(0.05)
+
+    if not leader_reaped:
+        leader_reaped = proc.poll() is not None
+    if not group_gone or not leader_reaped:
+        detail = f"; last_err={last_probe_err}" if last_probe_err is not None else ""
+        raise ReleasePipelineError(
+            f"REFUSED: process group {pgid} did not terminate within {wait_seconds:.1f}s "
+            f"(group_gone={group_gone}, leader_reaped={leader_reaped}, leader_rc={proc.poll()!r}{detail}, M2/M5)"
+        )
+
+
+def _rename_noreplace_atomic(src: Path, dst: Path) -> None:
+    """Atomically publish directory `src` to `dst` failing with EEXIST if `dst` exists (even an empty dir, M1)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    src_b = os.fsencode(src)
+    dst_b = os.fsencode(dst)
+    if sys.platform == "darwin":
+        renamex_np = getattr(libc, "renamex_np", None)
+        if renamex_np is None:
+            raise ReleasePipelineError("REFUSED: atomic non-replacing rename (renamex_np) unavailable on macOS (M1)")
+        renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        renamex_np.restype = ctypes.c_int
+        RENAME_EXCL = 0x00000004
+        rc = renamex_np(src_b, dst_b, RENAME_EXCL)
+    elif sys.platform.startswith("linux"):
+        renameat2 = getattr(libc, "renameat2", None)
+        if renameat2 is None:
+            raise ReleasePipelineError("REFUSED: atomic non-replacing rename (renameat2) unavailable on Linux (M1)")
+        renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        renameat2.restype = ctypes.c_int
+        AT_FDCWD = -100
+        RENAME_NOREPLACE = 1
+        rc = renameat2(AT_FDCWD, src_b, AT_FDCWD, dst_b, RENAME_NOREPLACE)
+    else:
+        raise ReleasePipelineError(
+            f"REFUSED: atomic non-replacing directory publication unsupported on platform {sys.platform!r} (M1)"
+        )
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), os.fspath(src), None, os.fspath(dst))
 
 
 def fetch_git_mirror_bounded(
@@ -372,9 +439,22 @@ def fetch_git_mirror_bounded(
     fetch_env["GIT_CONFIG_NOSYSTEM"] = "1"
     deadline = time.monotonic() + timeout_seconds
 
-    # M3: Exclusively claim a private sibling staging directory; cleanup ONLY ever deletes `stage_dir`!
+    # M1/M3: Exclusively claim a private sibling staging directory; cleanup ONLY ever deletes `stage_dir`,
+    # and ONLY when child process-group termination is confirmed (`M2`)!
     stage_dir = output_dir.parent / f".fetch-mirror-{secrets.token_hex(12)}"
     os.mkdir(os.fspath(stage_dir), 0o700)
+    cleanup_confirmed = True
+
+    def _terminate_or_preserve(proc: subprocess.Popen[bytes], reason: str) -> None:
+        nonlocal cleanup_confirmed
+        try:
+            _kill_process_group_and_reap(proc)
+        except ReleasePipelineError as cleanup_exc:
+            cleanup_confirmed = False
+            raise ReleasePipelineError(
+                f"{reason}; additionally process-group cleanup UNCONFIRMED "
+                f"(retained stage_dir={stage_dir}, pgid={proc.pid}): {cleanup_exc}"
+            ) from cleanup_exc
 
     def _run_monitored_fetch(fetch_args: list[str]) -> tuple[int, str]:
         argv = [
@@ -390,63 +470,75 @@ def fetch_git_mirror_bounded(
             *auth_args,
             *fetch_args,
         ]
-        with subprocess.Popen(
+        proc = subprocess.Popen(
             argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=fetch_env,
             start_new_session=True,
-        ) as proc:
-            assert proc.stdout is not None and proc.stderr is not None
-            out_fd = proc.stdout.fileno()
-            err_fd = proc.stderr.fileno()
-            os.set_blocking(out_fd, False)
-            os.set_blocking(err_fd, False)
-            err_buf = bytearray()
-            try:
-                with selectors.DefaultSelector() as sel:
-                    sel.register(out_fd, selectors.EVENT_READ, data="out")
-                    sel.register(err_fd, selectors.EVENT_READ, data="err")
-                    while True:
-                        if time.monotonic() >= deadline:
-                            _kill_process_group_and_reap(proc)
-                            raise ReleasePipelineError(
-                                f"REFUSED: fetch-mirror wall-clock deadline ({timeout_seconds}s) exceeded for {url!r} (M1/M5)"
-                            )
-                        cur_bytes = _dir_tree_bytes(stage_dir)
-                        if cur_bytes > max_bytes:
-                            _kill_process_group_and_reap(proc)
-                            raise ReleasePipelineError(
-                                f"REFUSED: fetch-mirror disk usage ({cur_bytes} bytes) exceeded {max_bytes} byte cap "
-                                f"in progress for {url!r} (M1/M5)"
-                            )
-                        if sel.get_map():
-                            for key, _ in sel.select(timeout=0.25):
-                                fd = key.fileobj
-                                assert isinstance(fd, int)
-                                try:
-                                    chunk = os.read(fd, 65536)
-                                except BlockingIOError:
+        )
+        assert proc.stdout is not None and proc.stderr is not None
+        out_fd = proc.stdout.fileno()
+        err_fd = proc.stderr.fileno()
+        os.set_blocking(out_fd, False)
+        os.set_blocking(err_fd, False)
+        err_buf = bytearray()
+        try:
+            with selectors.DefaultSelector() as sel:
+                sel.register(out_fd, selectors.EVENT_READ, data="out")
+                sel.register(err_fd, selectors.EVENT_READ, data="err")
+                while True:
+                    if time.monotonic() >= deadline:
+                        reason = (
+                            f"REFUSED: fetch-mirror wall-clock deadline ({timeout_seconds}s) exceeded for {url!r} (M1/M5)"
+                        )
+                        _terminate_or_preserve(proc, reason)
+                        raise ReleasePipelineError(reason)
+                    cur_bytes = _dir_tree_bytes(stage_dir)
+                    if cur_bytes > max_bytes:
+                        reason = (
+                            f"REFUSED: fetch-mirror disk usage ({cur_bytes} bytes) exceeded {max_bytes} byte cap "
+                            f"in progress for {url!r} (M1/M5)"
+                        )
+                        _terminate_or_preserve(proc, reason)
+                        raise ReleasePipelineError(reason)
+                    if sel.get_map():
+                        for key, _ in sel.select(timeout=0.25):
+                            fd = key.fileobj
+                            assert isinstance(fd, int)
+                            try:
+                                chunk = os.read(fd, 65536)
+                            except BlockingIOError:
+                                continue
+                            except OSError as exc:
+                                if exc.errno == errno.EINTR:
                                     continue
-                                except OSError as exc:
-                                    if exc.errno == errno.EINTR:
-                                        continue
-                                    raise
-                                if not chunk:
-                                    sel.unregister(fd)
-                                elif key.data == "err" and len(err_buf) < MAX_GIT_STDERR_BYTES:
-                                    err_buf.extend(chunk[: MAX_GIT_STDERR_BYTES - len(err_buf)])
-                        else:
-                            if proc.poll() is not None:
-                                break
-                            time.sleep(0.05)
-                rc = proc.wait(timeout=max(0.5, deadline - time.monotonic()))
-            except ReleasePipelineError:
-                _kill_process_group_and_reap(proc)
-                raise
-            except Exception as exc:  # noqa: BLE001
-                _kill_process_group_and_reap(proc)
-                raise ReleasePipelineError(f"REFUSED: fetch-mirror failed for {url!r}: {exc}") from exc
+                                raise
+                            if not chunk:
+                                sel.unregister(fd)
+                            elif key.data == "err" and len(err_buf) < MAX_GIT_STDERR_BYTES:
+                                err_buf.extend(chunk[: MAX_GIT_STDERR_BYTES - len(err_buf)])
+                    else:
+                        if proc.poll() is not None:
+                            break
+                        time.sleep(0.05)
+            rc = proc.wait(timeout=max(0.5, deadline - time.monotonic()))
+        except ReleasePipelineError:
+            if cleanup_confirmed and proc.poll() is None:
+                _terminate_or_preserve(proc, f"REFUSED: fetch-mirror aborted for {url!r}")
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _terminate_or_preserve(proc, f"REFUSED: fetch-mirror failed for {url!r}: {exc}")
+            raise ReleasePipelineError(f"REFUSED: fetch-mirror failed for {url!r}: {exc}") from exc
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
         final_bytes = _dir_tree_bytes(stage_dir)
         if final_bytes > max_bytes:
             raise ReleasePipelineError(
@@ -506,19 +598,18 @@ def fetch_git_mirror_bounded(
                     fetched_specs.append(rev)
         total_bytes = _dir_tree_bytes(stage_dir)
         os.chmod(os.fspath(stage_dir), 0o755)
-        # M3: Non-replacing publication — bare Git repos are always non-empty, so os.rename raises
-        # ENOTEMPTY/EEXIST/ENOTDIR if a concurrent caller already published `output_dir`, never overwriting it!
-        if output_dir.exists() or output_dir.is_symlink():
-            raise ReleasePipelineError(f"REFUSED: fetch-mirror destination appeared concurrently: {output_dir} (M3)")
+        # M1/M3: Atomic kernel-enforced non-replacing publication (`RENAME_EXCL` on macOS, `RENAME_NOREPLACE`
+        # on Linux) — guaranteed to fail with EEXIST even if a concurrent creator created an EMPTY directory!
         try:
-            os.rename(os.fspath(stage_dir), os.fspath(output_dir))
+            _rename_noreplace_atomic(stage_dir, output_dir)
         except OSError as exc:
             raise ReleasePipelineError(
-                f"REFUSED: fetch-mirror could not publish non-replacingly to {output_dir}: {exc} (M3)"
+                f"REFUSED: fetch-mirror could not publish atomically non-replacingly to {output_dir}: {exc} (M1/M3)"
             ) from exc
         return {"ok": True, "url": url, "output_dir": os.fspath(output_dir), "fetched": fetched_specs, "bytes": total_bytes}
     except BaseException:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        if cleanup_confirmed:
+            shutil.rmtree(stage_dir, ignore_errors=True)
         raise
 
 
@@ -957,18 +1048,26 @@ _PRIV_EXACT_REF_RE = re.compile(
     r"(?:^|(?<=[\s\"'`=(:,/]))(?:\./)?("
     r"(?:policy|device-trust|plugins/keyring)/[A-Za-z0-9._/@+-]+"
     r"|[A-Za-z0-9._-]+-trust\.json"
-    r"|fleet\.yml|services\.yml|roles\.yml|launchd-writers\.yml|README\.md|\.gitignore"
+    r"|fleet\.yml|services\.yml|roles\.yml|launchd-writers\.yml|site\.lock|plugins\.toml|README\.md|\.gitignore"
     r")(?=$|[\s\"'`)=:,;\]}])"
 )
 _PRIV_DIR_REF_RE = re.compile(
-    r"(?:^|(?<=[\s\"'`=(:,/]))(?:\./)?(device-trust|policy|plugins/keyring)/?(?=$|[\s\"'`)=:,;\]}])"
+    r"(?:^|(?<=[\s\"'`=(:,/]))(?:\./)?(device-trust|policy|plugins/keyring)/?(?=$|[\s\"'`)=:,;\]}*])"
 )
+_PRIV_PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9._/@+-]+")
 # Untrusted Job A workflow reads ordinary site data by design (never privileged); all other
 # non-exempt files in `site_root` (privileged workflows, actions, signer/helper scripts) bind
 # any exempt data file or directory they reference!
 _UNTRUSTED_JOB_A_WORKFLOW_PATHS: frozenset[str] = frozenset(
     {
         ".github/workflows/tendcf-job-a.yml",
+    }
+)
+# Standard protected release workflow passes `site.lock` and `plugins.toml` to dedicated Gate 1/5
+# verifiers; those two files are still bound whenever referenced by ANY other privileged file!
+_STANDARD_RELEASE_WORKFLOW_PATHS: frozenset[str] = frozenset(
+    {
+        ".github/workflows/tendcf-release.yml",
     }
 )
 
@@ -1068,6 +1167,18 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             queued.add(rel)
             queue.append(rel)
 
+        def _record_exact(cand: str, source_rel: str) -> None:
+            if not cand or cand == "." or cand.startswith(".."):
+                return
+            if cand in _UNTRUSTED_JOB_A_WORKFLOW_PATHS:
+                return
+            if source_rel in _STANDARD_RELEASE_WORKFLOW_PATHS and cand in ("site.lock", "plugins.toml"):
+                return
+            exact_refs.add(cand)
+            if cand in all_files and cand not in queued:
+                queued.add(cand)
+                queue.append(cand)
+
         idx = 0
         while idx < len(queue):
             rel = queue[idx]
@@ -1075,16 +1186,12 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             text = _read_rel_pinned(rel)
             if not text:
                 continue
+            rel_dir = posixpath.dirname(rel)
             for m in _PRIV_EXACT_REF_RE.finditer(text):
                 raw_cand = m.group(1)
                 while raw_cand.startswith("./"):
                     raw_cand = raw_cand[2:]
-                cand = posixpath.normpath(raw_cand)
-                if cand and cand != "." and not cand.startswith(".."):
-                    exact_refs.add(cand)
-                    if cand in all_files and cand not in queued:
-                        queued.add(cand)
-                        queue.append(cand)
+                _record_exact(posixpath.normpath(raw_cand), rel)
             for m in _PRIV_DIR_REF_RE.finditer(text):
                 dname = m.group(1).strip("/")
                 if dname:
@@ -1095,6 +1202,21 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                             if fpath.startswith(prefix_slash) and fpath not in queued:
                                 queued.add(fpath)
                                 queue.append(fpath)
+            # H4: Resolve relative sibling/parent/root file tokens against both repo root and `dirname(rel)`!
+            for m in _PRIV_PATH_TOKEN_RE.finditer(text):
+                tok = m.group(0)
+                if "." not in tok or tok in (".", ".."):
+                    continue
+                trimmed = tok
+                while trimmed.startswith("./"):
+                    trimmed = trimmed[2:]
+                cand_root = posixpath.normpath(trimmed)
+                if cand_root in all_files:
+                    _record_exact(cand_root, rel)
+                if rel_dir:
+                    cand_rel = posixpath.normpath(posixpath.join(rel_dir, tok))
+                    if cand_rel in all_files:
+                        _record_exact(cand_rel, rel)
     finally:
         os.close(root_fd)
     return exact_refs, dir_refs

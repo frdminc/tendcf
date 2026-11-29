@@ -972,6 +972,7 @@ def make_attested_ai_reviewer(
     expected_run_id: str,
     expected_entry_relpath: str | None = None,
     enforce_entry_relpath: bool = False,
+    entry_relpath_resolver: Callable[[StaticScanResult], str | None] | None = None,
     schemas: Schemas | None = None,
     max_age_seconds: int = DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS,
     now: datetime.datetime | None = None,
@@ -987,14 +988,19 @@ def make_attested_ai_reviewer(
     exp_run = _validate_run_id(expected_run_id, label="expected_run_id")
 
     def _review(live_scan: StaticScanResult) -> AIReviewRecord:
+        eff_expected_ep = expected_entry_relpath
+        eff_enforce_ep = enforce_entry_relpath
+        if entry_relpath_resolver is not None:
+            eff_expected_ep = entry_relpath_resolver(live_scan)
+            eff_enforce_ep = True
         try:
             att = verify_ai_review_attestation_bytes(
                 raw,
                 trust_root=trust_root,
                 expected_tree=live_scan.tree,
                 expected_run_id=exp_run,
-                expected_entry_relpath=expected_entry_relpath,
-                enforce_entry_relpath=enforce_entry_relpath,
+                expected_entry_relpath=eff_expected_ep,
+                enforce_entry_relpath=eff_enforce_ep,
                 schemas=schemas,
                 max_age_seconds=max_age_seconds,
                 now=now,

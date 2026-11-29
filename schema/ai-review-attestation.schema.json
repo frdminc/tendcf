@@ -19,11 +19,16 @@
     },
     "entry_relpath": {
       "description": "Schema v2: exact committed recipe entrypoint relative POSIX path (or null for default .nix discovery).",
-      "type": ["string", "null"],
-      "minLength": 1,
-      "maxLength": 512,
-      "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.(?:/|$)).+$",
-      "not": { "pattern": "\\n" }
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^(?!/)(?!.*\\\\)(?!.*//)(?!.*/$)(?!.*(?:^|/)\\.\\.?(?:/|$)).+$",
+          "not": { "pattern": "\\n" }
+        }
+      ]
     },
     "frontend": {
       "description": "Recipe authoring frontend (Guile/Guix unconditionally refused).",

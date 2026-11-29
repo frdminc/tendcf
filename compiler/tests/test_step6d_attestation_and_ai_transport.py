@@ -1462,6 +1462,31 @@ def test_round1_regressions_h1_h2_m1_m2_m3(
     fake_nix_plugin = types.SimpleNamespace(eval_nix_file=lambda entry, recipe_dir: {"ok": True})
     monkeypatch.setattr("tendcf.cli.load_plugin", lambda *a, **kw: fake_nix_plugin)
 
+    cand_lock_p = tmp_path / "candidate-site.lock"
+    cand_lock_p.write_bytes(
+        rfc8785.dumps(
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {
+                        "type": "git",
+                        "url": "https://github.com/frdminc/tendcf",
+                        "ref": "master",
+                        "rev": "1" * 40,
+                        "tree": "2" * 40,
+                    },
+                    "acme": {
+                        "type": "git",
+                        "url": "https://github.com/acme/recipes",
+                        "ref": "main",
+                        "rev": "3" * 40,
+                        "tree": scan.tree,
+                    },
+                },
+            }
+        )
+    )
+
     # Passing --site <PR head checkout> with --strict-release MUST BE REFUSED on BOTH CLIs!
     for argv in (
         [
@@ -1518,6 +1543,8 @@ def test_round1_regressions_h1_h2_m1_m2_m3(
             str(verdicts_p),
             "--base-trust-root",
             str(base_tr_p),
+            "--site-lock",
+            str(cand_lock_p),
             "--strict-release",
             "--ai-attestation",
             str(rogue_ai_att_p),
@@ -1551,6 +1578,8 @@ def test_round1_regressions_h1_h2_m1_m2_m3(
             str(verdicts_p),
             "--base-trust-root",
             str(base_tr_p),
+            "--site-lock",
+            str(cand_lock_p),
             "--strict-release",
             "--ai-attestation",
             str(good_ai_att_p),

@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -268,6 +269,7 @@ def build_step6d_verifiers(
     schemas: Schemas | None,
     expected_entry_relpath: str | None = None,
     enforce_entry_relpath: bool = False,
+    entry_relpath_resolver: Callable[[StaticScanResult], str | None] | None = None,
 ) -> tuple[Callable[[StaticScanResult], AIReviewRecord] | None, CeremonyOverrideVerifier | None]:
     """Construct verified Step 6d `(live_ai_reviewer, ceremony_verifier)` callbacks from CLI args (`R2 H1`).
 
@@ -323,6 +325,7 @@ def build_step6d_verifiers(
             expected_run_id=exp_run,
             expected_entry_relpath=expected_entry_relpath,
             enforce_entry_relpath=enforce_entry_relpath,
+            entry_relpath_resolver=entry_relpath_resolver,
             schemas=schemas,
             max_age_seconds=max_age,
         )
@@ -517,8 +520,13 @@ def cmd_recipe_verify(args: argparse.Namespace) -> int:
         )
         verdicts_path = Path(args.verdicts).expanduser()
         store = load_import_verdicts(verdicts_path, schemas=schemas, allow_missing=False)
+        norm_entry = posixpath.normpath(args.entry) if args.entry is not None else None
         live_ai, ceremony_verifier = build_step6d_verifiers(
-            args, trust_root=trust_root, schemas=schemas
+            args,
+            trust_root=trust_root,
+            schemas=schemas,
+            expected_entry_relpath=norm_entry,
+            enforce_entry_relpath=True,
         )
         check = verify_recipe_verdict(
             Path(args.recipe_dir).expanduser(),

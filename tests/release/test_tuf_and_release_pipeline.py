@@ -3260,6 +3260,134 @@ class ReleasePipelineTests(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(child_pid, 0)
 
+    def test_r10_h4_m1_m2_regressions(self) -> None:
+        """Direct regression suite for Round 9 findings: H4 (relative/sibling + lock/plugins refs), M1 (atomic RENAME_EXCL), M2 (confirmed process-group cleanup)."""
+        import errno
+        import shutil
+        import unittest.mock as mock
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # H4: Relative sibling basename (`device-trust/a.json` -> `b.json`), parent relative (`../mac-trust.json`),
+            # AND literal `site.lock` / `plugins.toml` referenced by a custom privileged helper are ALL detected!
+            sa, sb = d / "h4-a", d / "h4-b"
+            for root in (sa, sb):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / "scripts").mkdir()
+                (root / "device-trust").mkdir()
+                (root / "scripts" / "signer.py").write_text(
+                    'a = open("device-trust/a.json").read()\n'
+                    'lk = open("site.lock").read()\n'
+                    'pl = open("plugins.toml").read()\n',
+                    encoding="utf-8",
+                )
+                (root / "device-trust" / "a.json").write_text(
+                    '{"sibling": "b.json", "parent": "../mac-trust.json"}\n', encoding="utf-8"
+                )
+                (root / "device-trust" / "b.json").write_text('{"secret": 1}\n', encoding="utf-8")
+                (root / "device-trust" / "unused.json").write_text('{"u": 1}\n', encoding="utf-8")
+                (root / "mac-trust.json").write_text('{"m": 1}\n', encoding="utf-8")
+                (root / "site.lock").write_text('{"v": 1}\n', encoding="utf-8")
+                (root / "plugins.toml").write_text("schema_version = 1\n", encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            # Unreferenced sibling remains exempt:
+            (sb / "device-trust" / "unused.json").write_text('{"u": 2}\n', encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            # Relative sibling basename `b.json` IS detected (H4)!
+            (sb / "device-trust" / "b.json").write_text('{"secret": 2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            (sb / "device-trust" / "b.json").write_text('{"secret": 1}\n', encoding="utf-8")
+            # Parent relative `../mac-trust.json` IS detected (H4)!
+            (sb / "mac-trust.json").write_text('{"m": 2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            (sb / "mac-trust.json").write_text('{"m": 1}\n', encoding="utf-8")
+            # Custom privileged helper referencing `site.lock` or `plugins.toml` IS detected (H4)!
+            (sb / "site.lock").write_text('{"v": 2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            (sb / "site.lock").write_text('{"v": 1}\n', encoding="utf-8")
+            (sb / "plugins.toml").write_text("schema_version = 1\n# edit\n", encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            # Standard `.github/workflows/tendcf-release.yml` alone referencing `head/site.lock` does NOT false-hold!
+            rc_a, rc_b = d / "std-a", d / "std-b"
+            for root in (rc_a, rc_b):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / ".github" / "workflows" / "tendcf-release.yml").write_text(
+                    'lock = open("head/site.lock")\npl = open("head/plugins.toml")\n', encoding="utf-8"
+                )
+                (root / "site.lock").write_text('{"v": 1}\n', encoding="utf-8")
+                (root / "plugins.toml").write_text("schema_version = 1\n", encoding="utf-8")
+            (rc_b / "site.lock").write_text('{"v": 2}\n', encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(rc_a, rc_b))
+
+            # M1: Atomic non-replacing publication (`_rename_noreplace_atomic`) refuses to replace even an EMPTY directory!
+            src_d = d / "pub-src"
+            dst_empty = d / "pub-dst-empty"
+            src_d.mkdir()
+            (src_d / "HEAD").write_text("ref: refs/heads/master\n", encoding="utf-8")
+            dst_empty.mkdir()  # EMPTY concurrent directory!
+            with self.assertRaises(FileExistsError):
+                _RP._rename_noreplace_atomic(src_d, dst_empty)
+            self.assertTrue((src_d / "HEAD").is_file())
+            self.assertEqual(list(dst_empty.iterdir()), [])
+            dst_empty.rmdir()
+            _RP._rename_noreplace_atomic(src_d, dst_empty)
+            self.assertFalse(src_d.exists())
+            self.assertTrue((dst_empty / "HEAD").is_file())
+
+            # M2: `_kill_process_group_and_reap` surfaces explicit cleanup error on EPERM OR timeout (NEVER silently succeeds)!
+            class _FakeProc:
+                pid = 999999
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return -9
+
+                def poll(self) -> int:
+                    return -9
+
+                def kill(self) -> None:
+                    pass
+
+            with mock.patch("os.killpg", side_effect=[None, PermissionError(errno.EPERM, "not permitted")]):
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "could not confirm process group 999999"):
+                    _RP._kill_process_group_and_reap(_FakeProc(), wait_seconds=0.1)  # type: ignore[arg-type]
+
+            with mock.patch("os.killpg", return_value=None):
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "did not terminate within"):
+                    _RP._kill_process_group_and_reap(_FakeProc(), wait_seconds=0.1)  # type: ignore[arg-type]
+
+            # M2: When `_kill_process_group_and_reap` fails inside `fetch_git_mirror_bounded`, error names `stage_dir` & `pgid` AND preserves `stage_dir`!
+            src_m2 = d / "src-m2"
+            src_m2.mkdir()
+            _git(src_m2, "init", "-b", "main")
+            _git(src_m2, "config", "uploadpack.allowFilter", "true")
+            (src_m2 / "a.txt").write_text("hi\n", encoding="utf-8")
+            _git(src_m2, "add", ".")
+            _git(src_m2, "commit", "-m", "init")
+            m2_out = d / "m2-out.git"
+            orig_reap = _RP._kill_process_group_and_reap
+
+            def _sim_unconfirmed(proc: subprocess.Popen[bytes], *, wait_seconds: float = 5.0) -> None:
+                orig_reap(proc, wait_seconds=wait_seconds)
+                raise _RP.ReleasePipelineError("group still alive")
+
+            with mock.patch.object(_RP, "_kill_process_group_and_reap", side_effect=_sim_unconfirmed):
+                with self.assertRaises(_RP.ReleasePipelineError) as ctx:
+                    _RP.fetch_git_mirror_bounded(
+                        url=f"file://{src_m2}",
+                        output_dir=m2_out,
+                        refs=["main"],
+                        timeout_seconds=0.0001,
+                        allow_file_url=True,
+                    )
+            err_msg = str(ctx.exception)
+            self.assertIn("UNCONFIRMED", err_msg)
+            self.assertIn("retained stage_dir=", err_msg)
+            self.assertIn("pgid=", err_msg)
+            staged_dirs = [p for p in d.iterdir() if p.name.startswith(".fetch-mirror-")]
+            self.assertEqual(len(staged_dirs), 1)
+            shutil.rmtree(staged_dirs[0], ignore_errors=True)
+
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")
         rel_text = (REPO / "deploy" / "ci" / "site-private-release.yml").read_text(encoding="utf-8")

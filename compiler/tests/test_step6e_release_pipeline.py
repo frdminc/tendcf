@@ -1633,3 +1633,426 @@ def test_r9_h1_h2_strict_eval_nix_with_signer_produced_v2_attestation(
     )
     assert rc_bad_ep == 1
     assert "does not match committed recipe-entrypoints.json" in capsys.readouterr().err
+
+
+def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 9 H1, H2, H3, M3 end-to-end regressions:
+    - H3: Signer-produced default v2 attestation (`entry_relpath: null`) passes Draft 2020-12 schema
+          AND schema-backed compiler verifier; `./module.nix`, `a//module.nix`, `a/` rejected by BOTH.
+    - H1: Strict `eval-nix` refuses missing `--site-lock` even for unnamed default `.nix`, AND auto-loads
+          sibling `recipe-entrypoints.json` beside `--site-lock`.
+    - H2: Both `recipe verify --entry custom.nix` AND unnamed strict `eval-nix custom.nix` enforce
+          signed entrypoint matching for BOTH v1 (refused for custom entry) and v2 (mismatched entry refused).
+    - M3: Ordinary `eval-nix` refuses `--site-lock`/`--recipe-entrypoints`/`--input-name` without `--verdicts`,
+          and non-strict `eval-nix --verdicts --site-lock` enforces lock membership."""
+    from tendcf import cli as tendcf_cli
+    from tendcf.attestation import AttestationError, verify_ai_review_attestation_bytes
+    from tendcf.import_verdict import scan_recipe_tree_dir
+    from tendcf.sitemodel import Schemas
+    from tendcf.trust_root import load_site_trust_root
+
+    tuf = _load_tool("_r10_tuf", REPO / "tools" / "tuf_release.py")
+    openssl_bin = tuf._find_openssl_ed25519()
+    keys_dir = tmp_path / "keys"
+    keys_dir.mkdir()
+    att_p, att_k = _gen_ed25519_pem(openssl_bin, keys_dir / "att.pem", tuf)
+    _, cer_k = _gen_ed25519_pem(openssl_bin, keys_dir / "cer.pem", tuf)
+
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    now_str = tuf.format_utc_timestamp(now)
+
+    tendcf_mirror = tmp_path / "tendcf"
+    tendcf_mirror.mkdir()
+    _git(tendcf_mirror, "init", "-b", "master")
+    _git(tendcf_mirror, "remote", "add", "origin", TENDCF_URL + ".git")
+    (tendcf_mirror / "README.md").write_text("# tendcf\n", encoding="utf-8")
+    _git(tendcf_mirror, "add", ".")
+    _git(tendcf_mirror, "commit", "-m", "init")
+    t_rev = _git(tendcf_mirror, "rev-parse", "HEAD")
+    t_tree = _git(tendcf_mirror, "rev-parse", "HEAD^{tree}")
+
+    # Recipe tree with BOTH `recipe.nix` and `custom.nix`
+    acme_mirror = tmp_path / "acme"
+    acme_mirror.mkdir()
+    _git(acme_mirror, "init", "-b", "main")
+    _git(acme_mirror, "remote", "add", "origin", "https://github.com/acme/recipes")
+    (acme_mirror / "recipe.nix").write_text("{ ok = 1; }\n", encoding="utf-8")
+    (acme_mirror / "custom.nix").write_text("{ ok = 2; }\n", encoding="utf-8")
+    _git(acme_mirror, "add", ".")
+    _git(acme_mirror, "commit", "-m", "dual nix")
+    a_rev = _git(acme_mirror, "rev-parse", "HEAD")
+    a_tree = _git(acme_mirror, "rev-parse", "HEAD^{tree}")
+
+    acme_work = tmp_path / "acme-work"
+    acme_work.mkdir()
+    shutil.copy2(acme_mirror / "recipe.nix", acme_work / "recipe.nix")
+    shutil.copy2(acme_mirror / "custom.nix", acme_work / "custom.nix")
+    assert scan_recipe_tree_dir(acme_work).tree == a_tree
+
+    base_tr_p = tmp_path / "base-tr.json"
+    base_tr_p.write_bytes(
+        rfc8785.dumps(
+            {
+                "schema_version": 1,
+                "tendcf": {"url": TENDCF_URL, "branches": ["master"]},
+                "external_import": {"without_ai": "require-human-ack"},
+                "ceremony_keys": [cer_k],
+                "attestation_keys": [att_k],
+            }
+        )
+    )
+    schemas = Schemas(REPO / "schema")
+    trust_root = load_site_trust_root(base_tr_p, schemas=schemas)
+
+    cand_dir = tmp_path / "candidate-site"
+    cand_dir.mkdir()
+    lock_p = cand_dir / "site.lock"
+    lock_p.write_bytes(
+        rfc8785.dumps(
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {"type": "git", "url": TENDCF_URL, "ref": "master", "rev": t_rev, "tree": t_tree},
+                    "acme": {
+                        "type": "git",
+                        "url": "https://github.com/acme/recipes",
+                        "ref": "main",
+                        "rev": a_rev,
+                        "tree": a_tree,
+                    },
+                },
+            }
+        )
+    )
+    unpinned_lock_p = tmp_path / "other-site.lock"
+    unpinned_lock_p.write_bytes(
+        rfc8785.dumps(
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {"type": "git", "url": TENDCF_URL, "ref": "master", "rev": t_rev, "tree": t_tree},
+                    "acme": {
+                        "type": "git",
+                        "url": "https://github.com/acme/recipes",
+                        "ref": "main",
+                        "rev": a_rev,
+                        "tree": "f" * 40,
+                    },
+                },
+            }
+        )
+    )
+
+    rev_py = tmp_path / "rev.py"
+    rev_py.write_text(
+        "import argparse, json\n"
+        "p = argparse.ArgumentParser()\n"
+        "for a in ('--input-name','--repo','--tree','--static-scan-status','--run-id','--output'):\n"
+        "    p.add_argument(a, required=True)\n"
+        "p.add_argument('--entry-relpath', default=None)\n"
+        "args = p.parse_args()\n"
+        "with open(args.output, 'w', encoding='utf-8') as fh:\n"
+        "    json.dump({'frontend': 'nix', 'ai_status': 'accept', 'reviewer': 'r10-live', 'summary': 'ok'}, fh)\n",
+        encoding="utf-8",
+    )
+
+    # H3: Signer-produced DEFAULT-entrypoint v2 attestation (`entry_relpath: null`) validates against schema AND compiler!
+    raw_null = tmp_path / "raw-null.json"
+    signed_null = tmp_path / "signed-null.json"
+    r1 = subprocess.run(
+        [
+            sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "run-foreign-reviewers",
+            "--site-lock", str(lock_p),
+            "--pin-repo", f"tendcf={tendcf_mirror}",
+            "--pin-repo", f"acme={acme_mirror}",
+            "--job-b-prime-run-id", "gha-bp-r10-1",
+            "--gate-tools-tendcf-rev", t_rev,
+            "--ai-review-cmd", f"{sys.executable} -I -S {rev_py}",
+            "--output", str(raw_null), "--now", now_str, "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert r1.returncode == 0, r1.stderr
+    r2 = subprocess.run(
+        [
+            sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "sign-recipe-verdicts",
+            "--site-lock", str(lock_p),
+            "--pin-repo", f"tendcf={tendcf_mirror}",
+            "--pin-repo", f"acme={acme_mirror}",
+            "--raw-reviews", str(raw_null),
+            "--job-b-prime-run-id", "gha-bp-r10-1",
+            "--expected-gate-tools-tendcf-rev", t_rev,
+            "--attestation-key-pem", str(att_p),
+            "--output", str(signed_null), "--now", now_str, "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert r2.returncode == 0, r2.stderr
+    v2_null_obj = json.loads(signed_null.read_text(encoding="utf-8"))[0]
+    assert v2_null_obj["schema_version"] == 2
+    assert v2_null_obj["entry_relpath"] is None
+    v2_null_bytes = rfc8785.dumps(v2_null_obj)
+    v2_null_p = tmp_path / "att-v2-null.json"
+    v2_null_p.write_bytes(v2_null_bytes)
+
+    ver_null = verify_ai_review_attestation_bytes(
+        v2_null_bytes,
+        trust_root=trust_root,
+        expected_tree=a_tree,
+        expected_run_id="gha-bp-r10-1",
+        expected_entry_relpath=None,
+        enforce_entry_relpath=True,
+        schemas=schemas,
+        now=now,
+    )
+    assert ver_null.schema_version == 2 and ver_null.entry_relpath is None
+
+    # H3: Non-normalized relative paths (`./module.nix`, `a//module.nix`, `a/`) rejected by Draft 2020-12 schema!
+    for bad_ep in ("./module.nix", "a//module.nix", "a/", ".", "a/."):
+        bad_doc = _sign_jcs_with_pem(
+            {
+                "schema_version": 2,
+                "attestation_kind": "job-b-prime-ai-review",
+                "tree": a_tree,
+                "entry_relpath": bad_ep,
+                "frontend": "nix",
+                "static_scan_status": "pass",
+                "ai_status": "accept",
+                "reviewer": "r10-live",
+                "summary": "bad path",
+                "run_id": "gha-bp-r10-1",
+                "reviewed_at": now_str,
+            },
+            att_p,
+            tuf,
+            openssl_bin,
+        )
+        with pytest.raises(AttestationError):
+            verify_ai_review_attestation_bytes(
+                bad_doc,
+                trust_root=trust_root,
+                expected_tree=a_tree,
+                expected_run_id="gha-bp-r10-1",
+                schemas=schemas,
+                now=now,
+            )
+
+    # Also craft signed v1 (no entry_relpath), v2 for `custom.nix`, and v2 for `recipe.nix`!
+    v1_att_p = tmp_path / "att-v1.json"
+    v1_att_p.write_bytes(
+        _sign_jcs_with_pem(
+            {
+                "schema_version": 1,
+                "attestation_kind": "job-b-prime-ai-review",
+                "tree": a_tree,
+                "frontend": "nix",
+                "static_scan_status": "pass",
+                "ai_status": "accept",
+                "reviewer": "r10-live",
+                "summary": "legacy v1",
+                "run_id": "gha-bp-r10-1",
+                "reviewed_at": now_str,
+            },
+            att_p,
+            tuf,
+            openssl_bin,
+        )
+    )
+    v2_custom_p = tmp_path / "att-v2-custom.json"
+    v2_custom_p.write_bytes(
+        _sign_jcs_with_pem(
+            {
+                "schema_version": 2,
+                "attestation_kind": "job-b-prime-ai-review",
+                "tree": a_tree,
+                "entry_relpath": "custom.nix",
+                "frontend": "nix",
+                "static_scan_status": "pass",
+                "ai_status": "accept",
+                "reviewer": "r10-live",
+                "summary": "custom nix",
+                "run_id": "gha-bp-r10-1",
+                "reviewed_at": now_str,
+            },
+            att_p,
+            tuf,
+            openssl_bin,
+        )
+    )
+    v2_other_p = tmp_path / "att-v2-other.json"
+    v2_other_p.write_bytes(
+        _sign_jcs_with_pem(
+            {
+                "schema_version": 2,
+                "attestation_kind": "job-b-prime-ai-review",
+                "tree": a_tree,
+                "entry_relpath": "recipe.nix",
+                "frontend": "nix",
+                "static_scan_status": "pass",
+                "ai_status": "accept",
+                "reviewer": "r10-live",
+                "summary": "recipe nix",
+                "run_id": "gha-bp-r10-1",
+                "reviewed_at": now_str,
+            },
+            att_p,
+            tuf,
+            openssl_bin,
+        )
+    )
+
+    verdicts_p = tmp_path / "verdicts.json"
+    verdicts_p.write_bytes(
+        rfc8785.dumps(
+            {
+                "schema_version": 1,
+                "verdicts": {
+                    a_tree: {
+                        "tree": a_tree,
+                        "frontend": "nix",
+                        "input_name": "acme",
+                        "namespace": "acme",
+                        "recorded_at": now_str,
+                        "static_scan": {"findings": [], "scanner_version": 1, "status": "pass"},
+                        "ai_review": {
+                            "human_ack": False,
+                            "reviewer": "r10-live",
+                            "status": "accept",
+                            "summary": "ok",
+                            "without_ai_mode": None,
+                        },
+                    }
+                },
+            }
+        )
+    )
+
+    class _StubNix:
+        def eval_nix_file(self, path: Path, *, recipe_dir: Path | None = None) -> dict[str, object]:
+            return {"evaluated": path.name}
+
+    monkeypatch.setattr(tendcf_cli, "load_plugin", lambda *a, **kw: _StubNix())
+
+    # M3: Explicit `--site-lock` / `--recipe-entrypoints` / `--input-name` WITHOUT `--verdicts` MUST REFUSE!
+    for bad_flag in (["--site-lock", str(lock_p)], ["--input-name", "acme"]):
+        capsys.readouterr()
+        assert cli_main(["eval-nix", str(acme_work / "recipe.nix"), "--recipe-dir", str(acme_work), *bad_flag]) == 1
+        assert "require --verdicts FILE" in capsys.readouterr().err
+    # M3: Non-strict `eval-nix --verdicts --site-lock <unpinned>` enforces lock membership!
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "eval-nix", str(acme_work / "recipe.nix"), "--recipe-dir", str(acme_work),
+                "--verdicts", str(verdicts_p), "--default-trust-root", "--site-lock", str(unpinned_lock_p),
+            ]
+        )
+        == 1
+    )
+    assert "not pinned by any foreign input in site.lock" in capsys.readouterr().err
+
+    # H1: Unnamed strict `eval-nix` on default `recipe.nix` WITHOUT `--site-lock` MUST REFUSE!
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "eval-nix", str(acme_work / "recipe.nix"), "--recipe-dir", str(acme_work),
+                "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+                "--ai-attestation", str(v2_null_p), "--expected-run-id", "gha-bp-r10-1",
+            ]
+        )
+        == 1
+    )
+    assert "requires --site-lock FILE" in capsys.readouterr().err
+
+    # H2 (`recipe verify`): custom `--entry custom.nix` refuses v1 AND mismatched v2, accepts matching v2!
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "recipe", "verify", str(acme_work), "--entry", "custom.nix",
+                "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+                "--ai-attestation", str(v1_att_p), "--expected-run-id", "gha-bp-r10-1",
+            ]
+        )
+        == 1
+    )
+    assert "schema_version 1 AI attestation cannot bind" in capsys.readouterr().err
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "recipe", "verify", str(acme_work), "--entry", "custom.nix",
+                "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+                "--ai-attestation", str(v2_other_p), "--expected-run-id", "gha-bp-r10-1",
+            ]
+        )
+        == 1
+    )
+    assert "entry_relpath" in capsys.readouterr().err
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "recipe", "verify", str(acme_work), "--entry", "custom.nix",
+                "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+                "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+            ]
+        )
+        == 0
+    )
+
+    # H1 + H2 (unnamed strict `eval-nix`): sibling `recipe-entrypoints.json` beside `--site-lock` is auto-loaded!
+    (cand_dir / "recipe-entrypoints.json").write_bytes(rfc8785.dumps({"acme": "custom.nix"}))
+    # Omitting `--recipe-entrypoints` STILL auto-loads sibling `recipe-entrypoints.json` and rejects `recipe.nix`!
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "eval-nix", str(acme_work / "recipe.nix"), "--recipe-dir", str(acme_work),
+                "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+                "--site-lock", str(lock_p), "--ai-attestation", str(v2_null_p), "--expected-run-id", "gha-bp-r10-1",
+            ]
+        )
+        == 1
+    )
+    assert "does not match committed recipe-entrypoints.json" in capsys.readouterr().err
+    # Unnamed strict `eval-nix custom.nix` REFUSES v1 AND refuses v2 signed for `recipe.nix`...
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
+                "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+                "--site-lock", str(lock_p), "--ai-attestation", str(v1_att_p), "--expected-run-id", "gha-bp-r10-1",
+            ]
+        )
+        == 1
+    )
+    assert "schema_version 1 AI attestation cannot bind" in capsys.readouterr().err
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
+                "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+                "--site-lock", str(lock_p), "--ai-attestation", str(v2_other_p), "--expected-run-id", "gha-bp-r10-1",
+            ]
+        )
+        == 1
+    )
+    assert "entry_relpath" in capsys.readouterr().err
+    # ...and ACCEPTS v2 signed for `custom.nix`!
+    capsys.readouterr()
+    rc_unnamed_ok = cli_main(
+        [
+            "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
+            "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+            "--site-lock", str(lock_p), "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+        ]
+    )
+    out_unnamed = capsys.readouterr()
+    assert rc_unnamed_ok == 0, out_unnamed.err
+    assert json.loads(out_unnamed.out) == {"evaluated": "custom.nix"}
