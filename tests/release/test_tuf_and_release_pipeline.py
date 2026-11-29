@@ -3323,11 +3323,54 @@ class ReleasePipelineTests(unittest.TestCase):
                 self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
                 (sb / "device-trust" / "my host café.json").write_text('{"c": 1}\n', encoding="utf-8")
 
-            # R11 M1: Scan budget exceeded falls back conservatively (binds all exempt files without hanging)!
+            # R12 H1: Custom workflow referencing checkout-prefixed `"head/device-trust/my host café.json"` IS detected!
+            wf_a, wf_b = d / "r12-h1-a", d / "r12-h1-b"
+            for root in (wf_a, wf_b):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / "device-trust").mkdir()
+                (root / ".github" / "workflows" / "custom-signer.yml").write_text(
+                    'run: cat "head/device-trust/my host café.json"\n', encoding="utf-8"
+                )
+                (root / "device-trust" / "my host café.json").write_text('{"k": 1}\n', encoding="utf-8")
+                (root / "device-trust" / "unrelated.json").write_text('{"u": 1}\n', encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(wf_a, wf_b))
+            (wf_b / "device-trust" / "unrelated.json").write_text('{"u": 2}\n', encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(wf_a, wf_b))
+            (wf_b / "device-trust" / "my host café.json").write_text('{"k": 2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(wf_a, wf_b))
+
+            # R11 M1 + R12 M2/M3: Deterministic limits & malformed JSON outside data dirs activate full conservative fallback;
+            # unreadable privileged file raises ReleasePipelineError (never silently skipped)!
             with mock.patch.object(_RP, "MAX_PRIV_DEP_SCAN_FILES", 1):
                 (sb / "device-trust" / "unused.json").write_text('{"u": 99}\n', encoding="utf-8")
                 self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
                 (sb / "device-trust" / "unused.json").write_text('{"u": 1}\n', encoding="utf-8")
+
+            # Malformed JSON under `ci/` (outside the 3 data dirs) -> full conservative fallback binds `device-trust/unused.json`!
+            ci_a, ci_b = d / "r12-m2-a", d / "r12-m2-b"
+            for root in (ci_a, ci_b):
+                (root / "ci").mkdir(parents=True)
+                (root / "device-trust").mkdir()
+                (root / "ci" / "cfg.json").write_text("{not-valid-json\n", encoding="utf-8")
+                (root / "device-trust" / "unused.json").write_text('{"u": 1}\n', encoding="utf-8")
+            (ci_b / "device-trust" / "unused.json").write_text('{"u": 2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(ci_a, ci_b))
+
+            # Wide JSON array exceeding `MAX_PRIV_DEP_JSON_NODES` triggers conservative fallback immediately (M3)!
+            (ci_a / "ci" / "cfg.json").write_text(json.dumps(list(range(25))), encoding="utf-8")
+            (ci_b / "ci" / "cfg.json").write_text(json.dumps(list(range(25))), encoding="utf-8")
+            with mock.patch.object(_RP, "MAX_PRIV_DEP_JSON_NODES", 10):
+                self.assertIsNotNone(_RP.classify_site_diff_plugin_free(ci_a, ci_b))
+
+            # Unreadable privileged file refuses classification (never silently skipped as empty, M2)!
+            if os.geteuid() != 0:
+                unr_file = ci_b / "ci" / "cfg.json"
+                unr_file.chmod(0o000)
+                try:
+                    with self.assertRaisesRegex(_RP.ReleasePipelineError, "cannot read privileged site file"):
+                        _RP.classify_site_diff_plugin_free(ci_a, ci_b)
+                finally:
+                    unr_file.chmod(0o644)
 
             # R11 H1: Template-only tendcf update touching `deploy/ci/site-private-release.yml` sets `tools_changed=True`!
             t_repo = d / "tendcf-tpl-h1"

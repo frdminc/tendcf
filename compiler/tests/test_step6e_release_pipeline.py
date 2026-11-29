@@ -2177,6 +2177,28 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 now=now,
             )
 
+    # R12 M4: Sibling `site.lock` and `recipe-entrypoints.json` are read from ONE single `open_trusted_dir_fd`
+    # call on the candidate directory (zero second pathname open that could mix checkout generations)!
+    orig_open_dir = tendcf_cli.open_trusted_dir_fd
+    cand_dir_opens = {"n": 0}
+
+    def _counting_open_dir(path: Path, **kw: object) -> tuple[int, Path]:
+        if path.resolve() == cand_dir.resolve():
+            cand_dir_opens["n"] += 1
+        return orig_open_dir(path, **kw)
+
+    monkeypatch.setattr(tendcf_cli, "open_trusted_dir_fd", _counting_open_dir)
+    capsys.readouterr()
+    rc_m4 = cli_main(
+        [
+            "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
+            "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+            "--site-lock", str(lock_p), "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+        ]
+    )
+    assert rc_m4 == 0, capsys.readouterr().err
+    assert cand_dir_opens["n"] == 1
+
     # R10 M3: Explicitly empty `--input-name ""` or `"tendcf"` is immediately refused (NEVER falls back to unnamed)!
     for bad_inp in ("", "tendcf"):
         capsys.readouterr()

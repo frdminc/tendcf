@@ -1139,9 +1139,12 @@ def _canonical_release_workflow_sha256() -> str | None:
 
 MAX_PRIV_DEP_SCAN_BYTES = 16 * 1024 * 1024
 MAX_PRIV_DEP_SCAN_FILES = 512
-MAX_PRIV_DEP_SCAN_SECONDS = 5.0
+MAX_PRIV_DEP_MAX_ENUM_FILES = 16384
+MAX_PRIV_DEP_JSON_BYTES = 1 * 1024 * 1024
+MAX_PRIV_DEP_JSON_NODES = 50000
 _PRIV_QUOTED_STR_RE = re.compile(r'"((?:[^"\\\r\n]|\\.){1,512})"|\'((?:[^\'\\\r\n]|\\.){1,512})\'')
 _PRIV_YAML_VAL_RE = re.compile(r":\s+([^\r\n#]+)")
+_PRIV_NONSPACE_RE = re.compile(r"\S+")
 
 
 def _decode_quoted_literal(raw_inner: str, *, is_double: bool) -> str:
@@ -1161,16 +1164,18 @@ def _decode_quoted_literal(raw_inner: str, *, is_double: bool) -> str:
 
 
 def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str], set[str]]:
-    """Bounded, O(bytes), format-aware transitive scan of privileged site dependencies (H2, H3, H5, H6, M1).
+    """Deterministic, bounded, O(bytes), format-aware transitive scan of privileged site dependencies (H1, H2, M1-M3).
 
     Returns `(exact_paths, dir_prefixes)` to force-include in `_snapshot_sensitive_site_files`.
-    - Uses pinned `O_NOFOLLOW` dir-fds and O(1) set lookup (never O(N*M) nested substring scans, M1).
-    - Authenticates the standard `.github/workflows/tendcf-release.yml` lock/plugin exemption strictly
-      by exact SHA-256 match against canonical `deploy/ci/site-private-release.yml`.
-    - Parses JSON documents (decoding `\\uXXXX` escapes & spaces, H2), quoted string literals,
-      unquoted YAML values, and whitespace tokens against the indexed exempt file set.
-    - Enforces cumulative file, byte, and wall-clock budgets with conservative fail-closed fallback
-      (binding all exempt data when a budget or malformed JSON parse limit is hit, M1).
+    - Strictly deterministic (ZERO wall-clock dependence on the returned dependency set, M1).
+    - Enforces cumulative file, byte, and JSON-size/node budgets BEFORE reading/parsing/extending,
+      immediately returning full conservative coverage when a deterministic limit or malformed JSON
+      is encountered (M1, M2, M3).
+    - Raises `ReleasePipelineError` on unreadable privileged files rather than skipping silently (M2).
+    - Resolves exact paths, relative paths from `dirname(rel)`, AND checkout-directory-prefixed
+      suffixes (e.g. `head/device-trust/my host café.json`, H1) via O(1) indexed lookup.
+    - Authenticates `.github/workflows/tendcf-release.yml`'s `site.lock`/`plugins.toml` exemption
+      strictly by exact SHA-256 match against canonical `deploy/ci/site-private-release.yml`.
     """
     exact_refs: set[str] = set()
     dir_refs: set[str] = set()
@@ -1179,16 +1184,23 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         root_fd = os.open(os.fspath(site_root), dir_flags)
-    except OSError:
-        return exact_refs, dir_refs
+    except OSError as exc:
+        raise ReleasePipelineError(
+            f"REFUSED: cannot open site root {site_root} for privileged dependency scan: {exc} (M2)"
+        ) from exc
     try:
-        # Phase 1: Enumerate all regular bounded files via pinned O_NOFOLLOW dir-fds.
-        all_files: dict[str, bool] = {}  # rel_path -> is_exec
+        # Phase 1: Enumerate all regular files + sizes via pinned O_NOFOLLOW dir-fds with deterministic cap.
+        all_files: dict[str, tuple[bool, int]] = {}  # rel_path -> (is_exec, size)
+        enum_overflow = False
 
         def _collect_dir(cur_fd: int, prefix: str) -> None:
+            nonlocal enum_overflow
             for name in sorted(os.listdir(cur_fd)):
                 if prefix == "" and name == ".git":
                     continue
+                if len(all_files) >= MAX_PRIV_DEP_MAX_ENUM_FILES:
+                    enum_overflow = True
+                    return
                 rel = f"{prefix}/{name}" if prefix else name
                 st = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
                 if stat.S_ISDIR(st.st_mode):
@@ -1197,18 +1209,29 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                         _collect_dir(sub_fd, rel)
                     finally:
                         os.close(sub_fd)
-                elif stat.S_ISREG(st.st_mode) and st.st_size <= MAX_FILE_BYTES:
+                    if enum_overflow:
+                        return
+                elif stat.S_ISREG(st.st_mode):
                     is_exec = bool(st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
-                    all_files[rel] = is_exec
+                    all_files[rel] = (is_exec, st.st_size)
 
         _collect_dir(root_fd, "")
         exempt_exact_set: set[str] = {
             rel
-            for rel, is_exec in all_files.items()
+            for rel, (is_exec, _) in all_files.items()
             if rel not in _UNTRUSTED_JOB_A_WORKFLOW_PATHS and _is_ordinary_nonexec_site_data(rel, is_exec)
         }
 
-        def _read_rel_bytes_pinned(rel_path: str) -> bytes:
+        def _bind_all_conservatively() -> tuple[set[str], set[str]]:
+            exact_refs.update(exempt_exact_set)
+            dir_refs.update({"device-trust/", "policy/", "plugins/keyring/"})
+            return exact_refs, dir_refs
+
+        if enum_overflow:
+            return _bind_all_conservatively()
+
+        def _read_rel_bytes_pinned(rel_path: str, *, max_read_bytes: int) -> bytes | None:
+            """Read exact file bytes via pinned O_NOFOLLOW fds; returns None iff size exceeds `max_read_bytes`, raises on I/O error (M2, M3)."""
             parts = rel_path.split("/")
             cur_fd = root_fd
             opened_dirs: list[int] = []
@@ -1219,6 +1242,13 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                     cur_fd = nxt
                 ffd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
                 try:
+                    st_f = os.fstat(ffd)
+                    if not stat.S_ISREG(st_f.st_mode):
+                        raise ReleasePipelineError(
+                            f"REFUSED: privileged site dependency {rel_path!r} is not a regular file (M2)"
+                        )
+                    if st_f.st_size > max_read_bytes:
+                        return None
                     chunks: list[bytes] = []
                     total = 0
                     while True:
@@ -1226,22 +1256,26 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                         if not c:
                             break
                         total += len(c)
-                        if total > MAX_FILE_BYTES:
-                            break
+                        if total > max_read_bytes:
+                            return None
                         chunks.append(c)
                     return b"".join(chunks)
                 finally:
                     os.close(ffd)
-            except OSError:
-                return b""
+            except ReleasePipelineError:
+                raise
+            except OSError as exc:
+                raise ReleasePipelineError(
+                    f"REFUSED: cannot read privileged site file {rel_path!r} during sensitive-diff classification: {exc} (M2)"
+                ) from exc
             finally:
                 for dfd in reversed(opened_dirs):
                     os.close(dfd)
 
-        # Phase 2: Bounded O(bytes) fixed-point worklist seeded with every non-exempt privileged file.
+        # Phase 2: Deterministic bounded O(bytes) fixed-point worklist seeded with every non-exempt privileged file.
         queue: list[str] = []
         queued: set[str] = set()
-        for rel, is_exec in sorted(all_files.items()):
+        for rel, (is_exec, _) in sorted(all_files.items()):
             if rel in _UNTRUSTED_JOB_A_WORKFLOW_PATHS or _is_ordinary_nonexec_site_data(rel, is_exec):
                 continue
             queued.add(rel)
@@ -1274,6 +1308,7 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             rel_dir: str,
             source_rel: str,
             is_canon_wf: bool,
+            from_structured: bool = False,
         ) -> None:
             s = cand_raw.strip()
             if not s or len(s) > 1024 or "\x00" in s or "\n" in s or "\r" in s:
@@ -1282,33 +1317,57 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             while trimmed.startswith("./"):
                 trimmed = trimmed[2:]
             cand_root = posixpath.normpath(trimmed)
+            matched_exact = False
             if cand_root != source_rel and cand_root in exempt_exact_set:
                 _record_exact(cand_root, is_authenticated_canon_release_wf=is_canon_wf)
+                matched_exact = True
             if rel_dir:
                 cand_rel = posixpath.normpath(posixpath.join(rel_dir, s))
                 if cand_rel != source_rel and cand_rel in exempt_exact_set:
                     _record_exact(cand_rel, is_authenticated_canon_release_wf=is_canon_wf)
+                    matched_exact = True
+            # H1: Also match checkout-directory-prefixed paths (e.g. `head/device-trust/my host café.json`,
+            # `${WORKSPACE}/merged/fleet.yml`) by checking each slash-delimited suffix in O(depth)!
+            if "/" in cand_root:
+                parts = cand_root.split("/")
+                for start_i in range(1, len(parts)):
+                    suffix = "/".join(parts[start_i:])
+                    if suffix != source_rel and suffix in exempt_exact_set:
+                        _record_exact(suffix, is_authenticated_canon_release_wf=is_canon_wf)
+                        matched_exact = True
+            if not matched_exact:
+                # Conservative fallback for dynamic/wildcard templates targeting a data directory
+                # (e.g. `head/device-trust/${HOST}.json`, `policy/*.cf`), and record exact data-dir
+                # suffix from quoted/JSON strings even if the target file only exists in the other tree!
+                for data_dir in ("device-trust", "policy", "plugins/keyring"):
+                    needle = f"{data_dir}/"
+                    if cand_root.startswith(needle) or f"/{needle}" in cand_root:
+                        if any(ch in cand_root for ch in "$*?{%"):
+                            _record_dir(data_dir)
+                        elif from_structured:
+                            idx_n = cand_root.find(needle)
+                            _record_exact(
+                                cand_root[idx_n:],
+                                is_authenticated_canon_release_wf=is_canon_wf,
+                            )
 
-        def _bind_all_conservatively() -> None:
-            exact_refs.update(exempt_exact_set)
-            dir_refs.update({"device-trust/", "policy/", "plugins/keyring/"})
-
-        scan_deadline = time.monotonic() + MAX_PRIV_DEP_SCAN_SECONDS
         scanned_bytes = 0
         idx = 0
         while idx < len(queue):
-            if idx >= MAX_PRIV_DEP_SCAN_FILES or time.monotonic() >= scan_deadline:
-                _bind_all_conservatively()
-                break
+            if idx >= MAX_PRIV_DEP_SCAN_FILES:
+                return _bind_all_conservatively()
             rel = queue[idx]
             idx += 1
-            raw_bytes = _read_rel_bytes_pinned(rel)
+            _, declared_size = all_files[rel]
+            remaining_bytes = MAX_PRIV_DEP_SCAN_BYTES - scanned_bytes
+            if declared_size > MAX_FILE_BYTES or declared_size > remaining_bytes:
+                return _bind_all_conservatively()
+            raw_bytes = _read_rel_bytes_pinned(rel, max_read_bytes=min(MAX_FILE_BYTES, remaining_bytes))
+            if raw_bytes is None:
+                return _bind_all_conservatively()
             if not raw_bytes:
                 continue
             scanned_bytes += len(raw_bytes)
-            if scanned_bytes > MAX_PRIV_DEP_SCAN_BYTES:
-                _bind_all_conservatively()
-                break
             is_canon_wf = bool(
                 rel in _STANDARD_RELEASE_WORKFLOW_PATHS
                 and canon_release_wf_sha is not None
@@ -1329,40 +1388,44 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             for m in _PRIV_DIR_REF_RE.finditer(text):
                 _record_dir(m.group(1))
 
-            # 2. Format-aware JSON string extraction (decodes \uXXXX Unicode escapes & spaces, H2!).
+            # 2. Format-aware JSON string extraction (decodes \uXXXX Unicode escapes & spaces, H2, M2, M3!).
             if rel.lower().endswith(".json"):
+                if len(raw_bytes) > MAX_PRIV_DEP_JSON_BYTES:
+                    return _bind_all_conservatively()
                 try:
                     parsed = json.loads(text)
                 except Exception:  # noqa: BLE001
-                    # Conservative fallback if a privileged-referenced JSON file is malformed:
-                    for pref in ("device-trust/", "policy/", "plugins/keyring/"):
-                        if rel.startswith(pref):
-                            _record_dir(pref)
-                else:
-                    stack: list[Any] = [parsed]
-                    nodes = 0
-                    while stack:
-                        nodes += 1
-                        if nodes > 50000:
-                            _bind_all_conservatively()
-                            break
-                        obj = stack.pop()
-                        if isinstance(obj, str):
-                            _match_candidate_str(obj, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf)
-                            for m in _PRIV_EXACT_REF_RE.finditer(obj):
-                                raw_cand = m.group(1)
-                                while raw_cand.startswith("./"):
-                                    raw_cand = raw_cand[2:]
-                                _record_exact(posixpath.normpath(raw_cand), is_authenticated_canon_release_wf=is_canon_wf)
-                            for m in _PRIV_DIR_REF_RE.finditer(obj):
-                                _record_dir(m.group(1))
-                        elif isinstance(obj, dict):
-                            for k, v in obj.items():
-                                if isinstance(k, str):
-                                    stack.append(k)
-                                stack.append(v)
-                        elif isinstance(obj, list):
-                            stack.extend(obj)
+                    # M2: ANY malformed privileged-referenced JSON (anywhere in repo!) activates full conservative fallback!
+                    return _bind_all_conservatively()
+                stack: list[Any] = [parsed]
+                nodes = 0
+                while stack:
+                    nodes += 1
+                    if nodes > MAX_PRIV_DEP_JSON_NODES:
+                        return _bind_all_conservatively()
+                    obj = stack.pop()
+                    if isinstance(obj, str):
+                        _match_candidate_str(
+                            obj, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf, from_structured=True
+                        )
+                        for m in _PRIV_EXACT_REF_RE.finditer(obj):
+                            raw_cand = m.group(1)
+                            while raw_cand.startswith("./"):
+                                raw_cand = raw_cand[2:]
+                            _record_exact(posixpath.normpath(raw_cand), is_authenticated_canon_release_wf=is_canon_wf)
+                        for m in _PRIV_DIR_REF_RE.finditer(obj):
+                            _record_dir(m.group(1))
+                    elif isinstance(obj, dict):
+                        if nodes + len(stack) + len(obj) * 2 > MAX_PRIV_DEP_JSON_NODES:
+                            return _bind_all_conservatively()
+                        for k, v in obj.items():
+                            if isinstance(k, str):
+                                stack.append(k)
+                            stack.append(v)
+                    elif isinstance(obj, list):
+                        if nodes + len(stack) + len(obj) > MAX_PRIV_DEP_JSON_NODES:
+                            return _bind_all_conservatively()
+                        stack.extend(obj)
 
             # 3. Quoted string literals (decodes \uXXXX / escapes & preserves spaces in Python/YAML/TOML/shell, O(len(text))).
             for m in _PRIV_QUOTED_STR_RE.finditer(text):
@@ -1370,15 +1433,17 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                     decoded = _decode_quoted_literal(m.group(1), is_double=True)
                 else:
                     decoded = _decode_quoted_literal(m.group(2), is_double=False)
-                _match_candidate_str(decoded, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf)
+                _match_candidate_str(
+                    decoded, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf, from_structured=True
+                )
 
-            # 4. Unquoted YAML `key: value` strings (preserves spaces) & whitespace tokens (O(1) set lookup).
+            # 4. Unquoted YAML `key: value` strings (preserves spaces) & streaming whitespace tokens (O(1) memory, M3).
             if rel.lower().endswith((".yml", ".yaml")):
                 for m in _PRIV_YAML_VAL_RE.finditer(text):
                     _match_candidate_str(m.group(1), rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf)
-            for tok in text.split():
-                clean = tok.strip("\"'`(),;[]{}")
-                if clean and "." in clean:
+            for m in _PRIV_NONSPACE_RE.finditer(text):
+                clean = m.group(0).strip("\"'`(),;[]{}")
+                if clean and ("." in clean or "/" in clean):
                     _match_candidate_str(clean, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf)
     finally:
         os.close(root_fd)

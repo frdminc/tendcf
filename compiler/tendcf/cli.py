@@ -1184,65 +1184,100 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                 raise ImportVerdictError(
                     "--input-name and --recipe-entrypoints require --site-lock FILE (or --site containing site.lock)"
                 )
+
+            def _parse_ep_bytes(ep_bytes: bytes) -> None:
+                raw_ep = json.loads(ep_bytes.decode("utf-8"))
+                if not isinstance(raw_ep, dict):
+                    raise ImportVerdictError("recipe-entrypoints.json must be a JSON object")
+                for ek, ev in raw_ep.items():
+                    if not isinstance(ek, str) or not ek or not isinstance(ev, str) or not ev:
+                        raise ImportVerdictError(f"invalid recipe-entrypoints.json entry ({ek!r}: {ev!r})")
+                    if (
+                        len(ev) > 512
+                        or ev.startswith("/")
+                        or "\\" in ev
+                        or "\x00" in ev
+                        or "\n" in ev
+                        or "\r" in ev
+                        or any(p in ("", ".", "..") for p in ev.split("/"))
+                        or posixpath.normpath(ev) != ev
+                    ):
+                        raise ImportVerdictError(f"unsafe entrypoint path in recipe-entrypoints.json: {ev!r}")
+                    ep_map[ek] = ev
+
+            # M4: Open candidate directory ONCE and read BOTH `site.lock` AND sibling `recipe-entrypoints.json`
+            # through that exact same `dir_fd` so an atomic checkout switch cannot mix generations!
             if lock_file is not None:
-                if lock_file.exists() or lock_file.is_symlink():
-                    validated_lock = load_site_lock(
-                        lock_file,
-                        schemas=schemas,
-                        enforce_exact_name=(site_lock_arg is None),
+                cand_dir_fd, cand_dir_resolved = open_trusted_dir_fd(
+                    lock_file.parent, label="candidate site directory"
+                )
+                try:
+                    cand_names = set(
+                        list_dir_fd_names(
+                            cand_dir_fd, label="candidate site directory", display_dir=cand_dir_resolved
+                        )
                     )
-                    foreign_lock_trees = {
-                        k: inp.tree for k, inp in validated_lock.inputs.items() if k != "tendcf"
-                    }
-                elif (
-                    site_lock_arg is not None
-                    or input_name_arg is not None
-                    or ep_file_arg is not None
-                    or bool(args.strict_release)
-                ):
-                    raise ImportVerdictError(f"site.lock not found at {lock_file}")
-            if ep_file is not None:
-                if ep_file.exists() or ep_file.is_symlink():
-                    # M2: Descriptor-based bounded no-follow read (zero TOCTOU between size/type check and read!)
-                    ep_parent_fd, _ = open_trusted_dir_fd(
-                        ep_file.parent, label="recipe-entrypoints.json parent"
-                    )
-                    try:
+                    if lock_file.name in cand_names:
+                        validated_lock = load_site_lock(
+                            lock_file,
+                            schemas=schemas,
+                            site_root=cand_dir_resolved,
+                            site_root_fd=cand_dir_fd,
+                            enforce_exact_name=(site_lock_arg is None),
+                        )
+                        foreign_lock_trees = {
+                            k: inp.tree for k, inp in validated_lock.inputs.items() if k != "tendcf"
+                        }
+                    elif (
+                        site_lock_arg is not None
+                        or input_name_arg is not None
+                        or ep_file_arg is not None
+                        or bool(args.strict_release)
+                    ):
+                        raise ImportVerdictError(f"site.lock not found at {lock_file}")
+
+                    if ep_file_arg is None and "recipe-entrypoints.json" in cand_names:
                         ep_bytes = read_regular_file_from_dir_fd(
-                            ep_parent_fd,
-                            ep_file.name,
-                            display_path=ep_file,
+                            cand_dir_fd,
+                            "recipe-entrypoints.json",
+                            display_path=cand_dir_resolved / "recipe-entrypoints.json",
                             label="recipe-entrypoints.json",
                             max_bytes=256 * 1024,
                         )
-                    finally:
-                        os.close(ep_parent_fd)
-                    raw_ep = json.loads(ep_bytes.decode("utf-8"))
-                    if not isinstance(raw_ep, dict):
-                        raise ImportVerdictError("recipe-entrypoints.json must be a JSON object")
-                    for ek, ev in raw_ep.items():
-                        if not isinstance(ek, str) or not ek or not isinstance(ev, str) or not ev:
-                            raise ImportVerdictError(f"invalid recipe-entrypoints.json entry ({ek!r}: {ev!r})")
-                        if (
-                            len(ev) > 512
-                            or ev.startswith("/")
-                            or "\\" in ev
-                            or "\x00" in ev
-                            or "\n" in ev
-                            or "\r" in ev
-                            or any(p in ("", ".", "..") for p in ev.split("/"))
-                            or posixpath.normpath(ev) != ev
-                        ):
-                            raise ImportVerdictError(f"unsafe entrypoint path in recipe-entrypoints.json: {ev!r}")
-                        ep_map[ek] = ev
-                    if foreign_lock_trees is not None:
-                        unknown = sorted(set(ep_map.keys()) - set(foreign_lock_trees.keys()))
-                        if unknown:
-                            raise ImportVerdictError(
-                                f"recipe-entrypoints.json declares unknown foreign input name(s) not in site.lock: {unknown}"
-                            )
-                elif ep_file_arg is not None:
-                    raise ImportVerdictError(f"recipe-entrypoints.json not found at {ep_file}")
+                        _parse_ep_bytes(ep_bytes)
+                finally:
+                    os.close(cand_dir_fd)
+
+            if ep_file_arg is not None:
+                assert ep_file is not None
+                ep_parent_fd, ep_parent_resolved = open_trusted_dir_fd(
+                    ep_file.parent, label="recipe-entrypoints.json parent"
+                )
+                try:
+                    ep_names = set(
+                        list_dir_fd_names(
+                            ep_parent_fd, label="recipe-entrypoints.json parent", display_dir=ep_parent_resolved
+                        )
+                    )
+                    if ep_file.name not in ep_names:
+                        raise ImportVerdictError(f"recipe-entrypoints.json not found at {ep_file}")
+                    ep_bytes = read_regular_file_from_dir_fd(
+                        ep_parent_fd,
+                        ep_file.name,
+                        display_path=ep_parent_resolved / ep_file.name,
+                        label="recipe-entrypoints.json",
+                        max_bytes=256 * 1024,
+                    )
+                    _parse_ep_bytes(ep_bytes)
+                finally:
+                    os.close(ep_parent_fd)
+
+            if foreign_lock_trees is not None and ep_map:
+                unknown = sorted(set(ep_map.keys()) - set(foreign_lock_trees.keys()))
+                if unknown:
+                    raise ImportVerdictError(
+                        f"recipe-entrypoints.json declares unknown foreign input name(s) not in site.lock: {unknown}"
+                    )
 
             enforce_lock_binding = bool(
                 foreign_lock_trees is not None
