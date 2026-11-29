@@ -259,6 +259,7 @@ def test_gate1_pr_invariants_h1_h4_absent_files_and_rollbacks(tmp_path: Path) ->
         head_trust_root=None,
         base_lock=base_lock,
         head_lock=moved_lock,
+        release_lock=base_lock,
         descent_verified={},
     )
     assert priv_unres.unresolved_descent_pins == ("tendcf",)
@@ -270,6 +271,7 @@ def test_gate1_pr_invariants_h1_h4_absent_files_and_rollbacks(tmp_path: Path) ->
         head_trust_root=None,
         base_lock=base_lock,
         head_lock=moved_lock,
+        release_lock=base_lock,
         descent_verified={"tendcf": False},
     )
     assert priv_rb.non_descendant_pins == ("tendcf",)
@@ -281,11 +283,25 @@ def test_gate1_pr_invariants_h1_h4_absent_files_and_rollbacks(tmp_path: Path) ->
         head_trust_root=None,
         base_lock=base_lock,
         head_lock=moved_lock,
+        release_lock=base_lock,
         descent_verified={"tendcf": True},
     )
     assert priv_ff.non_descendant_pins == ()
     assert priv_ff.unresolved_descent_pins == ()
     assert priv_ff.requires_ceremony_marker is False
+
+    # A2: Three distinct revisions: release=v2, base=v1 (merged rollback), head=v1 (unchanged vs base!)
+    # Even though head == base, descent vs previous release (v2) MUST flag non_descendant_pins!
+    _, priv_3rev = verify_gate1_pr_invariants(
+        base_trust_root=None,
+        head_trust_root=None,
+        base_lock=base_lock,
+        head_lock=base_lock,
+        release_lock=moved_lock,
+        descent_verified={"tendcf": False},
+    )
+    assert priv_3rev.non_descendant_pins == ("tendcf",)
+    assert priv_3rev.requires_ceremony_marker is True
 
 
 def test_branch_protection_envelope_identity_freshness_and_full_allowlist_h3() -> None:
@@ -315,8 +331,16 @@ def test_branch_protection_envelope_identity_freshness_and_full_allowlist_h3() -
         "checked_at": "2026-11-29T00:55:00Z",
         "branches": {"master": good_master, "release/1.x": good_rel},
     }
-    res = verify_branch_protection_envelope(envelope, trust_root=tr, now=now)
+    res = verify_branch_protection_envelope(
+        envelope, trust_root=tr, expected_run_id="gh-run-46227364086", now=now
+    )
     assert set(res.keys()) == {"master", "release/1.x"}
+
+    # A1: Matching repo, branch, and fresh time, but DIFFERENT trusted expected_run_id -> REFUSED!
+    with pytest.raises(TrustRootError, match="does not match expected consuming run_id"):
+        verify_branch_protection_envelope(
+            envelope, trust_root=tr, expected_run_id="gh-run-99999999999", now=now
+        )
 
     # Missing declared branch in allowlist -> REFUSED!
     with pytest.raises(TrustRootError, match="omits declared protected branch 'release/1.x'"):
@@ -526,7 +550,33 @@ def test_online_fetch_descent_and_full_gate1_pass_vs_partial_h2_h4(
     assert part_out["gate1_complete"] is False
     assert part_out["privileged_changes"]["requires_ceremony_marker"] == "unresolved"
 
-    # H2 + H4: Full Gate 1 fast-forward (v1 -> v2) with fetch + branch protection -> PASSED!
+    # A1: Offline branch protection envelope WITHOUT --expected-run-id is classified partial!
+    rc_no_run = cli_main(
+        [
+            "lock",
+            "gate1",
+            "--site-lock",
+            str(lock_v2_p),
+            "--base-site-lock",
+            str(lock_v1_p),
+            "--base-is-previous-release",
+            "--base-trust-root-absent",
+            "--head-trust-root-absent",
+            "--branch-protection-file",
+            str(bp_env_p),
+            "--fetch",
+            "--input-cache",
+            str(cache_dir),
+            "--allow-partial",
+            "--json",
+        ]
+    )
+    assert rc_no_run == 0
+    no_run_out = json.loads(capsys.readouterr().out)
+    assert no_run_out["status"] == "partial"
+    assert "branch_protection_run_binding" in no_run_out["incomplete_checks"]
+
+    # H2 + H4 + A1 + A2: Full Gate 1 fast-forward (v1 -> v2) with fetch + bound run_id + release lock -> PASSED!
     rc_pass = cli_main(
         [
             "lock",
@@ -535,10 +585,13 @@ def test_online_fetch_descent_and_full_gate1_pass_vs_partial_h2_h4(
             str(lock_v2_p),
             "--base-site-lock",
             str(lock_v1_p),
+            "--base-is-previous-release",
             "--base-trust-root-absent",
             "--head-trust-root-absent",
             "--branch-protection-file",
             str(bp_env_p),
+            "--expected-run-id",
+            "run-1",
             "--fetch",
             "--input-cache",
             str(cache_dir),
@@ -551,7 +604,7 @@ def test_online_fetch_descent_and_full_gate1_pass_vs_partial_h2_h4(
     assert pass_out["gate1_complete"] is True
     assert pass_out["privileged_changes"]["requires_ceremony_marker"] is False
 
-    # H4: Rollback (v2 -> v1) proves non-descendant pin -> requires_ceremony_marker=True!
+    # H4 + A2: Rollback (release=v2, base=v1, head=v1) proves non-descendant pin even when head == base!
     rc_rb = cli_main(
         [
             "lock",
@@ -559,11 +612,15 @@ def test_online_fetch_descent_and_full_gate1_pass_vs_partial_h2_h4(
             "--site-lock",
             str(lock_v1_p),
             "--base-site-lock",
+            str(lock_v1_p),
+            "--previous-release-lock",
             str(lock_v2_p),
             "--base-trust-root-absent",
             "--head-trust-root-absent",
             "--branch-protection-file",
             str(bp_env_p),
+            "--expected-run-id",
+            "run-1",
             "--fetch",
             "--input-cache",
             str(cache_dir),
@@ -574,6 +631,14 @@ def test_online_fetch_descent_and_full_gate1_pass_vs_partial_h2_h4(
     rb_out = json.loads(capsys.readouterr().out)
     assert rb_out["privileged_changes"]["non_descendant_pins"] == ["tendcf"]
     assert rb_out["privileged_changes"]["requires_ceremony_marker"] is True
+
+    # A5: Missing old release commit (merge-base exit 128) -> is_descendant=None (unresolved, NOT False)!
+    missing_rev = "f" * 40
+    locked_v2 = load_site_lock(lock_v2_p, schemas=SCHEMAS, enforce_exact_name=False).inputs["tendcf"]
+    res_err = fetch_locked_input_from_remote(
+        locked_v2, cache_dir, trust_root=DEFAULT_TRUST_ROOT, previous_rev=missing_rev
+    )
+    assert res_err.is_descendant_of_previous is None
 
 
 # ---------------------------------------------------------------------------
@@ -638,6 +703,33 @@ def test_guile_refused_and_fail_closed_nix_scanner_h9_m5(tmp_path: Path) -> None
     ):
         assert scan_nix_source(src, f"h9_{idx}.nix"), f"H9 case {idx} ({src}) MUST fail closed"
 
+    # A4: First-class uses in Nix lists or as function args MUST be rejected; parenthesized app allowed!
+    for idx, src in enumerate(
+        [
+            "[ import ./helper.nix ]",
+            "[ builtins.readFile ./data.txt ]",
+            "let f = foo import ./helper.nix; in f",
+        ]
+    ):
+        a4_findings = scan_nix_source(src, f"a4_{idx}.nix")
+        assert any(f.rule == "first-class-restricted-op" for f in a4_findings), f"A4 case {src}"
+    # Parenthesized application inside a list is a real application, NOT two list elements!
+    assert scan_nix_source("[ (import ./helper.nix) (builtins.readFile ./data.txt) ]", "a4_ok.nix") == []
+
+    # A7: Dotted attribute chain (no URI) tokenizes in O(n) with zero quadratic backtracking!
+    dotted = ".".join(["attr"] * 40_000)
+    t_dot = time.monotonic()
+    assert scan_nix_source(dotted, "dotted.nix") == []
+    assert (time.monotonic() - t_dot) < 1.5
+
+    # A8: Empty/no-.nix recipe tree without --entry MUST NOT pass static scan!
+    no_nix_dir = tmp_path / "no-nix-tree"
+    no_nix_dir.mkdir()
+    (no_nix_dir / "readme.txt").write_text("just text\n", encoding="utf-8")
+    empty_scan = scan_recipe_tree_dir(no_nix_dir)
+    assert empty_scan.ok is False
+    assert any(f.rule == "empty-recipe-tree" for f in empty_scan.findings)
+
     # M5: O(n) tokenizer handles large source rapidly and caps excessive tokens cleanly!
     many_idents = " ".join(["a"] * 260_000)
     t0 = time.monotonic()
@@ -687,6 +779,28 @@ def test_h6_h7_h8_unauthenticated_override_strict_live_ai_and_immutable_snapshot
         ),
     )
     assert live_chk.accepted is True and live_chk.advisory_ai_verdict is False
+
+    # A3: Clean static scan + recorded AI reject + fresh live AI accept MUST REFUSE without ceremony!
+    store_rec_rej, _, _ = record_recipe_verdict(
+        good_dir,
+        reloaded,
+        ai_status="reject",
+        ai_reviewer="codex/gpt-6.2-astra",
+        ai_summary="Previously rejected.",
+    )
+    with pytest.raises(ImportVerdictError, match="recorded rejecting AI review"):
+        verify_recipe_verdict(
+            good_dir,
+            store_rec_rej,
+            strict_release=True,
+            live_ai_reviewer=lambda scan: AIReviewRecord(
+                status="accept",
+                reviewer="job-b-prime/ai",
+                summary=f"Fresh accept {scan.tree[:12]}",
+                without_ai_mode=None,
+                human_ack=False,
+            ),
+        )
 
     # H6: Self-asserted ceremony_override in JSON is IGNORED and REFUSED without independent verifier!
     bad_scan = scan_recipe_tree_dir(bad_dir)
@@ -801,7 +915,7 @@ def test_m2_m3_m4_m6_h10_cli_roundtrips_rescan_concurrency_and_strict_env(
     assert rc_warn == 0
     assert json.loads(capsys.readouterr().out)["verdict"]["ai_review"]["reviewer"] is None
 
-    # M2: require-human-ack round-trip through schema-enabled CLI
+    # M2: require-human-ack round-trip through schema-enabled CLI (explicit --default-trust-root)
     rc_ack = cli_main(
         [
             "recipe",
@@ -809,6 +923,7 @@ def test_m2_m3_m4_m6_h10_cli_roundtrips_rescan_concurrency_and_strict_env(
             str(r1),
             "--verdicts",
             str(verdicts_file),
+            "--default-trust-root",
             "--ai-status",
             "unavailable",
             "--human-ack",
@@ -822,6 +937,64 @@ def test_m2_m3_m4_m6_h10_cli_roundtrips_rescan_concurrency_and_strict_env(
     assert ack_out["verdict"]["ai_review"]["human_ack"] is True
     r1_tree = ack_out["verdict"]["tree"]
 
+    # A6: Active workspace site configured with refuse MUST be enforced when --trust-root/--site omitted!
+    ops_root = tmp_path / "ops-a6"
+    site_priv = ops_root / "tendcf-private-demo"
+    _write_jcs(
+        site_priv / "site-trust-root.json",
+        {
+            "schema_version": 1,
+            "tendcf": {"url": "https://github.com/frdminc/tendcf", "branches": ["master"]},
+            "external_import": {"without_ai": "refuse"},
+        },
+    )
+    monkeypatch.setenv("TENDCF_OPS_ROOT", str(ops_root))
+    monkeypatch.setenv("TENDCF_SITE", "demo")
+    rc_a6 = cli_main(
+        [
+            "recipe",
+            "record",
+            str(r1),
+            "--verdicts",
+            str(verdicts_file),
+            "--ai-status",
+            "unavailable",
+            "--human-ack",
+            "--ai-summary",
+            "Should be refused by active workspace refuse floor.",
+        ]
+    )
+    assert rc_a6 == 2
+    assert "without_ai is 'refuse'" in capsys.readouterr().err
+    monkeypatch.delenv("TENDCF_OPS_ROOT", raising=False)
+    monkeypatch.delenv("TENDCF_SITE", raising=False)
+
+    # A8: tendcf recipe record --entry scans a non-.nix entrypoint!
+    non_nix_rec = tmp_path / "non-nix-rec"
+    non_nix_rec.mkdir()
+    (non_nix_rec / "main.txt").write_text('{ site = "non-nix"; }\n', encoding="utf-8")
+    rc_entry = cli_main(
+        [
+            "recipe",
+            "record",
+            str(non_nix_rec),
+            "--entry",
+            "main.txt",
+            "--verdicts",
+            str(store_dir / "entry-verdicts.json"),
+            "--default-trust-root",
+            "--ai-status",
+            "accept",
+            "--ai-reviewer",
+            "codex/gpt-6.2-astra",
+            "--ai-summary",
+            "Clean non-.nix entry.",
+            "--json",
+        ]
+    )
+    assert rc_entry == 0
+    assert json.loads(capsys.readouterr().out)["verdict"]["static_scan"]["status"] == "pass"
+
     # M3: Recording r2 with AI present while r1 still lacks AI review returns exit 1 (rescan_required=True)!
     rc_inc = cli_main(
         [
@@ -830,6 +1003,7 @@ def test_m2_m3_m4_m6_h10_cli_roundtrips_rescan_concurrency_and_strict_env(
             str(r2),
             "--verdicts",
             str(verdicts_file),
+            "--default-trust-root",
             "--ai-status",
             "accept",
             "--ai-reviewer",
@@ -853,6 +1027,7 @@ def test_m2_m3_m4_m6_h10_cli_roundtrips_rescan_concurrency_and_strict_env(
             str(r1),
             "--verdicts",
             str(verdicts_file),
+            "--default-trust-root",
             "--ai-status",
             "accept",
             "--ai-reviewer",

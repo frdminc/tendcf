@@ -47,6 +47,7 @@ from .trust_root import (
     load_site_trust_root,
     resolve_effective_without_ai,
 )
+from .workspace import WorkspaceError, resolve_workspace
 
 
 def _resolve_schemas(explicit_tendcf: str | None) -> Schemas | None:
@@ -65,19 +66,38 @@ def _resolve_schemas(explicit_tendcf: str | None) -> Schemas | None:
     return Schemas(schema_dir) if schema_dir.is_dir() else None
 
 
-def _resolve_site_trust_root(
+def resolve_policy_trust_root(
     *,
     trust_root_path: str | None,
     site_dir: str | None,
+    default_trust_root: bool,
     schemas: Schemas | None,
 ) -> SiteTrustRoot:
-    if trust_root_path is not None and site_dir is not None:
-        raise TrustRootError("pass at most one of --trust-root or --site")
+    """Resolve site policy trust root without silently dropping an active site's floor (`A6`)."""
+    provided = sum(
+        [trust_root_path is not None, site_dir is not None, bool(default_trust_root)]
+    )
+    if provided > 1:
+        raise TrustRootError(
+            "pass at most one of --trust-root FILE, --site DIR, or --default-trust-root"
+        )
     if trust_root_path is not None:
         return load_site_trust_root(Path(trust_root_path).expanduser(), schemas=schemas)
     if site_dir is not None:
         return find_and_load_site_trust_root(Path(site_dir).expanduser(), schemas=schemas)
-    return DEFAULT_TRUST_ROOT
+    if default_trust_root:
+        return DEFAULT_TRUST_ROOT
+
+    # Neither selector nor --default-trust-root passed: resolve the active workspace site
+    # ($TENDCF_SITE / XDG active-site) so a configured site's floor is NEVER silently dropped!
+    try:
+        ws = resolve_workspace()
+    except WorkspaceError as exc:
+        raise TrustRootError(
+            "no site trust-root specified and no active workspace configured "
+            f"({exc}); pass --site DIR, --trust-root FILE, or explicit --default-trust-root"
+        ) from exc
+    return find_and_load_site_trust_root(ws.private_dir, schemas=schemas)
 
 
 def cmd_recipe_scan(args: argparse.Namespace) -> int:
@@ -127,8 +147,11 @@ def cmd_recipe_record(args: argparse.Namespace) -> int:
     try:
         validate_recipe_frontend(args.frontend)
         schemas = _resolve_schemas(args.tendcf)
-        trust_root = _resolve_site_trust_root(
-            trust_root_path=args.trust_root, site_dir=args.site, schemas=schemas
+        trust_root = resolve_policy_trust_root(
+            trust_root_path=args.trust_root,
+            site_dir=args.site,
+            default_trust_root=bool(args.default_trust_root),
+            schemas=schemas,
         )
         effective_without_ai = resolve_effective_without_ai(
             site_policy=trust_root.without_ai, cli_override=args.without_ai
@@ -142,6 +165,7 @@ def cmd_recipe_record(args: argparse.Namespace) -> int:
                 current_store,
                 frontend=args.frontend,
                 hash_alg=args.hash_alg,
+                entry_relpath=args.entry,
                 ai_status=args.ai_status,
                 ai_reviewer=args.ai_reviewer,
                 ai_summary=args.ai_summary,
@@ -200,8 +224,11 @@ def cmd_recipe_verify(args: argparse.Namespace) -> int:
     try:
         validate_recipe_frontend(args.frontend)
         schemas = _resolve_schemas(args.tendcf)
-        trust_root = _resolve_site_trust_root(
-            trust_root_path=args.trust_root, site_dir=args.site, schemas=schemas
+        trust_root = resolve_policy_trust_root(
+            trust_root_path=args.trust_root,
+            site_dir=args.site,
+            default_trust_root=bool(args.default_trust_root),
+            schemas=schemas,
         )
         effective_without_ai = resolve_effective_without_ai(
             site_policy=trust_root.without_ai, cli_override=args.without_ai
@@ -276,6 +303,7 @@ def register_recipe_subparser(subparsers: argparse._SubParsersAction) -> None:
     )
     rr.add_argument("recipe_dir", help="complete -I recipe directory to digest and scan")
     rr.add_argument("--verdicts", required=True, help="canonical import-verdicts.json path")
+    rr.add_argument("--entry", help="optional relative entrypoint path inside recipe_dir to scan regardless of suffix")
     rr.add_argument("--frontend", default="nix", help="recipe frontend (only 'nix' allowed)")
     rr.add_argument("--hash-alg", dest="hash_alg", choices=["sha1", "sha256"], default="sha1")
     rr.add_argument(
@@ -289,6 +317,12 @@ def register_recipe_subparser(subparsers: argparse._SubParsersAction) -> None:
     rr.add_argument("--ai-summary", dest="ai_summary", required=True, help="one-line AI review or no-AI summary")
     rr.add_argument("--trust-root", dest="trust_root", help="site-trust-root.json supplying external_import.without_ai floor")
     rr.add_argument("--site", help="site-private directory holding optional site-trust-root.json")
+    rr.add_argument(
+        "--default-trust-root",
+        dest="default_trust_root",
+        action="store_true",
+        help="explicitly use built-in default trust root when no site or workspace is configured",
+    )
     rr.add_argument(
         "--without-ai",
         dest="without_ai",
@@ -319,6 +353,12 @@ def register_recipe_subparser(subparsers: argparse._SubParsersAction) -> None:
     rv.add_argument("--hash-alg", dest="hash_alg", choices=["sha1", "sha256"], default=None)
     rv.add_argument("--trust-root", dest="trust_root", help="site-trust-root.json supplying external_import.without_ai floor")
     rv.add_argument("--site", help="site-private directory holding optional site-trust-root.json")
+    rv.add_argument(
+        "--default-trust-root",
+        dest="default_trust_root",
+        action="store_true",
+        help="explicitly use built-in default trust root when no site or workspace is configured",
+    )
     rv.add_argument(
         "--without-ai",
         dest="without_ai",

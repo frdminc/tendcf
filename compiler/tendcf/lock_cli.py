@@ -497,7 +497,24 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
                 head_trust_root_opt = effective_base_tr
                 incomplete_checks.append("pr_base_comparison")
 
-            # 2. Branch protection covering ALL declared branches in effective_base_tr (H3).
+            # 1b. Previous release lockfile (A2: descent is against the previous release, NOT just PR base!).
+            release_lock: SiteLock | None = None
+            if args.previous_release_lock is not None and args.base_is_previous_release:
+                raise TrustRootError(
+                    "pass at most one of --previous-release-lock FILE or --base-is-previous-release"
+                )
+            if args.previous_release_lock is not None:
+                release_lock = load_site_lock(
+                    Path(args.previous_release_lock).expanduser(),
+                    schemas=schemas,
+                    enforce_exact_name=False,
+                )
+            elif args.base_is_previous_release:
+                if base_lock is None:
+                    raise TrustRootError("--base-is-previous-release requires --base-site-lock")
+                release_lock = base_lock
+
+            # 2. Branch protection covering ALL declared branches in effective_base_tr (H3, A1).
             bp_payload: dict[str, dict[str, Any]] | None = None
             if args.branch_protection_file is not None and args.check_branch_protection:
                 raise TrustRootError(
@@ -525,8 +542,15 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
                     else DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS
                 )
                 bp_results = verify_branch_protection_envelope(
-                    envelope, trust_root=effective_base_tr, max_age_seconds=max_age
+                    envelope,
+                    trust_root=effective_base_tr,
+                    expected_run_id=args.expected_run_id,
+                    max_age_seconds=max_age,
                 )
+                # A1: An offline envelope without an independently expected consuming run_id
+                # lacks producer/run provenance and cannot count toward a full Gate 1 pass.
+                if args.expected_run_id is None:
+                    incomplete_checks.append("branch_protection_run_binding")
                 bp_payload = {
                     br: {
                         "repo": chk.repo,
@@ -558,15 +582,15 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
             else:
                 incomplete_checks.append("branch_protection")
 
-            # 3. Remote fetch provenance + previous-pin descent proof (H2, H4).
+            # 3. Remote fetch provenance + previous-release descent proof (H2, H4, A2, A5).
             fetched_rows: list[dict[str, Any]] = []
             descent_verified: dict[str, bool] = {}
             if args.fetch:
                 timeout = float(args.timeout) if args.timeout is not None else DEFAULT_FETCH_TIMEOUT
                 for name in sorted(head_lock.inputs.keys()):
                     prev_rev = (
-                        base_lock.inputs[name].rev
-                        if (base_lock is not None and name in base_lock.inputs)
+                        release_lock.inputs[name].rev
+                        if (release_lock is not None and name in release_lock.inputs)
                         else None
                     )
                     res = fetch_locked_input_from_remote(
@@ -600,8 +624,11 @@ def cmd_lock_gate1(args: argparse.Namespace) -> int:
                     head_trust_root=head_trust_root_opt,
                     base_lock=base_lock,
                     head_lock=head_lock,
+                    release_lock=release_lock,
                     descent_verified=descent_verified,
                 )
+                if release_lock is None:
+                    incomplete_checks.append("previous_release_lock")
                 if priv.unresolved_descent_pins:
                     incomplete_checks.append("previous_pin_descent")
                 priv_payload: dict[str, Any] | None = {
@@ -775,9 +802,25 @@ def register_lock_subparser(subparsers: argparse._SubParsersAction) -> None:
     )
     g1.add_argument("--base-site-lock", dest="base_site_lock", help="protected-base site.lock (required in PR mode)")
     g1.add_argument(
+        "--previous-release-lock",
+        dest="previous_release_lock",
+        help="previous release's verified site.lock for Gate 1/5 descent check",
+    )
+    g1.add_argument(
+        "--base-is-previous-release",
+        dest="base_is_previous_release",
+        action="store_true",
+        help="explicitly attest that --base-site-lock equals the previous release's site.lock",
+    )
+    g1.add_argument(
         "--branch-protection-file",
         dest="branch_protection_file",
         help="offline multi-branch protection envelope JSON bound to repo, run_id, checked_at, and all declared branches",
+    )
+    g1.add_argument(
+        "--expected-run-id",
+        dest="expected_run_id",
+        help="independently expected verification run_id that --branch-protection-file must match for a full pass",
     )
     g1.add_argument(
         "--branch-protection-max-age",

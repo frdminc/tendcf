@@ -490,19 +490,17 @@ def verify_gate1_pr_invariants(
     head_trust_root: SiteTrustRoot | None,
     base_lock: SiteLock,
     head_lock: SiteLock,
+    release_lock: SiteLock | None = None,
     descent_verified: Mapping[str, bool] | None = None,
 ) -> tuple[str, Gate1PrivilegedChanges]:
     """Verify Gate 1 PR invariants strictly reading the trust root from the protected base.
 
     Requires explicit `base_lock` and explicit base/head trust-root state (`None` means the
     declaration file was explicitly absent at that revision, using `DEFAULT_TRUST_ROOT`).
-    Enforces:
-      1. `head_lock.inputs['tendcf']` is ALWAYS validated against protected-base policy.
-      2. Adding, removing, or modifying `site-trust-root.json` counts as `trust_root_changed`.
-      3. A PR that changes the trust-root declaration may NOT also move the `tendcf` pin.
-      4. Every changed `rev`/`tree` requires verified descent from `base_lock`; rollbacks
-         set `non_descendant_pins` (`requires_ceremony_marker=True`), and missing descent
-         proof leaves `requires_ceremony_marker=None` (unresolved, never `False`).
+    Descent is verified against `release_lock` (the previous release's lockfile, per
+    `docs/architecture/change-process.md` §6 gate 5) even when `head_lock == base_lock`
+    (protected branch may have merged commits since the last release). When `release_lock`
+    is omitted, descent against the previous release cannot be proven (`unresolved`).
     """
     if base_lock is None:
         raise TrustRootError(
@@ -538,28 +536,38 @@ def verify_gate1_pr_invariants(
             "change first, then move the tendcf pin in a later PR)"
         )
 
-    base_names = set(base_lock.inputs.keys())
+    # Compare additions/removals/URL changes/descent against the previous release lock
+    # when provided (falls back to base_lock for diffing, but flags unresolved descent if
+    # previous release lock is absent).
+    ref_lock = release_lock if release_lock is not None else base_lock
+    ref_names = set(ref_lock.inputs.keys())
     head_names = set(head_lock.inputs.keys())
-    added_inputs = sorted(head_names - base_names)
-    removed_inputs = sorted(base_names - head_names)
+    added_inputs = sorted(head_names - ref_names)
+    removed_inputs = sorted(ref_names - head_names)
     changed_urls: list[str] = []
     changed_revs: list[str] = []
     non_descendant: list[str] = []
     unresolved_descent: list[str] = []
     descent_map = descent_verified or {}
 
-    for name in sorted(base_names & head_names):
-        b = base_lock.inputs[name]
+    for name in sorted(ref_names & head_names):
+        r = ref_lock.inputs[name]
         h = head_lock.inputs[name]
-        if canonicalize_git_https_url(b.url) != canonicalize_git_https_url(h.url):
+        if canonicalize_git_https_url(r.url) != canonicalize_git_https_url(h.url):
             changed_urls.append(name)
-        if b.rev != h.rev or b.tree != h.tree:
+        if r.rev != h.rev or r.tree != h.tree:
             changed_revs.append(name)
-            if name in descent_map:
+            if release_lock is None:
+                unresolved_descent.append(name)
+            elif name in descent_map:
                 if descent_map[name] is False:
                     non_descendant.append(name)
             else:
                 unresolved_descent.append(name)
+        elif release_lock is None:
+            # Even when head == base, without the previous release lock we cannot prove
+            # that base itself descends from the last release!
+            unresolved_descent.append(name)
 
     return matched_branch, Gate1PrivilegedChanges(
         trust_root_changed=trust_root_changed,
@@ -721,6 +729,7 @@ def verify_branch_protection_envelope(
     envelope: Mapping[str, Any],
     *,
     trust_root: SiteTrustRoot,
+    expected_run_id: str | None = None,
     max_age_seconds: int = DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS,
     now: datetime.datetime | None = None,
 ) -> dict[str, BranchProtectionCheck]:
@@ -745,6 +754,14 @@ def verify_branch_protection_envelope(
     run_id = envelope.get("run_id")
     if not isinstance(run_id, str) or not run_id.strip():
         raise TrustRootError("branch protection envelope requires non-empty 'run_id'")
+    if expected_run_id is not None:
+        if not expected_run_id.strip():
+            raise TrustRootError("expected_run_id must be a non-empty string")
+        if not hmac.compare_digest(run_id.strip(), expected_run_id.strip()):
+            raise TrustRootError(
+                f"Gate 1 REFUSED: branch protection envelope run_id {run_id.strip()!r} "
+                f"does not match expected consuming run_id {expected_run_id.strip()!r}"
+            )
 
     checked_at_raw = envelope.get("checked_at")
     checked_dt = _parse_utc_timestamp(checked_at_raw, label="branch protection envelope checked_at")

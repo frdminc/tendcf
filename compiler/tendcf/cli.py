@@ -60,13 +60,10 @@ from .input_cache import (
     default_input_cache_dir,
 )
 from .lock_cli import register_lock_subparser
-from .recipe_cli import register_recipe_subparser
+from .recipe_cli import register_recipe_subparser, resolve_policy_trust_root
 from .trust_root import (
-    DEFAULT_TRUST_ROOT,
     TrustRootError,
     WITHOUT_AI_VALUES,
-    find_and_load_site_trust_root,
-    load_site_trust_root,
     resolve_effective_without_ai,
 )
 from .lockfile import (
@@ -1096,14 +1093,12 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
             entry_rel = resolved_file.relative_to(resolved_dir).as_posix()
 
             schemas = Schemas(tendcf_root / "schema") if (tendcf_root / "schema").is_dir() else None
-            if args.trust_root is not None and args.site is not None:
-                raise TrustRootError("pass at most one of --trust-root or --site")
-            if args.trust_root is not None:
-                trust_root = load_site_trust_root(Path(args.trust_root).expanduser(), schemas=schemas)
-            elif args.site is not None:
-                trust_root = find_and_load_site_trust_root(Path(args.site).expanduser(), schemas=schemas)
-            else:
-                trust_root = DEFAULT_TRUST_ROOT
+            trust_root = resolve_policy_trust_root(
+                trust_root_path=args.trust_root,
+                site_dir=args.site,
+                default_trust_root=bool(args.default_trust_root),
+                schemas=schemas,
+            )
             effective_without_ai = resolve_effective_without_ai(
                 site_policy=trust_root.without_ai, cli_override=args.without_ai
             )
@@ -1449,6 +1444,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     e.add_argument("--trust-root", dest="trust_root", help="site-trust-root.json supplying external_import.without_ai floor")
     e.add_argument("--site", help="site-private directory holding optional site-trust-root.json")
+    e.add_argument(
+        "--default-trust-root",
+        dest="default_trust_root",
+        action="store_true",
+        help="explicitly use built-in default trust root when no site or workspace is configured",
+    )
     e.add_argument(
         "--without-ai",
         dest="without_ai",

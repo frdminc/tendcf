@@ -438,6 +438,8 @@ def fetch_locked_input_from_remote(
             )
 
         # Descent check against previous release pin (detects rollbacks / non-descendant moves).
+        # Distinguish exit 0 (proven descendant), exit 1 (proven non-descendant), and exit >= 2
+        # (git error or missing old object -> unresolved None, never silently mapped to False!).
         is_descendant: bool | None = None
         if previous_rev is not None:
             if hmac.compare_digest(previous_rev, locked.rev):
@@ -448,7 +450,12 @@ def fetch_locked_input_from_remote(
                     ["merge-base", "--is-ancestor", "--", previous_rev, locked.rev],
                     label=f"Gate 1 descent check for {locked.name!r}",
                 )
-                is_descendant = rc_desc == 0
+                if rc_desc == 0:
+                    is_descendant = True
+                elif rc_desc == 1:
+                    is_descendant = False
+                else:
+                    is_descendant = None
 
         verified_cache: VerifiedCachedInput | None = None
         if locked.namespace is not None:

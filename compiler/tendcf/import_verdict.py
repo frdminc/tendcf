@@ -48,6 +48,7 @@ import shutil
 import stat
 import tempfile
 import threading
+from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -217,6 +218,11 @@ _RFC3339_UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-
 _PATH_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-")
 _IDENT_START_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
 _IDENT_CONT_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_'-")
+_URI_SCHEME_CONT_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
+_URI_BODY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789%/?:@&=+$,_.!~*'()-")
+_MAX_URI_SCHEME_LEN = 24
+_EXPR_START_OPS = frozenset({"=", "(", "{", ";", ",", ":", "->", "//", "+", "?", "!", "${", "&&", "||", "==", "!="})
+_EXPR_START_KEYWORDS = frozenset({"in", "then", "else", "assert", "let", "rec", "inherit"})
 
 
 class ImportVerdictError(LockfileError):
@@ -389,16 +395,21 @@ class _NixTok:
     value: str
     line: int
     in_interp: bool = False
+    enclosing_bracket: str | None = None
 
 
 def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) -> list[_NixTok]:
-    """O(n) Nix tokenizer handling comments, strings, `${...}` interpolations, paths, and URIs."""
+    """Strictly O(n) Nix tokenizer with bounded work & bracket-context tracking (`A4`, `A7`)."""
     tokens: list[_NixTok] = []
     n = len(text)
     i = 0
     line = 1
+    steps = 0
+    max_steps = max(16 * n, 64_000)
     # Stack of active string modes when inside `${ ... }`: (mode: "dbl" | "ind", brace_depth)
     interp_stack: list[tuple[str, int]] = []
+    # Structural bracket stack for `[` (list), `(` (grouping), `{` (attrset)
+    bracket_stack: list[str] = []
 
     def _add_finding(rule: str, ln: int, detail: str) -> None:
         if len(findings) < MAX_FINDINGS_PER_SCAN:
@@ -412,14 +423,20 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
                 f"Nix source exceeds maximum token budget ({MAX_TOKENS_PER_FILE})",
             )
             return False
-        tokens.append(_NixTok(kind, val, ln, in_interp=bool(interp_stack)))
+        enclosing = bracket_stack[-1] if bracket_stack else None
+        tokens.append(_NixTok(kind, val, ln, in_interp=bool(interp_stack), enclosing_bracket=enclosing))
         return True
 
     def _scan_string_body(mode: str, start_idx: int, start_line: int) -> tuple[int, int, bool, bool]:
+        nonlocal steps
         pos = start_idx
         ln = start_line
         buf: list[str] = []
         while pos < n:
+            steps += 1
+            if steps > max_steps:
+                _add_finding("scan-work-budget-exceeded", ln, "Nix tokenizer exceeded linear work budget")
+                return pos, ln, False, False
             ch = text[pos]
             if mode == "dbl":
                 if ch == "\\":
@@ -474,6 +491,10 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
         return pos, ln, False, False
 
     while i < n:
+        steps += 1
+        if steps > max_steps:
+            _add_finding("scan-work-budget-exceeded", line, "Nix tokenizer exceeded linear work budget")
+            break
         ch = text[i]
 
         if ch in " \t\r\n":
@@ -501,6 +522,8 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
 
         if ch == "}" and interp_stack:
             mode, depth = interp_stack[-1]
+            if bracket_stack and bracket_stack[-1] == "{":
+                bracket_stack.pop()
             if depth == 0:
                 interp_stack.pop()
                 if not _emit("RBRACE", "}", line):
@@ -512,6 +535,7 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
                     interp_stack.append((mode, 0))
                     if not _emit("LBRACE", "${", line):
                         break
+                    bracket_stack.append("{")
                 continue
             interp_stack[-1] = (mode, depth - 1)
             if not _emit("RBRACE", "}", line):
@@ -524,6 +548,7 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
             interp_stack[-1] = (mode, depth + 1)
             if not _emit("LBRACE", "{", line):
                 break
+            bracket_stack.append("{")
             i += 1
             continue
 
@@ -535,6 +560,7 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
                 interp_stack.append(("dbl", 0))
                 if not _emit("LBRACE", "${", line):
                     break
+                bracket_stack.append("{")
             continue
 
         if ch == "'" and i + 1 < n and text[i + 1] == "'":
@@ -545,6 +571,7 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
                 interp_stack.append(("ind", 0))
                 if not _emit("LBRACE", "${", line):
                     break
+                bracket_stack.append("{")
             continue
 
         if ch == "<":
@@ -568,34 +595,72 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
             i = j
             continue
 
-        if ch == "/" or (ch == "." and i + 1 < n and text[i + 1] in ("/", ".")):
-            if ch == "/" and i + 1 < n and text[i + 1] == "/":
+        # Path literals without fallback backtracking (`A7`):
+        # - `//` is attrset update operator
+        # - `/<pathchar>` is absolute path literal
+        # - `./` or `../` is relative path literal
+        if ch == "/":
+            if i + 1 < n and text[i + 1] == "/":
                 if not _emit("OP", "//", line):
                     break
                 i += 2
                 continue
-            j = i
-            while j < n and (text[j] == "/" or text[j] in _PATH_CHARS):
-                j += 1
-            cand = text[i:j]
-            if "/" in cand and len(cand) > 1:
-                if not _emit("PATH", cand, line):
+            if i + 1 < n and text[i + 1] in _PATH_CHARS:
+                j = i + 1
+                while j < n and (text[j] == "/" or text[j] in _PATH_CHARS):
+                    j += 1
+                if not _emit("PATH", text[i:j], line):
                     break
                 i = j
                 continue
+            if not _emit("OP", "/", line):
+                break
+            i += 1
+            continue
+
+        if ch == "." and (
+            (i + 1 < n and text[i + 1] == "/")
+            or (i + 2 < n and text[i + 1] == "." and text[i + 2] == "/")
+        ):
+            j = i + (2 if text[i + 1] == "/" else 3)
+            while j < n and (text[j] == "/" or text[j] in _PATH_CHARS):
+                j += 1
+            if not _emit("PATH", text[i:j], line):
+                break
+            i = j
+            continue
 
         if ch in _IDENT_START_CHARS:
-            m_uri = _BARE_URI_RE.match(text, i)
-            if m_uri:
-                if not _emit("URI", m_uri.group(0), line):
-                    break
-                i = m_uri.end()
-                continue
             j = i + 1
             while j < n and text[j] in _IDENT_CONT_CHARS:
                 j += 1
+            # Bounded O(1) scheme lookahead (<= _MAX_URI_SCHEME_LEN chars) for bare URIs (`A7`).
+            uri_end = -1
+            if j + 2 < n and text[j : j + 3] == "://":
+                k = j + 3
+                while k < n and text[k] in _URI_BODY_CHARS:
+                    k += 1
+                if k > j + 3:
+                    uri_end = k
+            elif j < n and text[j] in "+." and (j - i) < _MAX_URI_SCHEME_LEN:
+                s_end = j
+                limit = min(n, i + _MAX_URI_SCHEME_LEN)
+                while s_end < limit and text[s_end] in _URI_SCHEME_CONT_CHARS:
+                    s_end += 1
+                if s_end + 2 < n and text[s_end : s_end + 3] == "://":
+                    k = s_end + 3
+                    while k < n and text[k] in _URI_BODY_CHARS:
+                        k += 1
+                    if k > s_end + 3:
+                        uri_end = k
+            if uri_end != -1:
+                if not _emit("URI", text[i:uri_end], line):
+                    break
+                i = uri_end
+                continue
+
             if j < n and text[j] == "/" and j + 1 < n and text[j + 1] in _PATH_CHARS:
-                k = j
+                k = j + 1
                 while k < n and (text[k] == "/" or text[k] in _PATH_CHARS):
                     k += 1
                 if not _emit("PATH", text[i:k], line):
@@ -610,10 +675,35 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
         if ch == "$" and i + 1 < n and text[i + 1] == "{":
             if not _emit("LBRACE", "${", line):
                 break
+            bracket_stack.append("{")
             i += 2
             continue
 
-        if ch in ".+-*/=;:?,()[]{}@!":
+        # Multi-char operators (`->`, `&&`, `||`, `==`, `!=`)
+        two = text[i : i + 2]
+        if two in ("->", "&&", "||", "==", "!="):
+            if not _emit("OP", two, line):
+                break
+            i += 2
+            continue
+
+        if ch in "([{":
+            if not _emit("OP", ch, line):
+                break
+            bracket_stack.append(ch)
+            i += 1
+            continue
+
+        if ch in ")]}":
+            expected_open = {")": "(", "]": "[", "}": "{"}[ch]
+            if bracket_stack and bracket_stack[-1] == expected_open:
+                bracket_stack.pop()
+            if not _emit("OP", ch, line):
+                break
+            i += 1
+            continue
+
+        if ch in ".+-*=;:?,@!":
             if not _emit("OP", ch, line):
                 break
             i += 1
@@ -634,7 +724,7 @@ def _is_safe_static_rel_path(val: str) -> bool:
 def _scan_nix_source_with_imports(
     text: str, relpath: str
 ) -> tuple[list[StaticScanFinding], list[tuple[int, str]]]:
-    """Fail-closed static scan returning `(findings, static_import_paths)`."""
+    """Fail-closed static scan enforcing direct application context & returning `(findings, static_imports)`."""
     findings: list[StaticScanFinding] = []
     static_imports: list[tuple[int, str]] = []
 
@@ -649,12 +739,29 @@ def _scan_nix_source_with_imports(
     toks = _tokenize_nix(text, relpath, findings)
     nt = len(toks)
 
+    def _is_direct_application_context(op_start_idx: int) -> bool:
+        """Return True iff the restricted op at `op_start_idx` is in an application position, NOT a list element or arg (`A4`)."""
+        op_tok = toks[op_start_idx]
+        # Inside a bare `[ ... ]` list, `[ import ./x ]` is TWO list elements, NOT an application!
+        # Callers must parenthesize: `[ (import ./x) ]` (enclosing_bracket == '(').
+        if op_tok.enclosing_bracket == "[":
+            return False
+        if op_start_idx == 0:
+            return True
+        prev = toks[op_start_idx - 1]
+        if prev.kind == "LBRACE":
+            return True
+        if prev.kind == "OP" and prev.value in _EXPR_START_OPS:
+            return True
+        if prev.kind == "IDENT" and prev.value in _EXPR_START_KEYWORDS:
+            return True
+        return False
+
     def _is_isolated_safe_path_at(pos: int) -> bool:
         if pos >= nt or toks[pos].kind != "PATH":
             return False
         if not _is_safe_static_rel_path(toks[pos].value):
             return False
-        # Must not be part of path arithmetic (`./a + ...`) or interpolation (`./a${...}`).
         if pos + 1 < nt and (
             (toks[pos + 1].kind == "OP" and toks[pos + 1].value == "+")
             or toks[pos + 1].kind == "LBRACE"
@@ -707,12 +814,10 @@ def _scan_nix_source_with_imports(
         if tok.kind == "IDENT":
             ident = tok.value
 
-            # `with builtins;` brings disallowed builtins into bare scope -> fail closed!
             if ident == "with" and idx + 1 < nt and toks[idx + 1].kind == "IDENT" and toks[idx + 1].value == "builtins":
                 _flag("with-builtins", tok.line, "forbidden 'with builtins;' scope widening")
                 continue
 
-            # Explicit allowlist on ALL `builtins.<attr>` references!
             if ident == "builtins":
                 if idx + 2 < nt and toks[idx + 1].kind == "OP" and toks[idx + 1].value == ".":
                     nxt = toks[idx + 2]
@@ -731,7 +836,13 @@ def _scan_nix_source_with_imports(
                     else:
                         bname = nxt.value
                         if bname in _ALLOWED_STATIC_PATH_BUILTINS:
-                            if not _is_isolated_safe_path_at(idx + 3):
+                            if not _is_direct_application_context(idx):
+                                _flag(
+                                    "first-class-restricted-op",
+                                    tok.line,
+                                    f"builtins.{bname} must be a direct function application, not a list element or first-class value",
+                                )
+                            elif not _is_isolated_safe_path_at(idx + 3):
                                 _flag(
                                     "unproven-fs-arg",
                                     nxt.line,
@@ -751,12 +862,17 @@ def _scan_nix_source_with_imports(
                     )
                 continue
 
-            # Skip the `<attr>` identifier right after `builtins.` (already judged above).
             if idx >= 2 and toks[idx - 1].kind == "OP" and toks[idx - 1].value == "." and toks[idx - 2].kind == "IDENT" and toks[idx - 2].value == "builtins":
                 continue
 
             if ident == "import":
-                if not _is_isolated_safe_path_at(idx + 1):
+                if not _is_direct_application_context(idx):
+                    _flag(
+                        "first-class-restricted-op",
+                        tok.line,
+                        "import must be a direct function application, not a list element or first-class value",
+                    )
+                elif not _is_isolated_safe_path_at(idx + 1):
                     _flag(
                         "dynamic-import",
                         tok.line,
@@ -767,7 +883,13 @@ def _scan_nix_source_with_imports(
                 continue
 
             if ident in _ALLOWED_STATIC_PATH_BUILTINS:
-                if not _is_isolated_safe_path_at(idx + 1):
+                if not _is_direct_application_context(idx):
+                    _flag(
+                        "first-class-restricted-op",
+                        tok.line,
+                        f"{ident} must be a direct function application, not a list element or first-class value",
+                    )
+                elif not _is_isolated_safe_path_at(idx + 1):
                     _flag(
                         "unproven-fs-arg",
                         tok.line,
@@ -952,23 +1074,26 @@ def _read_tree_and_scan_single_pass(
         os.close(root_fd)
 
     # Scan EVERY `.nix` file, PLUS explicit `entry_relpath`, PLUS every transitive static
-    # `import` target regardless of filename extension!
+    # `import` target regardless of filename extension (deque + deduped queued set, `A7`)!
     raw_bytes_only = {k: v[0] for k, v in files_map.items()}
     dir_set = set(dirs_list)
-    queue: list[str] = sorted(k for k in files_map if k.lower().endswith(".nix"))
+    initial_files = sorted(k for k in files_map if k.lower().endswith(".nix"))
+    queue: deque[str] = deque(initial_files)
+    queued: set[str] = set(initial_files)
     if entry_relpath is not None:
         norm_entry = posixpath.normpath(entry_relpath)
         if norm_entry not in files_map:
             raise ImportVerdictError(
                 f"recipe entrypoint {entry_relpath!r} is not a regular file inside {resolved_root}"
             )
-        if norm_entry not in queue:
-            queue.insert(0, norm_entry)
+        if norm_entry not in queued:
+            queue.appendleft(norm_entry)
+            queued.add(norm_entry)
 
     scanned: set[str] = set()
     all_findings: list[StaticScanFinding] = []
     while queue:
-        rel = queue.pop(0)
+        rel = queue.popleft()
         if rel in scanned:
             continue
         scanned.add(rel)
@@ -1002,8 +1127,20 @@ def _read_tree_and_scan_single_pass(
                             detail=f"static import target {imp_raw!r} does not resolve inside recipe tree",
                         )
                     )
-            elif target not in scanned:
+            elif target not in scanned and target not in queued:
                 queue.append(target)
+                queued.add(target)
+
+    # A8: Reject empty executable scans — a tree with zero scanned Nix/entry files cannot pass!
+    if not scanned:
+        all_findings.append(
+            StaticScanFinding(
+                rule="empty-recipe-tree",
+                file=".",
+                line=1,
+                detail="no .nix or executable entrypoint files found to scan in recipe tree",
+            )
+        )
 
     scan_result = StaticScanResult(
         frontend=norm_fe,
@@ -1409,6 +1546,7 @@ def record_recipe_verdict(
     *,
     frontend: str = "nix",
     hash_alg: str = "sha1",
+    entry_relpath: str | None = None,
     ai_status: str,
     ai_reviewer: str | None = None,
     ai_summary: str,
@@ -1428,7 +1566,9 @@ def record_recipe_verdict(
     if not isinstance(ai_summary, str) or not ai_summary.strip():
         raise ImportVerdictError("ai_summary must be a non-empty string")
 
-    live_scan = scan_recipe_tree_dir(recipe_dir, frontend=frontend, hash_alg=hash_alg)
+    live_scan = scan_recipe_tree_dir(
+        recipe_dir, frontend=frontend, hash_alg=hash_alg, entry_relpath=entry_relpath
+    )
     ts = recorded_at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if not _RFC3339_UTC_RE.match(ts):
         raise ImportVerdictError(f"invalid RFC 3339 UTC timestamp {ts!r}")
@@ -1595,6 +1735,40 @@ def _evaluate_verdict_against_live_scan(
             advisory_ai_verdict=not strict_release,
             overridden=True,
             needs_ai_rescan=verdict.ai_review.status == "unavailable",
+            warnings=tuple(warnings),
+        )
+
+    # 1b. A3: Recorded rejection on matching digest ALWAYS stops compilation unless an
+    # authenticated Gate 5 ceremony override is verified (plugin-layout.md §4 item 2.2),
+    # even in strict_release with a fresh AI accept!
+    if verdict.ai_review.status == "reject":
+        if not has_authenticated_override:
+            unauth_note = (
+                " (unauthenticated ceremony_override in JSON is ignored without an independent "
+                "Gate 5 ceremony verifier)"
+                if verdict.ceremony_override is not None
+                else ""
+            )
+            raise ImportVerdictError(
+                f"REFUSED: recipe tree {live_scan.tree} has a recorded rejecting AI review "
+                f"({verdict.ai_review.reviewer}: {verdict.ai_review.summary}); a matching digest "
+                f"on a recorded rejection stops evaluation without a ceremony override{unauth_note}"
+            )
+        assert verdict.ceremony_override is not None
+        warnings.append(
+            f"CEREMONY-OVERRIDE authenticated ({verdict.ceremony_override.marker_id}) for recorded "
+            f"rejected AI review on tree {live_scan.tree[:12]}: {verdict.ceremony_override.reason}"
+        )
+        return VerdictCheckResult(
+            accepted=True,
+            tree=live_scan.tree,
+            frontend="nix",
+            live_scan=live_scan,
+            verdict=verdict,
+            effective_ai_review=verdict.ai_review,
+            advisory_ai_verdict=not strict_release,
+            overridden=True,
+            needs_ai_rescan=False,
             warnings=tuple(warnings),
         )
 
