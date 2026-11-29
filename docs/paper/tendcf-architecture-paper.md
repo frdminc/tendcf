@@ -239,7 +239,10 @@ The build tools verify trust roots, digest-bound recipe verdicts,
 ceremony markers and signed attestations. These checks establish properties
 of the inputs they examine. They do not establish the provenance of a
 deployed release. At the cutoff, the two-job pipeline and TUF signing
-were under review in [the release-pipeline pull request](https://github.com/frdminc/tendcf/pull/133). A plugin executes trusted code on the
+were under review. Later on 29 November 2026, the project
+[merged the two-job workflow and release-signing code](https://github.com/frdminc/tendcf/commit/582f9b0cd30482dc025eb3385713ef9570e5cb9a).
+The study did not exercise delivery of a signed release to a device.
+A plugin executes trusted code on the
 builder and can misrepresent site intent even when its output validates.
 
 Two details of that layer are load-bearing and neither is obvious from the
