@@ -3308,17 +3308,41 @@ class ReleasePipelineTests(unittest.TestCase):
             (sb / "site.lock").write_text('{"v": 1}\n', encoding="utf-8")
             (sb / "plugins.toml").write_text("schema_version = 1\n# edit\n", encoding="utf-8")
             self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
-            # Standard `.github/workflows/tendcf-release.yml` alone referencing `head/site.lock` does NOT false-hold!
+            (sb / "plugins.toml").write_text("schema_version = 1\n", encoding="utf-8")
+            # H3: Relative sibling with SPACES & UTF-8 (`my host café.json`) is ALSO detected!
+            for root in (sa, sb):
+                (root / "device-trust" / "a.json").write_text(
+                    '{"sibling": "b.json", "parent": "../mac-trust.json", "spaced": "my host café.json"}\n',
+                    encoding="utf-8",
+                )
+                (root / "device-trust" / "my host café.json").write_text('{"c": 1}\n', encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            (sb / "device-trust" / "my host café.json").write_text('{"c": 2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            (sb / "device-trust" / "my host café.json").write_text('{"c": 1}\n', encoding="utf-8")
+
+            # H3: ONLY exact canonical `deploy/ci/site-private-release.yml` bytes at `.github/workflows/tendcf-release.yml`
+            # exempt `site.lock`/`plugins.toml`; ANY customized workflow at that path DOES catch `site.lock` edits!
+            canon_wf_bytes = (REPO / "deploy" / "ci" / "site-private-release.yml").read_bytes()
             rc_a, rc_b = d / "std-a", d / "std-b"
             for root in (rc_a, rc_b):
                 (root / ".github" / "workflows").mkdir(parents=True)
-                (root / ".github" / "workflows" / "tendcf-release.yml").write_text(
-                    'lock = open("head/site.lock")\npl = open("head/plugins.toml")\n', encoding="utf-8"
-                )
+                (root / ".github" / "workflows" / "tendcf-release.yml").write_bytes(canon_wf_bytes)
                 (root / "site.lock").write_text('{"v": 1}\n', encoding="utf-8")
                 (root / "plugins.toml").write_text("schema_version = 1\n", encoding="utf-8")
             (rc_b / "site.lock").write_text('{"v": 2}\n', encoding="utf-8")
             self.assertIsNone(_RP.classify_site_diff_plugin_free(rc_a, rc_b))
+            # Custom (non-canonical) `.github/workflows/tendcf-release.yml` reading `site.lock` IS caught (H3)!
+            for root in (rc_a, rc_b):
+                (root / ".github" / "workflows" / "tendcf-release.yml").write_text(
+                    'lock = open("head/site.lock")\n', encoding="utf-8"
+                )
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(rc_a, rc_b))
+
+            # M2: Unified entrypoint validation rejects newline, CR, NUL, and >512-char paths in loader AND reader!
+            for bad_ep in ("a\nb.nix", "a\rb.nix", "a\x00b.nix", "a" * 513):
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "unsafe/invalid entrypoint path"):
+                    _RP.load_recipe_entrypoints_plugin_free(None, overrides={"acme": bad_ep})
 
             # M1: Atomic non-replacing publication (`_rename_noreplace_atomic`) refuses to replace even an EMPTY directory!
             src_d = d / "pub-src"
@@ -3387,6 +3411,43 @@ class ReleasePipelineTests(unittest.TestCase):
             staged_dirs = [p for p in d.iterdir() if p.name.startswith(".fetch-mirror-")]
             self.assertEqual(len(staged_dirs), 1)
             shutil.rmtree(staged_dirs[0], ignore_errors=True)
+
+            # M1 (R10): Setup OSError (os.set_blocking) AND KeyboardInterrupt during monitoring BOTH invoke
+            # `_kill_process_group_and_reap` (and preserve `stage_dir` if cleanup is unconfirmed)!
+            reap_calls = {"n": 0}
+
+            def _counting_reap(proc: subprocess.Popen[bytes], *, wait_seconds: float = 5.0) -> None:
+                reap_calls["n"] += 1
+                orig_reap(proc, wait_seconds=wait_seconds)
+
+            with (
+                mock.patch("os.set_blocking", side_effect=OSError(errno.EBADF, "setup boom")),
+                mock.patch.object(_RP, "_kill_process_group_and_reap", side_effect=_counting_reap),
+            ):
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "setup boom"):
+                    _RP.fetch_git_mirror_bounded(
+                        url=f"file://{src_m2}",
+                        output_dir=d / "m1-setup-err.git",
+                        refs=["main"],
+                        allow_file_url=True,
+                    )
+            self.assertEqual(reap_calls["n"], 1)
+            self.assertEqual([p for p in d.iterdir() if p.name.startswith(".fetch-mirror-")], [])
+
+            reap_calls["n"] = 0
+            with (
+                mock.patch.object(_RP, "_dir_tree_bytes", side_effect=KeyboardInterrupt("ctrl-c")),
+                mock.patch.object(_RP, "_kill_process_group_and_reap", side_effect=_counting_reap),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    _RP.fetch_git_mirror_bounded(
+                        url=f"file://{src_m2}",
+                        output_dir=d / "m1-kbint.git",
+                        refs=["main"],
+                        allow_file_url=True,
+                    )
+            self.assertEqual(reap_calls["n"], 1)
+            self.assertEqual([p for p in d.iterdir() if p.name.startswith(".fetch-mirror-")], [])
 
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")

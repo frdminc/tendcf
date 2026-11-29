@@ -40,6 +40,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
+import re
 import stat
 import sys
 import tempfile
@@ -1138,15 +1140,25 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                 site_policy=trust_root.without_ai, cli_override=args.without_ai
             )
 
-            # H1/H2/H6/M3: Candidate lock & entrypoint binding via independent `--site-lock` / `--recipe-entrypoints`
-            # (or `--site` fallback in non-strict mode). Strict release ALWAYS requires an authoritative candidate
-            # site.lock AND auto-resolves any committed sibling `recipe-entrypoints.json` beside it!
+            # H1/H2/H6/M2/M3: Candidate lock & entrypoint binding via canonical `load_site_lock`
+            # (bounded, O_NOFOLLOW, RFC 8785, full pin schema validation). Strict release ALWAYS
+            # requires an authoritative candidate site.lock AND auto-resolves sibling `recipe-entrypoints.json`!
             site_arg = getattr(args, "site", None)
             site_lock_arg = getattr(args, "site_lock", None)
             ep_file_arg = getattr(args, "recipe_entrypoints", None)
             input_name_arg = getattr(args, "input_name", None)
+            if input_name_arg is not None:
+                if (
+                    not isinstance(input_name_arg, str)
+                    or not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", input_name_arg)
+                    or input_name_arg == "tendcf"
+                ):
+                    raise ImportVerdictError(
+                        f"invalid --input-name {input_name_arg!r} (must be a non-empty foreign input identifier "
+                        "matching ^[a-z][a-z0-9_-]{0,63}$ and not 'tendcf', M3)"
+                    )
             ep_map: dict[str, str] = {}
-            foreign_lock_inputs: dict[str, dict] | None = None
+            foreign_lock_trees: dict[str, str] | None = None
 
             lock_file: Path | None = (
                 Path(site_lock_arg).expanduser()
@@ -1168,37 +1180,54 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                     "strict-release eval-nix requires --site-lock FILE to prove the evaluated recipe tree "
                     "and entrypoint are pinned by the candidate site (H1)"
                 )
-            if (input_name_arg or ep_file_arg is not None) and lock_file is None:
+            if (input_name_arg is not None or ep_file_arg is not None) and lock_file is None:
                 raise ImportVerdictError(
                     "--input-name and --recipe-entrypoints require --site-lock FILE (or --site containing site.lock)"
                 )
             if lock_file is not None:
                 if lock_file.exists() or lock_file.is_symlink():
-                    st_lk = os.lstat(lock_file)
-                    if stat.S_ISLNK(st_lk.st_mode) or not stat.S_ISREG(st_lk.st_mode):
-                        raise ImportVerdictError("site.lock must be a regular non-symlink file")
-                    lock_doc = json.loads(lock_file.read_bytes().decode("utf-8"))
-                    foreign_lock_inputs = {
-                        k: v for k, v in (lock_doc.get("inputs") or {}).items() if k != "tendcf" and isinstance(v, dict)
+                    validated_lock = load_site_lock(
+                        lock_file,
+                        schemas=schemas,
+                        enforce_exact_name=(site_lock_arg is None),
+                    )
+                    foreign_lock_trees = {
+                        k: inp.tree for k, inp in validated_lock.inputs.items() if k != "tendcf"
                     }
-                elif site_lock_arg is not None or input_name_arg or ep_file_arg is not None or bool(args.strict_release):
+                elif (
+                    site_lock_arg is not None
+                    or input_name_arg is not None
+                    or ep_file_arg is not None
+                    or bool(args.strict_release)
+                ):
                     raise ImportVerdictError(f"site.lock not found at {lock_file}")
             if ep_file is not None:
                 if ep_file.exists() or ep_file.is_symlink():
                     st_ep = os.lstat(ep_file)
                     if stat.S_ISLNK(st_ep.st_mode) or not stat.S_ISREG(st_ep.st_mode):
                         raise ImportVerdictError("recipe-entrypoints.json must be a regular non-symlink file")
+                    if st_ep.st_size > 256 * 1024:
+                        raise ImportVerdictError("recipe-entrypoints.json exceeds 256 KiB limit")
                     raw_ep = json.loads(ep_file.read_bytes().decode("utf-8"))
                     if not isinstance(raw_ep, dict):
                         raise ImportVerdictError("recipe-entrypoints.json must be a JSON object")
                     for ek, ev in raw_ep.items():
                         if not isinstance(ek, str) or not ek or not isinstance(ev, str) or not ev:
                             raise ImportVerdictError(f"invalid recipe-entrypoints.json entry ({ek!r}: {ev!r})")
-                        if ev.startswith("/") or "\\" in ev or "\x00" in ev or any(p in ("", ".", "..") for p in ev.split("/")):
+                        if (
+                            len(ev) > 512
+                            or ev.startswith("/")
+                            or "\\" in ev
+                            or "\x00" in ev
+                            or "\n" in ev
+                            or "\r" in ev
+                            or any(p in ("", ".", "..") for p in ev.split("/"))
+                            or posixpath.normpath(ev) != ev
+                        ):
                             raise ImportVerdictError(f"unsafe entrypoint path in recipe-entrypoints.json: {ev!r}")
                         ep_map[ek] = ev
-                    if foreign_lock_inputs is not None:
-                        unknown = sorted(set(ep_map.keys()) - set(foreign_lock_inputs.keys()))
+                    if foreign_lock_trees is not None:
+                        unknown = sorted(set(ep_map.keys()) - set(foreign_lock_trees.keys()))
                         if unknown:
                             raise ImportVerdictError(
                                 f"recipe-entrypoints.json declares unknown foreign input name(s) not in site.lock: {unknown}"
@@ -1207,13 +1236,18 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                     raise ImportVerdictError(f"recipe-entrypoints.json not found at {ep_file}")
 
             enforce_lock_binding = bool(
-                foreign_lock_inputs is not None
-                and (bool(args.strict_release) or site_lock_arg is not None or input_name_arg is not None or ep_file_arg is not None)
+                foreign_lock_trees is not None
+                and (
+                    bool(args.strict_release)
+                    or site_lock_arg is not None
+                    or input_name_arg is not None
+                    or ep_file_arg is not None
+                )
             )
 
-            if input_name_arg:
-                assert foreign_lock_inputs is not None
-                if input_name_arg not in foreign_lock_inputs:
+            if input_name_arg is not None:
+                assert foreign_lock_trees is not None
+                if input_name_arg not in foreign_lock_trees:
                     raise ImportVerdictError(
                         f"unknown foreign input {input_name_arg!r} not declared in site.lock (H6)"
                     )
@@ -1230,18 +1264,16 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                     )
 
             def _resolve_lock_expected_entry(tree: str) -> str | None:
-                assert foreign_lock_inputs is not None
-                if input_name_arg:
-                    locked_tree = str(foreign_lock_inputs[input_name_arg].get("tree", ""))
+                assert foreign_lock_trees is not None
+                if input_name_arg is not None:
+                    locked_tree = foreign_lock_trees[input_name_arg]
                     if tree != locked_tree:
                         raise ImportVerdictError(
                             f"verified recipe tree {tree} does not match locked tree "
                             f"{locked_tree} for input {input_name_arg!r} in site.lock (H6)"
                         )
                     return ep_map.get(input_name_arg)
-                matching_inputs = sorted(
-                    k for k, v in foreign_lock_inputs.items() if v.get("tree") == tree
-                )
+                matching_inputs = sorted(k for k, t in foreign_lock_trees.items() if t == tree)
                 if not matching_inputs:
                     raise ImportVerdictError(
                         f"verified recipe tree {tree} is not pinned by any foreign input in site.lock (H1/H6)"

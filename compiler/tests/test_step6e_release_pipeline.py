@@ -2056,3 +2056,93 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
     out_unnamed = capsys.readouterr()
     assert rc_unnamed_ok == 0, out_unnamed.err
     assert json.loads(out_unnamed.out) == {"evaluated": "custom.nix"}
+
+    # R10 H1: Malformed site.lock (valid foreign tree, missing required tendcf/rev/url/ref fields) REFUSED by canonical load_site_lock!
+    malformed_lock_p = tmp_path / "malformed-site.lock"
+    malformed_lock_p.write_bytes(
+        rfc8785.dumps({"schema_version": 1, "inputs": {"acme": {"tree": a_tree}}})
+    )
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "eval-nix", str(acme_work / "recipe.nix"), "--recipe-dir", str(acme_work),
+                "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+                "--site-lock", str(malformed_lock_p), "--ai-attestation", str(v2_null_p),
+                "--expected-run-id", "gha-bp-r10-1",
+            ]
+        )
+        == 1
+    )
+    err_mal = capsys.readouterr().err
+    assert "REFUSED:" in err_mal
+
+    # R10 H2: Unpinned tree with `--ai-endpoint` MUST refuse BEFORE transmitting a single byte over HTTPS!
+    http_calls = {"n": 0}
+
+    def _boom_https(*a: object, **kw: object) -> object:
+        http_calls["n"] += 1
+        raise AssertionError("HTTPS AI reviewer must NEVER be called for an unpinned recipe tree!")
+
+    monkeypatch.setattr("tendcf.ai_reviewer._send_https_json_request", _boom_https, raising=False)
+    monkeypatch.setattr("urllib.request.urlopen", _boom_https)
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "eval-nix", str(acme_work / "recipe.nix"), "--recipe-dir", str(acme_work),
+                "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+                "--site-lock", str(unpinned_lock_p),
+                "--ai-endpoint", "https://reviewer.example/v1/chat/completions",
+                "--ai-model", "test-model",
+            ]
+        )
+        == 1
+    )
+    assert "not pinned by any foreign input in site.lock" in capsys.readouterr().err
+    assert http_calls["n"] == 0
+
+    # R10 M2: Schema & compiler BOTH refuse NUL, newline, CR, and >512-char `entry_relpath`!
+    for bad_m2 in ("a\x00b.nix", "a\nb.nix", "a\rb.nix", "a" * 513):
+        bad_m2_doc = _sign_jcs_with_pem(
+            {
+                "schema_version": 2,
+                "attestation_kind": "job-b-prime-ai-review",
+                "tree": a_tree,
+                "entry_relpath": bad_m2,
+                "frontend": "nix",
+                "static_scan_status": "pass",
+                "ai_status": "accept",
+                "reviewer": "r10-live",
+                "summary": "bad m2",
+                "run_id": "gha-bp-r10-1",
+                "reviewed_at": now_str,
+            },
+            att_p,
+            tuf,
+            openssl_bin,
+        )
+        with pytest.raises(AttestationError):
+            verify_ai_review_attestation_bytes(
+                bad_m2_doc,
+                trust_root=trust_root,
+                expected_tree=a_tree,
+                expected_run_id="gha-bp-r10-1",
+                schemas=schemas,
+                now=now,
+            )
+
+    # R10 M3: Explicitly empty `--input-name ""` or `"tendcf"` is immediately refused (NEVER falls back to unnamed)!
+    for bad_inp in ("", "tendcf"):
+        capsys.readouterr()
+        assert (
+            cli_main(
+                [
+                    "eval-nix", str(acme_work / "recipe.nix"), "--recipe-dir", str(acme_work),
+                    "--verdicts", str(verdicts_p), "--default-trust-root",
+                    "--site-lock", str(lock_p), "--input-name", bad_inp,
+                ]
+            )
+            == 1
+        )
+        assert "invalid --input-name" in capsys.readouterr().err

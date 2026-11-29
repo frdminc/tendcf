@@ -439,8 +439,9 @@ def fetch_git_mirror_bounded(
     fetch_env["GIT_CONFIG_NOSYSTEM"] = "1"
     deadline = time.monotonic() + timeout_seconds
 
-    # M1/M3: Exclusively claim a private sibling staging directory; cleanup ONLY ever deletes `stage_dir`,
-    # and ONLY when child process-group termination is confirmed (`M2`)!
+    # M1/M2/M3: Exclusively claim a private sibling staging directory; cleanup ONLY ever deletes `stage_dir`,
+    # and ONLY when child process-group termination is confirmed (covering setup errors, timeouts, byte caps,
+    # AND BaseException/KeyboardInterrupt cancellation)!
     stage_dir = output_dir.parent / f".fetch-mirror-{secrets.token_hex(12)}"
     os.mkdir(os.fspath(stage_dir), 0o700)
     cleanup_confirmed = True
@@ -455,8 +456,10 @@ def fetch_git_mirror_bounded(
                 f"{reason}; additionally process-group cleanup UNCONFIRMED "
                 f"(retained stage_dir={stage_dir}, pgid={proc.pid}): {cleanup_exc}"
             ) from cleanup_exc
+        cleanup_confirmed = True
 
     def _run_monitored_fetch(fetch_args: list[str]) -> tuple[int, str]:
+        nonlocal cleanup_confirmed
         argv = [
             "git",
             "-C",
@@ -477,13 +480,15 @@ def fetch_git_mirror_bounded(
             env=fetch_env,
             start_new_session=True,
         )
-        assert proc.stdout is not None and proc.stderr is not None
-        out_fd = proc.stdout.fileno()
-        err_fd = proc.stderr.fileno()
-        os.set_blocking(out_fd, False)
-        os.set_blocking(err_fd, False)
+        # M1: Mark cleanup unconfirmed IMMEDIATELY on spawn, BEFORE any pipe/selector setup!
+        cleanup_confirmed = False
         err_buf = bytearray()
         try:
+            assert proc.stdout is not None and proc.stderr is not None
+            out_fd = proc.stdout.fileno()
+            err_fd = proc.stderr.fileno()
+            os.set_blocking(out_fd, False)
+            os.set_blocking(err_fd, False)
             with selectors.DefaultSelector() as sel:
                 sel.register(out_fd, selectors.EVENT_READ, data="out")
                 sel.register(err_fd, selectors.EVENT_READ, data="err")
@@ -523,22 +528,42 @@ def fetch_git_mirror_bounded(
                             break
                         time.sleep(0.05)
             rc = proc.wait(timeout=max(0.5, deadline - time.monotonic()))
+            # Confirm no lingering child remains in process group before re-enabling stage_dir cleanup!
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                cleanup_confirmed = True
+            except OSError as probe_exc:
+                raise ReleasePipelineError(
+                    f"REFUSED: could not confirm process group {proc.pid} exited after fetch: {probe_exc} (M1/M2)"
+                ) from probe_exc
+            else:
+                _terminate_or_preserve(
+                    proc,
+                    f"REFUSED: fetch-mirror process group {proc.pid} retained live descendants after exit (M1/M2)",
+                )
         except ReleasePipelineError:
-            if cleanup_confirmed and proc.poll() is None:
+            if not cleanup_confirmed and proc.poll() is None:
                 _terminate_or_preserve(proc, f"REFUSED: fetch-mirror aborted for {url!r}")
             raise
-        except Exception as exc:  # noqa: BLE001
-            _terminate_or_preserve(proc, f"REFUSED: fetch-mirror failed for {url!r}: {exc}")
+        except BaseException as exc:
+            # M1: Covers pipe setup errors, KeyboardInterrupt, SystemExit, and unexpected failures!
+            if not cleanup_confirmed:
+                _terminate_or_preserve(proc, f"REFUSED: fetch-mirror interrupted/failed for {url!r}: {exc!r}")
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
             raise ReleasePipelineError(f"REFUSED: fetch-mirror failed for {url!r}: {exc}") from exc
         finally:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-            try:
-                proc.stderr.close()
-            except OSError:
-                pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
         final_bytes = _dir_tree_bytes(stage_dir)
         if final_bytes > max_bytes:
             raise ReleasePipelineError(
@@ -1054,7 +1079,6 @@ _PRIV_EXACT_REF_RE = re.compile(
 _PRIV_DIR_REF_RE = re.compile(
     r"(?:^|(?<=[\s\"'`=(:,/]))(?:\./)?(device-trust|policy|plugins/keyring)/?(?=$|[\s\"'`)=:,;\]}*])"
 )
-_PRIV_PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9._/@+-]+")
 # Untrusted Job A workflow reads ordinary site data by design (never privileged); all other
 # non-exempt files in `site_root` (privileged workflows, actions, signer/helper scripts) bind
 # any exempt data file or directory they reference!
@@ -1090,16 +1114,28 @@ def _is_ordinary_nonexec_site_data(rel_path: str, is_exec: bool) -> bool:
     return False
 
 
+def _canonical_release_workflow_sha256() -> str | None:
+    """Return exact SHA-256 of canonical in-tree `deploy/ci/site-private-release.yml` (H3)."""
+    tpl = Path(__file__).resolve().parent.parent / "deploy" / "ci" / "site-private-release.yml"
+    try:
+        data = _TUF.read_regular_file_nofollow(tpl, max_bytes=MAX_FILE_BYTES, label="site-private-release.yml")
+    except Exception:  # noqa: BLE001
+        return None
+    return hashlib.sha256(data).hexdigest()
+
+
 def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str], set[str]]:
-    """Transitively scan privileged files and every referenced exempt file/dir in `site_root` (H3, H5, H6).
+    """Transitively scan privileged files and every referenced exempt file/dir in `site_root` (H3, H4, H5, H6).
 
     Returns `(exact_paths, dir_prefixes)` to force-include in `_snapshot_sensitive_site_files`.
-    Uses pinned `O_NOFOLLOW` dir-fds, preserves leading dotfiles like `.gitignore`, and iterates to a
-    fixed point so transitive data-file references (e.g. `script.py -> device-trust/a.json -> device-trust/b.json`)
-    are all bound in the sensitive-file snapshot.
+    Uses pinned `O_NOFOLLOW` dir-fds, preserves dotfiles like `.gitignore`, authenticates the
+    standard `.github/workflows/tendcf-release.yml` lock/plugin exemption strictly by exact SHA-256
+    match against canonical `deploy/ci/site-private-release.yml`, and checks every exempt site file's
+    exact path AND relative path from `dirname(rel)` directly (supporting arbitrary UTF-8 and spaces!).
     """
     exact_refs: set[str] = set()
     dir_refs: set[str] = set()
+    canon_release_wf_sha = _canonical_release_workflow_sha256()
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
@@ -1127,8 +1163,13 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                     all_files[rel] = is_exec
 
         _collect_dir(root_fd, "")
+        exempt_files: tuple[str, ...] = tuple(
+            rel
+            for rel, is_exec in sorted(all_files.items())
+            if rel not in _UNTRUSTED_JOB_A_WORKFLOW_PATHS and _is_ordinary_nonexec_site_data(rel, is_exec)
+        )
 
-        def _read_rel_pinned(rel_path: str) -> str:
+        def _read_rel_bytes_pinned(rel_path: str) -> bytes:
             parts = rel_path.split("/")
             cur_fd = root_fd
             opened_dirs: list[int] = []
@@ -1149,11 +1190,11 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                         if total > MAX_FILE_BYTES:
                             break
                         chunks.append(c)
-                    return b"".join(chunks).decode("utf-8", errors="ignore")
+                    return b"".join(chunks)
                 finally:
                     os.close(ffd)
             except OSError:
-                return ""
+                return b""
             finally:
                 for dfd in reversed(opened_dirs):
                     os.close(dfd)
@@ -1167,12 +1208,12 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             queued.add(rel)
             queue.append(rel)
 
-        def _record_exact(cand: str, source_rel: str) -> None:
+        def _record_exact(cand: str, *, is_authenticated_canon_release_wf: bool) -> None:
             if not cand or cand == "." or cand.startswith(".."):
                 return
             if cand in _UNTRUSTED_JOB_A_WORKFLOW_PATHS:
                 return
-            if source_rel in _STANDARD_RELEASE_WORKFLOW_PATHS and cand in ("site.lock", "plugins.toml"):
+            if is_authenticated_canon_release_wf and cand in ("site.lock", "plugins.toml"):
                 return
             exact_refs.add(cand)
             if cand in all_files and cand not in queued:
@@ -1183,15 +1224,24 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
         while idx < len(queue):
             rel = queue[idx]
             idx += 1
-            text = _read_rel_pinned(rel)
-            if not text:
+            raw_bytes = _read_rel_bytes_pinned(rel)
+            if not raw_bytes:
                 continue
+            is_canon_wf = bool(
+                rel in _STANDARD_RELEASE_WORKFLOW_PATHS
+                and canon_release_wf_sha is not None
+                and hmac.compare_digest(hashlib.sha256(raw_bytes).hexdigest(), canon_release_wf_sha)
+            )
+            text = raw_bytes.decode("utf-8", errors="ignore")
             rel_dir = posixpath.dirname(rel)
             for m in _PRIV_EXACT_REF_RE.finditer(text):
                 raw_cand = m.group(1)
                 while raw_cand.startswith("./"):
                     raw_cand = raw_cand[2:]
-                _record_exact(posixpath.normpath(raw_cand), rel)
+                _record_exact(
+                    posixpath.normpath(raw_cand),
+                    is_authenticated_canon_release_wf=is_canon_wf,
+                )
             for m in _PRIV_DIR_REF_RE.finditer(text):
                 dname = m.group(1).strip("/")
                 if dname:
@@ -1202,21 +1252,18 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                             if fpath.startswith(prefix_slash) and fpath not in queued:
                                 queued.add(fpath)
                                 queue.append(fpath)
-            # H4: Resolve relative sibling/parent/root file tokens against both repo root and `dirname(rel)`!
-            for m in _PRIV_PATH_TOKEN_RE.finditer(text):
-                tok = m.group(0)
-                if "." not in tok or tok in (".", ".."):
+            # H3: Check EVERY actual exempt file path directly (exact path + relative path from `dirname(rel)`),
+            # supporting spaces, UTF-8 filenames, sibling basenames, and `../` parent references without ASCII splitting!
+            for fpath in exempt_files:
+                if fpath == rel:
                     continue
-                trimmed = tok
-                while trimmed.startswith("./"):
-                    trimmed = trimmed[2:]
-                cand_root = posixpath.normpath(trimmed)
-                if cand_root in all_files:
-                    _record_exact(cand_root, rel)
+                if fpath in text:
+                    _record_exact(fpath, is_authenticated_canon_release_wf=is_canon_wf)
+                    continue
                 if rel_dir:
-                    cand_rel = posixpath.normpath(posixpath.join(rel_dir, tok))
-                    if cand_rel in all_files:
-                        _record_exact(cand_rel, rel)
+                    rel_to_cur = posixpath.relpath(fpath, rel_dir)
+                    if rel_to_cur in text:
+                        _record_exact(fpath, is_authenticated_canon_release_wf=is_canon_wf)
     finally:
         os.close(root_fd)
     return exact_refs, dir_refs
@@ -2079,13 +2126,31 @@ def _is_strict_data_only_foreign_file(rel_path: str, mode_str: str) -> bool:
     return False
 
 
+def _validate_entry_relpath_strict(val: Any, *, label: str) -> str:
+    """Validate normalized relative POSIX recipe entrypoint path identically to schema & compiler (M2)."""
+    if (
+        not isinstance(val, str)
+        or not val
+        or len(val) > 512
+        or val.startswith("/")
+        or "\\" in val
+        or "\x00" in val
+        or "\n" in val
+        or "\r" in val
+        or any(p in ("", ".", "..") for p in val.split("/"))
+        or posixpath.normpath(val) != val
+    ):
+        raise ReleasePipelineError(f"REFUSED: unsafe/invalid entrypoint path in {label}: {val!r} (M2)")
+    return val
+
+
 def load_recipe_entrypoints_plugin_free(
     site_root: Path | None,
     *,
     overrides: Mapping[str, str] | None = None,
     allowed_input_names: frozenset[str] | set[str] | None = None,
 ) -> dict[str, str]:
-    """Load optional committed `recipe-entrypoints.json` (`{input_name: relpath}`), merge overrides, and reject unknown inputs (H4, H7)."""
+    """Load optional committed `recipe-entrypoints.json` (`{input_name: relpath}`), merge overrides, and reject unknown inputs (H4, H7, M2)."""
     out: dict[str, str] = {}
     if site_root is not None:
         ep_path = site_root / "recipe-entrypoints.json"
@@ -2098,16 +2163,12 @@ def load_recipe_entrypoints_plugin_free(
             if not isinstance(doc, dict):
                 raise ReleasePipelineError("REFUSED: recipe-entrypoints.json must be a JSON object mapping input -> relpath")
             for k, v in sorted(doc.items()):
-                if not isinstance(k, str) or not k or not isinstance(v, str) or not v:
-                    raise ReleasePipelineError(f"REFUSED: invalid recipe-entrypoints.json entry ({k!r}: {v!r})")
-                if v.startswith("/") or "\\" in v or "\x00" in v or any(p in ("", ".", "..") for p in v.split("/")):
-                    raise ReleasePipelineError(f"REFUSED: unsafe entrypoint path in recipe-entrypoints.json: {v!r}")
-                out[k] = posixpath.normpath(v)
+                if not isinstance(k, str) or not k:
+                    raise ReleasePipelineError(f"REFUSED: invalid recipe-entrypoints.json key {k!r}")
+                out[k] = _validate_entry_relpath_strict(v, label="recipe-entrypoints.json")
     if overrides:
         for k, v in sorted(overrides.items()):
-            if v.startswith("/") or "\\" in v or "\x00" in v or any(p in ("", ".", "..") for p in v.split("/")):
-                raise ReleasePipelineError(f"REFUSED: unsafe --recipe-entrypoint path: {v!r}")
-            out[k] = posixpath.normpath(v)
+            out[k] = _validate_entry_relpath_strict(v, label="--recipe-entrypoint")
     if allowed_input_names is not None:
         unknown = sorted(set(out.keys()) - set(allowed_input_names))
         if unknown:
@@ -3247,11 +3308,14 @@ def sign_foreign_recipe_verdicts_plugin_free(
             signer = _TUF.OpenSSLEd25519Signer(attestation_key_pem)
         for tree in sorted(by_tree.keys()):
             rev = by_tree[tree]
+            ep_val = rev["entry_relpath"]
+            if ep_val is not None:
+                ep_val = _validate_entry_relpath_strict(ep_val, label=f"sign-recipe-verdicts[{tree}].entry_relpath")
             unsigned_att = {
                 "schema_version": 2,
                 "attestation_kind": "job-b-prime-ai-review",
                 "tree": tree,
-                "entry_relpath": rev["entry_relpath"],
+                "entry_relpath": ep_val,
                 "frontend": rev["frontend"],
                 "static_scan_status": rev["static_scan_status"],
                 "ai_status": rev["ai_status"],
@@ -3578,19 +3642,7 @@ def verify_recipe_verdicts_plugin_free(
         if sv == 2:
             att_ep = doc["entry_relpath"]
             if att_ep is not None:
-                if (
-                    not isinstance(att_ep, str)
-                    or not att_ep
-                    or len(att_ep) > 512
-                    or att_ep.startswith("/")
-                    or "\\" in att_ep
-                    or "\x00" in att_ep
-                    or any(p in ("", ".", "..") for p in att_ep.split("/"))
-                    or posixpath.normpath(att_ep) != att_ep
-                ):
-                    raise ReleasePipelineError(
-                        f"REFUSED: recipe_verdicts[{idx}] invalid schema v2 entry_relpath {att_ep!r} (H2)"
-                    )
+                _validate_entry_relpath_strict(att_ep, label=f"recipe_verdicts[{idx}].entry_relpath")
         if doc["frontend"] != "nix":
             raise ReleasePipelineError(
                 f"REFUSED: recipe_verdicts[{idx}] unsupported/forbidden frontend {doc['frontend']!r} (only 'nix' allowed)"

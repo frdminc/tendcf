@@ -332,7 +332,7 @@ def build_step6d_verifiers(
     elif ai_ep is not None:
         if not model:
             raise AIReviewerError("--ai-endpoint requires --ai-model")
-        live_ai = make_https_ai_reviewer(
+        base_https_reviewer = make_https_ai_reviewer(
             AIReviewConfig(
                 endpoint_url=ai_ep,
                 model=model,
@@ -340,6 +340,15 @@ def build_step6d_verifiers(
                 timeout=float(timeout_raw) if timeout_raw is not None else DEFAULT_AI_TIMEOUT,
             )
         )
+        if entry_relpath_resolver is not None:
+            def _guarded_https_reviewer(live_scan: StaticScanResult) -> AIReviewRecord:
+                # H2: Verify site.lock tree pin and entrypoint BEFORE transmitting recipe bytes!
+                entry_relpath_resolver(live_scan)
+                return base_https_reviewer(live_scan)
+
+            live_ai = _guarded_https_reviewer
+        else:
+            live_ai = base_https_reviewer
 
     ceremony_verifier: CeremonyOverrideVerifier | None = None
     if cm_path is not None:

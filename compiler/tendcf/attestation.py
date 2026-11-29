@@ -20,6 +20,7 @@ import datetime
 import hmac
 import json
 import os
+import posixpath
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -792,7 +793,9 @@ def _validate_entry_relpath(val: Any, *, label: str) -> str | None:
         or "\\" in val
         or "\x00" in val
         or "\n" in val
+        or "\r" in val
         or any(p in ("", ".", "..") for p in val.split("/"))
+        or posixpath.normpath(val) != val
     ):
         raise AttestationError(f"{label}: invalid entry_relpath {val!r}")
     return val
