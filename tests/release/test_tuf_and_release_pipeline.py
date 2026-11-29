@@ -1687,23 +1687,40 @@ class ReleasePipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
 
-            # H1: Preflight authorization expiry, failed conclusion, closed PR, manual dispatch, and single-use consumption!
+            # H1 + H2 (R5): Canonical JCS preflight writer -> pre-compile attempt binding -> strict verifier!
             pf_auth = d / "pf-auth.json"
-            pf_consumed = d / "pf-auth.consumed.json"
-            pf_doc = {
-                "preflight_run_id": "gha-500-1",
-                "pr_number": 42,
-                "base_commit": BASE_COMMIT,
-                "head_commit": HEAD_COMMIT,
-                "head_tree": HEAD_TREE,
-                "tendcf_rev": "3" * 40,
-                "ceremony_marker_id": None,
-                "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=5)),
-                "expires_at": _TUF.format_utc_timestamp(NOW + datetime.timedelta(minutes=55)),
-            }
-            pf_auth.write_bytes(_TUF.jcs_bytes(pf_doc))
+            pf_bound = d / "pf-auth.bound.json"
+            pf_issued = NOW - datetime.timedelta(minutes=5)
+            pf_rec = _RP.write_preflight_authorization_plugin_free(
+                pf_auth,
+                preflight_run_id="gha-500-1",
+                pr_number=42,
+                base_commit=BASE_COMMIT,
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                tendcf_rev="3" * 40,
+                ttl_seconds=3600,
+                now=pf_issued,
+            )
+            pf_nonce = pf_rec["dispatch_nonce"]
+            _RP.bind_preflight_dispatch_plugin_free(
+                pf_auth,
+                pf_bound,
+                expected_preflight_run_id="gha-500-1",
+                authorized_job_a_run_id="gha-501-1",
+                now=pf_issued + datetime.timedelta(seconds=5),
+            )
+            # Rebinding to a second overlapping attempt -> REFUSED!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "ALREADY bound"):
+                _RP.bind_preflight_dispatch_plugin_free(
+                    pf_auth,
+                    pf_bound,
+                    expected_preflight_run_id="gha-500-1",
+                    authorized_job_a_run_id="gha-501-2",
+                    now=pf_issued + datetime.timedelta(seconds=6),
+                )
             ja_ts = _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=4))
-            # Valid at job-a (in_progress) and at job-b-prime (completed/success, records consumption)!
+            # Valid at job-a (in_progress) and at job-b-prime (completed/success)!
             _RP.verify_preflight_authorization_plugin_free(
                 pf_auth,
                 stage="job-a",
@@ -1722,7 +1739,8 @@ class ReleasePipelineTests(unittest.TestCase):
                 expected_head_commit=HEAD_COMMIT,
                 expected_base_commit=BASE_COMMIT,
                 expected_tendcf_rev="3" * 40,
-                consumed_record_path=pf_consumed,
+                expected_dispatch_nonce=pf_nonce,
+                bound_record_path=pf_bound,
                 now=NOW,
             )
             # Failed preflight (completed/failure) -> REFUSED at job-a!
@@ -1742,9 +1760,11 @@ class ReleasePipelineTests(unittest.TestCase):
                     job_a_event="workflow_dispatch",
                     job_a_triggering_actor="github-actions[bot]",
                     job_a_created_at=ja_ts,
+                    bound_record_path=pf_bound,
                     now=NOW,
                 )
-            # Expired preflight -> REFUSED!
+            # Exact expiry instant (now == expires_at) -> REFUSED (strict <, H2)!
+            pf_exp_dt = _TUF.parse_utc_timestamp(pf_rec["expires_at"], label="exp")
             with self.assertRaisesRegex(_RP.ReleasePipelineError, "expired"):
                 _RP.verify_preflight_authorization_plugin_free(
                     pf_auth,
@@ -1761,7 +1781,28 @@ class ReleasePipelineTests(unittest.TestCase):
                     job_a_event="workflow_dispatch",
                     job_a_triggering_actor="github-actions[bot]",
                     job_a_created_at=ja_ts,
-                    now=NOW + datetime.timedelta(hours=2),
+                    bound_record_path=pf_bound,
+                    now=pf_exp_dt,
+                )
+            # Pre-issue dispatch timestamp (issued_at - 5s) -> REFUSED (zero 30s slack, H2)!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "outside strict preflight validity window"):
+                _RP.verify_preflight_authorization_plugin_free(
+                    pf_auth,
+                    stage="job-a",
+                    expected_preflight_run_id="gha-500-1",
+                    preflight_workflow_name="tendcf Protected Release Pipeline",
+                    preflight_event="pull_request_target",
+                    preflight_status="completed",
+                    preflight_conclusion="success",
+                    pr_state="open",
+                    pr_head_sha=HEAD_COMMIT,
+                    pr_base_sha=BASE_COMMIT,
+                    job_a_run_id="gha-501-1",
+                    job_a_event="workflow_dispatch",
+                    job_a_triggering_actor="github-actions[bot]",
+                    job_a_created_at=_TUF.format_utc_timestamp(pf_issued - datetime.timedelta(seconds=5)),
+                    bound_record_path=pf_bound,
+                    now=NOW,
                 )
             # Closed PR -> REFUSED!
             with self.assertRaisesRegex(_RP.ReleasePipelineError, "not open"):
@@ -1780,6 +1821,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     job_a_event="workflow_dispatch",
                     job_a_triggering_actor="github-actions[bot]",
                     job_a_created_at=ja_ts,
+                    bound_record_path=pf_bound,
                     now=NOW,
                 )
             # Manual human workflow_dispatch -> REFUSED!
@@ -1799,9 +1841,30 @@ class ReleasePipelineTests(unittest.TestCase):
                     job_a_event="workflow_dispatch",
                     job_a_triggering_actor="attacker-user",
                     job_a_created_at=ja_ts,
+                    bound_record_path=pf_bound,
                     now=NOW,
                 )
-            # Job B' consumes preflight for gha-501-1 -> retry by gha-501-2 REFUSED!
+            # Overlapping attempt OR retry attempt 2 (gha-501-2) -> REFUSED BEFORE compiling (H2)!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "bound exclusively to"):
+                _RP.verify_preflight_authorization_plugin_free(
+                    pf_auth,
+                    stage="job-a",
+                    expected_preflight_run_id="gha-500-1",
+                    preflight_workflow_name="tendcf Protected Release Pipeline",
+                    preflight_event="pull_request_target",
+                    preflight_status="completed",
+                    preflight_conclusion="success",
+                    pr_state="open",
+                    pr_head_sha=HEAD_COMMIT,
+                    pr_base_sha=BASE_COMMIT,
+                    job_a_run_id="gha-501-2",
+                    job_a_event="workflow_dispatch",
+                    job_a_triggering_actor="github-actions[bot]",
+                    job_a_created_at=ja_ts,
+                    bound_record_path=pf_bound,
+                    now=NOW,
+                )
+            # Job B' verifies pre-compile binding for gha-501-1 and refuses gha-501-2!
             _RP.verify_preflight_authorization_plugin_free(
                 pf_auth,
                 stage="job-b-prime",
@@ -1818,11 +1881,10 @@ class ReleasePipelineTests(unittest.TestCase):
                 job_a_triggering_actor="github-actions[bot]",
                 job_a_created_at=ja_ts,
                 job_a_conclusion="success",
-                consumed_record_path=pf_consumed,
-                record_consumed=True,
+                bound_record_path=pf_bound,
                 now=NOW,
             )
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "already consumed"):
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "bound exclusively to"):
                 _RP.verify_preflight_authorization_plugin_free(
                     pf_auth,
                     stage="job-b-prime",
@@ -1839,8 +1901,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     job_a_triggering_actor="github-actions[bot]",
                     job_a_created_at=ja_ts,
                     job_a_conclusion="success",
-                    consumed_record_path=pf_consumed,
-                    record_consumed=True,
+                    bound_record_path=pf_bound,
                     now=NOW,
                 )
 
@@ -2149,6 +2210,295 @@ class ReleasePipelineTests(unittest.TestCase):
                     migration=True,
                     now=NOW,
                 )
+
+    def test_r6_h3_h4_h5_h6_h7_h8_m2_m3_m4_m5_m6_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            tendcf_repo = d / "tendcf-r6"
+            commits = _create_test_tendcf_repo(tendcf_repo)
+            rev1, tree1 = commits["c1"]
+            acme_repo = d / "acme-r6"
+            acme_rev, acme_tree = _create_test_foreign_repo(acme_repo)
+
+            # H3 (keyless reviewer scrubbed env) + M4 (two input names sharing ONE tree) + M5 (deferred key) + M6 (atomic empty overwrite)!
+            secret_probe_py = d / "secret_probe_reviewer.py"
+            secret_probe_py.write_text(
+                "import argparse, json, os, sys\n"
+                "for k in os.environ:\n"
+                "    if any(w in k.upper() for w in ('KEY', 'SECRET', 'TOKEN', 'PEM')):\n"
+                "        sys.exit(f'SECRET_LEAK:{k}')\n"
+                "p = argparse.ArgumentParser()\n"
+                "for a in ('--input-name','--repo','--tree','--static-scan-status','--run-id','--output'):\n"
+                "    p.add_argument(a, required=True)\n"
+                "p.add_argument('--mode', default='accept')\n"
+                "args = p.parse_args()\n"
+                "with open(args.output, 'w', encoding='utf-8') as fh:\n"
+                "    json.dump({'frontend': 'nix', 'ai_status': args.mode, 'reviewer': 'keyless-bot', 'summary': 'Scrubbed.'}, fh)\n",
+                encoding="utf-8",
+            )
+            lock_dup_tree = self._lock_doc(
+                rev1,
+                tree1,
+                extra_inputs={
+                    "acme-a": {"type": "git", "url": ACME_URL, "ref": "main", "rev": acme_rev, "tree": acme_tree},
+                    "acme-b": {"type": "git", "url": ACME_URL, "ref": "main", "rev": acme_rev, "tree": acme_tree},
+                },
+            )
+            lock_dup_p = d / "lock-dup.json"
+            lock_dup_p.write_bytes(_TUF.jcs_bytes(lock_dup_tree))
+            raw_out = d / "raw-reviews.json"
+            signed_out = d / "signed-verdicts.json"
+
+            # Inject a dummy secret into parent env and prove child reviewer CANNOT see it (H3)!
+            old_secret = os.environ.get("TENDCF_ATTESTATION_KEY_PEM")
+            os.environ["TENDCF_ATTESTATION_KEY_PEM"] = "SHOULD-NOT-BE-VISIBLE"
+            try:
+                raw_revs = _RP.run_keyless_foreign_recipe_reviewers_plugin_free(
+                    site_lock_path=lock_dup_p,
+                    pin_repos={"tendcf": tendcf_repo, "acme-a": acme_repo, "acme-b": acme_repo},
+                    job_b_prime_run_id="gha-bp-r6-1",
+                    output_path=raw_out,
+                    ai_review_cmd=f"{sys.executable} -I -S {secret_probe_py} --mode accept",
+                )
+            finally:
+                if old_secret is None:
+                    os.environ.pop("TENDCF_ATTESTATION_KEY_PEM", None)
+                else:
+                    os.environ["TENDCF_ATTESTATION_KEY_PEM"] = old_secret
+            # M4: TWO input names sharing one tree -> ONE review & ONE signed attestation, verified for BOTH inputs!
+            self.assertEqual(len(raw_revs), 1)
+            signed_atts = _RP.sign_foreign_recipe_verdicts_plugin_free(
+                site_lock_path=lock_dup_p,
+                pin_repos={"tendcf": tendcf_repo, "acme-a": acme_repo, "acme-b": acme_repo},
+                raw_reviews_path=raw_out,
+                job_b_prime_run_id="gha-bp-r6-1",
+                output_path=signed_out,
+                attestation_signer=self.att_s,
+                now=NOW,
+            )
+            self.assertEqual(len(signed_atts), 1)
+            verified_both = _RP.verify_recipe_verdicts_plugin_free(
+                lock_dup_tree,
+                base_trust_root=self.base_tr_doc,
+                pin_repos={"tendcf": tendcf_repo, "acme-a": acme_repo, "acme-b": acme_repo},
+                recipe_verdicts_raw=json.loads(signed_out.read_text(encoding="utf-8")),
+                expected_ai_review_run_id="gha-bp-r6-1",
+                now=NOW,
+            )
+            self.assertEqual([v["input"] for v in verified_both], ["acme-a", "acme-b"])
+
+            # M5 + M6: Unavailable review against the SAME output paths overwrites with `[]` AND succeeds WITHOUT any key!
+            raw_unavail = _RP.run_keyless_foreign_recipe_reviewers_plugin_free(
+                site_lock_path=lock_dup_p,
+                pin_repos={"tendcf": tendcf_repo, "acme-a": acme_repo, "acme-b": acme_repo},
+                job_b_prime_run_id="gha-bp-r6-1",
+                output_path=raw_out,
+                ai_review_cmd=f"{sys.executable} -I -S {secret_probe_py} --mode unavailable",
+            )
+            self.assertEqual(raw_unavail, [])
+            self.assertEqual(json.loads(raw_out.read_text(encoding="utf-8")), [])
+            signed_empty = _RP.sign_foreign_recipe_verdicts_plugin_free(
+                site_lock_path=lock_dup_p,
+                pin_repos={"tendcf": tendcf_repo, "acme-a": acme_repo, "acme-b": acme_repo},
+                raw_reviews_path=raw_out,
+                job_b_prime_run_id="gha-bp-r6-1",
+                output_path=signed_out,
+                attestation_signer=None,
+                attestation_key_pem=None,  # M5: deferred key load!
+                now=NOW,
+            )
+            self.assertEqual(signed_empty, [])
+            self.assertEqual(json.loads(signed_out.read_text(encoding="utf-8")), [])
+
+            # H4: Symlink in foreign recipe tree is HARD-REFUSED (never overridable 'fail'), and recipe-entrypoints.json is auto-loaded!
+            sym_recipe = d / "sym-recipe"
+            sym_recipe.mkdir()
+            _git(sym_recipe, "init", "-b", "main")
+            (sym_recipe / "recipe.nix").write_text("{ ok = 1; }\n", encoding="utf-8")
+            os.symlink("recipe.nix", sym_recipe / "link.nix")
+            _git(sym_recipe, "add", ".")
+            _git(sym_recipe, "commit", "-m", "add symlink")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "forbidden symlink/non-blob"):
+                _RP.scan_foreign_git_tree_plugin_free(sym_recipe, _git(sym_recipe, "rev-parse", "HEAD^{tree}"))
+
+            # H8: Data-only foreign services.yml tree (zero .nix) is classified as 'data-only', NOT 'empty-recipe-tree'!
+            data_foreign = d / "data-foreign"
+            data_foreign.mkdir()
+            _git(data_foreign, "init", "-b", "main")
+            (data_foreign / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            _git(data_foreign, "add", ".")
+            _git(data_foreign, "commit", "-m", "data only")
+            df_tree = _git(data_foreign, "rev-parse", "HEAD^{tree}")
+            kind_df, status_df, findings_df = _RP.classify_and_scan_foreign_git_tree_plugin_free(
+                data_foreign, df_tree, allow_data_only=True
+            )
+            self.assertEqual((kind_df, status_df, findings_df), ("data-only", "pass", ()))
+
+            # H5: Transitive helper script outside .github/ AND mode-only change (100644 -> 100755) BOTH caught!
+            s_a = d / "site-mode-a"
+            s_b = d / "site-mode-b"
+            (s_a / "deep" / "nested").mkdir(parents=True)
+            (s_b / "deep" / "nested").mkdir(parents=True)
+            (s_a / "deep" / "nested" / "helper.py").write_text("print(1)\n", encoding="utf-8")
+            (s_b / "deep" / "nested" / "helper.py").write_text("print(1)\n", encoding="utf-8")
+            os.chmod(s_a / "deep" / "nested" / "helper.py", 0o644)
+            os.chmod(s_b / "deep" / "nested" / "helper.py", 0o755)  # mode-only change!
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(s_a, s_b))
+            os.chmod(s_b / "deep" / "nested" / "helper.py", 0o644)
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(s_a, s_b))
+            (s_b / "deep" / "nested" / "helper.py").write_text("print(2)\n", encoding="utf-8")  # transitive content change!
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(s_a, s_b))
+
+            # H6 + H7: Current human review + EXPIRED automated approval REFUSED by verify_signer_admission;
+            # meanwhile verify_refresh_admission + refresh_online_metadata SUCCEEDS 24h later!
+            s_repo = d / "site-h67.git"
+            s_repo.mkdir()
+            _git(s_repo, "init", "-b", "master")
+            (s_repo / "site-trust-root.json").write_bytes(_TUF.jcs_bytes(self.base_tr_doc))
+            (s_repo / "tuf-root.json").write_bytes(self.tuf_root_bytes)
+            lock_b = _TUF.jcs_bytes(self._lock_doc(rev1, tree1))
+            (s_repo / "site.lock").write_bytes(lock_b)
+            (s_repo / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            _git(s_repo, "add", ".")
+            _git(s_repo, "commit", "-m", "base")
+            s_base = _git(s_repo, "rev-parse", "HEAD")
+            (s_repo / "services.yml").write_text("schema_version: 1\nservices: []\n# bump\n", encoding="utf-8")
+            _git(s_repo, "add", ".")
+            _git(s_repo, "commit", "-m", "merge")
+            s_merge = _git(s_repo, "rev-parse", "HEAD")
+            s_tree = _git(s_repo, "rev-parse", "HEAD^{tree}")
+
+            rs67 = d / "rstore-h67"
+            app_dir67 = rs67 / "approvals" / f"{s_merge}-{s_tree}" / "gha-bp-h67-1"
+            app_dir67.mkdir(parents=True)
+            prev_sha67 = "sha256:" + ("9" * 64)
+            # Automated approval ALREADY expired 1 minute ago, while human review is still valid!
+            (app_dir67 / "job-b-prime-approval.json").write_bytes(
+                _sign_jcs_doc(
+                    {
+                        "schema_version": 1,
+                        "attestation_kind": "job-b-prime-approval",
+                        "site_repo": SITE_REPO,
+                        "base_commit": s_base,
+                        "head_commit": s_merge,
+                        "head_tree": s_tree,
+                        "job_a_run_id": "gha-ja-h67-1",
+                        "job_b_prime_run_id": "gha-bp-h67-1",
+                        "site_lock_sha256": _TUF.sha256_prefixed(lock_b),
+                        "job_a_manifest_sha256": "sha256:" + ("8" * 64),
+                        "previous_release_version": 0,
+                        "gate_tools_tendcf_rev": rev1,
+                        "derived_plugin_set": {"in_tree": ["yaml"], "out_of_tree": []},
+                        "preview_sha256": prev_sha67,
+                        "privileged_hunks_present": False,
+                        "ceremony_marker_id": None,
+                        "migration": False,
+                        "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(hours=2)),
+                        "expires_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=1)),
+                    },
+                    0x42,
+                )
+            )
+            (rs67 / "reviewed-previews").mkdir(parents=True)
+            self._write_human_review(
+                rs67 / "reviewed-previews" / f"{s_merge}-{s_tree}.json",
+                head_commit=s_merge,
+                head_tree=s_tree,
+                job_a_run_id="gha-ja-h67-1",
+                job_b_prime_run_id="gha-bp-h67-1",
+                preview_sha256=prev_sha67,
+                seed_byte=0x41,
+                now=NOW,
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "expired"):
+                _RP.verify_signer_admission_plugin_free(
+                    site_repo=SITE_REPO,
+                    site_mirror_path=s_repo,
+                    release_store_path=rs67,
+                    merge_commit=s_merge,
+                    approved_head_commit=s_merge,
+                    now=NOW,
+                )
+
+            # H7: Publish v1 at NOW, advance 24h past ALL PR/human/approval expiries -> target signing CLOSED, refresh admission + refresh SUCCEEDS!
+            rel67 = d / "rel-h67"
+            (rel67 / "targets").mkdir(parents=True)
+            g_b = _TUF.jcs_bytes(_example_goal("host-a", "ed25519:" + ("aa" * 32)))
+            (rel67 / "targets" / "host-a.goal.json").write_bytes(g_b)
+            (rel67 / "targets" / "policy-tree.tar").write_bytes(b"tar")
+            pub67 = _TUF.build_and_sign_tuf_release(
+                trusted_root_bytes=self.tuf_root_bytes,
+                release_dir=rel67,
+                target_digests={
+                    "targets/host-a.goal.json": (len(g_b), _TUF.sha256_hex(g_b)),
+                    "targets/policy-tree.tar": (3, _TUF.sha256_hex(b"tar")),
+                },
+                custom={
+                    "release_number": 1,
+                    "site_repo": SITE_REPO,
+                    "site_private_commit": s_merge,
+                    "approved_head_commit": s_merge,
+                    "site_private_tree": s_tree,
+                    "site_lock_sha256": _TUF.sha256_prefixed(lock_b),
+                    "tendcf_rev": rev1,
+                    "tendcf_tree": tree1,
+                    "gate_tools_tendcf_rev": rev1,
+                    "plugin_set": {"in_tree": ["yaml"], "out_of_tree": []},
+                    "signer_backend": "ci-env-secret",
+                    "signer_path": "job-b-ci",
+                    "break_glass": False,
+                    "job_a_run_id": "gha-ja-h67-1",
+                    "job_b_prime_run_id": "gha-bp-h67-1",
+                    "ceremony_marker_id": None,
+                },
+                release_version=1,
+                targets_signers=(self.tgt_s,),
+                snapshot_signers=(self.snap_s,),
+                timestamp_signers=(self.ts_s,),
+                previous_hwm=None,
+                now=NOW,
+            )
+            hwm67_p = d / "hwm67.json"
+            _TUF.save_high_water_mark(hwm67_p, pub67.next_high_water_mark)
+            tuf_root67_p = d / "tuf-root67.json"
+            tuf_root67_p.write_bytes(self.tuf_root_bytes)
+
+            later_24h = NOW + datetime.timedelta(hours=24)
+            # Target signing stays CLOSED after approval expiry!
+            with self.assertRaises(_RP.ReleasePipelineError):
+                _RP.verify_signer_admission_plugin_free(
+                    site_repo=SITE_REPO,
+                    site_mirror_path=s_repo,
+                    release_store_path=rs67,
+                    merge_commit=s_merge,
+                    approved_head_commit=s_merge,
+                    now=later_24h,
+                )
+            # Separately scoped refresh admission + online refresh SUCCEEDS!
+            ref_adm = _RP.verify_refresh_admission_plugin_free(
+                trusted_tuf_root_path=tuf_root67_p,
+                release_dir=rel67,
+                hwm_path=hwm67_p,
+                now=later_24h,
+            )
+            self.assertEqual(ref_adm["release_version"], 1)
+            refreshed = _TUF.refresh_online_metadata(
+                trusted_root_bytes=self.tuf_root_bytes,
+                release_dir=rel67,
+                hwm_path=hwm67_p,
+                timestamp_signers=(self.ts_s,),
+                snapshot_signers=(self.snap_s,),
+                now=later_24h,
+            )
+            self.assertEqual(refreshed.targets.version, 1)
+
+            # M3: Symlinked GRANDPARENT ancestor directory in materialize_git_tree_exact -> REFUSED!
+            real_base = d / "real-grandparent"
+            real_base.mkdir()
+            sym_gp = d / "sym-grandparent"
+            os.symlink(real_base, sym_gp)
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "symlinked ancestor"):
+                _RP.materialize_git_tree_exact(tendcf_repo, rev1, sym_gp / "child" / "out")
 
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")

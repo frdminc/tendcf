@@ -85,23 +85,7 @@ VERDICTS_SCHEMA_VERSION = 1
 MAX_VERDICTS_BYTES = 1 * 1024 * 1024
 MAX_VERDICTS_DEPTH = 16
 
-
-def _load_shared_nix_scanner():
-    mod_name = "_tendcf_shared_nix_static_scan"
-    existing = sys.modules.get(mod_name)
-    if existing is not None:
-        return existing
-    tool_path = Path(__file__).resolve().parent.parent.parent / "tools" / "nix_static_scan.py"
-    spec = importlib.util.spec_from_file_location(mod_name, tool_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load shared Nix static scanner at {tool_path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-_NIX_SCAN = _load_shared_nix_scanner()
+from . import _nix_static_scan as _NIX_SCAN  # byte-identical to tools/nix_static_scan.py (tested in CI)
 
 STATIC_SCANNER_VERSION = _NIX_SCAN.STATIC_SCANNER_VERSION
 MAX_FINDINGS_PER_SCAN = _NIX_SCAN.MAX_FINDINGS_PER_SCAN

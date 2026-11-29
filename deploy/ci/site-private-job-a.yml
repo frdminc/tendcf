@@ -38,6 +38,10 @@ on:
         description: "Protected job-b-prime-preflight run identifier (gha-<id>-<attempt>)"
         required: true
         type: string
+      dispatch_nonce:
+        description: "Single-use 256-bit dispatch nonce issued by protected job-b-prime-preflight (H2)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -59,7 +63,7 @@ jobs:
           path: release-store
           persist-credentials: false
 
-      - name: Independently verify protected preflight authorization, expiry, PR state, and dispatch binding BEFORE touching candidate code (H1, H2)
+      - name: Independently verify protected preflight authorization, pre-compile attempt binding, expiry, and PR state BEFORE touching candidate code (H1, H2)
         id: inputs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,44 +72,63 @@ jobs:
           BASE_COMMIT: ${{ inputs.base_commit }}
           TENDCF_REV: ${{ inputs.tendcf_rev }}
           PREFLIGHT_RUN_ID: ${{ inputs.preflight_run_id }}
+          DISPATCH_NONCE: ${{ inputs.dispatch_nonce }}
           THIS_RUN_ID: ${{ github.run_id }}
           THIS_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -eu
+          # Wait briefly for trusted job-b-prime-preflight to publish pre-compile attempt binding (H2).
+          bound_file="release-store/preflight/${PREFLIGHT_RUN_ID}.bound.json"
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            [ -f "$bound_file" ] && break
+            sleep 3
+            git -C release-store fetch origin tendcf-releases --depth=1
+            git -C release-store checkout --force FETCH_HEAD
+          done
           pf_parts=$(python3 -I -S -c '
-          import datetime, json, os, re, sys
+          import datetime, hmac, json, os, re, sys
           for k in ("HEAD_COMMIT", "BASE_COMMIT", "TENDCF_REV"):
               v = os.environ[k]
               if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", v):
                   sys.exit(f"REFUSED: invalid {k}")
+          nonce = os.environ["DISPATCH_NONCE"]
+          if not re.match(r"^[0-9a-f]{32,128}\Z", nonce):
+              sys.exit("REFUSED: invalid DISPATCH_NONCE")
           pf_id = os.environ["PREFLIGHT_RUN_ID"]
           m = re.match(r"^gha-([0-9]+)-([0-9]+)\Z", pf_id)
           if not m:
               sys.exit("REFUSED: invalid PREFLIGHT_RUN_ID")
           auth_path = os.path.join("release-store", "preflight", f"{pf_id}.json")
-          if not os.path.isfile(auth_path):
-              sys.exit(f"REFUSED: missing protected preflight authorization record {auth_path}")
+          bound_path = os.path.join("release-store", "preflight", f"{pf_id}.bound.json")
+          if not os.path.isfile(auth_path) or not os.path.isfile(bound_path):
+              sys.exit("REFUSED: missing protected preflight authorization or pre-compile bound record (H2)")
           rec = json.load(open(auth_path, encoding="utf-8"))
+          bound = json.load(open(bound_path, encoding="utf-8"))
           if (
               rec.get("preflight_run_id") != pf_id
               or rec.get("head_commit") != os.environ["HEAD_COMMIT"]
               or rec.get("base_commit") != os.environ["BASE_COMMIT"]
               or rec.get("tendcf_rev") != os.environ["TENDCF_REV"]
+              or not isinstance(rec.get("dispatch_nonce"), str)
+              or not hmac.compare_digest(rec["dispatch_nonce"], nonce)
           ):
-              sys.exit("REFUSED: dispatch inputs do not match protected preflight authorization record")
-          now_dt = datetime.datetime.now(datetime.timezone.utc)
-          iss = datetime.datetime.strptime(rec["issued_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-          exp = datetime.datetime.strptime(rec["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-          if exp <= iss or now_dt > exp:
-              sys.exit("REFUSED: protected preflight authorization expired (H1)")
-          consumed = os.path.join("release-store", "preflight", f"{pf_id}.consumed.json")
+              sys.exit("REFUSED: dispatch inputs/nonce do not match protected preflight authorization record")
           r_id = os.environ["THIS_RUN_ID"]
           r_att = os.environ["THIS_RUN_ATTEMPT"]
           this_id = f"gha-{r_id}-{r_att}"
-          if os.path.isfile(consumed):
-              c_doc = json.load(open(consumed, encoding="utf-8"))
-              if c_doc.get("job_a_run_id") != this_id:
-                  sys.exit("REFUSED: protected preflight authorization already consumed by another Job A run (H1)")
+          auth_ja = bound.get("authorized_job_a_run_id")
+          if (
+              bound.get("preflight_run_id") != pf_id
+              or auth_ja != this_id
+              or not isinstance(bound.get("dispatch_nonce"), str)
+              or not hmac.compare_digest(bound["dispatch_nonce"], nonce)
+          ):
+              sys.exit(f"REFUSED: preflight bound exclusively to {auth_ja!r}, not {this_id!r} (H2)")
+          now_dt = datetime.datetime.now(datetime.timezone.utc)
+          iss = datetime.datetime.strptime(rec["issued_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+          exp = datetime.datetime.strptime(rec["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+          if exp <= iss or now_dt < iss or now_dt >= exp:
+              sys.exit("REFUSED: protected preflight authorization expired or not yet valid (H1, H2)")
           print(m.group(1), m.group(2), rec["pr_number"], rec["issued_at"], rec["expires_at"])
           ')
           read -r pf_num pf_att pr_num pf_iss pf_exp <<< "$pf_parts"
@@ -131,8 +154,8 @@ jobs:
           c_dt = datetime.datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
           iss = datetime.datetime.strptime(os.environ["PF_ISS"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
           exp = datetime.datetime.strptime(os.environ["PF_EXP"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-          if c_dt < iss - datetime.timedelta(seconds=30) or c_dt > exp:
-              sys.exit("REFUSED: Job A dispatch timestamp outside preflight validity window")
+          if c_dt < iss or c_dt >= exp:
+              sys.exit("REFUSED: Job A dispatch timestamp outside strict preflight validity window [issued_at, expires_at)")
           '
           rm -rf release-store
           {
@@ -182,6 +205,42 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
 
+      - name: Populate verified offline input-cache for pinned namespaced foreign inputs (H8)
+        run: |
+          set -eu
+          mkdir -p -m 700 input-cache
+          mkdir -p foreign-mirrors
+          python3 -I -S -c '
+          import json, os, re, subprocess, sys
+          lock = json.load(open("head/site.lock", encoding="utf-8"))
+          seen_trees = set()
+          for name, entry in sorted(lock["inputs"].items()):
+              if name == "tendcf" or not entry.get("namespace"):
+                  continue
+              if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
+                  sys.exit(f"REFUSED: unsafe foreign input name {name!r}")
+              url = entry["url"]
+              rev = entry["rev"]
+              tree = entry["tree"]
+              if not isinstance(url, str) or not url.startswith("https://"):
+                  sys.exit(f"REFUSED: non-HTTPS foreign input url for {name!r}")
+              if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", rev) or not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", tree):
+                  sys.exit(f"REFUSED: invalid git hash for foreign input {name!r}")
+              if tree in seen_trees:
+                  continue
+              seen_trees.add(tree)
+              mirror = os.path.join("foreign-mirrors", f"{name}.git")
+              subprocess.run(["git", "clone", "--bare", url, mirror], check=True)
+              subprocess.run(
+                  [
+                      sys.executable, "-I", "-S", "tendcf/tools/release_pipeline.py", "materialize-tree",
+                      "--repo", mirror, "--commit", rev, "--expected-tree", tree,
+                      "--output-dir", os.path.join("input-cache", tree), "--json",
+                  ],
+                  check=True,
+              )
+          '
+
       - name: Compile fleet in strict release mode (Job A, zero secrets)
         env:
           SITE_REPO: ${{ steps.inputs.outputs.site_repo }}
@@ -195,6 +254,7 @@ jobs:
             --site head \
             --fleet head/fleet.yml \
             --site-lock head/site.lock \
+            --input-cache input-cache \
             --output-dir job-a-out \
             --site-repo "$SITE_REPO" \
             --head-commit "$HEAD_COMMIT" \
