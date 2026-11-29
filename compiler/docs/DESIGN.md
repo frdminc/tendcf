@@ -175,8 +175,27 @@ establish the local workspace resolver (`tendcf/workspace.py`) and
   require an exclusive current-user-owned, owner-only (`0700`), ACL-free cache
   directory (advisory `flock` on `.cache.lock` serializes cooperating same-UID
   writers). `tendcf lock verify` verifies every pinned foreign tree and
-  `services.yml` schema offline. Network fetching, Gate 1 trust-root checks,
-  and D-b executable Nix/Guile import verdicts remain Step 6c.
+  `services.yml` schema offline.
+- **Step 6c Gate 1 trust root, opt-in fetch, and D-b recipe verdicts (`tendcf/trust_root.py`, `tendcf/lock_fetch.py`, `tendcf/import_verdict.py`, `tendcf recipe`):**
+  `site-trust-root.json` (`schema/site-trust-root.schema.json`) declares the
+  site's accepted `tendcf.url`, protected `tendcf.branches`, and
+  `external_import.without_ai` policy; `tendcf lock gate1` always evaluates PR
+  locks against the protected-base trust root, refuses PRs that change the
+  trust root and move the `tendcf` pin together, detects input additions and
+  URL changes against both the protected base and the previous release, and
+  verifies all four operator-ruled branch protection properties across every
+  declared branch (live `--check-branch-protection` is required for a full
+  Gate 1 pass; offline `--branch-protection-file` snapshots lack cryptographic
+  producer provenance and `--first-release` bootstrap lacks Job B′ tip binding,
+  so both stay `--allow-partial` until Step 6d). `tendcf lock fetch` is strictly
+  opt-in HTTPS-only (`GIT_ALLOW_PROTOCOL=https`, `fsckObjects=true`, no hooks)
+  and verifies Gate 1 Rule 3 `rev` ancestry before promoting into the offline
+  cache. `tendcf recipe scan|record|verify` and `tendcf eval-nix --verdicts`
+  enforce D-b single-pass dir-fd tree hashing, deterministic Nix static
+  scanning, canonical advisory `import-verdicts.json`
+  (`schema/import-verdicts.schema.json`), Job B′ `--strict-release` gating,
+  and unconditional Guix/Guile refusal. Full two-job CI signing pipelines
+  (Jobs A / B′ / B and TUF release signing) remain Step 6d / release-pipeline work.
 - **XDG runtime state:** `state_dir()` (`$XDG_STATE_HOME/tendcf` or
   `~/.local/state/tendcf`) and `cache_dir()` (`$XDG_CACHE_HOME/tendcf` or
   `~/.cache/tendcf`) keep mutable state out of git checkouts.

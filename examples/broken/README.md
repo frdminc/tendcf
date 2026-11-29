@@ -614,6 +614,21 @@ Step 6a (`site.lock`, `docs/architecture/change-process.md` §2): canonical RFC 
 | 286 | `286-site-lock-bad-url-authority` | `site-lock.json` input with invalid HTTPS authority (`https://:/repo`) | schema (`pattern`) |
 | 287 | `287-site-lock-ref-dot-lock` | `site-lock.json` input with Git ref ending in `.lock` (`refs/heads/main.lock`) | cross-file |
 
+## Site trust-root & import verdicts (`site-trust-root.schema.json`, `import-verdicts.schema.json`) cases (288-295)
+
+Step 6c (`docs/architecture/change-process.md` §2 rule 6/7, §6 gate 1/2; `docs/architecture/plugin-layout.md` §4 decision D-b): canonical RFC 8785 JSON schemas for the site trust-root declaration (`site-trust-root.json`) and D-b executable recipe import verdicts (`import-verdicts.json`).
+
+| # | Case | Broken input | Caught by |
+|---|------|--------------|-----------|
+| 288 | `288-trust-root-empty-branches` | `site-trust-root.json` with empty `tendcf.branches` | schema (`minItems`) |
+| 289 | `289-trust-root-refs-prefix-branch` | `site-trust-root.json` with `refs/heads/master` instead of short branch name | schema (`not`) |
+| 290 | `290-trust-root-bad-without-ai` | `site-trust-root.json` with invalid `external_import.without_ai` enum | schema (`enum`) |
+| 291 | `291-import-verdicts-guile-frontend` | `import-verdicts.json` declaring `frontend: "guile"` (refused per plugin-layout.md §4 item 4) | schema (`const`) |
+| 292 | `292-import-verdicts-fail-no-findings` | `import-verdicts.json` with `static_scan.status: "fail"` and empty `findings` | schema (`if/then`) |
+| 293 | `293-import-verdicts-unavailable-no-mode` | `import-verdicts.json` with `ai_review.status: "unavailable"` and `without_ai_mode: null` | schema (`if/then`) |
+| 294 | `294-import-verdicts-key-tree-mismatch` | `import-verdicts.json` map key differing from `entry.tree` | cross-file |
+| 295 | `295-import-verdicts-override-tree-mismatch` | `import-verdicts.json` `ceremony_override.bound_tree` differing from `entry.tree` | cross-file |
+
 ## Every class has a fixture
 
 `check_class_coverage()` asks the declarations' question from the other

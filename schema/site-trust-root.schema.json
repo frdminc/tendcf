@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/frdminc/tendcf/schema/site-trust-root.schema.json",
+  "title": "Site trust-root declaration (site-trust-root.json)",
+  "description": "Canonical RFC 8785 JSON declaration in site-private naming the accepted tendcf repository URL and protected branch set for Gate 1 (docs/architecture/change-process.md §2 rule 6, §6 gate 1; docs/architecture/plugin-layout.md §4 'The tendcf pin', operator rulings 16 and 17), plus the site's external_import.without_ai policy (plugin-layout.md §4 item 5). This is neither TUF root metadata nor DC-1's device-local trust root; Gate 1 reads it strictly from the protected base, never from the pull request under test.",
+
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "description": "Exact site trust-root schema version pin.",
+      "type": "integer",
+      "const": 1
+    },
+    "tendcf": {
+      "description": "Accepted core tendcf repository URL and protected branch allowlist. Every declared branch must satisfy required review, no force-push, no deletion, and no administrator bypass.",
+      "type": "object",
+      "properties": {
+        "url": {
+          "description": "Canonical HTTPS repository URL for the site's accepted tendcf input (default: https://github.com/frdminc/tendcf).",
+          "$ref": "site-lock.schema.json#/$defs/git_input/properties/url"
+        },
+        "branches": {
+          "description": "Non-empty unique allowlist of protected tendcf branch names (e.g. ['master'] or ['master', 'release/1.x']). Arbitrary refs and tags are refused.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/branch_name"
+          }
+        }
+      },
+      "required": ["url", "branches"],
+      "additionalProperties": false
+    },
+    "external_import": {
+      "description": "Policy governing local external recipe imports when no AI reviewer is reachable (plugin-layout.md §4 item 5). Never overrides a failed static scan, a rejecting AI review, or Job B' release gating.",
+      "type": "object",
+      "properties": {
+        "without_ai": {
+          "type": "string",
+          "enum": ["require-human-ack", "warn", "refuse"]
+        }
+      },
+      "required": ["without_ai"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["schema_version", "tendcf"],
+  "additionalProperties": false,
+
+  "$defs": {
+    "branch_name": {
+      "description": "Short git branch name (not a full refs/ path, tag, or glob; obeys git check-ref-format rules).",
+      "type": "string",
+      "pattern": "^[^-/.\\s~^:?*\\[\\\\\\u0000-\\u001f\\u007f\\ufffe\\uffff](?:[^\\s~^:?*\\[\\\\\\u0000-\\u001f\\u007f\\ufffe\\uffff]*[^/.\\s~^:?*\\[\\\\\\u0000-\\u001f\\u007f\\ufffe\\uffff])?$",
+      "not": { "pattern": "\\n" },
+      "allOf": [
+        { "not": { "const": "@" } },
+        { "not": { "pattern": "^refs/" } },
+        { "not": { "pattern": "\\.\\." } },
+        { "not": { "pattern": "//" } },
+        { "not": { "pattern": "@\\{" } },
+        { "not": { "pattern": "/\\." } },
+        { "not": { "pattern": "\\.lock/" } }
+      ],
+      "minLength": 1,
+      "maxLength": 200
+    }
+  }
+}
