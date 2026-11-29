@@ -2321,19 +2321,45 @@ class LinuxInstallTestDrainContract(unittest.TestCase):
             )
             self.assertEqual(r_cg_empty.returncode, 0, r_cg_empty.stderr)
 
-            # (a3) Removed unit cgroup directory (ENOENT after systemd cleanup) also counts as drained.
+            # (a3) Missing unit cgroup on entry (unobserved, e.g., legacy/hybrid mount) must fall back to ps,
+            # NOT treat ENOENT as drained when a live /opt/tendcf/bin/cf-agent exists.
             cg_procs.unlink()
             svc_cg.rmdir()
-            r_cg_gone = subprocess.run(
+            fake_ps.write_text(
+                "#!/bin/sh\n"
+                "echo ' 6161 S cf-agent /opt/tendcf/bin/cf-agent --no-augments -f /opt/tendcf/var/libntech/inputs/promises.cf'\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_ps.chmod(0o755)
+            r_cg_unobserved_live = subprocess.run(
                 [
                     "/bin/bash", "-c",
                     f"set -euo pipefail\nexport PATH='{shim_dir}':\"$PATH\"\n"
                     f"{self.fn_drain}\n"
-                    f'wait_execd_drained "/system.slice/tendcf-execd.service" 2 "{cg_root}" "/opt/tendcf"\n',
+                    f'wait_execd_drained "/system.slice/tendcf-execd.service" 1 "{cg_root}" "/opt/tendcf"\n',
                 ],
                 capture_output=True, text=True, check=False, timeout=15,
             )
-            self.assertEqual(r_cg_gone.returncode, 0, r_cg_gone.stderr)
+            self.assertNotEqual(r_cg_unobserved_live.returncode, 0, "unobserved missing cgroup must fall back to ps and catch live cf-agent")
+            self.assertIn("unit cgroup unobserved", r_cg_unobserved_live.stderr)
+            self.assertIn("6161", r_cg_unobserved_live.stderr)
+
+            # (a4) Previously observed cgroup that disappears mid-wait counts as drained (even without relying on ps).
+            svc_cg.mkdir(parents=True)
+            cg_procs.write_text("5150\n", encoding="utf-8")
+            r_cg_observed_gone = subprocess.run(
+                [
+                    "/bin/bash", "-c",
+                    f"set -euo pipefail\nexport PATH='{shim_dir}':\"$PATH\"\n"
+                    f"{self.fn_drain}\n"
+                    f'(sleep 0.25; rm -f "{cg_procs}"; rmdir "{svc_cg}") &\n'
+                    f'wait_execd_drained "/system.slice/tendcf-execd.service" 5 "{cg_root}" "/opt/tendcf"\n'
+                    "wait\n",
+                ],
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+            self.assertEqual(r_cg_observed_gone.returncode, 0, r_cg_observed_gone.stderr)
 
     def test_wait_execd_drained_ps_fallback_scoping_zombies_and_errors(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2434,6 +2460,27 @@ class LinuxInstallTestDrainContract(unittest.TestCase):
             self.assertNotEqual(r_err.returncode, 0)
             self.assertIn("ps inspection failed", r_err.stderr)
 
+            # (b5) Failing awk filter under `if !` (errexit suppressed) must return inspection error, not drained.
+            awk_shim_dir = root / "awk_shims"
+            awk_shim_dir.mkdir()
+            shutil.copy2(fake_ps, awk_shim_dir / "ps")
+            fake_awk = awk_shim_dir / "awk"
+            fake_awk.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+            fake_awk.chmod(0o755)
+            r_awk_err = subprocess.run(
+                [
+                    "/bin/bash", "-c",
+                    f"set -euo pipefail\nexport PATH='{awk_shim_dir}':\"$PATH\"\n"
+                    "export FAKE_PS_MODE=clean\n"
+                    f"{self.fn_drain}\n"
+                    f'if ! wait_execd_drained "" 2 "{cg_root}" "/opt/tendcf"; then echo "DRAIN_FAILED"; fi\n',
+                ],
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+            self.assertEqual(r_awk_err.returncode, 0, r_awk_err.stderr)
+            self.assertIn("DRAIN_FAILED", r_awk_err.stdout)
+            self.assertIn("awk filter failed", r_awk_err.stderr)
+
     def test_run_execd_drift_check_hard_drain_gate_and_compound_failure_diagnostics(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2523,6 +2570,46 @@ class LinuxInstallTestDrainContract(unittest.TestCase):
             self.assertIn("agent lock trace sample", r_compound.stdout)
             self.assertIn("FINAL_FAIL=1", r_compound.stdout)
             self.assertTrue(once_log.exists())
+
+            # (c3) Non-zero cf-execd --once exit (124 timeout) must set fail=1 even if canary is active afterward.
+            active_marker = root / "canary_active"
+            fake_sctl.write_text(
+                "#!/bin/sh\n"
+                f'echo "$*" >> "{sctl_log}"\n'
+                'case "$1" in\n'
+                f'  stop) rm -f "{active_marker}"; exit 0 ;;\n'
+                f'  is-active) [ -f "{active_marker}" ] && exit 0 || exit 3 ;;\n'
+                "  *) exit 0 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_sctl.chmod(0o755)
+            fake_execd.write_text(
+                "#!/bin/sh\n"
+                f'touch "{active_marker}"\n'
+                'echo "cf-execd restored canary then timed out"\n'
+                "exit 124\n",
+                encoding="utf-8",
+            )
+            fake_execd.chmod(0o755)
+            r_rc124 = subprocess.run(
+                [
+                    "/bin/bash", "-c",
+                    f"set -euo pipefail\nexport PATH='{shim_dir}':\"$PATH\"\n"
+                    "fail=0; execd_once_out=''\n"
+                    f"{self.fn_drain}\n{self.fn_drift}\n"
+                    f'run_execd_drift_check "/system.slice/tendcf-execd.service" "tendcf.canary.service" "{wd}" 2 "{cg_root}" "{prefix}"\n'
+                    'echo "FINAL_FAIL=$fail"\n',
+                ],
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+            self.assertEqual(r_rc124.returncode, 0, r_rc124.stderr)
+            self.assertIn("ok   canary stopped for the drift test", r_rc124.stdout)
+            self.assertIn("FAIL cf-execd --once exited 124", r_rc124.stdout)
+            self.assertIn("ok   cf-execd's own run restored the canary", r_rc124.stdout)
+            self.assertIn("--- cf-execd --once exit status: 124 ---", r_rc124.stdout)
+            self.assertIn("cf-execd restored canary then timed out", r_rc124.stdout)
+            self.assertIn("FINAL_FAIL=1", r_rc124.stdout)
 
 
 if __name__ == "__main__":

@@ -83,7 +83,7 @@ wait_execd_drained() {  # wait_execd_drained CGROUP_PATH [TIMEOUT_SECS] [CGROUP_
         return 2
     fi
     local deadline=$((SECONDS + timeout_s))
-    local mode="cgroup" cg_procs="" fallback_reason=""
+    local mode="cgroup" cg_procs="" fallback_reason="" cg_observed=0
     if [ -z "$cg" ] || [ "$cg" = "/" ]; then
         mode="ps"
         fallback_reason="unit cgroup path unavailable ('${cg:-empty}')"
@@ -100,16 +100,20 @@ wait_execd_drained() {  # wait_execd_drained CGROUP_PATH [TIMEOUT_SECS] [CGROUP_
         local cg_pids="" ps_out="" ps_matches=""
         if [ "$mode" = "cgroup" ]; then
             if [ ! -e "$cg_procs" ]; then
-                return 0
-            fi
-            if [ ! -r "$cg_procs" ]; then
+                if [ "$cg_observed" -eq 1 ]; then
+                    return 0
+                fi
+                echo "INFO: wait_execd_drained: '$cg_procs' not present (unit cgroup unobserved); falling back to scoped process scan (${install_prefix}/)" >&2
+                mode="ps"
+            elif [ ! -r "$cg_procs" ]; then
                 echo "WARN: wait_execd_drained: '$cg_procs' is unreadable; falling back to scoped process scan (${install_prefix}/)" >&2
                 mode="ps"
             elif cg_pids="$(cat "$cg_procs" 2>/dev/null)"; then
+                cg_observed=1
                 if [ -z "${cg_pids//[[:space:]]/}" ]; then
                     return 0
                 fi
-            elif [ ! -e "$cg_procs" ]; then
+            elif [ ! -e "$cg_procs" ] && [ "$cg_observed" -eq 1 ]; then
                 return 0
             else
                 echo "WARN: wait_execd_drained: failed reading '$cg_procs'; falling back to scoped process scan (${install_prefix}/)" >&2
@@ -121,7 +125,7 @@ wait_execd_drained() {  # wait_execd_drained CGROUP_PATH [TIMEOUT_SECS] [CGROUP_
                 echo "WARN: wait_execd_drained: ps inspection failed while draining tendcf-execd.service" >&2
                 return 1
             fi
-            ps_matches="$(printf '%s\n' "$ps_out" | awk -v pfx="${install_prefix}/" '
+            if ! ps_matches="$(printf '%s\n' "$ps_out" | awk -v pfx="${install_prefix}/" '
                 NF >= 4 {
                     stat = $2
                     comm = $3
@@ -131,7 +135,10 @@ wait_execd_drained() {  # wait_execd_drained CGROUP_PATH [TIMEOUT_SECS] [CGROUP_
                     sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]*/, "", line)
                     if (index(line, pfx) == 1) print $0
                 }
-            ')"
+            ')"; then
+                echo "WARN: wait_execd_drained: awk filter failed while draining tendcf-execd.service" >&2
+                return 1
+            fi
             if [ -z "${ps_matches//[[:space:]]/}" ]; then
                 return 0
             fi
@@ -169,6 +176,12 @@ run_execd_drift_check() {  # run_execd_drift_check EXECD_CG UNIT WORKDIR [TIMEOU
     execd_once_out="$(mktemp /tmp/tendcf-execd-once.XXXXXX)" || return 1
     local execd_once_rc=0 restored_ok=0
     timeout 300 env LD_LIBRARY_PATH="${install_prefix}/lib" "${install_prefix}/bin/cf-execd" --once -v >"$execd_once_out" 2>&1 || execd_once_rc=$?
+    if [ "$execd_once_rc" -eq 0 ]; then
+        echo "ok   cf-execd --once exited 0"
+    else
+        echo "FAIL cf-execd --once exited $execd_once_rc"
+        fail=1
+    fi
     if systemctl is-active --quiet "$drift_unit"; then
         echo "ok   cf-execd's own run restored the canary"
         restored_ok=1
