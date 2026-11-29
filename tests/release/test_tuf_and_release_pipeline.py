@@ -470,6 +470,7 @@ class ReleasePipelineTests(unittest.TestCase):
         self,
         tree: str,
         *,
+        entry_relpath: str | None = None,
         seed_byte: int = 0x42,
         static_scan_status: str = "pass",
         ai_status: str = "accept",
@@ -481,6 +482,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 "schema_version": 1,
                 "attestation_kind": "job-b-prime-ai-review",
                 "tree": tree,
+                "entry_relpath": entry_relpath,
                 "frontend": "nix",
                 "static_scan_status": static_scan_status,
                 "ai_status": ai_status,
@@ -1961,13 +1963,24 @@ class ReleasePipelineTests(unittest.TestCase):
             lock_h3_p = d / "lock-h3.json"
             lock_h3_p.write_bytes(_TUF.jcs_bytes(lock_m1))
             rv_out = d / "recipe-verdicts.json"
-            produced = _RP.run_live_foreign_recipe_review_plugin_free(
+            raw_h3_out = d / "raw-reviews-h3.json"
+            _RP.run_keyless_foreign_recipe_reviewers_plugin_free(
                 site_lock_path=lock_h3_p,
                 pin_repos={"tendcf": tendcf_repo, "acme": acme_repo},
                 job_b_prime_run_id="gha-bp-777-1",
-                attestation_signer=self.att_s,
-                output_path=rv_out,
+                output_path=raw_h3_out,
                 ai_review_cmd=f"{sys.executable} -I -S {reviewer_py}",
+                gate_tools_tendcf_rev=rev1,
+                now=NOW,
+            )
+            produced = _RP.sign_foreign_recipe_verdicts_plugin_free(
+                site_lock_path=lock_h3_p,
+                pin_repos={"tendcf": tendcf_repo, "acme": acme_repo},
+                raw_reviews_path=raw_h3_out,
+                job_b_prime_run_id="gha-bp-777-1",
+                output_path=rv_out,
+                attestation_signer=self.att_s,
+                expected_gate_tools_tendcf_rev=rev1,
                 now=NOW,
             )
             self.assertEqual(len(produced), 1)
@@ -2781,6 +2794,233 @@ class ReleasePipelineTests(unittest.TestCase):
             mat_rep = d / "mat-rep"
             _RP.materialize_git_tree_exact(rep_repo, real_rev, mat_rep)
             self.assertEqual((mat_rep / "file.txt").read_text(encoding="utf-8"), "REAL-CONTENT\n")
+
+    def test_r8_h1_to_h6_m1_to_m5_regressions(self) -> None:
+        """Direct regression suite for ALL Round 7 findings: H1-H6, M1-M5."""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            tendcf_repo = d / "tendcf-r8"
+            commits = _create_test_tendcf_repo(tendcf_repo)
+            rev1, tree1 = commits["c1"]
+
+            # H3 + H4 + H6 + M4 + M5: gate_tools_tendcf_rev binding, combined CLI removed, entry_relpath preserved
+            # in signed AI attestation, 64 KiB/1 MiB producer budget, and per-response completion timestamps!
+            self.assertFalse(hasattr(_RP, "run_live_foreign_recipe_review_plugin_free"))
+            res_removed = subprocess.run(
+                [sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "review-foreign-recipes"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(res_removed.returncode, 0)
+
+            acme_r8 = d / "acme-r8"
+            acme_r8.mkdir()
+            _git(acme_r8, "init", "-b", "main")
+            _git(acme_r8, "remote", "add", "origin", ACME_URL)
+            (acme_r8 / "custom.expr").write_text("{ ok = 1; }\n", encoding="utf-8")
+            _git(acme_r8, "add", ".")
+            _git(acme_r8, "commit", "-m", "custom expr")
+            a_rev = _git(acme_r8, "rev-parse", "HEAD")
+            a_tree = _git(acme_r8, "rev-parse", "HEAD^{tree}")
+            lock_r8 = self._lock_doc(
+                rev1, tree1,
+                extra_inputs={"acme": {"type": "git", "url": ACME_URL, "ref": "main", "rev": a_rev, "tree": a_tree}},
+            )
+            lock_r8_p = d / "lock-r8.json"
+            lock_r8_p.write_bytes(_TUF.jcs_bytes(lock_r8))
+            rev_ok = d / "rev-ok.py"
+            rev_ok.write_text(
+                "import argparse, json\n"
+                "p = argparse.ArgumentParser()\n"
+                "for a in ('--input-name','--repo','--tree','--static-scan-status','--run-id','--output'):\n"
+                "    p.add_argument(a, required=True)\n"
+                "p.add_argument('--entry-relpath', default=None)\n"
+                "args = p.parse_args()\n"
+                "with open(args.output, 'w', encoding='utf-8') as fh:\n"
+                "    json.dump({'frontend': 'nix', 'ai_status': 'accept', 'reviewer': 'live', 'summary': 'ok'}, fh)\n",
+                encoding="utf-8",
+            )
+            raw_r8 = d / "raw-r8.json"
+            _RP.run_keyless_foreign_recipe_reviewers_plugin_free(
+                site_lock_path=lock_r8_p,
+                pin_repos={"tendcf": tendcf_repo, "acme": acme_r8},
+                job_b_prime_run_id="gha-bp-r8-1",
+                output_path=raw_r8,
+                ai_review_cmd=f"{sys.executable} -I -S {rev_ok}",
+                recipe_entrypoints={"acme": "custom.expr"},
+                gate_tools_tendcf_rev=rev1,
+                now=NOW,
+            )
+            # H3: Signer REFUSES mismatched gate_tools_tendcf_rev!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "gate_tools_tendcf_rev"):
+                _RP.sign_foreign_recipe_verdicts_plugin_free(
+                    site_lock_path=lock_r8_p,
+                    pin_repos={"tendcf": tendcf_repo, "acme": acme_r8},
+                    raw_reviews_path=raw_r8,
+                    job_b_prime_run_id="gha-bp-r8-1",
+                    output_path=d / "signed-bad-gt.json",
+                    attestation_signer=self.att_s,
+                    recipe_entrypoints={"acme": "custom.expr"},
+                    expected_gate_tools_tendcf_rev="f" * 40,
+                    now=NOW,
+                )
+            # Matching gate_tools_tendcf_rev signs AND preserves entry_relpath in the signed attestation (H6)!
+            signed_r8_p = d / "signed-r8.json"
+            signed_r8 = _RP.sign_foreign_recipe_verdicts_plugin_free(
+                site_lock_path=lock_r8_p,
+                pin_repos={"tendcf": tendcf_repo, "acme": acme_r8},
+                raw_reviews_path=raw_r8,
+                job_b_prime_run_id="gha-bp-r8-1",
+                output_path=signed_r8_p,
+                attestation_signer=self.att_s,
+                recipe_entrypoints={"acme": "custom.expr"},
+                expected_gate_tools_tendcf_rev=rev1,
+                now=NOW,
+            )
+            self.assertEqual(signed_r8[0]["entry_relpath"], "custom.expr")
+            # H6: A signed AI attestation bound to entry_relpath=None is REFUSED for custom.expr!
+            wrong_ep_att = self._signed_ai_verdict(a_tree, entry_relpath=None, run_id="gha-bp-r8-1", now=NOW)
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "binds entry_relpath"):
+                _RP.verify_recipe_verdicts_plugin_free(
+                    lock_r8,
+                    base_trust_root=self.base_tr_doc,
+                    pin_repos={"tendcf": tendcf_repo, "acme": acme_r8},
+                    recipe_verdicts_raw=[wrong_ep_att],
+                    expected_ai_review_run_id="gha-bp-r8-1",
+                    recipe_entrypoints={"acme": "custom.expr"},
+                    now=NOW,
+                )
+            # M4: Oversized >64 KiB single reviewer response REFUSED on producer!
+            rev_huge = d / "rev-huge.py"
+            rev_huge.write_text(
+                "import argparse, json\n"
+                "p = argparse.ArgumentParser()\n"
+                "for a in ('--input-name','--repo','--tree','--static-scan-status','--run-id','--output'):\n"
+                "    p.add_argument(a, required=True)\n"
+                "p.add_argument('--entry-relpath', default=None)\n"
+                "args = p.parse_args()\n"
+                "with open(args.output, 'w', encoding='utf-8') as fh:\n"
+                "    json.dump({'frontend': 'nix', 'ai_status': 'accept', 'reviewer': 'live', 'summary': 'A' * 70000}, fh)\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "invalid keyless AI reviewer JSON output"):
+                _RP.run_keyless_foreign_recipe_reviewers_plugin_free(
+                    site_lock_path=lock_r8_p,
+                    pin_repos={"tendcf": tendcf_repo, "acme": acme_r8},
+                    job_b_prime_run_id="gha-bp-r8-1",
+                    output_path=d / "raw-huge.json",
+                    ai_review_cmd=f"{sys.executable} -I -S {rev_huge}",
+                    recipe_entrypoints={"acme": "custom.expr"},
+                    now=NOW,
+                )
+            # M5: Default signer freshness window is 3600s (tolerates 45-min batch/queue, rejects 70-min stale)!
+            signed_45m = _RP.sign_foreign_recipe_verdicts_plugin_free(
+                site_lock_path=lock_r8_p,
+                pin_repos={"tendcf": tendcf_repo, "acme": acme_r8},
+                raw_reviews_path=raw_r8,
+                job_b_prime_run_id="gha-bp-r8-1",
+                output_path=d / "signed-45m.json",
+                attestation_signer=self.att_s,
+                recipe_entrypoints={"acme": "custom.expr"},
+                expected_gate_tools_tendcf_rev=rev1,
+                now=NOW + datetime.timedelta(minutes=45),
+            )
+            self.assertEqual(len(signed_45m), 1)
+
+            # H5: Direct root `fleet.yml` ref in privileged workflow AND non-.github helper opening
+            # `device-trust/signer-cfg.json` (and dynamic `device-trust` dir ref) ALL detected;
+            # untrusted `.github/workflows/tendcf-job-a.yml` referencing `fleet.yml` does NOT false-hold!
+            sa, sb = d / "h5-a", d / "h5-b"
+            for root in (sa, sb):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / "scripts").mkdir()
+                (root / "device-trust").mkdir()
+                (root / ".github" / "workflows" / "tendcf-job-a.yml").write_text("run: tendcf --fleet fleet.yml\n", encoding="utf-8")
+                (root / "fleet.yml").write_text("hosts: []\n", encoding="utf-8")
+                (root / "device-trust" / "mac.json").write_text("{}\n", encoding="utf-8")
+            # Untrusted Job A ref to fleet.yml -> ordinary fleet.yml edit does NOT trigger privileged hold:
+            (sb / "fleet.yml").write_text("hosts: [mac]\n", encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            # Privileged workflow referencing `fleet.yml` -> fleet.yml edit IS caught (H5)!
+            for root in (sa, sb):
+                (root / ".github" / "workflows" / "tendcf-release.yml").write_text("run: cat fleet.yml\n", encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            for root in (sa, sb):
+                (root / ".github" / "workflows" / "tendcf-release.yml").unlink()
+                (root / "fleet.yml").write_text("hosts: []\n", encoding="utf-8")
+            # Unchanged non-.github helper opening `device-trust/signer-cfg.json` -> editing ONLY that JSON IS caught (H5)!
+            for root in (sa, sb):
+                (root / "scripts" / "signer.py").write_text('cfg = open("device-trust/signer-cfg.json").read()\n', encoding="utf-8")
+                (root / "device-trust" / "signer-cfg.json").write_text('{"v":1}\n', encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            (sb / "device-trust" / "signer-cfg.json").write_text('{"v":2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+
+            # H1 + M1 + M2 + M3: Bounded `fetch_git_mirror_bounded` with exact 4 MiB inclusive filter (`4194305`),
+            # refusal of credential-embedded URLs, disk-cap enforcement, and multi-branch trust-root resolution!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "must not embed credentials"):
+                _RP.fetch_git_mirror_bounded(
+                    url="https://x-access-token:secret@github.com/example/site.git",
+                    output_dir=d / "bad-cred.git",
+                    refs=["master"],
+                )
+            src_4m = d / "src-4m"
+            src_4m.mkdir()
+            _git(src_4m, "init", "-b", "main")
+            _git(src_4m, "config", "uploadpack.allowFilter", "true")
+            exact_4m = b"x" * (4 * 1024 * 1024)  # EXACTLY 4,194,304 bytes (largest valid foreign blob, M2!)
+            (src_4m / "exact4m.dat").write_bytes(exact_4m)
+            _git(src_4m, "add", ".")
+            _git(src_4m, "commit", "-m", "exact 4 MiB")
+            rev_4m = _git(src_4m, "rev-parse", "HEAD")
+            tree_4m = _git(src_4m, "rev-parse", "HEAD^{tree}")
+            m_4m = d / "mirror-4m.git"
+            _RP.fetch_git_mirror_bounded(
+                url=f"file://{src_4m}",
+                output_dir=m_4m,
+                rev=rev_4m,
+                blob_filter_limit=_RP.GIT_FOREIGN_BLOB_FILTER_LIMIT,
+                max_bytes=64 * 1024 * 1024,
+                allow_file_url=True,
+            )
+            # Exact 4 MiB blob IS present offline with --no-lazy-fetch and materializes cleanly (M2)!
+            mat_4m = d / "mat-4m"
+            self.assertEqual(
+                _RP.materialize_git_tree_exact(
+                    m_4m, rev_4m, mat_4m, expected_tree=tree_4m,
+                    max_entries=_RP.MAX_FOREIGN_TREE_ENTRIES,
+                    max_file_bytes=_RP.MAX_FOREIGN_TREE_FILE_BYTES,
+                    max_total_bytes=_RP.MAX_FOREIGN_TREE_TOTAL_BYTES,
+                ),
+                tree_4m,
+            )
+            self.assertEqual((mat_4m / "exact4m.dat").stat().st_size, 4 * 1024 * 1024)
+            # M1: Disk ceiling refuses when exceeded (and deletes output_dir)!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "byte cap"):
+                _RP.fetch_git_mirror_bounded(
+                    url=f"file://{src_4m}",
+                    output_dir=d / "mirror-tiny-cap.git",
+                    rev=rev_4m,
+                    max_bytes=2048,
+                    allow_file_url=True,
+                )
+            self.assertFalse((d / "mirror-tiny-cap.git").exists())
+
+            # M3: Published pin on a separate allowed trust-root branch (`release-v1`) is fetched when all trust-root branches are passed!
+            _git(tendcf_repo, "config", "uploadpack.allowFilter", "true")
+            _git(tendcf_repo, "branch", "release-v1", rev1)
+            m_mb = d / "mirror-multibranch.git"
+            _RP.fetch_git_mirror_bounded(
+                url=f"file://{tendcf_repo}",
+                output_dir=m_mb,
+                refs=["master", "release-v1"],
+                branch_only=True,
+                blob_filter_limit=_RP.GIT_TENDCF_BLOB_FILTER_LIMIT,
+                max_bytes=256 * 1024 * 1024,
+                allow_file_url=True,
+            )
+            r_br = _RP._run_git(m_mb, ["rev-parse", "--verify", "refs/heads/release-v1"], label="check release-v1")
+            self.assertEqual(r_br.returncode, 0)
+            self.assertEqual(r_br.stdout.strip(), rev1)
 
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")

@@ -13,10 +13,11 @@
 #     capped by ceremony expiry), and dispatches `tendcf-job-a.yml --ref master`
 #     ONLY on preflight pass; `job-b-prime-verify` binds single-use consumption via
 #     `verify-preflight-auth` and re-verifies PR liveness + dispatch actor (H1, H2).
-#   - Protected `job-b-prime-verify` runs `review-foreign-recipes` (shared live
-#     D-b Nix static scanner + configured `vars.TENDCF_AI_REVIEW_CMD`) stamped with
-#     `JOB_BP_RUN_ID` BEFORE `job-b-prime`, and persists `recipe-verdicts.json` in
-#     the immutable per-run approval directory alongside `preview.json` (H3, H4).
+#   - Separate disposable zero-secret `job-b-prime-review-foreign` resolves the
+#     exact same TUF/bootstrap-authenticated `gate-tools`, scrubs all private site
+#     data/tokens before invoking `run-foreign-reviewers`, and transfers ONLY a
+#     bounded <=1 MiB `raw-recipe-reviews.json` artifact to the fresh signing VM
+#     `job-b-prime-verify` (`sign-recipe-verdicts` -> `job-b-prime`, H2, H3, H4, M4).
 #   - Mandatory external pre-signer admission guard (H5): configure a GitHub
 #     Custom Deployment Protection Rule (or external protected verifier running
 #     OUTSIDE the merged workflow) on the `tendcf-release-signer` environment that
@@ -152,8 +153,11 @@ jobs:
             echo "REFUSED: bootstrap-verifier tree mismatch" >&2
             exit 1
           fi
-          git clone --bare "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" site-mirror.git
-          git -C site-mirror.git fetch origin "$HEAD_COMMIT"
+          auth_b64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git init --bare site-mirror.git
+          git -C site-mirror.git remote add origin "https://github.com/${GH_REPO}.git"
+          git -C site-mirror.git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+            fetch --no-tags origin refs/heads/master:refs/heads/master "$HEAD_COMMIT"
           head_tree=$(python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
             --repo site-mirror.git --commit "$HEAD_COMMIT" --output-dir head --json | \
             python3 -I -S -c 'import json, sys; print(json.load(sys.stdin)["tree"])')
@@ -171,53 +175,33 @@ jobs:
           import json, os, re, subprocess, sys
           lock = json.load(open("head/site.lock", encoding="utf-8"))
           base_lock = json.load(open("base/site.lock", encoding="utf-8")) if os.path.isfile("base/site.lock") else {"inputs": {}}
+          base_tr = json.load(open("base/site-trust-root.json", encoding="utf-8"))
           for name, entry in sorted(lock["inputs"].items()):
               if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
                   sys.exit(f"REFUSED: unsafe input name {name!r}")
-              url = entry["url"]
-              ref = entry["ref"]
-              if not isinstance(url, str) or not url.startswith("https://"):
-                  sys.exit(f"REFUSED: non-HTTPS input url for {name!r}")
-              if not isinstance(ref, str) or not ref or ref.startswith("-") or ".." in ref:
-                  sys.exit(f"REFUSED: unsafe ref for {name!r}")
               dst = os.path.join("pin-repos", f"{name}.git")
-              blob_limit = "16777216" if name == "tendcf" else "4194304"
-              max_mirror_bytes = (256 if name == "tendcf" else 64) * 1024 * 1024
-              subprocess.run(["git", "init", "--bare", dst], check=True)
-              subprocess.run(["git", "-C", dst, "remote", "add", "origin", url], check=True)
-              refs_to_fetch = [ref]
+              refs = [entry["ref"]]
               prev_ref = (base_lock.get("inputs", {}).get(name) or {}).get("ref")
-              if isinstance(prev_ref, str) and prev_ref and prev_ref not in refs_to_fetch and not prev_ref.startswith("-") and ".." not in prev_ref:
-                  refs_to_fetch.append(prev_ref)
-              for rf in refs_to_fetch:
-                  if rf.startswith(("refs/heads/", "refs/tags/")):
-                      candidates = [f"+{rf}:{rf}"]
-                  elif name == "tendcf":
-                      candidates = [f"+refs/heads/{rf}:refs/heads/{rf}"]
-                  else:
-                      candidates = [f"+refs/heads/{rf}:refs/heads/{rf}", f"+refs/tags/{rf}:refs/tags/{rf}"]
-                  ok = False
-                  for spec in candidates:
-                      r = subprocess.run(
-                          [
-                              "git", "-C", dst, "-c", "fetch.fsckObjects=true",
-                              "fetch", "--no-tags", f"--filter=blob:limit={blob_limit}",
-                              "origin", spec,
-                          ],
-                          check=False,
-                      )
-                      if r.returncode == 0:
-                          ok = True
-                          break
-                  if not ok:
-                      sys.exit(f"REFUSED: bounded git fetch failed for {name!r} ref {rf!r} (M3)")
-              total_sz = sum(
-                  os.lstat(os.path.join(dp, fn)).st_size
-                  for dp, _, fns in os.walk(dst)
-                  for fn in fns
-              )
-              if total_sz > max_mirror_bytes:
-                  sys.exit(f"REFUSED: mirror {name!r} exceeded {max_mirror_bytes} byte cap (M3)")
+              if isinstance(prev_ref, str) and prev_ref and prev_ref not in refs:
+                  refs.append(prev_ref)
+              # M3: For tendcf, also fetch EVERY allowed branch in protected base/site-trust-root.json!
+              if name == "tendcf":
+                  for br in base_tr.get("tendcf", {}).get("branches", ()):
+                      if isinstance(br, str) and br and br not in refs:
+                          refs.append(br)
+              cmd = [
+                  sys.executable, "-I", "-S", "bootstrap-verifier/tools/release_pipeline.py", "fetch-mirror",
+                  "--url", entry["url"], "--output-dir", dst,
+                  "--blob-limit", "16777217" if name == "tendcf" else "4194305",
+                  "--max-bytes", str((256 if name == "tendcf" else 64) * 1024 * 1024),
+                  "--timeout-seconds", "120",
+                  "--json",
+              ]
+              if name == "tendcf":
+                  cmd.append("--branch-only")
+              for rf in refs:
+                  cmd.extend(["--ref", rf])
+              subprocess.run(cmd, check=True)
           '
 
           set -- python3 -I -S bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools \
@@ -249,7 +233,8 @@ jobs:
 
           # M2: Recover authenticated prior published release inputs directly from Git tree blobs!
           if [ "$prev_ver" -gt 0 ]; then
-            git -C site-mirror.git fetch origin "$prev_site_commit"
+            git -C site-mirror.git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+              fetch --no-tags origin "$prev_site_commit"
             python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
               --repo site-mirror.git --commit "$prev_site_commit" --expected-tree "$prev_site_tree" \
               --output-dir prev-published --json
@@ -459,8 +444,11 @@ jobs:
           gh api "repos/${GH_REPO}/actions/runs/${pf_num}/attempts/${pf_att}" > preflight-api/pf_run.json
           gh api "repos/${GH_REPO}/pulls/${pr_num}" > preflight-api/pr.json
           gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}" > preflight-api/ja_run.json
-          git clone --bare "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" site-mirror.git
-          git -C site-mirror.git fetch origin refs/heads/master:refs/remotes/origin/master "$base_commit" "$head_commit"
+          auth_b64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git init --bare site-mirror.git
+          git -C site-mirror.git remote add origin "https://github.com/${GH_REPO}.git"
+          git -C site-mirror.git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+            fetch --no-tags origin refs/heads/master:refs/remotes/origin/master "$base_commit" "$head_commit"
           git -C site-mirror.git merge-base --is-ancestor "$base_commit" refs/remotes/origin/master
           verifier_info=$(BASE_COMMIT="$base_commit" python3 -I -S -c '
           import json, os, re, subprocess, sys
@@ -492,16 +480,16 @@ jobs:
           path: bootstrap-verifier
           persist-credentials: false
 
-      - name: Verify preflight auth, materialize head, fetch bounded mirrors and run keyless reviewers (ZERO secrets, H3, H4, M3)
+      - name: Authenticate preflight + gate-tools, prepare isolated foreign-only inputs, and scrub ALL private site data & tokens (H2, H3, M1-M3)
+        id: prep
         env:
           PF_RUN_ID: ${{ steps.meta.outputs.preflight_run_id }}
           JOB_A_RUN_ID: ${{ steps.meta.outputs.job_a_run_id }}
           VERIFIER_TREE: ${{ steps.meta.outputs.verifier_tree }}
+          SITE_REPO: ${{ steps.meta.outputs.site_repo }}
           HEAD_COMMIT: ${{ steps.meta.outputs.head_commit }}
           BASE_COMMIT: ${{ steps.meta.outputs.base_commit }}
           EXPECTED_TREE: ${{ steps.meta.outputs.expected_tree }}
-          AI_REVIEW_CMD: ${{ vars.TENDCF_AI_REVIEW_CMD }}
-          JOB_BP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -eu
           actual_vtree=$(git -C bootstrap-verifier rev-parse 'HEAD^{tree}')
@@ -541,37 +529,110 @@ jobs:
             --repo site-mirror.git --commit "$BASE_COMMIT" --output-dir base --json
           python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
             --repo site-mirror.git --commit "$HEAD_COMMIT" --expected-tree "$EXPECTED_TREE" --output-dir head --json
-          mkdir -p pin-repos raw-reviews
+          mkdir -p reviewer-work/pin-repos raw-reviews
           python3 -I -S -c '
-          import json, os, re, subprocess, sys
+          import json, os, re, shutil, subprocess, sys
           lock = json.load(open("head/site.lock", encoding="utf-8"))
+          base_lock = json.load(open("base/site.lock", encoding="utf-8")) if os.path.isfile("base/site.lock") else {"inputs": {}}
+          base_tr = json.load(open("base/site-trust-root.json", encoding="utf-8"))
+          # Fetch tendcf mirror (with all protected trust-root branches) solely to authenticate gate-tools via resolve-gate-tools (H3, M3)!
+          t_entry = lock["inputs"]["tendcf"]
+          t_refs = [t_entry["ref"]]
+          prev_t_ref = (base_lock.get("inputs", {}).get("tendcf") or {}).get("ref")
+          if isinstance(prev_t_ref, str) and prev_t_ref and prev_t_ref not in t_refs:
+              t_refs.append(prev_t_ref)
+          for br in base_tr.get("tendcf", {}).get("branches", ()):
+              if isinstance(br, str) and br and br not in t_refs:
+                  t_refs.append(br)
+          t_cmd = [
+              sys.executable, "-I", "-S", "bootstrap-verifier/tools/release_pipeline.py", "fetch-mirror",
+              "--url", t_entry["url"], "--output-dir", "tendcf-auth.git", "--branch-only",
+              "--blob-limit", "16777217", "--max-bytes", str(256 * 1024 * 1024), "--timeout-seconds", "120", "--json",
+          ]
+          for rf in t_refs:
+              t_cmd.extend(["--ref", rf])
+          subprocess.run(t_cmd, check=True)
+          # Fetch ONLY public/foreign input mirrors bounded by 4 MiB+1 and 64 MiB into isolated reviewer-work/ (H2, M1, M2)!
           for name, entry in sorted(lock["inputs"].items()):
               if name == "tendcf":
                   continue
               if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
                   sys.exit(f"REFUSED: unsafe input name {name!r}")
-              url, rev = entry["url"], entry["rev"]
-              if not isinstance(url, str) or not url.startswith("https://"):
-                  sys.exit(f"REFUSED: non-HTTPS url for {name!r}")
-              dst = os.path.join("pin-repos", f"{name}.git")
-              subprocess.run(["git", "init", "--bare", dst], check=True)
-              subprocess.run(["git", "-C", dst, "remote", "add", "origin", url], check=True)
+              dst = os.path.join("reviewer-work", "pin-repos", f"{name}.git")
               subprocess.run(
                   [
-                      "git", "-C", dst, "-c", "fetch.fsckObjects=true",
-                      "fetch", "--depth=1", "--no-tags", "--filter=blob:limit=4194304",
-                      "origin", rev,
+                      sys.executable, "-I", "-S", "bootstrap-verifier/tools/release_pipeline.py", "fetch-mirror",
+                      "--url", entry["url"], "--output-dir", dst, "--rev", entry["rev"],
+                      "--blob-limit", "4194305", "--max-bytes", "67108864", "--timeout-seconds", "120", "--json",
                   ],
                   check=True,
               )
-              total_sz = sum(os.lstat(os.path.join(dp, fn)).st_size for dp, _, fns in os.walk(dst) for fn in fns)
-              if total_sz > 64 * 1024 * 1024:
-                  sys.exit(f"REFUSED: foreign mirror {name!r} exceeded 64 MiB cap (M3)")
+          shutil.copy2("head/site.lock", "reviewer-work/site.lock")
+          if os.path.isfile("head/recipe-entrypoints.json"):
+              shutil.copy2("head/recipe-entrypoints.json", "reviewer-work/recipe-entrypoints.json")
+          '
+          # H3: Resolve & authenticate exact same gate-tools revision as the signer!
+          set -- python3 -I -S bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools \
+            --site-repo "$SITE_REPO" \
+            --head-commit "$HEAD_COMMIT" \
+            --base-trust-root base/site-trust-root.json \
+            --tuf-root base/tuf-root.json \
+            --pin-repo tendcf=tendcf-auth.git \
+            --json
+          if [ -f release-store/current/targets.json ]; then
+            set -- "$@" --previous-release-dir release-store/current --previous-hwm release-store/hwm.json
+          else
+            bs_run_id=$(tr -d '[:space:]' < release-store/bootstrap/bootstrap-run-id.txt)
+            set -- "$@" --first-release-bootstrap release-store/bootstrap/first-release-bootstrap.json \
+              --expected-bootstrap-run-id "$bs_run_id"
+          fi
+          resolved=$("$@")
+          meta=$(RESOLVED_JSON="$resolved" python3 -I -S -c '
+          import json, os, re, sys
+          d = json.loads(os.environ["RESOLVED_JSON"])
+          for k in ("gate_tools_tendcf_rev", "gate_tools_tendcf_tree"):
+              if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", d[k]):
+                  sys.exit(f"REFUSED: invalid {k}")
+          print(d["gate_tools_tendcf_rev"], d["gate_tools_tendcf_tree"])
+          ')
+          read -r gate_rev gate_tree <<< "$meta"
+          # H2: Purge ALL private site data, release-store, site-mirror, API payloads & bootstrap checkout BEFORE reviewer runs!
+          rm -rf site-mirror.git tendcf-auth.git release-store preflight-api job-a-out base head bootstrap-verifier
+          {
+            echo "gate_tools_rev=$gate_rev"
+            echo "gate_tools_tree=$gate_tree"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout authenticated gate-tools on scrubbed reviewer VM (no persisted credentials, H3)
+        uses: actions/checkout@v4
+        with:
+          repository: frdminc/tendcf
+          ref: ${{ steps.prep.outputs.gate_tools_rev }}
+          path: gate-tools
+          persist-credentials: false
+
+      - name: Run keyless foreign recipe reviewers with ZERO private site data and ZERO tokens (H2, H3, H4, M4, M5)
+        env:
+          AI_REVIEW_CMD: ${{ vars.TENDCF_AI_REVIEW_CMD }}
+          JOB_BP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
+          GATE_TOOLS_REV: ${{ steps.prep.outputs.gate_tools_rev }}
+          GATE_TOOLS_TREE: ${{ steps.prep.outputs.gate_tools_tree }}
+        run: |
+          set -eu
+          actual_gtree=$(git -C gate-tools rev-parse 'HEAD^{tree}')
+          if [ "$actual_gtree" != "$GATE_TOOLS_TREE" ]; then
+            echo "REFUSED: reviewer gate-tools checkout tree mismatch" >&2
+            exit 1
+          fi
+          python3 -I -S -c '
+          import json, os, subprocess, sys
+          lock = json.load(open("reviewer-work/site.lock", encoding="utf-8"))
           cmd = [
-              sys.executable, "-I", "-S", "bootstrap-verifier/tools/release_pipeline.py", "run-foreign-reviewers",
-              "--site-lock", "head/site.lock",
-              "--site-root", "head",
+              sys.executable, "-I", "-S", "gate-tools/tools/release_pipeline.py", "run-foreign-reviewers",
+              "--site-lock", "reviewer-work/site.lock",
+              "--site-root", "reviewer-work",
               "--job-b-prime-run-id", os.environ["JOB_BP_RUN_ID"],
+              "--gate-tools-tendcf-rev", os.environ["GATE_TOOLS_REV"],
               "--output", "raw-reviews/raw-recipe-reviews.json",
               "--json",
           ]
@@ -580,7 +641,7 @@ jobs:
               cmd.extend(["--ai-review-cmd", ai_cmd])
           for name in sorted(lock["inputs"].keys()):
               if name != "tendcf":
-                  cmd.extend(["--pin-repo", f"{name}=pin-repos/{name}.git"])
+                  cmd.extend(["--pin-repo", f"{name}=reviewer-work/pin-repos/{name}.git"])
           sys.exit(subprocess.call(cmd))
           '
 
@@ -651,8 +712,11 @@ jobs:
           printf '%s\n' "$pr_json" > preflight-api/pr.json
           printf '%s\n' "$ja_run_json" > preflight-api/ja_run.json
 
-          git clone --bare "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" site-mirror.git
-          git -C site-mirror.git fetch origin refs/heads/master:refs/remotes/origin/master "$base_commit" "$head_commit"
+          auth_b64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git init --bare site-mirror.git
+          git -C site-mirror.git remote add origin "https://github.com/${GH_REPO}.git"
+          git -C site-mirror.git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+            fetch --no-tags origin refs/heads/master:refs/remotes/origin/master "$base_commit" "$head_commit"
           git -C site-mirror.git merge-base --is-ancestor "$base_commit" refs/remotes/origin/master
 
           verifier_info=$(BASE_COMMIT="$base_commit" python3 -I -S -c '
@@ -726,9 +790,10 @@ jobs:
           sys.exit(subprocess.call(cmd))
           '
 
-      - name: Materialize exact base/head/prev-published blobs, clone ALL mirrors, authenticate gate-tools FIRST (C1, H4, H8, M2, M4)
+      - name: Materialize exact base/head/prev-published blobs, fetch bounded mirrors, authenticate gate-tools FIRST (C1, H4, H8, M1-M4)
         id: gate
         env:
+          GH_TOKEN: ${{ github.token }}
           SITE_REPO: ${{ steps.meta.outputs.site_repo }}
           BASE_COMMIT: ${{ steps.meta.outputs.base_commit }}
           HEAD_COMMIT: ${{ steps.meta.outputs.head_commit }}
@@ -751,53 +816,32 @@ jobs:
           import json, os, re, subprocess, sys
           lock = json.load(open("head/site.lock", encoding="utf-8"))
           base_lock = json.load(open("base/site.lock", encoding="utf-8")) if os.path.isfile("base/site.lock") else {"inputs": {}}
+          base_tr = json.load(open("base/site-trust-root.json", encoding="utf-8"))
           for name, entry in sorted(lock["inputs"].items()):
               if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
                   sys.exit(f"REFUSED: unsafe input name {name!r}")
-              url = entry["url"]
-              ref = entry["ref"]
-              if not isinstance(url, str) or not url.startswith("https://"):
-                  sys.exit(f"REFUSED: non-HTTPS input url for {name!r}")
-              if not isinstance(ref, str) or not ref or ref.startswith("-") or ".." in ref:
-                  sys.exit(f"REFUSED: unsafe ref for {name!r}")
               dst = os.path.join("pin-repos", f"{name}.git")
-              blob_limit = "16777216" if name == "tendcf" else "4194304"
-              max_mirror_bytes = (256 if name == "tendcf" else 64) * 1024 * 1024
-              subprocess.run(["git", "init", "--bare", dst], check=True)
-              subprocess.run(["git", "-C", dst, "remote", "add", "origin", url], check=True)
-              refs_to_fetch = [ref]
+              refs = [entry["ref"]]
               prev_ref = (base_lock.get("inputs", {}).get(name) or {}).get("ref")
-              if isinstance(prev_ref, str) and prev_ref and prev_ref not in refs_to_fetch and not prev_ref.startswith("-") and ".." not in prev_ref:
-                  refs_to_fetch.append(prev_ref)
-              for rf in refs_to_fetch:
-                  if rf.startswith(("refs/heads/", "refs/tags/")):
-                      candidates = [f"+{rf}:{rf}"]
-                  elif name == "tendcf":
-                      candidates = [f"+refs/heads/{rf}:refs/heads/{rf}"]
-                  else:
-                      candidates = [f"+refs/heads/{rf}:refs/heads/{rf}", f"+refs/tags/{rf}:refs/tags/{rf}"]
-                  ok = False
-                  for spec in candidates:
-                      r = subprocess.run(
-                          [
-                              "git", "-C", dst, "-c", "fetch.fsckObjects=true",
-                              "fetch", "--no-tags", f"--filter=blob:limit={blob_limit}",
-                              "origin", spec,
-                          ],
-                          check=False,
-                      )
-                      if r.returncode == 0:
-                          ok = True
-                          break
-                  if not ok:
-                      sys.exit(f"REFUSED: bounded git fetch failed for {name!r} ref {rf!r} (M3)")
-              total_sz = sum(
-                  os.lstat(os.path.join(dp, fn)).st_size
-                  for dp, _, fns in os.walk(dst)
-                  for fn in fns
-              )
-              if total_sz > max_mirror_bytes:
-                  sys.exit(f"REFUSED: mirror {name!r} exceeded {max_mirror_bytes} byte cap (M3)")
+              if isinstance(prev_ref, str) and prev_ref and prev_ref not in refs:
+                  refs.append(prev_ref)
+              if name == "tendcf":
+                  for br in base_tr.get("tendcf", {}).get("branches", ()):
+                      if isinstance(br, str) and br and br not in refs:
+                          refs.append(br)
+              cmd = [
+                  sys.executable, "-I", "-S", "bootstrap-verifier/tools/release_pipeline.py", "fetch-mirror",
+                  "--url", entry["url"], "--output-dir", dst,
+                  "--blob-limit", "16777217" if name == "tendcf" else "4194305",
+                  "--max-bytes", str((256 if name == "tendcf" else 64) * 1024 * 1024),
+                  "--timeout-seconds", "120",
+                  "--json",
+              ]
+              if name == "tendcf":
+                  cmd.append("--branch-only")
+              for rf in refs:
+                  cmd.extend(["--ref", rf])
+              subprocess.run(cmd, check=True)
           '
           bs_run_id=""
           set -- python3 -I -S bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools \
@@ -827,7 +871,9 @@ jobs:
           ')
           read -r prev_ver gate_rev gate_tree prev_site_commit prev_site_tree <<< "$meta"
           if [ "$prev_ver" -gt 0 ]; then
-            git -C site-mirror.git fetch origin "$prev_site_commit"
+            auth_b64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+            git -C site-mirror.git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+              fetch --no-tags origin "$prev_site_commit"
             python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
               --repo site-mirror.git --commit "$prev_site_commit" --expected-tree "$prev_site_tree" \
               --output-dir prev-published --json
@@ -901,18 +947,47 @@ jobs:
           sys.exit(subprocess.call(cmd))
           '
 
-      - name: Download bounded raw recipe reviews from separate disposable reviewer VM (H3, H4)
+      - name: Enforce <=1 MiB artifact budget BEFORE download (M4)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CUR_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -eu
+          gh api "repos/${GH_REPO}/actions/runs/${CUR_RUN_ID}/artifacts" \
+            --jq '[.artifacts[] | {name, size_in_bytes, expired}]' \
+            | python3 -I -S -c '
+          import json, sys
+          arts = [a for a in json.load(sys.stdin) if a.get("name") == "job-b-prime-raw-reviews" and not a.get("expired")]
+          if len(arts) != 1:
+              sys.exit(f"REFUSED: expected exactly 1 job-b-prime-raw-reviews artifact (got {len(arts)})")
+          sz = int(arts[0].get("size_in_bytes", -1))
+          if sz < 0 or sz > 1048576:
+              sys.exit(f"REFUSED: job-b-prime-raw-reviews artifact size {sz} exceeds 1 MiB budget (M4)")
+          '
+
+      - name: Download bounded raw recipe reviews from separate disposable reviewer VM (H3, H4, M4)
         uses: actions/download-artifact@v4
         with:
           name: job-b-prime-raw-reviews
           path: raw-reviews
 
-      - name: Sign verified foreign recipe verdicts on fresh signing VM (verifies run_id/entry/static/freshness before key load, H3, H4, M5, M6)
+      - name: Verify extracted raw-reviews shape and sign foreign recipe verdicts on fresh signing VM (H3, H4, H6, M4-M6)
         env:
           ATTESTATION_KEY_PEM: ${{ secrets.TENDCF_ATTESTATION_KEY_PEM }}
           JOB_BP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
+          GATE_TOOLS_REV: ${{ steps.gate.outputs.gate_tools_rev }}
         run: |
           set -eu
+          python3 -I -S -c '
+          import os, stat, sys
+          entries = os.listdir("raw-reviews")
+          if entries != ["raw-recipe-reviews.json"]:
+              sys.exit(f"REFUSED: unexpected extracted raw-reviews contents {entries!r} (M4)")
+          st = os.lstat("raw-reviews/raw-recipe-reviews.json")
+          if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 1048576:
+              sys.exit("REFUSED: extracted raw-recipe-reviews.json violates regular-file/1 MiB budget (M4)")
+          '
           mkdir -p job-b-prime-out
           key_file=$(mktemp /dev/shm/tendcf-rev-XXXXXX.pem)
           trap 'rm -f "$key_file"' EXIT
@@ -928,6 +1003,7 @@ jobs:
               "--site-root", "head",
               "--raw-reviews", "raw-reviews/raw-recipe-reviews.json",
               "--job-b-prime-run-id", os.environ["JOB_BP_RUN_ID"],
+              "--expected-gate-tools-tendcf-rev", os.environ["GATE_TOOLS_REV"],
               "--output", "job-b-prime-out/recipe-verdicts.json",
               "--json",
           ]
@@ -1155,53 +1231,32 @@ jobs:
           import json, os, re, subprocess, sys
           lock = json.load(open("merged/site.lock", encoding="utf-8"))
           base_lock = json.load(open("base/site.lock", encoding="utf-8")) if os.path.isfile("base/site.lock") else {"inputs": {}}
+          base_tr = json.load(open("base/site-trust-root.json", encoding="utf-8"))
           for name, entry in sorted(lock["inputs"].items()):
               if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
                   sys.exit(f"REFUSED: unsafe input name {name!r}")
-              url = entry["url"]
-              ref = entry["ref"]
-              if not isinstance(url, str) or not url.startswith("https://"):
-                  sys.exit(f"REFUSED: non-HTTPS input url for {name!r}")
-              if not isinstance(ref, str) or not ref or ref.startswith("-") or ".." in ref:
-                  sys.exit(f"REFUSED: unsafe ref for {name!r}")
               dst = os.path.join("pin-repos", f"{name}.git")
-              blob_limit = "16777216" if name == "tendcf" else "4194304"
-              max_mirror_bytes = (256 if name == "tendcf" else 64) * 1024 * 1024
-              subprocess.run(["git", "init", "--bare", dst], check=True)
-              subprocess.run(["git", "-C", dst, "remote", "add", "origin", url], check=True)
-              refs_to_fetch = [ref]
+              refs = [entry["ref"]]
               prev_ref = (base_lock.get("inputs", {}).get(name) or {}).get("ref")
-              if isinstance(prev_ref, str) and prev_ref and prev_ref not in refs_to_fetch and not prev_ref.startswith("-") and ".." not in prev_ref:
-                  refs_to_fetch.append(prev_ref)
-              for rf in refs_to_fetch:
-                  if rf.startswith(("refs/heads/", "refs/tags/")):
-                      candidates = [f"+{rf}:{rf}"]
-                  elif name == "tendcf":
-                      candidates = [f"+refs/heads/{rf}:refs/heads/{rf}"]
-                  else:
-                      candidates = [f"+refs/heads/{rf}:refs/heads/{rf}", f"+refs/tags/{rf}:refs/tags/{rf}"]
-                  ok = False
-                  for spec in candidates:
-                      r = subprocess.run(
-                          [
-                              "git", "-C", dst, "-c", "fetch.fsckObjects=true",
-                              "fetch", "--no-tags", f"--filter=blob:limit={blob_limit}",
-                              "origin", spec,
-                          ],
-                          check=False,
-                      )
-                      if r.returncode == 0:
-                          ok = True
-                          break
-                  if not ok:
-                      sys.exit(f"REFUSED: bounded git fetch failed for {name!r} ref {rf!r} (M3)")
-              total_sz = sum(
-                  os.lstat(os.path.join(dp, fn)).st_size
-                  for dp, _, fns in os.walk(dst)
-                  for fn in fns
-              )
-              if total_sz > max_mirror_bytes:
-                  sys.exit(f"REFUSED: mirror {name!r} exceeded {max_mirror_bytes} byte cap (M3)")
+              if isinstance(prev_ref, str) and prev_ref and prev_ref not in refs:
+                  refs.append(prev_ref)
+              if name == "tendcf":
+                  for br in base_tr.get("tendcf", {}).get("branches", ()):
+                      if isinstance(br, str) and br and br not in refs:
+                          refs.append(br)
+              cmd = [
+                  sys.executable, "-I", "-S", "bootstrap-verifier/tools/release_pipeline.py", "fetch-mirror",
+                  "--url", entry["url"], "--output-dir", dst,
+                  "--blob-limit", "16777217" if name == "tendcf" else "4194305",
+                  "--max-bytes", str((256 if name == "tendcf" else 64) * 1024 * 1024),
+                  "--timeout-seconds", "120",
+                  "--json",
+              ]
+              if name == "tendcf":
+                  cmd.append("--branch-only")
+              for rf in refs:
+                  cmd.extend(["--ref", rf])
+              subprocess.run(cmd, check=True)
           '
           bs_run_id=""
           set -- python3 -I -S bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools \
@@ -1525,8 +1580,12 @@ jobs:
           print(t["rev"], t["tree"])
           ')
           read -r rev tree <<< "$info"
-          git clone --bare "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" site-mirror.git
-          git -C site-mirror.git fetch origin "$DEPLOYMENT_SHA"
+          # H1: Keep canonical https:// origin URL and pass auth strictly via ephemeral extraheader!
+          auth_b64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git init --bare site-mirror.git
+          git -C site-mirror.git remote add origin "https://github.com/${GH_REPO}.git"
+          git -C site-mirror.git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+            fetch --no-tags origin refs/heads/master:refs/heads/master "$DEPLOYMENT_SHA"
           {
             echo "has_release=1"
             echo "verifier_rev=$rev"

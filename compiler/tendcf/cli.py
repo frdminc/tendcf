@@ -1119,13 +1119,27 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                 )
             entry_rel = resolved_file.relative_to(resolved_dir).as_posix()
 
-            # H7: Drive recipe entrypoint selection from the SAME committed `recipe-entrypoints.json` contract as release gates!
+            # H6/H7: Drive recipe entrypoint & locked-tree binding from the SAME committed `site.lock` + `recipe-entrypoints.json` contract as release gates!
             site_arg = getattr(args, "site", None)
             input_name_arg = getattr(args, "input_name", None)
+            ep_map: dict[str, str] = {}
+            foreign_lock_inputs: dict[str, dict] | None = None
+            if input_name_arg and not site_arg:
+                raise ImportVerdictError("--input-name requires --site containing site.lock")
             if site_arg:
                 site_dir_p = Path(site_arg).expanduser()
+                lock_file = site_dir_p / "site.lock"
+                if lock_file.exists() or lock_file.is_symlink():
+                    st_lk = os.lstat(lock_file)
+                    if stat.S_ISLNK(st_lk.st_mode) or not stat.S_ISREG(st_lk.st_mode):
+                        raise ImportVerdictError("site.lock must be a regular non-symlink file")
+                    lock_doc = json.loads(lock_file.read_bytes().decode("utf-8"))
+                    foreign_lock_inputs = {
+                        k: v for k, v in (lock_doc.get("inputs") or {}).items() if k != "tendcf" and isinstance(v, dict)
+                    }
+                elif input_name_arg or bool(args.strict_release):
+                    raise ImportVerdictError(f"site.lock required in --site ({site_dir_p}) for strict/named recipe binding")
                 ep_file = site_dir_p / "recipe-entrypoints.json"
-                ep_map: dict[str, str] = {}
                 if ep_file.exists() or ep_file.is_symlink():
                     st_ep = os.lstat(ep_file)
                     if stat.S_ISLNK(st_ep.st_mode) or not stat.S_ISREG(st_ep.st_mode):
@@ -1139,15 +1153,18 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                         if ev.startswith("/") or "\\" in ev or "\x00" in ev or any(p in ("", ".", "..") for p in ev.split("/")):
                             raise ImportVerdictError(f"unsafe entrypoint path in recipe-entrypoints.json: {ev!r}")
                         ep_map[ek] = ev
-                    lock_file = site_dir_p / "site.lock"
-                    if lock_file.is_file():
-                        lock_inputs = set(json.loads(lock_file.read_bytes().decode("utf-8")).get("inputs", {}).keys()) - {"tendcf"}
-                        unknown = sorted(set(ep_map.keys()) - lock_inputs)
+                    if foreign_lock_inputs is not None:
+                        unknown = sorted(set(ep_map.keys()) - set(foreign_lock_inputs.keys()))
                         if unknown:
                             raise ImportVerdictError(
                                 f"recipe-entrypoints.json declares unknown foreign input name(s) not in site.lock: {unknown}"
                             )
                 if input_name_arg:
+                    assert foreign_lock_inputs is not None
+                    if input_name_arg not in foreign_lock_inputs:
+                        raise ImportVerdictError(
+                            f"unknown foreign input {input_name_arg!r} not declared in site.lock (H6)"
+                        )
                     expected_ep = ep_map.get(input_name_arg)
                     if expected_ep is not None and entry_rel != expected_ep:
                         raise ImportVerdictError(
@@ -1159,16 +1176,10 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                             f"non-.nix recipe entrypoint {entry_rel!r} for input {input_name_arg!r} must be "
                             "registered in committed recipe-entrypoints.json"
                         )
-                elif bool(args.strict_release) and not entry_rel.lower().endswith(".nix"):
-                    if entry_rel not in ep_map.values():
-                        raise ImportVerdictError(
-                            f"strict-release non-.nix recipe entrypoint {entry_rel!r} must be registered "
-                            "in committed recipe-entrypoints.json"
-                        )
             elif bool(args.strict_release) and not entry_rel.lower().endswith(".nix"):
                 raise ImportVerdictError(
                     f"strict-release non-.nix recipe entrypoint {entry_rel!r} requires --site with "
-                    "committed recipe-entrypoints.json"
+                    "committed site.lock and recipe-entrypoints.json"
                 )
 
             schemas = Schemas(tendcf_root / "schema") if (tendcf_root / "schema").is_dir() else None
@@ -1183,7 +1194,7 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
             )
             nix_plugin = load_plugin("frontend", "nix", tendcf_root=tendcf_root)
 
-            # H8: Evaluate ONLY the verified private read-only snapshot (zero TOCTOU)!
+            # H8 + H6: Evaluate ONLY the verified private read-only snapshot AFTER proving exact (input, locked_tree, entrypoint) binding!
             with verified_immutable_recipe_snapshot(
                 target_dir,
                 entry_relpath=entry_rel,
@@ -1194,6 +1205,34 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                 live_ai_reviewer=live_ai,
                 ceremony_verifier=ceremony_verifier,
             ) as (snap_root, snap_entry, verdict_res):
+                if foreign_lock_inputs is not None and (input_name_arg or bool(args.strict_release)):
+                    if input_name_arg:
+                        locked_tree = str(foreign_lock_inputs[input_name_arg].get("tree", ""))
+                        if verdict_res.tree != locked_tree:
+                            raise ImportVerdictError(
+                                f"verified recipe tree {verdict_res.tree} does not match locked tree "
+                                f"{locked_tree} for input {input_name_arg!r} in site.lock (H6)"
+                            )
+                    else:
+                        matching_inputs = sorted(
+                            k for k, v in foreign_lock_inputs.items() if v.get("tree") == verdict_res.tree
+                        )
+                        if not matching_inputs:
+                            raise ImportVerdictError(
+                                f"verified recipe tree {verdict_res.tree} is not pinned by any foreign input in site.lock (H6)"
+                            )
+                        for m_name in matching_inputs:
+                            expected_ep = ep_map.get(m_name)
+                            if expected_ep is not None and entry_rel != expected_ep:
+                                raise ImportVerdictError(
+                                    f"strict-release recipe entrypoint {entry_rel!r} does not match committed "
+                                    f"recipe-entrypoints.json for locked input {m_name!r} ({expected_ep!r}, H6)"
+                                )
+                            if expected_ep is None and not entry_rel.lower().endswith(".nix"):
+                                raise ImportVerdictError(
+                                    f"strict-release non-.nix recipe entrypoint {entry_rel!r} for locked input "
+                                    f"{m_name!r} must be registered in committed recipe-entrypoints.json (H6)"
+                                )
                 for warn in verdict_res.warnings:
                     print(f"tendcf: {warn}", file=sys.stderr)
                 value = nix_plugin.eval_nix_file(snap_entry, recipe_dir=snap_root)

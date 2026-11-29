@@ -220,14 +220,13 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
 
-      - name: Populate verified offline input-cache for pinned namespaced foreign inputs (H8, M3)
+      - name: Populate verified offline input-cache for pinned namespaced foreign inputs (H8, M1, M2, M3)
         run: |
           set -eu
           mkdir -p -m 700 input-cache
           mkdir -p foreign-mirrors
           python3 -I -S -c '
           import json, os, re, subprocess, sys
-          MAX_MIRROR_BYTES = 64 * 1024 * 1024
           lock = json.load(open("head/site.lock", encoding="utf-8"))
           seen_trees = set()
           for name, entry in sorted(lock["inputs"].items()):
@@ -246,23 +245,15 @@ jobs:
                   continue
               seen_trees.add(tree)
               mirror = os.path.join("foreign-mirrors", f"{name}.git")
-              subprocess.run(["git", "init", "--bare", mirror], check=True)
-              subprocess.run(["git", "-C", mirror, "remote", "add", "origin", url], check=True)
               subprocess.run(
                   [
-                      "git", "-C", mirror, "-c", "fetch.fsckObjects=true",
-                      "fetch", "--depth=1", "--no-tags", "--filter=blob:limit=4194304",
-                      "origin", rev,
+                      sys.executable, "-I", "-S", "tendcf/tools/release_pipeline.py", "fetch-mirror",
+                      "--url", url, "--output-dir", mirror, "--rev", rev,
+                      "--blob-limit", "4194305", "--max-bytes", "67108864", "--timeout-seconds", "120",
+                      "--json",
                   ],
                   check=True,
               )
-              total_sz = sum(
-                  os.lstat(os.path.join(dp, fn)).st_size
-                  for dp, _, fns in os.walk(mirror)
-                  for fn in fns
-              )
-              if total_sz > MAX_MIRROR_BYTES:
-                  sys.exit(f"REFUSED: foreign mirror {name!r} exceeded {MAX_MIRROR_BYTES} byte cap (M3)")
               subprocess.run(
                   [
                       sys.executable, "-I", "-S", "tendcf/tools/release_pipeline.py", "materialize-tree",

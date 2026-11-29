@@ -352,8 +352,8 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     assert "dispatch_nonce" in str(job_a_doc.get("run-name", ""))
     assert "secrets." not in job_a_raw
     assert "--filter=blob:none" not in job_a_raw
-    assert "--filter=blob:limit=4194304" in job_a_raw
-    assert "fetch.fsckObjects=true" in job_a_raw
+    assert "--blob-limit\", \"4194305\"" in job_a_raw
+    assert "fetch-mirror" in job_a_raw
     assert "--foreign-limits" in job_a_raw
     assert "git -C release-store fetch" not in job_a_raw
     assert "contents/preflight/${PREFLIGHT_RUN_ID}.bound.json?ref=tendcf-releases" in job_a_raw
@@ -375,28 +375,38 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     assert "pull_request" not in rel_on
     assert rel_on["push"]["branches"] == ["master"]
     assert "--filter=blob:none" not in rel_raw
-    assert "--filter=blob:limit=" in rel_raw
-    assert "fetch.fsckObjects=true" in rel_raw
+    assert 'git clone --bare "https://x-access-token:' not in rel_raw  # H1/H2: canonical origin URL + ephemeral extraheader only!
+    assert "fetch-mirror" in rel_raw
+    assert '"4194305"' in rel_raw  # M2: inclusive 4 MiB + 1 Git blob filter!
+    assert '"16777217"' in rel_raw  # M2: inclusive 16 MiB + 1 tendcf blob filter!
     assert "RUNS_JSON=" not in rel_raw  # H2: never pass large Actions run lists via env var (>128 KiB ARG_MAX)!
     assert "display_title" in rel_raw  # M1: exact per-dispatch correlation via run-name!
     assert "JOB_B_PRIME_ATTESTATION_KEY_PEM" not in rel_raw
+    assert "review-foreign-recipes" not in rel_raw  # H4: combined CLI removed!
     assert "job-b-prime-preflight" in rel_doc["jobs"]
     assert "job-b-prime-review-foreign" in rel_doc["jobs"]
     assert "job-b-prime-verify" in rel_doc["jobs"]
     assert "job-b-sign-release" in rel_doc["jobs"]
     assert "job-b-refresh-timestamp" in rel_doc["jobs"]
-    # H3: Keyless reviewer runs in a SEPARATE disposable job with ZERO environment and ZERO secrets!
+    # H2 + H3: Keyless reviewer runs in a SEPARATE disposable job with ZERO environment, ZERO secrets,
+    # resolves exact same gate-tools via resolve-gate-tools, AND scrubs all private site/token data before review!
     rev_job = rel_doc["jobs"]["job-b-prime-review-foreign"]
+    rev_job_dump = yaml.safe_dump(rev_job)
     assert "environment" not in rev_job
-    assert "secrets." not in yaml.safe_dump(rev_job)
+    assert "secrets." not in rev_job_dump
+    assert "resolve-gate-tools" in rev_job_dump
+    assert "rm -rf site-mirror.git" in rev_job_dump
+    assert "--gate-tools-tendcf-rev" in rev_job_dump
     assert rev_job.get("permissions") == {"contents": "read", "actions": "read", "pull-requests": "read"}
     assert rel_doc["jobs"]["job-b-prime-verify"].get("needs") == ["job-b-prime-review-foreign"]
     assert "run-foreign-reviewers" not in yaml.safe_dump(rel_doc["jobs"]["job-b-prime-verify"])
+    assert "--expected-gate-tools-tendcf-rev" in rel_raw
+    assert "size_in_bytes" in rel_raw  # M4: pre-download 1 MiB artifact budget!
     assert rel_doc["jobs"]["job-b-sign-release"]["environment"] == "tendcf-release-signer"
     assert rel_doc["jobs"]["job-b-refresh-timestamp"]["environment"] == "tendcf-timestamp-refresher"
     assert rel_doc["jobs"]["job-b-sign-release"]["concurrency"]["cancel-in-progress"] is False
 
-    # Verify R2–R7 hardening: pre-execution gate-tools auth, H1/H2 write-preflight-auth + bind-preflight-dispatch +
+    # Verify R2–R8 hardening: pre-execution gate-tools auth, H1/H2 write-preflight-auth + bind-preflight-dispatch +
     # verify-preflight-auth (--bound-record), H3 separate disposable job-b-prime-review-foreign -> sign-recipe-verdicts,
     # H4/M2 materialize-tree, H5 verify-refresh-admission full deployment identity, H6 verify-signer-admission,
     # M4 --expected-bootstrap-run-id, H7 --migration, M1 private values.
@@ -409,7 +419,7 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     assert "bootstrap-verifier/tools/release_pipeline.py verify-refresh-admission" in rel_raw
     assert "--deployment-sha" in rel_raw
     assert "--verifier-tendcf-rev" in rel_raw
-    assert '"bootstrap-verifier/tools/release_pipeline.py", "run-foreign-reviewers"' in rel_raw
+    assert '"gate-tools/tools/release_pipeline.py", "run-foreign-reviewers"' in rel_raw
     assert '"gate-tools/tools/release_pipeline.py", "sign-recipe-verdicts"' in rel_raw
     assert "gh workflow run tendcf-job-a.yml --repo \"$GH_REPO\" --ref master" in rel_raw
     assert "materialize-tree" in rel_raw
@@ -919,7 +929,9 @@ def test_r5_h4_shared_static_scanner_corpus_parity(tmp_path: Path) -> None:
         assert comp_rules == gate_rules, f"{case_name}: rule mismatch compiler={comp_rules} vs gate={gate_rules}"
 
 
-def test_r5_h3_ordinary_foreign_recipe_review_through_promotion_cli(tmp_path: Path) -> None:
+def test_r5_h3_ordinary_foreign_recipe_review_through_promotion_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """Exercise FULL ordinary foreign-input path: preflight -> write/bind/verify preflight auth -> offline input-cache compile (Nix + data-only) -> split keyless reviewer + isolated signer -> job-b-prime -> human review -> job-b (H1-H3, H8, M4-M6)."""
     tuf = _load_tool("_it_tuf_h3", REPO / "tools" / "tuf_release.py")
     openssl_bin = tuf._find_openssl_ed25519()
@@ -1202,6 +1214,7 @@ def test_r5_h3_ordinary_foreign_recipe_review_through_promotion_cli(tmp_path: Pa
             "--pin-repo", f"acme={acme_mirror}",
             "--pin-repo", f"dataonly={dataonly_mirror}",
             "--job-b-prime-run-id", "gha-bp-h3-1",
+            "--gate-tools-tendcf-rev", t_rev,
             "--ai-review-cmd", f"{sys.executable} -I -S {reviewer_py}",
             "--output", str(raw_rv_path), "--now", now_str, "--json",
         ],
@@ -1211,7 +1224,9 @@ def test_r5_h3_ordinary_foreign_recipe_review_through_promotion_cli(tmp_path: Pa
     # Only executable `acme` is reviewed; pure data-only `dataonly` is skipped!
     assert json.loads(res_raw.stdout)["reviews"] == 1
 
-    # H7: Compiler `eval-nix --site --input-name` enforces the SAME committed `recipe-entrypoints.json` contract!
+    # H6: Compiler `eval-nix --site --input-name` binds exact (input_name, locked_tree, entrypoint) with a POPULATED valid verdict store!
+    from tendcf.import_verdict import scan_recipe_tree_dir
+
     ep_site = tmp_path / "ep-contract-site"
     ep_site.mkdir()
     shutil.copy2(lock_p, ep_site / "site.lock")
@@ -1221,14 +1236,59 @@ def test_r5_h3_ordinary_foreign_recipe_review_through_promotion_cli(tmp_path: Pa
     ep_recipe_dir.mkdir()
     (ep_recipe_dir / "other.expr").write_text("{ ok = 1; }\n", encoding="utf-8")
     (ep_recipe_dir / "custom.expr").write_text("{ ok = 1; }\n", encoding="utf-8")
-    verdicts_empty = tmp_path / "empty-verdicts.json"
-    verdicts_empty.write_text('{"schema_version": 1, "verdicts": []}\n', encoding="utf-8")
+    (ep_recipe_dir / "recipe.nix").write_text("{ ok = 1; }\n", encoding="utf-8")
+    ep_tree = scan_recipe_tree_dir(ep_recipe_dir, entry_relpath="custom.expr").tree
+    # Populate a VALID passing verdict for ep_tree so refusal proves our binding check (not empty verdicts)!
+    verdicts_populated = tmp_path / "populated-verdicts.json"
+    verdicts_populated.write_bytes(
+        rfc8785.dumps(
+            {
+                "schema_version": 1,
+                "verdicts": {
+                    ep_tree: {
+                        "tree": ep_tree,
+                        "frontend": "nix",
+                        "input_name": "acme",
+                        "namespace": "acme",
+                        "recorded_at": now_str,
+                        "static_scan": {"findings": [], "scanner_version": 1, "status": "pass"},
+                        "ai_review": {
+                            "human_ack": False,
+                            "reviewer": "frontier-test",
+                            "status": "accept",
+                            "summary": "Accepted",
+                            "without_ai_mode": None,
+                        },
+                    }
+                },
+            }
+        )
+    )
+    capsys.readouterr()
+    # 1. Wrong entrypoint for named input -> REFUSED with exact entrypoint mismatch error!
     assert cli_main([
         "eval-nix", str(ep_recipe_dir / "other.expr"),
         "--recipe-dir", str(ep_recipe_dir),
         "--site", str(ep_site), "--input-name", "acme",
-        "--verdicts", str(verdicts_empty), "--require-verdict",
+        "--verdicts", str(verdicts_populated), "--require-verdict",
     ]) == 1
+    assert "does not match committed recipe-entrypoints.json" in capsys.readouterr().err
+    # 2. Unknown --input-name (even on a .nix file!) -> REFUSED with exact unknown foreign input error!
+    assert cli_main([
+        "eval-nix", str(ep_recipe_dir / "recipe.nix"),
+        "--recipe-dir", str(ep_recipe_dir),
+        "--site", str(ep_site), "--input-name", "ghost",
+        "--verdicts", str(verdicts_populated), "--require-verdict",
+    ]) == 1
+    assert "unknown foreign input 'ghost'" in capsys.readouterr().err
+    # 3. Valid mapped entrypoint + valid populated verdict store, but recipe tree != site.lock['acme']['tree'] -> REFUSED!
+    assert cli_main([
+        "eval-nix", str(ep_recipe_dir / "custom.expr"),
+        "--recipe-dir", str(ep_recipe_dir),
+        "--site", str(ep_site), "--input-name", "acme",
+        "--verdicts", str(verdicts_populated), "--require-verdict",
+    ]) == 1
+    assert "does not match locked tree" in capsys.readouterr().err
 
     res_sign = subprocess.run(
         [
@@ -1239,6 +1299,7 @@ def test_r5_h3_ordinary_foreign_recipe_review_through_promotion_cli(tmp_path: Pa
             "--pin-repo", f"dataonly={dataonly_mirror}",
             "--raw-reviews", str(raw_rv_path),
             "--job-b-prime-run-id", "gha-bp-h3-1",
+            "--expected-gate-tools-tendcf-rev", t_rev,
             "--attestation-key-pem", str(att_p),
             "--output", str(rv_path), "--now", now_str, "--json",
         ],
