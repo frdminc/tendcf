@@ -1290,15 +1290,20 @@ def _assert_no_linux_fd_acls(fd: int, display_path: Path) -> None:
     absent_errnos = (errno.ENODATA, errno.ENOENT)
     unsupported_errnos = (errno.EOPNOTSUPP, errno.ENOTSUP)
     validated_known_attrs: set[str] = set()
+    saw_xattr_lookup_supported = False
     for attr in _LINUX_KNOWN_ACL_XATTRS:
         try:
             raw = getxattr(fd, attr)
         except OSError as exc:
-            if exc.errno in absent_errnos or exc.errno in unsupported_errnos:
+            if exc.errno in absent_errnos:
+                saw_xattr_lookup_supported = True
+                continue
+            if exc.errno in unsupported_errnos:
                 continue
             raise InputCacheError(
                 f"cannot inspect ACL xattr {attr!r} on {display_path}: {exc}"
             ) from exc
+        saw_xattr_lookup_supported = True
         if attr == "system.posix_acl_access" and _is_minimal_private_posix_acl_xattr(raw):
             validated_known_attrs.add(attr)
             continue
@@ -1309,7 +1314,7 @@ def _assert_no_linux_fd_acls(fd: int, display_path: Path) -> None:
     try:
         names = listxattr(fd)
     except OSError as exc:
-        if exc.errno in unsupported_errnos:
+        if exc.errno in unsupported_errnos and not saw_xattr_lookup_supported:
             return
         raise InputCacheError(
             f"cannot enumerate xattrs on {display_path}: {exc}"

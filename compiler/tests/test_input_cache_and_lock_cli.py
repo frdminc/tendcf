@@ -1692,6 +1692,41 @@ def test_r4_h1_linux_acl_xattr_verifier_fail_closed(
         ic_mod._assert_no_linux_fd_acls(0, tmp_path)
     extra_names.clear()
 
+    # Uniformly unsupported xattrs (all getxattr AND listxattr return EOPNOTSUPP) -> accepted.
+    monkeypatch.setattr(
+        ic_mod.os,
+        "getxattr",
+        lambda _fd, _name: (_ for _ in ()).throw(OSError(errno.EOPNOTSUPP, "Operation not supported")),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ic_mod.os,
+        "listxattr",
+        lambda _fd: (_ for _ in ()).throw(OSError(errno.EOPNOTSUPP, "Operation not supported")),
+        raising=False,
+    )
+    ic_mod._assert_no_linux_fd_acls(0, tmp_path)
+
+    # Mixed result (R6 M1): successful minimal POSIX access ACL read followed by EOPNOTSUPP
+    # on listxattr MUST fail closed (contradicts uniformly unsupported filesystem)!
+    fake_xattrs.clear()
+    fake_xattrs["system.posix_acl_access"] = minimal_0700
+    monkeypatch.setattr(ic_mod.os, "getxattr", _fake_getxattr, raising=False)
+    monkeypatch.setattr(
+        ic_mod.os,
+        "listxattr",
+        lambda _fd: (_ for _ in ()).throw(OSError(errno.EOPNOTSUPP, "Operation not supported")),
+        raising=False,
+    )
+    with pytest.raises(InputCacheError, match="cannot enumerate xattrs"):
+        ic_mod._assert_no_linux_fd_acls(0, tmp_path)
+
+    # Mixed result (R6 M1): ENODATA on getxattr (lookup supported) followed by EOPNOTSUPP
+    # on listxattr MUST also fail closed!
+    fake_xattrs.clear()
+    with pytest.raises(InputCacheError, match="cannot enumerate xattrs"):
+        ic_mod._assert_no_linux_fd_acls(0, tmp_path)
+
     # Listed known ACL attribute whose getxattr could not be validated MUST be refused (R5 M1)!
     monkeypatch.setattr(
         ic_mod.os,
