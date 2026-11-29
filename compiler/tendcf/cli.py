@@ -60,7 +60,13 @@ from .input_cache import (
     default_input_cache_dir,
 )
 from .lock_cli import register_lock_subparser
-from .recipe_cli import register_recipe_subparser, resolve_policy_trust_root
+from .attest_cli import register_attest_subparser
+from .recipe_cli import (
+    add_step6d_verifier_args,
+    build_step6d_verifiers,
+    register_recipe_subparser,
+    resolve_policy_trust_root,
+)
 from .trust_root import (
     TrustRootError,
     WITHOUT_AI_VALUES,
@@ -1104,6 +1110,9 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
             )
 
             store = load_import_verdicts(Path(args.verdicts).expanduser(), schemas=schemas)
+            live_ai, ceremony_verifier = build_step6d_verifiers(
+                args, trust_root=trust_root, schemas=schemas
+            )
             nix_plugin = load_plugin("frontend", "nix", tendcf_root=tendcf_root)
 
             # H8: Evaluate ONLY the verified private read-only snapshot (zero TOCTOU)!
@@ -1114,6 +1123,8 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                 frontend=args.frontend,
                 without_ai=effective_without_ai,
                 strict_release=bool(args.strict_release),
+                live_ai_reviewer=live_ai,
+                ceremony_verifier=ceremony_verifier,
             ) as (snap_root, snap_entry, verdict_res):
                 for warn in verdict_res.warnings:
                     print(f"tendcf: {warn}", file=sys.stderr)
@@ -1457,6 +1468,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="optional tightening override for external_import.without_ai (cannot weaken site policy)",
     )
+    add_step6d_verifier_args(e)
     e.set_defaults(func=cmd_eval_nix)
 
     imp = sub.add_parser("import", help="run a site-pinned importer plugin (in-tree, contrib, or out-of-tree)")
@@ -1476,6 +1488,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     register_lock_subparser(sub)
     register_recipe_subparser(sub)
+    register_attest_subparser(sub)
     register_plugin_subparser(sub)
     return parser
 

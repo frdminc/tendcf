@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/frdminc/tendcf/schema/branch-protection-attestation.schema.json",
+  "title": "Signed Gate 1 branch-protection attestation (branch-protection-attestation.json)",
+  "description": "Canonical RFC 8785 JSON attestation signed by an enrolled attestation_keys Ed25519 key declared in the protected-base site-trust-root.json, binding a multi-branch GitHub protection snapshot to repo, run_id, checked_at, and every declared tendcf protected branch.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "attestation_kind": {
+      "type": "string",
+      "const": "gate1-branch-protection"
+    },
+    "repo": {
+      "description": "Canonical HTTPS repository URL matching protected-base trust-root tendcf.url.",
+      "$ref": "site-lock.schema.json#/$defs/git_input/properties/url"
+    },
+    "run_id": {
+      "description": "Strict ASCII verification run identifier matching --expected-run-id.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$",
+      "not": { "pattern": "\\n" }
+    },
+    "checked_at": {
+      "description": "RFC 3339 UTC timestamp when branch protection was fetched from the forge.",
+      "$ref": "ceremony-marker.schema.json#/$defs/utc_timestamp"
+    },
+    "branches": {
+      "description": "Map of short branch name to branch-protection API payload covering every declared branch in site-trust-root.json.",
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 32,
+      "propertyNames": {
+        "$ref": "site-trust-root.schema.json#/$defs/branch_name"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "required_pull_request_reviews",
+          "allow_force_pushes",
+          "allow_deletions",
+          "enforce_admins"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "pattern": "^https://api\\.github\\.com/repos/.+/branches/.+/protection$",
+            "not": { "pattern": "\\n" }
+          },
+          "repo": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "not": { "pattern": "\\n" }
+          },
+          "branch": {
+            "$ref": "site-trust-root.schema.json#/$defs/branch_name"
+          },
+          "required_pull_request_reviews": {
+            "type": "object",
+            "required": ["required_approving_review_count"],
+            "properties": {
+              "required_approving_review_count": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          },
+          "allow_force_pushes": {
+            "type": "object",
+            "required": ["enabled"],
+            "properties": {
+              "enabled": { "type": "boolean" }
+            }
+          },
+          "allow_deletions": {
+            "type": "object",
+            "required": ["enabled"],
+            "properties": {
+              "enabled": { "type": "boolean" }
+            }
+          },
+          "enforce_admins": {
+            "type": "object",
+            "required": ["enabled"],
+            "properties": {
+              "enabled": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "signer": {
+      "description": "Enrolled attestation_keys Ed25519 public key identifier from protected-base site-trust-root.json.",
+      "$ref": "site-trust-root.schema.json#/$defs/ed25519_key_id"
+    },
+    "sig_alg": {
+      "type": "string",
+      "const": "ed25519"
+    },
+    "signature": {
+      "$ref": "ceremony-marker.schema.json#/$defs/ed25519_sig"
+    }
+  },
+  "required": [
+    "schema_version",
+    "attestation_kind",
+    "repo",
+    "run_id",
+    "checked_at",
+    "branches",
+    "signer",
+    "sig_alg",
+    "signature"
+  ],
+  "additionalProperties": false
+}

@@ -1,0 +1,1319 @@
+"""Step 6d tests: RFC 8032 Ed25519 verification, Gate 5 ceremony markers, signed attestations, and Job B' AI transport."""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+import rfc8785
+
+from tendcf.ai_reviewer import (
+    AIReviewConfig,
+    AIReviewerError,
+    build_untrusted_recipe_review_payload,
+    make_https_ai_reviewer,
+    parse_ai_review_response_json,
+    read_ai_token_file,
+    validate_ai_endpoint_url,
+    validate_ai_timeout,
+)
+from tendcf.attestation import (
+    AttestationError,
+    CeremonyOverrideVerifier,
+    load_and_verify_ai_review_attestation,
+    load_and_verify_ceremony_marker,
+    load_and_verify_first_release_bootstrap,
+    make_attested_ai_reviewer,
+    verify_ai_review_attestation_bytes,
+    verify_ceremony_marker_bytes,
+    verify_ceremony_marker_covers_gate1,
+    verify_first_release_bootstrap_bytes,
+)
+from tendcf.cli import main as cli_main
+from tendcf.ed25519_verify import (
+    ED25519_L,
+    Ed25519VerificationError,
+    parse_ed25519_public_key,
+    verify_ed25519_raw,
+    verify_ed25519_signature,
+)
+from tendcf.import_verdict import (
+    AIReviewRecord,
+    CeremonyOverrideRecord,
+    ImportVerdictError,
+    ImportVerdictStore,
+    load_import_verdicts,
+    record_recipe_verdict,
+    save_import_verdicts,
+    scan_recipe_tree_dir,
+    verify_recipe_verdict,
+)
+from tendcf.lock_fetch import LockFetchError
+from tendcf.lockfile import load_site_lock
+from tendcf.sitemodel import Schemas
+from tendcf.trust_root import (
+    SiteTrustRoot,
+    TrustRootError,
+    load_site_trust_root,
+    verify_gate1_pr_invariants,
+    verify_signed_branch_protection_attestation,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCHEMAS = Schemas(REPO_ROOT / "schema")
+NIX_FIXTURES = REPO_ROOT / "tests" / "nix" / "fixtures"
+
+# Import repo's test-only RFC 8032 signer (NEVER shipped in production compiler code).
+sys.path.insert(0, str(REPO_ROOT / "tests" / "approval"))
+import _ed25519_test_signer as test_signer  # noqa: E402
+
+
+CEREMONY_SEED = bytes([0x31] * 32)
+ATTEST_SEED = bytes([0x42] * 32)
+ROGUE_SEED = bytes([0x99] * 32)
+
+CEREMONY_PUB = "ed25519:" + test_signer.public_key_from_seed(CEREMONY_SEED).hex()
+ATTEST_PUB = "ed25519:" + test_signer.public_key_from_seed(ATTEST_SEED).hex()
+ROGUE_PUB = "ed25519:" + test_signer.public_key_from_seed(ROGUE_SEED).hex()
+
+
+def _now_utc_str(delta_seconds: int = 0) -> str:
+    dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=delta_seconds)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sign_jcs_doc(doc: dict[str, Any], seed: bytes) -> bytes:
+    unsigned = {k: v for k, v in doc.items() if k != "signature"}
+    payload = rfc8785.dumps(unsigned)
+    sig = "ed25519-sig:" + test_signer.sign(seed, payload).hex()
+    full = dict(unsigned)
+    full["signature"] = sig
+    return rfc8785.dumps(full)
+
+
+def _write_jcs(path: Path, doc: dict[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(rfc8785.dumps(doc))
+    return path
+
+
+def _make_private_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def _init_git_repo(repo_dir: Path, files: dict[str, bytes], branch: str = "master") -> tuple[str, str]:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+    subprocess.run(["git", "init", "-b", branch, str(repo_dir)], check=True, env=env, capture_output=True)
+    for rel, content in files.items():
+        p = repo_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content)
+    subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, env=env, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, env=env, capture_output=True)
+    rev = subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True, env=env).strip()
+    tree = subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD^{tree}"], text=True, env=env).strip()
+    return rev, tree
+
+
+def _trust_root_with_keys(
+    tmp_path: Path,
+    *,
+    name: str = "site-trust-root.json",
+    without_ai: str = "require-human-ack",
+    branches: list[str] | None = None,
+) -> tuple[Path, SiteTrustRoot]:
+    p = _write_jcs(
+        tmp_path / name,
+        {
+            "schema_version": 1,
+            "tendcf": {
+                "url": "https://github.com/frdminc/tendcf",
+                "branches": branches or ["master"],
+            },
+            "external_import": {"without_ai": without_ai},
+            "ceremony_keys": [CEREMONY_PUB],
+            "attestation_keys": [ATTEST_PUB],
+        },
+    )
+    return p, load_site_trust_root(p, schemas=SCHEMAS)
+
+
+# ---------------------------------------------------------------------------
+# 1. Pure-stdlib RFC 8032 Ed25519 strict verification + repo examples
+# ---------------------------------------------------------------------------
+
+
+def test_ed25519_rfc8032_vectors_and_malleability_small_order_rejection() -> None:
+    # RFC 8032 §7.1 Test Vector 1 (empty message)
+    pk1 = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    sig1 = bytes.fromhex(
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    )
+    assert verify_ed25519_raw(pk1, b"", sig1) is True
+    assert verify_ed25519_raw(pk1, b"x", sig1) is False
+
+    # RFC 8032 §7.1 Test Vector 2 (1-byte message 0x72)
+    pk2 = bytes.fromhex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+    sig2 = bytes.fromhex(
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+        "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    )
+    assert verify_ed25519_raw(pk2, b"\x72", sig2) is True
+
+    # Malleable S >= L MUST be rejected!
+    s_orig = int.from_bytes(sig1[32:], "little")
+    malleable_sig = sig1[:32] + (s_orig + ED25519_L).to_bytes(32, "little")
+    assert verify_ed25519_raw(pk1, b"", malleable_sig) is False
+
+    # Small-order torsion points (identity point y=1, order-2 point y=p-1) MUST be rejected!
+    identity_pt = (1).to_bytes(32, "little")
+    order2_pt = (2**255 - 20).to_bytes(32, "little")
+    for bad_pt in (identity_pt, order2_pt):
+        with pytest.raises(Ed25519VerificationError, match="small-order"):
+            parse_ed25519_public_key("ed25519:" + bad_pt.hex())
+        assert verify_ed25519_raw(bad_pt, b"", sig1) is False
+        assert verify_ed25519_raw(pk1, b"", bad_pt + sig1[32:]) is False
+
+    # Non-canonical encoding of x=0 with sign bit 1 MUST be rejected!
+    non_canon_zero = (1 | (1 << 255)).to_bytes(32, "little")
+    with pytest.raises(Ed25519VerificationError, match="canonical"):
+        parse_ed25519_public_key("ed25519:" + non_canon_zero.hex())
+
+    # Typed verify_ed25519_signature happy path & tamper failure
+    verify_ed25519_signature("ed25519:" + pk1.hex(), b"", "ed25519-sig:" + sig1.hex())
+    bad_sig1 = bytearray(sig1)
+    bad_sig1[0] ^= 0x01
+    with pytest.raises(Ed25519VerificationError):
+        verify_ed25519_signature("ed25519:" + pk1.hex(), b"", "ed25519-sig:" + bytes(bad_sig1).hex())
+
+
+def test_repo_canonical_examples_cryptographically_verify() -> None:
+    ex = REPO_ROOT / "examples"
+    tr = load_site_trust_root(ex / "site-trust-root.json", schemas=SCHEMAS)
+    assert len(tr.ceremony_keys) == 1
+    assert len(tr.attestation_keys) == 1
+    now = datetime.datetime(2026, 11, 29, 0, 5, 0, tzinfo=datetime.timezone.utc)
+
+    cm = load_and_verify_ceremony_marker(
+        ex / "ceremony-marker.json",
+        trust_root=tr,
+        expected_site_repo="https://github.com/example/site-private",
+        expected_head_commit="a" * 40,
+        schemas=SCHEMAS,
+        now=now,
+    )
+    assert cm.marker_id == "ceremony-2026-11-29-example"
+
+    bp_res, bp_signer = verify_signed_branch_protection_attestation(
+        (ex / "branch-protection-attestation.json").read_bytes(),
+        trust_root=tr,
+        expected_run_id="gh-run-20261129-1",
+        schemas=SCHEMAS,
+        now=now,
+    )
+    assert bp_res["master"].ok is True
+    assert bp_signer == tr.attestation_keys[0]
+
+    fb = load_and_verify_first_release_bootstrap(
+        ex / "first-release-bootstrap.json",
+        trust_root=tr,
+        expected_site_repo="https://github.com/example/site-private",
+        expected_head_commit="a" * 40,
+        expected_run_id="gh-run-20261129-1",
+        expected_tendcf_rev="c" * 40,
+        expected_tendcf_tree="d" * 40,
+        schemas=SCHEMAS,
+        now=now,
+    )
+    assert fb.resolved_tendcf_rev == "c" * 40
+
+    ai = load_and_verify_ai_review_attestation(
+        ex / "ai-review-attestation.json",
+        trust_root=tr,
+        expected_tree="b" * 40,
+        expected_run_id="gh-run-20261129-1",
+        schemas=SCHEMAS,
+        now=now,
+    )
+    assert ai.ai_status == "accept"
+
+
+def test_trust_root_key_role_separation_and_policy_change_detection(tmp_path: Path) -> None:
+    # Overlapping key between ceremony_keys and attestation_keys MUST be refused!
+    overlap_p = _write_jcs(
+        tmp_path / "overlap.json",
+        {
+            "schema_version": 1,
+            "tendcf": {"url": "https://github.com/frdminc/tendcf", "branches": ["master"]},
+            "ceremony_keys": [CEREMONY_PUB],
+            "attestation_keys": [CEREMONY_PUB],
+        },
+    )
+    with pytest.raises(TrustRootError, match="disjoint"):
+        load_site_trust_root(overlap_p, schemas=SCHEMAS)
+
+    # Small-order key in ceremony_keys MUST be refused!
+    small_key = "ed25519:" + (1).to_bytes(32, "little").hex()
+    small_p = _write_jcs(
+        tmp_path / "small.json",
+        {
+            "schema_version": 1,
+            "tendcf": {"url": "https://github.com/frdminc/tendcf", "branches": ["master"]},
+            "ceremony_keys": [small_key],
+        },
+    )
+    with pytest.raises(TrustRootError, match="small-order"):
+        load_site_trust_root(small_p, schemas=SCHEMAS)
+
+    # Adding ceremony_keys changes policy_key() -> trust_root_changed=True!
+    tr_base_p = _write_jcs(
+        tmp_path / "base-tr.json",
+        {
+            "schema_version": 1,
+            "tendcf": {"url": "https://github.com/frdminc/tendcf", "branches": ["master"]},
+        },
+    )
+    tr_head_p, tr_head = _trust_root_with_keys(tmp_path, name="head-tr.json")
+    tr_base = load_site_trust_root(tr_base_p, schemas=SCHEMAS)
+    assert tr_base.policy_key() != tr_head.policy_key()
+
+
+# ---------------------------------------------------------------------------
+# 2. Gate 5 ceremony marker verification, Gate 1 coverage, and H6 overrides
+# ---------------------------------------------------------------------------
+
+
+def test_ceremony_marker_security_and_gate1_coverage(tmp_path: Path) -> None:
+    _, tr = _trust_root_with_keys(tmp_path)
+    site_repo = "https://github.com/example/site-private"
+    head_commit = "a" * 40
+    now = datetime.datetime(2026, 11, 29, 12, 0, 0, tzinfo=datetime.timezone.utc)
+
+    base_marker = {
+        "schema_version": 1,
+        "attestation_kind": "gate5-ceremony-marker",
+        "marker_id": "ceremony-2026-11-29-g1",
+        "site_repo": site_repo,
+        "head_commit": head_commit,
+        "issued_at": "2026-11-29T11:50:00Z",
+        "expires_at": "2026-11-29T13:00:00Z",
+        "admits": {
+            "added_inputs": ["newin"],
+            "changed_urls": [{"input": "ext", "url": "https://github.com/example/ext-v2"}],
+        },
+        "signer": CEREMONY_PUB,
+        "sig_alg": "ed25519",
+    }
+    good_raw = _sign_jcs_doc(base_marker, CEREMONY_SEED)
+    verified = verify_ceremony_marker_bytes(
+        good_raw,
+        trust_root=tr,
+        expected_site_repo=site_repo,
+        expected_head_commit=head_commit,
+        schemas=SCHEMAS,
+        now=now,
+    )
+    assert verified.marker_id == "ceremony-2026-11-29-g1"
+
+    # Key-role separation: attestation key CANNOT sign a ceremony marker!
+    att_signed = dict(base_marker)
+    att_signed["signer"] = ATTEST_PUB
+    with pytest.raises(AttestationError, match="not enrolled"):
+        verify_ceremony_marker_bytes(
+            _sign_jcs_doc(att_signed, ATTEST_SEED),
+            trust_root=tr,
+            expected_site_repo=site_repo,
+            expected_head_commit=head_commit,
+            schemas=SCHEMAS,
+            now=now,
+        )
+
+    # Wrong commit / wrong repo / expired -> REFUSED!
+    with pytest.raises(AttestationError, match="head_commit"):
+        verify_ceremony_marker_bytes(
+            good_raw,
+            trust_root=tr,
+            expected_site_repo=site_repo,
+            expected_head_commit="b" * 40,
+            schemas=SCHEMAS,
+            now=now,
+        )
+    with pytest.raises(AttestationError, match="site_repo"):
+        verify_ceremony_marker_bytes(
+            good_raw,
+            trust_root=tr,
+            expected_site_repo="https://github.com/other/site-private",
+            expected_head_commit=head_commit,
+            schemas=SCHEMAS,
+            now=now,
+        )
+    with pytest.raises(AttestationError, match="expired"):
+        verify_ceremony_marker_bytes(
+            good_raw,
+            trust_root=tr,
+            expected_site_repo=site_repo,
+            expected_head_commit=head_commit,
+            schemas=SCHEMAS,
+            now=datetime.datetime(2026, 11, 29, 13, 0, 1, tzinfo=datetime.timezone.utc),
+        )
+
+    # Gate 1 privileged-change coverage check!
+    base_lock_p = _write_jcs(
+        tmp_path / "base-lock.json",
+        {
+            "schema_version": 1,
+            "inputs": {
+                "tendcf": {
+                    "type": "git",
+                    "url": "https://github.com/frdminc/tendcf",
+                    "ref": "master",
+                    "rev": "1" * 40,
+                    "tree": "2" * 40,
+                },
+                "ext": {
+                    "type": "git",
+                    "url": "https://github.com/example/ext-v1",
+                    "ref": "main",
+                    "rev": "3" * 40,
+                    "tree": "4" * 40,
+                },
+            },
+        },
+    )
+    head_lock_p = _write_jcs(
+        tmp_path / "head-lock.json",
+        {
+            "schema_version": 1,
+            "inputs": {
+                "tendcf": {
+                    "type": "git",
+                    "url": "https://github.com/frdminc/tendcf",
+                    "ref": "master",
+                    "rev": "1" * 40,
+                    "tree": "2" * 40,
+                },
+                "ext": {
+                    "type": "git",
+                    "url": "https://github.com/example/ext-v2",
+                    "ref": "main",
+                    "rev": "3" * 40,
+                    "tree": "4" * 40,
+                },
+                "newin": {
+                    "type": "git",
+                    "url": "https://github.com/example/newin",
+                    "ref": "main",
+                    "rev": "5" * 40,
+                    "tree": "6" * 40,
+                },
+            },
+        },
+    )
+    base_lock = load_site_lock(base_lock_p, schemas=SCHEMAS, enforce_exact_name=False)
+    head_lock = load_site_lock(head_lock_p, schemas=SCHEMAS, enforce_exact_name=False)
+    _, priv = verify_gate1_pr_invariants(
+        base_trust_root=tr,
+        head_trust_root=tr,
+        base_lock=base_lock,
+        head_lock=head_lock,
+        release_lock=base_lock,
+        descent_verified={"tendcf": True, "ext": True},
+    )
+    verify_ceremony_marker_covers_gate1(
+        verified,
+        priv,
+        head_lock=head_lock,
+        head_trust_root_sha256=tr.sha256,
+        head_without_ai=tr.without_ai,
+    )
+
+    # Marker admitting only added_inputs (omitting changed_urls) MUST fail coverage!
+    partial_doc = dict(base_marker)
+    partial_doc["admits"] = {"added_inputs": ["newin"]}
+    partial_marker = verify_ceremony_marker_bytes(
+        _sign_jcs_doc(partial_doc, CEREMONY_SEED),
+        trust_root=tr,
+        expected_site_repo=site_repo,
+        expected_head_commit=head_commit,
+        schemas=SCHEMAS,
+        now=now,
+    )
+    with pytest.raises(AttestationError, match="changed_url:ext"):
+        verify_ceremony_marker_covers_gate1(
+            partial_marker,
+            priv,
+            head_lock=head_lock,
+            head_trust_root_sha256=tr.sha256,
+            head_without_ai=tr.without_ai,
+        )
+
+
+def test_h6_authenticated_recipe_ceremony_override_and_status_binding(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tr_path, tr = _trust_root_with_keys(tmp_path)
+    store_dir = _make_private_dir(tmp_path / "store")
+    verdicts_p = store_dir / "import-verdicts.json"
+
+    bad_rec = tmp_path / "bad-recipe"
+    bad_rec.mkdir()
+    (bad_rec / "recipe.nix").write_text('builtins.exec ["id"]\n', encoding="utf-8")
+    scan = scan_recipe_tree_dir(bad_rec)
+    assert scan.ok is False
+
+    site_repo = "https://github.com/example/site-private"
+    head_commit = "a" * 40
+    # Marker admitting ONLY (pass, reject) — MUST NOT override a failed static scan!
+    wrong_status_cm_p = tmp_path / "cm-wrong-status.json"
+    wrong_status_cm_p.write_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "gate5-ceremony-marker",
+                "marker_id": "ceremony-wrong-status",
+                "site_repo": site_repo,
+                "head_commit": head_commit,
+                "issued_at": _now_utc_str(-60),
+                "expires_at": _now_utc_str(3600),
+                "admits": {
+                    "recipe_overrides": [
+                        {
+                            "tree": scan.tree,
+                            "static_scan_status": "pass",
+                            "ai_status": "reject",
+                            "reason": "Only admits AI reject, NOT static fail.",
+                        }
+                    ]
+                },
+                "signer": CEREMONY_PUB,
+                "sig_alg": "ed25519",
+            },
+            CEREMONY_SEED,
+        )
+    )
+
+    # Recording with wrong-status marker MUST be refused!
+    rc_bad_rec = cli_main(
+        [
+            "recipe",
+            "record",
+            str(bad_rec),
+            "--verdicts",
+            str(verdicts_p),
+            "--trust-root",
+            str(tr_path),
+            "--ai-status",
+            "reject",
+            "--ai-reviewer",
+            "codex",
+            "--ai-summary",
+            "Exec call detected.",
+            "--ceremony-marker",
+            str(wrong_status_cm_p),
+            "--site-repo",
+            site_repo,
+            "--head-commit",
+            head_commit,
+        ]
+    )
+    assert rc_bad_rec == 2
+    assert "Gate 5 REFUSED" in capsys.readouterr().err
+
+    # Marker admitting exact (fail, reject) on scan.tree
+    good_cm_p = tmp_path / "cm-fail-reject.json"
+    good_cm_p.write_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "gate5-ceremony-marker",
+                "marker_id": "ceremony-fail-reject-1",
+                "site_repo": site_repo,
+                "head_commit": head_commit,
+                "issued_at": _now_utc_str(-60),
+                "expires_at": _now_utc_str(3600),
+                "admits": {
+                    "recipe_overrides": [
+                        {
+                            "tree": scan.tree,
+                            "static_scan_status": "fail",
+                            "ai_status": "reject",
+                            "reason": "Explicitly approved in Gate 5 ceremony.",
+                        }
+                    ]
+                },
+                "signer": CEREMONY_PUB,
+                "sig_alg": "ed25519",
+            },
+            CEREMONY_SEED,
+        )
+    )
+
+    # Record authenticated override via CLI
+    rc_rec = cli_main(
+        [
+            "recipe",
+            "record",
+            str(bad_rec),
+            "--verdicts",
+            str(verdicts_p),
+            "--trust-root",
+            str(tr_path),
+            "--ai-status",
+            "reject",
+            "--ai-reviewer",
+            "codex",
+            "--ai-summary",
+            "Exec call detected.",
+            "--ceremony-marker",
+            str(good_cm_p),
+            "--site-repo",
+            site_repo,
+            "--head-commit",
+            head_commit,
+            "--json",
+        ]
+    )
+    assert rc_rec == 0
+    rec_out = json.loads(capsys.readouterr().out)
+    assert rec_out["verdict"]["ceremony_override"]["marker_id"] == "ceremony-fail-reject-1"
+
+    # Without --ceremony-marker at verify time -> STILL REFUSED (stored JSON never self-authenticates)!
+    rc_no_cm = cli_main(
+        [
+            "recipe",
+            "verify",
+            str(bad_rec),
+            "--verdicts",
+            str(verdicts_p),
+            "--trust-root",
+            str(tr_path),
+        ]
+    )
+    assert rc_no_cm == 1
+    assert "unauthenticated ceremony_override" in capsys.readouterr().err
+
+    # With verified --ceremony-marker at verify time -> ACCEPTED with overridden=True!
+    rc_ok_cm = cli_main(
+        [
+            "recipe",
+            "verify",
+            str(bad_rec),
+            "--verdicts",
+            str(verdicts_p),
+            "--trust-root",
+            str(tr_path),
+            "--ceremony-marker",
+            str(good_cm_p),
+            "--site-repo",
+            site_repo,
+            "--head-commit",
+            head_commit,
+            "--strict-release",
+            "--json",
+        ]
+    )
+    assert rc_ok_cm == 0
+    ok_out = json.loads(capsys.readouterr().out)
+    assert ok_out["ok"] is True
+    assert ok_out["overridden"] is True
+
+    # Advisory-accept spoof in strict_release: stored JSON claims ai=accept on failed static scan,
+    # marker admits (fail, accept), NO live AI reviewer -> MUST BE REFUSED (effective ai is unavailable)!
+    spoof_verdicts = store_dir / "spoof-verdicts.json"
+    spoof_cm_p = tmp_path / "cm-fail-accept.json"
+    spoof_cm_p.write_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "gate5-ceremony-marker",
+                "marker_id": "ceremony-fail-accept-1",
+                "site_repo": site_repo,
+                "head_commit": head_commit,
+                "issued_at": _now_utc_str(-60),
+                "expires_at": _now_utc_str(3600),
+                "admits": {
+                    "recipe_overrides": [
+                        {
+                            "tree": scan.tree,
+                            "static_scan_status": "fail",
+                            "ai_status": "accept",
+                            "reason": "Only valid if live AI actually accepted.",
+                        }
+                    ]
+                },
+                "signer": CEREMONY_PUB,
+                "sig_alg": "ed25519",
+            },
+            CEREMONY_SEED,
+        )
+    )
+    store_s, _, _ = record_recipe_verdict(
+        bad_rec,
+        ImportVerdictStore(verdicts={}),
+        ai_status="accept",
+        ai_reviewer="spoofed",
+        ai_summary="Claimed accept.",
+        ceremony_override=CeremonyOverrideRecord(
+            marker_id="ceremony-fail-accept-1",
+            bound_tree=scan.tree,
+            reason="Only valid if live AI actually accepted.",
+        ),
+    )
+    save_import_verdicts(spoof_verdicts, store_s, schemas=SCHEMAS)
+    spoof_cm = load_and_verify_ceremony_marker(
+        spoof_cm_p,
+        trust_root=tr,
+        expected_site_repo=site_repo,
+        expected_head_commit=head_commit,
+        schemas=SCHEMAS,
+    )
+    with pytest.raises(ImportVerdictError, match="failed D-b static scan"):
+        verify_recipe_verdict(
+            bad_rec,
+            load_import_verdicts(spoof_verdicts, schemas=SCHEMAS),
+            strict_release=True,
+            live_ai_reviewer=None,
+            ceremony_verifier=CeremonyOverrideVerifier(spoof_cm),
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3. Signed branch-protection attestation & authenticated first-release bootstrap
+# ---------------------------------------------------------------------------
+
+
+def test_gate1_full_pass_with_signed_bp_attestation_and_first_release_bootstrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import tendcf.lock_fetch as lf_mod
+
+    upstream = tmp_path / "upstream-tendcf"
+    rev1, tree1 = _init_git_repo(upstream, {"README.md": b"v1\n"}, branch="master")
+
+    def _local_transport(
+        bare_repo: Path, _url: str, refspec: str, *, timeout: float, label: str, max_repo_bytes: int = 0
+    ) -> None:
+        env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+        r = subprocess.run(
+            ["git", "-C", str(bare_repo), "fetch", "--no-tags", str(upstream), refspec],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if r.returncode != 0:
+            raise LockFetchError(r.stderr)
+
+    monkeypatch.setattr(lf_mod, "_run_https_fetch", _local_transport)
+
+    tr_path, _ = _trust_root_with_keys(tmp_path, name="base-tr.json")
+    site_dir = tmp_path / "site-g1"
+    lock_p = _write_jcs(
+        site_dir / "site.lock",
+        {
+            "schema_version": 1,
+            "inputs": {
+                "tendcf": {
+                    "type": "git",
+                    "url": "https://github.com/frdminc/tendcf",
+                    "ref": "master",
+                    "rev": rev1,
+                    "tree": tree1,
+                }
+            },
+        },
+    )
+    site_repo = "https://github.com/example/site-private"
+    head_commit = "a" * 40
+    run_id = "job-b-prime-run-42"
+
+    bp_signed_p = tmp_path / "bp-signed.json"
+    bp_signed_p.write_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "gate1-branch-protection",
+                "repo": "https://github.com/frdminc/tendcf",
+                "run_id": run_id,
+                "checked_at": _now_utc_str(-30),
+                "branches": {
+                    "master": {
+                        "url": "https://api.github.com/repos/frdminc/tendcf/branches/master/protection",
+                        "required_pull_request_reviews": {"required_approving_review_count": 1},
+                        "allow_force_pushes": {"enabled": False},
+                        "allow_deletions": {"enabled": False},
+                        "enforce_admins": {"enabled": True},
+                    }
+                },
+                "signer": ATTEST_PUB,
+                "sig_alg": "ed25519",
+            },
+            ATTEST_SEED,
+        )
+    )
+
+    fb_signed_p = tmp_path / "first-release-bootstrap.json"
+    fb_signed_p.write_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "job-b-prime-first-release-bootstrap",
+                "site_repo": site_repo,
+                "head_commit": head_commit,
+                "job_b_prime_run_id": run_id,
+                "tendcf_url": "https://github.com/frdminc/tendcf",
+                "tendcf_branch": "master",
+                "resolved_tendcf_rev": rev1,
+                "resolved_tendcf_tree": tree1,
+                "resolved_at": _now_utc_str(-30),
+                "signer": ATTEST_PUB,
+                "sig_alg": "ed25519",
+            },
+            ATTEST_SEED,
+        )
+    )
+    cache_dir = tmp_path / "cache"
+
+    # Full Gate 1 pass on FIRST RELEASE using signed BP attestation + signed Job B' bootstrap!
+    rc = cli_main(
+        [
+            "lock",
+            "gate1",
+            "--site-lock",
+            str(lock_p),
+            "--base-site-lock",
+            str(lock_p),
+            "--base-trust-root",
+            str(tr_path),
+            "--head-trust-root",
+            str(tr_path),
+            "--first-release-bootstrap",
+            str(fb_signed_p),
+            "--site-repo",
+            site_repo,
+            "--head-commit",
+            head_commit,
+            "--branch-protection-file",
+            str(bp_signed_p),
+            "--expected-run-id",
+            run_id,
+            "--fetch",
+            "--input-cache",
+            str(cache_dir),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "passed"
+    assert out["gate1_complete"] is True
+    assert out["incomplete_checks"] == []
+    assert out["release_baseline"] == "first_release_authenticated"
+    assert out["branch_protection_source"] == "signed_attestation"
+    assert out["branch_protection_signer"] == ATTEST_PUB
+    assert out["first_release_bootstrap_signer"] == ATTEST_PUB
+
+    # Signed BP attestation WITHOUT --expected-run-id stays partial (prevents cross-run replay)!
+    rc_no_run = cli_main(
+        [
+            "lock",
+            "gate1",
+            "--site-lock",
+            str(lock_p),
+            "--base-site-lock",
+            str(lock_p),
+            "--base-trust-root",
+            str(tr_path),
+            "--head-trust-root",
+            str(tr_path),
+            "--first-release-bootstrap",
+            str(fb_signed_p),
+            "--site-repo",
+            site_repo,
+            "--head-commit",
+            head_commit,
+            "--branch-protection-file",
+            str(bp_signed_p),
+            "--fetch",
+            "--input-cache",
+            str(cache_dir),
+        ]
+    )
+    assert rc_no_run == 1
+    err_no_run = capsys.readouterr().err
+    assert "branch_protection_run_binding" in err_no_run
+    assert "first_release_bootstrap_run_binding" in err_no_run
+
+    # BP attestation signed with ceremony_keys (wrong role!) MUST hard-refuse even with --allow-partial!
+    bp_wrong_role_p = tmp_path / "bp-wrong-role.json"
+    bp_wrong_role_p.write_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "gate1-branch-protection",
+                "repo": "https://github.com/frdminc/tendcf",
+                "run_id": run_id,
+                "checked_at": _now_utc_str(-30),
+                "branches": {
+                    "master": {
+                        "url": "https://api.github.com/repos/frdminc/tendcf/branches/master/protection",
+                        "required_pull_request_reviews": {"required_approving_review_count": 1},
+                        "allow_force_pushes": {"enabled": False},
+                        "allow_deletions": {"enabled": False},
+                        "enforce_admins": {"enabled": True},
+                    }
+                },
+                "signer": CEREMONY_PUB,
+                "sig_alg": "ed25519",
+            },
+            CEREMONY_SEED,
+        )
+    )
+    rc_bad_sig = cli_main(
+        [
+            "lock",
+            "gate1",
+            "--site-lock",
+            str(lock_p),
+            "--base-site-lock",
+            str(lock_p),
+            "--base-trust-root",
+            str(tr_path),
+            "--head-trust-root",
+            str(tr_path),
+            "--base-is-previous-release",
+            "--branch-protection-file",
+            str(bp_wrong_role_p),
+            "--expected-run-id",
+            run_id,
+            "--allow-partial",
+        ]
+    )
+    assert rc_bad_sig == 1
+    assert "not enrolled" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# 4. Job B' AI review attestation & Live HTTPS AI transport (H7)
+# ---------------------------------------------------------------------------
+
+
+def test_job_b_prime_signed_ai_attestation_and_live_https_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import tendcf.ai_reviewer as ai_mod
+
+    tr_path, tr = _trust_root_with_keys(tmp_path)
+    store_dir = _make_private_dir(tmp_path / "ai-store")
+    verdicts_p = store_dir / "import-verdicts.json"
+
+    rec_dir = tmp_path / "good-recipe"
+    shutil.copytree(NIX_FIXTURES / "positive", rec_dir)
+    scan = scan_recipe_tree_dir(rec_dir)
+    assert scan.ok is True
+    assert len(scan.verified_files) >= 1
+
+    # Record advisory verdict
+    st, _, _ = record_recipe_verdict(
+        rec_dir,
+        ImportVerdictStore(verdicts={}),
+        ai_status="accept",
+        ai_reviewer="local-advisory",
+        ai_summary="Looks clean locally.",
+    )
+    save_import_verdicts(verdicts_p, st, schemas=SCHEMAS)
+
+    run_id = "job-b-prime-ai-99"
+    ai_att_p = tmp_path / "ai-att.json"
+    ai_att_p.write_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "job-b-prime-ai-review",
+                "tree": scan.tree,
+                "frontend": "nix",
+                "static_scan_status": "pass",
+                "ai_status": "accept",
+                "reviewer": "codex/gpt-6.2-astra",
+                "summary": "Verified clean by Job B' AI reviewer.",
+                "run_id": run_id,
+                "reviewed_at": _now_utc_str(-20),
+                "signer": ATTEST_PUB,
+                "sig_alg": "ed25519",
+            },
+            ATTEST_SEED,
+        )
+    )
+
+    # 4a. Signed AI attestation passes --strict-release!
+    rc_att = cli_main(
+        [
+            "recipe",
+            "verify",
+            str(rec_dir),
+            "--verdicts",
+            str(verdicts_p),
+            "--trust-root",
+            str(tr_path),
+            "--strict-release",
+            "--ai-attestation",
+            str(ai_att_p),
+            "--expected-run-id",
+            run_id,
+            "--json",
+        ]
+    )
+    assert rc_att == 0
+    att_out = json.loads(capsys.readouterr().out)
+    assert att_out["ok"] is True
+    assert att_out["advisory_ai_verdict"] is False
+    assert att_out["ai_review"]["reviewer"] == "codex/gpt-6.2-astra"
+
+    # Missing --expected-run-id or wrong run_id -> REFUSED!
+    rc_no_run = cli_main(
+        [
+            "recipe",
+            "verify",
+            str(rec_dir),
+            "--verdicts",
+            str(verdicts_p),
+            "--trust-root",
+            str(tr_path),
+            "--strict-release",
+            "--ai-attestation",
+            str(ai_att_p),
+        ]
+    )
+    assert rc_no_run == 1
+    assert "--expected-run-id" in capsys.readouterr().err
+
+    # 4b. Live HTTPS AI reviewer transport validation & security checks
+    with pytest.raises(AIReviewerError, match="https://"):
+        validate_ai_endpoint_url("http://ai.example.com/v1/chat/completions")
+    with pytest.raises(AIReviewerError, match="credentials"):
+        validate_ai_endpoint_url("https://user:pass@ai.example.com/v1/chat/completions")
+    with pytest.raises(AIReviewerError, match="fragment"):
+        validate_ai_endpoint_url("https://ai.example.com/v1/chat/completions#frag")
+    with pytest.raises(AIReviewerError, match="timeout"):
+        validate_ai_timeout(float("nan"))
+
+    # Token file rejects group/world readable 0644 and accepts owner-only 0600!
+    tok_p = tmp_path / "ai.token"
+    tok_p.write_text("sk-test-token-12345\n", encoding="utf-8")
+    os.chmod(tok_p, 0o644)
+    with pytest.raises(AIReviewerError, match="group/world permissions"):
+        read_ai_token_file(tok_p)
+    os.chmod(tok_p, 0o600)
+    assert read_ai_token_file(tok_p) == "sk-test-token-12345"
+
+    # Request payload uses in-memory verified_files and untrusted-data framing
+    req_bytes = build_untrusted_recipe_review_payload(scan, model="gpt-6.2-astra")
+    req_obj = json.loads(req_bytes.decode("utf-8"))
+    assert req_obj["response_format"] == {"type": "json_object"}
+    assert "UNTRUSTED DATA" in req_obj["messages"][0]["content"]
+    user_payload = json.loads(req_obj["messages"][1]["content"])
+    assert user_payload["tree"] == scan.tree
+    assert user_payload["untrusted_recipe_data"] is True
+
+    # Strict response parser rejects prose/mismatched tree/bad verdict
+    bad_prose = json.dumps({"choices": [{"message": {"content": "Sure! ```json {} ```"}}]}).encode()
+    with pytest.raises(AIReviewerError, match="strict JSON"):
+        parse_ai_review_response_json(bad_prose, expected_tree=scan.tree, model="gpt-6.2-astra")
+
+    wrong_tree = json.dumps(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {"verdict": "accept", "tree": "f" * 40, "summary": "Wrong tree."}
+                        )
+                    }
+                }
+            ]
+        }
+    ).encode()
+    with pytest.raises(AIReviewerError, match="does not match verified recipe tree"):
+        parse_ai_review_response_json(wrong_tree, expected_tree=scan.tree, model="gpt-6.2-astra")
+
+    # End-to-end CLI --strict-release --ai-endpoint (hermetic mocked HTTPS POST)
+    good_resp = json.dumps(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "verdict": "accept",
+                                "tree": scan.tree,
+                                "summary": "Pure Nix attrset with no network or escape.",
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+    ).encode()
+    monkeypatch.setattr(ai_mod, "_post_https_ai_request", lambda *a, **kw: good_resp)
+
+    rc_https = cli_main(
+        [
+            "recipe",
+            "verify",
+            str(rec_dir),
+            "--verdicts",
+            str(verdicts_p),
+            "--trust-root",
+            str(tr_path),
+            "--strict-release",
+            "--ai-endpoint",
+            "https://ai.example.com/v1/chat/completions",
+            "--ai-model",
+            "gpt-6.2-astra",
+            "--ai-token-file",
+            str(tok_p),
+            "--json",
+        ]
+    )
+    assert rc_https == 0
+    https_out = json.loads(capsys.readouterr().out)
+    assert https_out["ok"] is True
+    assert https_out["advisory_ai_verdict"] is False
+    assert https_out["ai_review"]["reviewer"] == "https-ai:gpt-6.2-astra"
+
+    # Reject response fails closed!
+    reject_resp = json.dumps(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "verdict": "reject",
+                                "tree": scan.tree,
+                                "summary": "Suspicious obfuscated logic.",
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+    ).encode()
+    monkeypatch.setattr(ai_mod, "_post_https_ai_request", lambda *a, **kw: reject_resp)
+    rc_rej = cli_main(
+        [
+            "recipe",
+            "verify",
+            str(rec_dir),
+            "--verdicts",
+            str(verdicts_p),
+            "--trust-root",
+            str(tr_path),
+            "--strict-release",
+            "--ai-endpoint",
+            "https://ai.example.com/v1/chat/completions",
+            "--ai-model",
+            "gpt-6.2-astra",
+            "--ai-token-file",
+            str(tok_p),
+        ]
+    )
+    assert rc_rej == 1
+    assert "returned 'reject'" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# 5. Standalone `tendcf attest` CLI subcommands
+# ---------------------------------------------------------------------------
+
+
+def test_tendcf_attest_cli_subcommands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    tr_path, _ = _trust_root_with_keys(tmp_path)
+    site_repo = "https://github.com/example/site-private"
+    head_commit = "a" * 40
+    run_id = "gh-run-777"
+
+    cm_p = tmp_path / "cm.json"
+    cm_p.write_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "gate5-ceremony-marker",
+                "marker_id": "ceremony-cli-1",
+                "site_repo": site_repo,
+                "head_commit": head_commit,
+                "issued_at": _now_utc_str(-30),
+                "expires_at": _now_utc_str(3600),
+                "admits": {"added_inputs": ["acme"]},
+                "signer": CEREMONY_PUB,
+                "sig_alg": "ed25519",
+            },
+            CEREMONY_SEED,
+        )
+    )
+    assert (
+        cli_main(
+            [
+                "attest",
+                "verify-ceremony",
+                str(cm_p),
+                "--trust-root",
+                str(tr_path),
+                "--site-repo",
+                site_repo,
+                "--head-commit",
+                head_commit,
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["marker_id"] == "ceremony-cli-1"
+
+    bp_p = tmp_path / "bp.json"
+    bp_p.write_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "gate1-branch-protection",
+                "repo": "https://github.com/frdminc/tendcf",
+                "run_id": run_id,
+                "checked_at": _now_utc_str(-30),
+                "branches": {
+                    "master": {
+                        "url": "https://api.github.com/repos/frdminc/tendcf/branches/master/protection",
+                        "required_pull_request_reviews": {"required_approving_review_count": 1},
+                        "allow_force_pushes": {"enabled": False},
+                        "allow_deletions": {"enabled": False},
+                        "enforce_admins": {"enabled": True},
+                    }
+                },
+                "signer": ATTEST_PUB,
+                "sig_alg": "ed25519",
+            },
+            ATTEST_SEED,
+        )
+    )
+    assert (
+        cli_main(
+            [
+                "attest",
+                "verify-branch-protection",
+                str(bp_p),
+                "--trust-root",
+                str(tr_path),
+                "--expected-run-id",
+                run_id,
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    fb_p = tmp_path / "fb.json"
+    fb_p.write_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "job-b-prime-first-release-bootstrap",
+                "site_repo": site_repo,
+                "head_commit": head_commit,
+                "job_b_prime_run_id": run_id,
+                "tendcf_url": "https://github.com/frdminc/tendcf",
+                "tendcf_branch": "master",
+                "resolved_tendcf_rev": "c" * 40,
+                "resolved_tendcf_tree": "d" * 40,
+                "resolved_at": _now_utc_str(-30),
+                "signer": ATTEST_PUB,
+                "sig_alg": "ed25519",
+            },
+            ATTEST_SEED,
+        )
+    )
+    assert (
+        cli_main(
+            [
+                "attest",
+                "verify-bootstrap",
+                str(fb_p),
+                "--trust-root",
+                str(tr_path),
+                "--site-repo",
+                site_repo,
+                "--head-commit",
+                head_commit,
+                "--expected-run-id",
+                run_id,
+                "--expected-rev",
+                "c" * 40,
+                "--expected-tree",
+                "d" * 40,
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["resolved_tendcf_rev"] == "c" * 40
+
+    ai_p = tmp_path / "ai.json"
+    ai_p.write_bytes(
+        _sign_jcs_doc(
+            {
+                "schema_version": 1,
+                "attestation_kind": "job-b-prime-ai-review",
+                "tree": "b" * 40,
+                "frontend": "nix",
+                "static_scan_status": "pass",
+                "ai_status": "accept",
+                "reviewer": "codex/gpt-6.2-astra",
+                "summary": "Clean.",
+                "run_id": run_id,
+                "reviewed_at": _now_utc_str(-30),
+                "signer": ATTEST_PUB,
+                "sig_alg": "ed25519",
+            },
+            ATTEST_SEED,
+        )
+    )
+    assert (
+        cli_main(
+            [
+                "attest",
+                "verify-ai-review",
+                str(ai_p),
+                "--trust-root",
+                str(tr_path),
+                "--expected-tree",
+                "b" * 40,
+                "--expected-run-id",
+                run_id,
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["ai_status"] == "accept"

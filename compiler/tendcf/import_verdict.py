@@ -50,7 +50,7 @@ import tempfile
 import threading
 from collections import deque
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -354,6 +354,7 @@ class StaticScanResult:
     scanned_nix_files: tuple[str, ...]
     findings: tuple[StaticScanFinding, ...]
     scanner_version: int = STATIC_SCANNER_VERSION
+    verified_files: tuple[tuple[str, bytes], ...] = field(default=(), repr=False, compare=False)
 
     @property
     def ok(self) -> bool:
@@ -1297,6 +1298,7 @@ def _read_tree_and_scan_single_pass(
         hash_alg=hash_alg,
         scanned_nix_files=tuple(sorted(scanned)),
         findings=tuple(all_findings),
+        verified_files=tuple(sorted((k, v[0]) for k, v in files_map.items())),
     )
     return scan_result, files_map, sorted(dirs_list)
 
@@ -1841,26 +1843,47 @@ def _evaluate_verdict_against_live_scan(
             f"REFUSED: verdict tree digest mismatch ({verdict.tree} != {live_scan.tree})"
         )
 
-    # H6: ceremony_override NEVER authenticates itself! Requires an independent
-    # Gate 5 ceremony_verifier callback authenticating the marker for this exact tree.
-    has_authenticated_override = False
-    if verdict.ceremony_override is not None:
-        if (
-            ceremony_verifier is not None
-            and hmac.compare_digest(verdict.ceremony_override.bound_tree, live_scan.tree)
-            and ceremony_verifier(verdict.ceremony_override, live_scan.tree) is True
-        ):
-            has_authenticated_override = True
+    # H6 + Step 6d: ceremony_override NEVER authenticates itself! Requires an independent
+    # Gate 5 ceremony_verifier callback authenticating the marker for this exact tree
+    # and (when the verifier supports status binding) the exact negative status overridden.
+    def _override_authenticated_for(*, static_status: str, ai_status: str) -> bool:
+        if verdict.ceremony_override is None or ceremony_verifier is None:
+            return False
+        if not hmac.compare_digest(verdict.ceremony_override.bound_tree, live_scan.tree):
+            return False
+        verify_with_status = getattr(ceremony_verifier, "verify_override", None)
+        if callable(verify_with_status):
+            return (
+                verify_with_status(
+                    verdict.ceremony_override,
+                    live_scan.tree,
+                    static_scan_status=static_status,
+                    ai_status=ai_status,
+                )
+                is True
+            )
+        return ceremony_verifier(verdict.ceremony_override, live_scan.tree) is True
 
     warnings: list[str] = []
 
     # 1. Static scan gate (live scan is authoritative; recorded verdict is advisory!).
     if not live_scan.ok or verdict.static_scan_status != "pass":
-        if not has_authenticated_override:
+        eff_ai_review = verdict.ai_review
+        eff_ai_status = verdict.ai_review.status
+        if strict_release and verdict.ai_review.status != "reject":
+            # In strict_release (Job B'), never let an advisory recorded 'accept' satisfy
+            # a ceremony override without live AI verification (use live AI result, or
+            # 'unavailable' if no live AI reviewer is configured).
+            if live_ai_reviewer is not None:
+                eff_ai_review = live_ai_reviewer(live_scan)
+                eff_ai_status = eff_ai_review.status
+            else:
+                eff_ai_status = "unavailable"
+        if not _override_authenticated_for(static_status="fail", ai_status=eff_ai_status):
             rules = ", ".join(sorted({f.rule for f in live_scan.findings})) or "recorded-fail"
             unauth_note = (
                 " (unauthenticated ceremony_override in JSON is ignored without an independent "
-                "Gate 5 ceremony verifier)"
+                "Gate 5 ceremony verifier covering this exact tree and failure status)"
                 if verdict.ceremony_override is not None
                 else ""
             )
@@ -1880,10 +1903,10 @@ def _evaluate_verdict_against_live_scan(
             frontend="nix",
             live_scan=live_scan,
             verdict=verdict,
-            effective_ai_review=verdict.ai_review,
+            effective_ai_review=eff_ai_review,
             advisory_ai_verdict=not strict_release,
             overridden=True,
-            needs_ai_rescan=verdict.ai_review.status == "unavailable",
+            needs_ai_rescan=eff_ai_status == "unavailable",
             warnings=tuple(warnings),
         )
 
@@ -1891,10 +1914,10 @@ def _evaluate_verdict_against_live_scan(
     # authenticated Gate 5 ceremony override is verified (plugin-layout.md §4 item 2.2),
     # even in strict_release with a fresh AI accept!
     if verdict.ai_review.status == "reject":
-        if not has_authenticated_override:
+        if not _override_authenticated_for(static_status="pass", ai_status="reject"):
             unauth_note = (
                 " (unauthenticated ceremony_override in JSON is ignored without an independent "
-                "Gate 5 ceremony verifier)"
+                "Gate 5 ceremony verifier covering this exact tree and failure status)"
                 if verdict.ceremony_override is not None
                 else ""
             )
@@ -1925,7 +1948,7 @@ def _evaluate_verdict_against_live_scan(
     # Require a live AI reviewer callback on the verified digest (or authenticated Gate 5 override).
     if strict_release:
         if live_ai_reviewer is None:
-            if has_authenticated_override:
+            if _override_authenticated_for(static_status="pass", ai_status="unavailable"):
                 assert verdict.ceremony_override is not None
                 warnings.append(
                     f"CEREMONY-OVERRIDE authenticated ({verdict.ceremony_override.marker_id}) "
@@ -1962,7 +1985,7 @@ def _evaluate_verdict_against_live_scan(
                 needs_ai_rescan=False,
                 warnings=tuple(warnings),
             )
-        if not has_authenticated_override:
+        if not _override_authenticated_for(static_status="pass", ai_status=fresh_ai.status):
             raise ImportVerdictError(
                 f"REFUSED: strict release (Job B') live AI review returned {fresh_ai.status!r} "
                 f"for recipe tree {live_scan.tree}: {fresh_ai.summary}"

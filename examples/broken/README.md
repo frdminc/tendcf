@@ -629,6 +629,23 @@ Step 6c (`docs/architecture/change-process.md` §2 rule 6/7, §6 gate 1/2; `docs
 | 294 | `294-import-verdicts-key-tree-mismatch` | `import-verdicts.json` map key differing from `entry.tree` | cross-file |
 | 295 | `295-import-verdicts-override-tree-mismatch` | `import-verdicts.json` `ceremony_override.bound_tree` differing from `entry.tree` | cross-file |
 
+## Step 6d attestations & Gate 5 ceremony markers (`ceremony-marker.schema.json`, `branch-protection-attestation.schema.json`, `first-release-bootstrap.schema.json`, `ai-review-attestation.schema.json`) cases (296-305)
+
+Step 6d (`docs/architecture/change-process.md` §6 gate 1/5, §10; `docs/architecture/plugin-layout.md` §4): canonical RFC 8785 JSON schemas for Ed25519-signed Gate 5 ceremony markers, signed Gate 1 branch-protection attestations, Job B' first-release bootstrap attestations, Job B' signed AI recipe review attestations, and `site-trust-root.json` key role separation.
+
+| # | Case | Broken input | Caught by |
+|---|------|--------------|-----------|
+| 296 | `296-trust-root-key-role-overlap` | `site-trust-root.json` enrolling the same Ed25519 key in both `ceremony_keys` and `attestation_keys` | cross-file |
+| 297 | `297-trust-root-bad-key-format` | `site-trust-root.json` with non-Ed25519 key string in `ceremony_keys` | schema (`pattern`) |
+| 298 | `298-ceremony-marker-empty-admits` | `ceremony-marker.json` with empty `admits: {}` | schema (`minProperties`) |
+| 299 | `299-ceremony-marker-wrong-kind` | `ceremony-marker.json` with mismatched `attestation_kind` | schema (`const`) |
+| 300 | `300-ceremony-marker-expired-before-issued` | `ceremony-marker.json` with `expires_at <= issued_at` | cross-file |
+| 301 | `301-branch-protection-bad-run-id` | `branch-protection-attestation.json` with whitespace in `run_id` | schema (`pattern`) |
+| 302 | `302-branch-protection-empty-branches` | `branch-protection-attestation.json` with empty `branches: {}` | schema (`minProperties`) |
+| 303 | `303-first-release-bootstrap-bad-rev` | `first-release-bootstrap.json` with non-hex `resolved_tendcf_rev` | schema (`pattern`) |
+| 304 | `304-ai-review-attestation-unavailable-status` | `ai-review-attestation.json` with `ai_status: "unavailable"` | schema (`enum`) |
+| 305 | `305-ai-review-attestation-guile-frontend` | `ai-review-attestation.json` declaring `frontend: "guile"` | schema (`const`) |
+
 ## Every class has a fixture
 
 `check_class_coverage()` asks the declarations' question from the other

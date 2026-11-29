@@ -22,11 +22,27 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .ai_reviewer import (
+    DEFAULT_AI_TIMEOUT,
+    AIReviewConfig,
+    AIReviewerError,
+    make_https_ai_reviewer,
+)
+from .attestation import (
+    AttestationError,
+    CeremonyOverrideVerifier,
+    load_and_verify_ceremony_marker,
+    make_attested_ai_reviewer,
+)
 from .import_verdict import (
+    AIReviewRecord,
+    CeremonyOverrideRecord,
     ImportVerdictError,
+    StaticScanResult,
     find_verdicts_needing_ai_rescan,
     load_import_verdicts,
     record_recipe_verdict,
@@ -39,6 +55,7 @@ from .lockfile import LockfileError
 from .plugins import in_tree_tendcf_for_file
 from .sitemodel import Schemas
 from .trust_root import (
+    DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS,
     DEFAULT_TRUST_ROOT,
     SiteTrustRoot,
     TrustRootError,
@@ -100,6 +117,136 @@ def resolve_policy_trust_root(
     return find_and_load_site_trust_root(ws.private_dir, schemas=schemas)
 
 
+def add_step6d_verifier_args(parser: argparse.ArgumentParser) -> None:
+    """Attach shared Step 6d Gate 5 ceremony-marker and Job B' live AI reviewer CLI flags."""
+    parser.add_argument(
+        "--ceremony-marker",
+        dest="ceremony_marker",
+        help=(
+            "Ed25519-signed Gate 5 ceremony-marker.json verified against protected-base "
+            "ceremony_keys (requires --site-repo and --head-commit)"
+        ),
+    )
+    parser.add_argument(
+        "--site-repo",
+        dest="site_repo",
+        help="canonical HTTPS URL of site-private (required with --ceremony-marker)",
+    )
+    parser.add_argument(
+        "--head-commit",
+        dest="head_commit",
+        help="PR head Git commit hash (required with --ceremony-marker)",
+    )
+    parser.add_argument(
+        "--ai-attestation",
+        dest="ai_attestation",
+        help=(
+            "Ed25519-signed Job B' ai-review-attestation.json verified against protected-base "
+            "attestation_keys (requires --expected-run-id; mutually exclusive with --ai-endpoint)"
+        ),
+    )
+    parser.add_argument(
+        "--expected-run-id",
+        dest="expected_run_id",
+        help="exact ASCII Job B' run_id required to bind --ai-attestation",
+    )
+    parser.add_argument(
+        "--ai-attestation-max-age",
+        dest="ai_attestation_max_age",
+        type=int,
+        default=None,
+        help="maximum age in seconds for --ai-attestation reviewed_at (default 3600)",
+    )
+    parser.add_argument(
+        "--ai-endpoint",
+        dest="ai_endpoint",
+        help="Job B' live HTTPS OpenAI-compatible chat-completions endpoint (requires --ai-model)",
+    )
+    parser.add_argument(
+        "--ai-model",
+        dest="ai_model",
+        help="AI reviewer model identifier (required with --ai-endpoint)",
+    )
+    parser.add_argument(
+        "--ai-token-file",
+        dest="ai_token_file",
+        help="owner-only (0600/0400) regular file holding bearer token for --ai-endpoint",
+    )
+    parser.add_argument(
+        "--ai-timeout",
+        dest="ai_timeout",
+        type=float,
+        default=None,
+        help=f"timeout in seconds for --ai-endpoint (default {int(DEFAULT_AI_TIMEOUT)})",
+    )
+
+
+def build_step6d_verifiers(
+    args: argparse.Namespace,
+    *,
+    trust_root: SiteTrustRoot,
+    schemas: Schemas | None,
+) -> tuple[Callable[[StaticScanResult], AIReviewRecord] | None, CeremonyOverrideVerifier | None]:
+    """Construct verified Step 6d `(live_ai_reviewer, ceremony_verifier)` callbacks from CLI args."""
+    ai_att = getattr(args, "ai_attestation", None)
+    ai_ep = getattr(args, "ai_endpoint", None)
+    if ai_att is not None and ai_ep is not None:
+        raise TrustRootError("pass at most one of --ai-attestation FILE or --ai-endpoint URL")
+
+    live_ai: Callable[[StaticScanResult], AIReviewRecord] | None = None
+    if ai_att is not None:
+        exp_run = getattr(args, "expected_run_id", None)
+        if not exp_run:
+            raise TrustRootError(
+                "--ai-attestation requires --expected-run-id to bind the Job B' run"
+            )
+        max_age_raw = getattr(args, "ai_attestation_max_age", None)
+        max_age = (
+            int(max_age_raw)
+            if max_age_raw is not None
+            else DEFAULT_BRANCH_PROTECTION_MAX_AGE_SECONDS
+        )
+        live_ai = make_attested_ai_reviewer(
+            Path(ai_att).expanduser(),
+            trust_root=trust_root,
+            expected_run_id=exp_run,
+            schemas=schemas,
+            max_age_seconds=max_age,
+        )
+    elif ai_ep is not None:
+        model = getattr(args, "ai_model", None)
+        if not model:
+            raise AIReviewerError("--ai-endpoint requires --ai-model")
+        tok_raw = getattr(args, "ai_token_file", None)
+        timeout_raw = getattr(args, "ai_timeout", None)
+        live_ai = make_https_ai_reviewer(
+            AIReviewConfig(
+                endpoint_url=ai_ep,
+                model=model,
+                token_file=Path(tok_raw).expanduser() if tok_raw is not None else None,
+                timeout=float(timeout_raw) if timeout_raw is not None else DEFAULT_AI_TIMEOUT,
+            )
+        )
+
+    ceremony_verifier: CeremonyOverrideVerifier | None = None
+    cm_path = getattr(args, "ceremony_marker", None)
+    if cm_path is not None:
+        site_repo = getattr(args, "site_repo", None)
+        head_commit = getattr(args, "head_commit", None)
+        if not site_repo or not head_commit:
+            raise TrustRootError("--ceremony-marker requires --site-repo URL and --head-commit SHA")
+        marker = load_and_verify_ceremony_marker(
+            Path(cm_path).expanduser(),
+            trust_root=trust_root,
+            expected_site_repo=site_repo,
+            expected_head_commit=head_commit,
+            schemas=schemas,
+        )
+        ceremony_verifier = CeremonyOverrideVerifier(marker)
+
+    return live_ai, ceremony_verifier
+
+
 def cmd_recipe_scan(args: argparse.Namespace) -> int:
     try:
         validate_recipe_frontend(args.frontend)
@@ -159,6 +306,44 @@ def cmd_recipe_record(args: argparse.Namespace) -> int:
         verdicts_path = Path(args.verdicts).expanduser()
         recipe_path = Path(args.recipe_dir).expanduser()
 
+        verified_override: CeremonyOverrideRecord | None = None
+        if args.ceremony_marker is not None:
+            if not args.site_repo or not args.head_commit:
+                raise TrustRootError(
+                    "--ceremony-marker requires --site-repo URL and --head-commit SHA"
+                )
+            marker = load_and_verify_ceremony_marker(
+                Path(args.ceremony_marker).expanduser(),
+                trust_root=trust_root,
+                expected_site_repo=args.site_repo,
+                expected_head_commit=args.head_commit,
+                schemas=schemas,
+            )
+            pre_scan = scan_recipe_tree_dir(
+                recipe_path,
+                frontend=args.frontend,
+                hash_alg=args.hash_alg,
+                entry_relpath=args.entry,
+            )
+            matching = [r for r in marker.admits.recipe_overrides if r.tree == pre_scan.tree]
+            if not matching:
+                raise AttestationError(
+                    f"Gate 5 REFUSED: ceremony marker {marker.marker_id!r} does not admit a "
+                    f"recipe_override for scanned tree {pre_scan.tree}"
+                )
+            adm = matching[0]
+            if adm.static_scan_status != pre_scan.status or adm.ai_status != args.ai_status:
+                raise AttestationError(
+                    f"Gate 5 REFUSED: ceremony marker {marker.marker_id!r} admits "
+                    f"(static={adm.static_scan_status}, ai={adm.ai_status}) for tree "
+                    f"{pre_scan.tree}, not (static={pre_scan.status}, ai={args.ai_status})"
+                )
+            verified_override = CeremonyOverrideRecord(
+                marker_id=marker.marker_id,
+                bound_tree=pre_scan.tree,
+                reason=adm.reason,
+            )
+
         def _mutate(current_store: Any) -> tuple[Any, Any]:
             new_store, verdict, warnings = record_recipe_verdict(
                 recipe_path,
@@ -171,7 +356,7 @@ def cmd_recipe_record(args: argparse.Namespace) -> int:
                 ai_summary=args.ai_summary,
                 without_ai=effective_without_ai,
                 human_ack=bool(args.human_ack),
-                ceremony_override=None,  # H6: never self-mint unauthenticated overrides via CLI!
+                ceremony_override=verified_override,
                 input_name=args.input_name,
                 namespace=args.namespace,
             )
@@ -235,6 +420,9 @@ def cmd_recipe_verify(args: argparse.Namespace) -> int:
         )
         verdicts_path = Path(args.verdicts).expanduser()
         store = load_import_verdicts(verdicts_path, schemas=schemas, allow_missing=False)
+        live_ai, ceremony_verifier = build_step6d_verifiers(
+            args, trust_root=trust_root, schemas=schemas
+        )
         check = verify_recipe_verdict(
             Path(args.recipe_dir).expanduser(),
             store,
@@ -243,6 +431,8 @@ def cmd_recipe_verify(args: argparse.Namespace) -> int:
             entry_relpath=args.entry,
             without_ai=effective_without_ai,
             strict_release=bool(args.strict_release),
+            live_ai_reviewer=live_ai,
+            ceremony_verifier=ceremony_verifier,
         )
     except (ImportVerdictError, TrustRootError, LockfileError, OSError) as exc:
         print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
@@ -338,6 +528,16 @@ def register_recipe_subparser(subparsers: argparse._SubParsersAction) -> None:
     )
     rr.add_argument("--input-name", dest="input_name", help="optional site.lock input slug provenance")
     rr.add_argument("--namespace", help="optional foreign namespace provenance")
+    rr.add_argument(
+        "--ceremony-marker",
+        dest="ceremony_marker",
+        help=(
+            "Ed25519-signed Gate 5 ceremony-marker.json verified against protected-base "
+            "ceremony_keys to record an authenticated ceremony_override (requires --site-repo and --head-commit)"
+        ),
+    )
+    rr.add_argument("--site-repo", dest="site_repo", help="canonical HTTPS URL of site-private")
+    rr.add_argument("--head-commit", dest="head_commit", help="PR head Git commit hash")
     rr.add_argument("--tendcf", help="tendcf checkout holding schema/ (default: $TENDCF_DIR or in-tree)")
     rr.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     rr.set_defaults(func=cmd_recipe_record)
@@ -372,6 +572,7 @@ def register_recipe_subparser(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         help="enforce Job B' strict mode (never trusts advisory stored AI verdicts without live AI review)",
     )
+    add_step6d_verifier_args(rv)
     rv.add_argument("--tendcf", help="tendcf checkout holding schema/ (default: $TENDCF_DIR or in-tree)")
     rv.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     rv.set_defaults(func=cmd_recipe_verify)

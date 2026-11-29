@@ -147,16 +147,20 @@ uv run tendcf compile \
   bare repo with Gate 1 Rule 3 `rev` ancestry and `tree` verification before
   promoting into the offline cache (`tendcf compile` and `tendcf lock verify`
   stay strictly offline). `tendcf lock gate1` enforces the protected-base
-  `site-trust-root.json` (`tendcf.url`, `tendcf.branches`, dual-change refusal,
-  PR-relative and release-relative change detection, previous-release descent,
-  and four-rule branch protection verification; offline
-  `--branch-protection-file` snapshots and `--first-release` bootstrap stay
-  `--allow-partial` until Step 6d adds signed attestation and Job B′ first-release
-  bootstrap binding). `tendcf recipe scan|record|verify`
-  and `tendcf eval-nix --verdicts FILE [--strict-release]` enforce D-b
-  whole-tree dir-fd digesting, deterministic Nix static scanning, advisory
-  `import-verdicts.json` verification, `external_import.without_ai` handling,
-  and fail-closed Guix/Guile refusal.
+  `site-trust-root.json` (`tendcf.url`, `tendcf.branches`, disjoint Ed25519
+  `ceremony_keys`/`attestation_keys`, dual-change refusal, PR-relative and
+  release-relative change detection, previous-release descent, four-rule
+  branch protection via live API or Ed25519-signed
+  `branch-protection-attestation.json`, Ed25519-signed Job B′
+  `--first-release-bootstrap`, and Ed25519-signed Gate 5 `--ceremony-marker`;
+  unsigned offline snapshots and bare `--first-release` stay `--allow-partial`).
+  `tendcf recipe scan|record|verify`, `tendcf eval-nix --verdicts FILE [--strict-release]`,
+  and `tendcf attest verify-{ceremony,branch-protection,bootstrap,ai-review}`
+  enforce D-b whole-tree dir-fd digesting, deterministic Nix static scanning,
+  advisory `import-verdicts.json` verification, `external_import.without_ai`
+  policy floors, fail-closed Guix/Guile refusal, cryptographically verified
+  Gate 5 recipe overrides (`--ceremony-marker`), and Job B′ live AI review
+  (`--ai-attestation` or strict HTTPS `--ai-endpoint`).
 - **XDG runtime state:** `workspace.state_dir()` (`$XDG_STATE_HOME/tendcf` or
   `~/.local/state/tendcf`) and `workspace.cache_dir()` (`$XDG_CACHE_HOME/tendcf`
   or `~/.cache/tendcf`) keep mutable state out of git checkouts.
