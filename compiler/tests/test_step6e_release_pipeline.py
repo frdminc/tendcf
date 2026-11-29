@@ -343,13 +343,20 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
                     compiled_count += 1
         assert compiled_count > 0 and compiled_count == doc_raw.count("python3 -I -S -c '")
 
-    # H1 + H2 + H8 + M3: Job A runs ONLY via workflow_dispatch (NEVER pull_request!), zero secrets, zero environments,
-    # explicit candidate head_commit checkout, pre-compile bound preflight verification, offline input-cache, persist-credentials: false!
+    # H1 + H2 + H8 + M1 + M3: Job A runs ONLY via workflow_dispatch (NEVER pull_request!), zero secrets, zero environments,
+    # correlated run-name, authenticated gh api binding poll (NEVER unauthenticated git fetch!), bounded offline input-cache, persist-credentials: false!
     assert set(ja_on.keys()) == {"workflow_dispatch"}
     assert "pull_request" not in ja_on
     assert "dispatch_nonce" in ja_on["workflow_dispatch"]["inputs"]
+    assert "preflight_run_id" in str(job_a_doc.get("run-name", ""))
+    assert "dispatch_nonce" in str(job_a_doc.get("run-name", ""))
     assert "secrets." not in job_a_raw
     assert "--filter=blob:none" not in job_a_raw
+    assert "--filter=blob:limit=4194304" in job_a_raw
+    assert "fetch.fsckObjects=true" in job_a_raw
+    assert "--foreign-limits" in job_a_raw
+    assert "git -C release-store fetch" not in job_a_raw
+    assert "contents/preflight/${PREFLIGHT_RUN_ID}.bound.json?ref=tendcf-releases" in job_a_raw
     assert "--input-cache input-cache" in job_a_raw
     assert job_a_doc.get("permissions") == {"contents": "read", "actions": "read", "pull-requests": "read"}
     assert "ref: ${{ steps.inputs.outputs.head_commit }}" in job_a_raw
@@ -368,18 +375,30 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     assert "pull_request" not in rel_on
     assert rel_on["push"]["branches"] == ["master"]
     assert "--filter=blob:none" not in rel_raw
+    assert "--filter=blob:limit=" in rel_raw
+    assert "fetch.fsckObjects=true" in rel_raw
+    assert "RUNS_JSON=" not in rel_raw  # H2: never pass large Actions run lists via env var (>128 KiB ARG_MAX)!
+    assert "display_title" in rel_raw  # M1: exact per-dispatch correlation via run-name!
     assert "JOB_B_PRIME_ATTESTATION_KEY_PEM" not in rel_raw
     assert "job-b-prime-preflight" in rel_doc["jobs"]
+    assert "job-b-prime-review-foreign" in rel_doc["jobs"]
     assert "job-b-prime-verify" in rel_doc["jobs"]
     assert "job-b-sign-release" in rel_doc["jobs"]
     assert "job-b-refresh-timestamp" in rel_doc["jobs"]
+    # H3: Keyless reviewer runs in a SEPARATE disposable job with ZERO environment and ZERO secrets!
+    rev_job = rel_doc["jobs"]["job-b-prime-review-foreign"]
+    assert "environment" not in rev_job
+    assert "secrets." not in yaml.safe_dump(rev_job)
+    assert rev_job.get("permissions") == {"contents": "read", "actions": "read", "pull-requests": "read"}
+    assert rel_doc["jobs"]["job-b-prime-verify"].get("needs") == ["job-b-prime-review-foreign"]
+    assert "run-foreign-reviewers" not in yaml.safe_dump(rel_doc["jobs"]["job-b-prime-verify"])
     assert rel_doc["jobs"]["job-b-sign-release"]["environment"] == "tendcf-release-signer"
     assert rel_doc["jobs"]["job-b-refresh-timestamp"]["environment"] == "tendcf-timestamp-refresher"
     assert rel_doc["jobs"]["job-b-sign-release"]["concurrency"]["cancel-in-progress"] is False
 
-    # Verify R2–R6 hardening: pre-execution gate-tools auth, H1/H2 write-preflight-auth + bind-preflight-dispatch +
-    # verify-preflight-auth (--bound-record), H3 split keyless run-foreign-reviewers + isolated sign-recipe-verdicts,
-    # H4/M2 materialize-tree, H5/H6 verify-signer-admission, H7 verify-refresh-admission + separate environment,
+    # Verify R2–R7 hardening: pre-execution gate-tools auth, H1/H2 write-preflight-auth + bind-preflight-dispatch +
+    # verify-preflight-auth (--bound-record), H3 separate disposable job-b-prime-review-foreign -> sign-recipe-verdicts,
+    # H4/M2 materialize-tree, H5 verify-refresh-admission full deployment identity, H6 verify-signer-admission,
     # M4 --expected-bootstrap-run-id, H7 --migration, M1 private values.
     assert "bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools" in rel_raw
     assert '"gate-tools/tools/release_pipeline.py", "write-preflight-auth"' in rel_raw
@@ -388,7 +407,9 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     assert '"--bound-record"' in rel_raw
     assert "bootstrap-verifier/tools/release_pipeline.py verify-signer-admission" in rel_raw
     assert "bootstrap-verifier/tools/release_pipeline.py verify-refresh-admission" in rel_raw
-    assert '"gate-tools/tools/release_pipeline.py", "run-foreign-reviewers"' in rel_raw
+    assert "--deployment-sha" in rel_raw
+    assert "--verifier-tendcf-rev" in rel_raw
+    assert '"bootstrap-verifier/tools/release_pipeline.py", "run-foreign-reviewers"' in rel_raw
     assert '"gate-tools/tools/release_pipeline.py", "sign-recipe-verdicts"' in rel_raw
     assert "gh workflow run tendcf-job-a.yml --repo \"$GH_REPO\" --ref master" in rel_raw
     assert "materialize-tree" in rel_raw
@@ -412,8 +433,8 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
             assert "published-inputs" not in run_cmd, f"M2 violation: published-inputs in {job_name}: {step.get('name')}"
             env_vals = " ".join(str(v) for v in (step.get("env") or {}).values())
             has_secret = "secrets." in env_vals
-            if "run-foreign-reviewers" in run_cmd:
-                assert not has_secret, f"H3 violation: keyless reviewer step holds secrets ({job_name}: {step.get('name')})"
+            if "run-foreign-reviewers" in run_cmd or "verify-refresh-admission" in run_cmd:
+                assert not has_secret, f"H3/H5 violation: admission/reviewer step holds secrets ({job_name}: {step.get('name')})"
             if "uv " in run_cmd or "schema_lint.py" in run_cmd:
                 assert not has_secret, f"H9 violation: step with uv/schema_lint holds secrets ({job_name}: {step.get('name')})"
                 if "uv pip install" in run_cmd:
@@ -1182,13 +1203,32 @@ def test_r5_h3_ordinary_foreign_recipe_review_through_promotion_cli(tmp_path: Pa
             "--pin-repo", f"dataonly={dataonly_mirror}",
             "--job-b-prime-run-id", "gha-bp-h3-1",
             "--ai-review-cmd", f"{sys.executable} -I -S {reviewer_py}",
-            "--output", str(raw_rv_path), "--json",
+            "--output", str(raw_rv_path), "--now", now_str, "--json",
         ],
         capture_output=True, text=True, env=scrub_env, check=False,
     )
     assert res_raw.returncode == 0, res_raw.stderr
     # Only executable `acme` is reviewed; pure data-only `dataonly` is skipped!
     assert json.loads(res_raw.stdout)["reviews"] == 1
+
+    # H7: Compiler `eval-nix --site --input-name` enforces the SAME committed `recipe-entrypoints.json` contract!
+    ep_site = tmp_path / "ep-contract-site"
+    ep_site.mkdir()
+    shutil.copy2(lock_p, ep_site / "site.lock")
+    shutil.copy2(base_tr_p, ep_site / "site-trust-root.json")
+    (ep_site / "recipe-entrypoints.json").write_text(json.dumps({"acme": "custom.expr"}), encoding="utf-8")
+    ep_recipe_dir = tmp_path / "ep-recipe"
+    ep_recipe_dir.mkdir()
+    (ep_recipe_dir / "other.expr").write_text("{ ok = 1; }\n", encoding="utf-8")
+    (ep_recipe_dir / "custom.expr").write_text("{ ok = 1; }\n", encoding="utf-8")
+    verdicts_empty = tmp_path / "empty-verdicts.json"
+    verdicts_empty.write_text('{"schema_version": 1, "verdicts": []}\n', encoding="utf-8")
+    assert cli_main([
+        "eval-nix", str(ep_recipe_dir / "other.expr"),
+        "--recipe-dir", str(ep_recipe_dir),
+        "--site", str(ep_site), "--input-name", "acme",
+        "--verdicts", str(verdicts_empty), "--require-verdict",
+    ]) == 1
 
     res_sign = subprocess.run(
         [

@@ -170,14 +170,54 @@ jobs:
           python3 -I -S -c '
           import json, os, re, subprocess, sys
           lock = json.load(open("head/site.lock", encoding="utf-8"))
+          base_lock = json.load(open("base/site.lock", encoding="utf-8")) if os.path.isfile("base/site.lock") else {"inputs": {}}
           for name, entry in sorted(lock["inputs"].items()):
               if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
                   sys.exit(f"REFUSED: unsafe input name {name!r}")
               url = entry["url"]
+              ref = entry["ref"]
               if not isinstance(url, str) or not url.startswith("https://"):
                   sys.exit(f"REFUSED: non-HTTPS input url for {name!r}")
+              if not isinstance(ref, str) or not ref or ref.startswith("-") or ".." in ref:
+                  sys.exit(f"REFUSED: unsafe ref for {name!r}")
               dst = os.path.join("pin-repos", f"{name}.git")
-              subprocess.run(["git", "clone", "--bare", url, dst], check=True)
+              blob_limit = "16777216" if name == "tendcf" else "4194304"
+              max_mirror_bytes = (256 if name == "tendcf" else 64) * 1024 * 1024
+              subprocess.run(["git", "init", "--bare", dst], check=True)
+              subprocess.run(["git", "-C", dst, "remote", "add", "origin", url], check=True)
+              refs_to_fetch = [ref]
+              prev_ref = (base_lock.get("inputs", {}).get(name) or {}).get("ref")
+              if isinstance(prev_ref, str) and prev_ref and prev_ref not in refs_to_fetch and not prev_ref.startswith("-") and ".." not in prev_ref:
+                  refs_to_fetch.append(prev_ref)
+              for rf in refs_to_fetch:
+                  if rf.startswith(("refs/heads/", "refs/tags/")):
+                      candidates = [f"+{rf}:{rf}"]
+                  elif name == "tendcf":
+                      candidates = [f"+refs/heads/{rf}:refs/heads/{rf}"]
+                  else:
+                      candidates = [f"+refs/heads/{rf}:refs/heads/{rf}", f"+refs/tags/{rf}:refs/tags/{rf}"]
+                  ok = False
+                  for spec in candidates:
+                      r = subprocess.run(
+                          [
+                              "git", "-C", dst, "-c", "fetch.fsckObjects=true",
+                              "fetch", "--no-tags", f"--filter=blob:limit={blob_limit}",
+                              "origin", spec,
+                          ],
+                          check=False,
+                      )
+                      if r.returncode == 0:
+                          ok = True
+                          break
+                  if not ok:
+                      sys.exit(f"REFUSED: bounded git fetch failed for {name!r} ref {rf!r} (M3)")
+              total_sz = sum(
+                  os.lstat(os.path.join(dp, fn)).st_size
+                  for dp, _, fns in os.walk(dst)
+                  for fn in fns
+              )
+              if total_sz > max_mirror_bytes:
+                  sys.exit(f"REFUSED: mirror {name!r} exceeded {max_mirror_bytes} byte cap (M3)")
           '
 
           set -- python3 -I -S bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools \
@@ -321,25 +361,32 @@ jobs:
             -f "preflight_run_id=$PREFLIGHT_RUN_ID" \
             -f "dispatch_nonce=$dispatch_nonce"
 
-          # Immediately bind this preflight record to ONE exact newly created Job A run+attempt BEFORE Job A compiles (H2)!
+          # Immediately bind this preflight record to ONE exact newly created Job A run+attempt BEFORE Job A compiles (H2, M1)!
+          # Project only the 5 tiny fields via `--jq` and stream over stdin (NEVER an env var >128 KiB ARG_MAX, H2!),
+          # correlating on the exact cryptographic `display_title == "tendcf Job A [<pf_id>:<dispatch_nonce>]"` (M1)!
           ja_run_id=""
           for _ in 1 2 3 4 5 6 7 8 9 10; do
             sleep 2
-            runs_json=$(gh api "repos/${GH_REPO}/actions/workflows/tendcf-job-a.yml/runs?event=workflow_dispatch&per_page=20")
-            cand=$(RUNS_JSON="$runs_json" BEFORE_IDS="$before_ids" PF_ISS="$pf_issued_at" python3 -I -S -c '
+            cand=$(gh api "repos/${GH_REPO}/actions/workflows/tendcf-job-a.yml/runs?event=workflow_dispatch&per_page=20" \
+              --jq '[.workflow_runs[] | {id, run_attempt, created_at, actor: (.triggering_actor.login // ""), display_title: (.display_title // "")}]' \
+              | BEFORE_IDS="$before_ids" PF_ISS="$pf_issued_at" PF_ID="$PREFLIGHT_RUN_ID" DISPATCH_NONCE="$dispatch_nonce" python3 -I -S -c '
           import json, os, sys
           before = {int(x) for x in os.environ["BEFORE_IDS"].split(",") if x.strip()}
           pf_iss = os.environ["PF_ISS"]
-          runs = json.loads(os.environ["RUNS_JSON"]).get("workflow_runs", [])
+          pf_id = os.environ["PF_ID"]
+          nonce = os.environ["DISPATCH_NONCE"]
+          expected_title = f"tendcf Job A [{pf_id}:{nonce}]"
+          runs = json.load(sys.stdin)
           fresh = [
               r for r in runs
               if int(r["id"]) not in before
-              and (r.get("triggering_actor") or {}).get("login") == "github-actions[bot]"
+              and r.get("actor") == "github-actions[bot]"
+              and r.get("display_title") == expected_title
               and r.get("created_at", "") >= pf_iss
               and int(r.get("run_attempt", 0)) == 1
           ]
           if len(fresh) > 1:
-              sys.exit("REFUSED: ambiguous concurrent bot-dispatched Job A runs during pre-compile binding (H2)")
+              sys.exit("REFUSED: ambiguous concurrent bot-dispatched Job A runs matching dispatch nonce (H2/M1)")
           if len(fresh) == 1:
               rid = fresh[0]["id"]
               print(f"gha-{rid}-1")
@@ -363,11 +410,193 @@ jobs:
           git -C release-store commit -m "preflight: bind ${PREFLIGHT_RUN_ID} exclusively to ${ja_run_id}"
           git -C release-store push "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" HEAD:refs/heads/tendcf-releases
 
-  # Stage 1 (after authorized Job A completes): plugin-free Job B' verifies preflight
-  # authorization independently (NEVER trusting Job A's context), authenticates gate-tools
-  # first, runs keyless hash-locked Gate 3 schema_lint, then runs pure-stdlib python3 -I -S
-  # job-b-prime and publishes an immutable per-run approval record (H2, H3, H5, H7, M2).
+  # Stage 1a (after authorized Job A completes): SEPARATE disposable ZERO-SECRET runner VM
+  # for untrusted external AI recipe reviewers (`H3`, `H4`, `M3`). Has NO environment, NO
+  # signing keys, and read-only permissions; transfers ONLY bounded `raw-recipe-reviews.json`
+  # bound to `gha-${{ github.run_id }}-${{ github.run_attempt }}` to the fresh signing VM!
+  job-b-prime-review-foreign:
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - name: Checkout durable release store read-only (tendcf-releases, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: tendcf-releases
+          path: release-store
+          persist-credentials: false
+
+      - name: Verify preflight metadata and pin bootstrap verifier on disposable reviewer VM (H1, H2, H3)
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -eu
+          gh run download "$RUN_ID" --repo "$GH_REPO" --name job-a-artifacts --dir job-a-out
+          pf_info=$(python3 -I -S -c '
+          import json, os, re, sys
+          pf_id = json.load(open("job-a-out/preflight-ref.json", encoding="utf-8"))["preflight_run_id"]
+          m = re.match(r"^gha-([0-9]+)-([0-9]+)\Z", pf_id)
+          if not m:
+              sys.exit("REFUSED: invalid preflight_run_id")
+          auth_path = os.path.join("release-store", "preflight", f"{pf_id}.json")
+          if not os.path.isfile(auth_path):
+              sys.exit(f"REFUSED: missing protected preflight record {auth_path}")
+          rec = json.load(open(auth_path, encoding="utf-8"))
+          for k in ("head_commit", "base_commit", "head_tree"):
+              if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", rec[k]):
+                  sys.exit(f"REFUSED: invalid protected preflight {k}")
+          print(pf_id, m.group(1), m.group(2), rec["pr_number"], rec["head_commit"], rec["base_commit"], rec["head_tree"])
+          ')
+          read -r pf_run_id pf_num pf_att pr_num head_commit base_commit expected_tree <<< "$pf_info"
+          mkdir -p preflight-api
+          gh api "repos/${GH_REPO}/actions/runs/${pf_num}/attempts/${pf_att}" > preflight-api/pf_run.json
+          gh api "repos/${GH_REPO}/pulls/${pr_num}" > preflight-api/pr.json
+          gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}" > preflight-api/ja_run.json
+          git clone --bare "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" site-mirror.git
+          git -C site-mirror.git fetch origin refs/heads/master:refs/remotes/origin/master "$base_commit" "$head_commit"
+          git -C site-mirror.git merge-base --is-ancestor "$base_commit" refs/remotes/origin/master
+          verifier_info=$(BASE_COMMIT="$base_commit" python3 -I -S -c '
+          import json, os, re, subprocess, sys
+          bc = os.environ["BASE_COMMIT"]
+          lock_raw = subprocess.check_output(["git", "-C", "site-mirror.git", "show", f"{bc}:site.lock"], text=True)
+          t = json.loads(lock_raw)["inputs"]["tendcf"]
+          for k in ("rev", "tree"):
+              if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", t[k]):
+                  sys.exit(f"REFUSED: invalid base tendcf {k}")
+          print(t["rev"], t["tree"])
+          ')
+          read -r verifier_rev verifier_tree <<< "$verifier_info"
+          {
+            echo "preflight_run_id=$pf_run_id"
+            echo "head_commit=$head_commit"
+            echo "base_commit=$base_commit"
+            echo "expected_tree=$expected_tree"
+            echo "verifier_rev=$verifier_rev"
+            echo "verifier_tree=$verifier_tree"
+            echo "job_a_run_id=gha-${RUN_ID}-${RUN_ATTEMPT}"
+            echo "site_repo=https://github.com/$GH_REPO"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout bootstrap verifier on disposable reviewer VM (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          repository: frdminc/tendcf
+          ref: ${{ steps.meta.outputs.verifier_rev }}
+          path: bootstrap-verifier
+          persist-credentials: false
+
+      - name: Verify preflight auth, materialize head, fetch bounded mirrors and run keyless reviewers (ZERO secrets, H3, H4, M3)
+        env:
+          PF_RUN_ID: ${{ steps.meta.outputs.preflight_run_id }}
+          JOB_A_RUN_ID: ${{ steps.meta.outputs.job_a_run_id }}
+          VERIFIER_TREE: ${{ steps.meta.outputs.verifier_tree }}
+          HEAD_COMMIT: ${{ steps.meta.outputs.head_commit }}
+          BASE_COMMIT: ${{ steps.meta.outputs.base_commit }}
+          EXPECTED_TREE: ${{ steps.meta.outputs.expected_tree }}
+          AI_REVIEW_CMD: ${{ vars.TENDCF_AI_REVIEW_CMD }}
+          JOB_BP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -eu
+          actual_vtree=$(git -C bootstrap-verifier rev-parse 'HEAD^{tree}')
+          if [ "$actual_vtree" != "$VERIFIER_TREE" ]; then
+            echo "REFUSED: bootstrap-verifier tree mismatch" >&2
+            exit 1
+          fi
+          python3 -I -S -c '
+          import json, os, subprocess, sys
+          pf_id = os.environ["PF_RUN_ID"]
+          pf = json.load(open("preflight-api/pf_run.json", encoding="utf-8"))
+          pr = json.load(open("preflight-api/pr.json", encoding="utf-8"))
+          ja = json.load(open("preflight-api/ja_run.json", encoding="utf-8"))
+          cmd = [
+              sys.executable, "-I", "-S", "bootstrap-verifier/tools/release_pipeline.py", "verify-preflight-auth",
+              "--auth-record", os.path.join("release-store", "preflight", f"{pf_id}.json"),
+              "--bound-record", os.path.join("release-store", "preflight", f"{pf_id}.bound.json"),
+              "--stage", "job-b-prime",
+              "--expected-preflight-run-id", pf_id,
+              "--preflight-workflow-name", str(pf.get("name") or ""),
+              "--preflight-event", str(pf.get("event") or ""),
+              "--preflight-status", str(pf.get("status") or ""),
+              "--preflight-conclusion", str(pf.get("conclusion") or ""),
+              "--pr-state", str(pr.get("state") or ""),
+              "--pr-head-sha", str((pr.get("head") or {}).get("sha") or ""),
+              "--pr-base-sha", str((pr.get("base") or {}).get("sha") or ""),
+              "--job-a-run-id", os.environ["JOB_A_RUN_ID"],
+              "--job-a-event", str(ja.get("event") or ""),
+              "--job-a-triggering-actor", str((ja.get("triggering_actor") or {}).get("login") or ""),
+              "--job-a-created-at", str(ja.get("created_at") or ""),
+              "--job-a-conclusion", str(ja.get("conclusion") or ""),
+              "--json",
+          ]
+          sys.exit(subprocess.call(cmd))
+          '
+          python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
+            --repo site-mirror.git --commit "$BASE_COMMIT" --output-dir base --json
+          python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
+            --repo site-mirror.git --commit "$HEAD_COMMIT" --expected-tree "$EXPECTED_TREE" --output-dir head --json
+          mkdir -p pin-repos raw-reviews
+          python3 -I -S -c '
+          import json, os, re, subprocess, sys
+          lock = json.load(open("head/site.lock", encoding="utf-8"))
+          for name, entry in sorted(lock["inputs"].items()):
+              if name == "tendcf":
+                  continue
+              if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
+                  sys.exit(f"REFUSED: unsafe input name {name!r}")
+              url, rev = entry["url"], entry["rev"]
+              if not isinstance(url, str) or not url.startswith("https://"):
+                  sys.exit(f"REFUSED: non-HTTPS url for {name!r}")
+              dst = os.path.join("pin-repos", f"{name}.git")
+              subprocess.run(["git", "init", "--bare", dst], check=True)
+              subprocess.run(["git", "-C", dst, "remote", "add", "origin", url], check=True)
+              subprocess.run(
+                  [
+                      "git", "-C", dst, "-c", "fetch.fsckObjects=true",
+                      "fetch", "--depth=1", "--no-tags", "--filter=blob:limit=4194304",
+                      "origin", rev,
+                  ],
+                  check=True,
+              )
+              total_sz = sum(os.lstat(os.path.join(dp, fn)).st_size for dp, _, fns in os.walk(dst) for fn in fns)
+              if total_sz > 64 * 1024 * 1024:
+                  sys.exit(f"REFUSED: foreign mirror {name!r} exceeded 64 MiB cap (M3)")
+          cmd = [
+              sys.executable, "-I", "-S", "bootstrap-verifier/tools/release_pipeline.py", "run-foreign-reviewers",
+              "--site-lock", "head/site.lock",
+              "--site-root", "head",
+              "--job-b-prime-run-id", os.environ["JOB_BP_RUN_ID"],
+              "--output", "raw-reviews/raw-recipe-reviews.json",
+              "--json",
+          ]
+          ai_cmd = os.environ.get("AI_REVIEW_CMD", "").strip()
+          if ai_cmd:
+              cmd.extend(["--ai-review-cmd", ai_cmd])
+          for name in sorted(lock["inputs"].keys()):
+              if name != "tendcf":
+                  cmd.extend(["--pin-repo", f"{name}=pin-repos/{name}.git"])
+          sys.exit(subprocess.call(cmd))
+          '
+
+      - name: Upload bounded keyless raw recipe reviews artifact (H3, H4)
+        uses: actions/upload-artifact@v4
+        with:
+          name: job-b-prime-raw-reviews
+          path: raw-reviews/raw-recipe-reviews.json
+          if-no-files-found: error
+
+  # Stage 1b (separate fresh signing VM): plugin-free Job B' independently authenticates
+  # preflight & gate-tools on a CLEAN checkout, downloads ONLY `raw-recipe-reviews.json`,
+  # authenticates run_id/entrypoint/static-scan/freshness BEFORE loading signing keys, then
+  # runs pure-stdlib python3 -I -S job-b-prime and publishes an immutable per-run approval (H2-H7).
   job-b-prime-verify:
+    needs: [job-b-prime-review-foreign]
     if: github.event_name == 'workflow_run' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     environment: tendcf-job-b-prime-attestor
@@ -521,14 +750,54 @@ jobs:
           python3 -I -S -c '
           import json, os, re, subprocess, sys
           lock = json.load(open("head/site.lock", encoding="utf-8"))
+          base_lock = json.load(open("base/site.lock", encoding="utf-8")) if os.path.isfile("base/site.lock") else {"inputs": {}}
           for name, entry in sorted(lock["inputs"].items()):
               if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
                   sys.exit(f"REFUSED: unsafe input name {name!r}")
               url = entry["url"]
+              ref = entry["ref"]
               if not isinstance(url, str) or not url.startswith("https://"):
                   sys.exit(f"REFUSED: non-HTTPS input url for {name!r}")
+              if not isinstance(ref, str) or not ref or ref.startswith("-") or ".." in ref:
+                  sys.exit(f"REFUSED: unsafe ref for {name!r}")
               dst = os.path.join("pin-repos", f"{name}.git")
-              subprocess.run(["git", "clone", "--bare", url, dst], check=True)
+              blob_limit = "16777216" if name == "tendcf" else "4194304"
+              max_mirror_bytes = (256 if name == "tendcf" else 64) * 1024 * 1024
+              subprocess.run(["git", "init", "--bare", dst], check=True)
+              subprocess.run(["git", "-C", dst, "remote", "add", "origin", url], check=True)
+              refs_to_fetch = [ref]
+              prev_ref = (base_lock.get("inputs", {}).get(name) or {}).get("ref")
+              if isinstance(prev_ref, str) and prev_ref and prev_ref not in refs_to_fetch and not prev_ref.startswith("-") and ".." not in prev_ref:
+                  refs_to_fetch.append(prev_ref)
+              for rf in refs_to_fetch:
+                  if rf.startswith(("refs/heads/", "refs/tags/")):
+                      candidates = [f"+{rf}:{rf}"]
+                  elif name == "tendcf":
+                      candidates = [f"+refs/heads/{rf}:refs/heads/{rf}"]
+                  else:
+                      candidates = [f"+refs/heads/{rf}:refs/heads/{rf}", f"+refs/tags/{rf}:refs/tags/{rf}"]
+                  ok = False
+                  for spec in candidates:
+                      r = subprocess.run(
+                          [
+                              "git", "-C", dst, "-c", "fetch.fsckObjects=true",
+                              "fetch", "--no-tags", f"--filter=blob:limit={blob_limit}",
+                              "origin", spec,
+                          ],
+                          check=False,
+                      )
+                      if r.returncode == 0:
+                          ok = True
+                          break
+                  if not ok:
+                      sys.exit(f"REFUSED: bounded git fetch failed for {name!r} ref {rf!r} (M3)")
+              total_sz = sum(
+                  os.lstat(os.path.join(dp, fn)).st_size
+                  for dp, _, fns in os.walk(dst)
+                  for fn in fns
+              )
+              if total_sz > max_mirror_bytes:
+                  sys.exit(f"REFUSED: mirror {name!r} exceeded {max_mirror_bytes} byte cap (M3)")
           '
           bs_run_id=""
           set -- python3 -I -S bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools \
@@ -632,37 +901,19 @@ jobs:
           sys.exit(subprocess.call(cmd))
           '
 
-      - name: Run keyless live foreign recipe reviewers in scrubbed zero-secret env (H3, H4, M4, M6)
-        env:
-          AI_REVIEW_CMD: ${{ vars.TENDCF_AI_REVIEW_CMD }}
-          JOB_BP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
-        run: |
-          set -eu
-          mkdir -p job-b-prime-out
-          python3 -I -S -c '
-          import json, os, subprocess, sys
-          cmd = [
-              sys.executable, "-I", "-S", "gate-tools/tools/release_pipeline.py", "run-foreign-reviewers",
-              "--site-lock", "head/site.lock",
-              "--site-root", "head",
-              "--job-b-prime-run-id", os.environ["JOB_BP_RUN_ID"],
-              "--output", "job-b-prime-out/raw-recipe-reviews.json",
-              "--json",
-          ]
-          ai_cmd = os.environ.get("AI_REVIEW_CMD", "").strip()
-          if ai_cmd:
-              cmd.extend(["--ai-review-cmd", ai_cmd])
-          for name in sorted(json.load(open("head/site.lock", encoding="utf-8"))["inputs"].keys()):
-              cmd.extend(["--pin-repo", f"{name}=pin-repos/{name}.git"])
-          sys.exit(subprocess.call(cmd))
-          '
+      - name: Download bounded raw recipe reviews from separate disposable reviewer VM (H3, H4)
+        uses: actions/download-artifact@v4
+        with:
+          name: job-b-prime-raw-reviews
+          path: raw-reviews
 
-      - name: Sign verified foreign recipe verdicts in isolated pure-stdlib step (no reviewer subprocess, deferred key load, H3, M5, M6)
+      - name: Sign verified foreign recipe verdicts on fresh signing VM (verifies run_id/entry/static/freshness before key load, H3, H4, M5, M6)
         env:
           ATTESTATION_KEY_PEM: ${{ secrets.TENDCF_ATTESTATION_KEY_PEM }}
           JOB_BP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -eu
+          mkdir -p job-b-prime-out
           key_file=$(mktemp /dev/shm/tendcf-rev-XXXXXX.pem)
           trap 'rm -f "$key_file"' EXIT
           chmod 0600 "$key_file"
@@ -675,7 +926,7 @@ jobs:
               sys.executable, "-I", "-S", "gate-tools/tools/release_pipeline.py", "sign-recipe-verdicts",
               "--site-lock", "head/site.lock",
               "--site-root", "head",
-              "--raw-reviews", "job-b-prime-out/raw-recipe-reviews.json",
+              "--raw-reviews", "raw-reviews/raw-recipe-reviews.json",
               "--job-b-prime-run-id", os.environ["JOB_BP_RUN_ID"],
               "--output", "job-b-prime-out/recipe-verdicts.json",
               "--json",
@@ -903,14 +1154,54 @@ jobs:
           python3 -I -S -c '
           import json, os, re, subprocess, sys
           lock = json.load(open("merged/site.lock", encoding="utf-8"))
+          base_lock = json.load(open("base/site.lock", encoding="utf-8")) if os.path.isfile("base/site.lock") else {"inputs": {}}
           for name, entry in sorted(lock["inputs"].items()):
               if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
                   sys.exit(f"REFUSED: unsafe input name {name!r}")
               url = entry["url"]
+              ref = entry["ref"]
               if not isinstance(url, str) or not url.startswith("https://"):
                   sys.exit(f"REFUSED: non-HTTPS input url for {name!r}")
+              if not isinstance(ref, str) or not ref or ref.startswith("-") or ".." in ref:
+                  sys.exit(f"REFUSED: unsafe ref for {name!r}")
               dst = os.path.join("pin-repos", f"{name}.git")
-              subprocess.run(["git", "clone", "--bare", url, dst], check=True)
+              blob_limit = "16777216" if name == "tendcf" else "4194304"
+              max_mirror_bytes = (256 if name == "tendcf" else 64) * 1024 * 1024
+              subprocess.run(["git", "init", "--bare", dst], check=True)
+              subprocess.run(["git", "-C", dst, "remote", "add", "origin", url], check=True)
+              refs_to_fetch = [ref]
+              prev_ref = (base_lock.get("inputs", {}).get(name) or {}).get("ref")
+              if isinstance(prev_ref, str) and prev_ref and prev_ref not in refs_to_fetch and not prev_ref.startswith("-") and ".." not in prev_ref:
+                  refs_to_fetch.append(prev_ref)
+              for rf in refs_to_fetch:
+                  if rf.startswith(("refs/heads/", "refs/tags/")):
+                      candidates = [f"+{rf}:{rf}"]
+                  elif name == "tendcf":
+                      candidates = [f"+refs/heads/{rf}:refs/heads/{rf}"]
+                  else:
+                      candidates = [f"+refs/heads/{rf}:refs/heads/{rf}", f"+refs/tags/{rf}:refs/tags/{rf}"]
+                  ok = False
+                  for spec in candidates:
+                      r = subprocess.run(
+                          [
+                              "git", "-C", dst, "-c", "fetch.fsckObjects=true",
+                              "fetch", "--no-tags", f"--filter=blob:limit={blob_limit}",
+                              "origin", spec,
+                          ],
+                          check=False,
+                      )
+                      if r.returncode == 0:
+                          ok = True
+                          break
+                  if not ok:
+                      sys.exit(f"REFUSED: bounded git fetch failed for {name!r} ref {rf!r} (M3)")
+              total_sz = sum(
+                  os.lstat(os.path.join(dp, fn)).st_size
+                  for dp, _, fns in os.walk(dst)
+                  for fn in fns
+              )
+              if total_sz > max_mirror_bytes:
+                  sys.exit(f"REFUSED: mirror {name!r} exceeded {max_mirror_bytes} byte cap (M3)")
           '
           bs_run_id=""
           set -- python3 -I -S bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools \
@@ -1180,11 +1471,12 @@ jobs:
           git -C release-store push "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" HEAD:refs/heads/tendcf-releases
 
   # Stage 3 (scheduled every 3h): refresh short-lived timestamp.json + snapshot.json
-  # during idle periods so downloading clients never see expired timestamps (H6, H7, M3).
+  # during idle periods so downloading clients never see expired timestamps (H5, H6, H7, M3).
   # Uses a SEPARATELY scoped `tendcf-timestamp-refresher` environment holding ONLY the
   # online snapshot + timestamp keys (NEVER TUF_TARGETS_KEY_PEM!) and guarded externally
-  # by `release_pipeline.py verify-refresh-admission` on the authenticated published state
-  # (NOT PR human preview approvals, which expire on idle branches!).
+  # by `release_pipeline.py verify-refresh-admission` binding repository, workflow, schedule
+  # event, deployment SHA (zero workflow/lock/trust-root drift vs published release), and
+  # verifier tendcf_rev strictly to the authenticated published TUF release state!
   job-b-refresh-timestamp:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
@@ -1195,10 +1487,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout protected master (no persisted credentials)
+      - name: Checkout exact deployment commit (no persisted credentials, H5)
         uses: actions/checkout@v4
         with:
-          ref: master
+          ref: ${{ github.sha }}
           path: base
           persist-credentials: false
 
@@ -1209,23 +1501,40 @@ jobs:
           path: release-store
           persist-credentials: false
 
-      - name: Pin bootstrap verifier from protected master (C1)
+      - name: Pin verifier from exact deployment commit and clone site mirror (C1, H5)
         id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEPLOYMENT_SHA: ${{ github.sha }}
         run: |
           set -eu
+          if [ ! -f release-store/current/targets.json ]; then
+            echo "has_release=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           info=$(python3 -I -S -c '
           import json, re, sys
           t = json.load(open("base/site.lock", encoding="utf-8"))["inputs"]["tendcf"]
+          tr = json.load(open("base/site-trust-root.json", encoding="utf-8"))["tendcf"]
+          if t["url"] != tr["url"] or t["ref"] not in tr["branches"]:
+              sys.exit("REFUSED: deployment site.lock tendcf violates trust root")
           for k in ("rev", "tree"):
-              if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", t[k]):
-                  sys.exit(f"REFUSED: invalid base tendcf {k}")
+              if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", str(t.get(k, ""))):
+                  sys.exit(f"REFUSED: invalid deployment tendcf {k}")
           print(t["rev"], t["tree"])
           ')
           read -r rev tree <<< "$info"
-          echo "verifier_rev=$rev" >> "$GITHUB_OUTPUT"
-          echo "verifier_tree=$tree" >> "$GITHUB_OUTPUT"
+          git clone --bare "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" site-mirror.git
+          git -C site-mirror.git fetch origin "$DEPLOYMENT_SHA"
+          {
+            echo "has_release=1"
+            echo "verifier_rev=$rev"
+            echo "verifier_tree=$tree"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Checkout pinned bootstrap verifier (no persisted credentials)
+      - name: Checkout TUF-pinned published verifier (no persisted credentials, H5)
+        if: steps.pin.outputs.has_release == '1'
         uses: actions/checkout@v4
         with:
           repository: frdminc/tendcf
@@ -1233,16 +1542,17 @@ jobs:
           path: bootstrap-verifier
           persist-credentials: false
 
-      - name: Verify refresh admission and refresh timestamp + snapshot metadata (pure-stdlib python3 -I -S, H6, H7, M3)
+      - name: Verify full refresh admission identity (ZERO secrets, H5, H7)
+        if: steps.pin.outputs.has_release == '1'
         env:
-          SNAPSHOT_KEY_PEM: ${{ secrets.TENDCF_TUF_SNAPSHOT_KEY_PEM }}
-          TIMESTAMP_KEY_PEM: ${{ secrets.TENDCF_TUF_TIMESTAMP_KEY_PEM }}
-          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          DEPLOYMENT_SHA: ${{ github.sha }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          EVENT_NAME: ${{ github.event_name }}
+          VERIFIER_REV: ${{ steps.pin.outputs.verifier_rev }}
           VERIFIER_TREE: ${{ steps.pin.outputs.verifier_tree }}
         run: |
           set -eu
-          [ -f release-store/current/targets.json ] || exit 0
           actual_vtree=$(git -C bootstrap-verifier rev-parse 'HEAD^{tree}')
           if [ "$actual_vtree" != "$VERIFIER_TREE" ]; then
             echo "REFUSED: bootstrap-verifier tree mismatch" >&2
@@ -1252,7 +1562,23 @@ jobs:
             --tuf-root base/tuf-root.json \
             --release-dir release-store/current \
             --hwm release-store/hwm.json \
+            --site-repo "https://github.com/${GH_REPO}" \
+            --site-mirror site-mirror.git \
+            --deployment-sha "$DEPLOYMENT_SHA" \
+            --workflow-name "$WORKFLOW_NAME" \
+            --event-name "$EVENT_NAME" \
+            --verifier-tendcf-rev "$VERIFIER_REV" \
             --json
+
+      - name: Refresh timestamp + snapshot metadata and publish (pure-stdlib python3 -I -S, H5, H6, H7, M3)
+        if: steps.pin.outputs.has_release == '1'
+        env:
+          SNAPSHOT_KEY_PEM: ${{ secrets.TENDCF_TUF_SNAPSHOT_KEY_PEM }}
+          TIMESTAMP_KEY_PEM: ${{ secrets.TENDCF_TUF_TIMESTAMP_KEY_PEM }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
           s_key=$(mktemp /dev/shm/tendcf-tuf-s-XXXXXX.pem)
           ts_key=$(mktemp /dev/shm/tendcf-tuf-ts-XXXXXX.pem)
           trap 'rm -f "$s_key" "$ts_key"' EXIT

@@ -18,6 +18,7 @@
 #     approved candidate commit and tree (H2).
 
 name: tendcf Job A Compile
+run-name: "tendcf Job A [${{ inputs.preflight_run_id }}:${{ inputs.dispatch_nonce }}]"
 
 on:
   workflow_dispatch:
@@ -77,13 +78,26 @@ jobs:
           THIS_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -eu
-          # Wait briefly for trusted job-b-prime-preflight to publish pre-compile attempt binding (H2).
+          # Validate PREFLIGHT_RUN_ID before any path/API interpolation, then fetch pre-compile binding
+          # via scoped authenticated `gh api` (NEVER unauthenticated `git fetch`, H1/H2)!
+          python3 -I -S -c '
+          import os, re, sys
+          if not re.match(r"^gha-[0-9]+-[0-9]+\Z", os.environ["PREFLIGHT_RUN_ID"]):
+              sys.exit("REFUSED: invalid PREFLIGHT_RUN_ID")
+          '
+          mkdir -p release-store/preflight
           bound_file="release-store/preflight/${PREFLIGHT_RUN_ID}.bound.json"
           for _ in 1 2 3 4 5 6 7 8 9 10; do
-            [ -f "$bound_file" ] && break
+            [ -s "$bound_file" ] && break
             sleep 3
-            git -C release-store fetch origin tendcf-releases --depth=1
-            git -C release-store checkout --force FETCH_HEAD
+            tmp_bound="${bound_file}.tmp"
+            if gh api -H "Accept: application/vnd.github.raw+json" \
+              "repos/${GH_REPO}/contents/preflight/${PREFLIGHT_RUN_ID}.bound.json?ref=tendcf-releases" \
+              > "$tmp_bound" 2>/dev/null && [ -s "$tmp_bound" ]; then
+              mv -f "$tmp_bound" "$bound_file"
+              break
+            fi
+            rm -f "$tmp_bound"
           done
           pf_parts=$(python3 -I -S -c '
           import datetime, hmac, json, os, re, sys
@@ -122,8 +136,9 @@ jobs:
               or auth_ja != this_id
               or not isinstance(bound.get("dispatch_nonce"), str)
               or not hmac.compare_digest(bound["dispatch_nonce"], nonce)
+              or any(bound.get(k) != rec.get(k) for k in ("pr_number", "base_commit", "head_commit", "head_tree", "tendcf_rev"))
           ):
-              sys.exit(f"REFUSED: preflight bound exclusively to {auth_ja!r}, not {this_id!r} (H2)")
+              sys.exit(f"REFUSED: preflight bound exclusively to {auth_ja!r}, not {this_id!r} (H2/M2)")
           now_dt = datetime.datetime.now(datetime.timezone.utc)
           iss = datetime.datetime.strptime(rec["issued_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
           exp = datetime.datetime.strptime(rec["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
@@ -205,13 +220,14 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
 
-      - name: Populate verified offline input-cache for pinned namespaced foreign inputs (H8)
+      - name: Populate verified offline input-cache for pinned namespaced foreign inputs (H8, M3)
         run: |
           set -eu
           mkdir -p -m 700 input-cache
           mkdir -p foreign-mirrors
           python3 -I -S -c '
           import json, os, re, subprocess, sys
+          MAX_MIRROR_BYTES = 64 * 1024 * 1024
           lock = json.load(open("head/site.lock", encoding="utf-8"))
           seen_trees = set()
           for name, entry in sorted(lock["inputs"].items()):
@@ -230,12 +246,29 @@ jobs:
                   continue
               seen_trees.add(tree)
               mirror = os.path.join("foreign-mirrors", f"{name}.git")
-              subprocess.run(["git", "clone", "--bare", url, mirror], check=True)
+              subprocess.run(["git", "init", "--bare", mirror], check=True)
+              subprocess.run(["git", "-C", mirror, "remote", "add", "origin", url], check=True)
+              subprocess.run(
+                  [
+                      "git", "-C", mirror, "-c", "fetch.fsckObjects=true",
+                      "fetch", "--depth=1", "--no-tags", "--filter=blob:limit=4194304",
+                      "origin", rev,
+                  ],
+                  check=True,
+              )
+              total_sz = sum(
+                  os.lstat(os.path.join(dp, fn)).st_size
+                  for dp, _, fns in os.walk(mirror)
+                  for fn in fns
+              )
+              if total_sz > MAX_MIRROR_BYTES:
+                  sys.exit(f"REFUSED: foreign mirror {name!r} exceeded {MAX_MIRROR_BYTES} byte cap (M3)")
               subprocess.run(
                   [
                       sys.executable, "-I", "-S", "tendcf/tools/release_pipeline.py", "materialize-tree",
                       "--repo", mirror, "--commit", rev, "--expected-tree", tree,
-                      "--output-dir", os.path.join("input-cache", tree), "--json",
+                      "--output-dir", os.path.join("input-cache", tree),
+                      "--foreign-limits", "--json",
                   ],
                   check=True,
               )

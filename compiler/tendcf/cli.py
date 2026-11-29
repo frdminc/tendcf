@@ -1119,6 +1119,58 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                 )
             entry_rel = resolved_file.relative_to(resolved_dir).as_posix()
 
+            # H7: Drive recipe entrypoint selection from the SAME committed `recipe-entrypoints.json` contract as release gates!
+            site_arg = getattr(args, "site", None)
+            input_name_arg = getattr(args, "input_name", None)
+            if site_arg:
+                site_dir_p = Path(site_arg).expanduser()
+                ep_file = site_dir_p / "recipe-entrypoints.json"
+                ep_map: dict[str, str] = {}
+                if ep_file.exists() or ep_file.is_symlink():
+                    st_ep = os.lstat(ep_file)
+                    if stat.S_ISLNK(st_ep.st_mode) or not stat.S_ISREG(st_ep.st_mode):
+                        raise ImportVerdictError("recipe-entrypoints.json must be a regular non-symlink file")
+                    raw_ep = json.loads(ep_file.read_bytes().decode("utf-8"))
+                    if not isinstance(raw_ep, dict):
+                        raise ImportVerdictError("recipe-entrypoints.json must be a JSON object")
+                    for ek, ev in raw_ep.items():
+                        if not isinstance(ek, str) or not ek or not isinstance(ev, str) or not ev:
+                            raise ImportVerdictError(f"invalid recipe-entrypoints.json entry ({ek!r}: {ev!r})")
+                        if ev.startswith("/") or "\\" in ev or "\x00" in ev or any(p in ("", ".", "..") for p in ev.split("/")):
+                            raise ImportVerdictError(f"unsafe entrypoint path in recipe-entrypoints.json: {ev!r}")
+                        ep_map[ek] = ev
+                    lock_file = site_dir_p / "site.lock"
+                    if lock_file.is_file():
+                        lock_inputs = set(json.loads(lock_file.read_bytes().decode("utf-8")).get("inputs", {}).keys()) - {"tendcf"}
+                        unknown = sorted(set(ep_map.keys()) - lock_inputs)
+                        if unknown:
+                            raise ImportVerdictError(
+                                f"recipe-entrypoints.json declares unknown foreign input name(s) not in site.lock: {unknown}"
+                            )
+                if input_name_arg:
+                    expected_ep = ep_map.get(input_name_arg)
+                    if expected_ep is not None and entry_rel != expected_ep:
+                        raise ImportVerdictError(
+                            f"recipe entrypoint {entry_rel!r} does not match committed recipe-entrypoints.json "
+                            f"for input {input_name_arg!r} ({expected_ep!r})"
+                        )
+                    if expected_ep is None and not entry_rel.lower().endswith(".nix"):
+                        raise ImportVerdictError(
+                            f"non-.nix recipe entrypoint {entry_rel!r} for input {input_name_arg!r} must be "
+                            "registered in committed recipe-entrypoints.json"
+                        )
+                elif bool(args.strict_release) and not entry_rel.lower().endswith(".nix"):
+                    if entry_rel not in ep_map.values():
+                        raise ImportVerdictError(
+                            f"strict-release non-.nix recipe entrypoint {entry_rel!r} must be registered "
+                            "in committed recipe-entrypoints.json"
+                        )
+            elif bool(args.strict_release) and not entry_rel.lower().endswith(".nix"):
+                raise ImportVerdictError(
+                    f"strict-release non-.nix recipe entrypoint {entry_rel!r} requires --site with "
+                    "committed recipe-entrypoints.json"
+                )
+
             schemas = Schemas(tendcf_root / "schema") if (tendcf_root / "schema").is_dir() else None
             trust_root = resolve_release_or_policy_trust_root(args, schemas=schemas)
             effective_without_ai = resolve_effective_without_ai(
@@ -1470,7 +1522,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="enforce Job B' strict verdict mode (pins in-tree checkout, refuses $TENDCF_DIR, refuses advisory stored AI verdicts)",
     )
     e.add_argument("--trust-root", dest="trust_root", help="site-trust-root.json supplying external_import.without_ai floor")
-    e.add_argument("--site", help="site-private directory holding optional site-trust-root.json")
+    e.add_argument("--site", help="site-private directory holding optional site-trust-root.json and recipe-entrypoints.json")
+    e.add_argument(
+        "--input-name",
+        dest="input_name",
+        help="foreign input name in site.lock whose committed recipe-entrypoints.json mapping must match FILE",
+    )
     e.add_argument(
         "--default-trust-root",
         dest="default_trust_root",

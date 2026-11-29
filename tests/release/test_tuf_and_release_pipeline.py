@@ -2259,6 +2259,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     job_b_prime_run_id="gha-bp-r6-1",
                     output_path=raw_out,
                     ai_review_cmd=f"{sys.executable} -I -S {secret_probe_py} --mode accept",
+                    now=NOW,
                 )
             finally:
                 if old_secret is None:
@@ -2294,6 +2295,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 job_b_prime_run_id="gha-bp-r6-1",
                 output_path=raw_out,
                 ai_review_cmd=f"{sys.executable} -I -S {secret_probe_py} --mode unavailable",
+                now=NOW,
             )
             self.assertEqual(raw_unavail, [])
             self.assertEqual(json.loads(raw_out.read_text(encoding="utf-8")), [])
@@ -2354,6 +2356,7 @@ class ReleasePipelineTests(unittest.TestCase):
             s_repo = d / "site-h67.git"
             s_repo.mkdir()
             _git(s_repo, "init", "-b", "master")
+            _git(s_repo, "remote", "add", "origin", SITE_REPO + ".git")
             (s_repo / "site-trust-root.json").write_bytes(_TUF.jcs_bytes(self.base_tr_doc))
             (s_repo / "tuf-root.json").write_bytes(self.tuf_root_bytes)
             lock_b = _TUF.jcs_bytes(self._lock_doc(rev1, tree1))
@@ -2474,14 +2477,62 @@ class ReleasePipelineTests(unittest.TestCase):
                     approved_head_commit=s_merge,
                     now=later_24h,
                 )
-            # Separately scoped refresh admission + online refresh SUCCEEDS!
+            # Separately scoped refresh admission + online refresh SUCCEEDS when full deployment identity matches!
             ref_adm = _RP.verify_refresh_admission_plugin_free(
                 trusted_tuf_root_path=tuf_root67_p,
                 release_dir=rel67,
                 hwm_path=hwm67_p,
+                site_repo=SITE_REPO,
+                site_mirror_path=s_repo,
+                deployment_sha=s_merge,
+                workflow_name="tendcf Protected Release Pipeline",
+                event_name="schedule",
+                verifier_tendcf_rev=rev1,
                 now=later_24h,
             )
             self.assertEqual(ref_adm["release_version"], 1)
+            # H5: Wrong event, wrong workflow, wrong site_repo, wrong verifier_tendcf_rev, or drifted deployment_sha -> REFUSED!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "scheduled refresh"):
+                _RP.verify_refresh_admission_plugin_free(
+                    trusted_tuf_root_path=tuf_root67_p, release_dir=rel67, hwm_path=hwm67_p,
+                    site_repo=SITE_REPO, site_mirror_path=s_repo, deployment_sha=s_merge,
+                    workflow_name="tendcf Protected Release Pipeline", event_name="workflow_dispatch",
+                    verifier_tendcf_rev=rev1, now=later_24h,
+                )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "workflow_name"):
+                _RP.verify_refresh_admission_plugin_free(
+                    trusted_tuf_root_path=tuf_root67_p, release_dir=rel67, hwm_path=hwm67_p,
+                    site_repo=SITE_REPO, site_mirror_path=s_repo, deployment_sha=s_merge,
+                    workflow_name="Rogue Workflow", event_name="schedule",
+                    verifier_tendcf_rev=rev1, now=later_24h,
+                )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "site_repo"):
+                _RP.verify_refresh_admission_plugin_free(
+                    trusted_tuf_root_path=tuf_root67_p, release_dir=rel67, hwm_path=hwm67_p,
+                    site_repo="https://github.com/evil/other", site_mirror_path=s_repo, deployment_sha=s_merge,
+                    workflow_name="tendcf Protected Release Pipeline", event_name="schedule",
+                    verifier_tendcf_rev=rev1, now=later_24h,
+                )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "verifier_tendcf_rev"):
+                _RP.verify_refresh_admission_plugin_free(
+                    trusted_tuf_root_path=tuf_root67_p, release_dir=rel67, hwm_path=hwm67_p,
+                    site_repo=SITE_REPO, site_mirror_path=s_repo, deployment_sha=s_merge,
+                    workflow_name="tendcf Protected Release Pipeline", event_name="schedule",
+                    verifier_tendcf_rev="f" * 40, now=later_24h,
+                )
+            (s_repo / ".github" / "workflows").mkdir(parents=True)
+            (s_repo / ".github" / "workflows" / "tendcf-release.yml").write_text("# drifted\n", encoding="utf-8")
+            _git(s_repo, "add", ".")
+            _git(s_repo, "commit", "-m", "drift workflow on master")
+            s_drifted = _git(s_repo, "rev-parse", "HEAD")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "modifies protected workflow"):
+                _RP.verify_refresh_admission_plugin_free(
+                    trusted_tuf_root_path=tuf_root67_p, release_dir=rel67, hwm_path=hwm67_p,
+                    site_repo=SITE_REPO, site_mirror_path=s_repo, deployment_sha=s_drifted,
+                    workflow_name="tendcf Protected Release Pipeline", event_name="schedule",
+                    verifier_tendcf_rev=rev1, now=later_24h,
+                )
+
             refreshed = _TUF.refresh_online_metadata(
                 trusted_root_bytes=self.tuf_root_bytes,
                 release_dir=rel67,
@@ -2499,6 +2550,237 @@ class ReleasePipelineTests(unittest.TestCase):
             os.symlink(real_base, sym_gp)
             with self.assertRaisesRegex(_RP.ReleasePipelineError, "symlinked ancestor"):
                 _RP.materialize_git_tree_exact(tendcf_repo, rev1, sym_gp / "child" / "out")
+
+    def test_r7_h4_h6_h7_m2_m3_m4_m5_m6_regressions(self) -> None:
+        """Direct regression suite for ALL Round 6 findings: H4, H6, H7, M2, M3, M4, M5, M6."""
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            tendcf_repo = d / "tendcf-r7"
+            commits = _create_test_tendcf_repo(tendcf_repo)
+            rev1, tree1 = commits["c1"]
+
+            # H4: Cross-run replay, stale reviewed_at, mismatched entry_relpath, and forged static_scan_status REFUSED before signing!
+            acme_r7 = d / "acme-r7"
+            acme_r7.mkdir()
+            _git(acme_r7, "init", "-b", "main")
+            _git(acme_r7, "remote", "add", "origin", ACME_URL)
+            (acme_r7 / "recipe.nix").write_text("{ ok = 1; }\n", encoding="utf-8")
+            _git(acme_r7, "add", ".")
+            _git(acme_r7, "commit", "-m", "clean")
+            a_rev = _git(acme_r7, "rev-parse", "HEAD")
+            a_tree = _git(acme_r7, "rev-parse", "HEAD^{tree}")
+            lock_r7 = self._lock_doc(
+                rev1, tree1,
+                extra_inputs={"acme": {"type": "git", "url": ACME_URL, "ref": "main", "rev": a_rev, "tree": a_tree}},
+            )
+            lock_r7_p = d / "lock-r7.json"
+            lock_r7_p.write_bytes(_TUF.jcs_bytes(lock_r7))
+            rev_py = d / "rev-r7.py"
+            rev_py.write_text(
+                "import argparse, json\n"
+                "p = argparse.ArgumentParser()\n"
+                "for a in ('--input-name','--repo','--tree','--static-scan-status','--run-id','--output'):\n"
+                "    p.add_argument(a, required=True)\n"
+                "args = p.parse_args()\n"
+                "with open(args.output, 'w', encoding='utf-8') as fh:\n"
+                "    json.dump({'frontend': 'nix', 'ai_status': 'accept', 'reviewer': 'live', 'summary': 'ok'}, fh)\n",
+                encoding="utf-8",
+            )
+            raw_old = d / "raw-old.json"
+            _RP.run_keyless_foreign_recipe_reviewers_plugin_free(
+                site_lock_path=lock_r7_p,
+                pin_repos={"tendcf": tendcf_repo, "acme": acme_r7},
+                job_b_prime_run_id="gha-bp-old-1",
+                output_path=raw_old,
+                ai_review_cmd=f"{sys.executable} -I -S {rev_py}",
+                now=NOW,
+            )
+            # Offering prior run's valid raw result to a LATER run -> REFUSED (H4)!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "cross-run replay refused"):
+                _RP.sign_foreign_recipe_verdicts_plugin_free(
+                    site_lock_path=lock_r7_p,
+                    pin_repos={"tendcf": tendcf_repo, "acme": acme_r7},
+                    raw_reviews_path=raw_old,
+                    job_b_prime_run_id="gha-bp-new-1",
+                    output_path=d / "signed-replay.json",
+                    attestation_signer=self.att_s,
+                    now=NOW,
+                )
+            # Stale reviewed_at (2 hours old > 1800s) -> REFUSED (H4)!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "stale"):
+                _RP.sign_foreign_recipe_verdicts_plugin_free(
+                    site_lock_path=lock_r7_p,
+                    pin_repos={"tendcf": tendcf_repo, "acme": acme_r7},
+                    raw_reviews_path=raw_old,
+                    job_b_prime_run_id="gha-bp-old-1",
+                    output_path=d / "signed-stale.json",
+                    attestation_signer=self.att_s,
+                    now=NOW + datetime.timedelta(hours=2),
+                )
+            # Forged static_scan_status / mismatched entry_relpath -> REFUSED (H4)!
+            tampered_raw = json.loads(raw_old.read_text(encoding="utf-8"))
+            tampered_raw[0]["static_scan_status"] = "fail"
+            raw_bad_stat = d / "raw-bad-stat.json"
+            raw_bad_stat.write_bytes(_TUF.jcs_bytes(tampered_raw))
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "static_scan_status"):
+                _RP.sign_foreign_recipe_verdicts_plugin_free(
+                    site_lock_path=lock_r7_p,
+                    pin_repos={"tendcf": tendcf_repo, "acme": acme_r7},
+                    raw_reviews_path=raw_bad_stat,
+                    job_b_prime_run_id="gha-bp-old-1",
+                    output_path=d / "signed-bad-stat.json",
+                    attestation_signer=self.att_s,
+                    now=NOW,
+                )
+            tampered_ep = json.loads(raw_old.read_text(encoding="utf-8"))
+            tampered_ep[0]["entry_relpath"] = "other.nix"
+            raw_bad_ep = d / "raw-bad-ep.json"
+            raw_bad_ep.write_bytes(_TUF.jcs_bytes(tampered_ep))
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "entry_relpath"):
+                _RP.sign_foreign_recipe_verdicts_plugin_free(
+                    site_lock_path=lock_r7_p,
+                    pin_repos={"tendcf": tendcf_repo, "acme": acme_r7},
+                    raw_reviews_path=raw_bad_ep,
+                    job_b_prime_run_id="gha-bp-old-1",
+                    output_path=d / "signed-bad-ep.json",
+                    attestation_signer=self.att_s,
+                    now=NOW,
+                )
+
+            # H6: `.gitattributes`, non-data helper inside `policy/`/`device-trust/`/`plugins/keyring/`, AND `.github`-referenced `policy/boot.cf` ALL detected!
+            sa, sb = d / "h6-a", d / "h6-b"
+            for root in (sa, sb):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / "policy").mkdir()
+                (root / "device-trust").mkdir()
+                (root / "plugins" / "keyring").mkdir(parents=True)
+                (root / ".github" / "workflows" / "ci.yml").write_text("run: cat policy/boot.cf\n", encoding="utf-8")
+                (root / "policy" / "boot.cf").write_text("# v1\n", encoding="utf-8")
+                (root / "policy" / "ordinary.cf").write_text("# v1\n", encoding="utf-8")
+                (root / "device-trust" / "mac.json").write_text("{}\n", encoding="utf-8")
+                (root / "plugins" / "keyring" / "k.asc").write_text("PGP\n", encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            # Unreferenced ordinary data files remain exempt:
+            (sb / "policy" / "ordinary.cf").write_text("# v2\n", encoding="utf-8")
+            (sb / "device-trust" / "mac.json").write_text('{"a":1}\n', encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            # Workflow-referenced `policy/boot.cf` change IS detected (H6)!
+            (sb / "policy" / "boot.cf").write_text("# v2\n", encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            (sb / "policy" / "boot.cf").write_text("# v1\n", encoding="utf-8")
+            # `.gitattributes` change IS detected (H6)!
+            (sb / ".gitattributes").write_text("* text=auto\n", encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            (sb / ".gitattributes").unlink()
+            # Non-data `.py` helper dropped in `device-trust/` or `policy/` (even mode 0644!) IS detected (H6)!
+            (sb / "device-trust" / "helper.py").write_text("print(1)\n", encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+            (sb / "device-trust" / "helper.py").unlink()
+            (sb / "plugins" / "keyring" / "shim.py").write_text("print(1)\n", encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+
+            # H7: Mixed tree (`services.yml` + unregistered `hidden.expr`), non-namespaced data tree, and unknown entrypoint name ALL REFUSED!
+            mixed_repo = d / "mixed-foreign"
+            mixed_repo.mkdir()
+            _git(mixed_repo, "init", "-b", "main")
+            _git(mixed_repo, "remote", "add", "origin", "https://github.com/acme/mixed")
+            (mixed_repo / "services.yml").write_text("contract_version: 4\nservices: []\n", encoding="utf-8")
+            (mixed_repo / "hidden.expr").write_text("{ x = 1; }\n", encoding="utf-8")
+            _git(mixed_repo, "add", ".")
+            _git(mixed_repo, "commit", "-m", "mixed")
+            m_rev = _git(mixed_repo, "rev-parse", "HEAD")
+            m_tree = _git(mixed_repo, "rev-parse", "HEAD^{tree}")
+            m_kind, m_status, _ = _RP.classify_and_scan_foreign_git_tree_plugin_free(
+                mixed_repo, m_tree, allow_data_only=True
+            )
+            self.assertEqual(m_kind, "nix-recipe")
+            self.assertEqual(m_status, "fail")  # Not data-only AND no .nix / no registered entrypoint!
+
+            # Non-namespaced `services.yml`-only input is NOT data-only!
+            non_ns_lock = self._lock_doc(
+                rev1, tree1,
+                extra_inputs={"bare": {"type": "git", "url": "https://github.com/acme/bare", "ref": "main", "rev": m_rev, "tree": m_tree}},
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "unknown/non-foreign input"):
+                _RP._dedupe_executable_foreign_trees(
+                    non_ns_lock,
+                    pin_repos={"tendcf": tendcf_repo, "bare": mixed_repo},
+                    recipe_entrypoints={"ghost": "recipe.nix"},
+                )
+
+            # M2: Exclusive create-if-absent binder verifies ALL immutable identity fields on retry and NEVER overwrites!
+            pf_a = d / "pf-m2.json"
+            pf_b = d / "pf-m2.bound.json"
+            _RP.write_preflight_authorization_plugin_free(
+                pf_a, preflight_run_id="gha-700-1", pr_number=70,
+                base_commit=BASE_COMMIT, head_commit=HEAD_COMMIT, head_tree=HEAD_TREE,
+                tendcf_rev=rev1, now=NOW,
+            )
+            b1 = _RP.bind_preflight_dispatch_plugin_free(
+                pf_a, pf_b, expected_preflight_run_id="gha-700-1", authorized_job_a_run_id="gha-701-1", now=NOW,
+            )
+            # Identical retry is idempotent!
+            b1_again = _RP.bind_preflight_dispatch_plugin_free(
+                pf_a, pf_b, expected_preflight_run_id="gha-700-1", authorized_job_a_run_id="gha-701-1", now=NOW + datetime.timedelta(seconds=5),
+            )
+            self.assertEqual(b1_again, b1)
+            # Conflicting attempt OR conflicting immutable field (e.g. different head_commit in auth record) -> REFUSED without overwrite!
+            pf_a2 = d / "pf-m2-diff.json"
+            _RP.write_preflight_authorization_plugin_free(
+                pf_a2, preflight_run_id="gha-700-1", pr_number=70,
+                base_commit=BASE_COMMIT, head_commit="9" * 40, head_tree=HEAD_TREE,
+                tendcf_rev=rev1, dispatch_nonce=b1["dispatch_nonce"], now=NOW,
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "conflicting head_commit"):
+                _RP.bind_preflight_dispatch_plugin_free(
+                    pf_a2, pf_b, expected_preflight_run_id="gha-700-1", authorized_job_a_run_id="gha-701-1", now=NOW,
+                )
+            self.assertEqual(json.loads(pf_b.read_text(encoding="utf-8"))["head_commit"], HEAD_COMMIT)
+
+            # M3 + M4 + M5 + M6: Bounded materializer caps, `.git` / case-collision refusal, deadline, and `--no-replace-objects`!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "exceeds 1 total file\\+dir"):
+                _RP.materialize_git_tree_exact(tendcf_repo, rev1, d / "mat-cap", max_entries=1)
+
+            cc_repo = d / "case-collide"
+            cc_repo.mkdir()
+            _git(cc_repo, "init", "-b", "main")
+            b_oid = _git(cc_repo, "hash-object", "-w", "--stdin") if False else None
+            # Build raw Git tree containing case-colliding `Recipe.nix` and `recipe.nix` (works even on case-insensitive macOS FS!)
+            p_hash = subprocess.run(
+                ["git", "-C", str(cc_repo), "hash-object", "-w", "--stdin"],
+                input="{ ok = 1; }\n", text=True, capture_output=True, check=True,
+            ).stdout.strip()
+            p_tree = subprocess.run(
+                ["git", "-C", str(cc_repo), "mktree"],
+                input=f"100644 blob {p_hash}\tRecipe.nix\n100644 blob {p_hash}\trecipe.nix\n",
+                text=True, capture_output=True, check=True,
+            ).stdout.strip()
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "case-colliding"):
+                _RP._iter_git_ls_tree_long_bounded(cc_repo, p_tree)
+
+            # M5: Expired wall-clock deadline refuses immediately!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "wall-clock deadline exceeded"):
+                _RP._iter_git_ls_tree_long_bounded(tendcf_repo, tree1, deadline=time.monotonic() - 1.0)
+
+            # M6: `git replace` on a blob is ignored by `materialize_git_tree_exact` (`--no-replace-objects`)!
+            rep_repo = d / "rep-repo"
+            rep_repo.mkdir()
+            _git(rep_repo, "init", "-b", "main")
+            (rep_repo / "file.txt").write_text("REAL-CONTENT\n", encoding="utf-8")
+            _git(rep_repo, "add", ".")
+            _git(rep_repo, "commit", "-m", "real")
+            real_rev = _git(rep_repo, "rev-parse", "HEAD")
+            real_blob = _git(rep_repo, "rev-parse", "HEAD:file.txt")
+            fake_blob = subprocess.run(
+                ["git", "-C", str(rep_repo), "hash-object", "-w", "--stdin"],
+                input="TAMPERED-REPLACE-OBJECT\n", text=True, capture_output=True, check=True,
+            ).stdout.strip()
+            _git(rep_repo, "replace", real_blob, fake_blob)
+            mat_rep = d / "mat-rep"
+            _RP.materialize_git_tree_exact(rep_repo, real_rev, mat_rep)
+            self.assertEqual((mat_rep / "file.txt").read_text(encoding="utf-8"), "REAL-CONTENT\n")
 
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")
