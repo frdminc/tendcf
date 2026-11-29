@@ -7,12 +7,15 @@
 #     protected `job-b-prime-preflight` (in `tendcf-release.yml`) has verified
 #     Gate 1 pins, trust-root rules, plugin-set digest, workflow/signer diff,
 #     and any required external Gate 5 ceremony marker (H1).
+#   - BEFORE checking out candidate code or running `uv`, independently verifies
+#     via GitHub API and protected `tendcf-releases` that `preflight_run_id` is
+#     an actual passing `pull_request_target` preflight run authorizing this
+#     exact `(base_commit, head_commit, tendcf_rev)` tuple (H2).
 #   - Runs with ZERO secrets, ZERO environments, minimal `permissions: contents: read`,
-#     and `persist-credentials: false` on every checkout (M3).
+#     `actions: read`, and `persist-credentials: false` on every checkout (M3).
 #   - Checks out the explicit candidate `inputs.head_commit` (NEVER GitHub's
 #     synthetic PR merge commit) so Job A, Job B', and Job B bind the exact same
 #     approved candidate commit and tree (H2).
-#   - Emits ONLY unsigned `targets/*`, `job-a-manifest.json`, and `dispatch-context.json`.
 
 name: tendcf Job A Compile
 
@@ -32,38 +35,70 @@ on:
         required: true
         type: string
       preflight_run_id:
-        description: "Protected job-b-prime-preflight run identifier"
+        description: "Protected job-b-prime-preflight run identifier (gha-<id>-<attempt>)"
         required: true
         type: string
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   job-a-compile:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
     steps:
-      - name: Validate dispatch inputs before checkout
+      - name: Checkout protected release store read-only to verify preflight authorization (H2, M3)
+        uses: actions/checkout@v4
+        with:
+          ref: tendcf-releases
+          path: release-store
+          persist-credentials: false
+
+      - name: Independently verify protected preflight authorization BEFORE touching candidate code (H2)
         id: inputs
         env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           HEAD_COMMIT: ${{ inputs.head_commit }}
           BASE_COMMIT: ${{ inputs.base_commit }}
           TENDCF_REV: ${{ inputs.tendcf_rev }}
           PREFLIGHT_RUN_ID: ${{ inputs.preflight_run_id }}
-          GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          python3 -I -S -c '
-          import os, re, sys
+          pf_parts=$(python3 -I -S -c '
+          import json, os, re, sys
           for k in ("HEAD_COMMIT", "BASE_COMMIT", "TENDCF_REV"):
               v = os.environ[k]
               if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", v):
-                  sys.exit(f"REFUSED: invalid {k}: {v!r}")
-          if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z", os.environ["PREFLIGHT_RUN_ID"]):
+                  sys.exit(f"REFUSED: invalid {k}")
+          pf_id = os.environ["PREFLIGHT_RUN_ID"]
+          m = re.match(r"^gha-([0-9]+)-([0-9]+)\Z", pf_id)
+          if not m:
               sys.exit("REFUSED: invalid PREFLIGHT_RUN_ID")
-          '
+          auth_path = os.path.join("release-store", "preflight", f"{pf_id}.json")
+          if not os.path.isfile(auth_path):
+              sys.exit(f"REFUSED: missing protected preflight authorization record {auth_path}")
+          rec = json.load(open(auth_path, encoding="utf-8"))
+          if (
+              rec.get("preflight_run_id") != pf_id
+              or rec.get("head_commit") != os.environ["HEAD_COMMIT"]
+              or rec.get("base_commit") != os.environ["BASE_COMMIT"]
+              or rec.get("tendcf_rev") != os.environ["TENDCF_REV"]
+          ):
+              sys.exit("REFUSED: dispatch inputs do not match protected preflight authorization record")
+          print(m.group(1), m.group(2))
+          ')
+          read -r pf_num pf_att <<< "$pf_parts"
+          pf_meta=$(gh api "repos/${GH_REPO}/actions/runs/${pf_num}/attempts/${pf_att}" \
+            --jq '"\(.name)|\(.event)|\(.status)"')
+          if [ "$pf_meta" != "tendcf Protected Release Pipeline|pull_request_target|in_progress" ] && [ "$pf_meta" != "tendcf Protected Release Pipeline|pull_request_target|completed" ]; then
+            echo "REFUSED: preflight_run_id ($PREFLIGHT_RUN_ID) is not an authorized pull_request_target preflight run ($pf_meta)" >&2
+            exit 1
+          fi
+          rm -rf release-store
           {
             echo "head_commit=$HEAD_COMMIT"
             echo "base_commit=$BASE_COMMIT"
@@ -94,9 +129,10 @@ jobs:
           head_tree=$(git -C head rev-parse 'HEAD^{tree}')
           python3 -I -S -c '
           import json, os, sys
-          rev = json.load(open("head/site.lock"))["inputs"]["tendcf"]["rev"]
-          if rev != os.environ["EXPECTED_TENDCF_REV"]:
-              sys.exit(f"REFUSED: head/site.lock tendcf rev ({rev}) != dispatched ({os.environ[\"EXPECTED_TENDCF_REV\"]})")
+          rev = json.load(open("head/site.lock", encoding="utf-8"))["inputs"]["tendcf"]["rev"]
+          expected = os.environ["EXPECTED_TENDCF_REV"]
+          if rev != expected:
+              sys.exit(f"REFUSED: head/site.lock tendcf rev ({rev}) != dispatched ({expected})")
           '
           echo "head_tree=$head_tree" >> "$GITHUB_OUTPUT"
 
@@ -114,7 +150,6 @@ jobs:
         env:
           SITE_REPO: ${{ steps.inputs.outputs.site_repo }}
           HEAD_COMMIT: ${{ steps.inputs.outputs.head_commit }}
-          BASE_COMMIT: ${{ steps.inputs.outputs.base_commit }}
           HEAD_TREE: ${{ steps.pin.outputs.head_tree }}
           PREFLIGHT_RUN_ID: ${{ steps.inputs.outputs.preflight_run_id }}
           JOB_A_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
@@ -131,15 +166,8 @@ jobs:
             --job-a-run-id "$JOB_A_RUN_ID"
           python3 -I -S -c '
           import json, os
-          doc = {
-              "head_commit": os.environ["HEAD_COMMIT"],
-              "base_commit": os.environ["BASE_COMMIT"],
-              "head_tree": os.environ["HEAD_TREE"],
-              "preflight_run_id": os.environ["PREFLIGHT_RUN_ID"],
-              "job_a_run_id": os.environ["JOB_A_RUN_ID"],
-          }
-          with open("job-a-out/dispatch-context.json", "w", encoding="utf-8") as fh:
-              json.dump(doc, fh, sort_keys=True)
+          with open("job-a-out/preflight-ref.json", "w", encoding="utf-8") as fh:
+              json.dump({"preflight_run_id": os.environ["PREFLIGHT_RUN_ID"]}, fh, sort_keys=True)
           '
 
       - name: Upload unsigned Job A artifacts and digest manifest

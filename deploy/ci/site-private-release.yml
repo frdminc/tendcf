@@ -3,30 +3,38 @@
 # repositories (`tendcf-private-<site>/.github/workflows/tendcf-release.yml`).
 #
 # Security architecture (`docs/architecture/change-process.md` §6,
-# `docs/architecture/plugin-layout.md` §4, PR #133 C1, H1-H9, M1-M3):
+# `docs/architecture/plugin-layout.md` §4, PR #133 C1, H1-H9, M1-M5):
 #   - Triggered ONLY by `pull_request_target`, `workflow_run`, `push` (master),
 #     and `schedule` — NEVER `pull_request`! GitHub Actions ALWAYS loads this
 #     workflow definition strictly from protected `master` (C1).
-#   - Protected `job-b-prime-preflight` runs BEFORE untrusted Job A compiles and
-#     dispatches `tendcf-job-a.yml --ref master` ONLY on preflight pass (H1).
+#   - Protected `job-b-prime-preflight` runs BEFORE untrusted Job A compiles,
+#     records an authoritative preflight authorization under protected
+#     `release-store/preflight/${PREFLIGHT_RUN_ID}.json`, and dispatches
+#     `tendcf-job-a.yml --ref master` ONLY on preflight pass (H1, H2).
 #   - Gate-tools revision & tree are cryptographically authenticated FIRST via an
 #     independently pinned bootstrap verifier (`resolve-gate-tools` against TUF +
-#     durable HWM or signed `first-release-bootstrap.json` + tendcf mirror) BEFORE
-#     checking out or executing selected `gate-tools` (C1).
-#   - Immutable `base_commit` (`pull_request.base.sha`) is bound through preflight,
-#     Job A, signed `job-b-prime-approval.json`, and merge (`HEAD~1`) (M3).
-#   - Every `site.lock` input (tendcf + all foreign inputs) gets an independently
-#     cloned mirror verified for URL, commit, tree, and exact ref namespace (H8).
-#   - Gate 5 compares against authenticated published release inputs (`published-inputs/`),
-#     auto-classifies workflow/signer diffs, enforces authenticated D-b recipe verdicts,
-#     full-inventory cross-host isolation (`--host-private-values`), and mandatory
-#     per-host ceilings (H4, H5, H7, M1).
+#     durable HWM or signed `first-release-bootstrap.json` + independent bootstrap
+#     run ID + real `tendcf` mirror) BEFORE checking out or running selected
+#     `gate-tools` (C1, M4).
+#   - All classified site trees (`base`, `head`, and authenticated prior release
+#     `prev-published`) are materialized via `materialize-tree` (raw `git ls-tree`
+#     + `cat-file blob`, NEVER `git archive`) so `.gitattributes` `export-ignore`
+#     / `export-subst` cannot hide workflow/signer edits and custom `keyring_dir`
+#     settings are preserved with full TUF tree authentication (H4, M2).
+#   - Immutable `base_commit` (`pull_request.base.sha`) is recorded by protected
+#     preflight, bound into signed `job-b-prime-approval.json`, and re-checked
+#     against `HEAD~1` on merge (H2, M3).
+#   - Every `job-b-prime-verify` run writes an immutable approval directory keyed
+#     by `JOB_BP_RUN_ID`; `job-b-sign-release` REQUIRES an independently signed
+#     human preview approval (`release-store/reviewed-previews/<head>-<tree>.json`
+#     signed under `ceremony_keys`) binding the exact `(job_a_run_id,
+#     job_b_prime_run_id, preview_sha256)` pair (H3).
 #   - Gate 3 `schema_lint.py` runs in a ZERO-SECRET hash-locked venv (`--require-hashes`);
 #     signing steps run strictly under pure-stdlib `python3 -I -S` (H9).
-#   - Scheduled `job-b-refresh-timestamp` refreshes `timestamp.json` / `snapshot.json`
+#   - Scheduled `job-b-refresh-timestamp` refreshes `timestamp.json` + `snapshot.json`
 #     every 3h so clients never see expired timestamps while the publisher advances
-#     from HWM-authenticated baselines even across >6h idle stretches (H6).
-#   - `persist-credentials: false` on EVERY checkout (M3).
+#     from exact HWM-pinned baselines across >6h idle periods (H6, M3).
+#   - `persist-credentials: false` on EVERY checkout.
 
 name: tendcf Protected Release Pipeline
 
@@ -46,14 +54,17 @@ permissions:
   contents: read
 
 jobs:
-  # Stage 0 (PR BEFORE Job A): protected preflight on immutable base.sha vs head.sha
-  # (extracted strictly as data). Holds un-markered privileged changes before Job A
-  # can ever run; dispatches zero-secret tendcf-job-a.yml ONLY on pass (H1, C1, M3).
+  # Stage 0 (PR BEFORE Job A): protected preflight on immutable base.sha vs exact
+  # blob-materialized head.sha. Holds un-markered privileged/workflow changes before
+  # Job A can compile, records protected authorization, then dispatches Job A (H1, H2, H4).
   job-b-prime-preflight:
     if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
+    concurrency:
+      group: tendcf-release-store-write
+      cancel-in-progress: false
     permissions:
-      contents: read
+      contents: write
       actions: write
     steps:
       - name: Checkout immutable protected base (pull_request.base.sha, no persisted credentials)
@@ -70,13 +81,13 @@ jobs:
           path: release-store
           persist-credentials: false
 
-      - name: Extract immutable candidate head as data and pin bootstrap verifier from protected base (C1, M3)
+      - name: Pin bootstrap verifier from protected base (NEVER release-store, C1)
         id: bootstrap
         env:
-          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
           HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -eu
           python3 -I -S -c '
@@ -85,34 +96,24 @@ jobs:
               if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", os.environ[k]):
                   sys.exit(f"REFUSED: invalid {k}")
           '
-          git clone --no-checkout --filter=blob:none "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" head-git
-          git -C head-git fetch --depth=1 origin "$HEAD_COMMIT"
-          mkdir -p head
-          git -C head-git archive "$HEAD_COMMIT" | tar -x -C head
-          rm -rf head-git
-
-          # Independently pinned bootstrap verifier comes strictly from protected base/site.lock (NEVER release-store!).
           verifier_info=$(python3 -I -S -c '
           import json, re, sys
-          t = json.load(open("base/site.lock"))["inputs"]["tendcf"]
-          tr = json.load(open("base/site-trust-root.json"))["tendcf"]
+          t = json.load(open("base/site.lock", encoding="utf-8"))["inputs"]["tendcf"]
+          tr = json.load(open("base/site-trust-root.json", encoding="utf-8"))["tendcf"]
           if t["url"] != tr["url"] or t["ref"] not in tr["branches"]:
               sys.exit("REFUSED: protected base/site.lock disagrees with site-trust-root.json")
           for k in ("rev", "tree"):
               if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", t[k]):
                   sys.exit(f"REFUSED: invalid base tendcf {k}")
-          head_rev = json.load(open("head/site.lock"))["inputs"]["tendcf"]["rev"]
-          if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", head_rev):
-              sys.exit("REFUSED: invalid head tendcf rev")
-          print(t["rev"], t["tree"], head_rev)
+          print(t["rev"], t["tree"])
           ')
-          read -r verifier_rev verifier_tree head_tendcf_rev <<< "$verifier_info"
+          read -r verifier_rev verifier_tree <<< "$verifier_info"
           {
             echo "verifier_rev=$verifier_rev"
             echo "verifier_tree=$verifier_tree"
-            echo "head_tendcf_rev=$head_tendcf_rev"
             echo "base_commit=$BASE_COMMIT"
             echo "head_commit=$HEAD_COMMIT"
+            echo "pr_number=$PR_NUMBER"
             echo "site_repo=https://github.com/$GH_REPO"
           } >> "$GITHUB_OUTPUT"
 
@@ -124,9 +125,11 @@ jobs:
           path: bootstrap-verifier
           persist-credentials: false
 
-      - name: Clone verified Git mirrors for ALL site.lock inputs and authenticate gate-tools FIRST (C1, H8)
+      - name: Materialize exact head blobs (no git archive), clone ALL mirrors, authenticate gate-tools FIRST (C1, H4, H8, M2)
         id: gate
         env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           SITE_REPO: ${{ steps.bootstrap.outputs.site_repo }}
           HEAD_COMMIT: ${{ steps.bootstrap.outputs.head_commit }}
           VERIFIER_TREE: ${{ steps.bootstrap.outputs.verifier_tree }}
@@ -137,10 +140,24 @@ jobs:
             echo "REFUSED: bootstrap-verifier tree mismatch" >&2
             exit 1
           fi
+          git clone --bare "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" site-mirror.git
+          git -C site-mirror.git fetch origin "$HEAD_COMMIT"
+          head_tree=$(python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
+            --repo site-mirror.git --commit "$HEAD_COMMIT" --output-dir head --json | \
+            python3 -I -S -c 'import json, sys; print(json.load(sys.stdin)["tree"])')
+
+          head_tendcf_rev=$(python3 -I -S -c '
+          import json, re, sys
+          rev = json.load(open("head/site.lock", encoding="utf-8"))["inputs"]["tendcf"]["rev"]
+          if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", rev):
+              sys.exit("REFUSED: invalid head tendcf rev")
+          print(rev)
+          ')
+
           mkdir -p pin-repos
           python3 -I -S -c '
           import json, os, re, subprocess, sys
-          lock = json.load(open("head/site.lock"))
+          lock = json.load(open("head/site.lock", encoding="utf-8"))
           for name, entry in sorted(lock["inputs"].items()):
               if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
                   sys.exit(f"REFUSED: unsafe input name {name!r}")
@@ -150,6 +167,7 @@ jobs:
               dst = os.path.join("pin-repos", f"{name}.git")
               subprocess.run(["git", "clone", "--bare", "--filter=blob:none", url, dst], check=True)
           '
+
           set -- python3 -I -S bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools \
             --site-repo "$SITE_REPO" \
             --head-commit "$HEAD_COMMIT" \
@@ -160,7 +178,9 @@ jobs:
           if [ -f release-store/current/targets.json ]; then
             set -- "$@" --previous-release-dir release-store/current --previous-hwm release-store/hwm.json
           else
-            set -- "$@" --first-release-bootstrap release-store/bootstrap/first-release-bootstrap.json
+            bs_run_id=$(tr -d '[:space:]' < release-store/bootstrap/bootstrap-run-id.txt)
+            set -- "$@" --first-release-bootstrap release-store/bootstrap/first-release-bootstrap.json \
+              --expected-bootstrap-run-id "$bs_run_id"
           fi
           resolved=$("$@")
           meta=$(RESOLVED_JSON="$resolved" python3 -I -S -c '
@@ -169,10 +189,23 @@ jobs:
           for k in ("gate_tools_tendcf_rev", "gate_tools_tendcf_tree"):
               if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", d[k]):
                   sys.exit(f"REFUSED: invalid {k}")
-          print(d["previous_release_version"], d["gate_tools_tendcf_rev"], d["gate_tools_tendcf_tree"])
+          p_commit = d.get("previous_site_private_commit", "none")
+          p_tree = d.get("previous_site_private_tree", "none")
+          print(d["previous_release_version"], d["gate_tools_tendcf_rev"], d["gate_tools_tendcf_tree"], p_commit, p_tree)
           ')
-          read -r prev_ver gate_rev gate_tree <<< "$meta"
+          read -r prev_ver gate_rev gate_tree prev_site_commit prev_site_tree <<< "$meta"
+
+          # M2: Recover authenticated prior published release inputs directly from Git tree blobs!
+          if [ "$prev_ver" -gt 0 ]; then
+            git -C site-mirror.git fetch origin "$prev_site_commit"
+            python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
+              --repo site-mirror.git --commit "$prev_site_commit" --expected-tree "$prev_site_tree" \
+              --output-dir prev-published --json
+          fi
+          rm -rf site-mirror.git
           {
+            echo "head_tree=$head_tree"
+            echo "head_tendcf_rev=$head_tendcf_rev"
             echo "prev_ver=$prev_ver"
             echo "gate_tools_rev=$gate_rev"
             echo "gate_tools_tree=$gate_tree"
@@ -186,14 +219,16 @@ jobs:
           path: gate-tools
           persist-credentials: false
 
-      - name: Run plugin-free preflight BEFORE Job A and dispatch Job A only on pass (H1, H4, H8)
+      - name: Run plugin-free preflight BEFORE Job A, record protected auth, and dispatch Job A (H1, H2, H4, H8)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SITE_REPO: ${{ steps.bootstrap.outputs.site_repo }}
           BASE_COMMIT: ${{ steps.bootstrap.outputs.base_commit }}
           HEAD_COMMIT: ${{ steps.bootstrap.outputs.head_commit }}
-          HEAD_TENDCF_REV: ${{ steps.bootstrap.outputs.head_tendcf_rev }}
+          HEAD_TREE: ${{ steps.gate.outputs.head_tree }}
+          HEAD_TENDCF_REV: ${{ steps.gate.outputs.head_tendcf_rev }}
+          PR_NUMBER: ${{ steps.bootstrap.outputs.pr_number }}
           GATE_TOOLS_TREE: ${{ steps.gate.outputs.gate_tools_tree }}
           PREV_VER: ${{ steps.gate.outputs.prev_ver }}
           PREFLIGHT_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
@@ -205,16 +240,17 @@ jobs:
             exit 1
           fi
           prev_dir="base"
-          if [ "$PREV_VER" -gt 0 ] && [ -d release-store/current/published-inputs ]; then
-            prev_dir="release-store/current/published-inputs"
+          if [ "$PREV_VER" -gt 0 ]; then
+            prev_dir="prev-published"
           fi
           PREV_DIR="$prev_dir" python3 -I -S -c '
           import json, os, subprocess, sys
           prev_dir = os.environ["PREV_DIR"]
+          head_commit = os.environ["HEAD_COMMIT"]
           cmd = [
               sys.executable, "-I", "-S", "gate-tools/tools/release_pipeline.py", "preflight",
               "--site-repo", os.environ["SITE_REPO"],
-              "--head-commit", os.environ["HEAD_COMMIT"],
+              "--head-commit", head_commit,
               "--base-trust-root", "base/site-trust-root.json",
               "--head-trust-root", "head/site-trust-root.json",
               "--base-site-lock", f"{prev_dir}/site.lock",
@@ -225,23 +261,45 @@ jobs:
               "--head-site-root", "head",
               "--json",
           ]
-          for name in sorted(json.load(open("head/site.lock"))["inputs"].keys()):
+          for name in sorted(json.load(open("head/site.lock", encoding="utf-8"))["inputs"].keys()):
               cmd.extend(["--pin-repo", f"{name}=pin-repos/{name}.git"])
-          cm = f"release-store/ceremony-markers/{os.environ[\"HEAD_COMMIT\"]}.json"
+          cm = os.path.join("release-store", "ceremony-markers", f"{head_commit}.json")
           if os.path.isfile(cm):
               cmd.extend(["--ceremony-marker", cm])
           sys.exit(subprocess.call(cmd))
           '
-          # Preflight passed! Now dispatch isolated zero-secret Job A strictly from protected master (H1, H2).
+          # Record authoritative preflight decision on protected tendcf-releases BEFORE dispatching Job A (H2)!
+          mkdir -p release-store/preflight
+          python3 -I -S -c '
+          import json, os
+          pf_id = os.environ["PREFLIGHT_RUN_ID"]
+          rec = {
+              "preflight_run_id": pf_id,
+              "pr_number": int(os.environ["PR_NUMBER"]),
+              "base_commit": os.environ["BASE_COMMIT"],
+              "head_commit": os.environ["HEAD_COMMIT"],
+              "head_tree": os.environ["HEAD_TREE"],
+              "tendcf_rev": os.environ["HEAD_TENDCF_REV"],
+          }
+          with open(os.path.join("release-store", "preflight", f"{pf_id}.json"), "w", encoding="utf-8") as fh:
+              json.dump(rec, fh, sort_keys=True)
+          '
+          git -C release-store config user.name "tendcf-release-bot"
+          git -C release-store config user.email "tendcf-release-bot@users.noreply.github.com"
+          git -C release-store add "preflight/${PREFLIGHT_RUN_ID}.json"
+          git -C release-store commit -m "preflight: authorize Job A for ${HEAD_COMMIT} (${PREFLIGHT_RUN_ID})"
+          git -C release-store push "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" HEAD:refs/heads/tendcf-releases
+
           gh workflow run tendcf-job-a.yml --repo "$GH_REPO" --ref master \
             -f "head_commit=$HEAD_COMMIT" \
             -f "base_commit=$BASE_COMMIT" \
             -f "tendcf_rev=$HEAD_TENDCF_REV" \
             -f "preflight_run_id=$PREFLIGHT_RUN_ID"
 
-  # Stage 1 (after dispatched Job A completes): plugin-free Job B' authenticates
-  # gate-tools first, runs keyless hash-locked Gate 3 schema_lint, then runs pure-stdlib
-  # python3 -I -S job-b-prime and publishes signed approval + preview to release-store/approvals/.
+  # Stage 1 (after authorized Job A completes): plugin-free Job B' verifies preflight
+  # authorization independently (NEVER trusting Job A's context), authenticates gate-tools
+  # first, runs keyless hash-locked Gate 3 schema_lint, then runs pure-stdlib python3 -I -S
+  # job-b-prime and publishes an immutable per-run approval record (H2, H3, H5, H7, M2).
   job-b-prime-verify:
     if: github.event_name == 'workflow_run' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
@@ -260,7 +318,7 @@ jobs:
           path: release-store
           persist-credentials: false
 
-      - name: Download Job A artifacts, extract immutable base & head as data, and pin bootstrap verifier (C1, H2, M3)
+      - name: Verify protected preflight authorization independently and pin bootstrap verifier (H2, C1, M3)
         id: meta
         env:
           GH_TOKEN: ${{ github.token }}
@@ -270,34 +328,40 @@ jobs:
         run: |
           set -eu
           gh run download "$RUN_ID" --repo "$GH_REPO" --name job-a-artifacts --dir job-a-out
-          ctx=$(python3 -I -S -c '
-          import json, re, sys
-          d = json.load(open("job-a-out/dispatch-context.json"))
+          # Read ONLY preflight_run_id hint; verify it against GitHub API + protected release-store/preflight/ (H2)!
+          pf_info=$(python3 -I -S -c '
+          import json, os, re, sys
+          pf_id = json.load(open("job-a-out/preflight-ref.json", encoding="utf-8"))["preflight_run_id"]
+          m = re.match(r"^gha-([0-9]+)-([0-9]+)\Z", pf_id)
+          if not m:
+              sys.exit("REFUSED: invalid preflight_run_id")
+          auth_path = os.path.join("release-store", "preflight", f"{pf_id}.json")
+          if not os.path.isfile(auth_path):
+              sys.exit(f"REFUSED: missing protected preflight record {auth_path}")
+          rec = json.load(open(auth_path, encoding="utf-8"))
           for k in ("head_commit", "base_commit", "head_tree"):
-              if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", d[k]):
-                  sys.exit(f"REFUSED: invalid dispatch-context {k}")
-          print(d["head_commit"], d["base_commit"], d["head_tree"])
+              if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", rec[k]):
+                  sys.exit(f"REFUSED: invalid protected preflight {k}")
+          print(pf_id, m.group(1), m.group(2), rec["head_commit"], rec["base_commit"], rec["head_tree"])
           ')
-          read -r head_commit base_commit expected_tree <<< "$ctx"
+          read -r pf_run_id pf_num pf_att head_commit base_commit expected_tree <<< "$pf_info"
 
-          git clone --no-checkout --filter=blob:none "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" site-git
-          git -C site-git fetch --depth=50 origin refs/heads/master:refs/remotes/origin/master
-          git -C site-git fetch --depth=1 origin "$base_commit" "$head_commit"
-          # Verify base_commit is an ancestor of protected master!
-          git -C site-git merge-base --is-ancestor "$base_commit" refs/remotes/origin/master
-          mkdir -p base head
-          git -C site-git archive "$base_commit" | tar -x -C base
-          git -C site-git archive "$head_commit" | tar -x -C head
-          head_tree=$(git -C site-git rev-parse "${head_commit}^{tree}")
-          rm -rf site-git
-          if [ "$head_tree" != "$expected_tree" ]; then
-            echo "REFUSED: head_tree ($head_tree) != dispatch-context ($expected_tree)" >&2
+          pf_check=$(gh api "repos/${GH_REPO}/actions/runs/${pf_num}/attempts/${pf_att}" \
+            --jq '"\(.name)|\(.event)|\(.conclusion)"')
+          if [ "$pf_check" != "tendcf Protected Release Pipeline|pull_request_target|success" ]; then
+            echo "REFUSED: preflight run ($pf_run_id) did not succeed on pull_request_target ($pf_check)" >&2
             exit 1
           fi
 
-          verifier_info=$(python3 -I -S -c '
-          import json, re, sys
-          t = json.load(open("base/site.lock"))["inputs"]["tendcf"]
+          git clone --bare "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" site-mirror.git
+          git -C site-mirror.git fetch origin refs/heads/master:refs/remotes/origin/master "$base_commit" "$head_commit"
+          git -C site-mirror.git merge-base --is-ancestor "$base_commit" refs/remotes/origin/master
+
+          verifier_info=$(BASE_COMMIT="$base_commit" python3 -I -S -c '
+          import json, os, re, subprocess, sys
+          bc = os.environ["BASE_COMMIT"]
+          lock_raw = subprocess.check_output(["git", "-C", "site-mirror.git", "show", f"{bc}:site.lock"], text=True)
+          t = json.loads(lock_raw)["inputs"]["tendcf"]
           for k in ("rev", "tree"):
               if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", t[k]):
                   sys.exit(f"REFUSED: invalid base tendcf {k}")
@@ -307,14 +371,14 @@ jobs:
           {
             echo "head_commit=$head_commit"
             echo "base_commit=$base_commit"
-            echo "head_tree=$head_tree"
+            echo "expected_tree=$expected_tree"
             echo "verifier_rev=$verifier_rev"
             echo "verifier_tree=$verifier_tree"
             echo "job_a_run_id=gha-${RUN_ID}-${RUN_ATTEMPT}"
             echo "site_repo=https://github.com/$GH_REPO"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Checkout independently pinned bootstrap verifier from immutable base (no persisted credentials)
+      - name: Checkout independently pinned bootstrap verifier from verified immutable base (no persisted credentials)
         uses: actions/checkout@v4
         with:
           repository: frdminc/tendcf
@@ -322,11 +386,13 @@ jobs:
           path: bootstrap-verifier
           persist-credentials: false
 
-      - name: Clone ALL site.lock pin mirrors and authenticate gate-tools BEFORE checkout (C1, H8)
+      - name: Materialize exact base/head/prev-published blobs, clone ALL mirrors, authenticate gate-tools FIRST (C1, H4, H8, M2, M4)
         id: gate
         env:
           SITE_REPO: ${{ steps.meta.outputs.site_repo }}
+          BASE_COMMIT: ${{ steps.meta.outputs.base_commit }}
           HEAD_COMMIT: ${{ steps.meta.outputs.head_commit }}
+          EXPECTED_TREE: ${{ steps.meta.outputs.expected_tree }}
           VERIFIER_TREE: ${{ steps.meta.outputs.verifier_tree }}
         run: |
           set -eu
@@ -335,10 +401,15 @@ jobs:
             echo "REFUSED: bootstrap-verifier tree mismatch" >&2
             exit 1
           fi
+          python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
+            --repo site-mirror.git --commit "$BASE_COMMIT" --output-dir base --json
+          python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
+            --repo site-mirror.git --commit "$HEAD_COMMIT" --expected-tree "$EXPECTED_TREE" --output-dir head --json
+
           mkdir -p pin-repos
           python3 -I -S -c '
           import json, os, re, subprocess, sys
-          lock = json.load(open("head/site.lock"))
+          lock = json.load(open("head/site.lock", encoding="utf-8"))
           for name, entry in sorted(lock["inputs"].items()):
               if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
                   sys.exit(f"REFUSED: unsafe input name {name!r}")
@@ -348,6 +419,7 @@ jobs:
               dst = os.path.join("pin-repos", f"{name}.git")
               subprocess.run(["git", "clone", "--bare", "--filter=blob:none", url, dst], check=True)
           '
+          bs_run_id=""
           set -- python3 -I -S bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools \
             --site-repo "$SITE_REPO" \
             --head-commit "$HEAD_COMMIT" \
@@ -358,7 +430,9 @@ jobs:
           if [ -f release-store/current/targets.json ]; then
             set -- "$@" --previous-release-dir release-store/current --previous-hwm release-store/hwm.json
           else
-            set -- "$@" --first-release-bootstrap release-store/bootstrap/first-release-bootstrap.json
+            bs_run_id=$(tr -d '[:space:]' < release-store/bootstrap/bootstrap-run-id.txt)
+            set -- "$@" --first-release-bootstrap release-store/bootstrap/first-release-bootstrap.json \
+              --expected-bootstrap-run-id "$bs_run_id"
           fi
           resolved=$("$@")
           meta=$(RESOLVED_JSON="$resolved" python3 -I -S -c '
@@ -367,13 +441,23 @@ jobs:
           for k in ("gate_tools_tendcf_rev", "gate_tools_tendcf_tree"):
               if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", d[k]):
                   sys.exit(f"REFUSED: invalid {k}")
-          print(d["previous_release_version"], d["gate_tools_tendcf_rev"], d["gate_tools_tendcf_tree"])
+          p_commit = d.get("previous_site_private_commit", "none")
+          p_tree = d.get("previous_site_private_tree", "none")
+          print(d["previous_release_version"], d["gate_tools_tendcf_rev"], d["gate_tools_tendcf_tree"], p_commit, p_tree)
           ')
-          read -r prev_ver gate_rev gate_tree <<< "$meta"
+          read -r prev_ver gate_rev gate_tree prev_site_commit prev_site_tree <<< "$meta"
+          if [ "$prev_ver" -gt 0 ]; then
+            git -C site-mirror.git fetch origin "$prev_site_commit"
+            python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
+              --repo site-mirror.git --commit "$prev_site_commit" --expected-tree "$prev_site_tree" \
+              --output-dir prev-published --json
+          fi
+          rm -rf site-mirror.git
           {
             echo "prev_ver=$prev_ver"
             echo "gate_tools_rev=$gate_rev"
             echo "gate_tools_tree=$gate_tree"
+            echo "bootstrap_run_id=$bs_run_id"
           } >> "$GITHUB_OUTPUT"
 
       - name: Checkout cryptographically authenticated gate-tools (no persisted credentials)
@@ -404,16 +488,17 @@ jobs:
             gate-venv/bin/python -I gate-tools/tools/schema_lint.py --check-goal-file "$gf"
           done
 
-      - name: Run pure-stdlib Job B' Gates 3-5 and sign approval record (zero package resolution, H4-H9, M1, M3)
+      - name: Run pure-stdlib Job B' Gates 3-5 and sign approval record (zero package resolution, H4-H9, M1-M4)
         env:
           ATTESTATION_KEY_PEM: ${{ secrets.TENDCF_ATTESTATION_KEY_PEM }}
           SITE_REPO: ${{ steps.meta.outputs.site_repo }}
           BASE_COMMIT: ${{ steps.meta.outputs.base_commit }}
           HEAD_COMMIT: ${{ steps.meta.outputs.head_commit }}
-          HEAD_TREE: ${{ steps.meta.outputs.head_tree }}
+          HEAD_TREE: ${{ steps.meta.outputs.expected_tree }}
           PREV_VER: ${{ steps.gate.outputs.prev_ver }}
           GATE_TOOLS_REV: ${{ steps.gate.outputs.gate_tools_rev }}
           GATE_TOOLS_TREE: ${{ steps.gate.outputs.gate_tools_tree }}
+          BOOTSTRAP_RUN_ID: ${{ steps.gate.outputs.bootstrap_run_id }}
           JOB_A_RUN_ID: ${{ steps.meta.outputs.job_a_run_id }}
           JOB_BP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
@@ -425,12 +510,13 @@ jobs:
           KEY_FILE="$key_file" python3 -I -S -c '
           import json, os, subprocess, sys
           prev_ver = int(os.environ["PREV_VER"])
-          prev_dir = "release-store/current/published-inputs" if prev_ver > 0 else "base"
+          prev_dir = "prev-published" if prev_ver > 0 else "base"
+          head_commit = os.environ["HEAD_COMMIT"]
           cmd = [
               sys.executable, "-I", "-S", "gate-tools/tools/release_pipeline.py", "job-b-prime",
               "--site-repo", os.environ["SITE_REPO"],
               "--base-commit", os.environ["BASE_COMMIT"],
-              "--head-commit", os.environ["HEAD_COMMIT"],
+              "--head-commit", head_commit,
               "--head-tree", os.environ["HEAD_TREE"],
               "--job-b-prime-run-id", os.environ["JOB_BP_RUN_ID"],
               "--expected-job-a-run-id", os.environ["JOB_A_RUN_ID"],
@@ -454,43 +540,56 @@ jobs:
               "--host-private-values", "release-store/host-private-values.json",
               "--json",
           ]
-          for name in sorted(json.load(open("head/site.lock"))["inputs"].keys()):
+          for name in sorted(json.load(open("head/site.lock", encoding="utf-8"))["inputs"].keys()):
               cmd.extend(["--pin-repo", f"{name}=pin-repos/{name}.git"])
           if prev_ver > 0:
               cmd.extend(["--previous-release-dir", "release-store/current", "--previous-hwm", "release-store/hwm.json"])
           else:
-              cmd.extend(["--first-release-bootstrap", "release-store/bootstrap/first-release-bootstrap.json"])
-          cm = f"release-store/ceremony-markers/{os.environ[\"HEAD_COMMIT\"]}.json"
+              cmd.extend([
+                  "--first-release-bootstrap", "release-store/bootstrap/first-release-bootstrap.json",
+                  "--expected-bootstrap-run-id", os.environ["BOOTSTRAP_RUN_ID"],
+              ])
+          cm = os.path.join("release-store", "ceremony-markers", f"{head_commit}.json")
           if os.path.isfile(cm):
               cmd.extend(["--ceremony-marker", cm])
-          rv = f"release-store/recipe-verdicts/{os.environ[\"HEAD_COMMIT\"]}.json"
+          # Live run-scoped AI review attestations stamped with JOB_BP_RUN_ID (H5);
+          # if foreign inputs exist and no live AI review ran for this run, job-b-prime fails closed
+          # unless an exact verified Gate 5 ceremony marker recipe_overrides entry admits them.
+          rv = os.path.join("job-b-prime-out", "recipe-verdicts.json")
           if os.path.isfile(rv):
               cmd.extend(["--recipe-verdicts", rv])
+          mig = os.path.join("release-store", "migrations", f"{head_commit}.flag")
+          if os.path.isfile(mig):
+              cmd.append("--migration")
           sys.exit(subprocess.call(cmd))
           '
 
-      - name: Record authenticated approval + preview index for promotion (H3)
+      - name: Record immutable per-run approval + preview index for human review and promotion (H3, H5)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           HEAD_COMMIT: ${{ steps.meta.outputs.head_commit }}
-          HEAD_TREE: ${{ steps.meta.outputs.head_tree }}
+          HEAD_TREE: ${{ steps.meta.outputs.expected_tree }}
+          JOB_BP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -eu
-          dest="release-store/approvals/${HEAD_COMMIT}-${HEAD_TREE}"
+          dest="release-store/approvals/${HEAD_COMMIT}-${HEAD_TREE}/${JOB_BP_RUN_ID}"
           mkdir -p "$dest"
           cp -f job-b-prime-out/job-b-prime-approval.json "$dest/job-b-prime-approval.json"
           cp -f job-b-prime-out/preview.json "$dest/preview.json"
+          if [ -f job-b-prime-out/recipe-verdicts.json ]; then
+            cp -f job-b-prime-out/recipe-verdicts.json "$dest/recipe-verdicts.json"
+          fi
           git -C release-store config user.name "tendcf-release-bot"
           git -C release-store config user.email "tendcf-release-bot@users.noreply.github.com"
-          git -C release-store add "approvals/${HEAD_COMMIT}-${HEAD_TREE}"
-          git -C release-store commit -m "approval: record signed Job B' approval for ${HEAD_COMMIT}"
+          git -C release-store add "approvals/${HEAD_COMMIT}-${HEAD_TREE}/${JOB_BP_RUN_ID}"
+          git -C release-store commit -m "approval: record Job B' approval ${JOB_BP_RUN_ID} for ${HEAD_COMMIT}"
           git -C release-store push "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" HEAD:refs/heads/tendcf-releases
 
   # Stage 2 (push to master ONLY): serialized protected plugin-free Job B authenticates
-  # gate-tools first, verifies signed approval binding (exact job_a_run_id, job_b_prime_run_id,
-  # base_commit == HEAD~1, preview_sha256), re-runs preflight + keyless Gate 3 + pure-stdlib
-  # job-b, and publishes signed release + published-inputs + HWM durably (C1, H3-H9, M1, M3).
+  # gate-tools first, REQUIRES signed human preview approval under ceremony_keys, verifies
+  # exact run IDs + attempts + immutable base_commit (HEAD~1) + TUF-authenticated prior tree,
+  # re-runs preflight + keyless Gate 3 + pure-stdlib job-b, and publishes durably (C1, H3-H9, M1-M4).
   job-b-sign-release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
@@ -507,7 +606,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 2
-          path: merged
+          path: merged-git
           persist-credentials: false
 
       - name: Checkout durable release store (tendcf-releases, no persisted credentials)
@@ -517,7 +616,7 @@ jobs:
           path: release-store
           persist-credentials: false
 
-      - name: Extract immutable pre-merge base (HEAD~1), merged PR head, and pin bootstrap verifier (C1, H5, M3)
+      - name: Resolve immutable pre-merge base (HEAD~1), merged PR head, and pin bootstrap verifier (C1, H5, M3)
         id: promote
         env:
           GH_TOKEN: ${{ github.token }}
@@ -525,10 +624,8 @@ jobs:
           MERGE_COMMIT: ${{ github.sha }}
         run: |
           set -eu
-          mkdir -p base
-          pre_merge_base=$(git -C merged rev-parse HEAD~1)
-          git -C merged archive "$pre_merge_base" | tar -x -C base
-          merged_tree=$(git -C merged rev-parse 'HEAD^{tree}')
+          pre_merge_base=$(git -C merged-git rev-parse HEAD~1)
+          merged_tree=$(git -C merged-git rev-parse 'HEAD^{tree}')
 
           pr_head_sha=$(gh api "repos/${GH_REPO}/commits/${MERGE_COMMIT}/pulls" \
             --jq "[.[] | select(.merged_at != null and .merge_commit_sha == \"${MERGE_COMMIT}\")][0].head.sha")
@@ -542,9 +639,11 @@ jobs:
               sys.exit("REFUSED: invalid pr_head_sha")
           '
 
-          verifier_info=$(python3 -I -S -c '
-          import json, re, sys
-          t = json.load(open("base/site.lock"))["inputs"]["tendcf"]
+          verifier_info=$(PRE_MERGE_BASE="$pre_merge_base" python3 -I -S -c '
+          import json, os, re, subprocess, sys
+          bc = os.environ["PRE_MERGE_BASE"]
+          lock_raw = subprocess.check_output(["git", "-C", "merged-git", "show", f"{bc}:site.lock"], text=True)
+          t = json.loads(lock_raw)["inputs"]["tendcf"]
           for k in ("rev", "tree"):
               if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", t[k]):
                   sys.exit(f"REFUSED: invalid base tendcf {k}")
@@ -569,7 +668,7 @@ jobs:
           path: bootstrap-verifier
           persist-credentials: false
 
-      - name: Clone ALL site.lock mirrors, authenticate gate-tools FIRST, and verify signed approval provenance (C1, H3, H8)
+      - name: Materialize exact trees, clone ALL mirrors, authenticate gate-tools & mandatory human review FIRST (C1, H3, H4, H8, M2, M4)
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -577,6 +676,7 @@ jobs:
           SITE_REPO: ${{ steps.promote.outputs.site_repo }}
           PRE_MERGE_BASE: ${{ steps.promote.outputs.pre_merge_base }}
           APPROVED_HEAD_COMMIT: ${{ steps.promote.outputs.approved_head_commit }}
+          MERGE_COMMIT: ${{ steps.promote.outputs.merge_commit }}
           MERGED_TREE: ${{ steps.promote.outputs.merged_tree }}
           VERIFIER_TREE: ${{ steps.promote.outputs.verifier_tree }}
         run: |
@@ -586,10 +686,15 @@ jobs:
             echo "REFUSED: bootstrap-verifier tree mismatch" >&2
             exit 1
           fi
+          python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
+            --repo merged-git --commit "$PRE_MERGE_BASE" --output-dir base --json
+          python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
+            --repo merged-git --commit "$MERGE_COMMIT" --expected-tree "$MERGED_TREE" --output-dir merged --json
+
           mkdir -p pin-repos
           python3 -I -S -c '
           import json, os, re, subprocess, sys
-          lock = json.load(open("merged/site.lock"))
+          lock = json.load(open("merged/site.lock", encoding="utf-8"))
           for name, entry in sorted(lock["inputs"].items()):
               if not re.match(r"^[a-z][a-z0-9_-]{0,63}\Z", name):
                   sys.exit(f"REFUSED: unsafe input name {name!r}")
@@ -599,6 +704,7 @@ jobs:
               dst = os.path.join("pin-repos", f"{name}.git")
               subprocess.run(["git", "clone", "--bare", "--filter=blob:none", url, dst], check=True)
           '
+          bs_run_id=""
           set -- python3 -I -S bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools \
             --site-repo "$SITE_REPO" \
             --head-commit "$APPROVED_HEAD_COMMIT" \
@@ -609,7 +715,9 @@ jobs:
           if [ -f release-store/current/targets.json ]; then
             set -- "$@" --previous-release-dir release-store/current --previous-hwm release-store/hwm.json
           else
-            set -- "$@" --first-release-bootstrap release-store/bootstrap/first-release-bootstrap.json
+            bs_run_id=$(tr -d '[:space:]' < release-store/bootstrap/bootstrap-run-id.txt)
+            set -- "$@" --first-release-bootstrap release-store/bootstrap/first-release-bootstrap.json \
+              --expected-bootstrap-run-id "$bs_run_id"
           fi
           resolved=$("$@")
           meta=$(RESOLVED_JSON="$resolved" python3 -I -S -c '
@@ -618,62 +726,70 @@ jobs:
           for k in ("gate_tools_tendcf_rev", "gate_tools_tendcf_tree"):
               if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", d[k]):
                   sys.exit(f"REFUSED: invalid {k}")
-          print(d["previous_release_version"], d["gate_tools_tendcf_rev"], d["gate_tools_tendcf_tree"])
+          p_commit = d.get("previous_site_private_commit", "none")
+          p_tree = d.get("previous_site_private_tree", "none")
+          print(d["previous_release_version"], d["gate_tools_tendcf_rev"], d["gate_tools_tendcf_tree"], p_commit, p_tree)
           ')
-          read -r prev_ver gate_rev gate_tree <<< "$meta"
+          read -r prev_ver gate_rev gate_tree prev_site_commit prev_site_tree <<< "$meta"
+          if [ "$prev_ver" -gt 0 ]; then
+            git -C merged-git fetch "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" "$prev_site_commit"
+            python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
+              --repo merged-git --commit "$prev_site_commit" --expected-tree "$prev_site_tree" \
+              --output-dir prev-published --json
+          fi
 
-          # Read authenticated approval record bound to exact (approved_head_commit, merged_tree) (H3)!
-          approval_file="release-store/approvals/${APPROVED_HEAD_COMMIT}-${MERGED_TREE}/job-b-prime-approval.json"
-          if [ ! -f "$approval_file" ]; then
-            echo "REFUSED: missing signed Job B' approval record at $approval_file" >&2
+          # H3: Mandatory independently signed human preview approval (signed under ceremony_keys — NEVER optional!).
+          human_review_file="release-store/reviewed-previews/${APPROVED_HEAD_COMMIT}-${MERGED_TREE}.json"
+          if [ ! -f "$human_review_file" ]; then
+            echo "REFUSED: missing mandatory signed human preview approval at $human_review_file" >&2
             exit 1
           fi
-          runs=$(APPROVAL_FILE="$approval_file" python3 -I -S -c '
+          runs=$(HUMAN_REVIEW_FILE="$human_review_file" python3 -I -S -c '
           import importlib.util, os, re, sys
           from pathlib import Path
           spec = importlib.util.spec_from_file_location("_bv_rp", "bootstrap-verifier/tools/release_pipeline.py")
           rp = importlib.util.module_from_spec(spec); sys.modules["_bv_rp"] = rp; spec.loader.exec_module(rp)
           base_tr, _ = rp.load_trust_root_plugin_free(Path("base/site-trust-root.json"))
-          doc = rp._verify_signed_attestation_jcs(
-              Path(os.environ["APPROVAL_FILE"]).read_bytes(),
-              expected_kind="job-b-prime-approval",
-              allowed_signers=base_tr["attestation_keys"],
-              label="job-b-prime-approval.json",
+          hr = rp.verify_human_preview_approval_plugin_free(
+              Path(os.environ["HUMAN_REVIEW_FILE"]),
+              base_trust_root=base_tr,
+              expected_site_repo=os.environ["SITE_REPO"],
+              expected_head_commit=os.environ["APPROVED_HEAD_COMMIT"],
+              expected_head_tree=os.environ["MERGED_TREE"],
           )
-          ja = doc["job_a_run_id"]; jbp = doc["job_b_prime_run_id"]; psha = doc["preview_sha256"]
+          ja = hr["job_a_run_id"]; jbp = hr["job_b_prime_run_id"]; psha = hr["preview_sha256"]
           m_a = re.match(r"^gha-([0-9]+)-([0-9]+)\Z", ja)
           m_bp = re.match(r"^gha-([0-9]+)-([0-9]+)\Z", jbp)
           if not m_a or not m_bp:
-              sys.exit("REFUSED: non-GHA run id in approval")
+              sys.exit("REFUSED: non-GHA run id in human preview approval")
           print(ja, m_a.group(1), m_a.group(2), jbp, m_bp.group(1), m_bp.group(2), psha)
           ')
           read -r ja_run_id ja_id ja_att jbp_run_id jbp_id jbp_att preview_sha <<< "$runs"
+
+          approval_file="release-store/approvals/${APPROVED_HEAD_COMMIT}-${MERGED_TREE}/${jbp_run_id}/job-b-prime-approval.json"
+          if [ ! -f "$approval_file" ]; then
+            echo "REFUSED: missing immutable Job B' approval record at $approval_file" >&2
+            exit 1
+          fi
 
           # Verify BOTH exact run IDs + attempts succeeded on GitHub Actions API before downloading (H3)!
           ja_conc=$(gh api "repos/${GH_REPO}/actions/runs/${ja_id}/attempts/${ja_att}" --jq '.conclusion')
           jbp_conc=$(gh api "repos/${GH_REPO}/actions/runs/${jbp_id}/attempts/${jbp_att}" --jq '.conclusion')
           if [ "$ja_conc" != "success" ] || [ "$jbp_conc" != "success" ]; then
-            echo "REFUSED: approved runs did not succeed (job_a=$ja_conc, job_b_prime=$jbp_conc)" >&2
+            echo "REFUSED: human-approved runs did not succeed (job_a=$ja_conc, job_b_prime=$jbp_conc)" >&2
             exit 1
-          fi
-          # If operator review recorded an explicit reviewed preview digest, bind promotion strictly to it (H3)!
-          reviewed_file="release-store/reviewed-previews/${APPROVED_HEAD_COMMIT}.sha256"
-          if [ -f "$reviewed_file" ]; then
-            reviewed_sha=$(tr -d '[:space:]' < "$reviewed_file")
-            if [ "$reviewed_sha" != "$preview_sha" ]; then
-              echo "REFUSED: approval preview_sha256 ($preview_sha) != human-reviewed ($reviewed_sha); rerun changed preview" >&2
-              exit 1
-            fi
           fi
           gh run download "$ja_id" --repo "$GH_REPO" --name job-a-artifacts --dir promoted-in
           {
             echo "prev_ver=$prev_ver"
             echo "gate_tools_rev=$gate_rev"
             echo "gate_tools_tree=$gate_tree"
+            echo "bootstrap_run_id=$bs_run_id"
             echo "expected_job_a_run_id=$ja_run_id"
             echo "expected_job_b_prime_run_id=$jbp_run_id"
             echo "expected_reviewed_preview_sha256=$preview_sha"
             echo "approval_file=$approval_file"
+            echo "human_review_file=$human_review_file"
           } >> "$GITHUB_OUTPUT"
 
       - name: Checkout cryptographically authenticated gate-tools (no persisted credentials)
@@ -684,7 +800,7 @@ jobs:
           path: gate-tools
           persist-credentials: false
 
-      - name: Re-verify plugin-free preflight on merged tree vs last published release inputs (H4, H8)
+      - name: Re-verify plugin-free preflight on merged tree vs authenticated prior published release (H4, H8, M2)
         env:
           SITE_REPO: ${{ steps.promote.outputs.site_repo }}
           APPROVED_HEAD_COMMIT: ${{ steps.promote.outputs.approved_head_commit }}
@@ -698,16 +814,17 @@ jobs:
             exit 1
           fi
           prev_dir="base"
-          if [ "$PREV_VER" -gt 0 ] && [ -d release-store/current/published-inputs ]; then
-            prev_dir="release-store/current/published-inputs"
+          if [ "$PREV_VER" -gt 0 ]; then
+            prev_dir="prev-published"
           fi
           PREV_DIR="$prev_dir" python3 -I -S -c '
           import json, os, subprocess, sys
           prev_dir = os.environ["PREV_DIR"]
+          head_commit = os.environ["APPROVED_HEAD_COMMIT"]
           cmd = [
               sys.executable, "-I", "-S", "gate-tools/tools/release_pipeline.py", "preflight",
               "--site-repo", os.environ["SITE_REPO"],
-              "--head-commit", os.environ["APPROVED_HEAD_COMMIT"],
+              "--head-commit", head_commit,
               "--base-trust-root", "base/site-trust-root.json",
               "--head-trust-root", "merged/site-trust-root.json",
               "--base-site-lock", f"{prev_dir}/site.lock",
@@ -718,9 +835,9 @@ jobs:
               "--head-site-root", "merged",
               "--json",
           ]
-          for name in sorted(json.load(open("merged/site.lock"))["inputs"].keys()):
+          for name in sorted(json.load(open("merged/site.lock", encoding="utf-8"))["inputs"].keys()):
               cmd.extend(["--pin-repo", f"{name}=pin-repos/{name}.git"])
-          cm = f"release-store/ceremony-markers/{os.environ[\"APPROVED_HEAD_COMMIT\"]}.json"
+          cm = os.path.join("release-store", "ceremony-markers", f"{head_commit}.json")
           if os.path.isfile(cm):
               cmd.extend(["--ceremony-marker", cm])
           sys.exit(subprocess.call(cmd))
@@ -739,7 +856,7 @@ jobs:
             gate-venv/bin/python -I gate-tools/tools/schema_lint.py --check-goal-file "$gf"
           done
 
-      - name: Verify approval, re-run Gates 3-5, and sign TUF release (pure-stdlib python3 -I -S, H3-H9, M1, M3)
+      - name: Verify human review + approval, re-run Gates 3-5, and sign TUF release (pure-stdlib python3 -I -S)
         env:
           TARGETS_KEY_PEM: ${{ secrets.TENDCF_TUF_TARGETS_KEY_PEM }}
           SNAPSHOT_KEY_PEM: ${{ secrets.TENDCF_TUF_SNAPSHOT_KEY_PEM }}
@@ -752,10 +869,12 @@ jobs:
           PREV_VER: ${{ steps.gate.outputs.prev_ver }}
           GATE_TOOLS_REV: ${{ steps.gate.outputs.gate_tools_rev }}
           GATE_TOOLS_TREE: ${{ steps.gate.outputs.gate_tools_tree }}
+          BOOTSTRAP_RUN_ID: ${{ steps.gate.outputs.bootstrap_run_id }}
           EXPECTED_JOB_A_RUN_ID: ${{ steps.gate.outputs.expected_job_a_run_id }}
           EXPECTED_JOB_BP_RUN_ID: ${{ steps.gate.outputs.expected_job_b_prime_run_id }}
           EXPECTED_PREVIEW_SHA: ${{ steps.gate.outputs.expected_reviewed_preview_sha256 }}
           APPROVAL_FILE: ${{ steps.gate.outputs.approval_file }}
+          HUMAN_REVIEW_FILE: ${{ steps.gate.outputs.human_review_file }}
         run: |
           set -eu
           t_key=$(mktemp /dev/shm/tendcf-tuf-t-XXXXXX.pem)
@@ -769,17 +888,19 @@ jobs:
           T_KEY="$t_key" S_KEY="$s_key" TS_KEY="$ts_key" python3 -I -S -c '
           import json, os, subprocess, sys
           prev_ver = int(os.environ["PREV_VER"])
-          prev_dir = "release-store/current/published-inputs" if prev_ver > 0 else "base"
+          prev_dir = "prev-published" if prev_ver > 0 else "base"
+          head_commit = os.environ["APPROVED_HEAD_COMMIT"]
           cmd = [
               sys.executable, "-I", "-S", "gate-tools/tools/release_pipeline.py", "job-b",
               "--site-repo", os.environ["SITE_REPO"],
               "--expected-base-commit", os.environ["PRE_MERGE_BASE"],
-              "--approved-head-commit", os.environ["APPROVED_HEAD_COMMIT"],
+              "--approved-head-commit", head_commit,
               "--merge-commit", os.environ["MERGE_COMMIT"],
               "--merged-tree", os.environ["MERGED_TREE"],
               "--expected-job-a-run-id", os.environ["EXPECTED_JOB_A_RUN_ID"],
               "--expected-job-b-prime-run-id", os.environ["EXPECTED_JOB_BP_RUN_ID"],
               "--expected-reviewed-preview-sha256", os.environ["EXPECTED_PREVIEW_SHA"],
+              "--human-review", os.environ["HUMAN_REVIEW_FILE"],
               "--gate-tools-tendcf-rev", os.environ["GATE_TOOLS_REV"],
               "--expected-gate-tools-tree", os.environ["GATE_TOOLS_TREE"],
               "--base-trust-root", "base/site-trust-root.json",
@@ -806,22 +927,29 @@ jobs:
               "--write-hwm", "release-store/hwm.json",
               "--json",
           ]
-          for name in sorted(json.load(open("merged/site.lock"))["inputs"].keys()):
+          for name in sorted(json.load(open("merged/site.lock", encoding="utf-8"))["inputs"].keys()):
               cmd.extend(["--pin-repo", f"{name}=pin-repos/{name}.git"])
           if prev_ver > 0:
               cmd.extend(["--previous-release-dir", "release-store/current", "--previous-hwm", "release-store/hwm.json"])
           else:
-              cmd.extend(["--first-release-bootstrap", "release-store/bootstrap/first-release-bootstrap.json"])
-          cm = f"release-store/ceremony-markers/{os.environ[\"APPROVED_HEAD_COMMIT\"]}.json"
+              cmd.extend([
+                  "--first-release-bootstrap", "release-store/bootstrap/first-release-bootstrap.json",
+                  "--expected-bootstrap-run-id", os.environ["BOOTSTRAP_RUN_ID"],
+              ])
+          cm = os.path.join("release-store", "ceremony-markers", f"{head_commit}.json")
           if os.path.isfile(cm):
               cmd.extend(["--ceremony-marker", cm])
-          rv = f"release-store/recipe-verdicts/{os.environ[\"APPROVED_HEAD_COMMIT\"]}.json"
+          # Read ONLY the immutable per-run recipe-verdicts bound to EXPECTED_JOB_BP_RUN_ID (H5)!
+          rv = os.path.join(os.path.dirname(os.environ["APPROVAL_FILE"]), "recipe-verdicts.json")
           if os.path.isfile(rv):
               cmd.extend(["--recipe-verdicts", rv])
+          mig = os.path.join("release-store", "migrations", f"{head_commit}.flag")
+          if os.path.isfile(mig):
+              cmd.append("--migration")
           sys.exit(subprocess.call(cmd))
           '
 
-      - name: Verify signed release and publish durably with published-inputs to tendcf-releases (H3, H4)
+      - name: Verify signed release and publish durably to tendcf-releases (H3, M2)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -832,16 +960,9 @@ jobs:
             --release-dir signed-release \
             --hwm release-store/hwm.json \
             --json
-          new_ver=$(python3 -I -S -c 'import json; print(json.load(open("signed-release/targets.json"))["signed"]["version"])')
+          new_ver=$(python3 -I -S -c 'import json; print(json.load(open("signed-release/targets.json", encoding="utf-8"))["signed"]["version"])')
           rm -rf release-store/current
           cp -a signed-release release-store/current
-          # Archive exact published inputs alongside current/ so next release compares against last published state (H4)!
-          mkdir -p release-store/current/published-inputs
-          cp -f merged/site.lock merged/site-trust-root.json release-store/current/published-inputs/
-          [ -f merged/plugins.toml ] && cp -f merged/plugins.toml release-store/current/published-inputs/
-          [ -d merged/plugins/keyring ] && { mkdir -p release-store/current/published-inputs/plugins; cp -a merged/plugins/keyring release-store/current/published-inputs/plugins/; }
-          [ -f merged/tuf-root.json ] && cp -f merged/tuf-root.json release-store/current/published-inputs/
-          [ -d merged/.github/workflows ] && { mkdir -p release-store/current/published-inputs/.github; cp -a merged/.github/workflows release-store/current/published-inputs/.github/; }
           mkdir -p "release-store/releases/v${new_ver}"
           cp -a signed-release/. "release-store/releases/v${new_ver}/"
           git -C release-store config user.name "tendcf-release-bot"
@@ -851,7 +972,7 @@ jobs:
           git -C release-store push "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" HEAD:refs/heads/tendcf-releases
 
   # Stage 3 (scheduled every 3h): refresh short-lived timestamp.json + snapshot.json
-  # during idle periods so downloading clients never see expired timestamps (H6).
+  # during idle periods so downloading clients never see expired timestamps (H6, M3).
   job-b-refresh-timestamp:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
@@ -882,7 +1003,7 @@ jobs:
           set -eu
           info=$(python3 -I -S -c '
           import json, re, sys
-          t = json.load(open("base/site.lock"))["inputs"]["tendcf"]
+          t = json.load(open("base/site.lock", encoding="utf-8"))["inputs"]["tendcf"]
           for k in ("rev", "tree"):
               if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", t[k]):
                   sys.exit(f"REFUSED: invalid base tendcf {k}")
@@ -900,7 +1021,7 @@ jobs:
           path: bootstrap-verifier
           persist-credentials: false
 
-      - name: Authenticate gate-tools and refresh timestamp/snapshot metadata (pure-stdlib python3 -I -S, H6)
+      - name: Refresh timestamp and snapshot metadata (pure-stdlib python3 -I -S, H6, M3)
         env:
           SNAPSHOT_KEY_PEM: ${{ secrets.TENDCF_TUF_SNAPSHOT_KEY_PEM }}
           TIMESTAMP_KEY_PEM: ${{ secrets.TENDCF_TUF_TIMESTAMP_KEY_PEM }}

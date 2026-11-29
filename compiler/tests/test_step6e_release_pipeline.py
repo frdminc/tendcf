@@ -250,6 +250,46 @@ def test_h7_m2_plugin_set_digest_canonical_noncanonical_and_rejection_parity(tmp
     _, parsed_tool_digest = rp.derive_plugin_set_plugin_free(noncanon_toml, site_root=site_dir)
     assert parsed_tool_digest == "sha256:" + parsed_compiler.plugin_set_digest(site_root=site_dir)
 
+    # M5: PEP 440 epoch ('!') wheel filenames MUST be accepted with byte-for-byte parity!
+    epoch_cfg = SitePluginsConfig(
+        schema_version=1,
+        without_ai="refuse",
+        trust=cfg.trust,
+        plugins=(
+            PluginPin(
+                name="acme_epoch",
+                kind="frontend",
+                source="out-of-tree",
+                distribution="tendcf-acme",
+                version="1!0.4.1",
+                entry_point="tendcf_acme.loader:load",
+                wheel_filename="tendcf_acme-1!0.4.1-py3-none-any.whl",
+                wheel_sha256="1" * 64,
+                release_seq=8,
+                issued_at="2026-11-28T00:00:00Z",
+                expires_at="2027-05-01T00:00:00Z",
+                manifest_sha256="2" * 64,
+                signer_fingerprint=fp_root,
+                signing_subkey_fingerprint=fp_sub,
+                verified_at="2026-11-29T00:00:00Z",
+                dependencies=(
+                    WheelDependencyPin(
+                        distribution="acme-helper",
+                        version="2!1.0.0",
+                        filename="acme_helper-2!1.0.0-py3-none-any.whl",
+                        sha256="3" * 64,
+                    ),
+                ),
+            ),
+        ),
+    )
+    epoch_toml = site_dir / "epoch.toml"
+    epoch_text = render_site_plugins_toml(epoch_cfg)
+    epoch_toml.write_text(epoch_text, encoding="utf-8")
+    parsed_epoch = parse_site_plugins_toml(epoch_text.encode("utf-8"), source_label="epoch.toml")
+    _, epoch_tool_digest = rp.derive_plugin_set_plugin_free(epoch_toml, site_root=site_dir)
+    assert epoch_tool_digest == "sha256:" + parsed_epoch.plugin_set_digest(site_root=site_dir)
+
     # M2: Illegal inputs MUST be rejected by BOTH compiler and pure-stdlib tool!
     bad_cases = [
         'schema_version = 1\nunknown_top = 123\n',
@@ -270,6 +310,8 @@ def test_h7_m2_plugin_set_digest_canonical_noncanonical_and_rejection_parity(tmp
 
 def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() -> None:
     """Parse both split CI templates with yaml.safe_load and enforce ALL workflow security invariants."""
+    import re
+
     job_a_path = REPO / "deploy" / "ci" / "site-private-job-a.yml"
     rel_path = REPO / "deploy" / "ci" / "site-private-release.yml"
     job_a_raw = job_a_path.read_text(encoding="utf-8")
@@ -280,21 +322,41 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     ja_on = job_a_doc.get(True, job_a_doc.get("on"))
     rel_on = rel_doc.get(True, rel_doc.get("on"))
 
+    # H1 (R3): Every embedded `python3 -I -S -c '...'` snippet across BOTH workflows MUST parse & compile!
+    for doc_name, doc_obj, doc_raw in (
+        ("site-private-job-a.yml", job_a_doc, job_a_raw),
+        ("site-private-release.yml", rel_doc, rel_raw),
+    ):
+        compiled_count = 0
+        for job_name, job_cfg in doc_obj["jobs"].items():
+            for step in job_cfg["steps"]:
+                run_cmd = str(step.get("run", ""))
+                snippets = re.findall(r"python3(?:\s+-[IS])*\s+-c\s+'(.*?)'", run_cmd, re.DOTALL)
+                assert len(snippets) == run_cmd.count("python3 -I -S -c '"), (
+                    f"unmatched python3 -I -S -c snippet in {doc_name}:{job_name}:{step.get('name')}"
+                )
+                for idx, snippet in enumerate(snippets):
+                    compile(snippet, f"{doc_name}:{job_name}:{step.get('name')}#{idx}", "exec")
+                    compiled_count += 1
+        assert compiled_count > 0 and compiled_count == doc_raw.count("python3 -I -S -c '")
+
     # H1 + H2 + M3: Job A runs ONLY via workflow_dispatch (NEVER pull_request!), zero secrets, zero environments,
-    # explicit candidate head_commit checkout, persist-credentials: false on all checkouts!
+    # explicit candidate head_commit checkout, preflight verification via release-store + Actions API, persist-credentials: false!
     assert set(ja_on.keys()) == {"workflow_dispatch"}
     assert "pull_request" not in ja_on
     assert "secrets." not in job_a_raw
-    assert job_a_doc.get("permissions") == {"contents": "read"}
+    assert job_a_doc.get("permissions") == {"contents": "read", "actions": "read"}
     assert "ref: ${{ steps.inputs.outputs.head_commit }}" in job_a_raw
+    assert '"release-store", "preflight"' in job_a_raw
+    assert "preflight-ref.json" in job_a_raw
     for job_name, job_cfg in job_a_doc["jobs"].items():
         assert "environment" not in job_cfg
-        assert job_cfg.get("permissions") == {"contents": "read"}
+        assert job_cfg.get("permissions") == {"contents": "read", "actions": "read"}
         for step in job_cfg["steps"]:
             if str(step.get("uses", "")).startswith("actions/checkout@"):
                 assert step.get("with", {}).get("persist-credentials") is False
 
-    # C1 + H1 + H3 + H4 + H6 + H8 + H9 + M1 + M3: Protected workflow triggers ONLY on
+    # C1 + H1..H9 + M1..M4: Protected workflow triggers ONLY on
     # pull_request_target, workflow_run, push(master), schedule — NEVER pull_request!
     assert set(rel_on.keys()) == {"pull_request_target", "workflow_run", "push", "schedule"}
     assert "pull_request" not in rel_on
@@ -305,10 +367,17 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     assert "job-b-refresh-timestamp" in rel_doc["jobs"]
     assert rel_doc["jobs"]["job-b-sign-release"]["concurrency"]["cancel-in-progress"] is False
 
-    # Verify C1 pre-execution gate-tools auth, H1 dispatch order, H4 published-inputs, H6 refresh, M1 private values, M3 base_commit.
+    # Verify R2 + R3 hardening: pre-execution gate-tools auth, H2 authoritative preflight record,
+    # H3 signed human-review + immutable per-run approval, H4/M2 materialize-tree (zero git archive / published-inputs),
+    # H7 --migration, M4 --expected-bootstrap-run-id, H6 refresh, M1 private values, M3 base_commit.
     assert "bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools" in rel_raw
     assert "gh workflow run tendcf-job-a.yml --repo \"$GH_REPO\" --ref master" in rel_raw
-    assert "published-inputs" in rel_raw
+    assert "materialize-tree" in rel_raw
+    assert "release-store/preflight/" in rel_raw
+    assert "release-store/reviewed-previews/" in rel_raw
+    assert "--human-review" in rel_raw
+    assert "--expected-bootstrap-run-id" in rel_raw
+    assert "--migration" in rel_raw
     assert "--host-private-values" in rel_raw
     assert "--expected-base-commit" in rel_raw
     assert "--previous-hwm" in rel_raw
@@ -320,6 +389,8 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
             if uses.startswith("actions/checkout@"):
                 assert step.get("with", {}).get("persist-credentials") is False, f"M3 violation in {job_name}: {step}"
             run_cmd = str(step.get("run", ""))
+            assert "git archive" not in run_cmd, f"H4 violation: git archive in {job_name}: {step.get('name')}"
+            assert "published-inputs" not in run_cmd, f"M2 violation: published-inputs in {job_name}: {step.get('name')}"
             env_vals = " ".join(str(v) for v in (step.get("env") or {}).values())
             has_secret = "secrets." in env_vals
             if "uv " in run_cmd or "schema_lint.py" in run_cmd:
@@ -357,7 +428,7 @@ def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
     snap_p, snap_k = _gen_ed25519_pem(openssl_bin, keys_dir / "snapshot.pem", tuf)
     ts_p, ts_k = _gen_ed25519_pem(openssl_bin, keys_dir / "timestamp.pem", tuf)
     att_p, att_k = _gen_ed25519_pem(openssl_bin, keys_dir / "att.pem", tuf)
-    _, cer_k = _gen_ed25519_pem(openssl_bin, keys_dir / "cer.pem", tuf)
+    cer_p, cer_k = _gen_ed25519_pem(openssl_bin, keys_dir / "cer.pem", tuf)
 
     now = datetime.datetime(2026, 11, 29, 15, 0, 0, tzinfo=datetime.timezone.utc)
     now_str = tuf.format_utc_timestamp(now)
@@ -545,6 +616,42 @@ def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
     assert res_bp1.returncode == 0, f"stdout={res_bp1.stdout}\nstderr={res_bp1.stderr}"
     bp1_preview_sha = json.loads(res_bp1.stdout)["preview_sha256"]
 
+    # Exercise materialize-tree CLI (H4/M2) against tendcf_mirror!
+    mat_dir = tmp_path / "mat-tendcf"
+    res_mat = subprocess.run(
+        [
+            sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "materialize-tree",
+            "--repo", str(tendcf_mirror), "--commit", tendcf_rev, "--expected-tree", tendcf_tree,
+            "--output-dir", str(mat_dir), "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert res_mat.returncode == 0, f"stdout={res_mat.stdout}\nstderr={res_mat.stderr}"
+    assert json.loads(res_mat.stdout)["tree"] == tendcf_tree
+    assert (mat_dir / "tools" / "projector.py").read_text(encoding="utf-8") == "# v1\n"
+
+    # H3: Sign human preview approval under base ceremony_keys!
+    hr1_p = tmp_path / "human-review-v1.json"
+    hr1_p.write_bytes(
+        _sign_jcs_with_pem(
+            {
+                "schema_version": 1,
+                "attestation_kind": "human-preview-approval",
+                "site_repo": site_repo,
+                "head_commit": pr1_head,
+                "head_tree": pr1_tree,
+                "job_a_run_id": "gha-1-1",
+                "job_b_prime_run_id": "gha-bp-1",
+                "preview_sha256": bp1_preview_sha,
+                "approved_at": tuf.format_utc_timestamp(now - datetime.timedelta(minutes=1)),
+                "expires_at": tuf.format_utc_timestamp(now + datetime.timedelta(hours=12)),
+            },
+            cer_p,
+            tuf,
+            openssl_bin,
+        )
+    )
+
     rel1_dir = tmp_path / "signed-release-v1"
     hwm_p = tmp_path / "hwm.json"
     res_b1 = subprocess.run(
@@ -553,7 +660,7 @@ def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
             "--site-repo", site_repo, "--expected-base-commit", pr1_base,
             "--approved-head-commit", pr1_head, "--merge-commit", pr1_merge, "--merged-tree", pr1_tree,
             "--expected-job-a-run-id", "gha-1-1", "--expected-job-b-prime-run-id", "gha-bp-1",
-            "--expected-reviewed-preview-sha256", bp1_preview_sha,
+            "--human-review", str(hr1_p),
             "--gate-tools-tendcf-rev", tendcf_rev, "--expected-gate-tools-tree", tendcf_tree,
             "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p), "--site-lock", str(lock_p),
             "--manifest", str(job_a_out_1 / "job-a-manifest.json"), "--artifacts-dir", str(job_a_out_1),
@@ -640,6 +747,27 @@ def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
     assert res_bp2.returncode == 0, f"stdout={res_bp2.stdout}\nstderr={res_bp2.stderr}"
     bp2_preview_sha = json.loads(res_bp2.stdout)["preview_sha256"]
 
+    hr2_p = tmp_path / "human-review-v2.json"
+    hr2_p.write_bytes(
+        _sign_jcs_with_pem(
+            {
+                "schema_version": 1,
+                "attestation_kind": "human-preview-approval",
+                "site_repo": site_repo,
+                "head_commit": pr2_head,
+                "head_tree": pr2_tree,
+                "job_a_run_id": "gha-2-1",
+                "job_b_prime_run_id": "gha-bp-2",
+                "preview_sha256": bp2_preview_sha,
+                "approved_at": tuf.format_utc_timestamp(now + datetime.timedelta(hours=23, minutes=59)),
+                "expires_at": tuf.format_utc_timestamp(now + datetime.timedelta(hours=36)),
+            },
+            cer_p,
+            tuf,
+            openssl_bin,
+        )
+    )
+
     rel2_dir = tmp_path / "signed-release-v2"
     res_b2 = subprocess.run(
         [
@@ -647,7 +775,7 @@ def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
             "--site-repo", site_repo, "--expected-base-commit", pr1_merge,
             "--approved-head-commit", pr2_head, "--merge-commit", pr2_merge, "--merged-tree", pr2_tree,
             "--expected-job-a-run-id", "gha-2-1", "--expected-job-b-prime-run-id", "gha-bp-2",
-            "--expected-reviewed-preview-sha256", bp2_preview_sha,
+            "--human-review", str(hr2_p),
             "--gate-tools-tendcf-rev", tendcf_rev, "--expected-gate-tools-tree", tendcf_tree,
             "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p),
             "--site-lock", str(lock_p), "--previous-site-lock", str(lock_p),

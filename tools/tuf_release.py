@@ -1101,6 +1101,14 @@ def verify_tuf_release(
     # 1. Verify root chain (out-of-band trusted root + optional N->N+1 rotations) and H10 continuity.
     root = verify_root_chain(trusted_root_bytes, root_updates=root_updates, now=current_time)
     if high_water_mark is not None:
+        if allow_expired_online_metadata:
+            if root.version != high_water_mark.root_version or not hmac.compare_digest(
+                root.sha256, high_water_mark.root_sha256
+            ):
+                raise TufReleaseError(
+                    f"REFUSED: publisher expiry recovery requires exact durable HWM root match "
+                    f"(got v{root.version}, hwm v{high_water_mark.root_version})"
+                )
         if root.version < high_water_mark.root_version:
             raise TufReleaseError(
                 f"REFUSED: root rollback detected (v{root.version} < hwm v{high_water_mark.root_version})"
@@ -1139,6 +1147,14 @@ def verify_tuf_release(
         )
     ts_sha = sha256_hex(timestamp_bytes)
     if high_water_mark is not None:
+        if allow_expired_online_metadata and (
+            ts_version != high_water_mark.timestamp_version
+            or not hmac.compare_digest(ts_sha, high_water_mark.timestamp_sha256)
+        ):
+            raise TufReleaseError(
+                f"REFUSED: publisher expiry recovery requires exact durable HWM timestamp match "
+                f"(got v{ts_version}, hwm v{high_water_mark.timestamp_version})"
+            )
         if ts_version < high_water_mark.timestamp_version:
             raise TufReleaseError(
                 f"REFUSED: timestamp rollback detected (v{ts_version} < hwm v{high_water_mark.timestamp_version})"
@@ -1183,6 +1199,14 @@ def verify_tuf_release(
             f"REFUSED: snapshot.json v{snap_version} expired at {format_utc_timestamp(snap_expires)}"
         )
     if high_water_mark is not None:
+        if allow_expired_online_metadata and (
+            snap_version != high_water_mark.snapshot_version
+            or not hmac.compare_digest(snap_sha, high_water_mark.snapshot_sha256)
+        ):
+            raise TufReleaseError(
+                f"REFUSED: publisher expiry recovery requires exact durable HWM snapshot match "
+                f"(got v{snap_version}, hwm v{high_water_mark.snapshot_version})"
+            )
         if snap_version < high_water_mark.snapshot_version:
             raise TufReleaseError(
                 f"REFUSED: snapshot rollback detected (v{snap_version} < hwm v{high_water_mark.snapshot_version})"
@@ -1233,6 +1257,14 @@ def verify_tuf_release(
     if tgt_version in set(revoked_versions):
         raise TufReleaseError(f"REFUSED: release version {tgt_version} is revoked by emergency policy")
     if high_water_mark is not None:
+        if allow_expired_online_metadata and (
+            tgt_version != high_water_mark.targets_version
+            or not hmac.compare_digest(targets_sha, high_water_mark.targets_sha256)
+        ):
+            raise TufReleaseError(
+                f"REFUSED: publisher expiry recovery requires exact durable HWM targets match "
+                f"(got v{tgt_version}, hwm v{high_water_mark.targets_version})"
+            )
         if tgt_version < high_water_mark.targets_version:
             raise TufReleaseError(
                 f"REFUSED: release rollback detected (targets v{tgt_version} < hwm v{high_water_mark.targets_version})"

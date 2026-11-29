@@ -102,11 +102,17 @@ def _create_test_tendcf_repo(repo: Path, *, origin_url: str = TENDCF_URL) -> dic
     return {"c1": c1, "c2": c2, "c3": c3, "side": c_side}
 
 
-def _create_test_foreign_repo(repo: Path, *, origin_url: str = ACME_URL) -> tuple[str, str]:
+def _create_test_foreign_repo(
+    repo: Path,
+    *,
+    origin_url: str = ACME_URL,
+    nix_source: str = "{ services = []; }\n",
+) -> tuple[str, str]:
     repo.mkdir(parents=True, exist_ok=True)
     _git(repo, "init", "-b", "main")
     _git(repo, "remote", "add", "origin", origin_url)
     (repo / "services.yml").write_text("services: []\n", encoding="utf-8")
+    (repo / "recipe.nix").write_text(nix_source, encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "acme v1")
     return _git(repo, "rev-parse", "HEAD"), _git(repo, "rev-parse", "HEAD^{tree}")
@@ -336,6 +342,30 @@ class TufReleaseTests(unittest.TestCase):
                     now=day_later,
                 )
 
+            # M3: allow_expired_online_metadata=True REFUSES metadata ahead of durable HWM!
+            r2_dir = Path(td) / "rel-2"
+            self._stage_release(r2_dir, 2, prev_hwm=hwm1, now=day_later)
+            with self.assertRaisesRegex(_TUF.TufReleaseError, "exact durable HWM"):
+                _TUF.verify_tuf_release(
+                    trusted_root_bytes=self.root_v1,
+                    timestamp_bytes=(r2_dir / "timestamp.json").read_bytes(),
+                    snapshot_bytes=(r2_dir / "snapshot.json").read_bytes(),
+                    targets_bytes=(r2_dir / "targets.json").read_bytes(),
+                    release_dir=r2_dir,
+                    high_water_mark=hwm1,
+                    allow_expired_online_metadata=True,
+                    now=day_later,
+                )
+            with self.assertRaisesRegex(_TUF.TufReleaseError, "exact durable HWM"):
+                _TUF.refresh_online_metadata(
+                    trusted_root_bytes=self.root_v1,
+                    release_dir=r2_dir,
+                    hwm_path=hwm_p,
+                    timestamp_signers=(self.ts_s,),
+                    snapshot_signers=(self.snap_s,),
+                    now=day_later,
+                )
+
             # H6: refresh_online_metadata refreshes timestamp + snapshot after 24h idle -> client accepts!
             refreshed = _TUF.refresh_online_metadata(
                 trusted_root_bytes=self.root_v1,
@@ -436,23 +466,63 @@ class ReleasePipelineTests(unittest.TestCase):
         )
         return path
 
-    def _signed_ai_verdict(self, tree: str, *, seed_byte: int = 0x42, ai_status: str = "accept") -> dict:
+    def _signed_ai_verdict(
+        self,
+        tree: str,
+        *,
+        seed_byte: int = 0x42,
+        static_scan_status: str = "pass",
+        ai_status: str = "accept",
+        run_id: str = "gha-bp-101-1",
+        now: datetime.datetime = NOW,
+    ) -> dict:
         raw = _sign_jcs_doc(
             {
                 "schema_version": 1,
                 "attestation_kind": "job-b-prime-ai-review",
                 "tree": tree,
                 "frontend": "nix",
-                "static_scan_status": "pass",
+                "static_scan_status": static_scan_status,
                 "ai_status": ai_status,
                 "reviewer": "codex-frontier",
-                "summary": "Verified clean D-b recipe tree.",
-                "run_id": "gha-ai-1",
-                "reviewed_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=3)),
+                "summary": "Verified D-b recipe tree.",
+                "run_id": run_id,
+                "reviewed_at": _TUF.format_utc_timestamp(now - datetime.timedelta(minutes=3)),
             },
             seed_byte,
         )
         return json.loads(raw.decode("utf-8"))
+
+    def _write_human_review(
+        self,
+        path: Path,
+        *,
+        head_commit: str,
+        head_tree: str,
+        job_a_run_id: str,
+        job_b_prime_run_id: str,
+        preview_sha256: str,
+        seed_byte: int = 0x41,
+        now: datetime.datetime = NOW,
+    ) -> Path:
+        path.write_bytes(
+            _sign_jcs_doc(
+                {
+                    "schema_version": 1,
+                    "attestation_kind": "human-preview-approval",
+                    "site_repo": SITE_REPO,
+                    "head_commit": head_commit,
+                    "head_tree": head_tree,
+                    "job_a_run_id": job_a_run_id,
+                    "job_b_prime_run_id": job_b_prime_run_id,
+                    "preview_sha256": preview_sha256,
+                    "approved_at": _TUF.format_utc_timestamp(now - datetime.timedelta(minutes=1)),
+                    "expires_at": _TUF.format_utc_timestamp(now + datetime.timedelta(hours=12)),
+                },
+                seed_byte,
+            )
+        )
+        return path
 
     def _write_job_a_dir(
         self,
@@ -723,8 +793,8 @@ class ReleasePipelineTests(unittest.TestCase):
                     now=NOW,
                 )
 
-            # H7: Multi-input lock WITHOUT authenticated recipe verdicts -> REFUSED!
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "authenticated --recipe-verdicts"):
+            # H7: Multi-input lock WITHOUT authenticated recipe verdicts or ceremony override -> REFUSED!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "ai_status='unavailable'.*recipe_overrides"):
                 _RP.run_job_b_prime(
                     site_repo=SITE_REPO,
                     base_commit=BASE_COMMIT,
@@ -748,7 +818,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 )
 
             # H7: Unsigned / wrong-signer recipe verdict -> REFUSED!
-            bad_verdict = [self._signed_ai_verdict(acme_tree, seed_byte=0x99)]
+            bad_verdict = [self._signed_ai_verdict(acme_tree, seed_byte=0x99, run_id="gha-bp-1")]
             with self.assertRaisesRegex(_RP.ReleasePipelineError, "not enrolled"):
                 _RP.run_job_b_prime(
                     site_repo=SITE_REPO,
@@ -774,7 +844,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 )
 
             # Valid signed AI review verdict covering exact acme_tree -> Release v1 PASSES!
-            good_verdicts = [self._signed_ai_verdict(acme_tree)]
+            good_verdicts = [self._signed_ai_verdict(acme_tree, run_id="gha-bp-101-1")]
             jbp1_out = d / "jbp-1"
             eval1, _ = _RP.run_job_b_prime(
                 site_repo=SITE_REPO,
@@ -805,9 +875,123 @@ class ReleasePipelineTests(unittest.TestCase):
             self.assertEqual(len(eval1.preview_doc["recipe_verdicts"]), 1)
             self.assertEqual(eval1.preview_doc["recipe_verdicts"][0]["tree"], acme_tree)
 
-            # H2 + H3 + M3: Distinct synthetic merge != PR head != final merge commit; drifted base_commit or wrong B' run_id or reviewed preview REFUSED!
+            # H2 + H3 + M3: Distinct synthetic merge != PR head != final merge commit; drifted base_commit or wrong B' run_id or human review REFUSED!
             final_merge_1 = "9" * 40
             self.assertEqual(len({SYNTH_MERGE_COMMIT, HEAD_COMMIT, final_merge_1}), 3)
+            # H3: Non-break-glass run_job_b WITHOUT human_review_path or expected_reviewed_preview_sha256 -> REFUSED!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "requires signed --human-review"):
+                _RP.run_job_b(
+                    site_repo=SITE_REPO,
+                    expected_base_commit=BASE_COMMIT,
+                    approved_head_commit=HEAD_COMMIT,
+                    merge_commit=final_merge_1,
+                    merged_tree=HEAD_TREE,
+                    expected_job_a_run_id="gha-job-a-1",
+                    expected_job_b_prime_run_id="gha-bp-101-1",
+                    gate_tools_tendcf_rev=rev1,
+                    base_trust_root_path=base_tr,
+                    trusted_tuf_root_path=tuf_root,
+                    site_lock_path=lock_v1,
+                    manifest_path=m1,
+                    artifacts_dir=ja1,
+                    output_release_dir=d / "rel-1-nohr",
+                    targets_signers=(self.tgt_s,),
+                    snapshot_signers=(self.snap_s,),
+                    timestamp_signers=(self.ts_s,),
+                    approval_path=jbp1_out / "job-b-prime-approval.json",
+                    previous_release_version=0,
+                    first_release_bootstrap_path=bs1,
+                    plugins_toml_path=pl_p,
+                    pin_repos=pin_repos,
+                    recipe_verdicts=good_verdicts,
+                    now=NOW,
+                )
+
+            hr1_bad_signer = self._write_human_review(
+                d / "hr-1-bad-signer.json",
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_a_run_id="gha-job-a-1",
+                job_b_prime_run_id="gha-bp-101-1",
+                preview_sha256=eval1.preview_sha256,
+                seed_byte=0x42,  # attestation key, NOT ceremony key!
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "not enrolled in protected-base trust root"):
+                _RP.run_job_b(
+                    site_repo=SITE_REPO,
+                    expected_base_commit=BASE_COMMIT,
+                    approved_head_commit=HEAD_COMMIT,
+                    merge_commit=final_merge_1,
+                    merged_tree=HEAD_TREE,
+                    expected_job_a_run_id="gha-job-a-1",
+                    expected_job_b_prime_run_id="gha-bp-101-1",
+                    human_review_path=hr1_bad_signer,
+                    gate_tools_tendcf_rev=rev1,
+                    base_trust_root_path=base_tr,
+                    trusted_tuf_root_path=tuf_root,
+                    site_lock_path=lock_v1,
+                    manifest_path=m1,
+                    artifacts_dir=ja1,
+                    output_release_dir=d / "rel-1-badhrsigner",
+                    targets_signers=(self.tgt_s,),
+                    snapshot_signers=(self.snap_s,),
+                    timestamp_signers=(self.ts_s,),
+                    approval_path=jbp1_out / "job-b-prime-approval.json",
+                    previous_release_version=0,
+                    first_release_bootstrap_path=bs1,
+                    plugins_toml_path=pl_p,
+                    pin_repos=pin_repos,
+                    recipe_verdicts=good_verdicts,
+                    now=NOW,
+                )
+
+            hr1_bad_prev = self._write_human_review(
+                d / "hr-1-bad-prev.json",
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_a_run_id="gha-job-a-1",
+                job_b_prime_run_id="gha-bp-101-1",
+                preview_sha256="sha256:" + ("0" * 64),
+                seed_byte=0x41,
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "preview_sha256"):
+                _RP.run_job_b(
+                    site_repo=SITE_REPO,
+                    expected_base_commit=BASE_COMMIT,
+                    approved_head_commit=HEAD_COMMIT,
+                    merge_commit=final_merge_1,
+                    merged_tree=HEAD_TREE,
+                    expected_job_a_run_id="gha-job-a-1",
+                    expected_job_b_prime_run_id="gha-bp-101-1",
+                    human_review_path=hr1_bad_prev,
+                    gate_tools_tendcf_rev=rev1,
+                    base_trust_root_path=base_tr,
+                    trusted_tuf_root_path=tuf_root,
+                    site_lock_path=lock_v1,
+                    manifest_path=m1,
+                    artifacts_dir=ja1,
+                    output_release_dir=d / "rel-1-badhrprev",
+                    targets_signers=(self.tgt_s,),
+                    snapshot_signers=(self.snap_s,),
+                    timestamp_signers=(self.ts_s,),
+                    approval_path=jbp1_out / "job-b-prime-approval.json",
+                    previous_release_version=0,
+                    first_release_bootstrap_path=bs1,
+                    plugins_toml_path=pl_p,
+                    pin_repos=pin_repos,
+                    recipe_verdicts=good_verdicts,
+                    now=NOW,
+                )
+
+            hr1 = self._write_human_review(
+                d / "hr-1.json",
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_a_run_id="gha-job-a-1",
+                job_b_prime_run_id="gha-bp-101-1",
+                preview_sha256=eval1.preview_sha256,
+                seed_byte=0x41,
+            )
             with self.assertRaisesRegex(_RP.ReleasePipelineError, "base_commit"):
                 _RP.run_job_b(
                     site_repo=SITE_REPO,
@@ -817,6 +1001,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     merged_tree=HEAD_TREE,
                     expected_job_a_run_id="gha-job-a-1",
                     expected_job_b_prime_run_id="gha-bp-101-1",
+                    human_review_path=hr1,
                     gate_tools_tendcf_rev=rev1,
                     base_trust_root_path=base_tr,
                     trusted_tuf_root_path=tuf_root,
@@ -874,7 +1059,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 merged_tree=HEAD_TREE,
                 expected_job_a_run_id="gha-job-a-1",
                 expected_job_b_prime_run_id="gha-bp-101-1",
-                expected_reviewed_preview_sha256=eval1.preview_sha256,
+                human_review_path=hr1,
                 gate_tools_tendcf_rev=rev1,
                 expected_gate_tools_tree=tree1,
                 base_trust_root_path=base_tr,
@@ -926,7 +1111,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     plugins_toml_path=pl_p,
                     pin_repos=pin_repos,
                     host_private_values={k_host_a: ["a-secret"], k_host_b: ["b-secret"], k_host_absent: ["z9"]},
-                    recipe_verdicts=good_verdicts,
+                    recipe_verdicts=[self._signed_ai_verdict(acme_tree, run_id="gha-bp-leak")],
                     now=NOW,
                 )
             err_msg = str(ctx_leak.exception)
@@ -959,7 +1144,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     previous_hwm=v1.next_high_water_mark,
                     plugins_toml_path=pl_p,
                     pin_repos=pin_repos,
-                    recipe_verdicts=good_verdicts,
+                    recipe_verdicts=[self._signed_ai_verdict(acme_tree, run_id="gha-bp-dup")],
                     now=NOW,
                 )
 
@@ -1001,7 +1186,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     previous_hwm=None,
                     plugins_toml_path=pl_p,
                     pin_repos=pin_repos,
-                    recipe_verdicts=good_verdicts,
+                    recipe_verdicts=[self._signed_ai_verdict(acme_tree, run_id="gha-bp-2")],
                     now=day_later,
                 )
 
@@ -1029,11 +1214,12 @@ class ReleasePipelineTests(unittest.TestCase):
                     previous_hwm=v1.next_high_water_mark,
                     plugins_toml_path=pl_p,
                     pin_repos=pin_repos,
-                    recipe_verdicts=good_verdicts,
+                    recipe_verdicts=[self._signed_ai_verdict(acme_tree, run_id="gha-bp-2-drift")],
                     now=day_later,
                 )
 
             # H6: Publisher SUCCEEDS releasing v2 24 hours (1 full day) after v1 using HWM-pinned v1 baseline!
+            good_verdicts_v2 = [self._signed_ai_verdict(acme_tree, run_id="gha-bp-202-1", now=day_later)]
             jbp2_out = d / "jbp-2"
             eval2, _ = _RP.run_job_b_prime(
                 site_repo=SITE_REPO,
@@ -1057,7 +1243,17 @@ class ReleasePipelineTests(unittest.TestCase):
                 plugins_toml_path=pl_p,
                 previous_plugins_toml_path=pl_p,
                 pin_repos=pin_repos,
-                recipe_verdicts=good_verdicts,
+                recipe_verdicts=good_verdicts_v2,
+                now=day_later,
+            )
+            hr2 = self._write_human_review(
+                d / "hr-2.json",
+                head_commit=c2_head,
+                head_tree=t2_tree,
+                job_a_run_id="gha-job-a-2",
+                job_b_prime_run_id="gha-bp-202-1",
+                preview_sha256=eval2.preview_sha256,
+                seed_byte=0x41,
                 now=day_later,
             )
             rel2_dir = d / "rel-2"
@@ -1069,7 +1265,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 merged_tree=t2_tree,
                 expected_job_a_run_id="gha-job-a-2",
                 expected_job_b_prime_run_id="gha-bp-202-1",
-                expected_reviewed_preview_sha256=eval2.preview_sha256,
+                human_review_path=hr2,
                 gate_tools_tendcf_rev=rev1,
                 base_trust_root_path=base_tr,
                 trusted_tuf_root_path=tuf_root,
@@ -1088,7 +1284,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 plugins_toml_path=pl_p,
                 previous_plugins_toml_path=pl_p,
                 pin_repos=pin_repos,
-                recipe_verdicts=good_verdicts,
+                recipe_verdicts=good_verdicts_v2,
                 now=day_later,
             )
             self.assertEqual(v2.targets.version, 2)
@@ -1105,6 +1301,354 @@ class ReleasePipelineTests(unittest.TestCase):
                 now=day_later,
             )
             self.assertEqual(client_v2.targets.version, 2)
+
+    def test_r4_h1_h4_h5_h6_h7_m1_m2_m4_regressions(self) -> None:
+        import re
+        import textwrap
+
+        # H1: Every embedded python3 -c '...' snippet in BOTH workflow templates MUST compile cleanly!
+        for wf_name in ("site-private-job-a.yml", "site-private-release.yml"):
+            wf_path = REPO / "deploy" / "ci" / wf_name
+            wf_text = wf_path.read_text(encoding="utf-8")
+            snippets = re.findall(r"python3(?:\s+-[IS])*\s+-c\s+'(.*?)'", wf_text, re.DOTALL)
+            self.assertGreater(len(snippets), 0, f"expected embedded python snippets in {wf_name}")
+            self.assertEqual(
+                len(snippets),
+                wf_text.count("python3 -I -S -c '"),
+                f"unmatched python3 -I -S -c snippet in {wf_name}",
+            )
+            for idx, snippet in enumerate(snippets):
+                compile(textwrap.dedent(snippet), f"{wf_name}#snippet-{idx}", "exec")
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # H4: materialize_git_tree_exact ignores .gitattributes export-ignore AND refuses symlinks!
+            site_git = d / "site-git"
+            site_git.mkdir()
+            _git(site_git, "init", "-b", "master")
+            (site_git / ".gitattributes").write_text(".github/workflows/* export-ignore\n", encoding="utf-8")
+            (site_git / ".github" / "workflows").mkdir(parents=True)
+            wf_content = "name: secret-workflow-edit\n"
+            (site_git / ".github" / "workflows" / "tendcf-release.yml").write_text(wf_content, encoding="utf-8")
+            _git(site_git, "add", ".")
+            _git(site_git, "commit", "-m", "add export-ignore workflow")
+            rev_wf = _git(site_git, "rev-parse", "HEAD")
+            tree_wf = _git(site_git, "rev-parse", "HEAD^{tree}")
+            mat_out = d / "mat-out"
+            mat_tree = _RP.materialize_git_tree_exact(site_git, rev_wf, mat_out, expected_tree=tree_wf)
+            self.assertEqual(mat_tree, tree_wf)
+            self.assertEqual(
+                (mat_out / ".github" / "workflows" / "tendcf-release.yml").read_text(encoding="utf-8"),
+                wf_content,
+            )
+            os.symlink("target.txt", site_git / "evil-link")
+            _git(site_git, "add", "evil-link")
+            _git(site_git, "commit", "-m", "add symlink")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "non-blob Git tree entry|symlink"):
+                _RP.materialize_git_tree_exact(site_git, _git(site_git, "rev-parse", "HEAD"), d / "mat-sym")
+
+            # H5 + H6: live static scan, duplicate attestation, stale run_id, exact CeremonyOverrideVerifier + deterministic replay!
+            bad_nix_repo = d / "bad-nix"
+            bad_nix_repo.mkdir()
+            _git(bad_nix_repo, "init", "-b", "main")
+            _git(bad_nix_repo, "remote", "add", "origin", ACME_URL)
+            (bad_nix_repo / "recipe.nix").write_text('{ out = builtins.exec [ "/bin/sh" ]; }\n', encoding="utf-8")
+            _git(bad_nix_repo, "add", ".")
+            _git(bad_nix_repo, "commit", "-m", "impure nix")
+            bad_nix_rev = _git(bad_nix_repo, "rev-parse", "HEAD")
+            bad_nix_tree = _git(bad_nix_repo, "rev-parse", "HEAD^{tree}")
+
+            scan_status, scan_findings = _RP.scan_foreign_git_tree_plugin_free(bad_nix_repo, bad_nix_tree)
+            self.assertEqual(scan_status, "fail")
+            self.assertTrue(any("builtins.exec" in f for f in scan_findings))
+
+            guix_repo = d / "guix-repo"
+            guix_repo.mkdir()
+            _git(guix_repo, "init", "-b", "main")
+            (guix_repo / "guix.scm").write_text("(define x 1)\n", encoding="utf-8")
+            _git(guix_repo, "add", ".")
+            _git(guix_repo, "commit", "-m", "guix")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "unconditionally forbidden"):
+                _RP.scan_foreign_git_tree_plugin_free(guix_repo, _git(guix_repo, "rev-parse", "HEAD^{tree}"))
+
+            tendcf_repo = d / "tendcf-multi-branch"
+            commits = _create_test_tendcf_repo(tendcf_repo)
+            rev1, tree1 = commits["c1"]
+            lock_impure = self._lock_doc(
+                rev1,
+                tree1,
+                extra_inputs={
+                    "acme": {"type": "git", "url": ACME_URL, "ref": "main", "rev": bad_nix_rev, "tree": bad_nix_tree}
+                },
+            )
+            pin_impure = {"tendcf": tendcf_repo, "acme": bad_nix_repo}
+
+            # H5 compile-side hold: preflight HOLDS Job A on failed foreign static scan until ceremony marker admits it!
+            tr_pf_p = d / "tr-pf-impure.json"
+            tr_pf_p.write_bytes(_TUF.jcs_bytes(self.base_tr_doc))
+            lock_impure_p = d / "lock-impure.json"
+            lock_impure_p.write_bytes(_TUF.jcs_bytes(lock_impure))
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "Job A HELD.*failed_foreign_static_scan"):
+                _RP.run_job_b_prime_preflight(
+                    site_repo=SITE_REPO,
+                    head_commit=HEAD_COMMIT,
+                    base_trust_root_path=tr_pf_p,
+                    head_trust_root_path=tr_pf_p,
+                    base_site_lock_path=lock_impure_p,
+                    head_site_lock_path=lock_impure_p,
+                    pin_repos=pin_impure,
+                    now=NOW,
+                )
+            cm_pf_ov_p = d / "cm-pf-ov.json"
+            cm_pf_ov_p.write_bytes(
+                _sign_jcs_doc(
+                    {
+                        "schema_version": 1,
+                        "attestation_kind": "gate5-ceremony-marker",
+                        "marker_id": "cer-pf-ov-1",
+                        "site_repo": SITE_REPO,
+                        "head_commit": HEAD_COMMIT,
+                        "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=1)),
+                        "expires_at": _TUF.format_utc_timestamp(NOW + datetime.timedelta(hours=1)),
+                        "admits": {
+                            "recipe_overrides": [
+                                {
+                                    "tree": bad_nix_tree,
+                                    "static_scan_status": "fail",
+                                    "ai_status": "reject",
+                                    "reason": "Audited impure helper",
+                                }
+                            ]
+                        },
+                    },
+                    0x41,
+                )
+            )
+            pf_ov_res = _RP.run_job_b_prime_preflight(
+                site_repo=SITE_REPO,
+                head_commit=HEAD_COMMIT,
+                base_trust_root_path=tr_pf_p,
+                head_trust_root_path=tr_pf_p,
+                base_site_lock_path=lock_impure_p,
+                head_site_lock_path=lock_impure_p,
+                pin_repos=pin_impure,
+                ceremony_marker_path=cm_pf_ov_p,
+                now=NOW,
+            )
+            self.assertEqual(pf_ov_res.ceremony_marker_id, "cer-pf-ov-1")
+
+            # Duplicate AI review attestations -> REFUSED!
+            dup_att = self._signed_ai_verdict(bad_nix_tree, static_scan_status="fail", ai_status="reject", run_id="gha-bp-5")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "duplicate AI review attestation"):
+                _RP.verify_recipe_verdicts_plugin_free(
+                    lock_impure,
+                    base_trust_root=self.base_tr_doc,
+                    pin_repos=pin_impure,
+                    recipe_verdicts_raw=[dup_att, dup_att],
+                    expected_ai_review_run_id="gha-bp-5",
+                    now=NOW,
+                )
+
+            # Stale / mismatched run_id -> REFUSED!
+            stale_att = self._signed_ai_verdict(bad_nix_tree, static_scan_status="fail", ai_status="reject", run_id="gha-bp-OLD")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "stale or cross-run AI review refused"):
+                _RP.verify_recipe_verdicts_plugin_free(
+                    lock_impure,
+                    base_trust_root=self.base_tr_doc,
+                    pin_repos=pin_impure,
+                    recipe_verdicts_raw=[stale_att],
+                    expected_ai_review_run_id="gha-bp-5",
+                    now=NOW,
+                )
+
+            # AI attestation falsely claiming static_scan_status='pass' -> REFUSED!
+            lying_att = self._signed_ai_verdict(bad_nix_tree, static_scan_status="pass", ai_status="accept", run_id="gha-bp-5")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "static_scan_status"):
+                _RP.verify_recipe_verdicts_plugin_free(
+                    lock_impure,
+                    base_trust_root=self.base_tr_doc,
+                    pin_repos=pin_impure,
+                    recipe_verdicts_raw=[lying_att],
+                    expected_ai_review_run_id="gha-bp-5",
+                    now=NOW,
+                )
+
+            # Ceremony override with mismatched static_scan_status -> REFUSED!
+            cm_bad_ov = {
+                "marker_id": "cer-ov-bad",
+                "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=2)),
+                "admits": {
+                    "recipe_overrides": [
+                        {
+                            "tree": bad_nix_tree,
+                            "static_scan_status": "pass",
+                            "ai_status": "reject",
+                            "reason": "Wrong static status",
+                        }
+                    ]
+                },
+            }
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "does not match verified \\(static='fail', ai='reject'\\)"):
+                _RP.verify_recipe_verdicts_plugin_free(
+                    lock_impure,
+                    base_trust_root=self.base_tr_doc,
+                    pin_repos=pin_impure,
+                    recipe_verdicts_raw=[dup_att],
+                    ceremony_marker=cm_bad_ov,
+                    expected_ai_review_run_id="gha-bp-5",
+                    now=NOW,
+                )
+
+            # Exact CeremonyOverrideVerifier match -> PASSES, preserves override_reason, deterministic across timestamps!
+            cm_good_ov = {
+                "marker_id": "cer-ov-ok",
+                "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=2)),
+                "admits": {
+                    "recipe_overrides": [
+                        {
+                            "tree": bad_nix_tree,
+                            "static_scan_status": "fail",
+                            "ai_status": "reject",
+                            "reason": "Audited impure helper",
+                        }
+                    ]
+                },
+            }
+            v_t1 = _RP.verify_recipe_verdicts_plugin_free(
+                lock_impure,
+                base_trust_root=self.base_tr_doc,
+                pin_repos=pin_impure,
+                recipe_verdicts_raw=[dup_att],
+                ceremony_marker=cm_good_ov,
+                expected_ai_review_run_id="gha-bp-5",
+                now=NOW,
+            )
+            v_t2 = _RP.verify_recipe_verdicts_plugin_free(
+                lock_impure,
+                base_trust_root=self.base_tr_doc,
+                pin_repos=pin_impure,
+                recipe_verdicts_raw=[dup_att],
+                ceremony_marker=cm_good_ov,
+                expected_ai_review_run_id="gha-bp-5",
+                now=NOW + datetime.timedelta(minutes=10),
+            )
+            self.assertEqual(v_t1, v_t2)
+            self.assertEqual(v_t1[0]["override_reason"], "Audited impure helper")
+            self.assertIs(v_t1[0]["ceremony_override"], True)
+            self.assertEqual(v_t1[0]["static_scan_status"], "fail")
+            self.assertEqual(v_t1[0]["ai_status"], "reject")
+
+            # H7: _verify_migration_semantic_equivalence catches semantic mutation hidden by version_bump!
+            k_host = "ed25519:" + ("aa" * 32)
+            g_v1 = _example_goal("host-m", k_host, extra_service_cmd="/usr/bin/true")
+            g_v2_same = json.loads(json.dumps(g_v1))
+            g_v2_same["schema_version"] = 2
+            proj_same = _RP._PROJECTOR.project(g_v2_same)
+            proj_same_bytes = bytes(proj_same) if isinstance(proj_same, (bytes, bytearray)) else _TUF.jcs_bytes(proj_same)
+            _RP._verify_migration_semantic_equivalence(g_v1, g_v2_same, proj_same_bytes, "targets/host-m.goal.json")
+
+            g_v2_mut = _example_goal("host-m", k_host, extra_service_cmd="/usr/bin/false")
+            g_v2_mut["schema_version"] = 2
+            proj_mut = _RP._PROJECTOR.project(g_v2_mut)
+            proj_mut_bytes = bytes(proj_mut) if isinstance(proj_mut, (bytes, bytearray)) else _TUF.jcs_bytes(proj_mut)
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "alters semantic domain/entry content"):
+                _RP._verify_migration_semantic_equivalence(g_v1, g_v2_mut, proj_mut_bytes, "targets/host-m.goal.json")
+
+            # M1: Short private value leaked inside a JSON map KEY -> refused WITHOUT echoing secret!
+            k_a = "ed25519:" + ("aa" * 32)
+            k_b = "ed25519:" + ("bb" * 32)
+            g_ka = _example_goal("host-a", k_a)
+            g_kb = _example_goal("host-b", k_b)
+            first_svc = sorted(g_kb["domains"]["supervision"]["entries"]["service"].keys())[0]
+            g_kb["domains"]["supervision"]["entries"]["service"][first_svc]["environment"] = {"k7": "1"}
+            with self.assertRaises(_RP.ReleasePipelineError) as ctx_key:
+                _RP._check_cross_host_isolation(
+                    {"targets/host-a.goal.json": g_ka, "targets/host-b.goal.json": g_kb},
+                    {"targets/host-a.goal.json": b"{}", "targets/host-b.goal.json": b"{}"},
+                    host_private_values={k_a: ["k7"], k_b: ["other"]},
+                )
+            self.assertIn("cross-host isolation failure", str(ctx_key.exception))
+            self.assertNotIn("k7", str(ctx_key.exception))
+
+            # M2 + M4: resolve_authenticated_gate_tools accepts commit on SECOND allowed branch & returns TUF-authenticated previous_site_private_commit/tree!
+            multi_repo = d / "tendcf-second-branch"
+            multi_commits = _create_test_tendcf_repo(multi_repo)
+            m_rev1, m_tree1 = multi_commits["c1"]
+            m_rev2, m_tree2 = multi_commits["c2"]
+            # Move master to an orphan branch that does NOT contain m_rev1; keep m_rev1 only on release-v1!
+            _git(multi_repo, "branch", "release-v1", m_rev1)
+            _git(multi_repo, "checkout", "--orphan", "new-master")
+            (multi_repo / "tools" / "projector.py").write_text("# orphan\n", encoding="utf-8")
+            _git(multi_repo, "add", ".")
+            _git(multi_repo, "commit", "-m", "orphan master")
+            _git(multi_repo, "branch", "-M", "new-master", "master")
+
+            tr_multi = json.loads(json.dumps(self.base_tr_doc))
+            tr_multi["tendcf"]["branches"] = ["master", "release-v1"]
+            tr_multi_p = d / "tr-multi.json"
+            tr_multi_p.write_bytes(_TUF.jcs_bytes(tr_multi))
+            tuf_root_p = d / "tuf-root-multi.json"
+            tuf_root_p.write_bytes(self.tuf_root_bytes)
+
+            # Build a real TUF-signed previous release pointing to m_rev1 / m_tree1
+            prev_rel = d / "prev-rel-multi"
+            prev_rel.mkdir()
+            (prev_rel / "targets").mkdir()
+            g_bytes = _TUF.jcs_bytes(g_ka)
+            (prev_rel / "targets" / "host-a.goal.json").write_bytes(g_bytes)
+            (prev_rel / "targets" / "policy-tree.tar").write_bytes(b"tar")
+            pub_res = _TUF.build_and_sign_tuf_release(
+                trusted_root_bytes=self.tuf_root_bytes,
+                release_dir=prev_rel,
+                target_digests={
+                    "targets/host-a.goal.json": (len(g_bytes), _TUF.sha256_hex(g_bytes)),
+                    "targets/policy-tree.tar": (3, _TUF.sha256_hex(b"tar")),
+                },
+                custom={
+                    "release_number": 1,
+                    "site_repo": SITE_REPO,
+                    "site_private_commit": "7" * 40,
+                    "approved_head_commit": HEAD_COMMIT,
+                    "site_private_tree": "8" * 40,
+                    "site_lock_sha256": "sha256:" + ("1" * 64),
+                    "tendcf_rev": m_rev1,
+                    "tendcf_tree": m_tree1,
+                    "gate_tools_tendcf_rev": m_rev1,
+                    "plugin_set": {"in_tree": ["yaml"], "out_of_tree": []},
+                    "signer_backend": "ci-env-secret",
+                    "signer_path": "job-b-ci",
+                    "break_glass": False,
+                    "job_a_run_id": "gha-ja-prev",
+                    "job_b_prime_run_id": "gha-jbp-prev",
+                    "ceremony_marker_id": None,
+                },
+                release_version=1,
+                targets_signers=(self.tgt_s,),
+                snapshot_signers=(self.snap_s,),
+                timestamp_signers=(self.ts_s,),
+                previous_hwm=None,
+                now=NOW,
+            )
+            hwm_multi_p = d / "hwm-multi.json"
+            _TUF.save_high_water_mark(hwm_multi_p, pub_res.next_high_water_mark)
+
+            res_multi = _RP.resolve_authenticated_gate_tools(
+                site_repo=SITE_REPO,
+                head_commit=HEAD_COMMIT,
+                base_trust_root_path=tr_multi_p,
+                trusted_tuf_root_path=tuf_root_p,
+                previous_release_dir=prev_rel,
+                previous_hwm_path=hwm_multi_p,
+                first_release_bootstrap_path=None,
+                pin_repos={"tendcf": multi_repo},
+                now=NOW + datetime.timedelta(hours=24),
+            )
+            self.assertEqual(res_multi["gate_tools_tendcf_rev"], m_rev1)
+            self.assertEqual(res_multi["gate_tools_tendcf_tree"], m_tree1)
+            self.assertEqual(res_multi["previous_site_private_commit"], "7" * 40)
+            self.assertEqual(res_multi["previous_site_private_tree"], "8" * 40)
+            self.assertNotEqual(m_rev1, m_rev2)
 
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")
