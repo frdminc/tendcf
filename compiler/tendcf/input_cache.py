@@ -22,14 +22,20 @@ Implements Step 6b (`docs/architecture/change-process.md` §2, §6):
     raw blobs via `git cat-file --batch` (independent of `.gitattributes`
     `export-ignore` / filters) under a single monotonic deadline with concurrent
     stdout/stderr draining. Pins the cache directory descriptor (`cache_fd`),
-    verifies kernel-inode ancestry disjointness against `site_root_fd`, and
-    performs all staging, verification, promotion, and cleanup strictly via
-    `dir_fd`-relative operations.
+    verifies kernel-inode ancestry disjointness against `site_root_fd`, enforces
+    an exclusive writer boundary (current-user-owned, owner-only `0700`/`0600`
+    permissions, and no extended/default/NFS4 ACLs) before locking or staging,
+    and performs all staging, verification, promotion, and cleanup strictly via
+    `dir_fd`-relative operations. Advisory `flock` on `.cache.lock` serializes
+    cooperating same-UID writers; processes running as the same UID (or `root`)
+    share the caller's trust boundary.
 """
 
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import ctypes.util
 import errno
 import fcntl
 import hashlib
@@ -38,7 +44,9 @@ import os
 import secrets
 import selectors
 import stat
+import struct
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -1208,6 +1216,190 @@ def _cleanup_owned_stage_dir(
             pass
 
 
+_DARWIN_ACL_TYPE_EXTENDED = 0x00000100
+_DARWIN_ACL_FIRST_ENTRY = 0
+_DARWIN_ACL_LIBC: ctypes.CDLL | None = None
+
+_LINUX_POSIX_ACL_XATTR_VERSION = 2
+_LINUX_ACL_USER_OBJ = 0x01
+_LINUX_ACL_GROUP_OBJ = 0x04
+_LINUX_ACL_OTHER = 0x20
+_LINUX_KNOWN_ACL_XATTRS = (
+    "system.posix_acl_access",
+    "system.posix_acl_default",
+    "system.nfs4_acl",
+    "system.richacl",
+)
+
+
+def _get_darwin_acl_libc() -> ctypes.CDLL:
+    global _DARWIN_ACL_LIBC
+    if _DARWIN_ACL_LIBC is not None:
+        return _DARWIN_ACL_LIBC
+    libc_name = ctypes.util.find_library("c") or "/usr/lib/libSystem.B.dylib"
+    try:
+        libc = ctypes.CDLL(libc_name, use_errno=True)
+        libc.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
+        libc.acl_get_fd_np.restype = ctypes.c_void_p
+        libc.acl_get_entry.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        libc.acl_get_entry.restype = ctypes.c_int
+        libc.acl_free.argtypes = [ctypes.c_void_p]
+        libc.acl_free.restype = ctypes.c_int
+    except (OSError, AttributeError) as exc:
+        raise InputCacheError(f"cannot load macOS ACL inspection routines from {libc_name}: {exc}") from exc
+    _DARWIN_ACL_LIBC = libc
+    return libc
+
+
+def _is_minimal_private_posix_acl_xattr(raw: bytes) -> bool:
+    """Return True iff `raw` is a Linux v2 POSIX access ACL with ONLY base entries and 0 group/other perms."""
+    if len(raw) != 4 + (3 * 8):
+        return False
+    (version,) = struct.unpack_from("<I", raw, 0)
+    if version != _LINUX_POSIX_ACL_XATTR_VERSION:
+        return False
+    seen: dict[int, int] = {}
+    for idx in range(3):
+        e_tag, e_perm, _e_id = struct.unpack_from("<HHI", raw, 4 + idx * 8)
+        if e_tag in seen:
+            return False
+        seen[e_tag] = e_perm
+    if set(seen.keys()) != {_LINUX_ACL_USER_OBJ, _LINUX_ACL_GROUP_OBJ, _LINUX_ACL_OTHER}:
+        return False
+    return seen[_LINUX_ACL_GROUP_OBJ] == 0 and seen[_LINUX_ACL_OTHER] == 0
+
+
+def _assert_no_linux_fd_acls(fd: int, display_path: Path) -> None:
+    """Fail closed if Linux `fd` carries any extended/default/NFS4/RichACL xattr."""
+    getxattr = getattr(os, "getxattr", None)
+    if getxattr is None:
+        raise InputCacheError(
+            f"cannot inspect Linux ACL xattrs on {display_path}: os.getxattr unavailable"
+        )
+    no_attr_errnos = (
+        errno.ENODATA,
+        errno.ENOENT,
+        errno.EOPNOTSUPP,
+        errno.ENOTSUP,
+        errno.ENOSYS,
+    )
+    for attr in _LINUX_KNOWN_ACL_XATTRS:
+        try:
+            raw = getxattr(fd, attr)
+        except OSError as exc:
+            if exc.errno in no_attr_errnos:
+                continue
+            raise InputCacheError(
+                f"cannot inspect ACL xattr {attr!r} on {display_path}: {exc}"
+            ) from exc
+        if attr == "system.posix_acl_access" and _is_minimal_private_posix_acl_xattr(raw):
+            continue
+        raise InputCacheError(
+            f"refusing input cache path {display_path} with ACL attribute {attr!r}; "
+            "remove ACLs (e.g. setfacl -b) so only the current user can access the cache"
+        )
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is not None:
+        try:
+            names = listxattr(fd)
+        except OSError as exc:
+            if exc.errno not in no_attr_errnos:
+                raise InputCacheError(
+                    f"cannot enumerate xattrs on {display_path}: {exc}"
+                ) from exc
+        else:
+            for name in names:
+                if name in _LINUX_KNOWN_ACL_XATTRS:
+                    continue
+                if name.startswith("system.") and "acl" in name.lower():
+                    raise InputCacheError(
+                        f"refusing input cache path {display_path} with unrecognized ACL attribute {name!r}"
+                    )
+
+
+def _assert_no_darwin_fd_acls(fd: int, display_path: Path) -> None:
+    """Fail closed if macOS `fd` carries any extended ACL entry (`ACL_TYPE_EXTENDED`)."""
+    libc = _get_darwin_acl_libc()
+    ctypes.set_errno(0)
+    acl = libc.acl_get_fd_np(fd, _DARWIN_ACL_TYPE_EXTENDED)
+    if not acl:
+        err = ctypes.get_errno()
+        if err in (errno.ENOENT, errno.EOPNOTSUPP, errno.ENOTSUP):
+            return
+        raise InputCacheError(
+            f"cannot inspect macOS ACLs on {display_path}: errno {err} ({os.strerror(err)})"
+        )
+    try:
+        entry = ctypes.c_void_p()
+        ctypes.set_errno(0)
+        rc = libc.acl_get_entry(acl, _DARWIN_ACL_FIRST_ENTRY, ctypes.byref(entry))
+        if rc == 0:
+            raise InputCacheError(
+                f"refusing input cache path {display_path} with extended ACL entries; "
+                "remove ACLs (e.g. chmod -N) so only the current user can access the cache"
+            )
+        err = ctypes.get_errno()
+        if err not in (0, errno.EINVAL):
+            raise InputCacheError(
+                f"cannot inspect macOS ACL entries on {display_path}: errno {err} ({os.strerror(err)})"
+            )
+    finally:
+        libc.acl_free(acl)
+
+
+def _assert_no_fd_acls(fd: int, display_path: Path) -> None:
+    """Verify `fd` has no platform ACLs that could grant another principal access."""
+    if sys.platform == "darwin":
+        _assert_no_darwin_fd_acls(fd, display_path)
+    elif sys.platform.startswith("linux"):
+        _assert_no_linux_fd_acls(fd, display_path)
+    else:
+        raise InputCacheError(
+            f"cannot verify absence of ACLs on unsupported platform {sys.platform!r} for {display_path}"
+        )
+
+
+def _assert_private_writer_fd(
+    fd: int, display_path: Path, *, expect_dir: bool
+) -> os.stat_result:
+    """Establish an exclusive current-user-only writer boundary on pinned `fd`.
+
+    Requires:
+      1. Expected file type (directory or regular file) via `os.fstat(fd)`.
+      2. Owned by the current effective UID (`st_uid == os.geteuid()`).
+      3. No group or other POSIX permissions (`(mode & 0o077) == 0`; `0700` for dirs, `0600` for lock file).
+      4. No platform ACLs (`_assert_no_fd_acls`) that could widen access or be inherited by stages.
+    """
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        raise InputCacheError(f"cannot stat input cache path {display_path}: {exc}") from exc
+    if expect_dir:
+        if not stat.S_ISDIR(st.st_mode):
+            raise InputCacheError(f"input cache path is not a directory: {display_path}")
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            raise InputCacheError(f"input cache lock is not a regular file: {display_path}")
+    euid = os.geteuid()
+    if st.st_uid != euid:
+        raise InputCacheError(
+            f"refusing input cache path owned by uid {st.st_uid} (expected current euid {euid}): {display_path}"
+        )
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o077) != 0:
+        expected = "0700" if expect_dir else "0600"
+        raise InputCacheError(
+            f"refusing non-private input cache path {display_path} (mode {oct(mode)}); "
+            f"expected owner-only permissions ({expected}) with no group/other access"
+        )
+    _assert_no_fd_acls(fd, display_path)
+    return st
+
+
 def _open_or_create_isolated_cache_dir_fd(
     input_cache_dir: Path,
     *,
@@ -1275,13 +1467,13 @@ def _open_or_create_isolated_cache_dir_fd(
             os.close(cur_fd)
             cur_fd = next_fd
             cur_resolved = next_display
-            if site_id is not None:
-                st_cur = os.fstat(cur_fd)
-                if (st_cur.st_dev, st_cur.st_ino) == site_id:
-                    raise InputCacheError(
-                        f"input cache directory {cur_resolved} overlaps site-private directory "
-                        f"({site_root or '<pinned site>'}); keep the offline input cache outside site-private"
-                    )
+            # Verify each created/traversed cache directory is strictly private & ACL-free before descending!
+            st_cur = _assert_private_writer_fd(cur_fd, cur_resolved, expect_dir=True)
+            if site_id is not None and (st_cur.st_dev, st_cur.st_ino) == site_id:
+                raise InputCacheError(
+                    f"input cache directory {cur_resolved} overlaps site-private directory "
+                    f"({site_root or '<pinned site>'}); keep the offline input cache outside site-private"
+                )
             if is_last:
                 _verify_cache_fd_disjoint_from_site(
                     cur_fd,
@@ -1290,6 +1482,8 @@ def _open_or_create_isolated_cache_dir_fd(
                     site_root_fd=site_root_fd,
                     allow_ancestor_of_site=False,
                 )
+        # Always enforce the exclusive writer boundary on the final pinned cache_fd (including pre-existing dirs).
+        _assert_private_writer_fd(cur_fd, cur_resolved, expect_dir=True)
         return cur_fd, cur_resolved
     except BaseException:
         try:
@@ -1306,23 +1500,33 @@ def _input_cache_lock(
     site_root: Path | None = None,
     site_root_fd: int | None = None,
 ) -> Iterator[tuple[int, Path]]:
-    """Pin `input_cache_dir` as `cache_fd`, verify disjointness BEFORE writes, and hold `.cache.lock`."""
+    """Pin `input_cache_dir` as `cache_fd`, enforce exclusive owner/mode/ACL boundary, and hold `.cache.lock`.
+
+    Trust boundary & concurrency model:
+      - `cache_fd` and `.cache.lock` are verified to be owned by `os.geteuid()`, have zero
+        group/other POSIX permissions (`0700`/`0600`), and carry no platform ACLs BEFORE
+        creating or promoting any stage directory. This prevents any other non-root principal
+        from mutating entries inside `cache_fd`.
+      - Advisory `flock(LOCK_EX)` on `.cache.lock` serializes cooperating same-UID writers.
+        Processes running under the same UID (or `root`) share the caller's trust boundary.
+    """
     cache_fd, resolved_cache = _open_or_create_isolated_cache_dir_fd(
         input_cache_dir, site_root=site_root, site_root_fd=site_root_fd
     )
     lock_fd: int | None = None
     try:
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        lock_display = resolved_cache / ".cache.lock"
         try:
             lock_fd = os.open(".cache.lock", flags, 0o600, dir_fd=cache_fd)
         except OSError as exc:
             raise InputCacheError(
                 f"cannot open input cache lock under {resolved_cache}: {exc}"
             ) from exc
-        st = os.fstat(lock_fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise InputCacheError(f"input cache lock under {resolved_cache} is not a regular file")
+        _assert_private_writer_fd(lock_fd, lock_display, expect_dir=False)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        # Re-verify cache_fd privacy after acquiring the lock and before any staging writes.
+        _assert_private_writer_fd(cache_fd, resolved_cache, expect_dir=True)
         yield cache_fd, resolved_cache
     finally:
         if lock_fd is not None:
@@ -1410,6 +1614,16 @@ def cache_input_from_local_git_repo(
     site_root_fd: int | None = None,
 ) -> VerifiedCachedInput:
     """Verify `locked` against local git repository `repo_path` and stage `<tree>` via `cache_fd`.
+
+    Exclusive writer boundary & concurrency assumptions:
+      - `_input_cache_lock` requires the pinned `cache_fd` (and `.cache.lock` / `stage_fd`) to be
+        owned by the current effective UID, have zero group/other POSIX permissions (`0700`/`0600`),
+        and carry no platform ACLs (macOS extended ACLs; Linux POSIX access/default, NFSv4, or
+        RichACL xattrs) BEFORE creating or promoting any staging directory. This blocks other
+        non-root principals from creating, replacing, or renaming entries inside `cache_fd`.
+      - Advisory `flock(LOCK_EX)` on `.cache.lock` serializes cooperating same-UID writers.
+        Same-UID processes (and `root`) share the caller's trust boundary and are assumed to
+        cooperate via `.cache.lock`.
 
     Availability / recovery semantics (corrupt-entry repair):
       - Valid existing cache entries are never moved or disrupted.
@@ -1504,7 +1718,7 @@ def cache_input_from_local_git_repo(
                 label=f"staged tree {locked.tree}",
                 nofollow=True,
             )
-            st_stage = os.fstat(stage_fd)
+            st_stage = _assert_private_writer_fd(stage_fd, stage_display, expect_dir=True)
             stage_id = (st_stage.st_dev, st_stage.st_ino)
             for mode_b, parts, raw in blob_payloads:
                 _write_blob_under_dir_fd(

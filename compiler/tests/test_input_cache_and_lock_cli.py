@@ -1257,6 +1257,8 @@ def test_r2_h2_corrupt_entry_repair_quarantines_without_recursive_deletion(
     cache = tmp_path / "cache-r2-h2"
 
     # Plant a corrupt entry containing an untrusted nested subtree (simulating a nested mount).
+    cache.mkdir(mode=0o700)
+    os.chmod(cache, 0o700)
     corrupt_dir = cache / tree / "nested-mount"
     corrupt_dir.mkdir(parents=True)
     precious = corrupt_dir / "precious.txt"
@@ -1422,7 +1424,8 @@ def test_r3_h1_stage_cleanup_preserves_preexisting_and_replaced_directories(
 
     # 1. Failed mkdir (EEXIST): pre-existing directory at stage_name MUST survive untouched!
     cache1 = tmp_path / "cache-r3-h1-eexist"
-    cache1.mkdir()
+    cache1.mkdir(mode=0o700)
+    os.chmod(cache1, 0o700)
     fixed_stage = f".stage-{tree[:12]}-deadbeef1234"
     preexisting = cache1 / fixed_stage
     preexisting.mkdir()
@@ -1511,3 +1514,190 @@ def test_r3_l1_longest_supported_sha256_ls_tree_record_accepted_and_excess_refus
         ic_mod._enumerate_raw_tree_blobs(
             tmp_path, "b" * 64, expected_hash_len=64, label="too-long-sha256"
         )
+
+
+# ---------------------------------------------------------------------------
+# 8. PR #130 Round 4 frontier review regressions (H1 exclusive writer boundary)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_h1_writer_enforces_private_owner_mode_and_acl_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import sys
+
+    import tendcf.input_cache as ic_mod
+
+    alice_repo = tmp_path / "alice-r4-h1"
+    rev, tree = _init_git_repo(alice_repo, {"services.yml": (_alice_services_yaml(), 0o644)})
+    lock_dir = tmp_path / "priv-r4-h1"
+    lock_dir.mkdir()
+    lock_p = _write_canonical_lock(
+        lock_dir,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev,
+                "tree": tree,
+                "namespace": "alice",
+            }
+        },
+    )
+    locked = load_site_lock(lock_p).foreign_by_namespace["alice"]
+
+    # 1. Non-private POSIX modes (group/other write or read) refused BEFORE creating lock or stage!
+    for bad_mode in (0o770, 0o777, 0o755):
+        bad_cache = tmp_path / f"cache-mode-{oct(bad_mode)}"
+        bad_cache.mkdir()
+        os.chmod(bad_cache, bad_mode)
+        with pytest.raises(InputCacheError, match="non-private input cache path"):
+            cache_input_from_local_git_repo(alice_repo, locked, bad_cache)
+        assert list(bad_cache.iterdir()) == []
+
+    # 2. Foreign UID owner refused BEFORE creating lock or stage!
+    uid_cache = tmp_path / "cache-foreign-uid"
+    uid_cache.mkdir(mode=0o700)
+    os.chmod(uid_cache, 0o700)
+    monkeypatch.setattr(ic_mod.os, "geteuid", lambda: os.getuid() + 1)
+    with pytest.raises(InputCacheError, match="owned by uid"):
+        cache_input_from_local_git_repo(alice_repo, locked, uid_cache)
+    monkeypatch.undo()
+    assert list(uid_cache.iterdir()) == []
+
+    # 3. Non-private pre-existing .cache.lock refused BEFORE creating any stage directory!
+    lock_cache = tmp_path / "cache-bad-lock"
+    lock_cache.mkdir(mode=0o700)
+    os.chmod(lock_cache, 0o700)
+    lock_file = lock_cache / ".cache.lock"
+    lock_file.write_bytes(b"")
+    os.chmod(lock_file, 0o644)
+    with pytest.raises(InputCacheError, match="non-private input cache path"):
+        cache_input_from_local_git_repo(alice_repo, locked, lock_cache)
+    assert [p.name for p in lock_cache.iterdir()] == [".cache.lock"]
+
+    # 4. Real OS ACL check (macOS extended ACL via chmod +a; Linux POSIX ACL via setfacl if available).
+    acl_cache = tmp_path / "cache-os-acl"
+    acl_cache.mkdir(mode=0o700)
+    os.chmod(acl_cache, 0o700)
+    if sys.platform == "darwin":
+        subprocess.run(["chmod", "+a", "everyone allow list", str(acl_cache)], check=True)
+        with pytest.raises(InputCacheError, match="extended ACL"):
+            cache_input_from_local_git_repo(alice_repo, locked, acl_cache)
+        assert list(acl_cache.iterdir()) == []
+        subprocess.run(["chmod", "-N", str(acl_cache)], check=True)
+        verified = cache_input_from_local_git_repo(alice_repo, locked, acl_cache)
+        assert verified.tree == tree
+    elif sys.platform.startswith("linux") and shutil.which("setfacl"):
+        proc = subprocess.run(
+            ["setfacl", "-m", "other::r-x", str(acl_cache)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            # Ensure POSIX mode bits stay 0700 while an extended/default ACL is present:
+            # attach a default ACL so mode bits remain 0700 and ACL check specifically triggers!
+            subprocess.run(["setfacl", "-b", str(acl_cache)], check=True)
+            os.chmod(acl_cache, 0o700)
+            proc_def = subprocess.run(
+                ["setfacl", "-d", "-m", "other::rwx", str(acl_cache)],
+                capture_output=True,
+                text=True,
+            )
+            if proc_def.returncode == 0:
+                with pytest.raises(InputCacheError, match="ACL attribute"):
+                    cache_input_from_local_git_repo(alice_repo, locked, acl_cache)
+                assert list(acl_cache.iterdir()) == []
+                subprocess.run(["setfacl", "-b", str(acl_cache)], check=True)
+                os.chmod(acl_cache, 0o700)
+                verified = cache_input_from_local_git_repo(alice_repo, locked, acl_cache)
+                assert verified.tree == tree
+
+
+def test_r4_h1_linux_acl_xattr_verifier_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    import struct
+
+    import tendcf.input_cache as ic_mod
+
+    def _pack_acl(entries: list[tuple[int, int, int]], *, version: int = 2) -> bytes:
+        buf = bytearray(struct.pack("<I", version))
+        for tag, perm, ident in entries:
+            buf.extend(struct.pack("<HHI", tag, perm, ident))
+        return bytes(buf)
+
+    # Minimal 3-entry 0700 POSIX access ACL (USER_OBJ=7, GROUP_OBJ=0, OTHER=0) -> accepted.
+    minimal_0700 = _pack_acl([(0x01, 7, 0xFFFFFFFF), (0x04, 0, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)])
+    assert ic_mod._is_minimal_private_posix_acl_xattr(minimal_0700) is True
+
+    # Non-zero GROUP_OBJ perm or extra ACL_USER/ACL_MASK -> rejected.
+    group_read = _pack_acl([(0x01, 7, 0xFFFFFFFF), (0x04, 4, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)])
+    assert ic_mod._is_minimal_private_posix_acl_xattr(group_read) is False
+    named_user = _pack_acl(
+        [
+            (0x01, 7, 0xFFFFFFFF),
+            (0x02, 7, 1001),
+            (0x04, 0, 0xFFFFFFFF),
+            (0x10, 7, 0xFFFFFFFF),
+            (0x20, 0, 0xFFFFFFFF),
+        ]
+    )
+    assert ic_mod._is_minimal_private_posix_acl_xattr(named_user) is False
+
+    # Exercise `_assert_no_linux_fd_acls` deterministically across platforms.
+    fake_xattrs: dict[str, bytes] = {}
+    extra_names: list[str] = []
+
+    def _fake_getxattr(_fd: int, name: str) -> bytes:
+        if name in fake_xattrs:
+            return fake_xattrs[name]
+        raise OSError(errno.ENODATA, "No data available")
+
+    def _fake_listxattr(_fd: int) -> list[str]:
+        return [*fake_xattrs.keys(), *extra_names]
+
+    monkeypatch.setattr(ic_mod.os, "getxattr", _fake_getxattr, raising=False)
+    monkeypatch.setattr(ic_mod.os, "listxattr", _fake_listxattr, raising=False)
+
+    # Clean & minimal-0700 pass.
+    ic_mod._assert_no_linux_fd_acls(0, tmp_path)
+    fake_xattrs["system.posix_acl_access"] = minimal_0700
+    ic_mod._assert_no_linux_fd_acls(0, tmp_path)
+
+    # Extended POSIX access ACL refused.
+    fake_xattrs["system.posix_acl_access"] = named_user
+    with pytest.raises(InputCacheError, match="system.posix_acl_access"):
+        ic_mod._assert_no_linux_fd_acls(0, tmp_path)
+
+    # Default POSIX ACL refused even when access ACL is minimal.
+    fake_xattrs["system.posix_acl_access"] = minimal_0700
+    fake_xattrs["system.posix_acl_default"] = minimal_0700
+    with pytest.raises(InputCacheError, match="system.posix_acl_default"):
+        ic_mod._assert_no_linux_fd_acls(0, tmp_path)
+
+    # NFSv4 ACL refused.
+    fake_xattrs.clear()
+    fake_xattrs["system.nfs4_acl"] = b"\x00\x00\x00\x01"
+    with pytest.raises(InputCacheError, match="system.nfs4_acl"):
+        ic_mod._assert_no_linux_fd_acls(0, tmp_path)
+
+    # Unrecognized system.*acl* xattr refused.
+    fake_xattrs.clear()
+    extra_names.append("system.custom_acl")
+    with pytest.raises(InputCacheError, match="system.custom_acl"):
+        ic_mod._assert_no_linux_fd_acls(0, tmp_path)
+    extra_names.clear()
+
+    # Unexpected OSError (EACCES) fails closed.
+    monkeypatch.setattr(
+        ic_mod.os,
+        "getxattr",
+        lambda _fd, _name: (_ for _ in ()).throw(OSError(errno.EACCES, "Permission denied")),
+        raising=False,
+    )
+    with pytest.raises(InputCacheError, match="cannot inspect ACL xattr"):
+        ic_mod._assert_no_linux_fd_acls(0, tmp_path)

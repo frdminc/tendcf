@@ -171,10 +171,12 @@ establish the local workspace resolver (`tendcf/workspace.py`) and
   SHA-1 or 64-hex SHA-256) capturing `services.yml` bytes in memory before
   composition (`CompileResult.pinned_inputs`, untainted and releasable under
   `--check-releasable`). `tendcf lock cache-input` stages pinned trees from a
-  local git repo/mirror with optional `--verify-ref` ancestry checking;
-  `tendcf lock verify` verifies every pinned foreign tree and `services.yml`
-  schema offline. Network fetching, Gate 1 trust-root checks, and D-b
-  executable Nix/Guile import verdicts remain Step 6c.
+  local git repo/mirror with optional `--verify-ref` ancestry checking; writes
+  require an exclusive current-user-owned, owner-only (`0700`), ACL-free cache
+  directory (advisory `flock` on `.cache.lock` serializes cooperating same-UID
+  writers). `tendcf lock verify` verifies every pinned foreign tree and
+  `services.yml` schema offline. Network fetching, Gate 1 trust-root checks,
+  and D-b executable Nix/Guile import verdicts remain Step 6c.
 - **XDG runtime state:** `state_dir()` (`$XDG_STATE_HOME/tendcf` or
   `~/.local/state/tendcf`) and `cache_dir()` (`$XDG_CACHE_HOME/tendcf` or
   `~/.cache/tendcf`) keep mutable state out of git checkouts.
