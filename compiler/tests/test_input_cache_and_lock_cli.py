@@ -1692,7 +1692,56 @@ def test_r4_h1_linux_acl_xattr_verifier_fail_closed(
         ic_mod._assert_no_linux_fd_acls(0, tmp_path)
     extra_names.clear()
 
+    # Listed known ACL attribute whose getxattr could not be validated MUST be refused (R5 M1)!
+    monkeypatch.setattr(
+        ic_mod.os,
+        "getxattr",
+        lambda _fd, _name: (_ for _ in ()).throw(OSError(errno.EOPNOTSUPP, "Operation not supported")),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ic_mod.os,
+        "listxattr",
+        lambda _fd: ["system.posix_acl_access"],
+        raising=False,
+    )
+    with pytest.raises(InputCacheError, match="listed ACL attribute 'system.posix_acl_access' could not be validated"):
+        ic_mod._assert_no_linux_fd_acls(0, tmp_path)
+
+    # ENOSYS from getxattr (e.g. seccomp-filtered syscall) MUST fail closed (R5 M1)!
+    monkeypatch.setattr(
+        ic_mod.os,
+        "getxattr",
+        lambda _fd, _name: (_ for _ in ()).throw(OSError(errno.ENOSYS, "Function not implemented")),
+        raising=False,
+    )
+    monkeypatch.setattr(ic_mod.os, "listxattr", lambda _fd: [], raising=False)
+    with pytest.raises(InputCacheError, match="cannot inspect ACL xattr"):
+        ic_mod._assert_no_linux_fd_acls(0, tmp_path)
+
+    # ENOSYS from listxattr MUST fail closed (R5 M1)!
+    monkeypatch.setattr(
+        ic_mod.os,
+        "getxattr",
+        lambda _fd, _name: (_ for _ in ()).throw(OSError(errno.ENODATA, "No data available")),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ic_mod.os,
+        "listxattr",
+        lambda _fd: (_ for _ in ()).throw(OSError(errno.ENOSYS, "Function not implemented")),
+        raising=False,
+    )
+    with pytest.raises(InputCacheError, match="cannot enumerate xattrs"):
+        ic_mod._assert_no_linux_fd_acls(0, tmp_path)
+
+    # Unavailable os.listxattr API MUST fail closed (R5 M1)!
+    monkeypatch.setattr(ic_mod.os, "listxattr", None, raising=False)
+    with pytest.raises(InputCacheError, match="os.listxattr unavailable"):
+        ic_mod._assert_no_linux_fd_acls(0, tmp_path)
+
     # Unexpected OSError (EACCES) fails closed.
+    monkeypatch.setattr(ic_mod.os, "listxattr", lambda _fd: [], raising=False)
     monkeypatch.setattr(
         ic_mod.os,
         "getxattr",

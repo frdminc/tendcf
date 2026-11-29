@@ -1274,51 +1274,57 @@ def _is_minimal_private_posix_acl_xattr(raw: bytes) -> bool:
 
 
 def _assert_no_linux_fd_acls(fd: int, display_path: Path) -> None:
-    """Fail closed if Linux `fd` carries any extended/default/NFS4/RichACL xattr."""
+    """Fail closed if Linux `fd` carries any extended/default/NFS4/RichACL xattr or ACL inspection is unavailable."""
     getxattr = getattr(os, "getxattr", None)
     if getxattr is None:
         raise InputCacheError(
             f"cannot inspect Linux ACL xattrs on {display_path}: os.getxattr unavailable"
         )
-    no_attr_errnos = (
-        errno.ENODATA,
-        errno.ENOENT,
-        errno.EOPNOTSUPP,
-        errno.ENOTSUP,
-        errno.ENOSYS,
-    )
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is None:
+        raise InputCacheError(
+            f"cannot enumerate Linux ACL xattrs on {display_path}: os.listxattr unavailable"
+        )
+    # Distinguish definitively absent attributes (ENODATA/ENOENT) and filesystems lacking
+    # xattr support (EOPNOTSUPP/ENOTSUP) from unavailable/filtered syscalls (e.g. ENOSYS, EACCES).
+    absent_errnos = (errno.ENODATA, errno.ENOENT)
+    unsupported_errnos = (errno.EOPNOTSUPP, errno.ENOTSUP)
+    validated_known_attrs: set[str] = set()
     for attr in _LINUX_KNOWN_ACL_XATTRS:
         try:
             raw = getxattr(fd, attr)
         except OSError as exc:
-            if exc.errno in no_attr_errnos:
+            if exc.errno in absent_errnos or exc.errno in unsupported_errnos:
                 continue
             raise InputCacheError(
                 f"cannot inspect ACL xattr {attr!r} on {display_path}: {exc}"
             ) from exc
         if attr == "system.posix_acl_access" and _is_minimal_private_posix_acl_xattr(raw):
+            validated_known_attrs.add(attr)
             continue
         raise InputCacheError(
             f"refusing input cache path {display_path} with ACL attribute {attr!r}; "
             "remove ACLs (e.g. setfacl -b) so only the current user can access the cache"
         )
-    listxattr = getattr(os, "listxattr", None)
-    if listxattr is not None:
-        try:
-            names = listxattr(fd)
-        except OSError as exc:
-            if exc.errno not in no_attr_errnos:
+    try:
+        names = listxattr(fd)
+    except OSError as exc:
+        if exc.errno in unsupported_errnos:
+            return
+        raise InputCacheError(
+            f"cannot enumerate xattrs on {display_path}: {exc}"
+        ) from exc
+    for name in names:
+        if name in _LINUX_KNOWN_ACL_XATTRS:
+            if name not in validated_known_attrs:
                 raise InputCacheError(
-                    f"cannot enumerate xattrs on {display_path}: {exc}"
-                ) from exc
-        else:
-            for name in names:
-                if name in _LINUX_KNOWN_ACL_XATTRS:
-                    continue
-                if name.startswith("system.") and "acl" in name.lower():
-                    raise InputCacheError(
-                        f"refusing input cache path {display_path} with unrecognized ACL attribute {name!r}"
-                    )
+                    f"refusing input cache path {display_path}: listed ACL attribute {name!r} could not be validated"
+                )
+            continue
+        if name.startswith("system.") and "acl" in name.lower():
+            raise InputCacheError(
+                f"refusing input cache path {display_path} with unrecognized ACL attribute {name!r}"
+            )
 
 
 def _assert_no_darwin_fd_acls(fd: int, display_path: Path) -> None:
