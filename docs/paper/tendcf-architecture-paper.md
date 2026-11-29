@@ -22,7 +22,10 @@ successive goal files defines what the device may adopt.
 We evaluate the implemented compiler and policy separately from the
 proposed release and consent path. At the study revision, hosted checks
 covered 16 schemas and rejected 316 negative fixtures across three
-validation layers. Linux virtual machines exercised a systemd service
+validation layers. Repeating a public fixture produced identical goal bytes;
+a conflicting service declaration produced a diagnostic and no goal. A reference
+enforcer test exercised refusal, explicit owner acceptance and a timed hold.
+Linux virtual machines exercised a systemd service
 lifecycle, and the project recorded one Linux host canary. Integration
 work in August produced 23 proposed upstream defect fixes, 22 with
 discriminating tests. These observations show where a typed configuration
@@ -283,7 +286,8 @@ and not a schema redesign.
 A reviewer can render one host's proposed goal offline and compare it
 with the stored baseline. The compiler now implements merge, conflict
 checking and rendering. This enables the self-checking workflow of §6.2.
-A stronger reproducibility claim requires a fixed toolchain as well as pinned inputs.
+Dolstra describes how a functional deployment model controls build inputs [27].
+A reproducible tendcf release likewise requires a fixed toolchain as well as pinned site inputs.
 
 **Where it runs:** operator machine or CI. Consented devices receive a
 signed artifact. They do not run the compiler or any of its plugins; Nix
@@ -302,6 +306,9 @@ an implementation choice motivated by offline convergence.
 
 ### 2.3 Deployment shape: no policy server, push and pull as one mechanism
 
+CFEngine supplies the existing configuration engine [5]. Convergence
+concerns how repeated actions approach a stable state [7]. The separate
+question here is how a device obtains its next desired state.
 In the proposed deployment each device converges locally. A service
 provider can archive logs or relay updates without becoming a required
 control node. Push and pull are delivery modes. A recipient must verify
@@ -342,7 +349,8 @@ coined by Weaveworks and carried forward by Flux under the CNCF since 2019
 [22], structurally the same shape applied here to CFEngine promises across
 a heterogeneous OS/Android fleet instead of to Kubernetes manifests across
 clusters. balenaCloud also documents provisioning from offline media [24].
-Its documented reflash wipes existing device data. The tendcf design aims
+Its offline update retains the device identity across a factory reset.
+Persistent application data require a separate recovery plan. The tendcf design aims
 instead to converge an existing device while its update peers are offline.
 
 ### 2.4 The record of truth is local
@@ -462,7 +470,7 @@ admission webhook. At install they enroll an **advisor key** (or a local
 app/socket) in site-private. tendcf ships a suggested default prompt as a
 replaceable public file; they may append or replace it. Modes: auto-review,
 or a conversation with them first. Return path: `accept | reject`, signed by
-the enrolled key, bound to that plan's nonce. Timeout is deny. Advisor down
+a key the owner has authorized for this decision, bound to the per-change nonce. Timeout is deny. Advisor down
 → fail closed for *installs* (revocation still applies). Custom tools
 (OpenPGP web of trust, a transparency log, a chain, gossip of signed
 apply-attestations) are theirs. Consensus among "everyone waiting for
@@ -1219,10 +1227,15 @@ is one evaluation the first deployment can support.
 
 ### 5.4 A negative result we have not earned
 
+The operational semantics of µPuppet describe a declarative subset of
+Puppet [8]. Our comparison below concerns the narrower choice of whether
+to compute an explicit order for actions on one device.
 We evaluated compiling to a Puppet-style catalog — resolve into one
 deterministic, provably ordered plan — for the subset of operations with
-genuine sequencing constraints, and **rejected it.** The audit: all fourteen
-service-owning roles across the site declare zero role dependencies and are
+genuine sequencing constraints, and deferred it for this site. This decision
+rests on the author’s retrospective inspection of a private inventory. The
+inventory is unavailable for independent reproduction. Its fourteen
+service-owning roles declare zero role dependencies and are
 invoked as independent single-role plays; the one Android chain that looked
 like a real dependency graph turned out to have every apparent intra-chain
 prerequisite satisfied by an *earlier stage* rather than by an earlier role,
@@ -1476,6 +1489,30 @@ the project recorded one systemd canary on one Linux operator host on
 coverage. No provisioning-time, operator-effort or reliability comparison
 is available.
 
+Two small experiments can be reproduced using only the public checkout.
+
+1. Run the Mac fixture command in the [architecture guide](tendcf-architecture-guide.md)
+   twice with the supplied fixture key. Both runs produced the same 2,259 bytes
+   of schema-version-9 JSON (SHA-256
+   `3c8b36d8803e8bb31d9295ecd91473662f03c05f161d30a13fda48ea23b20e7c`).
+   In a copy of the fixture, change only the launchd label of `litellm-proxy`
+   from `com.djbclark.litellm` to `com.djbclark.caddy` and run again
+   against that copy. The compiler exited with status 1, wrote zero goal
+   bytes, named both services and their source lines, and suggested changing
+   the label or moving one service. This checks one conflict a configuration
+   author could act on. It does not test dependency inference or measure
+   whether an agent follows the diagnostic.
+2. From the checkout root, run the [approval precedence test](../../tests/approval/test_approval_enforce.py)
+   with `python3 -I -S -m unittest discover -s tests/approval -k item19_precedence`.
+   The single test passed. With overlapping grants, the reference enforcer
+   refused an automatic application but accepted a separate change explicitly
+   signed by the fixture owner. After revocation of the refusal, another
+   automatic application waited for the user. After revocation of that rule,
+   the longer of two holds applied (600 seconds). The fixture exercises
+   signed records and local state; it supplies the owner decision in code.
+   A person reviewing a proposed change on a disconnected device remains
+   an untested part of the design.
+
 Examples A and B illustrate proposed renderings. Example C exercises
 actual policy against a fixture. The results above establish acceptance
 and refusal on known cases. They leave the reliability of disconnected
@@ -1551,7 +1588,7 @@ machine authors on the assumption that they are the primary authors and that
 their weakness is bounded context. If the real weakness turns out to be
 something else — plausible-looking output that type systems do not catch,
 say — then we have hardened the wrong surface, and the schemas are a
-Maginot line. §7.4 is one reason to take this seriously: none of the ten
+Maginot line. §7.5 is one reason to take this seriously: none of the ten
 data-layer defects found under this design would have been caught by any
 amount of schema work at our layer.
 
@@ -1621,8 +1658,9 @@ in its schema, its byte representation and its projection. Exercising the
 engine exposed a further class of faults below those checks. The August
 upstream submissions document this integration cost.
 
-The evidence is strongest for the artifact: the negative fixtures and
-Linux service lifecycle have repeatable outcomes at a named revision.
+The public checkout reproduces the compiler conflict and the reference
+enforcer’s choice among overlapping grants. Linux CI also exercises a real
+service lifecycle at the same revision.
 One Linux canary does not establish deployment reliability. The next
 milestone tests a different claim: that an owner can review a change,
 have a disconnected Android client adopt only the approved goal, and later
@@ -1727,8 +1765,8 @@ plane. https://github.com/fluxcd/flux2
 hub-and-spoke deployment) and installation/bootstrap documentation
 (self-bootstrap to policy hub). https://docs.cfengine.com
 
-[24] balena. *Offline Updates: Update balena Devices Without Internet.*
-https://blog.balena.io/offline-updates-make-it-easier-to-update-balena-devices-without-the-internet/
+[24] balena. *Offline Updates.* Documentation, “Overview of the process” and “Configuration and Data Recovery.”
+https://docs.balena.io/learn/deploy/offline-updates
 
 [25] M. Kleppmann, A. Wiggins, P. van Hardenberg, and M. McGranaghan.
 *Local-first software: you own your data, in spite of the cloud.* Onward!

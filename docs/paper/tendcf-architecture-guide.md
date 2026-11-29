@@ -161,7 +161,7 @@ hold any role.
 (launchd label, systemd instance, runit service, Jobber job). On Debian a
 package claim covers the units a package ships, and a local drop-in or
 mask on a vendor unit is admitted only under an exact non-cfengine claim
-(schema v5, amended 2026-11-02; ~~exactly one writer per unit-name prefix~~).
+(schema v5, amended 2026-11-02).
 Lint proves uniqueness among name claims and package ids; the device
 detects the layered rest. Two tools writing the same unit is a class of
 outage this file is meant to make visible, and where it can, impossible.
@@ -567,7 +567,7 @@ whether a service ends up loaded and running, so it confirms a diff rather
 than establishing one — which is also why it is not a substitute for the
 comparison above. Machine-readable simulation output is one of the fork
 features recorded in the historical register. Upstream closed the original
-feature proposals on 19 August 2026. It does not verify the
+feature proposals on 19 August 2026. Simulation does not verify the
 running state of a service or constitute an owner's approval.
 
 ---
@@ -583,7 +583,7 @@ offer a change and accept a signed yes/no. Same shape as a
 - tendcf ships a **suggested default prompt** as a replaceable public file.
   They may append or replace it.
 - Modes: auto-review, or a conversation with them first.
-- Return path: `accept | reject`, signed by the enrolled key, bound to both
+- Return path: `accept | reject`, signed by a key the owner authorized for this decision, bound to both
   goal-file hashes and to the nonce the device issued (§7). A `reject` may
   name the entries that drove it. Timeout is deny. Advisor down → fail
   closed for *installs* (revocation still applies, §7).
