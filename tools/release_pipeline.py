@@ -35,6 +35,7 @@ import ctypes
 import dataclasses
 import datetime
 import errno
+import fnmatch
 import hashlib
 import hmac
 import importlib.util
@@ -1163,17 +1164,18 @@ def _decode_quoted_literal(raw_inner: str, *, is_double: bool) -> str:
         return raw_inner
 
 
-def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str], set[str]]:
+def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str], set[str], bool]:
     """Deterministic, bounded, O(bytes), format-aware transitive scan of privileged site dependencies (H1, H2, M1-M3).
 
-    Returns `(exact_paths, dir_prefixes)` to force-include in `_snapshot_sensitive_site_files`.
-    - Strictly deterministic (ZERO wall-clock dependence on the returned dependency set, M1).
+    Returns `(exact_paths, dir_prefixes, include_all)` to feed into `_snapshot_sensitive_site_files`.
+    - Strictly deterministic (ZERO wall-clock dependence, M1).
+    - Streams directory enumeration with `os.scandir` and REFUSES loudly on `> MAX_PRIV_DEP_MAX_ENUM_FILES`
+      entries rather than silently truncating or omitting root-level files (M1).
     - Enforces cumulative file, byte, and JSON-size/node budgets BEFORE reading/parsing/extending,
-      immediately returning full conservative coverage when a deterministic limit or malformed JSON
-      is encountered (M1, M2, M3).
+      immediately returning `include_all=True` when a deterministic budget or malformed/empty/non-UTF-8
+      JSON is encountered (M1, M2, M3).
+    - Treats glob/dynamic expressions (`$*?{%[]`) as dynamic BEFORE any exact-match shortcut (H1).
     - Raises `ReleasePipelineError` on unreadable privileged files rather than skipping silently (M2).
-    - Resolves exact paths, relative paths from `dirname(rel)`, AND checkout-directory-prefixed
-      suffixes (e.g. `head/device-trust/my host café.json`, H1) via O(1) indexed lookup.
     - Authenticates `.github/workflows/tendcf-release.yml`'s `site.lock`/`plugins.toml` exemption
       strictly by exact SHA-256 match against canonical `deploy/ci/site-private-release.yml`.
     """
@@ -1189,31 +1191,51 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             f"REFUSED: cannot open site root {site_root} for privileged dependency scan: {exc} (M2)"
         ) from exc
     try:
-        # Phase 1: Enumerate all regular files + sizes via pinned O_NOFOLLOW dir-fds with deterministic cap.
+        # Phase 1: Stream directory enumeration via `os.scandir` with strict cap BEFORE sorting (M1).
         all_files: dict[str, tuple[bool, int]] = {}  # rel_path -> (is_exec, size)
-        enum_overflow = False
+        total_entries = 0
 
         def _collect_dir(cur_fd: int, prefix: str) -> None:
-            nonlocal enum_overflow
-            for name in sorted(os.listdir(cur_fd)):
-                if prefix == "" and name == ".git":
-                    continue
-                if len(all_files) >= MAX_PRIV_DEP_MAX_ENUM_FILES:
-                    enum_overflow = True
-                    return
+            nonlocal total_entries
+            child_names: list[tuple[str, bool, bool, int]] = []  # (name, is_dir, is_exec, size)
+            dup_fd = os.dup(cur_fd)
+            try:
+                with os.scandir(dup_fd) as it:
+                    for entry in it:
+                        name = entry.name
+                        if prefix == "" and name == ".git":
+                            continue
+                        total_entries += 1
+                        if total_entries > MAX_PRIV_DEP_MAX_ENUM_FILES:
+                            raise ReleasePipelineError(
+                                f"REFUSED: site tree {site_root} exceeds maximum {MAX_PRIV_DEP_MAX_ENUM_FILES} "
+                                "entries during sensitive-diff classification (M1)"
+                            )
+                        st = entry.stat(follow_symlinks=False)
+                        if stat.S_ISDIR(st.st_mode):
+                            child_names.append((name, True, False, 0))
+                        elif stat.S_ISREG(st.st_mode):
+                            is_exec = bool(st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
+                            child_names.append((name, False, is_exec, st.st_size))
+            finally:
+                try:
+                    os.fstat(dup_fd)
+                except OSError:
+                    pass
+                else:
+                    os.close(dup_fd)
+
+            child_names.sort(key=lambda item: item[0])
+            for name, is_dir, is_exec, fsize in child_names:
                 rel = f"{prefix}/{name}" if prefix else name
-                st = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
-                if stat.S_ISDIR(st.st_mode):
+                if is_dir:
                     sub_fd = os.open(name, dir_flags, dir_fd=cur_fd)
                     try:
                         _collect_dir(sub_fd, rel)
                     finally:
                         os.close(sub_fd)
-                    if enum_overflow:
-                        return
-                elif stat.S_ISREG(st.st_mode):
-                    is_exec = bool(st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
-                    all_files[rel] = (is_exec, st.st_size)
+                else:
+                    all_files[rel] = (is_exec, fsize)
 
         _collect_dir(root_fd, "")
         exempt_exact_set: set[str] = {
@@ -1222,13 +1244,10 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             if rel not in _UNTRUSTED_JOB_A_WORKFLOW_PATHS and _is_ordinary_nonexec_site_data(rel, is_exec)
         }
 
-        def _bind_all_conservatively() -> tuple[set[str], set[str]]:
+        def _bind_all_conservatively() -> tuple[set[str], set[str], bool]:
             exact_refs.update(exempt_exact_set)
             dir_refs.update({"device-trust/", "policy/", "plugins/keyring/"})
-            return exact_refs, dir_refs
-
-        if enum_overflow:
-            return _bind_all_conservatively()
+            return exact_refs, dir_refs, True
 
         def _read_rel_bytes_pinned(rel_path: str, *, max_read_bytes: int) -> bytes | None:
             """Read exact file bytes via pinned O_NOFOLLOW fds; returns None iff size exceeds `max_read_bytes`, raises on I/O error (M2, M3)."""
@@ -1317,6 +1336,29 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             while trimmed.startswith("./"):
                 trimmed = trimmed[2:]
             cand_root = posixpath.normpath(trimmed)
+
+            # H1: Check dynamic/glob expressions (`$*?{%[]`) BEFORE any exact-match shortcut!
+            if any(ch in cand_root for ch in "$*?{%[]"):
+                matched_dyn_dir = False
+                for data_dir in ("device-trust", "policy", "plugins/keyring"):
+                    needle = f"{data_dir}/"
+                    if cand_root.startswith(needle) or f"/{needle}" in cand_root:
+                        _record_dir(data_dir)
+                        matched_dyn_dir = True
+                if not matched_dyn_dir and any(ch in cand_root for ch in "*?["):
+                    # Match bracket/wildcard globs against repo-root or sibling exempt paths (e.g. `host-[0-9]-trust.json`, `host-[0-9].json`)!
+                    patterns = [cand_root]
+                    if rel_dir:
+                        patterns.append(posixpath.normpath(posixpath.join(rel_dir, s)))
+                    if "/" in cand_root:
+                        p_parts = cand_root.split("/")
+                        for start_i in range(1, len(p_parts)):
+                            patterns.append("/".join(p_parts[start_i:]))
+                    for pat in patterns:
+                        for fpath in sorted(exempt_exact_set):
+                            if fpath != source_rel and fnmatch.fnmatchcase(fpath, pat):
+                                _record_exact(fpath, is_authenticated_canon_release_wf=is_canon_wf)
+
             matched_exact = False
             if cand_root != source_rel and cand_root in exempt_exact_set:
                 _record_exact(cand_root, is_authenticated_canon_release_wf=is_canon_wf)
@@ -1335,21 +1377,15 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                     if suffix != source_rel and suffix in exempt_exact_set:
                         _record_exact(suffix, is_authenticated_canon_release_wf=is_canon_wf)
                         matched_exact = True
-            if not matched_exact:
-                # Conservative fallback for dynamic/wildcard templates targeting a data directory
-                # (e.g. `head/device-trust/${HOST}.json`, `policy/*.cf`), and record exact data-dir
-                # suffix from quoted/JSON strings even if the target file only exists in the other tree!
+            if not matched_exact and from_structured:
                 for data_dir in ("device-trust", "policy", "plugins/keyring"):
                     needle = f"{data_dir}/"
                     if cand_root.startswith(needle) or f"/{needle}" in cand_root:
-                        if any(ch in cand_root for ch in "$*?{%"):
-                            _record_dir(data_dir)
-                        elif from_structured:
-                            idx_n = cand_root.find(needle)
-                            _record_exact(
-                                cand_root[idx_n:],
-                                is_authenticated_canon_release_wf=is_canon_wf,
-                            )
+                        idx_n = cand_root.find(needle)
+                        _record_exact(
+                            cand_root[idx_n:],
+                            is_authenticated_canon_release_wf=is_canon_wf,
+                        )
 
         scanned_bytes = 0
         idx = 0
@@ -1365,16 +1401,29 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             raw_bytes = _read_rel_bytes_pinned(rel, max_read_bytes=min(MAX_FILE_BYTES, remaining_bytes))
             if raw_bytes is None:
                 return _bind_all_conservatively()
-            if not raw_bytes:
-                continue
             scanned_bytes += len(raw_bytes)
+            rel_dir = posixpath.dirname(rel)
+
+            # M2: Validate `.json` sources strictly BEFORE empty-file skip OR lossy UTF-8 decoding!
+            is_json_file = rel.lower().endswith(".json")
+            parsed_json: Any = None
+            if is_json_file:
+                if not raw_bytes or len(raw_bytes) > MAX_PRIV_DEP_JSON_BYTES:
+                    return _bind_all_conservatively()
+                try:
+                    strict_json_text = raw_bytes.decode("utf-8")
+                    parsed_json = json.loads(strict_json_text)
+                except Exception:  # noqa: BLE001
+                    return _bind_all_conservatively()
+            elif not raw_bytes:
+                continue
+
             is_canon_wf = bool(
                 rel in _STANDARD_RELEASE_WORKFLOW_PATHS
                 and canon_release_wf_sha is not None
                 and hmac.compare_digest(hashlib.sha256(raw_bytes).hexdigest(), canon_release_wf_sha)
             )
-            text = raw_bytes.decode("utf-8", errors="ignore")
-            rel_dir = posixpath.dirname(rel)
+            text = strict_json_text if is_json_file else raw_bytes.decode("utf-8", errors="ignore")
 
             # 1. Regex pass for root/data-dir refs (O(len(text))).
             for m in _PRIV_EXACT_REF_RE.finditer(text):
@@ -1389,15 +1438,8 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                 _record_dir(m.group(1))
 
             # 2. Format-aware JSON string extraction (decodes \uXXXX Unicode escapes & spaces, H2, M2, M3!).
-            if rel.lower().endswith(".json"):
-                if len(raw_bytes) > MAX_PRIV_DEP_JSON_BYTES:
-                    return _bind_all_conservatively()
-                try:
-                    parsed = json.loads(text)
-                except Exception:  # noqa: BLE001
-                    # M2: ANY malformed privileged-referenced JSON (anywhere in repo!) activates full conservative fallback!
-                    return _bind_all_conservatively()
-                stack: list[Any] = [parsed]
+            if is_json_file:
+                stack: list[Any] = [parsed_json]
                 nodes = 0
                 while stack:
                     nodes += 1
@@ -1442,12 +1484,12 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                 for m in _PRIV_YAML_VAL_RE.finditer(text):
                     _match_candidate_str(m.group(1), rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf)
             for m in _PRIV_NONSPACE_RE.finditer(text):
-                clean = m.group(0).strip("\"'`(),;[]{}")
+                clean = m.group(0).strip("\"'`(),;{}")
                 if clean and ("." in clean or "/" in clean):
                     _match_candidate_str(clean, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf)
     finally:
         os.close(root_fd)
-    return exact_refs, dir_refs
+    return exact_refs, dir_refs, False
 
 
 def _snapshot_sensitive_site_files(
@@ -1455,6 +1497,7 @@ def _snapshot_sensitive_site_files(
     *,
     force_include: frozenset[str] | set[str] = frozenset(),
     force_include_prefixes: frozenset[str] | set[str] = frozenset(),
+    include_all: bool = False,
 ) -> dict[str, str]:
     """Conservative pinned `O_NOFOLLOW` digest + mode snapshot of ALL privileged/executable site files (H4, H5, H6).
 
@@ -1508,7 +1551,7 @@ def _snapshot_sensitive_site_files(
                     os.close(sub_fd)
             elif stat.S_ISREG(st.st_mode):
                 is_exec = bool(st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
-                forced = rel in force_include or any(rel.startswith(p) for p in force_include_prefixes)
+                forced = include_all or rel in force_include or any(rel.startswith(p) for p in force_include_prefixes)
                 if not forced and _is_ordinary_nonexec_site_data(rel, is_exec):
                     continue
                 ffd = os.open(name, file_flags, dir_fd=cur_fd)
@@ -1534,15 +1577,16 @@ def classify_site_diff_plugin_free(
     """Independently classify workflow/signer/executable changes between base and head site roots (H4, H5, H6)."""
     if base_site_root is None or head_site_root is None:
         return None
-    b_exact, b_dirs = _extract_privileged_referenced_site_paths(base_site_root)
-    h_exact, h_dirs = _extract_privileged_referenced_site_paths(head_site_root)
+    b_exact, b_dirs, b_all = _extract_privileged_referenced_site_paths(base_site_root)
+    h_exact, h_dirs, h_all = _extract_privileged_referenced_site_paths(head_site_root)
     forced_exact = b_exact | h_exact
     forced_dirs = b_dirs | h_dirs
+    inc_all = b_all or h_all
     base_map = _snapshot_sensitive_site_files(
-        base_site_root, force_include=forced_exact, force_include_prefixes=forced_dirs
+        base_site_root, force_include=forced_exact, force_include_prefixes=forced_dirs, include_all=inc_all
     )
     head_map = _snapshot_sensitive_site_files(
-        head_site_root, force_include=forced_exact, force_include_prefixes=forced_dirs
+        head_site_root, force_include=forced_exact, force_include_prefixes=forced_dirs, include_all=inc_all
     )
     if base_map == head_map:
         return None
@@ -2331,22 +2375,58 @@ def load_recipe_entrypoints_plugin_free(
     overrides: Mapping[str, str] | None = None,
     allowed_input_names: frozenset[str] | set[str] | None = None,
 ) -> dict[str, str]:
-    """Load optional committed `recipe-entrypoints.json` (`{input_name: relpath}`), merge overrides, and reject unknown inputs (H4, H7, M2)."""
+    """Load optional committed `recipe-entrypoints.json` (`{input_name: relpath}`) via exact-name dir-fd lookup, rejecting case-only aliases, merge overrides, and reject unknown inputs (H4, H7, M2, M4)."""
     out: dict[str, str] = {}
     if site_root is not None:
-        ep_path = site_root / "recipe-entrypoints.json"
-        if ep_path.exists() or ep_path.is_symlink():
-            try:
-                raw = _TUF.read_regular_file_nofollow(ep_path, max_bytes=256 * 1024, label="recipe-entrypoints.json")
-                doc = json.loads(raw.decode("utf-8"))
-            except Exception as exc:  # noqa: BLE001
-                raise ReleasePipelineError(f"REFUSED: invalid recipe-entrypoints.json: {exc}") from exc
-            if not isinstance(doc, dict):
-                raise ReleasePipelineError("REFUSED: recipe-entrypoints.json must be a JSON object mapping input -> relpath")
-            for k, v in sorted(doc.items()):
-                if not isinstance(k, str) or not k:
-                    raise ReleasePipelineError(f"REFUSED: invalid recipe-entrypoints.json key {k!r}")
-                out[k] = _validate_entry_relpath_strict(v, label="recipe-entrypoints.json")
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            root_fd = os.open(os.fspath(site_root), dir_flags)
+        except OSError as exc:
+            raise ReleasePipelineError(f"REFUSED: cannot open site_root {site_root} for recipe-entrypoints.json: {exc}") from exc
+        try:
+            names = os.listdir(root_fd)
+            ep_name = "recipe-entrypoints.json"
+            if ep_name in names:
+                try:
+                    ffd = os.open(ep_name, file_flags, dir_fd=root_fd)
+                    try:
+                        st = os.fstat(ffd)
+                        if not stat.S_ISREG(st.st_mode) or st.st_size > 256 * 1024:
+                            raise ReleasePipelineError("REFUSED: recipe-entrypoints.json must be a regular file <= 256 KiB")
+                        chunks: list[bytes] = []
+                        total = 0
+                        while True:
+                            c = os.read(ffd, 65536)
+                            if not c:
+                                break
+                            total += len(c)
+                            if total > 256 * 1024:
+                                raise ReleasePipelineError("REFUSED: recipe-entrypoints.json exceeded 256 KiB limit")
+                            chunks.append(c)
+                        raw = b"".join(chunks)
+                    finally:
+                        os.close(ffd)
+                    doc = json.loads(raw.decode("utf-8"))
+                except ReleasePipelineError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    raise ReleasePipelineError(f"REFUSED: invalid recipe-entrypoints.json: {exc}") from exc
+                if not isinstance(doc, dict):
+                    raise ReleasePipelineError("REFUSED: recipe-entrypoints.json must be a JSON object mapping input -> relpath")
+                for k, v in sorted(doc.items()):
+                    if not isinstance(k, str) or not k:
+                        raise ReleasePipelineError(f"REFUSED: invalid recipe-entrypoints.json key {k!r}")
+                    out[k] = _validate_entry_relpath_strict(v, label="recipe-entrypoints.json")
+            else:
+                case_alias = next((n for n in sorted(names) if n.lower() == ep_name), None)
+                if case_alias is not None:
+                    raise ReleasePipelineError(
+                        f"REFUSED: recipe-entrypoints file under {site_root} has wrong casing: "
+                        f"found {case_alias!r}, expected exact {ep_name!r} (M4)"
+                    )
+        finally:
+            os.close(root_fd)
     if overrides:
         for k, v in sorted(overrides.items()):
             out[k] = _validate_entry_relpath_strict(v, label="--recipe-entrypoint")

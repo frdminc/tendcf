@@ -2177,8 +2177,8 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
                 now=now,
             )
 
-    # R12 M4: Sibling `site.lock` and `recipe-entrypoints.json` are read from ONE single `open_trusted_dir_fd`
-    # call on the candidate directory (zero second pathname open that could mix checkout generations)!
+    # R12 M4 + R13 M3: Sibling `site.lock` and `recipe-entrypoints.json` (BOTH implicit AND explicitly named!)
+    # are read from ONE single `open_trusted_dir_fd` call on the candidate directory!
     orig_open_dir = tendcf_cli.open_trusted_dir_fd
     cand_dir_opens = {"n": 0}
 
@@ -2188,16 +2188,38 @@ def test_r10_h1_h2_h3_m3_strict_eval_recipe_verify_and_v2_null_schema(
         return orig_open_dir(path, **kw)
 
     monkeypatch.setattr(tendcf_cli, "open_trusted_dir_fd", _counting_open_dir)
+    for ep_args in ([], ["--recipe-entrypoints", str(cand_dir / "recipe-entrypoints.json")]):
+        cand_dir_opens["n"] = 0
+        capsys.readouterr()
+        rc_m4 = cli_main(
+            [
+                "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
+                "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+                "--site-lock", str(lock_p), *ep_args,
+                "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
+            ]
+        )
+        assert rc_m4 == 0, capsys.readouterr().err
+        assert cand_dir_opens["n"] == 1
+
+    # R13 M4: Case-only alias `Recipe-Entrypoints.json` beside `site.lock` is explicitly refused (never silently skipped)!
+    case_cand_dir = tmp_path / "case-cand-site"
+    case_cand_dir.mkdir()
+    shutil.copy2(lock_p, case_cand_dir / "site.lock")
+    (case_cand_dir / "Recipe-Entrypoints.json").write_bytes(rfc8785.dumps({"acme": "custom.nix"}))
     capsys.readouterr()
-    rc_m4 = cli_main(
-        [
-            "eval-nix", str(acme_work / "custom.nix"), "--recipe-dir", str(acme_work),
-            "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
-            "--site-lock", str(lock_p), "--ai-attestation", str(v2_custom_p), "--expected-run-id", "gha-bp-r10-1",
-        ]
+    assert (
+        cli_main(
+            [
+                "eval-nix", str(acme_work / "recipe.nix"), "--recipe-dir", str(acme_work),
+                "--strict-release", "--verdicts", str(verdicts_p), "--base-trust-root", str(base_tr_p),
+                "--site-lock", str(case_cand_dir / "site.lock"),
+                "--ai-attestation", str(v2_null_p), "--expected-run-id", "gha-bp-r10-1",
+            ]
+        )
+        == 1
     )
-    assert rc_m4 == 0, capsys.readouterr().err
-    assert cand_dir_opens["n"] == 1
+    assert "wrong casing" in capsys.readouterr().err
 
     # R10 M3: Explicitly empty `--input-name ""` or `"tendcf"` is immediately refused (NEVER falls back to unnamed)!
     for bad_inp in ("", "tendcf"):

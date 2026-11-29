@@ -1205,9 +1205,46 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                         raise ImportVerdictError(f"unsafe entrypoint path in recipe-entrypoints.json: {ev!r}")
                     ep_map[ek] = ev
 
-            # M4: Open candidate directory ONCE and read BOTH `site.lock` AND sibling `recipe-entrypoints.json`
-            # through that exact same `dir_fd` so an atomic checkout switch cannot mix generations!
+            # M3 + M4: Open candidate directory ONCE and read BOTH `site.lock` AND any sibling
+            # `recipe-entrypoints.json` (implicit OR explicitly named in the same directory!) through
+            # that exact same `dir_fd`, enforcing exact filename casing (refusing case-only aliases)!
+            def _load_ep_from_dir_fd(
+                dir_fd: int,
+                dir_resolved: Path,
+                names: set[str],
+                leaf_name: str,
+                *,
+                required: bool,
+            ) -> None:
+                if leaf_name in names:
+                    ep_bytes = read_regular_file_from_dir_fd(
+                        dir_fd,
+                        leaf_name,
+                        display_path=dir_resolved / leaf_name,
+                        label="recipe-entrypoints.json",
+                        max_bytes=256 * 1024,
+                    )
+                    _parse_ep_bytes(ep_bytes)
+                    return
+                case_alias = next((n for n in sorted(names) if n.lower() == leaf_name.lower()), None)
+                if case_alias is not None:
+                    raise ImportVerdictError(
+                        f"recipe-entrypoints file under {dir_resolved} has wrong casing: "
+                        f"found {case_alias!r}, expected exact {leaf_name!r} (M4)"
+                    )
+                if required:
+                    raise ImportVerdictError(f"recipe-entrypoints.json not found at {dir_resolved / leaf_name}")
+
+            ep_loaded_via_cand_fd = False
             if lock_file is not None:
+                ep_is_sibling = (
+                    ep_file_arg is None
+                    or (
+                        ep_file is not None
+                        and os.path.abspath(os.fspath(ep_file.parent))
+                        == os.path.abspath(os.fspath(lock_file.parent))
+                    )
+                )
                 cand_dir_fd, cand_dir_resolved = open_trusted_dir_fd(
                     lock_file.parent, label="candidate site directory"
                 )
@@ -1236,19 +1273,20 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                     ):
                         raise ImportVerdictError(f"site.lock not found at {lock_file}")
 
-                    if ep_file_arg is None and "recipe-entrypoints.json" in cand_names:
-                        ep_bytes = read_regular_file_from_dir_fd(
+                    if ep_is_sibling:
+                        ep_leaf = ep_file.name if (ep_file_arg is not None and ep_file is not None) else "recipe-entrypoints.json"
+                        _load_ep_from_dir_fd(
                             cand_dir_fd,
-                            "recipe-entrypoints.json",
-                            display_path=cand_dir_resolved / "recipe-entrypoints.json",
-                            label="recipe-entrypoints.json",
-                            max_bytes=256 * 1024,
+                            cand_dir_resolved,
+                            cand_names,
+                            ep_leaf,
+                            required=(ep_file_arg is not None),
                         )
-                        _parse_ep_bytes(ep_bytes)
+                        ep_loaded_via_cand_fd = True
                 finally:
                     os.close(cand_dir_fd)
 
-            if ep_file_arg is not None:
+            if ep_file_arg is not None and not ep_loaded_via_cand_fd:
                 assert ep_file is not None
                 ep_parent_fd, ep_parent_resolved = open_trusted_dir_fd(
                     ep_file.parent, label="recipe-entrypoints.json parent"
@@ -1259,16 +1297,13 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                             ep_parent_fd, label="recipe-entrypoints.json parent", display_dir=ep_parent_resolved
                         )
                     )
-                    if ep_file.name not in ep_names:
-                        raise ImportVerdictError(f"recipe-entrypoints.json not found at {ep_file}")
-                    ep_bytes = read_regular_file_from_dir_fd(
+                    _load_ep_from_dir_fd(
                         ep_parent_fd,
+                        ep_parent_resolved,
+                        ep_names,
                         ep_file.name,
-                        display_path=ep_parent_resolved / ep_file.name,
-                        label="recipe-entrypoints.json",
-                        max_bytes=256 * 1024,
+                        required=True,
                     )
-                    _parse_ep_bytes(ep_bytes)
                 finally:
                     os.close(ep_parent_fd)
 

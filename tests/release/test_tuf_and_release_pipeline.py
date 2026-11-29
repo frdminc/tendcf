@@ -3372,6 +3372,46 @@ class ReleasePipelineTests(unittest.TestCase):
                 finally:
                     unr_file.chmod(0o644)
 
+            # R13 H1: Bracket glob (`device-trust/host-[0-9].json`) in privileged helper binds selected files!
+            bg_a, bg_b = d / "r13-h1-a", d / "r13-h1-b"
+            for root in (bg_a, bg_b):
+                (root / "scripts").mkdir(parents=True)
+                (root / "device-trust").mkdir()
+                (root / "scripts" / "load.py").write_text(
+                    'import glob; files = glob.glob("device-trust/host-[0-9].json")\n', encoding="utf-8"
+                )
+                (root / "device-trust" / "host-1.json").write_text('{"v": 1}\n', encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(bg_a, bg_b))
+            (bg_b / "device-trust" / "host-1.json").write_text('{"v": 2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(bg_a, bg_b))
+
+            # R13 M1: Enumeration overflow refuses loudly rather than omitting later root-level files!
+            with mock.patch.object(_RP, "MAX_PRIV_DEP_MAX_ENUM_FILES", 2):
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "exceeds maximum 2 entries"):
+                    _RP.classify_site_diff_plugin_free(sa, sb)
+
+            # R13 M2: Empty 0-byte JSON AND invalid-UTF-8 JSON (that would parse under errors='ignore')
+            # BOTH activate full conservative binding!
+            for label_m2, raw_payload in (
+                ("empty", b""),
+                ("bad-utf8", b'{"a": "\xff1"}\n'),
+            ):
+                ea, eb = d / f"r13-m2-{label_m2}-a", d / f"r13-m2-{label_m2}-b"
+                for root in (ea, eb):
+                    (root / "ci").mkdir(parents=True)
+                    (root / "device-trust").mkdir()
+                    (root / "ci" / "cfg.json").write_bytes(raw_payload)
+                    (root / "device-trust" / "unused.json").write_text('{"u": 1}\n', encoding="utf-8")
+                (eb / "device-trust" / "unused.json").write_text('{"u": 2}\n', encoding="utf-8")
+                self.assertIsNotNone(_RP.classify_site_diff_plugin_free(ea, eb))
+
+            # R13 M4: Release `load_recipe_entrypoints_plugin_free` refuses case-only alias (`Recipe-Entrypoints.json`)!
+            case_dir = d / "r13-m4-case"
+            case_dir.mkdir()
+            (case_dir / "Recipe-Entrypoints.json").write_text('{"acme": "custom.nix"}\n', encoding="utf-8")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "wrong casing"):
+                _RP.load_recipe_entrypoints_plugin_free(case_dir)
+
             # R11 H1: Template-only tendcf update touching `deploy/ci/site-private-release.yml` sets `tools_changed=True`!
             t_repo = d / "tendcf-tpl-h1"
             t_commits = _create_test_tendcf_repo(t_repo)
