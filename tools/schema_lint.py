@@ -89,7 +89,7 @@ BYTE_CLASS_DIR = EXAMPLE_DIR / "broken-bytes"
 PROJECTION_DIR = EXAMPLE_DIR / "broken-projection"
 GOLDEN = EXAMPLE_DIR / "host_specific.json"
 PROJECTOR = Path(__file__).resolve().with_name("projector.py")
-EXPECTED_BROKEN = 272
+EXPECTED_BROKEN = 284
 EXPECTED_BYTE_CLASS = 6
 EXPECTED_PROJECTION = 38
 
@@ -108,6 +108,12 @@ EXAMPLES: dict[str, tuple[str, bool]] = {
     "branch-protection-attestation.json": ("branch-protection-attestation.schema.json", False),
     "first-release-bootstrap.json": ("first-release-bootstrap.schema.json", False),
     "ai-review-attestation.json": ("ai-review-attestation.schema.json", False),
+    "job-a-manifest.json": ("job-a-manifest.schema.json", False),
+    "job-b-prime-approval.json": ("job-b-prime-approval.schema.json", False),
+    "tuf-root.json": ("tuf-root.schema.json", False),
+    "tuf-targets.json": ("tuf-targets.schema.json", False),
+    "tuf-snapshot.json": ("tuf-snapshot.schema.json", False),
+    "tuf-timestamp.json": ("tuf-timestamp.schema.json", False),
     "report-rows.yml": ("report-row.schema.json", True),
     "audit-envelopes.yml": ("audit-envelope.schema.json", True),
     "goal-file.json": ("goal-file.schema.json", False),
@@ -165,6 +171,12 @@ SITE_WIDE_JSON_EXAMPLES = frozenset(
         "branch-protection-attestation.json",
         "first-release-bootstrap.json",
         "ai-review-attestation.json",
+        "job-a-manifest.json",
+        "job-b-prime-approval.json",
+        "tuf-root.json",
+        "tuf-targets.json",
+        "tuf-snapshot.json",
+        "tuf-timestamp.json",
     }
 )
 
@@ -2139,6 +2151,155 @@ def check_cross_file(loaded: dict[str, Any]) -> None:
                             rule=RULE_CROSS_FILE,
                         )
 
+    # --- job-a-manifest.json -----------------------------------------------
+    jam_doc = loaded.get("job-a-manifest.json")
+    if isinstance(jam_doc, dict):
+        jam_repo = jam_doc.get("site_repo")
+        if isinstance(jam_repo, str):
+            url_err = _site_lock_url_error(jam_repo)
+            if url_err is not None:
+                fail(f"job-a-manifest: invalid site_repo {jam_repo!r}: {url_err}", rule=RULE_CROSS_FILE)
+        arts = jam_doc.get("artifacts")
+        if isinstance(arts, dict):
+            if "targets/policy-tree.tar" not in arts:
+                fail("job-a-manifest: missing required artifact 'targets/policy-tree.tar'", rule=RULE_CROSS_FILE)
+            if not any(k.endswith(".goal.json") for k in arts):
+                fail("job-a-manifest: must include at least one '*.goal.json' artifact", rule=RULE_CROSS_FILE)
+
+    # --- job-b-prime-approval.json -----------------------------------------
+    jbp_doc = loaded.get("job-b-prime-approval.json")
+    if isinstance(jbp_doc, dict):
+        jbp_repo = jbp_doc.get("site_repo")
+        if isinstance(jbp_repo, str):
+            url_err = _site_lock_url_error(jbp_repo)
+            if url_err is not None:
+                fail(f"job-b-prime-approval: invalid site_repo {jbp_repo!r}: {url_err}", rule=RULE_CROSS_FILE)
+        jbp_issued = jbp_doc.get("issued_at")
+        jbp_expires = jbp_doc.get("expires_at")
+        if isinstance(jbp_issued, str) and isinstance(jbp_expires, str) and jbp_expires <= jbp_issued:
+            fail(
+                f"job-b-prime-approval: expires_at {jbp_expires!r} must be strictly after issued_at {jbp_issued!r}",
+                rule=RULE_CROSS_FILE,
+            )
+
+    def _check_unique_tuf_sig_keyids(doc: dict[str, Any], label: str) -> None:
+        sigs = doc.get("signatures")
+        if isinstance(sigs, list):
+            seen: set[str] = set()
+            for entry in sigs:
+                if isinstance(entry, dict) and isinstance(entry.get("keyid"), str):
+                    kid = entry["keyid"]
+                    if kid in seen:
+                        fail(f"{label}: duplicate signature keyid {kid!r}", rule=RULE_CROSS_FILE)
+                    seen.add(kid)
+
+    # --- tuf-root.json -----------------------------------------------------
+    tuf_root_doc = loaded.get("tuf-root.json")
+    if isinstance(tuf_root_doc, dict):
+        _check_unique_tuf_sig_keyids(tuf_root_doc, "tuf-root")
+        signed = tuf_root_doc.get("signed")
+        if isinstance(signed, dict):
+            keys_map = signed.get("keys")
+            roles_map = signed.get("roles")
+            if isinstance(keys_map, dict):
+                for kid, kobj in sorted(keys_map.items()):
+                    if isinstance(kobj, dict) and isinstance(kobj.get("keyval"), dict):
+                        pub = kobj["keyval"].get("public")
+                        if isinstance(pub, str) and kid != f"ed25519:{pub}":
+                            fail(
+                                f"tuf-root: keyid {kid!r} must equal 'ed25519:' + keyval.public",
+                                rule=RULE_CROSS_FILE,
+                            )
+            if isinstance(roles_map, dict) and isinstance(keys_map, dict):
+                for rname, rspec in sorted(roles_map.items()):
+                    if not isinstance(rspec, dict):
+                        continue
+                    rkids = rspec.get("keyids")
+                    rthresh = rspec.get("threshold")
+                    if isinstance(rkids, list):
+                        for rk in rkids:
+                            if isinstance(rk, str) and rk not in keys_map:
+                                fail(
+                                    f"tuf-root: role {rname!r} references undeclared keyid {rk!r}",
+                                    rule=RULE_CROSS_FILE,
+                                )
+                        if isinstance(rthresh, int) and not isinstance(rthresh, bool) and rthresh > len(rkids):
+                            fail(
+                                f"tuf-root: role {rname!r} threshold {rthresh} exceeds len(keyids) {len(rkids)}",
+                                rule=RULE_CROSS_FILE,
+                            )
+                root_spec = roles_map.get("root")
+                root_kids = set(root_spec.get("keyids", ())) if isinstance(root_spec, dict) else set()
+                for online_role in ("targets", "snapshot", "timestamp"):
+                    ospec = roles_map.get(online_role)
+                    if isinstance(ospec, dict):
+                        overlap = sorted(root_kids.intersection(ospec.get("keyids", ())))
+                        if overlap:
+                            fail(
+                                f"tuf-root: root keys must be disjoint from {online_role!r} (overlap: {overlap!r})",
+                                rule=RULE_CROSS_FILE,
+                            )
+
+    # --- tuf-targets.json --------------------------------------------------
+    tuf_tgt_doc = loaded.get("tuf-targets.json")
+    if isinstance(tuf_tgt_doc, dict):
+        _check_unique_tuf_sig_keyids(tuf_tgt_doc, "tuf-targets")
+        signed = tuf_tgt_doc.get("signed")
+        if isinstance(signed, dict):
+            tmap = signed.get("targets")
+            if isinstance(tmap, dict):
+                if "targets/policy-tree.tar" not in tmap:
+                    fail("tuf-targets: missing required target 'targets/policy-tree.tar'", rule=RULE_CROSS_FILE)
+                if not any(k.endswith(".goal.json") for k in tmap):
+                    fail("tuf-targets: must include at least one '*.goal.json' target", rule=RULE_CROSS_FILE)
+            custom = signed.get("custom")
+            if isinstance(custom, dict):
+                if custom.get("release_number") != signed.get("version"):
+                    fail(
+                        f"tuf-targets: custom.release_number ({custom.get('release_number')!r}) "
+                        f"must equal signed.version ({signed.get('version')!r})",
+                        rule=RULE_CROSS_FILE,
+                    )
+                srepo = custom.get("site_repo")
+                if isinstance(srepo, str):
+                    url_err = _site_lock_url_error(srepo)
+                    if url_err is not None:
+                        fail(f"tuf-targets: invalid custom.site_repo {srepo!r}: {url_err}", rule=RULE_CROSS_FILE)
+                backend = custom.get("signer_backend")
+                spath = custom.get("signer_path")
+                bg = custom.get("break_glass")
+                allowed_paths = {
+                    "ci-env-secret": {"job-b-ci", "break-glass"},
+                    "hardware-token": {"token-verify-job-b-prime", "token-local-rerun", "break-glass"},
+                    "unix-user": {"unix-user-local", "break-glass"},
+                }
+                if isinstance(backend, str) and isinstance(spath, str) and backend in allowed_paths:
+                    if spath not in allowed_paths[backend]:
+                        fail(
+                            f"tuf-targets: signer_path {spath!r} incompatible with signer_backend {backend!r}",
+                            rule=RULE_CROSS_FILE,
+                        )
+                if isinstance(bg, bool) and isinstance(spath, str) and bg != (spath == "break-glass"):
+                    fail(
+                        f"tuf-targets: break_glass ({bg}) must match signer_path == 'break-glass' ({spath!r})",
+                        rule=RULE_CROSS_FILE,
+                    )
+                if bg is True:
+                    if custom.get("ceremony_marker_id") is None:
+                        fail("tuf-targets: break_glass release requires non-null ceremony_marker_id", rule=RULE_CROSS_FILE)
+                elif bg is False:
+                    if custom.get("job_a_run_id") is None or custom.get("job_b_prime_run_id") is None:
+                        fail(
+                            "tuf-targets: non-break-glass release requires non-null job_a_run_id and job_b_prime_run_id",
+                            rule=RULE_CROSS_FILE,
+                        )
+
+    # --- tuf-snapshot.json & tuf-timestamp.json ----------------------------
+    for tname in ("tuf-snapshot.json", "tuf-timestamp.json"):
+        tdoc = loaded.get(tname)
+        if isinstance(tdoc, dict):
+            _check_unique_tuf_sig_keyids(tdoc, tname[:-5])
+
 
 _SITE_LOCK_URL_RE = re.compile(
     r"^https://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
@@ -3389,12 +3550,56 @@ def check_trust_inexpressible(
         )
 
 
+def check_single_goal_file(
+    path: Path, schemas: dict[str, dict], registry: Registry
+) -> None:
+    """Validate an external candidate goal file (Gate 3/4): canonical JCS + schema + cross-entry + projector."""
+    label = str(path)
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        fail(f"{label}: cannot read goal file: {exc}", rule=RULE_CANONICAL)
+        return
+    check_canonical_bytes(raw, label)
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"{label}: cannot parse JSON: {exc}", rule=RULE_CANONICAL)
+        return
+    validator = Draft202012Validator(
+        schemas["goal-file.schema.json"],
+        registry=registry,
+        format_checker=FormatChecker(),
+    )
+    for err in sorted(validator.iter_errors(doc), key=lambda e: list(e.path)):
+        where = "/".join(str(p) for p in err.path) or "<root>"
+        fail(f"{label}: {where}: {err.message}", rule=RULE_SCHEMA)
+    if findings:
+        return
+    check_goal_file_cross_file({"goal-file.json": doc}, "goal-file.json")
+    if findings:
+        return
+    projector = load_projector()
+    if projector is not None:
+        try:
+            projector.project(doc)
+        except Exception as exc:  # noqa: BLE001
+            fail(f"{label}: projector failed: {exc}", rule=RULE_PROJECTOR)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--schemas-only",
         action="store_true",
         help="check schema validity only; skip fixtures and cross-file rules",
+    )
+    parser.add_argument(
+        "--check-goal-file",
+        dest="check_goal_files",
+        action="append",
+        default=[],
+        help="validate one or more candidate goal files (canonical JCS, goal-file schema, cross-entry, projector)",
     )
     args = parser.parse_args()
 
@@ -3405,6 +3610,14 @@ def main() -> int:
     check_schemas_valid(schemas)
     check_goal_file_forbidden_refs(schemas)
     check_schema_dollar_newline_guards(schemas)
+    if args.check_goal_files:
+        for gf in args.check_goal_files:
+            check_single_goal_file(Path(gf), schemas, registry)
+        if findings:
+            print(f"schema-lint: {len(findings)} finding(s)")
+            return 1
+        print(f"schema-lint: OK ({len(args.check_goal_files)} goal file(s) validated)")
+        return 0
     caught = byte_caught = projection_caught = 0
     if not args.schemas_only:
         check_pairing(schemas)

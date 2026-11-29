@@ -130,6 +130,22 @@
           "pattern": "^sha256:[0-9a-f]{64}$",
           "not": { "pattern": "\\n" }
         },
+        "privileged_preview_sha256": {
+          "description": "SHA-256 digest of the canonical Job B' preview admitted when privileged-region hunks or policy-tree changes are present.",
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "not": { "pattern": "\\n" }
+        },
+        "tools_bump_tendcf_rev": {
+          "description": "Exact tendcf commit hash admitted for a pin-only bump crossing tools/, schema/, or projector changes.",
+          "$ref": "#/$defs/git_hash"
+        },
+        "workflow_or_signer_change_sha256": {
+          "description": "SHA-256 digest of workflow or signer-configuration changes admitted by this marker.",
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "not": { "pattern": "\\n" }
+        },
         "break_glass": {
           "description": "Explicit break-glass admission for a release without a merged pull request (operator ruling 19).",
           "type": "object",

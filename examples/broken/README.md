@@ -646,6 +646,23 @@ Step 6d (`docs/architecture/change-process.md` §6 gate 1/5, §10; `docs/archite
 | 304 | `304-ai-review-attestation-unavailable-status` | `ai-review-attestation.json` with `ai_status: "unavailable"` | schema (`enum`) |
 | 305 | `305-ai-review-attestation-guile-frontend` | `ai-review-attestation.json` declaring `frontend: "guile"` | schema (`const`) |
 
+### Step 6e — Two-job release pipeline & TUF-subset metadata
+
+| # | Case | Broken input | Caught by |
+| --- | --- | --- | --- |
+| 306 | `306-job-a-manifest-missing-policy-tar` | `job-a-manifest.json` omitting `targets/policy-tree.tar` | cross-file |
+| 307 | `307-job-a-manifest-traversal-target-path` | `job-a-manifest.json` with `../` traversal target path | schema (`propertyNames`) |
+| 308 | `308-job-b-prime-approval-expired-before-issued` | `job-b-prime-approval.json` with `expires_at <= issued_at` | cross-file |
+| 309 | `309-job-b-prime-approval-bad-kind` | `job-b-prime-approval.json` with wrong `attestation_kind` | schema (`const`) |
+| 310 | `310-tuf-root-key-role-overlap` | `tuf-root.json` reusing an offline `root` key in `targets` | cross-file |
+| 311 | `311-tuf-root-threshold-exceeds-keyids` | `tuf-root.json` with `targets.threshold > len(keyids)` | cross-file |
+| 312 | `312-tuf-root-keyid-pubkey-mismatch` | `tuf-root.json` where `keyid != "ed25519:" + keyval.public` | cross-file |
+| 313 | `313-tuf-root-duplicate-sig-keyid` | `tuf-root.json` repeating the same `keyid` in `signatures` | cross-file |
+| 314 | `314-tuf-targets-version-mismatch` | `tuf-targets.json` with `custom.release_number != signed.version` | cross-file |
+| 315 | `315-tuf-targets-break-glass-no-marker` | `tuf-targets.json` declaring `break_glass: true` with `ceremony_marker_id: null` | cross-file |
+| 316 | `316-tuf-targets-backend-path-mismatch` | `tuf-targets.json` pairing `hardware-token` with `job-b-ci` | cross-file |
+| 317 | `317-tuf-timestamp-duplicate-sig-keyid` | `tuf-timestamp.json` repeating the same `keyid` in `signatures` | cross-file |
+
 ## Every class has a fixture
 
 `check_class_coverage()` asks the declarations' question from the other

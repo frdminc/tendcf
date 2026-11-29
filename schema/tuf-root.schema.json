@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/frdminc/tendcf/schema/tuf-root.schema.json",
+  "title": "TUF-subset root metadata (tuf-root.json)",
+  "description": "Canonical RFC 8785 JSON TUF root role metadata for tendcf signed releases (docs/paper/tendcf-architecture-guide.md §9.11, docs/architecture/change-process.md §3). Offline root supports k-of-n threshold signing (e.g. 2-of-3) and in-band root rotation requiring thresholds of both old and new root keys; root keys must be disjoint from online role keys.",
+  "type": "object",
+  "required": ["signed", "signatures"],
+  "additionalProperties": false,
+  "properties": {
+    "signed": {
+      "type": "object",
+      "required": [
+        "_type",
+        "spec_version",
+        "version",
+        "expires",
+        "consistent_snapshot",
+        "keys",
+        "roles"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "_type": {
+          "type": "string",
+          "const": "root"
+        },
+        "spec_version": {
+          "type": "string",
+          "const": "1.0.31"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "expires": {
+          "$ref": "ceremony-marker.schema.json#/$defs/utc_timestamp"
+        },
+        "consistent_snapshot": {
+          "type": "boolean",
+          "const": true
+        },
+        "keys": {
+          "type": "object",
+          "minProperties": 2,
+          "maxProperties": 64,
+          "propertyNames": {
+            "$ref": "site-trust-root.schema.json#/$defs/ed25519_key_id"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/ed25519_key_obj"
+          }
+        },
+        "roles": {
+          "type": "object",
+          "required": ["root", "targets", "snapshot", "timestamp"],
+          "additionalProperties": false,
+          "properties": {
+            "root": { "$ref": "#/$defs/role_spec" },
+            "targets": { "$ref": "#/$defs/role_spec" },
+            "snapshot": { "$ref": "#/$defs/role_spec" },
+            "timestamp": { "$ref": "#/$defs/role_spec" },
+            "emergency": { "$ref": "#/$defs/role_spec" }
+          }
+        }
+      }
+    },
+    "signatures": {
+      "$ref": "#/$defs/signature_list"
+    }
+  },
+  "$defs": {
+    "ed25519_key_obj": {
+      "type": "object",
+      "required": ["keytype", "scheme", "keyval"],
+      "additionalProperties": false,
+      "properties": {
+        "keytype": {
+          "type": "string",
+          "const": "ed25519"
+        },
+        "scheme": {
+          "type": "string",
+          "const": "ed25519"
+        },
+        "keyval": {
+          "type": "object",
+          "required": ["public"],
+          "additionalProperties": false,
+          "properties": {
+            "public": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "not": { "pattern": "\\n" }
+            }
+          }
+        }
+      }
+    },
+    "role_spec": {
+      "type": "object",
+      "required": ["keyids", "threshold"],
+      "additionalProperties": false,
+      "properties": {
+        "keyids": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "site-trust-root.schema.json#/$defs/ed25519_key_id"
+          }
+        },
+        "threshold": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        }
+      }
+    },
+    "signature_entry": {
+      "type": "object",
+      "required": ["keyid", "sig"],
+      "additionalProperties": false,
+      "properties": {
+        "keyid": {
+          "$ref": "site-trust-root.schema.json#/$defs/ed25519_key_id"
+        },
+        "sig": {
+          "$ref": "ceremony-marker.schema.json#/$defs/ed25519_sig"
+        }
+      }
+    },
+    "signature_list": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/signature_entry"
+      }
+    }
+  }
+}

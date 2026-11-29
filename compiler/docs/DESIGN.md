@@ -199,9 +199,29 @@ establish the local workspace resolver (`tendcf/workspace.py`) and
   Gate 5 `--ceremony-marker` verification (`schema/ceremony-marker.schema.json`),
   Job B′ `--strict-release` live AI review (`--ai-attestation` signed under
   `attestation_keys` or strict HTTPS-only `--ai-endpoint` operating on verified
-  in-memory snapshot bytes), and unconditional Guix/Guile refusal. Full two-job
-  CI workflow wiring and TUF `targets`/`snapshot`/`timestamp` release signing
-  remain release-pipeline work.
+  in-memory snapshot bytes), and unconditional Guix/Guile refusal.
+- **Step 6e two-job CI release pipeline & TUF-subset signing (`tendcf/release_job_a.py`, `tools/tuf_release.py`, `tools/release_pipeline.py`, `deploy/ci/site-private-release.yml`):**
+  Throwaway, zero-secret Job A (`tendcf release compile-fleet`) compiles every
+  host in strict release mode (refusing `$TENDCF_DIR` and overrides), packages
+  `policy/` into a deterministic POSIX ustar tarball (`targets/policy-tree.tar`,
+  refusing symlinks), and emits canonical unsigned `job-a-manifest.json`
+  (`schema/job-a-manifest.schema.json`). Plugin-free Job B′ and Job B live
+  strictly under `tools/` (zero `compiler/`/`plugins/`/`tendcf` imports,
+  `python3 -I -S` compatible, enforced by `tools/device_boundary_lint.py`):
+  `tools/release_pipeline.py preflight` enforces Gate 1 trust-root anchoring and
+  Job A hold rules; `job-b-prime` re-hashes Job A's targets, validates Gates 3–5
+  (including `tools/schema_lint.py --check-goal-file`, projector + cross-host
+  isolation, authoritative per-host diffs, ceilings, migrations, tools-bump
+  byte-identity, and Gate 5 ceremony markers), derives `plugin_set` directly
+  from `plugins.toml`, and signs `job-b-prime-approval.json`
+  (`schema/job-b-prime-approval.schema.json`); `job-b` verifies
+  `merged_tree == approved head_tree` and the full approval binding, re-runs
+  Gates 3–5 independently (or verifies explicit break-glass ceremony markers),
+  and signs TUF `targets.json`, `snapshot.json`, and `timestamp.json`
+  (`schema/tuf-{root,targets,snapshot,timestamp}.schema.json`) via constant-time
+  OpenSSL Ed25519 signing or pluggable external token signers (`tools/tuf_release.py`),
+  with pure-stdlib client verification, in-band N→N+1 root rotation, and durable
+  high-water-mark anti-rollback protection.
 - **XDG runtime state:** `state_dir()` (`$XDG_STATE_HOME/tendcf` or
   `~/.local/state/tendcf`) and `cache_dir()` (`$XDG_CACHE_HOME/tendcf` or
   `~/.cache/tendcf`) keep mutable state out of git checkouts.

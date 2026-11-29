@@ -161,6 +161,16 @@ uv run tendcf compile \
   policy floors, fail-closed Guix/Guile refusal, cryptographically verified
   Gate 5 recipe overrides (`--ceremony-marker`), and Job B′ live AI review
   (`--ai-attestation` or strict HTTPS `--ai-endpoint`).
+- **Two-job release pipeline & TUF signing (`tendcf release compile-fleet`,
+  `tools/release_pipeline.py`, `tools/tuf_release.py`,
+  `deploy/ci/site-private-release.yml`):** throwaway zero-secret Job A compiles
+  every fleet host and builds deterministic `targets/policy-tree.tar` +
+  `job-a-manifest.json`; plugin-free Job B′ (`python3 -I -S`) runs preflight
+  hold checks and Gates 3–5 (`tools/schema_lint.py --check-goal-file` +
+  projector + authoritative diffs) to emit signed `job-b-prime-approval.json`;
+  protected plugin-free Job B verifies the approval binding, re-runs Gates 3–5,
+  and signs TUF `targets.json`, `snapshot.json`, and `timestamp.json` with
+  pure-stdlib client verification and durable high-water-mark protection.
 - **XDG runtime state:** `workspace.state_dir()` (`$XDG_STATE_HOME/tendcf` or
   `~/.local/state/tendcf`) and `workspace.cache_dir()` (`$XDG_CACHE_HOME/tendcf`
   or `~/.cache/tendcf`) keep mutable state out of git checkouts.
