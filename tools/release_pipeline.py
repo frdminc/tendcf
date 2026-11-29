@@ -1084,14 +1084,14 @@ _KEYRING_DATA_SUFFIXES: tuple[str, ...] = (".asc", ".gpg", ".pgp", ".rev")
 # directory-level references (`device-trust`, `policy`, `plugins/keyring`) in ANY non-exempt
 # privileged file anywhere in `site_root` (not just `.github/**`!).
 _PRIV_EXACT_REF_RE = re.compile(
-    r"(?:^|(?<=[\s\"'`=(:,/]))(?:\./)?("
+    r"(?:^|(?<=[\s\"'`=(:,]))((?:/|\./)?(?:[A-Za-z0-9._${}%+-]+/)*(?:"
     r"(?:policy|device-trust|plugins/keyring)/[A-Za-z0-9._/@+-]+"
     r"|[A-Za-z0-9._-]+-trust\.json"
     r"|fleet\.yml|services\.yml|roles\.yml|launchd-writers\.yml|site\.lock|plugins\.toml|README\.md|\.gitignore"
-    r")(?=$|[\s\"'`)=:,;\]}])"
+    r"))(?=$|[\s\"'`)=:,;\]}])"
 )
 _PRIV_DIR_REF_RE = re.compile(
-    r"(?:^|(?<=[\s\"'`=(:,/]))(?:\./)?(device-trust|policy|plugins/keyring)/?(?=$|[\s\"'`)=:,;\]}*])"
+    r"(?:^|(?<=[\s\"'`=(:,]))((?:/|\./)?(?:[A-Za-z0-9._${}%+-]+/)*(?:device-trust|policy|plugins/keyring))/?(?=$|[\s\"'`)=:,;\]}*])"
 )
 # Untrusted Job A workflow reads ordinary site data by design (never privileged); all other
 # non-exempt files in `site_root` (privileged workflows, actions, signer/helper scripts) bind
@@ -1151,6 +1151,14 @@ _WF_TOP_ON_RE = re.compile(r"^(?:on|'on'|\"on\")\s*:(.*)$")
 _WF_REF_KEY_RE = re.compile(r"^(\s*)(?:branches|branches-ignore|tags|tags-ignore)\s*:(.*)$")
 _WF_CRON_LINE_RE = re.compile(r"^\s*(?:-\s+)?cron\s*:\s*['\"]?[0-9*,\-/ ]+['\"]?\s*(?:#.*)?$")
 _WF_SEQ_ITEM_RE = re.compile(r"^\s*-\s+(.*)$")
+_WF_FLOW_REF_FIELD_RE = re.compile(
+    r"\b(?:branches|branches-ignore|tags|tags-ignore)\s*:\s*"
+    r"(?:\[[^\[\]{}]*\]|'[^'\r\n]*'|\"[^\"\r\n]*\"|[^,\[\]{}\r\n]+)"
+)
+_WF_FLOW_CRON_FIELD_RE = re.compile(r"\bcron\s*:\s*['\"]?[0-9*,\-/ ]+['\"]?")
+_WF_STEP_USES_CHECKOUT_RE = re.compile(r"^\s*(?:-\s+)?uses\s*:\s*['\"]?actions/checkout(?:@|\s|$)", re.IGNORECASE)
+_WF_WITH_KEY_RE = re.compile(r"^(\s*)with\s*:\s*(?:#.*)?$")
+_WF_PATH_KEY_RE = re.compile(r"^(\s*)path\s*:\s*([^\r\n#]+)")
 _CHECKOUT_PREFIX_NAMES: frozenset[str] = frozenset(
     {
         "head",
@@ -1183,14 +1191,58 @@ def _strip_token_punctuation(raw_tok: str) -> str:
     return clean
 
 
-def _strip_workflow_nonfile_trigger_lines(text: str) -> str:
-    """Strip ONLY top-level `on:` Git ref (`branches*`/`tags*`) and `cron:` lines from workflow YAML (R15 H1).
+def _is_arithmetic_star(tokens: Sequence[str], idx: int) -> bool:
+    """Return True iff `tokens[idx]` is a bare `*` flanked by numeric operands (e.g. `384 * 1024`, `64) * 1024`, R16 H1)."""
+    if tokens[idx] != "*" or idx <= 0 or idx >= len(tokens) - 1:
+        return False
+    left = tokens[idx - 1].rstrip(")")
+    right = tokens[idx + 1].lstrip("(")
+    return bool(left and right and left[-1].isdigit() and right[0].isdigit())
 
-    Leaves `paths:`/`paths-ignore:` and all `jobs:`/`steps:`/`run:` sections completely intact so real
-    privileged file globs (e.g. `services*`, `host-[0-9]-trust.json`, `*.yml`) are never suppressed.
+
+def _flow_brace_delta(line: str) -> int:
+    """Compute net `{` minus `}` outside quoted strings on a single YAML line."""
+    delta = 0
+    in_sq = False
+    in_dq = False
+    escaped = False
+    for ch in line:
+        if escaped:
+            escaped = False
+            continue
+        if in_dq:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_dq = False
+            continue
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            continue
+        if ch == "#":
+            break
+        if ch == '"':
+            in_dq = True
+        elif ch == "'":
+            in_sq = True
+        elif ch == "{":
+            delta += 1
+        elif ch == "}":
+            delta -= 1
+    return delta
+
+
+def _strip_workflow_nonfile_trigger_lines(text: str) -> str:
+    """Strip ONLY top-level `on:` Git ref (`branches*`/`tags*`) and `cron:` trigger fields from workflow YAML (R15 H1, R16 M2).
+
+    Handles block mappings (both indented and YAML indentless sequences) AND flow mappings (`on: { ... }`,
+    `push: { ... }`) while leaving `paths:`/`paths-ignore:` and all `jobs:`/`steps:`/`run:` lines intact.
     """
     out: list[str] = []
     in_on_block = False
+    in_on_flow = False
+    on_flow_depth = 0
     in_ref_list = False
     ref_key_indent = 0
     for line in text.splitlines():
@@ -1199,32 +1251,53 @@ def _strip_workflow_nonfile_trigger_lines(text: str) -> str:
         if not stripped or stripped.startswith("#"):
             out.append(line)
             continue
+        if in_on_flow:
+            cleaned = _WF_FLOW_CRON_FIELD_RE.sub("", _WF_FLOW_REF_FIELD_RE.sub("", line))
+            on_flow_depth += _flow_brace_delta(line)
+            if on_flow_depth <= 0:
+                in_on_flow = False
+                on_flow_depth = 0
+            out.append(cleaned)
+            continue
         if indent == 0:
             in_ref_list = False
             m_on = _WF_TOP_ON_RE.match(line)
             if m_on is not None:
                 rest = m_on.group(1).strip()
-                in_on_block = rest == "" or rest.startswith("#")
+                if rest == "" or rest.startswith("#"):
+                    in_on_block = True
+                    out.append(line)
+                    continue
+                if "{" in rest:
+                    in_on_block = False
+                    cleaned = _WF_FLOW_CRON_FIELD_RE.sub("", _WF_FLOW_REF_FIELD_RE.sub("", line))
+                    on_flow_depth = _flow_brace_delta(rest)
+                    in_on_flow = on_flow_depth > 0
+                    out.append(cleaned)
+                    continue
+                in_on_block = False
             else:
                 in_on_block = False
             out.append(line)
             continue
         if in_on_block:
             if in_ref_list:
-                if indent > ref_key_indent:
-                    m_seq = _WF_SEQ_ITEM_RE.match(line)
-                    if m_seq is not None:
-                        item_val = m_seq.group(1).strip()
-                        if (
-                            item_val not in ("|", "|-", "|+", ">", ">-", ">+")
-                            and ": " not in item_val
-                            and not item_val.endswith(":")
-                        ):
-                            out.append("")
-                            continue
+                m_seq = _WF_SEQ_ITEM_RE.match(line)
+                if indent >= ref_key_indent and m_seq is not None:
+                    item_val = m_seq.group(1).strip()
+                    if (
+                        item_val not in ("|", "|-", "|+", ">", ">-", ">+")
+                        and ": " not in item_val
+                        and not item_val.endswith(":")
+                    ):
+                        out.append("")
+                        continue
                 in_ref_list = False
             if _WF_CRON_LINE_RE.match(line):
                 out.append("")
+                continue
+            if "{" in line:
+                out.append(_WF_FLOW_CRON_FIELD_RE.sub("", _WF_FLOW_REF_FIELD_RE.sub("", line)))
                 continue
             m_ref = _WF_REF_KEY_RE.match(line)
             if m_ref is not None:
@@ -1241,8 +1314,63 @@ def _strip_workflow_nonfile_trigger_lines(text: str) -> str:
     return "\n".join(out)
 
 
-def _checkout_stripped_candidates(cand_root: str) -> list[str]:
-    """Return candidate paths obtained by peeling ONLY recognized checkout/env prefixes (R15 M1).
+def _extract_workflow_checkout_paths(text: str) -> set[str]:
+    """Extract custom `actions/checkout` `with: path:` destinations declared in workflow YAML (R16 H2)."""
+    found: set[str] = set()
+    lines = text.splitlines()
+    step_indent: int | None = None
+    step_has_checkout = False
+    step_with_indent: int | None = None
+    step_paths: list[str] = []
+
+    def _flush_step() -> None:
+        if step_has_checkout:
+            for raw_p in step_paths:
+                cleaned = raw_p.strip().strip("\"'")
+                while cleaned.startswith("./"):
+                    cleaned = cleaned[2:]
+                norm = posixpath.normpath(cleaned.strip("/"))
+                if norm and norm not in (".", "..") and not norm.startswith("../"):
+                    found.add(norm)
+
+    for line in lines:
+        stripped = line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        is_seq = stripped.startswith("- ")
+        if step_indent is not None:
+            if indent < step_indent or (indent == step_indent and is_seq):
+                _flush_step()
+                step_indent = None
+                step_has_checkout = False
+                step_with_indent = None
+                step_paths = []
+        if is_seq and step_indent is None:
+            step_indent = indent
+            step_has_checkout = False
+            step_with_indent = None
+            step_paths = []
+        if step_indent is not None:
+            if _WF_STEP_USES_CHECKOUT_RE.match(line):
+                step_has_checkout = True
+            m_with = _WF_WITH_KEY_RE.match(line)
+            if m_with is not None and indent > step_indent:
+                step_with_indent = len(m_with.group(1))
+                continue
+            if step_with_indent is not None:
+                if indent <= step_with_indent:
+                    step_with_indent = None
+                else:
+                    m_path = _WF_PATH_KEY_RE.match(line)
+                    if m_path is not None:
+                        step_paths.append(m_path.group(2))
+    _flush_step()
+    return found
+
+
+def _checkout_stripped_candidates(cand_root: str, *, extra_prefixes: frozenset[str] | set[str] = frozenset()) -> list[str]:
+    """Return candidate paths obtained by peeling ONLY recognized/declared checkout/env prefixes (R15 M1, R16 H2).
 
     Preserves unrelated relative directories such as `reports/*.yml` or `job-a-out/targets/*.goal.json`
     so they never collapse onto root-level site files like `services.yml`.
@@ -1250,20 +1378,35 @@ def _checkout_stripped_candidates(cand_root: str) -> list[str]:
     out: list[str] = [cand_root]
     if "/" not in cand_root:
         return out
-    parts = cand_root.split("/")
-    i = 0
-    while i < len(parts) - 1:
-        comp = parts[i]
-        comp_low = comp.lower()
-        is_env_prefix = any(ch in comp for ch in "${}%")
-        is_github_ws = comp_low == "github" and i + 1 < len(parts) - 1 and parts[i + 1].lower() == "workspace"
-        if comp == "" or is_env_prefix or comp_low in _CHECKOUT_PREFIX_NAMES or is_github_ws:
-            i += 1
-            suffix = "/".join(parts[i:])
-            if suffix and suffix not in out:
-                out.append(suffix)
-        else:
-            break
+
+    def _peel(cur: str) -> None:
+        # 1. Peel declared multi- or single-segment workflow `actions/checkout` `path:` prefixes (R16 H2).
+        for ep in extra_prefixes:
+            ep_slash = f"{ep}/"
+            if cur.startswith(ep_slash):
+                rem = cur[len(ep_slash) :]
+                if rem and rem not in out:
+                    out.append(rem)
+                    _peel(rem)
+        if "/" not in cur:
+            return
+        parts = cur.split("/")
+        i = 0
+        while i < len(parts) - 1:
+            comp = parts[i]
+            comp_low = comp.lower()
+            is_env_prefix = any(ch in comp for ch in "${}%")
+            is_github_ws = comp_low == "github" and i + 1 < len(parts) - 1 and parts[i + 1].lower() == "workspace"
+            if comp == "" or is_env_prefix or comp_low in _CHECKOUT_PREFIX_NAMES or is_github_ws:
+                i += 1
+                suffix = "/".join(parts[i:])
+                if suffix and suffix not in out:
+                    out.append(suffix)
+                    _peel(suffix)
+            else:
+                break
+
+    _peel(cand_root)
     return out
 
 
@@ -1437,6 +1580,8 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                 queued.add(cand)
                 queue.append(cand)
 
+        extra_checkout_prefixes: set[str] = set()
+
         def _record_dir(dname: str) -> None:
             prefix_slash = dname.strip("/") + "/"
             if prefix_slash != "/" and prefix_slash not in dir_refs:
@@ -1446,6 +1591,37 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                         queued.add(fpath)
                         queue.append(fpath)
 
+        def _record_resolved_exact_ref(
+            raw_cand: str, *, rel_dir: str, source_rel: str, is_canon_wf: bool
+        ) -> None:
+            """Resolve a regex-matched path through `_checkout_stripped_candidates` so unrelated dirs like `reports/services.yml` never collapse onto root files (R16 M1)."""
+            trimmed = raw_cand.strip()
+            while trimmed.startswith("./"):
+                trimmed = trimmed[2:]
+            cand_root = posixpath.normpath(trimmed)
+            cand_rel = posixpath.normpath(posixpath.join(rel_dir, trimmed)) if rel_dir else None
+            cands = _checkout_stripped_candidates(cand_root, extra_prefixes=extra_checkout_prefixes)
+            if cand_rel is not None and not cand_rel.startswith("..") and cand_rel not in cands:
+                cands.append(cand_rel)
+            for cand_opt in cands:
+                if cand_opt != source_rel and (
+                    cand_opt in exempt_exact_set or _is_ordinary_nonexec_site_data(cand_opt, False)
+                ):
+                    _record_exact(cand_opt, is_authenticated_canon_release_wf=is_canon_wf)
+
+        def _record_resolved_dir_ref(raw_dir: str, *, rel_dir: str) -> None:
+            trimmed = raw_dir.strip().rstrip("/")
+            while trimmed.startswith("./"):
+                trimmed = trimmed[2:]
+            cand_root = posixpath.normpath(trimmed)
+            cand_rel = posixpath.normpath(posixpath.join(rel_dir, trimmed)) if rel_dir else None
+            cands = _checkout_stripped_candidates(cand_root, extra_prefixes=extra_checkout_prefixes)
+            if cand_rel is not None and not cand_rel.startswith("..") and cand_rel not in cands:
+                cands.append(cand_rel)
+            for cand_opt in cands:
+                if cand_opt in ("device-trust", "policy", "plugins/keyring"):
+                    _record_dir(cand_opt)
+
         def _match_candidate_str(
             cand_raw: str,
             *,
@@ -1454,7 +1630,7 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             is_canon_wf: bool,
             from_structured: bool = False,
         ) -> bool:
-            """Match `cand_raw` against exempt site files/dirs; returns True iff deterministic glob budget exhausted (R14 M2, R15 H1/H2/M1)."""
+            """Match `cand_raw` against exempt site files/dirs; returns True iff deterministic glob budget exhausted (R14 M2, R15/R16 H1/H2/M1)."""
             nonlocal glob_comparisons
             s = cand_raw.strip()
             if not s or len(s) > 1024 or "\x00" in s or "\n" in s or "\r" in s:
@@ -1464,12 +1640,12 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                 trimmed = trimmed[2:]
             cand_root = posixpath.normpath(trimmed)
             cand_rel = posixpath.normpath(posixpath.join(rel_dir, s)) if rel_dir else None
-            stripped_candidates = _checkout_stripped_candidates(cand_root)
+            stripped_candidates = _checkout_stripped_candidates(cand_root, extra_prefixes=extra_checkout_prefixes)
 
-            # H1 + R15 H1/M1 + R14 M2: Check dynamic/glob expressions (`$*?{%[]`) BEFORE any exact-match shortcut;
-            # peel ONLY recognized checkout/env prefixes (retaining unrelated dirs like `reports/*.yml`),
-            # preserve conservative glob matching (including prefix globs like `services*`), reuse ordered
-            # inventories, deduplicate patterns, and enforce deterministic `MAX_PRIV_DEP_GLOB_COMPARISONS`!
+            # H1 + R15/R16 H1/H2/M1 + R14 M2: Check dynamic/glob expressions (`$*?{%[]`) BEFORE any exact-match shortcut;
+            # peel recognized AND workflow-declared `actions/checkout` prefixes (retaining unrelated dirs like `reports/*.yml`),
+            # preserve standalone shell wildcards (`*`, `**`) and prefix globs (`services*`), reuse ordered inventories,
+            # deduplicate patterns, and enforce deterministic `MAX_PRIV_DEP_GLOB_COMPARISONS`!
             if any(ch in cand_root for ch in "$*?{%[]"):
                 matched_dyn_dir = False
                 for data_dir in ("device-trust", "policy", "plugins/keyring"):
@@ -1488,7 +1664,7 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                         if not pat or not any(ch in pat for ch in "*?["):
                             continue
                         if not from_structured and (
-                            set(pat) <= set("*?[]") or any(ch in pat for ch in "=\"'():")
+                            pat in ("[", "]") or any(ch in pat for ch in "=\"'():")
                         ):
                             continue
                         if "/" in pat and "**" not in pat:
@@ -1537,6 +1713,10 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                             _record_exact(cand_opt, is_authenticated_canon_release_wf=is_canon_wf)
             return False
 
+        # Scan `.github/workflows/` first so declared `actions/checkout` `path:` prefixes are available
+        # to all helper scripts and actions scanned afterwards (R16 H2).
+        queue.sort(key=lambda r: (0 if r.startswith(".github/workflows/") else 1, r))
+
         scanned_bytes = 0
         idx = 0
         while idx < len(queue):
@@ -1576,23 +1756,21 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             )
             text = strict_json_text if is_json_file else raw_bytes.decode("utf-8", errors="ignore")
             is_workflow_yaml = rel.startswith(".github/workflows/") and rel.lower().endswith((".yml", ".yaml"))
+            if is_workflow_yaml:
+                extra_checkout_prefixes.update(_extract_workflow_checkout_paths(text))
             scan_text = _strip_workflow_nonfile_trigger_lines(text) if is_workflow_yaml else text
 
-            # 1. Regex pass for root/data-dir refs (O(len(scan_text))).
+            # 1. Regex pass for root/data-dir refs resolved through checkout-prefix stripping (R16 M1).
             for m in _PRIV_EXACT_REF_RE.finditer(scan_text):
-                raw_cand = m.group(1)
-                while raw_cand.startswith("./"):
-                    raw_cand = raw_cand[2:]
-                _record_exact(
-                    posixpath.normpath(raw_cand),
-                    is_authenticated_canon_release_wf=is_canon_wf,
+                _record_resolved_exact_ref(
+                    m.group(1), rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf
                 )
             for m in _PRIV_DIR_REF_RE.finditer(scan_text):
-                _record_dir(m.group(1))
+                _record_resolved_dir_ref(m.group(1), rel_dir=rel_dir)
 
             # 2. Format-aware JSON string extraction (decodes \uXXXX Unicode escapes & spaces, H2, M2, M3!).
             # Valid JSON files were already strictly parsed above, so avoid scanning raw JSON array punctuation,
-            # while still extracting command arguments from whitespace-bearing JSON strings (R15 H2)!
+            # while still extracting command arguments (including standalone `*`) from whitespace-bearing JSON strings (R15 H2, R16 H1)!
             if is_json_file:
                 stack: list[Any] = [parsed_json]
                 nodes = 0
@@ -1607,12 +1785,11 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                         ):
                             return _bind_all_conservatively()
                         for m in _PRIV_EXACT_REF_RE.finditer(obj):
-                            raw_cand = m.group(1)
-                            while raw_cand.startswith("./"):
-                                raw_cand = raw_cand[2:]
-                            _record_exact(posixpath.normpath(raw_cand), is_authenticated_canon_release_wf=is_canon_wf)
+                            _record_resolved_exact_ref(
+                                m.group(1), rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf
+                            )
                         for m in _PRIV_DIR_REF_RE.finditer(obj):
-                            _record_dir(m.group(1))
+                            _record_resolved_dir_ref(m.group(1), rel_dir=rel_dir)
                         if any(ch.isspace() for ch in obj):
                             for m in _PRIV_QUOTED_STR_RE.finditer(obj):
                                 decoded_sub = (
@@ -1632,16 +1809,24 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                                 sh_tokens = shlex.split(obj)
                             except ValueError:
                                 sh_tokens = []
-                            for tok in sh_tokens:
-                                if tok and tok != obj and ("." in tok or "/" in tok or any(ch in tok for ch in "$*?{%[]")):
+                            for t_idx, tok in enumerate(sh_tokens):
+                                if (
+                                    tok
+                                    and tok != obj
+                                    and not _is_arithmetic_star(sh_tokens, t_idx)
+                                    and ("." in tok or "/" in tok or any(ch in tok for ch in "$*?{%[]"))
+                                ):
                                     if _match_candidate_str(
                                         tok, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf
                                     ):
                                         return _bind_all_conservatively()
-                            for m in _PRIV_NONSPACE_RE.finditer(obj):
-                                clean = _strip_token_punctuation(m.group(0))
-                                if clean and clean != obj and (
-                                    "." in clean or "/" in clean or any(ch in clean for ch in "$*?{%[]")
+                            raw_tokens = [_strip_token_punctuation(t) for t in _PRIV_NONSPACE_RE.findall(obj)]
+                            for t_idx, clean in enumerate(raw_tokens):
+                                if (
+                                    clean
+                                    and clean != obj
+                                    and not _is_arithmetic_star(raw_tokens, t_idx)
+                                    and ("." in clean or "/" in clean or any(ch in clean for ch in "$*?{%[]"))
                                 ):
                                     if _match_candidate_str(
                                         clean, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf
@@ -1670,16 +1855,22 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                     ):
                         return _bind_all_conservatively()
 
-                # 4. Unquoted YAML `key: value` strings (preserves spaces) & streaming whitespace tokens (O(1) memory, M3).
+                # 4. Unquoted YAML `key: value` strings (preserves spaces) & streaming whitespace tokens (O(1) memory, M3, R16 H1).
                 if rel.lower().endswith((".yml", ".yaml")):
                     for m in _PRIV_YAML_VAL_RE.finditer(scan_text):
                         if _match_candidate_str(m.group(1), rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf):
                             return _bind_all_conservatively()
-                for m in _PRIV_NONSPACE_RE.finditer(scan_text):
-                    clean = _strip_token_punctuation(m.group(0))
-                    if clean and ("." in clean or "/" in clean or any(ch in clean for ch in "*?[")):
-                        if _match_candidate_str(clean, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf):
-                            return _bind_all_conservatively()
+                for line in scan_text.splitlines():
+                    line_raw = _PRIV_NONSPACE_RE.findall(line)
+                    if not line_raw:
+                        continue
+                    line_clean = [_strip_token_punctuation(t) for t in line_raw]
+                    for t_idx, clean in enumerate(line_clean):
+                        if not clean or _is_arithmetic_star(line_clean, t_idx):
+                            continue
+                        if "." in clean or "/" in clean or any(ch in clean for ch in "*?["):
+                            if _match_candidate_str(clean, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf):
+                                return _bind_all_conservatively()
     finally:
         os.close(root_fd)
     return exact_refs, dir_refs, False

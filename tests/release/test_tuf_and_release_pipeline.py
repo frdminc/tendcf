@@ -3477,6 +3477,86 @@ class ReleasePipelineTests(unittest.TestCase):
             (pj_b / "host-1-trust.json").write_text('{"k": 2}\n', encoding="utf-8")
             self.assertIsNotNone(_RP.classify_site_diff_plugin_free(pj_a, pj_b))
 
+            # R16 H1: Standalone `*` wildcard in file-consuming commands (shell helper, workflow `run: cat *`,
+            # and `package.json` `"build": "cat *"`) MUST bind ordinary root files (`services.yml`), whereas the
+            # same `*` as a workflow branch filter MUST NOT!
+            for label_star, rel_star, body_star in (
+                ("sh", "scripts/dump.sh", "cat *\n"),
+                ("pkg", "package.json", json.dumps({"scripts": {"build": "cat *"}}) + "\n"),
+                (
+                    "wf-cmd",
+                    ".github/workflows/dump.yml",
+                    "name: Dump\non:\n  push:\n    branches: ['*']\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cat *\n",
+                ),
+            ):
+                sa_st, sb_st = d / f"r16-h1-{label_star}-a", d / f"r16-h1-{label_star}-b"
+                for root in (sa_st, sb_st):
+                    (root / rel_star).parent.mkdir(parents=True, exist_ok=True)
+                    (root / rel_star).write_text(body_star, encoding="utf-8")
+                    (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+                self.assertIsNone(_RP.classify_site_diff_plugin_free(sa_st, sb_st))
+                (sb_st / "services.yml").write_text("schema_version: 1\nservices: []\n# bump\n", encoding="utf-8")
+                self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa_st, sb_st))
+
+            # R16 H2 + R16 M1: Custom `actions/checkout` `path:` destination binds root trust files read via
+            # bracket glob under that declared directory, while BOTH `reports/*.yml` AND literal `reports/services.yml`
+            # leave ordinary root `services.yml` unbound!
+            cc_a, cc_b = d / "r16-h2-a", d / "r16-h2-b"
+            for root in (cc_a, cc_b):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / ".github" / "workflows" / "custom-co.yml").write_text(
+                    "name: Custom Checkout\n"
+                    "on:\n"
+                    "  push:\n"
+                    "    branches: ['*']\n"
+                    "jobs:\n"
+                    "  build:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - uses: actions/checkout@v4\n"
+                    "        with:\n"
+                    "          path: custom-site-checkout\n"
+                    "      - run: cat custom-site-checkout/host-[0-9]-trust.json\n"
+                    "      - run: cat reports/*.yml reports/services.yml\n",
+                    encoding="utf-8",
+                )
+                (root / "host-1-trust.json").write_text('{"k": 1}\n', encoding="utf-8")
+                (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(cc_a, cc_b))
+            (cc_b / "services.yml").write_text("schema_version: 1\nservices: []\n# ordinary\n", encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(cc_a, cc_b))
+            (cc_b / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            (cc_b / "host-1-trust.json").write_text('{"k": 2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(cc_a, cc_b))
+
+            # R16 M2: Equivalent YAML `on:` trigger forms (inline flow mapping `on: { ... }` AND indentless
+            # block sequence `branches:\n- '*'`) MUST NOT bind ordinary `services.yml`!
+            for label_m2_wf, wf_yaml in (
+                (
+                    "flow-on",
+                    "name: Flow On\n"
+                    "on: { push: { branches: ['*'], tags: ['v*'] }, schedule: [{ cron: '0 */3 * * *' }] }\n"
+                    "jobs:\n  ok:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                ),
+                (
+                    "indentless-seq",
+                    "name: Indentless Seq\n"
+                    "on:\n"
+                    "  push:\n"
+                    "    branches:\n"
+                    "    - '*'\n"
+                    "    - 'release/*'\n"
+                    "jobs:\n  ok:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                ),
+            ):
+                fa, fb = d / f"r16-m2-{label_m2_wf}-a", d / f"r16-m2-{label_m2_wf}-b"
+                for root in (fa, fb):
+                    (root / ".github" / "workflows").mkdir(parents=True)
+                    (root / ".github" / "workflows" / "ci.yml").write_text(wf_yaml, encoding="utf-8")
+                    (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+                (fb / "services.yml").write_text("schema_version: 1\nservices: []\n# ordinary\n", encoding="utf-8")
+                self.assertIsNone(_RP.classify_site_diff_plugin_free(fa, fb))
+
             # R14 M2: Deterministic glob comparison budget exhaustion activates include-all fallback (no wall-clock reliance),
             # while repeated submissions of the same glob pattern across passes are deduplicated!
             gb_a, gb_b = d / "r14-m2-a", d / "r14-m2-b"
