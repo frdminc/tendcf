@@ -1389,3 +1389,125 @@ def test_r2_l1_cat_file_failure_does_not_leak_binary_stdout_in_error(
     msg = str(exc_info.value)
     assert "exit 1" in msg and "<no stderr>" in msg
     assert "SECRET-BINARY-BLOB-PAYLOAD-XYZ" not in msg
+
+
+# ---------------------------------------------------------------------------
+# 7. PR #130 Round 3 frontier review regressions (H1, L1)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_h1_stage_cleanup_preserves_preexisting_and_replaced_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tendcf.input_cache as ic_mod
+
+    alice_repo = tmp_path / "alice-r3-h1"
+    rev, tree = _init_git_repo(alice_repo, {"services.yml": (_alice_services_yaml(), 0o644)})
+    lock_dir = tmp_path / "priv-r3-h1"
+    lock_dir.mkdir()
+    lock_p = _write_canonical_lock(
+        lock_dir,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev,
+                "tree": tree,
+                "namespace": "alice",
+            }
+        },
+    )
+    locked = load_site_lock(lock_p).foreign_by_namespace["alice"]
+
+    # 1. Failed mkdir (EEXIST): pre-existing directory at stage_name MUST survive untouched!
+    cache1 = tmp_path / "cache-r3-h1-eexist"
+    cache1.mkdir()
+    fixed_stage = f".stage-{tree[:12]}-deadbeef1234"
+    preexisting = cache1 / fixed_stage
+    preexisting.mkdir()
+    (preexisting / "precious.txt").write_bytes(b"PREEXISTING-SURVIVES")
+
+    monkeypatch.setattr(ic_mod.secrets, "token_hex", lambda _n: "deadbeef1234")
+    with pytest.raises(InputCacheError, match="cannot create staging directory"):
+        cache_input_from_local_git_repo(alice_repo, locked, cache1)
+    assert (preexisting / "precious.txt").read_bytes() == b"PREEXISTING-SURVIVES"
+    monkeypatch.undo()
+
+    # 2. Replaced stage directory before cleanup: when an already-valid cache entry exists
+    #    and stage_name is swapped to an unrelated real directory before cleanup runs,
+    #    cleanup MUST detect the inode mismatch and leave the unrelated directory untouched!
+    cache2 = tmp_path / "cache-r3-h1-replaced"
+    cache_input_from_local_git_repo(alice_repo, locked, cache2)
+
+    fixed_stage2 = f".stage-{tree[:12]}-cafebabe5678"
+    moved_stage2 = tmp_path / "moved-stage2"
+    unrelated_dir = tmp_path / "unrelated-occupant"
+    unrelated_dir.mkdir()
+    (unrelated_dir / "unrelated.txt").write_bytes(b"UNRELATED-SURVIVES")
+
+    orig_verify = ic_mod._verify_existing_entry_in_fd
+    swapped = {"done": False}
+
+    def _swap_stage_before_existing_return(*args: Any, **kwargs: Any) -> Any:
+        if not swapped["done"]:
+            swapped["done"] = True
+            (cache2 / fixed_stage2).rename(moved_stage2)
+            unrelated_dir.rename(cache2 / fixed_stage2)
+        return orig_verify(*args, **kwargs)
+
+    monkeypatch.setattr(ic_mod.secrets, "token_hex", lambda _n: "cafebabe5678")
+    monkeypatch.setattr(ic_mod, "_verify_existing_entry_in_fd", _swap_stage_before_existing_return)
+    res = cache_input_from_local_git_repo(alice_repo, locked, cache2)
+    assert swapped["done"] is True
+    assert res.tree == tree
+    # Unrelated replacement directory and its contents MUST survive completely untouched!
+    assert (cache2 / fixed_stage2 / "unrelated.txt").read_bytes() == b"UNRELATED-SURVIVES"
+    monkeypatch.undo()
+
+
+def test_r3_l1_longest_supported_sha256_ls_tree_record_accepted_and_excess_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tendcf.input_cache as ic_mod
+
+    # Exact longest supported tree shape: depth 32 (32 dirs + 1 leaf = 33 components of 255 bytes each)
+    # -> 8,447-byte relative path + 77-byte SHA-256 ls-tree header = 8,524-byte record!
+    assert ic_mod.MAX_TREE_RELPATH_BYTES == 8447
+    assert ic_mod.MAX_LS_TREE_RECORD_BYTES == 8524
+
+    sha256_oid = "a" * 64
+    dirs = [f"d{i:02d}_" + ("x" * 251) for i in range(ic_mod.MAX_CACHED_TREE_DEPTH)]
+    leaf = "f_" + ("y" * 253)
+    assert all(len(d.encode("ascii")) == 255 for d in dirs)
+    assert len(leaf.encode("ascii")) == 255
+    longest_path = "/".join([*dirs, leaf])
+    assert len(longest_path.encode("ascii")) == 8447
+
+    longest_rec = f"100755 blob {sha256_oid}\t{longest_path}\x00".encode("ascii")
+    assert len(longest_rec) - 1 == 8524  # excluding NUL terminator
+
+    def _fake_longest(*args: Any, on_stdout_chunk: Any = None, **kwargs: Any) -> tuple[int, bytes, bytes]:
+        on_stdout_chunk(longest_rec)
+        return 0, b"", b""
+
+    monkeypatch.setattr(ic_mod, "_run_git_bounded", _fake_longest)
+    blobs = ic_mod._enumerate_raw_tree_blobs(
+        tmp_path, "b" * 64, expected_hash_len=64, label="longest-supported-sha256"
+    )
+    assert len(blobs) == 1 and len(blobs[0][2]) == 33
+
+    # One extra byte on a component (256 bytes -> record 8,525 bytes) MUST be refused!
+    too_long_leaf = "f_" + ("y" * 254)
+    too_long_rec = f"100755 blob {sha256_oid}\t{'/'.join([*dirs, too_long_leaf])}\x00".encode("ascii")
+    assert len(too_long_rec) - 1 == 8525
+
+    def _fake_too_long(*args: Any, on_stdout_chunk: Any = None, **kwargs: Any) -> tuple[int, bytes, bytes]:
+        on_stdout_chunk(too_long_rec)
+        return 0, b"", b""
+
+    monkeypatch.setattr(ic_mod, "_run_git_bounded", _fake_too_long)
+    with pytest.raises(InputCacheError, match="ls-tree record exceeds|exceeds 255 bytes"):
+        ic_mod._enumerate_raw_tree_blobs(
+            tmp_path, "b" * 64, expected_hash_len=64, label="too-long-sha256"
+        )

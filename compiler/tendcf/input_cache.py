@@ -59,9 +59,14 @@ INPUT_CACHE_SUBDIR = "inputs"
 MAX_CACHED_TREE_ENTRIES = 4096  # total files + subdirectories across the tree
 MAX_CACHED_TREE_FILES = MAX_CACHED_TREE_ENTRIES  # alias for backwards compatibility
 MAX_CACHED_TREE_DEPTH = 32
+MAX_TREE_COMPONENT_BYTES = 255  # POSIX NAME_MAX enforced identically on disk and Git trees
+MAX_TREE_RELPATH_BYTES = (
+    (MAX_CACHED_TREE_DEPTH + 1) * MAX_TREE_COMPONENT_BYTES + MAX_CACHED_TREE_DEPTH
+)  # 8447 bytes for 32 dirs + 1 leaf of 255 bytes each
+MAX_LS_TREE_HEADER_BYTES = len("100755 blob ") + 64 + 1  # 77 bytes (SHA-256 max)
+MAX_LS_TREE_RECORD_BYTES = MAX_LS_TREE_HEADER_BYTES + MAX_TREE_RELPATH_BYTES  # 8524 bytes
 MAX_CACHED_TREE_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB per file
 MAX_CACHED_TREE_TOTAL_BYTES = 32 * 1024 * 1024  # 32 MiB total tree payload
-MAX_LS_TREE_RECORD_BYTES = 8192  # single NUL-delimited ls-tree record cap
 MAX_GIT_STDERR_BYTES = 64 * 1024
 GIT_SUBPROCESS_TIMEOUT = 30.0
 
@@ -411,6 +416,11 @@ def verify_and_read_tree_fd(
                 )
 
             name_bytes = os.fsencode(name)
+            if len(name_bytes) > MAX_TREE_COMPONENT_BYTES:
+                raise InputCacheError(
+                    f"cached input {namespace!r} ({cur_display}): entry name exceeds "
+                    f"{MAX_TREE_COMPONENT_BYTES} bytes"
+                )
             if stat.S_ISDIR(st.st_mode):
                 if rel_parts == () and name.lower() == "site" and name != "site":
                     wrong_case_site_dir = name
@@ -846,6 +856,10 @@ def _enumerate_raw_tree_blobs(
         parts = tuple(path_str.split("/"))
         if any(p in ("", ".", "..") for p in parts):
             raise InputCacheError(f"{label}: invalid path segments in {path_str!r}")
+        if any(len(os.fsencode(p)) > MAX_TREE_COMPONENT_BYTES for p in parts):
+            raise InputCacheError(
+                f"{label}: path component in {path_str!r} exceeds {MAX_TREE_COMPONENT_BYTES} bytes"
+            )
         if any(p.casefold() == ".git" for p in parts):
             raise InputCacheError(f"{label}: forbidden '.git' path component in {path_str!r}")
         if len(parts) - 1 > MAX_CACHED_TREE_DEPTH:
@@ -1001,24 +1015,40 @@ def _write_blob_under_dir_fd(
     raw: bytes,
     *,
     label: str,
+    owned_dirs: dict[tuple[str, ...], tuple[int, int]],
+    owned_files: dict[tuple[str, ...], tuple[int, int]],
 ) -> None:
-    """Write a single file strictly relative to `stage_fd` using `O_DIRECTORY | O_NOFOLLOW` and `O_EXCL`."""
+    """Write a single file strictly relative to `stage_fd` and record owned `(st_dev, st_ino)` ids."""
     opened_fds: list[int] = []
     cur_fd = stage_fd
     cur_display = stage_display
     try:
-        for comp in parts[:-1]:
+        for idx, comp in enumerate(parts[:-1]):
             cur_display = cur_display / comp
+            dir_key = parts[: idx + 1]
+            created_here = False
             try:
                 os.mkdir(comp, 0o700, dir_fd=cur_fd)
+                created_here = True
             except FileExistsError:
-                pass
+                if dir_key not in owned_dirs:
+                    raise InputCacheError(
+                        f"{label}: unexpected pre-existing directory {cur_display} in staging dir"
+                    )
             except OSError as exc:
                 raise InputCacheError(f"{label}: cannot create directory {cur_display}: {exc}") from exc
             next_fd = open_trusted_child_dir_fd(
                 cur_fd, comp, display_path=cur_display, label=label, nofollow=True
             )
             opened_fds.append(next_fd)
+            st_d = os.fstat(next_fd)
+            d_id = (st_d.st_dev, st_d.st_ino)
+            if created_here:
+                owned_dirs[dir_key] = d_id
+            elif owned_dirs.get(dir_key) != d_id:
+                raise InputCacheError(
+                    f"{label}: staged directory {cur_display} changed identity during staging"
+                )
             cur_fd = next_fd
 
         leaf = parts[-1]
@@ -1032,6 +1062,8 @@ def _write_blob_under_dir_fd(
         except OSError as exc:
             raise InputCacheError(f"{label}: cannot create {leaf_display}: {exc}") from exc
         try:
+            st_f = os.fstat(out_fd)
+            owned_files[parts] = (st_f.st_dev, st_f.st_ino)
             fh = os.fdopen(out_fd, "wb")
         except BaseException:
             os.close(out_fd)
@@ -1048,70 +1080,132 @@ def _write_blob_under_dir_fd(
             os.close(fd)
 
 
-def _rmtree_stage_dir_fd(
-    parent_fd: int,
-    name: str,
-    *,
-    max_depth: int = MAX_CACHED_TREE_DEPTH + 1,
-    max_entries: int = MAX_CACHED_TREE_ENTRIES + 1,
-) -> None:
-    """Bounded dir-fd-relative cleanup strictly for OUR OWN freshly staged `.stage-*` directory.
-
-    Never called on untrusted pre-existing cache entries (corrupt destinations are
-    quarantined as `.corrupt-*` without recursive deletion so nested mount points
-    or unbounded trees can never be traversed or deleted).
-    """
-    visited = 0
-
-    def _rec(cur_parent_fd: int, target_name: str, depth: int) -> None:
-        nonlocal visited
-        if depth > max_depth or visited > max_entries:
-            return
-        try:
-            st = os.lstat(target_name, dir_fd=cur_parent_fd)
-        except OSError:
-            return
-        visited += 1
-        if visited > max_entries:
-            return
-        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+def _open_owned_dir_chain(
+    stage_fd: int,
+    dir_parts: tuple[str, ...],
+    owned_dirs: dict[tuple[str, ...], tuple[int, int]],
+) -> tuple[int, list[int]] | None:
+    """Open `dir_parts` under `stage_fd` verifying every component matches our recorded `(st_dev, st_ino)`."""
+    opened: list[int] = []
+    cur_fd = stage_fd
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    ok = False
+    try:
+        for idx, comp in enumerate(dir_parts):
+            expected_id = owned_dirs.get(dir_parts[: idx + 1])
+            if expected_id is None:
+                return None
             try:
-                os.unlink(target_name, dir_fd=cur_parent_fd)
+                next_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
             except OSError:
-                pass
-            return
-
-        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            child_fd = os.open(target_name, dir_flags, dir_fd=cur_parent_fd)
-        except OSError:
-            return
-        try:
-            dup_fd = os.dup(child_fd)
-            entries: list[str] = []
+                return None
+            opened.append(next_fd)
             try:
-                with os.scandir(dup_fd) as it:
-                    for e in it:
-                        if visited + len(entries) > max_entries:
-                            break
-                        entries.append(e.name)
-            finally:
+                st = os.fstat(next_fd)
+            except OSError:
+                return None
+            if (st.st_dev, st.st_ino) != expected_id:
+                return None
+            cur_fd = next_fd
+        ok = True
+        return cur_fd, opened
+    finally:
+        if not ok:
+            for fd in reversed(opened):
+                os.close(fd)
+
+
+def _cleanup_owned_stage_dir(
+    cache_fd: int,
+    stage_name: str,
+    stage_fd: int,
+    stage_id: tuple[int, int],
+    *,
+    owned_dirs: dict[tuple[str, ...], tuple[int, int]],
+    owned_files: dict[tuple[str, ...], tuple[int, int]],
+) -> None:
+    """Remove ONLY the exact files and directories we created inside our retained `stage_fd`.
+
+    Verifies `(st_dev, st_ino)` identity before every unlink/rmdir and stops safely
+    without touching anything if the stage root or any entry changed identity or
+    contains unexpected files. Never scans unknown directory contents.
+    """
+    try:
+        st_name = os.lstat(stage_name, dir_fd=cache_fd)
+    except OSError:
+        return
+    if (
+        stat.S_ISLNK(st_name.st_mode)
+        or not stat.S_ISDIR(st_name.st_mode)
+        or (st_name.st_dev, st_name.st_ino) != stage_id
+    ):
+        return
+
+    # 1. Unlink only files we created, verifying exact (st_dev, st_ino) through owned parent dirs.
+    for fparts, expected_fid in list(owned_files.items()):
+        res = _open_owned_dir_chain(stage_fd, fparts[:-1], owned_dirs)
+        if res is None:
+            continue
+        parent_fd, opened = res
+        try:
+            leaf = fparts[-1]
+            try:
+                st_leaf = os.lstat(leaf, dir_fd=parent_fd)
+            except OSError:
+                continue
+            if (
+                not stat.S_ISLNK(st_leaf.st_mode)
+                and stat.S_ISREG(st_leaf.st_mode)
+                and (st_leaf.st_dev, st_leaf.st_ino) == expected_fid
+            ):
                 try:
-                    os.fstat(dup_fd)
+                    os.unlink(leaf, dir_fd=parent_fd)
                 except OSError:
                     pass
-                else:
-                    os.close(dup_fd)
-            for child_name in entries:
-                _rec(child_fd, child_name, depth + 1)
         finally:
-            os.close(child_fd)
+            for fd in reversed(opened):
+                os.close(fd)
+
+    # 2. Remove only directories we created, deepest-first (os.rmdir refuses non-empty dirs).
+    for dparts in sorted(owned_dirs, key=len, reverse=True):
+        expected_did = owned_dirs[dparts]
+        res = _open_owned_dir_chain(stage_fd, dparts[:-1], owned_dirs)
+        if res is None:
+            continue
+        parent_fd, opened = res
         try:
-            os.rmdir(target_name, dir_fd=cur_parent_fd)
+            leaf = dparts[-1]
+            try:
+                st_dir = os.lstat(leaf, dir_fd=parent_fd)
+            except OSError:
+                continue
+            if (
+                not stat.S_ISLNK(st_dir.st_mode)
+                and stat.S_ISDIR(st_dir.st_mode)
+                and (st_dir.st_dev, st_dir.st_ino) == expected_did
+            ):
+                try:
+                    os.rmdir(leaf, dir_fd=parent_fd)
+                except OSError:
+                    pass
+        finally:
+            for fd in reversed(opened):
+                os.close(fd)
+
+    # 3. Re-verify stage_name still points to our exact stage_id before rmdir (fails safely if non-empty).
+    try:
+        st_final = os.lstat(stage_name, dir_fd=cache_fd)
+    except OSError:
+        return
+    if (
+        not stat.S_ISLNK(st_final.st_mode)
+        and stat.S_ISDIR(st_final.st_mode)
+        and (st_final.st_dev, st_final.st_ino) == stage_id
+    ):
+        try:
+            os.rmdir(stage_name, dir_fd=cache_fd)
         except OSError:
             pass
-
-    _rec(parent_fd, name, 0)
 
 
 def _open_or_create_isolated_cache_dir_fd(
@@ -1391,45 +1485,76 @@ def cache_input_from_local_git_repo(
 
         stage_name = f".stage-{locked.tree[:12]}-{secrets.token_hex(6)}"
         stage_display = resolved_cache / stage_name
-        quarantine_name: str | None = None
         try:
             os.mkdir(stage_name, 0o700, dir_fd=cache_fd)
+        except OSError as exc:
+            raise InputCacheError(f"cannot create staging directory {stage_display}: {exc}") from exc
+
+        stage_fd: int | None = None
+        stage_id: tuple[int, int] | None = None
+        owned_dirs: dict[tuple[str, ...], tuple[int, int]] = {}
+        owned_files: dict[tuple[str, ...], tuple[int, int]] = {}
+        quarantine_name: str | None = None
+        promoted = False
+        try:
             stage_fd = open_trusted_child_dir_fd(
-                cache_fd, stage_name, display_path=stage_display, label=f"staged tree {locked.tree}", nofollow=True
+                cache_fd,
+                stage_name,
+                display_path=stage_display,
+                label=f"staged tree {locked.tree}",
+                nofollow=True,
             )
-            try:
-                for mode_b, parts, raw in blob_payloads:
-                    _write_blob_under_dir_fd(stage_fd, stage_display, parts, mode_b, raw, label=label)
-                verify_and_read_tree_fd(
+            st_stage = os.fstat(stage_fd)
+            stage_id = (st_stage.st_dev, st_stage.st_ino)
+            for mode_b, parts, raw in blob_payloads:
+                _write_blob_under_dir_fd(
                     stage_fd,
-                    display_root=stage_display,
-                    expected_tree=locked.tree,
-                    namespace=locked.namespace,
-                    input_name=locked.name,
-                    rev=locked.rev,
+                    stage_display,
+                    parts,
+                    mode_b,
+                    raw,
+                    label=label,
+                    owned_dirs=owned_dirs,
+                    owned_files=owned_files,
                 )
-            finally:
-                os.close(stage_fd)
+            verify_and_read_tree_fd(
+                stage_fd,
+                display_root=stage_display,
+                expected_tree=locked.tree,
+                namespace=locked.namespace,
+                input_name=locked.name,
+                rev=locked.rev,
+            )
 
             if dest_st is not None:
                 try:
                     existing = _verify_existing_entry_in_fd(cache_fd, resolved_cache, locked)
                 except LockfileError:
+                    # Verify stage_name still points to our exact verified stage_id before promoting.
+                    st_pre = os.lstat(stage_name, dir_fd=cache_fd)
+                    if stat.S_ISLNK(st_pre.st_mode) or (st_pre.st_dev, st_pre.st_ino) != stage_id:
+                        raise InputCacheError(
+                            f"staging directory {stage_display} changed identity before promotion (refused)"
+                        )
                     # Quarantine untrusted corrupt entry WITHOUT recursive deletion (mount/bind-mount safe).
                     quarantine_name = f".corrupt-{locked.tree[:12]}-{secrets.token_hex(6)}"
                     os.rename(locked.tree, quarantine_name, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
                     os.rename(stage_name, locked.tree, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
+                    promoted = True
                 else:
-                    _rmtree_stage_dir_fd(cache_fd, stage_name)
                     return existing
             else:
+                st_pre = os.lstat(stage_name, dir_fd=cache_fd)
+                if stat.S_ISLNK(st_pre.st_mode) or (st_pre.st_dev, st_pre.st_ino) != stage_id:
+                    raise InputCacheError(
+                        f"staging directory {stage_display} changed identity before promotion (refused)"
+                    )
                 try:
                     os.rename(stage_name, locked.tree, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
+                    promoted = True
                 except OSError as exc:
                     if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
-                        existing = _verify_existing_entry_in_fd(cache_fd, resolved_cache, locked)
-                        _rmtree_stage_dir_fd(cache_fd, stage_name)
-                        return existing
+                        return _verify_existing_entry_in_fd(cache_fd, resolved_cache, locked)
                     raise InputCacheError(f"cannot promote cached tree {dest_display}: {exc}") from exc
         except BaseException:
             if quarantine_name is not None:
@@ -1440,7 +1565,18 @@ def cache_input_from_local_git_repo(
                         os.rename(quarantine_name, locked.tree, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
                     except OSError:
                         pass
-            _rmtree_stage_dir_fd(cache_fd, stage_name)
             raise
+        finally:
+            if not promoted and stage_fd is not None and stage_id is not None:
+                _cleanup_owned_stage_dir(
+                    cache_fd,
+                    stage_name,
+                    stage_fd,
+                    stage_id,
+                    owned_dirs=owned_dirs,
+                    owned_files=owned_files,
+                )
+            if stage_fd is not None:
+                os.close(stage_fd)
 
         return _verify_existing_entry_in_fd(cache_fd, resolved_cache, locked)
