@@ -1151,6 +1151,7 @@ MAX_PRIV_DEP_YAML_LINES = 50000
 MAX_PRIV_DEP_GLOB_COMPARISONS = 100000
 MAX_PRIV_DEP_RESOLVE_STEPS = 200000
 MAX_PRIV_DEP_ACTION_DEPTH = 32
+MAX_PRIV_DEP_ALIAS_STEPS = 16384
 _PRIV_QUOTED_STR_RE = re.compile(r'"((?:[^"\\\r\n]|\\.){1,512})"|\'((?:[^\'\\\r\n]|\\.){1,512})\'')
 _PRIV_YAML_VAL_RE = re.compile(r":\s+([^\r\n#]+)")
 _PRIV_NONSPACE_RE = re.compile(r"\S+")
@@ -1163,6 +1164,7 @@ _WF_REF_FILTER_KEYS: frozenset[str] = frozenset(
 _WF_GITHUB_REPO_EXPR_RE = re.compile(r"^\$\{\{\s*github\.repository\s*\}\}$", re.IGNORECASE)
 _WF_ACTION_PATH_PREFIX_RE = re.compile(r"^\$\{\{\s*github\.action_path\s*\}\}/+", re.IGNORECASE)
 _WF_INPUT_EXPR_RE = re.compile(r"^\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}$", re.IGNORECASE)
+_WF_INPUT_INLINE_RE = re.compile(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}", re.IGNORECASE)
 _CHECKOUT_PREFIX_NAMES: frozenset[str] = frozenset(
     {
         "head",
@@ -1233,35 +1235,50 @@ _PY_QUALIFIED_SUBPROCESS: frozenset[tuple[str, str]] = frozenset(
         ("subprocess", "check_output"),
     }
 )
-_PY_QUALIFIED_EXEC_FUNCS: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("asyncio", "create_subprocess_exec"),
-        ("asyncio.subprocess", "create_subprocess_exec"),
-        ("pty", "spawn"),
-    }
-    | {
-        (mod, fn)
-        for mod in ("os", "posix", "nt")
-        for fn in (
-            "execl",
-            "execle",
-            "execlp",
-            "execlpe",
-            "execv",
-            "execve",
-            "execvp",
-            "execvpe",
-            "spawnl",
-            "spawnle",
-            "spawnlp",
-            "spawnlpe",
-            "spawnv",
-            "spawnve",
-            "spawnvp",
-            "spawnvpe",
-        )
-    }
+_PY_QUALIFIED_SPAWN_V: frozenset[tuple[str, str]] = frozenset(
+    (mod, fn) for mod in ("os", "posix", "nt") for fn in ("spawnv", "spawnve", "spawnvp", "spawnvpe")
 )
+_PY_QUALIFIED_SPAWN_L: frozenset[tuple[str, str]] = frozenset(
+    (mod, fn) for mod in ("os", "posix", "nt") for fn in ("spawnl", "spawnlp")
+)
+_PY_QUALIFIED_SPAWN_LE: frozenset[tuple[str, str]] = frozenset(
+    (mod, fn) for mod in ("os", "posix", "nt") for fn in ("spawnle", "spawnlpe")
+)
+_PY_QUALIFIED_EXEC_V: frozenset[tuple[str, str]] = frozenset(
+    (mod, fn) for mod in ("os", "posix", "nt") for fn in ("execv", "execve", "execvp", "execvpe")
+)
+_PY_QUALIFIED_EXEC_L: frozenset[tuple[str, str]] = frozenset(
+    (mod, fn) for mod in ("os", "posix", "nt") for fn in ("execl", "execlp")
+)
+_PY_QUALIFIED_EXEC_LE: frozenset[tuple[str, str]] = frozenset(
+    (mod, fn) for mod in ("os", "posix", "nt") for fn in ("execle", "execlpe")
+)
+_PY_QUALIFIED_ASYNC_EXEC: frozenset[tuple[str, str]] = frozenset(
+    {("asyncio", "create_subprocess_exec"), ("asyncio.subprocess", "create_subprocess_exec")}
+)
+_PY_QUALIFIED_PTY_SPAWN: frozenset[tuple[str, str]] = frozenset({("pty", "spawn")})
+_PY_QUALIFIED_EXEC_FUNCS: frozenset[tuple[str, str]] = (
+    _PY_QUALIFIED_SPAWN_V
+    | _PY_QUALIFIED_SPAWN_L
+    | _PY_QUALIFIED_SPAWN_LE
+    | _PY_QUALIFIED_EXEC_V
+    | _PY_QUALIFIED_EXEC_L
+    | _PY_QUALIFIED_EXEC_LE
+    | _PY_QUALIFIED_ASYNC_EXEC
+    | _PY_QUALIFIED_PTY_SPAWN
+)
+
+
+def _substitute_inputs_inline(s: str, inputs_map: Mapping[str, str] | None) -> str:
+    if "${{" not in s or not inputs_map:
+        return s
+    lower_map = {k.lower(): v for k, v in inputs_map.items()}
+
+    def _repl(m: re.Match[str]) -> str:
+        val = lower_map.get(m.group(1).lower())
+        return val if val is not None else m.group(0)
+
+    return _WF_INPUT_INLINE_RE.sub(_repl, s)
 _PY_SHELL_MODULES: frozenset[str] = frozenset(
     {"os", "posix", "nt", "subprocess", "asyncio", "asyncio.subprocess", "pty"}
 )
@@ -2374,7 +2391,7 @@ def _extract_privileged_referenced_site_paths(
                         if _propagate_scope(cand_opt, scope_cand_paths, foreign_prefixes):
                             return True
                     for meta_name in ("action.yml", "action.yaml"):
-                        meta_rel = f"{cand_opt}/{meta_name}"
+                        meta_rel = meta_name if cand_opt == "." else f"{cand_opt}/{meta_name}"
                         if meta_rel in all_files and meta_rel != source_rel:
                             if _propagate_scope(meta_rel, scope_cand_paths, foreign_prefixes):
                                 return True
@@ -2593,6 +2610,8 @@ def _extract_privileged_referenced_site_paths(
                     return set()
                 if isinstance(expr, ast.Name):
                     return set(mod_aliases.get(expr.id, ()))
+                if isinstance(expr, ast.IfExp):
+                    return _resolve_mod_expr(expr.body, _depth + 1) | _resolve_mod_expr(expr.orelse, _depth + 1)
                 if isinstance(expr, ast.Attribute):
                     base_mods = _resolve_mod_expr(expr.value, _depth + 1)
                     return {f"{m}.{expr.attr}" for m in base_mods}
@@ -2608,6 +2627,10 @@ def _extract_privileged_referenced_site_paths(
             ) -> tuple[set[tuple[str, str]], bool]:
                 if _depth > 12:
                     return set(), False
+                if isinstance(func_expr, ast.IfExp):
+                    tb, hb = _resolve_call_targets(func_expr.body, _depth + 1)
+                    to, ho = _resolve_call_targets(func_expr.orelse, _depth + 1)
+                    return tb | to, hb or ho
                 if isinstance(func_expr, ast.Name):
                     name = func_expr.id
                     targets: set[tuple[str, str]] = set(sym_aliases.get(name, ()))
@@ -2647,62 +2670,85 @@ def _extract_privileged_referenced_site_paths(
                             return set(), True
                 return set(), False
 
+            # R21 H3: Budgeted dependency-driven worklist for alias propagation through full convergence
+            # (handles arbitrarily long sequential/reverse-ordered alias chains; fails closed on budget exhaustion).
+            flat_assigns: list[tuple[str, ast.AST]] = []
+            for tgt, rhs in assign_pairs:
+                if isinstance(tgt, ast.Name):
+                    flat_assigns.append((tgt.id, rhs))
+                elif (
+                    isinstance(tgt, (ast.Tuple, ast.List))
+                    and isinstance(rhs, (ast.Tuple, ast.List))
+                    and len(tgt.elts) == len(rhs.elts)
+                ):
+                    for te, re_node in zip(tgt.elts, rhs.elts):
+                        if isinstance(te, ast.Name):
+                            flat_assigns.append((te.id, re_node))
+
+            def _expr_referenced_names(expr: ast.AST) -> set[str]:
+                names: set[str] = set()
+                wl: list[ast.AST] = [expr]
+                seen_n = 0
+                while wl and seen_n < 64:
+                    seen_n += 1
+                    nd = wl.pop()
+                    if isinstance(nd, ast.Name):
+                        names.add(nd.id)
+                    else:
+                        wl.extend(ast.iter_child_nodes(nd))
+                return names
+
+            alias_dependents: dict[str, list[int]] = {}
+            for aidx, (_tname, arhs) in enumerate(flat_assigns):
+                for rname in _expr_referenced_names(arhs):
+                    alias_dependents.setdefault(rname, []).append(aidx)
+
+            alias_pending: list[int] = list(range(len(flat_assigns)))
+            alias_in_pending: set[int] = set(alias_pending)
+            alias_head = 0
+            alias_steps = 0
             alias_additions = 0
-            for _pass in range(4):
-                changed = False
-                for tgt, rhs in assign_pairs:
-                    if isinstance(tgt, ast.Name):
-                        new_mods = _resolve_mod_expr(rhs)
-                        if new_mods:
-                            cur_m = mod_aliases.setdefault(tgt.id, set())
-                            before = len(cur_m)
-                            cur_m.update(new_mods)
-                            delta = len(cur_m) - before
-                            if delta > 0:
-                                changed = True
-                                alias_additions += delta
-                        if isinstance(rhs, (ast.Name, ast.Attribute, ast.Call, ast.Subscript)):
-                            new_syms, _ = _resolve_call_targets(rhs)
-                            # Do not record fallback `("builtins", x)` unless `rhs` actually resolved to a known API or builtin.
-                            if isinstance(rhs, ast.Name) and rhs.id not in sym_aliases and not star_modules:
-                                new_syms = {s for s in new_syms if s in _PY_FILE_CONSUMER_QUALIFIED or s in _PY_NON_FILE_LOG_SINKS}
-                            if new_syms:
-                                cur_s = sym_aliases.setdefault(tgt.id, set())
-                                before = len(cur_s)
-                                cur_s.update(new_syms)
-                                delta = len(cur_s) - before
-                                if delta > 0:
-                                    changed = True
-                                    alias_additions += delta
-                    elif (
-                        isinstance(tgt, (ast.Tuple, ast.List))
-                        and isinstance(rhs, (ast.Tuple, ast.List))
-                        and len(tgt.elts) == len(rhs.elts)
-                    ):
-                        for te, re_node in zip(tgt.elts, rhs.elts):
-                            if isinstance(te, ast.Name):
-                                new_mods = _resolve_mod_expr(re_node)
-                                if new_mods:
-                                    cur_m = mod_aliases.setdefault(te.id, set())
-                                    before = len(cur_m)
-                                    cur_m.update(new_mods)
-                                    if len(cur_m) > before:
-                                        changed = True
-                                        alias_additions += len(cur_m) - before
-                                new_syms, _ = _resolve_call_targets(re_node)
-                                if isinstance(re_node, ast.Name) and re_node.id not in sym_aliases and not star_modules:
-                                    new_syms = {s for s in new_syms if s in _PY_FILE_CONSUMER_QUALIFIED or s in _PY_NON_FILE_LOG_SINKS}
-                                if new_syms:
-                                    cur_s = sym_aliases.setdefault(te.id, set())
-                                    before = len(cur_s)
-                                    cur_s.update(new_syms)
-                                    if len(cur_s) > before:
-                                        changed = True
-                                        alias_additions += len(cur_s) - before
-                    if alias_additions > 4096:
-                        return True
-                if not changed:
-                    break
+
+            while alias_head < len(alias_pending):
+                aidx = alias_pending[alias_head]
+                alias_head += 1
+                alias_in_pending.discard(aidx)
+                alias_steps += 1
+                if alias_steps > MAX_PRIV_DEP_ALIAS_STEPS:
+                    return True
+                tname, rhs = flat_assigns[aidx]
+                grew = False
+                new_mods = _resolve_mod_expr(rhs)
+                if new_mods:
+                    cur_m = mod_aliases.setdefault(tname, set())
+                    before = len(cur_m)
+                    cur_m.update(new_mods)
+                    delta = len(cur_m) - before
+                    if delta > 0:
+                        grew = True
+                        alias_additions += delta
+                if isinstance(rhs, (ast.Name, ast.Attribute, ast.Call, ast.Subscript, ast.IfExp)):
+                    new_syms, _ = _resolve_call_targets(rhs)
+                    # Do not record fallback `("builtins", x)` unless `rhs` actually resolved to a known API or builtin.
+                    if isinstance(rhs, ast.Name) and rhs.id not in sym_aliases and not star_modules:
+                        new_syms = {
+                            s for s in new_syms if s in _PY_FILE_CONSUMER_QUALIFIED or s in _PY_NON_FILE_LOG_SINKS
+                        }
+                    if new_syms:
+                        cur_s = sym_aliases.setdefault(tname, set())
+                        before = len(cur_s)
+                        cur_s.update(new_syms)
+                        delta = len(cur_s) - before
+                        if delta > 0:
+                            grew = True
+                            alias_additions += delta
+                if alias_additions > 4096:
+                    return True
+                if grew:
+                    for dep_idx in alias_dependents.get(tname, ()):
+                        if dep_idx not in alias_in_pending:
+                            alias_in_pending.add(dep_idx)
+                            alias_pending.append(dep_idx)
 
             def _call_kind(call_node: ast.Call) -> str:
                 targets, dyn_hazard = _resolve_call_targets(call_node.func)
@@ -2761,17 +2807,22 @@ def _extract_privileged_referenced_site_paths(
                         if encl:
                             local_file_or_shell_funcs.add(encl)
 
-            for _ in range(3):
-                added_fn = False
-                for node in all_nodes:
-                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                        if node.func.id in local_file_or_shell_funcs:
-                            encl = _enclosing_func_name(node)
-                            if encl and encl not in local_file_or_shell_funcs:
-                                local_file_or_shell_funcs.add(encl)
-                                added_fn = True
-                if not added_fn:
-                    break
+            # Budgeted convergence for transitive local file/shell helper wrappers.
+            fn_callers: dict[str, set[str]] = {}
+            for node in all_nodes:
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                    encl = _enclosing_func_name(node)
+                    if encl:
+                        fn_callers.setdefault(node.func.id, set()).add(encl)
+            fn_wl: list[str] = list(local_file_or_shell_funcs)
+            fn_head = 0
+            while fn_head < len(fn_wl):
+                callee_n = fn_wl[fn_head]
+                fn_head += 1
+                for caller_n in fn_callers.get(callee_n, ()):
+                    if caller_n not in local_file_or_shell_funcs:
+                        local_file_or_shell_funcs.add(caller_n)
+                        fn_wl.append(caller_n)
 
             def _synthesize_fstring_pat(jnode: ast.JoinedStr) -> str | None:
                 parts_f: list[str] = []
@@ -2788,18 +2839,83 @@ def _extract_privileged_referenced_site_paths(
                         return None
                 return "".join(parts_f)
 
-            # Collect variable-assigned f-string patterns (`p = f"..."`) so they bind when passed to a consumer.
+            def _is_path_shaped_fstring_pat(pat: str) -> bool:
+                return (
+                    ("/" in pat or "." in pat)
+                    and pat.strip("*?/.") != ""
+                    and not any(ch.isspace() for ch in pat)
+                )
+
+            # Collect variable-assigned f-string patterns AND function-returned f-string patterns (R20 M1, R21 H4).
             var_fstring_pats: dict[str, list[str]] = {}
-            for tgt, rhs in assign_pairs:
-                if isinstance(tgt, ast.Name) and isinstance(rhs, ast.JoinedStr):
+            func_return_fstring_pats: dict[str, list[str]] = {}
+
+            def _add_pat(store: dict[str, list[str]], key: str, pat_s: str) -> bool:
+                if key not in store and len(store) >= 256:
+                    return False
+                bucket = store.setdefault(key, [])
+                if len(bucket) < 16 and pat_s not in bucket:
+                    bucket.append(pat_s)
+                    return True
+                return False
+
+            for tname, rhs in flat_assigns:
+                if isinstance(rhs, ast.JoinedStr):
                     pat_s = _synthesize_fstring_pat(rhs)
                     if pat_s is not None:
-                        bucket = var_fstring_pats.setdefault(tgt.id, [])
-                        if len(bucket) < 16 and pat_s not in bucket and len(var_fstring_pats) <= 256:
-                            bucket.append(pat_s)
+                        _add_pat(var_fstring_pats, tname, pat_s)
+
+            # Propagate f-string patterns across variable copies (`q = p`), function returns (`return f"..."` / `return p`),
+            # and call assignments (`p = trust_path(i)`), converged with a budgeted worklist (R21 H4).
+            f_edges_var: dict[str, list[tuple[str, str]]] = {}  # src_var -> [(kind: "var"|"fn", dst_name)]
+            f_edges_fn: dict[str, list[tuple[str, str]]] = {}  # src_fn -> [(kind: "var"|"fn", dst_name)]
+            for tname, rhs in flat_assigns:
+                if isinstance(rhs, ast.Name):
+                    f_edges_var.setdefault(rhs.id, []).append(("var", tname))
+                elif isinstance(rhs, ast.Call) and isinstance(rhs.func, ast.Name):
+                    f_edges_fn.setdefault(rhs.func.id, []).append(("var", tname))
+            for node in all_nodes:
+                if isinstance(node, ast.Return) and node.value is not None:
+                    encl = _enclosing_func_name(node)
+                    if encl:
+                        if isinstance(node.value, ast.JoinedStr):
+                            pat_s = _synthesize_fstring_pat(node.value)
+                            if pat_s is not None:
+                                _add_pat(func_return_fstring_pats, encl, pat_s)
+                        elif isinstance(node.value, ast.Name):
+                            f_edges_var.setdefault(node.value.id, []).append(("fn", encl))
+                        elif isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
+                            f_edges_fn.setdefault(node.value.func.id, []).append(("fn", encl))
+
+            f_wl: list[tuple[str, str]] = [
+                ("var", k) for k in var_fstring_pats
+            ] + [
+                ("fn", k) for k in func_return_fstring_pats
+            ]
+            f_in_wl: set[tuple[str, str]] = set(f_wl)
+            f_head = 0
+            f_steps = 0
+            while f_head < len(f_wl):
+                f_kind, f_key = f_wl[f_head]
+                f_head += 1
+                f_in_wl.discard((f_kind, f_key))
+                f_steps += 1
+                if f_steps > MAX_PRIV_DEP_ALIAS_STEPS:
+                    return True
+                src_pats = var_fstring_pats.get(f_key, ()) if f_kind == "var" else func_return_fstring_pats.get(f_key, ())
+                edges = f_edges_var.get(f_key, ()) if f_kind == "var" else f_edges_fn.get(f_key, ())
+                for dst_kind, dst_name in edges:
+                    dst_store = var_fstring_pats if dst_kind == "var" else func_return_fstring_pats
+                    dst_grew = False
+                    for ps in list(src_pats):
+                        if _add_pat(dst_store, dst_name, ps):
+                            dst_grew = True
+                    if dst_grew and (dst_kind, dst_name) not in f_in_wl:
+                        f_in_wl.add((dst_kind, dst_name))
+                        f_wl.append((dst_kind, dst_name))
 
             def _fstring_consumer_class(node: ast.AST) -> str:
-                """Classify the enclosing consumer of a `JoinedStr` or f-string variable (`consumer` / `log` / `other` / `none`)."""
+                """Classify the enclosing consumer of a `JoinedStr`, f-string var, or f-string-returning call (`consumer` / `log` / `return` / `other` / `none`)."""
                 cur_n = node
                 p = parent_map.get(cur_n)
                 while p is not None:
@@ -2809,6 +2925,8 @@ def _extract_privileged_referenced_site_paths(
                         return "log"
                     if isinstance(p, ast.Assert) and p.msg is cur_n:
                         return "log"
+                    if isinstance(p, ast.Return):
+                        return "return"
                     if isinstance(p, ast.BinOp) and isinstance(p.op, ast.Div):
                         return "consumer"
                     if isinstance(p, ast.Call):
@@ -2835,7 +2953,7 @@ def _extract_privileged_referenced_site_paths(
                         if isinstance(p.func, ast.Name) and p.func.id in local_file_or_shell_funcs:
                             return "consumer"
                         return "other"
-                    if isinstance(p, (ast.Assign, ast.AnnAssign, ast.Return)):
+                    if isinstance(p, (ast.Assign, ast.AnnAssign)):
                         return "none"
                     cur_n = p
                     p = parent_map.get(cur_n)
@@ -2878,7 +2996,99 @@ def _extract_privileged_referenced_site_paths(
                     return False
                 return True
 
-            # Pass 3: Scan literals, consumer-scoped f-strings, and resolved shell/subprocess calls.
+            def _is_shell_or_env_prog(prog_node: ast.AST) -> bool:
+                if isinstance(prog_node, ast.Constant) and isinstance(prog_node.value, str):
+                    b = posixpath.basename(prog_node.value).lower()
+                    return b in _SHELL_INTERPRETER_BASENAMES or b == "env"
+                return False
+
+            def _scan_prog_and_argv_vec(prog_node: ast.AST, argv_node: ast.AST | None) -> bool:
+                """Decode `(executable, argv_sequence)` for `os.spawnv*` and `os.execv*` (R21 H5)."""
+                if isinstance(prog_node, ast.Starred):
+                    return True
+                if isinstance(argv_node, (ast.List, ast.Tuple)):
+                    # Effective invocation uses `prog_node` as executable and `argv_node.elts[1:]` as arguments
+                    # (handling renamed argv[0] AND `env <shell> -c ...`).
+                    tail_elts = list(argv_node.elts[1:]) if argv_node.elts else []
+                    if _scan_argv_shell_invocation([prog_node, *tail_elts]):
+                        return True
+                    if _scan_argv_shell_invocation(argv_node.elts):
+                        return True
+                    return False
+                if _is_shell_or_env_prog(prog_node):
+                    # Shell/env executable with non-literal argv sequence -> fail closed!
+                    return True
+                return False
+
+            def _scan_exec_or_spawn_call(call_node: ast.Call, targets: set[tuple[str, str]]) -> bool:
+                """Decode `os.spawn*`, `os.exec*`, `asyncio.create_subprocess_exec`, and `pty.spawn` using exact parameter positions (R21 H5)."""
+                if any(kw.arg is None for kw in call_node.keywords):
+                    return True
+                args = call_node.args
+                if targets & _PY_QUALIFIED_SPAWN_V:
+                    # os.spawnv(mode, path, args), spawnvp(mode, file, args), spawnve/spawnvpe(..., env)
+                    if any(isinstance(a, ast.Starred) for a in args[:3]):
+                        return True
+                    prog_n: ast.AST | None = args[1] if len(args) >= 2 else None
+                    argv_n: ast.AST | None = args[2] if len(args) >= 3 else None
+                    for kw in call_node.keywords:
+                        if kw.arg in ("path", "file") and prog_n is None:
+                            prog_n = kw.value
+                        elif kw.arg == "args" and argv_n is None:
+                            argv_n = kw.value
+                    if prog_n is not None and _scan_prog_and_argv_vec(prog_n, argv_n):
+                        return True
+                if targets & (_PY_QUALIFIED_SPAWN_L | _PY_QUALIFIED_SPAWN_LE):
+                    # os.spawnl(mode, path, arg0, ...) / os.spawnle(mode, path, arg0, ..., env)
+                    is_le = bool(targets & _PY_QUALIFIED_SPAWN_LE)
+                    if any(isinstance(a, ast.Starred) for a in (args if is_le else args[:3])):
+                        return True
+                    if len(args) >= 2:
+                        prog_n = args[1]
+                        tail_n = list(args[3:-1] if is_le else args[3:])
+                        if _scan_argv_shell_invocation([prog_n, *tail_n]):
+                            return True
+                if targets & _PY_QUALIFIED_EXEC_V:
+                    # os.execv(path, args), execvp(file, args), execve/execvpe(..., env)
+                    if any(isinstance(a, ast.Starred) for a in args[:2]):
+                        return True
+                    prog_n = args[0] if len(args) >= 1 else None
+                    argv_n = args[1] if len(args) >= 2 else None
+                    for kw in call_node.keywords:
+                        if kw.arg in ("path", "file") and prog_n is None:
+                            prog_n = kw.value
+                        elif kw.arg == "args" and argv_n is None:
+                            argv_n = kw.value
+                    if prog_n is not None and _scan_prog_and_argv_vec(prog_n, argv_n):
+                        return True
+                if targets & (_PY_QUALIFIED_EXEC_L | _PY_QUALIFIED_EXEC_LE):
+                    # os.execl(path, arg0, ...) / os.execle(path, arg0, ..., env)
+                    is_le = bool(targets & _PY_QUALIFIED_EXEC_LE)
+                    if any(isinstance(a, ast.Starred) for a in (args if is_le else args[:2])):
+                        return True
+                    if len(args) >= 1:
+                        prog_n = args[0]
+                        tail_n = list(args[2:-1] if is_le else args[2:])
+                        if _scan_argv_shell_invocation([prog_n, *tail_n]):
+                            return True
+                if targets & _PY_QUALIFIED_ASYNC_EXEC:
+                    # asyncio.create_subprocess_exec(program, *args, ...)
+                    if args and _scan_argv_shell_invocation(args):
+                        return True
+                if targets & _PY_QUALIFIED_PTY_SPAWN:
+                    # pty.spawn(argv, ...)
+                    if args:
+                        a0 = args[0]
+                        if isinstance(a0, ast.Starred):
+                            return True
+                        if isinstance(a0, (ast.List, ast.Tuple)):
+                            if _scan_argv_shell_invocation(a0.elts):
+                                return True
+                        elif _scan_argv_shell_invocation([a0]):
+                            return True
+                return False
+
+            # Pass 3: Scan literals, consumer-scoped/returned f-strings, and resolved shell/subprocess/exec/spawn calls.
             for node in all_nodes:
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
                     sv = node.value
@@ -2913,15 +3123,12 @@ def _extract_privileged_referenced_site_paths(
                             return True
                 elif isinstance(node, ast.JoinedStr):
                     cclass = _fstring_consumer_class(node)
-                    if cclass in ("consumer", "other"):
+                    if cclass in ("consumer", "other", "return"):
                         joined_pat = _synthesize_fstring_pat(node)
                         if joined_pat is not None:
-                            # For unknown ("other") calls, require path-like literal structure (`.` or `/`)
-                            # so status/display helpers never pass bare `*` to the root-file matcher (R20 M1).
-                            if cclass == "consumer" or (
-                                ("/" in joined_pat or "." in joined_pat)
-                                and joined_pat.strip("*?/.") != ""
-                            ):
+                            # For file/shell consumers emit any synthesized glob; for returned values and
+                            # unknown calls retain path-shaped patterns (R20 M1, R21 H4).
+                            if cclass == "consumer" or _is_path_shaped_fstring_pat(joined_pat):
                                 if _match_candidate_str(
                                     joined_pat,
                                     rel_dir=rel_dir,
@@ -2935,12 +3142,9 @@ def _extract_privileged_referenced_site_paths(
                                     return True
                 elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in var_fstring_pats:
                     cclass = _fstring_consumer_class(node)
-                    if cclass in ("consumer", "other"):
+                    if cclass in ("consumer", "other", "return"):
                         for joined_pat in var_fstring_pats[node.id]:
-                            if cclass == "consumer" or (
-                                ("/" in joined_pat or "." in joined_pat)
-                                and joined_pat.strip("*?/.") != ""
-                            ):
+                            if cclass == "consumer" or _is_path_shaped_fstring_pat(joined_pat):
                                 if _match_candidate_str(
                                     joined_pat,
                                     rel_dir=rel_dir,
@@ -2953,8 +3157,26 @@ def _extract_privileged_referenced_site_paths(
                                 ):
                                     return True
                 elif isinstance(node, ast.Call):
+                    # R21 H4: Propagate f-string patterns returned by local filename helpers into their callers!
+                    if isinstance(node.func, ast.Name) and node.func.id in func_return_fstring_pats:
+                        cclass_ret = _fstring_consumer_class(node)
+                        if cclass_ret in ("consumer", "other", "return"):
+                            for joined_pat in func_return_fstring_pats[node.func.id]:
+                                if cclass_ret == "consumer" or _is_path_shaped_fstring_pat(joined_pat):
+                                    if _match_candidate_str(
+                                        joined_pat,
+                                        rel_dir=rel_dir,
+                                        source_rel=source_rel,
+                                        is_canon_wf=False,
+                                        trie=trie,
+                                        foreign_prefixes=foreign_prefixes,
+                                        from_structured=True,
+                                        scope_cand_paths=scope_cand_paths,
+                                    ):
+                                        return True
+                    targets_c, dyn_hazard_c = _resolve_call_targets(node.func)
                     ck = _call_kind(node)
-                    if ck == "shell_hazard":
+                    if ck == "shell_hazard" or dyn_hazard_c:
                         return True
                     if ck == "always_shell":
                         has_starred_args = any(isinstance(a, ast.Starred) for a in node.args)
@@ -3062,18 +3284,8 @@ def _extract_privileged_referenced_site_paths(
                                 if _scan_argv_shell_invocation(cmd_node.elts):
                                     return True
                     elif ck == "exec":
-                        # Check explicit shell invocation via `create_subprocess_exec`, `os.exec*`/`spawn*`, `pty.spawn`.
-                        if node.args:
-                            if isinstance(node.args[0], (ast.List, ast.Tuple)):
-                                if _scan_argv_shell_invocation(node.args[0].elts):
-                                    return True
-                            else:
-                                # `create_subprocess_exec("sh", "-c", "cat *")` or `os.execvp("sh", ["sh", "-c", "cat *"])`
-                                if len(node.args) >= 2 and isinstance(node.args[1], (ast.List, ast.Tuple)):
-                                    if _scan_argv_shell_invocation([node.args[0], *node.args[1].elts]):
-                                        return True
-                                elif _scan_argv_shell_invocation(node.args):
-                                    return True
+                        if _scan_exec_or_spawn_call(node, targets_c):
+                            return True
             return False
 
         def _scan_text_chunk(
@@ -3165,6 +3377,7 @@ def _extract_privileged_referenced_site_paths(
             foreign_prefixes: frozenset[str],
             scope_cand_paths: frozenset[str] = frozenset(),
             propagate_scope: bool = True,
+            inputs_map: Mapping[str, str] | None = None,
         ) -> bool:
             stack: list[Any] = [root_obj]
             wf_nodes = 0
@@ -3174,30 +3387,36 @@ def _extract_privileged_referenced_site_paths(
                     return True
                 cur = stack.pop()
                 if isinstance(cur, str):
-                    if _match_candidate_str(
-                        cur,
-                        rel_dir=rel_dir,
-                        source_rel=source_rel,
-                        is_canon_wf=False,
-                        trie=trie,
-                        foreign_prefixes=foreign_prefixes,
-                        from_structured=True,
-                        scope_cand_paths=scope_cand_paths,
-                        propagate_scope=propagate_scope,
-                    ):
-                        return True
-                    if _scan_text_chunk(
-                        cur,
-                        rel_dir=rel_dir,
-                        source_rel=source_rel,
-                        is_canon_wf=False,
-                        trie=trie,
-                        foreign_prefixes=foreign_prefixes,
-                        is_yaml=False,
-                        scope_cand_paths=scope_cand_paths,
-                        propagate_scope=propagate_scope,
-                    ):
-                        return True
+                    to_scan = [cur]
+                    if inputs_map and "${{" in cur:
+                        subst = _substitute_inputs_inline(cur, inputs_map)
+                        if subst != cur:
+                            to_scan.append(subst)
+                    for sval in to_scan:
+                        if _match_candidate_str(
+                            sval,
+                            rel_dir=rel_dir,
+                            source_rel=source_rel,
+                            is_canon_wf=False,
+                            trie=trie,
+                            foreign_prefixes=foreign_prefixes,
+                            from_structured=True,
+                            scope_cand_paths=scope_cand_paths,
+                            propagate_scope=propagate_scope,
+                        ):
+                            return True
+                        if _scan_text_chunk(
+                            sval,
+                            rel_dir=rel_dir,
+                            source_rel=source_rel,
+                            is_canon_wf=False,
+                            trie=trie,
+                            foreign_prefixes=foreign_prefixes,
+                            is_yaml=False,
+                            scope_cand_paths=scope_cand_paths,
+                            propagate_scope=propagate_scope,
+                        ):
+                            return True
                 elif isinstance(cur, dict):
                     if wf_nodes + len(stack) + len(cur) * 2 > MAX_PRIV_DEP_JSON_NODES:
                         return True
@@ -3288,6 +3507,30 @@ def _extract_privileged_referenced_site_paths(
             tuple[str, frozenset[str], frozenset[str], tuple[tuple[str, str], ...]],
             tuple[frozenset[str], frozenset[str], frozenset[str]],
         ] = {}
+        scanned_action_calls: set[
+            tuple[str, frozenset[str], frozenset[str], tuple[tuple[str, str], ...]]
+        ] = set()
+        trie_cache: dict[tuple[frozenset[str], frozenset[str]], Mapping[str, Any]] = {}
+
+        def _build_checkout_trie_budgeted(
+            cand_paths: frozenset[str], foreign_prefixes: frozenset[str]
+        ) -> tuple[Mapping[str, Any], bool]:
+            """Build or reuse a checkout-prefix trie, charging `resolve_steps` BEFORE rebuilding (R21 M2)."""
+            nonlocal resolve_steps
+            if not cand_paths and not foreign_prefixes:
+                return _DEFAULT_CHECKOUT_TRIE, False
+            key = (cand_paths, foreign_prefixes)
+            cached = trie_cache.get(key)
+            if cached is not None:
+                return cached, False
+            seg_cost = sum(p.count("/") + 1 for p in cand_paths)
+            resolve_steps += 1 + len(_CHECKOUT_PREFIX_NAMES) + len(cand_paths) + len(foreign_prefixes) + seg_cost
+            if resolve_steps > MAX_PRIV_DEP_RESOLVE_STEPS:
+                return _DEFAULT_CHECKOUT_TRIE, True
+            built = _build_checkout_trie((_CHECKOUT_PREFIX_NAMES - foreign_prefixes) | cand_paths)
+            if len(trie_cache) < 1024:
+                trie_cache[key] = built
+            return built, False
 
         def _load_action_doc_cached(action_rel: str) -> tuple[dict[str, Any] | None, bool]:
             """Read and strictly parse a local composite action YAML once, sharing the global byte budget (R20 H1)."""
@@ -3326,7 +3569,7 @@ def _extract_privileged_referenced_site_paths(
             trie: Mapping[str, Any],
             foreign_prefixes: frozenset[str],
         ) -> tuple[list[str], bool]:
-            """Resolve a step's local `uses:` reference to repo-relative `action.yml`/`action.yaml` path(s) (R20 H1)."""
+            """Resolve a step's local `uses:` reference (including repo root `./`) to `action.yml`/`action.yaml` path(s) (R20 H1, R21 H2)."""
             s = uses_str.strip()
             if not s or len(s) > 1024:
                 return [], len(s) > 1024
@@ -3335,14 +3578,16 @@ def _extract_privileged_referenced_site_paths(
                 tail = s[m_act.end() :]
                 cand_root = posixpath.normpath(posixpath.join(rel_dir, tail) if rel_dir else tail)
                 raw_cands = [cand_root] if not cand_root.startswith("..") else []
-            elif s.startswith("./") or s.startswith("../"):
+            elif s == "." or s.startswith("./") or s.startswith("../"):
                 trimmed = _strip_leading_dot_slashes(s)
-                cand_root = posixpath.normpath(trimmed)
+                cand_root = posixpath.normpath(trimmed) if trimmed else "."
                 raw_cands, exhausted = _peel_checkout_budgeted(
                     cand_root, trie=trie, foreign_prefixes=foreign_prefixes
                 )
                 if exhausted:
                     return [], True
+                if cand_root == "." and "." not in raw_cands:
+                    raw_cands.append(".")
                 if rel_dir and s.startswith("../"):
                     rel_opt = posixpath.normpath(posixpath.join(rel_dir, s))
                     if not rel_opt.startswith("..") and rel_opt not in raw_cands:
@@ -3352,7 +3597,12 @@ def _extract_privileged_referenced_site_paths(
 
             found: list[str] = []
             for cand in raw_cands:
-                if not cand or cand == "." or cand.startswith(".."):
+                if not cand or cand.startswith(".."):
+                    continue
+                if cand == ".":
+                    for meta_name in ("action.yml", "action.yaml"):
+                        if meta_name in all_files and meta_name not in found:
+                            found.append(meta_name)
                     continue
                 if cand in all_files and posixpath.basename(cand).lower() in ("action.yml", "action.yaml"):
                     if cand not in found:
@@ -3396,33 +3646,24 @@ def _extract_privileged_referenced_site_paths(
             visiting: frozenset[str] = frozenset(),
             scan_steps: bool = True,
         ) -> tuple[frozenset[str], frozenset[str], frozenset[str], bool]:
-            """Execute steps in order, carrying direct AND nested composite-action checkouts to later steps (R20 H1)."""
+            """Execute steps in order with immutable scope reuse, budgeted trie rebuilds, exact unconditional/conditional composite merges, and input-aware action scanning (R20 H1, R21 H1/H2/M1/M2)."""
             nonlocal resolve_steps
-            cur_cand: set[str] = set(init_cand)
-            cur_foreign: set[str] = set(init_foreign)
-            union_cand: set[str] = set(init_cand)
-            cached_scope_key: tuple[frozenset[str], frozenset[str]] | None = None
-            step_trie: Mapping[str, Any] = _DEFAULT_CHECKOUT_TRIE
-
-            def _ensure_trie() -> tuple[Mapping[str, Any], frozenset[str], frozenset[str]]:
-                nonlocal cached_scope_key, step_trie
-                fc = frozenset(cur_cand)
-                ff = frozenset(cur_foreign)
-                key = (fc, ff)
-                if key != cached_scope_key:
-                    cached_scope_key = key
-                    step_trie = (
-                        _build_checkout_trie((_CHECKOUT_PREFIX_NAMES - ff) | fc)
-                        if (fc or ff)
-                        else _DEFAULT_CHECKOUT_TRIE
-                    )
-                return step_trie, fc, ff
+            fc_state: frozenset[str] = init_cand
+            ff_state: frozenset[str] = init_foreign
+            union_cand_state: frozenset[str] = init_cand
+            trie_state, init_exhausted = _build_checkout_trie_budgeted(fc_state, ff_state)
+            if init_exhausted:
+                return frozenset(), frozenset(), frozenset(), True
 
             for step in steps:
                 if not isinstance(step, dict):
                     continue
-                trie_now, fc_now, ff_now = _ensure_trie()
+                resolve_steps += 1
+                if resolve_steps > MAX_PRIV_DEP_RESOLVE_STEPS:
+                    return frozenset(), frozenset(), frozenset(), True
                 step_is_cond = "if" in step and step.get("if") is not None
+                fc_next = fc_state
+                ff_next = ff_state
 
                 co_path, is_foreign = _extract_step_checkout(
                     step, site_repo_slug=site_repo_slug, inputs_map=inputs_map
@@ -3430,19 +3671,18 @@ def _extract_privileged_referenced_site_paths(
                 if co_path is not None:
                     if is_foreign:
                         if not step_is_cond:
-                            cur_foreign.add(co_path)
-                            cur_foreign.add(co_path.lower())
-                            cur_cand.discard(co_path)
+                            ff_next = ff_state | frozenset((co_path, co_path.lower()))
+                            fc_next = fc_state - frozenset((co_path,))
                     else:
-                        cur_cand.add(co_path)
-                        union_cand.add(co_path)
-                        cur_foreign.discard(co_path)
-                        cur_foreign.discard(co_path.lower())
+                        fc_next = fc_state | frozenset((co_path,))
+                        ff_next = ff_state - frozenset((co_path, co_path.lower()))
+                        if co_path not in union_cand_state:
+                            union_cand_state = union_cand_state | frozenset((co_path,))
                 else:
                     raw_uses = step.get("uses")
                     if isinstance(raw_uses, str):
                         act_rels, exhausted = _resolve_local_action_targets(
-                            raw_uses, rel_dir=rel_dir, trie=trie_now, foreign_prefixes=ff_now
+                            raw_uses, rel_dir=rel_dir, trie=trie_state, foreign_prefixes=ff_state
                         )
                         if exhausted:
                             return frozenset(), frozenset(), frozenset(), True
@@ -3457,9 +3697,9 @@ def _extract_privileged_referenced_site_paths(
                             act_doc, load_failed = _load_action_doc_cached(act_rel)
                             if load_failed:
                                 return frozenset(), frozenset(), frozenset(), True
-                            sub_cand: frozenset[str] = fc_now
-                            sub_foreign: frozenset[str] = ff_now
-                            sub_union: frozenset[str] = fc_now
+                            sub_cand: frozenset[str] = fc_next
+                            sub_foreign: frozenset[str] = ff_next
+                            sub_union: frozenset[str] = fc_next
                             if (
                                 isinstance(act_doc, dict)
                                 and isinstance(act_doc.get("runs"), dict)
@@ -3468,63 +3708,75 @@ def _extract_privileged_referenced_site_paths(
                                 child_inputs = _build_child_action_inputs(act_doc, step.get("with"), inputs_map)
                                 cache_key = (
                                     act_rel,
-                                    fc_now,
-                                    ff_now,
+                                    fc_next,
+                                    ff_next,
                                     tuple(sorted(child_inputs.items())),
                                 )
-                                cached_eff = action_effect_cache.get(cache_key)
-                                if cached_eff is not None and not (visiting & {act_rel}):
+                                need_scan_child = scan_steps and (cache_key not in scanned_action_calls)
+                                cached_eff = None if need_scan_child else action_effect_cache.get(cache_key)
+                                if cached_eff is not None:
                                     sub_cand, sub_foreign, sub_union = cached_eff
                                 else:
+                                    if need_scan_child:
+                                        if len(scanned_action_calls) >= 4096:
+                                            return frozenset(), frozenset(), frozenset(), True
+                                        scanned_action_calls.add(cache_key)
                                     sub_cand, sub_foreign, sub_union, sub_failed = _apply_steps_with_composite_effects(
                                         act_doc["runs"]["steps"],
                                         rel_dir=posixpath.dirname(act_rel),
                                         source_rel=act_rel,
-                                        init_cand=fc_now,
-                                        init_foreign=ff_now,
+                                        init_cand=fc_next,
+                                        init_foreign=ff_next,
                                         inputs_map=child_inputs,
                                         depth=depth + 1,
                                         visiting=visiting | {act_rel},
-                                        scan_steps=False,
+                                        scan_steps=need_scan_child,
                                     )
                                     if sub_failed:
                                         return frozenset(), frozenset(), frozenset(), True
                                     if len(action_effect_cache) < 4096:
                                         action_effect_cache[cache_key] = (sub_cand, sub_foreign, sub_union)
                             if scan_steps:
-                                # Propagate caller's pre-call scope (plus any input-resolved candidate checkouts)
-                                # into the composite action so its own scan sees both inherited and caller-parameterized dirs.
-                                prop_cand = fc_now | (sub_union - fc_now) if step.get("with") else fc_now
-                                if _propagate_scope(act_rel, prop_cand, ff_now):
+                                # R21 H1: Always propagate both incoming scope AND resolved checkout dirs
+                                # (including default-input checkouts) to the action's manifest scan!
+                                prop_cand = fc_next | sub_union
+                                if _propagate_scope(act_rel, prop_cand, ff_next):
                                     return frozenset(), frozenset(), frozenset(), True
-                            # Carry composite checkout effects back to later steps of the invoking job/action!
-                            added_cand = sub_cand - fc_now
-                            added_union = sub_union - fc_now
-                            cur_cand.update(added_cand)
-                            union_cand.update(added_union)
-                            for cp in added_union:
-                                cur_foreign.discard(cp)
-                                cur_foreign.discard(cp.lower())
+                            # R21 M1: Unconditional calls adopt the child's exact post-call scope (including
+                            # foreign replacements of prior candidate dirs); conditional calls conservatively
+                            # join pre-call and post-call states (union candidate, intersect foreign).
                             if not step_is_cond:
-                                added_foreign = sub_foreign - ff_now
-                                for fp in added_foreign:
-                                    if fp not in cur_cand and fp.lower() not in {c.lower() for c in cur_cand}:
-                                        cur_foreign.add(fp)
+                                fc_next = sub_cand
+                                ff_next = sub_foreign
+                            else:
+                                fc_next = fc_next | sub_cand
+                                cand_low = {c.lower() for c in fc_next}
+                                ff_next = frozenset(
+                                    fp for fp in (ff_next & sub_foreign) if fp not in fc_next and fp.lower() not in cand_low
+                                )
+                            union_cand_state = union_cand_state | sub_union
+
+                if fc_next != fc_state or ff_next != ff_state:
+                    fc_state = fc_next
+                    ff_state = ff_next
+                    trie_state, trie_exhausted = _build_checkout_trie_budgeted(fc_state, ff_state)
+                    if trie_exhausted:
+                        return frozenset(), frozenset(), frozenset(), True
 
                 if scan_steps:
-                    trie_post, fc_post, ff_post = _ensure_trie()
                     if _scan_workflow_node(
                         step,
                         rel_dir=rel_dir,
                         source_rel=source_rel,
-                        trie=trie_post,
-                        foreign_prefixes=ff_post,
-                        scope_cand_paths=fc_post,
+                        trie=trie_state,
+                        foreign_prefixes=ff_state,
+                        scope_cand_paths=fc_state,
                         propagate_scope=True,
+                        inputs_map=inputs_map,
                     ):
                         return frozenset(), frozenset(), frozenset(), True
 
-            return frozenset(cur_cand), frozenset(cur_foreign), frozenset(union_cand), False
+            return fc_state, ff_state, union_cand_state, False
 
         while True:
             rel: str | None = None
@@ -3647,11 +3899,9 @@ def _extract_privileged_referenced_site_paths(
                                 rem_foreign = frozenset(
                                     fp for fp in f_foreign if fp not in u_cand and fp.lower() not in {c.lower() for c in u_cand}
                                 )
-                                rem_trie: Mapping[str, Any] = (
-                                    _build_checkout_trie((_CHECKOUT_PREFIX_NAMES - rem_foreign) | u_cand)
-                                    if (u_cand or rem_foreign)
-                                    else _DEFAULT_CHECKOUT_TRIE
-                                )
+                                rem_trie, rem_exhausted = _build_checkout_trie_budgeted(u_cand, rem_foreign)
+                                if rem_exhausted:
+                                    return _bind_all_conservatively()
                                 non_step_job = {jk: jv for jk, jv in job_obj.items() if jk != "steps"}
                                 if non_step_job and _scan_workflow_node(
                                     non_step_job,
@@ -3688,12 +3938,9 @@ def _extract_privileged_referenced_site_paths(
 
             inherited_cand = file_cand_prefixes.get(rel, frozenset())
             inherited_foreign = file_foreign_prefixes.get(rel, frozenset())
-            if inherited_cand or inherited_foreign:
-                file_trie: Mapping[str, Any] = _build_checkout_trie(
-                    (_CHECKOUT_PREFIX_NAMES - inherited_foreign) | inherited_cand
-                )
-            else:
-                file_trie = _DEFAULT_CHECKOUT_TRIE
+            file_trie, ft_exhausted = _build_checkout_trie_budgeted(inherited_cand, inherited_foreign)
+            if ft_exhausted:
+                return _bind_all_conservatively()
 
             if is_json_file:
                 stack: list[Any] = [parsed_json]
@@ -3776,27 +4023,42 @@ def _extract_privileged_referenced_site_paths(
                     except _WorkflowYamlUnsupported:
                         return _bind_all_conservatively()
                     parsed_action_cache[rel] = act_doc
+                default_inputs = _build_child_action_inputs(act_doc, None, None)
                 runs_obj = act_doc.get("runs")
                 if isinstance(runs_obj, dict) and isinstance(runs_obj.get("steps"), list):
-                    _a_cand, a_foreign, a_union, act_failed = _apply_steps_with_composite_effects(
-                        runs_obj["steps"],
-                        rel_dir=rel_dir,
-                        source_rel=rel,
-                        init_cand=inherited_cand,
-                        init_foreign=inherited_foreign,
-                        visiting=frozenset({rel}),
-                        scan_steps=True,
+                    standalone_key = (
+                        rel,
+                        inherited_cand,
+                        inherited_foreign,
+                        tuple(sorted(default_inputs.items())),
                     )
-                    if act_failed:
-                        return _bind_all_conservatively()
+                    cached_act_eff = action_effect_cache.get(standalone_key)
+                    if standalone_key in scanned_action_calls and cached_act_eff is not None:
+                        _a_cand, a_foreign, a_union = cached_act_eff
+                    else:
+                        if len(scanned_action_calls) >= 4096:
+                            return _bind_all_conservatively()
+                        scanned_action_calls.add(standalone_key)
+                        _a_cand, a_foreign, a_union, act_failed = _apply_steps_with_composite_effects(
+                            runs_obj["steps"],
+                            rel_dir=rel_dir,
+                            source_rel=rel,
+                            init_cand=inherited_cand,
+                            init_foreign=inherited_foreign,
+                            inputs_map=default_inputs,
+                            visiting=frozenset({rel}),
+                            scan_steps=True,
+                        )
+                        if act_failed:
+                            return _bind_all_conservatively()
+                        if len(action_effect_cache) < 4096:
+                            action_effect_cache[standalone_key] = (_a_cand, a_foreign, a_union)
                     rem_act_foreign = frozenset(
                         fp for fp in a_foreign if fp not in a_union and fp.lower() not in {c.lower() for c in a_union}
                     )
-                    eff_trie: Mapping[str, Any] = (
-                        _build_checkout_trie((_CHECKOUT_PREFIX_NAMES - rem_act_foreign) | a_union)
-                        if (a_union or rem_act_foreign)
-                        else _DEFAULT_CHECKOUT_TRIE
-                    )
+                    eff_trie, eff_exhausted = _build_checkout_trie_budgeted(a_union, rem_act_foreign)
+                    if eff_exhausted:
+                        return _bind_all_conservatively()
                     non_step_act = {
                         ak: ({rk: rv for rk, rv in av.items() if rk != "steps"} if ak == "runs" else av)
                         for ak, av in act_doc.items()
@@ -3809,6 +4071,7 @@ def _extract_privileged_referenced_site_paths(
                         foreign_prefixes=rem_act_foreign,
                         scope_cand_paths=a_union,
                         propagate_scope=True,
+                        inputs_map=default_inputs,
                     ):
                         return _bind_all_conservatively()
                 else:
@@ -3820,6 +4083,7 @@ def _extract_privileged_referenced_site_paths(
                         foreign_prefixes=inherited_foreign,
                         scope_cand_paths=inherited_cand,
                         propagate_scope=True,
+                        inputs_map=default_inputs,
                     ):
                         return _bind_all_conservatively()
             else:

@@ -4340,6 +4340,272 @@ class ReleasePipelineTests(unittest.TestCase):
                 _ex, _dr, inc_w = _RP._extract_privileged_referenced_site_paths(m2_wide)
             self.assertTrue(inc_w)
 
+    def test_r21_h1_to_h5_m1_m2_regressions(self) -> None:
+        """Direct regression suite for ALL Round 21 findings: H1, H2, H3, H4, H5, M1, M2."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # R21 H1: Action input default used for checkout + internal read when caller omits `with:`
+            # (both literal default dir read AND `${{ inputs.dest }}` inline read)!
+            for variant, read_cmd in (
+                ("literal", "cat default-co/host-1-trust.json"),
+                ("expr", "cat ${{ inputs.dest }}/host-1-trust.json"),
+            ):
+                sa, sb = d / f"r21-h1-{variant}-a", d / f"r21-h1-{variant}-b"
+                for root, tv in ((sa, '{"v": 1}\n'), (sb, '{"v": 2}\n')):
+                    (root / ".github" / "workflows").mkdir(parents=True)
+                    (root / ".github" / "actions" / "prep").mkdir(parents=True)
+                    (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                    (root / ".github" / "actions" / "prep" / "action.yml").write_text(
+                        "name: prep\n"
+                        "inputs:\n"
+                        "  dest:\n"
+                        "    default: default-co\n"
+                        "runs:\n"
+                        "  using: composite\n"
+                        "  steps:\n"
+                        "    - uses: actions/checkout@v4\n"
+                        "      with:\n"
+                        "        path: ${{ inputs.dest }}\n"
+                        f"    - run: {read_cmd}\n",
+                        encoding="utf-8",
+                    )
+                    (root / ".github" / "workflows" / "ci.yml").write_text(
+                        "on: [push]\n"
+                        "jobs:\n"
+                        "  caller:\n"
+                        "    steps:\n"
+                        "      - uses: ./.github/actions/prep\n",
+                        encoding="utf-8",
+                    )
+                self.assertIsNotNone(
+                    _RP.classify_site_diff_plugin_free(sa, sb, site_repo="org/site-private"),
+                    f"R21 H1 ({variant}): action input default must be visible to internal reads",
+                )
+
+            # R21 H2: Repo-root composite action (`uses: ./`) exports checkout effects to later caller steps
+            # (with separate-job negative control)!
+            s2a, s2b = d / "r21-h2-pos-a", d / "r21-h2-pos-b"
+            for root, tv in ((s2a, '{"v": 1}\n'), (s2b, '{"v": 2}\n')):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                (root / "action.yml").write_text(
+                    "name: root-act\n"
+                    "runs:\n"
+                    "  using: composite\n"
+                    "  steps:\n"
+                    "    - uses: actions/checkout@v4\n"
+                    "      with:\n"
+                    "        path: root-co\n",
+                    encoding="utf-8",
+                )
+                (root / ".github" / "workflows" / "ci.yml").write_text(
+                    "on: [push]\n"
+                    "jobs:\n"
+                    "  caller:\n"
+                    "    steps:\n"
+                    "      - uses: ./\n"
+                    "      - run: cat root-co/host-1-trust.json\n",
+                    encoding="utf-8",
+                )
+            self.assertIsNotNone(
+                _RP.classify_site_diff_plugin_free(s2a, s2b, site_repo="org/site-private"),
+                "R21 H2: repo-root action (`uses: ./`) must export checkout effects to caller",
+            )
+
+            s2na, s2nb = d / "r21-h2-neg-a", d / "r21-h2-neg-b"
+            for root, tv in ((s2na, '{"v": 1}\n'), (s2nb, '{"v": 2}\n')):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                (root / "action.yml").write_text(
+                    "name: root-act\n"
+                    "runs:\n"
+                    "  using: composite\n"
+                    "  steps:\n"
+                    "    - uses: actions/checkout@v4\n"
+                    "      with:\n"
+                    "        path: root-co\n",
+                    encoding="utf-8",
+                )
+                (root / ".github" / "workflows" / "ci.yml").write_text(
+                    "on: [push]\n"
+                    "jobs:\n"
+                    "  j1:\n"
+                    "    steps:\n"
+                    "      - uses: ./\n"
+                    "  j2:\n"
+                    "    steps:\n"
+                    "      - run: cat root-co/host-1-trust.json\n",
+                    encoding="utf-8",
+                )
+            self.assertIsNone(
+                _RP.classify_site_diff_plugin_free(s2na, s2nb, site_repo="org/site-private"),
+                "R21 H2 negative control: separate job must not inherit repo-root action checkout",
+            )
+
+            # R21 H3: Long alias chain (>4 hops) converges via worklist, and budget exhaustion fails closed!
+            h3a, h3b = d / "r21-h3-a", d / "r21-h3-b"
+            long_chain_py = (
+                "import os\n"
+                "m0 = os\n"
+                "m1 = m0\n"
+                "m2 = m1\n"
+                "m3 = m2\n"
+                "m4 = m3\n"
+                "m5 = m4\n"
+                "m6 = m5\n"
+                "f0 = m6.system\n"
+                "f1 = f0\n"
+                "f2 = f1\n"
+                "f3 = f2\n"
+                "f4 = f3\n"
+                "f5 = f4\n"
+                'f5("cat *")\n'
+            )
+            for root, tv in ((h3a, '{"v": 1}\n'), (h3b, '{"v": 2}\n')):
+                (root / "scripts").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                (root / "scripts" / "chain.py").write_text(long_chain_py, encoding="utf-8")
+            self.assertIsNotNone(
+                _RP.classify_site_diff_plugin_free(h3a, h3b),
+                "R21 H3: 12-hop alias chain must converge and tokenize shell call",
+            )
+            with mock.patch.object(_RP, "MAX_PRIV_DEP_ALIAS_STEPS", 5):
+                _ex, _dr, inc_h3 = _RP._extract_privileged_referenced_site_paths(h3a)
+            self.assertTrue(inc_h3, "R21 H3: alias worklist exhaustion must fail closed")
+
+            # R21 H4: Returned formatted filename helper binds trust file (both local caller & library return),
+            # while status-only returned log helper stays negative control!
+            for case_n, py_src in (
+                (
+                    "local_caller",
+                    'def trust_path(i):\n    return f"host-{i}-trust.json"\nopen(trust_path(1)).read()\n',
+                ),
+                (
+                    "library_return",
+                    'def trust_path(i):\n    return f"host-{i}-trust.json"\n',
+                ),
+                (
+                    "bare_return_to_open",
+                    'def pick(x):\n    return f"{x}"\nopen(pick("a")).read()\n',
+                ),
+            ):
+                pa, pb = d / f"r21-h4-{case_n}-a", d / f"r21-h4-{case_n}-b"
+                for root, tv in ((pa, '{"v": 1}\n'), (pb, '{"v": 2}\n')):
+                    (root / "scripts").mkdir(parents=True)
+                    (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                    (root / "scripts" / "paths.py").write_text(py_src, encoding="utf-8")
+                self.assertIsNotNone(
+                    _RP.classify_site_diff_plugin_free(pa, pb),
+                    f"R21 H4 ({case_n}): returned formatted filename must bind trust file",
+                )
+
+            h4_na, h4_nb = d / "r21-h4-logneg-a", d / "r21-h4-logneg-b"
+            log_helper_py = (
+                "import logging\n"
+                "def fmt_status(s):\n"
+                "    return f'{s}'\n"
+                "logging.info(fmt_status('ok'))\n"
+            )
+            for root, tv in ((h4_na, '{"v": 1}\n'), (h4_nb, '{"v": 2}\n')):
+                (root / "scripts").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                (root / "scripts" / "log_only.py").write_text(log_helper_py, encoding="utf-8")
+            self.assertIsNone(
+                _RP.classify_site_diff_plugin_free(h4_na, h4_nb),
+                "R21 H4 negative control: logging-only returned f-string must not trigger hold",
+            )
+
+            # R21 H5: `os.spawn*` (mode first, executable second!) & `os.exec*` vector and variadic forms!
+            for sp_name, sp_py in (
+                ("spawnv", 'import os\nos.spawnv(os.P_WAIT, "/bin/sh", ["sh", "-c", "cat *"])\n'),
+                ("spawnvp_env", 'import os\nos.spawnvp(os.P_WAIT, "env", ["env", "bash", "-c", "cat *"])\n'),
+                ("spawnl", 'import os\nos.spawnl(os.P_WAIT, "/bin/sh", "sh", "-c", "cat *")\n'),
+                ("spawnle", 'import os\nenv = {}\nos.spawnle(os.P_WAIT, "/bin/sh", "sh", "-c", "cat *", env)\n'),
+                ("execv", 'import os\nos.execv("/bin/sh", ["sh", "-c", "cat *"])\n'),
+                ("execl", 'import os\nos.execl("/bin/sh", "sh", "-c", "cat *")\n'),
+            ):
+                sa, sb = d / f"r21-h5-{sp_name}-a", d / f"r21-h5-{sp_name}-b"
+                for root, tv in ((sa, '{"v": 1}\n'), (sb, '{"v": 2}\n')):
+                    (root / "scripts").mkdir(parents=True)
+                    (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                    (root / "scripts" / "run.py").write_text(sp_py, encoding="utf-8")
+                self.assertIsNotNone(
+                    _RP.classify_site_diff_plugin_free(sa, sb),
+                    f"R21 H5 ({sp_name}): must decode spawn/exec signature and tokenize shell command",
+                )
+            # Negative control for R21 H5: non-shell `os.spawnle` with dynamic `env` dict does not false-hold!
+            h5_na, h5_nb = d / "r21-h5-neg-a", d / "r21-h5-neg-b"
+            for root, tv in ((h5_na, '{"v": 1}\n'), (h5_nb, '{"v": 2}\n')):
+                (root / "scripts").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                (root / "scripts" / "echo.py").write_text(
+                    'import os\nenv = os.environ.copy()\nos.spawnle(os.P_WAIT, "/bin/echo", "echo", "ok", env)\n',
+                    encoding="utf-8",
+                )
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(h5_na, h5_nb))
+
+            # R21 M1: Unconditional foreign replacement inside composite clears stale candidate dir in caller;
+            # conditional foreign replacement conservatively preserves candidate dir!
+            for mode_name, cond_line, expect_bound in (
+                ("unconditional", "", False),
+                ("conditional", "        if: always()\n", True),
+            ):
+                ma, mb = d / f"r21-m1-{mode_name}-a", d / f"r21-m1-{mode_name}-b"
+                for root, tv in ((ma, '{"v": 1}\n'), (mb, '{"v": 2}\n')):
+                    (root / ".github" / "workflows").mkdir(parents=True)
+                    (root / ".github" / "actions" / "swap").mkdir(parents=True)
+                    (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                    (root / ".github" / "actions" / "swap" / "action.yml").write_text(
+                        "name: swap\n"
+                        "runs:\n"
+                        "  using: composite\n"
+                        "  steps:\n"
+                        "    - uses: actions/checkout@v4\n"
+                        "      with:\n"
+                        "        repository: other/foreign-repo\n"
+                        "        path: work\n",
+                        encoding="utf-8",
+                    )
+                    (root / ".github" / "workflows" / "ci.yml").write_text(
+                        "on: [push]\n"
+                        "jobs:\n"
+                        "  caller:\n"
+                        "    steps:\n"
+                        "      - uses: actions/checkout@v4\n"
+                        "        with:\n"
+                        "          path: work\n"
+                        "      - uses: ./.github/actions/swap\n"
+                        f"{cond_line}"
+                        "      - run: cat work/host-1-trust.json\n",
+                        encoding="utf-8",
+                    )
+                res_m1 = _RP.classify_site_diff_plugin_free(ma, mb, site_repo="org/site-private")
+                if expect_bound:
+                    self.assertIsNotNone(res_m1, "R21 M1: conditional foreign replacement must stay conservative")
+                else:
+                    self.assertIsNone(res_m1, "R21 M1: unconditional foreign replacement must clear stale candidate dir")
+
+            # R21 M2: Sequence of distinct checkouts charges `MAX_PRIV_DEP_RESOLVE_STEPS` before trie rebuilds!
+            m2_dir = d / "r21-m2-trie"
+            (m2_dir / ".github" / "workflows").mkdir(parents=True)
+            (m2_dir / "host-1-trust.json").write_text('{"v": 1}\n', encoding="utf-8")
+            co_steps = "".join(
+                f"      - uses: actions/checkout@v4\n        with:\n          path: dir-{i}\n"
+                for i in range(40)
+            )
+            (m2_dir / ".github" / "workflows" / "ci.yml").write_text(
+                "on: [push]\njobs:\n  many:\n    steps:\n" + co_steps,
+                encoding="utf-8",
+            )
+            with mock.patch.object(_RP, "MAX_PRIV_DEP_RESOLVE_STEPS", 100):
+                _ex, _dr, inc_m2 = _RP._extract_privileged_referenced_site_paths(
+                    m2_dir, site_repo="org/site-private"
+                )
+            self.assertTrue(inc_m2, "R21 M2: repeated trie rebuilds must charge MAX_PRIV_DEP_RESOLVE_STEPS and fail closed")
+
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")
         rel_text = (REPO / "deploy" / "ci" / "site-private-release.yml").read_text(encoding="utf-8")
