@@ -999,7 +999,7 @@ def test_m3_malformed_foreign_records_and_platform_any_missing_launchd_raise_com
         device_trust=load_document(priv / "device-trust.json").data,
     )
 
-    # 1. schemas=None + unhashable `role: [bad]` -> CompileError with source path:line (never TypeError!)
+    # 1. schemas=None with overrides -> refused fail-closed (complete services schema required!)
     alice_bad_role = tmp_path / "alice-bad-role"
     alice_bad_role.mkdir()
     bad_role_yml = alice_bad_role / "services.yml"
@@ -1018,7 +1018,7 @@ def test_m3_malformed_foreign_records_and_platform_any_missing_launchd_raise_com
         "    managed_by: cfengine\n",
         encoding="utf-8",
     )
-    with pytest.raises(CompileError) as exc_info:
+    with pytest.raises(CompileError, match="requires trusted tendcf Schemas"):
         compile_host(
             model,
             host,
@@ -1027,8 +1027,61 @@ def test_m3_malformed_foreign_records_and_platform_any_missing_launchd_raise_com
             tendcf_root=tendcf,
             site_lock=site_lock,
         )
-    assert f"{bad_role_yml.resolve()}:10" in str(exc_info.value)
-    assert "invalid `role`" in str(exc_info.value)
+
+    # 1b. schemas=schemas with nested invalid launchd.label list -> CompileError (never TypeError!)
+    alice_bad_label = tmp_path / "alice-bad-label"
+    alice_bad_label.mkdir()
+    (alice_bad_label / "services.yml").write_text(
+        "contract_version: 4\n"
+        "domains:\n  supervision:\n    description: d\n"
+        "bundles:\n  web:\n    description: b\n    domain: supervision\n"
+        "services:\n"
+        "  - name: broken\n"
+        "    domain: supervision\n"
+        "    bundle: web\n"
+        "    platform: macos\n"
+        "    hosts: [mac]\n"
+        "    runs_as: _www\n"
+        "    command: [/usr/bin/true]\n"
+        "    managed_by: cfengine\n"
+        "    launchd:\n      label: [not-a-string]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CompileError, match="override 'alice'.*launchd"):
+        compile_host(
+            model,
+            host,
+            schemas=schemas,
+            overrides={"alice": alice_bad_label},
+            tendcf_root=tendcf,
+            site_lock=site_lock,
+        )
+
+    # 1c. schemas=schemas with interlock missing pre_action -> CompileError (never KeyError!)
+    alice_bad_il = tmp_path / "alice-bad-il"
+    alice_bad_il.mkdir()
+    (alice_bad_il / "services.yml").write_text(
+        "contract_version: 4\n"
+        "domains:\n  supervision:\n    description: d\n"
+        "bundles:\n  web:\n    description: b\n    domain: supervision\n"
+        "    interlocks:\n"
+        "      - id: no-preaction\n"
+        "        description: missing pre_action\n"
+        "        defines_class: no_pre\n"
+        "        blocks: enclosing-bundle\n"
+        "        report: true\n"
+        "services: []\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CompileError, match="override 'alice'.*pre_action"):
+        compile_host(
+            model,
+            host,
+            schemas=schemas,
+            overrides={"alice": alice_bad_il},
+            tendcf_root=tendcf,
+            site_lock=site_lock,
+        )
 
     # 2. schemas=schemas + `platform: any` omitting `launchd:` on macOS -> CompileError with path:line (never KeyError!)
     alice_any = tmp_path / "alice-any"
@@ -1257,3 +1310,210 @@ def test_l3_depends_on_rewriting_control_interlock_collisions_and_systemd_confli
         and "/alice/services.yml:22" in e
         for e in errs
     ), errs
+
+
+# ---------------------------------------------------------------------------
+# 5. Round 2 frontier review regressions (R2 H1, H2, M1, M2)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_h1_cli_directory_replacement_between_model_and_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import tendcf.cli as cli_mod
+
+    ops = tmp_path / "tendcf-ops"
+    priv = ops / "tendcf-private-djbclark"
+    _write_private_site(priv)
+    _write_lock(priv, _make_lock_dict(foreign={"alice": _alice_entry("alice")}))
+
+    rogue = tmp_path / "rogue-private"
+    _write_private_site(rogue)
+    _write_lock(rogue, _make_lock_dict(foreign={"evil": _alice_entry("evil")}))
+
+    alice = ops / "tendcf-public-alice"
+    _write_foreign_alice(alice, with_interlock=False)
+
+    # Case A: auto-discovered site.lock — replace `priv` with `rogue` RIGHT between
+    # Site Model load and site.lock load. Because cmd_compile holds `site_root_fd`
+    # from workspace selection, it MUST stay pinned to the original inode (`alice`),
+    # never pairing the original model with the rogue lock (`evil`)!
+    orig_validate = cli_mod.validate_site_model
+    swapped = {"done": False}
+    moved_orig = tmp_path / "moved-orig-a"
+
+    def _swap_during_validate(model: Any, schemas: Any) -> list[str]:
+        res = orig_validate(model, schemas)
+        if not swapped["done"]:
+            swapped["done"] = True
+            priv.rename(moved_orig)
+            rogue.rename(priv)
+        return res
+
+    monkeypatch.setattr(cli_mod, "validate_site_model", _swap_during_validate)
+    out_a = tmp_path / "out-a.json"
+    rc_a = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(moved_orig / "device-trust.json")
+            if moved_orig.exists()
+            else str(priv / "device-trust.json"),
+            "--ops-root", str(ops),
+            "--site-name", "djbclark",
+            "--override-input", f"alice={alice}",
+            "--allow-tainted",
+            "-o", str(out_a),
+        ]
+    )
+    capsys.readouterr()
+    assert swapped["done"] is True
+    assert rc_a == 0
+    goal_a = json.loads(out_a.read_bytes())
+    assert "com.alice.caddy" in goal_a["domains"]["supervision"]["entries"]["service"]
+
+    # Case B: explicit `--site-lock <priv>/site.lock --check-releasable` — replace `priv`
+    # between workspace selection and `--site-lock` check -> MUST REFUSE (exit 1)!
+    ops_b = tmp_path / "tendcf-ops-b"
+    priv_b = ops_b / "tendcf-private-djbclark"
+    _write_private_site(priv_b)
+    (priv_b / "services.yml").write_text(
+        (priv_b / "services.yml").read_text().replace("    requires:\n      - service:alice.caddy\n", ""),
+        encoding="utf-8",
+    )
+    _write_lock(priv_b, _make_lock_dict(foreign={"alice": _alice_entry("alice")}))
+
+    rogue_b = tmp_path / "rogue-b"
+    _write_private_site(rogue_b)
+    _write_lock(rogue_b, _make_lock_dict(foreign={"evil": _alice_entry("evil")}))
+    moved_b = tmp_path / "moved-orig-b"
+    swapped_b = {"done": False}
+
+    def _swap_b(model: Any, schemas: Any) -> list[str]:
+        res = orig_validate(model, schemas)
+        if not swapped_b["done"]:
+            swapped_b["done"] = True
+            priv_b.rename(moved_b)
+            rogue_b.rename(priv_b)
+        return res
+
+    monkeypatch.setattr(cli_mod, "validate_site_model", _swap_b)
+    rc_b = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(priv_b / "device-trust.json"),
+            "--ops-root", str(ops_b),
+            "--site-name", "djbclark",
+            "--site-lock", str(priv_b / "site.lock"),
+            "--check-releasable",
+        ]
+    )
+    captured_b = capsys.readouterr()
+    assert swapped_b["done"] is True
+    assert rc_b == 1
+    assert "REFUSED:" in captured_b.err
+
+
+def test_r2_h2_wide_object_nfc_walker_bounded_memory(tmp_path: Path) -> None:
+    import tracemalloc
+
+    from tendcf.lockfile import _check_depth_and_nfc
+
+    long_key = "k" * 4096
+    wide_obj = {long_key: ["v"] * 2000}
+    fake_path = tmp_path / "site.lock"
+
+    tracemalloc.start()
+    try:
+        _check_depth_and_nfc(wide_obj, max_depth=16, path=fake_path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # Old per-sibling pointer copy allocated >8 MiB; iterator-stack walker stays tiny (<256 KiB).
+    assert peak < 256 * 1024, f"unexpected peak allocation: {peak} bytes"
+
+    # Still catches an NFD string nested at the end of a wide array with exact pointer!
+    wide_nfd = {long_key: ["v"] * 50 + [unicodedata.normalize("NFD", "café")]}
+    with pytest.raises(LockfileError, match=f"/{long_key}/50"):
+        _check_depth_and_nfc(wide_nfd, max_depth=16, path=fake_path)
+
+
+def test_r2_m2_shared_url_and_ref_parity_corpus(tmp_path: Path) -> None:
+    import importlib.util
+
+    from tendcf.lockfile import validate_site_lock_ref, validate_site_lock_url
+
+    tendcf = _tendcf_root()
+    schemas = Schemas(tendcf / "schema")
+
+    spec = importlib.util.spec_from_file_location("schema_lint_parity", tendcf / "tools" / "schema_lint.py")
+    assert spec is not None and spec.loader is not None
+    lint_mod = importlib.util.module_from_spec(spec)
+    sys.modules["schema_lint_parity"] = lint_mod
+    spec.loader.exec_module(lint_mod)
+
+    bad_urls = [
+        "https://:/repo",
+        "https://example.com:/repo",
+        "https://example.com:0443/repo",
+        "https://example.com:99999/repo",
+        "https://[::1/repo",
+        "https://[::1]/repo",
+        "https://user@example.com/a/b",
+        "https://example.com/a//b",
+        "https://example.com/a/../b",
+        "https://example.com/a/b?q=1",
+        "https://example.com/a/b#frag",
+        "http://example.com/a/b",
+    ]
+    for u in bad_urls:
+        assert validate_site_lock_url(u) is not None, f"lockfile accepted bad url {u!r}"
+        assert lint_mod._site_lock_url_error(u) is not None, f"schema_lint accepted bad url {u!r}"
+        doc = _make_lock_dict(foreign={"alice": {**_alice_entry("alice"), "url": u}})
+        p = _write_lock(tmp_path, doc)
+        with pytest.raises(LockfileError):
+            load_site_lock(p, schemas=schemas)
+        with pytest.raises(LockfileError):
+            load_site_lock(p, schemas=None)
+
+    bad_refs = [
+        "refs/heads/main.lock",
+        "refs/heads/foo.lock/bar",
+        "refs/heads/.hidden",
+        "main@{0}",
+        "a//b",
+        "a..b",
+        "a~1",
+        "a^2",
+        "a:b",
+        "@",
+        "/main",
+        "main/",
+        "main.",
+        "-main",
+    ]
+    for r in bad_refs:
+        assert validate_site_lock_ref(r) is not None, f"lockfile accepted bad ref {r!r}"
+        assert lint_mod._site_lock_ref_error(r) is not None, f"schema_lint accepted bad ref {r!r}"
+        doc = _make_lock_dict(foreign={"alice": {**_alice_entry("alice"), "ref": r}})
+        p = _write_lock(tmp_path, doc)
+        with pytest.raises(LockfileError):
+            load_site_lock(p, schemas=schemas)
+        with pytest.raises(LockfileError):
+            load_site_lock(p, schemas=None)
+
+    # Valid controls pass everywhere
+    for ok_url in ("https://github.com/frdminc/tendcf", "https://git.example.com:8443/org/repo.git"):
+        assert validate_site_lock_url(ok_url) is None
+        assert lint_mod._site_lock_url_error(ok_url) is None
+    for ok_ref in ("master", "refs/heads/main", "release/v1.2.3"):
+        assert validate_site_lock_ref(ok_ref) is None
+        assert lint_mod._site_lock_ref_error(ok_ref) is None

@@ -2015,6 +2015,13 @@ def check_cross_file(loaded: dict[str, Any]) -> None:
                         seen_ns[ns] = input_name
 
 
+_SITE_LOCK_URL_RE = re.compile(
+    r"^https://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*"
+    r"(?::[1-9][0-9]{0,4})?"
+    r"/(?:[^\s/?#\u0000-\u001f\u007f\ufffe\uffff]+)"
+    r"(?:/[^\s/?#\u0000-\u001f\u007f\ufffe\uffff]+)*\Z"
+)
 _SITE_LOCK_HOST_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z"
@@ -2024,11 +2031,16 @@ _SITE_LOCK_REF_FORBIDDEN_RE = re.compile(r"[\s~^:?*\[\\\u0000-\u001f\u007f\ufffe
 
 def _site_lock_url_error(url: str) -> str | None:
     """Validate HTTPS repository URL authority/port/path (mirrors compiler/tendcf/lockfile.py)."""
-    if not url.startswith("https://") or len(url) > 2048:
-        return "must be an https:// URL <= 2048 chars"
+    if not url.startswith("https://") or len(url) < 10 or len(url) > 2048:
+        return "must be an https:// URL (10..2048 chars)"
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) in (0x7F, 0xFFFE, 0xFFFF) for ch in url):
         return "contains whitespace or control/noncharacter code points"
-    parsed = urlsplit(url)
+    if not _SITE_LOCK_URL_RE.match(url):
+        return "violates strict HTTPS authority/port/path grammar (no userinfo, empty/zero-padded port, query, fragment, or '//')"
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return "malformed URL syntax"
     if parsed.scheme != "https":
         return "scheme must be https"
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:

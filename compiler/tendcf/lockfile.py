@@ -46,6 +46,13 @@ MAX_FOREIGN_SERVICES_BYTES = 2 * 1024 * 1024  # 2 MiB ceiling
 
 INPUT_SLUG_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*\Z")
 GIT_HASH_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+HTTPS_URL_RE = re.compile(
+    r"^https://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*"
+    r"(?::[1-9][0-9]{0,4})?"
+    r"/(?:[^\s/?#\u0000-\u001f\u007f\ufffe\uffff]+)"
+    r"(?:/[^\s/?#\u0000-\u001f\u007f\ufffe\uffff]+)*\Z"
+)
 HTTPS_HOST_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z"
@@ -121,7 +128,12 @@ def validate_site_lock_url(url: str) -> str | None:
         return f"must be an https:// URL (10..{MAX_URL_LENGTH} chars)"
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) in (0x7F, 0xFFFE, 0xFFFF) for ch in url):
         return "contains whitespace or control/noncharacter code points"
-    parsed = urlsplit(url)
+    if not HTTPS_URL_RE.match(url):
+        return "violates strict HTTPS authority/port/path grammar (no userinfo, empty/zero-padded port, query, fragment, or '//')"
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return "malformed URL syntax"
     if parsed.scheme != "https":
         return "scheme must be https"
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
@@ -292,28 +304,122 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def open_trusted_child_dir_fd(
+    parent_fd: int,
+    child_name: str,
+    *,
+    display_path: Path,
+    label: str,
+    nofollow: bool = True,
+) -> int:
+    """Open direct child directory `child_name` relative to `parent_fd` (`O_DIRECTORY`)."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    if nofollow:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        child_fd = os.open(child_name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if nofollow:
+            try:
+                st_link = os.lstat(child_name, dir_fd=parent_fd)
+            except OSError:
+                st_link = None
+            if st_link is not None and stat.S_ISLNK(st_link.st_mode):
+                raise LockfileError(
+                    f"{label} {display_path} is a symlink (refused; must be a real directory)"
+                ) from exc
+        raise LockfileError(f"cannot open {label} {display_path}: {exc}") from exc
+    try:
+        st = os.fstat(child_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            os.close(child_fd)
+            raise LockfileError(f"{label} {display_path} is not a directory")
+        return child_fd
+    except BaseException:
+        try:
+            os.close(child_fd)
+        except OSError:
+            pass
+        raise
+
+
+def read_regular_file_from_dir_fd(
+    dir_fd: int,
+    leaf_name: str,
+    *,
+    display_path: Path,
+    label: str,
+    max_bytes: int = MAX_FOREIGN_SERVICES_BYTES,
+) -> bytes:
+    """Public dir-fd-anchored bounded regular-file read (`O_NOFOLLOW | O_NONBLOCK`)."""
+    return _read_leaf_from_dir_fd(
+        dir_fd,
+        leaf_name,
+        display_path=display_path,
+        label=label,
+        max_bytes=max_bytes,
+    )
+
+
 def _check_depth_and_nfc(root: Any, *, max_depth: int, path: Path) -> None:
-    """Iteratively enforce max JSON nesting depth and NFC normalization on all keys/strings."""
-    stack: list[tuple[Any, str, int]] = [(root, "", 0)]
-    while stack:
-        node, pointer, depth = stack.pop()
-        if depth > max_depth:
-            raise LockfileError(
-                f"{path}: site.lock exceeds maximum nesting depth of {max_depth} at {pointer or '<root>'}"
-            )
-        if isinstance(node, dict):
-            for k, v in node.items():
+    """Enforce max JSON nesting depth and NFC normalization in O(max_depth) live memory.
+
+    Traverses one child at a time via an iterator stack + mutable segment list and
+    formats the JSON pointer string ONLY when raising an error.
+    """
+    def _fmt_pointer(segs: list[str], extra: str | None = None) -> str:
+        parts = segs if extra is None else [*segs, extra]
+        return "/" + "/".join(parts) if parts else "<root>"
+
+    if isinstance(root, str):
+        if not unicodedata.is_normalized("NFC", root):
+            raise LockfileError(f"{path}: site.lock contains non-NFC-normalized text at <root>")
+        return
+    if not isinstance(root, (dict, list)):
+        return
+
+    path_segs: list[str] = []
+    # Each frame is (kind, iterator) where kind is "dict" or "list".
+    frames: list[tuple[str, Any]] = [
+        ("dict", iter(root.items())) if isinstance(root, dict) else ("list", iter(enumerate(root)))
+    ]
+
+    while frames:
+        kind, it = frames[-1]
+        try:
+            if kind == "dict":
+                k, v = next(it)
                 if isinstance(k, str) and not unicodedata.is_normalized("NFC", k):
                     raise LockfileError(
-                        f"{path}: site.lock contains non-NFC-normalized text at {pointer}/{k} (key)"
+                        f"{path}: site.lock contains non-NFC-normalized text at "
+                        f"{_fmt_pointer(path_segs, k)} (key)"
                     )
-                stack.append((v, f"{pointer}/{k}", depth + 1))
-        elif isinstance(node, list):
-            for i, v in enumerate(node):
-                stack.append((v, f"{pointer}/{i}", depth + 1))
-        elif isinstance(node, str) and not unicodedata.is_normalized("NFC", node):
+                seg = str(k)
+            else:
+                idx, v = next(it)
+                seg = str(idx)
+        except StopIteration:
+            frames.pop()
+            if path_segs:
+                path_segs.pop()
+            continue
+
+        child_depth = len(frames)
+        if child_depth > max_depth:
             raise LockfileError(
-                f"{path}: site.lock contains non-NFC-normalized text at {pointer or '<root>'}"
+                f"{path}: site.lock exceeds maximum nesting depth of {max_depth} at "
+                f"{_fmt_pointer(path_segs, seg)}"
+            )
+        if isinstance(v, dict):
+            path_segs.append(seg)
+            frames.append(("dict", iter(v.items())))
+        elif isinstance(v, list):
+            path_segs.append(seg)
+            frames.append(("list", iter(enumerate(v))))
+        elif isinstance(v, str) and not unicodedata.is_normalized("NFC", v):
+            raise LockfileError(
+                f"{path}: site.lock contains non-NFC-normalized text at "
+                f"{_fmt_pointer(path_segs, seg)}"
             )
 
 

@@ -742,6 +742,13 @@ def _compose_foreign_overrides(
         raise CompileError(
             [f"invalid site_lock {site_lock!r}: expected SiteLock"]
         )
+    if schemas is None:
+        raise CompileError(
+            [
+                "dev-only --override-input requires trusted tendcf Schemas to validate "
+                "foreign services.yml (pass schemas=Schemas(...) or --tendcf / TENDCF_DIR)"
+            ]
+        )
 
     errors: list[str] = []
     declared = site_lock.declared_namespaces()
