@@ -22,6 +22,7 @@ from tendcf.import_verdict import (
     CeremonyOverrideRecord,
     ImportVerdictError,
     ImportVerdictStore,
+    _contains_forbidden_uri_scheme,
     find_verdicts_needing_ai_rescan,
     load_import_verdicts,
     record_recipe_verdict,
@@ -1408,22 +1409,60 @@ def test_round3_regressions_a1_a3_a4_a5_a6(tmp_path: Path) -> None:
         rules = {f.rule for f in scan_nix_source(bad_fs_expr, "a3-fs.nix")}
         assert "unproven-fs-arg" in rules, f"failed to reject {bad_fs_expr!r}: {rules}"
 
-    # Verify legitimate curried import calls and readFile expressions still scan cleanly!
+    # Verify legitimate curried import calls, arithmetic/comparison infix ops, and readFile expressions scan cleanly!
     for ok_expr in (
         "{ a = import ./helper.nix { x = 1; }; }",
         "{ a = import ./helper.nix pkgs; }",
         "{ a = [ (import ./helper.nix) ]; }",
+        "{ n = import ./count.nix * 2; }",
+        "{ n = 2 * import ./count.nix; }",
+        "{ n = import ./count.nix / 2; }",
+        "{ n = import ./count.nix - 1; }",
+        "{ b = import ./count.nix < 10 && import ./count.nix >= 1; }",
+        "{ b = import ./count.nix <= 10 && import ./count.nix > 0; }",
         'let s = builtins.readFile ./data.txt; in { ok = s == "hi"; }',
         "if builtins.pathExists ./data.txt then 1 else 2",
     ):
         assert scan_nix_source(ok_expr, "a3-ok.nix") == [], f"unexpected finding on {ok_expr!r}"
 
-    # R3 A5: Strictly O(n) string URI scan (no regex backtracking on repeated `git+a ` prefixes) + full positive coverage.
-    t0 = time.monotonic()
-    adversarial_str = '{ msg = "' + ("git+a " * 30_000) + '"; }\n'
-    assert scan_nix_source(adversarial_str, "a5-linear.nix") == []
-    elapsed = time.monotonic() - t0
-    assert elapsed < 1.0, f"non-linear string URI scan took {elapsed:.2f}s"
+    # Full tree scan follows ./count.nix under infix arithmetic (`import ./count.nix * 2`)!
+    arith_ok_tree = tmp_path / "r4-arith-ok"
+    arith_ok_tree.mkdir()
+    (arith_ok_tree / "count.nix").write_text("3\n", encoding="utf-8")
+    (arith_ok_tree / "recipe.nix").write_text("{ n = import ./count.nix * 2; }\n", encoding="utf-8")
+    assert scan_recipe_tree_dir(arith_ok_tree).ok is True
+
+    arith_bad_tree = tmp_path / "r4-arith-bad"
+    arith_bad_tree.mkdir()
+    (arith_bad_tree / "count.txt").write_text('builtins.exec ["sh"]\n', encoding="utf-8")
+    (arith_bad_tree / "recipe.nix").write_text("{ n = import ./count.txt * 2; }\n", encoding="utf-8")
+    arith_bad_res = scan_recipe_tree_dir(arith_bad_tree)
+    assert arith_bad_res.ok is False
+    assert any(f.file == "count.txt" and f.rule == "disallowed-builtin" for f in arith_bad_res.findings)
+
+    # R3 A5 + R4 #2: Strictly O(n) string URI scan across contiguous nonmatching candidate runs (`git+a+`
+    # without spaces, plus separator-heavy `git+1+...://`), verified via deterministic work-count scaling.
+    small_contig = "git+a+" * 4_000
+    large_contig = "git+a+" * 40_000
+    w_small_c = [0]
+    w_large_c = [0]
+    assert _contains_forbidden_uri_scheme(small_contig, _work_counter=w_small_c) is False
+    assert _contains_forbidden_uri_scheme(large_contig, _work_counter=w_large_c) is False
+    assert w_small_c[0] <= 2 * len(small_contig)
+    assert w_large_c[0] <= 2 * len(large_contig)
+    assert w_large_c[0] <= 11 * w_small_c[0]
+
+    small_seps = ("git+1+" * 20 + "://") * 200
+    large_seps = ("git+1+" * 20 + "://") * 2_000
+    w_small_s = [0]
+    w_large_s = [0]
+    assert _contains_forbidden_uri_scheme(small_seps, _work_counter=w_small_s) is False
+    assert _contains_forbidden_uri_scheme(large_seps, _work_counter=w_large_s) is False
+    assert w_small_s[0] <= 2 * len(small_seps)
+    assert w_large_s[0] <= 2 * len(large_seps)
+    assert w_large_s[0] <= 11 * w_small_s[0]
+
+    assert scan_nix_source('{ msg = "' + large_contig + '"; }\n', "a5-linear.nix") == []
 
     for bad_uri_str in (
         '{ u = "https://example.com/x"; }',

@@ -221,9 +221,57 @@ _DIGIT_CHARS = frozenset("0123456789")
 _URI_SCHEME_CONT_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
 _URI_BODY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789%/?:@&=+$,_.!~*'()-")
 _MAX_URI_SCHEME_LEN = 24
-_EXPR_START_OPS = frozenset({"=", "(", "{", ";", ",", ":", "->", "//", "+", "?", "!", "${", "&&", "||", "==", "!="})
+_EXPR_START_OPS = frozenset(
+    {
+        "=",
+        "(",
+        "{",
+        ";",
+        ",",
+        ":",
+        "->",
+        "//",
+        "+",
+        "-",
+        "*",
+        "/",
+        "<",
+        "<=",
+        ">",
+        ">=",
+        "?",
+        "!",
+        "${",
+        "&&",
+        "||",
+        "==",
+        "!=",
+    }
+)
 _EXPR_START_KEYWORDS = frozenset({"if", "in", "then", "else", "assert", "let", "rec", "inherit"})
-_SAFE_POST_PATH_OPS = frozenset({")", "}", "]", ";", ",", "//", "==", "!=", "&&", "||", "->", "?"})
+_SAFE_POST_PATH_OPS = frozenset(
+    {
+        ")",
+        "}",
+        "]",
+        ";",
+        ",",
+        "//",
+        "*",
+        "/",
+        "-",
+        "<",
+        "<=",
+        ">",
+        ">=",
+        "==",
+        "!=",
+        "&&",
+        "||",
+        "->",
+        "?",
+    }
+)
 _SAFE_POST_PATH_KEYWORDS = frozenset({"in", "then", "else"})
 
 
@@ -231,7 +279,7 @@ def _is_word_char(ch: str) -> bool:
     return ch.isalnum() or ch == "_"
 
 
-def _contains_forbidden_uri_scheme(value: str) -> bool:
+def _contains_forbidden_uri_scheme(value: str, *, _work_counter: list[int] | None = None) -> bool:
     """Strictly O(n) check for forbidden URI schemes inside decoded string literals (`A5`).
 
     Scans forward for `://` and inspects only the disjoint contiguous run of
@@ -244,7 +292,11 @@ def _contains_forbidden_uri_scheme(value: str) -> bool:
     while start < n:
         sep = value.find("://", start)
         if sep == -1:
+            if _work_counter is not None:
+                _work_counter[0] += n - start
             return False
+        if _work_counter is not None:
+            _work_counter[0] += (sep + 3) - start
         start = sep + 3
         # 1. Fixed schemes at a word boundary.
         lo = max(0, sep - max_exact)
@@ -258,6 +310,8 @@ def _contains_forbidden_uri_scheme(value: str) -> bool:
         k = sep
         while k > 0 and value[k - 1] in _URI_SCHEME_CONT_CHARS:
             k -= 1
+        if _work_counter is not None:
+            _work_counter[0] += sep - k
         sub = value[k:sep].lower()
         pos = 0
         while True:
@@ -622,6 +676,11 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
             continue
 
         if ch == "<":
+            if i + 1 < n and text[i + 1] == "=":
+                if not _emit("OP", "<=", line):
+                    break
+                i += 2
+                continue
             m = _SEARCH_PATH_RE.match(text, i)
             if m:
                 if not _emit("SEARCH_PATH", m.group(0), line):
@@ -726,9 +785,9 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
             i += 2
             continue
 
-        # Multi-char operators (`->`, `&&`, `||`, `==`, `!=`)
+        # Multi-char operators (`->`, `&&`, `||`, `==`, `!=`, `>=`, `<=`)
         two = text[i : i + 2]
-        if two in ("->", "&&", "||", "==", "!="):
+        if two in ("->", "&&", "||", "==", "!=", ">=", "<="):
             if not _emit("OP", two, line):
                 break
             i += 2
@@ -771,7 +830,7 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
             i = j
             continue
 
-        if ch in ".+-*=;:?,@!":
+        if ch in ".+-*=;:?,@!>":
             if not _emit("OP", ch, line):
                 break
             i += 1
