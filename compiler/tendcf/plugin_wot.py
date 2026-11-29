@@ -141,6 +141,7 @@ def collect_keyring_files(keyring_dir: Path, policy: TrustPolicy) -> tuple[list[
     except OSError as exc:
         raise PluginTrustError(f"cannot list keyring directory {keyring_dir}: {exc}") from exc
 
+    seen_folded: dict[str, str] = {}
     for entry in entries:
         if entry.name.startswith("."):
             continue
@@ -155,6 +156,13 @@ def collect_keyring_files(keyring_dir: Path, policy: TrustPolicy) -> tuple[list[
             continue
         if p.suffix.lower() not in KEYRING_FILE_EXTS:
             continue
+        folded = entry.name.casefold()
+        if folded in seen_folded:
+            raise PluginTrustError(
+                f"case-colliding keyring filenames refused in {keyring_dir}: "
+                f"{seen_folded[folded]!r} and {entry.name!r}"
+            )
+        seen_folded[folded] = entry.name
         resolved = p.resolve(strict=True)
         if resolved.parent != keyring_dir:
             raise PluginTrustError(f"keyring file {p} resolves outside {keyring_dir}")

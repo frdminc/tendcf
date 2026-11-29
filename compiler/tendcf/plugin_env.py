@@ -1318,7 +1318,6 @@ def assert_isolated_plugin_env_path(
             try:
                 st_fd = os.fstat(site_root_fd)
                 st_live = os.lstat(site_root)
-                live_resolved = site_root.resolve(strict=True)
             except OSError as exc:
                 raise PluginEnvError(
                     f"selected site directory {site_root} changed or became inaccessible during compile: {exc}"
@@ -1327,8 +1326,18 @@ def assert_isolated_plugin_env_path(
                 stat.S_ISLNK(st_live.st_mode)
                 or not stat.S_ISDIR(st_live.st_mode)
                 or (st_live.st_dev, st_live.st_ino) != (st_fd.st_dev, st_fd.st_ino)
-                or live_resolved != site_root
             ):
+                raise PluginEnvError(
+                    f"selected site directory {site_root} changed identity during compile "
+                    "(symlink or directory replacement detected); refusing plugin activation"
+                )
+            try:
+                live_resolved = site_root.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise PluginEnvError(
+                    f"selected site directory {site_root} changed or could not be resolved during compile: {exc}"
+                ) from exc
+            if live_resolved != site_root:
                 raise PluginEnvError(
                     f"selected site directory {site_root} changed identity during compile "
                     "(symlink or directory replacement detected); refusing plugin activation"

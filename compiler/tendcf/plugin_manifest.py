@@ -335,6 +335,7 @@ def compute_keyring_file_digests(site_root: Path, keyring_rel: str) -> list[dict
         raise PluginManifestError(f"keyring directory {resolved_kr} escapes site directory {resolved_site}")
 
     digests: list[dict[str, str]] = []
+    seen_folded: dict[str, str] = {}
     for entry in sorted(os.scandir(resolved_kr), key=lambda e: e.name):
         if entry.name.startswith("."):
             continue
@@ -346,6 +347,13 @@ def compute_keyring_file_digests(site_root: Path, keyring_rel: str) -> list[dict
             continue
         if p.suffix.lower() not in KEYRING_FILE_EXTS:
             continue
+        folded = entry.name.casefold()
+        if folded in seen_folded:
+            raise PluginManifestError(
+                f"case-colliding keyring filenames refused in {resolved_kr}: "
+                f"{seen_folded[folded]!r} and {entry.name!r}"
+            )
+        seen_folded[folded] = entry.name
         raw = read_regular_file_bytes(p, max_bytes=MAX_KEY_DIGEST_FILE_BYTES, label=f"keyring file {entry.name}")
         digests.append({"filename": entry.name, "sha256": hashlib.sha256(raw).hexdigest()})
     return digests
