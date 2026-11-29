@@ -345,6 +345,23 @@ fixes approved before the V5 Fable gate: B15 `nfs.c` `ClearTimeOut()`
 ([djbclark/libntech#15](https://github.com/djbclark/libntech/pull/15),
 `json_test` 102/102). The `overlay/` patch stack itself is unchanged.
 
+**Errata (2026-11-29, CFEngine fork re-pin onto upstream `b9a5c7acc`).** The
+fork pin in `overlay/fork.json` moved from
+`141746c52bf7b551c750f146317c8282ddd51425` to
+`b1d8b3652240143241abd184fdca2e5f583c6572` (fast-forward +153 commits on
+`djbclark/core` `tendcf-integration`; `libntech` submodule unchanged at
+`03b1320b9fa38c50dd4a825d58f9f3fdc9cd3910`). This re-pin merges upstream
+`cfengine/core` `master` at `b9a5c7acc20f1ff52573c651ae7035451946b08d`, closes
+[djbclark/core#104](https://github.com/djbclark/core/issues/104)
+(`getopt_optstring_test.sh` `cf-reactor.c` coverage) and
+[djbclark/core#105](https://github.com/djbclark/core/issues/105) (V5 numeric
+CMDB unit test + `TimeOut()` comment/snapshot/sentinel test, Decisions 35 &
+36), and passed adversary review (`APPROVE` at `b1d8b3652`) and Linux
+`--enable-debug` gates. Upstream also renamed
+`tests/acceptance/00_basics/def.json` to `def_json` (no `tendcf` scripts or
+tests reference that upstream acceptance path). The `overlay/` patch stack
+itself is unchanged.
+
 **What is verified and what is not.** The tree equalities above and the
 `apply`/`check` runs are mechanical and were run. The patched tree builds and
 the loader's tests pass in the `overlay-build` job (`cmdb_test`, `json_test`,
