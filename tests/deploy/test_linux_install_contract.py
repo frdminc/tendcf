@@ -2253,5 +2253,116 @@ class LinuxAuditShipperAndTripwireContract(unittest.TestCase):
             self.assertIn("mountinfo_contains_target /proc/self/mountinfo", fn_purge)
 
 
+class LinuxInstallTestDrainContract(unittest.TestCase):
+    """Regression tests for tests/deploy/linux-install.sh step-3 cf-execd drain (#127)."""
+
+    TEST_SCRIPT = REPO / "tests" / "deploy" / "linux-install.sh"
+
+    def setUp(self) -> None:
+        self.src = self.TEST_SCRIPT.read_text(encoding="utf-8")
+        self.fn_drain = _extract_func(self.src, "wait_execd_drained")
+
+    def test_step3_ordering_and_cgroup_read_contract(self) -> None:
+        step3 = self.src.split('echo "# 3. cf-execd"', 1)[1].split('echo "# 4. tombstone"', 1)[0]
+        idx_cg = step3.index("systemctl show -p ControlGroup --value tendcf-execd.service")
+        idx_stop_execd = step3.index("systemctl stop tendcf-execd.service")
+        idx_drain = step3.index('wait_execd_drained "$execd_cg"')
+        idx_stop_unit = step3.index('systemctl stop "$unit"')
+        idx_once = step3.index("/opt/tendcf/bin/cf-execd --once")
+        self.assertLess(idx_cg, idx_stop_execd, "ControlGroup must be captured before stopping tendcf-execd.service")
+        self.assertLess(idx_stop_execd, idx_drain, "drain must run after stopping tendcf-execd.service")
+        self.assertLess(idx_drain, idx_stop_unit, "drain must finish before stopping the canary unit")
+        self.assertLess(idx_stop_unit, idx_once, "canary must be stopped before cf-execd --once")
+        self.assertNotIn('-s "$cg_procs"', self.fn_drain, "cgroupfs cgroup.procs reports st_size=0; never use test -s")
+        self.assertIn('"$wd/outputs"', step3, "step-3 failure diagnostics must dump $wd/outputs")
+
+    def test_wait_execd_drained_waits_for_cgroup_and_cf_agent_and_times_out(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shim_dir = root / "shims"
+            shim_dir.mkdir()
+            cg_root = root / "cgroup"
+            svc_cg = cg_root / "system.slice" / "tendcf-execd.service"
+            svc_cg.mkdir(parents=True)
+            cg_procs = svc_cg / "cgroup.procs"
+            # Populate root cgroup.procs to prove cg="/" is safely ignored.
+            (cg_root / "cgroup.procs").write_text("1\n", encoding="utf-8")
+
+            count_file = root / "ps_count"
+            fake_ps = shim_dir / "ps"
+            fake_ps.write_text(
+                "#!/bin/sh\n"
+                'mode="${FAKE_PS_MODE:-empty}"\n'
+                'case "$mode" in\n'
+                "  empty) exit 1 ;;\n"
+                "  agent_twice)\n"
+                '    c=$(cat "$FAKE_PS_COUNT" 2>/dev/null || echo 0)\n'
+                '    case "$*" in\n'
+                "      *-C\\ cf-agent*)\n"
+                '        c=$((c + 1)); echo "$c" > "$FAKE_PS_COUNT"\n'
+                '        if [ "$c" -le 2 ]; then echo "4242"; exit 0; fi\n'
+                "        exit 1 ;;\n"
+                "      *) exit 1 ;;\n"
+                "    esac ;;\n"
+                "  stuck)\n"
+                '    echo "9999"; exit 0 ;;\n'
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_ps.chmod(0o755)
+
+            # (a) cgroup.procs populated initially, then cleared asynchronously -> drains cleanly.
+            cg_procs.write_text("5150\n", encoding="utf-8")
+            script_cg = (
+                "set -euo pipefail\n"
+                f'export PATH="{shim_dir}:$PATH"\n'
+                "export FAKE_PS_MODE=empty\n"
+                f"{self.fn_drain}\n"
+                f'(sleep 0.25; : > "{cg_procs}") &\n'
+                f'wait_execd_drained "/system.slice/tendcf-execd.service" 5 "{cg_root}"\n'
+                "wait\n"
+            )
+            r_cg = subprocess.run(["/bin/bash", "-c", script_cg], capture_output=True, text=True, check=False)
+            self.assertEqual(r_cg.returncode, 0, r_cg.stderr)
+
+            # (b) Orphaned cf-agent reported by ps for two polls -> waits and succeeds once gone.
+            cg_procs.write_text("", encoding="utf-8")
+            count_file.write_text("0\n", encoding="utf-8")
+            script_ps = (
+                "set -euo pipefail\n"
+                f'export PATH="{shim_dir}:$PATH"\n'
+                "export FAKE_PS_MODE=agent_twice\n"
+                f'export FAKE_PS_COUNT="{count_file}"\n'
+                f"{self.fn_drain}\n"
+                f'wait_execd_drained "/system.slice/tendcf-execd.service" 5 "{cg_root}"\n'
+            )
+            r_ps = subprocess.run(["/bin/bash", "-c", script_ps], capture_output=True, text=True, check=False)
+            self.assertEqual(r_ps.returncode, 0, r_ps.stderr)
+            self.assertGreaterEqual(int(count_file.read_text(encoding="utf-8").strip()), 3)
+
+            # (c) Root cgroup "/" must never cause an infinite wait on root cgroup.procs.
+            script_root = (
+                "set -euo pipefail\n"
+                f'export PATH="{shim_dir}:$PATH"\n'
+                "export FAKE_PS_MODE=empty\n"
+                f"{self.fn_drain}\n"
+                f'wait_execd_drained "/" 2 "{cg_root}"\n'
+            )
+            r_root = subprocess.run(["/bin/bash", "-c", script_root], capture_output=True, text=True, check=False)
+            self.assertEqual(r_root.returncode, 0, r_root.stderr)
+
+            # (d) Process stuck past timeout -> returns non-zero with diagnostic warning.
+            script_stuck = (
+                "set -euo pipefail\n"
+                f'export PATH="{shim_dir}:$PATH"\n'
+                "export FAKE_PS_MODE=stuck\n"
+                f"{self.fn_drain}\n"
+                f'wait_execd_drained "/system.slice/tendcf-execd.service" 1 "{cg_root}"\n'
+            )
+            r_stuck = subprocess.run(["/bin/bash", "-c", script_stuck], capture_output=True, text=True, check=False)
+            self.assertNotEqual(r_stuck.returncode, 0)
+            self.assertIn("WARN: cf-execd/cf-agent still running", r_stuck.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

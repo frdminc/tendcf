@@ -32,6 +32,7 @@ fail=0
 
 ship_tmp=""
 ship_sshd_pid=""
+execd_once_out=""
 cleanup_ship_fixture() {
     if [ -n "${ship_sshd_pid:-}" ]; then
         kill "$ship_sshd_pid" >/dev/null 2>&1 || true
@@ -47,6 +48,9 @@ cleanup_ship_fixture() {
 
 cleanup() {
     cleanup_ship_fixture
+    if [ -n "${execd_once_out:-}" ]; then
+        rm -f "$execd_once_out" 2>/dev/null || true
+    fi
     "$installer" uninstall --purge-spool >/dev/null 2>&1 || true
     systemctl disable --now "$unit" >/dev/null 2>&1 || true
     rm -f "/etc/systemd/system/$unit"
@@ -62,6 +66,47 @@ owned_by_root_unwritable() {  # no entry under PATH is non-root or group/other-w
     [ -z "$(find "$1" \( ! -user root -o ! -group root -o -perm /022 \) ! -type l -print -quit)" ]
 }
 unit_prop() { systemctl show -p "$1" --value "$unit"; }
+
+wait_execd_drained() {  # wait_execd_drained CGROUP_PATH [TIMEOUT_SECS] [CGROUP_ROOT]
+    # tendcf-execd.service uses KillMode=process so stopping the scheduler
+    # never interrupts an in-flight cf-agent mid-actuation. When step 3 runs
+    # during cf-execd's default 5-minute schedule (Min00/Min05/...), a forked
+    # LocalExecInFork -> cf-agent can still hold cf_lock.lmdb locks after
+    # `systemctl stop tendcf-execd.service`, causing `cf-execd --once` to skip
+    # restoring the stopped canary (issue #127). Drain both the service cgroup
+    # (reading cgroup.procs directly — stat/test -s always reports 0 on
+    # cgroupfs) and any live cf-execd/cf-agent processes before stopping the
+    # canary.
+    local cg="${1:-}" timeout_s="${2:-60}" cg_root="${3:-/sys/fs/cgroup}"
+    local cg_procs="" deadline=$((SECONDS + timeout_s))
+    if [ -n "$cg" ] && [ "$cg" != "/" ]; then
+        cg_procs="${cg_root}${cg}/cgroup.procs"
+    fi
+    while :; do
+        local busy=0 cg_pids=""
+        if [ -n "$cg_procs" ] && [ -r "$cg_procs" ]; then
+            cg_pids="$(cat "$cg_procs" 2>/dev/null || true)"
+            if [ -n "${cg_pids//[[:space:]]/}" ]; then
+                busy=1
+            fi
+        fi
+        if [ -n "$(ps -o pid= -C cf-execd 2>/dev/null || true)" ] || [ -n "$(ps -o pid= -C cf-agent 2>/dev/null || true)" ]; then
+            busy=1
+        fi
+        if [ "$busy" -eq 0 ]; then
+            return 0
+        fi
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "WARN: cf-execd/cf-agent still running after ${timeout_s}s:" >&2
+            ps -o pid=,ppid=,user=,comm=,args= -C cf-execd,cf-agent >&2 || true
+            if [ -n "${cg_pids//[[:space:]]/}" ]; then
+                echo "WARN: ${cg_procs}: $(printf '%s' "$cg_pids" | tr '\n' ' ')" >&2
+            fi
+            return 1
+        fi
+        sleep 0.1
+    done
+}
 
 echo "# 1. install"
 proj_sha="$(sha256sum "$repo/tools/projector.py" | awk '{print $1}')"
@@ -99,12 +144,28 @@ echo "# 3. cf-execd"
 "$installer" enable
 check "tendcf-execd.service active" systemctl is-active --quiet tendcf-execd.service
 check "cf-execd runs as root" bash -c "[ \"\$(ps -o user= -C cf-execd | sort -u | tr -d ' ')\" = root ]"
+execd_cg="$(systemctl show -p ControlGroup --value tendcf-execd.service 2>/dev/null || true)"
 systemctl stop tendcf-execd.service
+check "tendcf-execd.service drained before drift test" wait_execd_drained "$execd_cg" 60
 systemctl stop "$unit"
 check "canary stopped for the drift test" bash -c "! systemctl is-active --quiet $unit"
-timeout 300 /opt/tendcf/bin/cf-execd --once >/tmp/tendcf-execd-once.out 2>&1 || true
+execd_once_out="$(mktemp /tmp/tendcf-execd-once.XXXXXX)"
+pre_execd_fail="$fail"
+timeout 300 env LD_LIBRARY_PATH=/opt/tendcf/lib /opt/tendcf/bin/cf-execd --once -v >"$execd_once_out" 2>&1 || true
 check "cf-execd's own run restored the canary" systemctl is-active --quiet "$unit"
-if [ "$fail" != 0 ]; then echo "--- cf-execd --once output ---"; cat /tmp/tendcf-execd-once.out; fi
+if [ "$fail" != "$pre_execd_fail" ]; then
+    echo "--- cf-execd --once output ---"
+    cat "$execd_once_out"
+    echo "--- $wd/outputs ---"
+    if [ -d "$wd/outputs" ]; then
+        while IFS= read -r -d '' f; do
+            echo "=== $f ==="
+            cat "$f"
+        done < <(find "$wd/outputs" -maxdepth 1 -type f -print0 2>/dev/null)
+    fi
+fi
+rm -f "$execd_once_out"
+execd_once_out=""
 
 echo "# 4. tombstone"
 "$installer" data "$canary/host_specific-absent.json"
