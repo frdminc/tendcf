@@ -4681,16 +4681,17 @@ class ReleasePipelineTests(unittest.TestCase):
             )
             self.assertTrue(inc_unres, "R22 H1: unresolved candidate checkout path must fail closed")
 
-            # R22 H2: Large conditional RHS (>64 AST nodes before the alias branch) must NOT truncate
-            # dependency discovery; dependent assignment must be revisited when `late_fn` resolves!
+            # R22 H2 & R23 M3: Valid Python fixture whose alias dependency `late_fn` sits past AST node 64
+            # (node 270 in LIFO order) AND whose dependent `chosen` is evaluated BEFORE `late_fn` in LIFO order!
             h2a, h2b = d / "r22-h2-a", d / "r22-h2-b"
             big_branch = " + ".join(["1"] * 90)
             h2_py = (
                 "import os\n"
-                "flag = False\n"
-                f"chosen = ({big_branch}) if flag else late_fn\n"
                 "late_fn = os.system\n"
-                'chosen("cat *")\n'
+                "def invoke(flag):\n"
+                f"    chosen = late_fn if flag else ({big_branch})\n"
+                '    chosen("cat *")\n'
+                "invoke(True)\n"
             )
             for root, tv in ((h2a, '{"v": 1}\n'), (h2b, '{"v": 2}\n')):
                 (root / "scripts").mkdir(parents=True)
@@ -4698,7 +4699,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 (root / "scripts" / "cond_alias.py").write_text(h2_py, encoding="utf-8")
             self.assertIsNotNone(
                 _RP.classify_site_diff_plugin_free(h2a, h2b),
-                "R22 H2: dependency graph walk must not stop at 64 AST nodes before reaching alias branch",
+                "R22 H2 / R23 M3: dependency graph walk must not stop at 64 AST nodes before reaching alias branch",
             )
 
             # R22 H3: F-string store overflow (BOTH >16 patterns/key AND >256 distinct keys) must fail closed
@@ -4799,6 +4800,187 @@ class ReleasePipelineTests(unittest.TestCase):
                     m1_dir, site_repo="org/site-private"
                 )
             self.assertTrue(inc_m1, "R22 M1: exceeding cumulative input expansion budget must fail closed")
+
+    def test_r23_h1_h2_m1_m2_regressions(self) -> None:
+        """Direct regression suite for Round 23 findings: H1, H2, M1, M2 (M3 verified in R22 H2 fixture)."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # R23 H1: Depth-limited module receiver AND depth-limited direct callable BOTH propagate exhaustion!
+            deep_mod = "os"
+            deep_call = "os.system"
+            for _ in range(15):
+                deep_mod = f"(os if cond else {deep_mod})"
+                deep_call = f"(os.system if cond else {deep_call})"
+            for case_n, py_body in (
+                ("depth_mod_receiver", f'import os\ncond = False\n{deep_mod}.system("cat *")\n'),
+                ("depth_direct_callable", f'import os\ncond = False\n({deep_call})("cat *")\n'),
+            ):
+                sa, sb = d / f"r23-h1-{case_n}-a", d / f"r23-h1-{case_n}-b"
+                for root, tv in ((sa, '{"v": 1}\n'), (sb, '{"v": 2}\n')):
+                    (root / "scripts").mkdir(parents=True)
+                    (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                    (root / "scripts" / "deep.py").write_text(py_body, encoding="utf-8")
+                _ex, _dr, inc_h1 = _RP._extract_privileged_referenced_site_paths(sa)
+                self.assertTrue(inc_h1, f"R23 H1 ({case_n}): resolver depth exhaustion must fail closed")
+                self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sa, sb))
+
+            # R23 H2: Named PTY argument vector (`pty.spawn(cmd)` & `pty.spawn(argv=cmd)`) fails closed,
+            # while literal non-shell PTY calls stay negative controls!
+            for pty_case, pty_py in (
+                ("pos_var", 'import pty\ncmd = ["sh", "-c", "cat *"]\npty.spawn(cmd)\n'),
+                ("kw_var", 'import pty\ncmd = ["sh", "-c", "cat *"]\npty.spawn(argv=cmd)\n'),
+            ):
+                sa, sb = d / f"r23-h2-{pty_case}-a", d / f"r23-h2-{pty_case}-b"
+                for root, tv in ((sa, '{"v": 1}\n'), (sb, '{"v": 2}\n')):
+                    (root / "scripts").mkdir(parents=True)
+                    (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                    (root / "scripts" / "pty_run.py").write_text(pty_py, encoding="utf-8")
+                self.assertIsNotNone(
+                    _RP.classify_site_diff_plugin_free(sa, sb),
+                    f"R23 H2 ({pty_case}): non-literal pty.spawn vector must fail closed",
+                )
+
+            pty_na, pty_nb = d / "r23-h2-neg-a", d / "r23-h2-neg-b"
+            for root, tv in ((pty_na, '{"v": 1}\n'), (pty_nb, '{"v": 2}\n')):
+                (root / "scripts").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                (root / "scripts" / "pty_echo.py").write_text(
+                    'import pty\npty.spawn(["/bin/echo", "ok"])\npty.spawn(argv=["/bin/echo", "ok"])\n',
+                    encoding="utf-8",
+                )
+            self.assertIsNone(
+                _RP.classify_site_diff_plugin_free(pty_na, pty_nb),
+                "R23 H2 negative control: literal non-shell pty.spawn must not trigger hold",
+            )
+
+            # R23 M1: Multibyte UTF-8 boundary (`é` = 2 bytes, 1 code point) AND cumulative two-step expansion overflow!
+            out_1b, used_1b, ex_1b = _RP._interpolate_workflow_inputs_bounded(
+                "${{ inputs.x }}", {"x": "é"}, budget_left=1, single_cap=1
+            )
+            self.assertTrue(ex_1b, "R23 M1: 2-byte UTF-8 'é' must exceed 1-byte cap")
+            self.assertEqual(out_1b, "")
+            self.assertEqual(used_1b, 2)
+
+            out_2b, used_2b, ex_2b = _RP._interpolate_workflow_inputs_bounded(
+                "${{ inputs.x }}", {"x": "é"}, budget_left=2, single_cap=2
+            )
+            self.assertFalse(ex_2b)
+            self.assertEqual(out_2b, "é")
+            self.assertEqual(used_2b, 2)
+
+            m1_cum = d / "r23-m1-cum"
+            (m1_cum / ".github" / "workflows").mkdir(parents=True)
+            (m1_cum / ".github" / "actions" / "two").mkdir(parents=True)
+            (m1_cum / "host-1-trust.json").write_text('{"v": 1}\n', encoding="utf-8")
+            # Each step expands `echo ` (5 bytes) + 30 x 'é' (60 UTF-8 bytes) = 65 UTF-8 bytes (35 chars):
+            # individually < 100 bytes, together 130 > 100 bytes!
+            (m1_cum / ".github" / "actions" / "two" / "action.yml").write_text(
+                "name: two\n"
+                "inputs:\n"
+                "  val:\n"
+                f"    default: {'é' * 30}\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                "    - run: echo ${{ inputs.val }}\n"
+                "    - run: echo ${{ inputs.val }}\n",
+                encoding="utf-8",
+            )
+            (m1_cum / ".github" / "workflows" / "ci.yml").write_text(
+                "on: [push]\njobs:\n  j:\n    steps:\n      - uses: ./.github/actions/two\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(_RP, "MAX_PRIV_DEP_SINGLE_EXPANSION_BYTES", 100),
+                mock.patch.object(_RP, "MAX_PRIV_DEP_INPUT_EXPANSION_BYTES", 100),
+            ):
+                _ex, _dr, inc_cum_fail = _RP._extract_privileged_referenced_site_paths(
+                    m1_cum, site_repo="org/site-private"
+                )
+            self.assertTrue(inc_cum_fail, "R23 M1: two individually valid UTF-8 expansions exceeding cumulative budget must fail closed")
+            with (
+                mock.patch.object(_RP, "MAX_PRIV_DEP_SINGLE_EXPANSION_BYTES", 100),
+                mock.patch.object(_RP, "MAX_PRIV_DEP_INPUT_EXPANSION_BYTES", 200),
+            ):
+                _ex, _dr, inc_cum_ok = _RP._extract_privileged_referenced_site_paths(
+                    m1_cum, site_repo="org/site-private"
+                )
+            self.assertFalse(inc_cum_ok)
+
+            # R23 M2: Fully supplied required action input (no default) must NOT trigger an unrelated hold,
+            # while a genuinely unresolved call (omitting the required input) STILL fails closed!
+            m2_a, m2_b_rel, m2_b_unrel = d / "r23-m2-a", d / "r23-m2-b-rel", d / "r23-m2-b-unrel"
+            for root, h1_v, h2_v in (
+                (m2_a, '{"v": 1}\n', '{"u": 1}\n'),
+                (m2_b_rel, '{"v": 2}\n', '{"u": 1}\n'),
+                (m2_b_unrel, '{"v": 1}\n', '{"u": 2}\n'),
+            ):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / ".github" / "actions" / "req").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(h1_v, encoding="utf-8")
+                (root / "host-2-trust.json").write_text(h2_v, encoding="utf-8")
+                (root / ".github" / "actions" / "req" / "action.yml").write_text(
+                    "name: req\n"
+                    "inputs:\n"
+                    "  dest:\n"
+                    "    required: true\n"
+                    "runs:\n"
+                    "  using: composite\n"
+                    "  steps:\n"
+                    "    - uses: actions/checkout@v4\n"
+                    "      with:\n"
+                    "        path: ${{ inputs.dest }}\n"
+                    "    - run: cat ${{ inputs.dest }}/host-1-trust.json\n",
+                    encoding="utf-8",
+                )
+                (root / ".github" / "workflows" / "ci.yml").write_text(
+                    "on: [push]\n"
+                    "jobs:\n"
+                    "  caller:\n"
+                    "    steps:\n"
+                    "      - uses: ./.github/actions/req\n"
+                    "        with:\n"
+                    "          dest: custom-co\n",
+                    encoding="utf-8",
+                )
+            self.assertIsNotNone(
+                _RP.classify_site_diff_plugin_free(m2_a, m2_b_rel, site_repo="org/site-private"),
+                "R23 M2: referenced file inside required-input action must still bind",
+            )
+            self.assertIsNone(
+                _RP.classify_site_diff_plugin_free(m2_a, m2_b_unrel, site_repo="org/site-private"),
+                "R23 M2 negative control: fully supplied required input must not cause false hold on unrelated file",
+            )
+
+            # Genuinely unresolved call (caller omits required input) MUST still fail closed!
+            m2_missing = d / "r23-m2-missing"
+            (m2_missing / ".github" / "workflows").mkdir(parents=True)
+            (m2_missing / ".github" / "actions" / "req").mkdir(parents=True)
+            (m2_missing / "host-1-trust.json").write_text('{"v": 1}\n', encoding="utf-8")
+            (m2_missing / ".github" / "actions" / "req" / "action.yml").write_text(
+                "name: req\n"
+                "inputs:\n"
+                "  dest:\n"
+                "    required: true\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                "    - uses: actions/checkout@v4\n"
+                "      with:\n"
+                "        path: ${{ inputs.dest }}\n",
+                encoding="utf-8",
+            )
+            (m2_missing / ".github" / "workflows" / "ci.yml").write_text(
+                "on: [push]\njobs:\n  caller:\n    steps:\n      - uses: ./.github/actions/req\n",
+                encoding="utf-8",
+            )
+            _ex, _dr, inc_missing = _RP._extract_privileged_referenced_site_paths(
+                m2_missing, site_repo="org/site-private"
+            )
+            self.assertTrue(inc_missing, "R23 M2: genuinely omitted required checkout input must still fail closed")
 
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")

@@ -1280,45 +1280,52 @@ def _interpolate_workflow_inputs_bounded(
     budget_left: int = MAX_PRIV_DEP_INPUT_EXPANSION_BYTES,
     single_cap: int = MAX_PRIV_DEP_SINGLE_EXPANSION_BYTES,
 ) -> tuple[str, int, bool]:
-    """Expand inline `${{ inputs.<name> }}` references without allocating past `budget_left` or `single_cap` (R22 H1, M1).
+    """Expand inline `${{ inputs.<name> }}` references charging UTF-8 byte lengths BEFORE allocating (R22 H1/M1, R23 M1).
 
-    Returns `(expanded_str, expanded_bytes_charged, exhausted)`.
+    Returns `(expanded_str, expanded_utf8_bytes_charged, exhausted)`.
     """
     if "${{" not in s or not inputs_map:
         return s, 0, False
-    lower_map = {k.lower(): v for k, v in inputs_map.items()}
+    lower_map: dict[str, tuple[str, int]] = {
+        k.lower(): (v, len(v.encode("utf-8"))) for k, v in inputs_map.items()
+    }
     cap = min(budget_left, single_cap)
     if cap < 0:
         return "", 0, True
     pieces: list[str] = []
-    out_len = 0
+    out_bytes = 0
     last_end = 0
     matched_any = False
     for m in _WF_INPUT_INLINE_RE.finditer(s):
-        lit_len = m.start() - last_end
-        if out_len + lit_len > cap:
-            return "", out_len + lit_len, True
-        if lit_len:
-            pieces.append(s[last_end : m.start()])
-            out_len += lit_len
-        val = lower_map.get(m.group(1).lower())
-        repl = val if val is not None else m.group(0)
-        if val is not None:
+        lit = s[last_end : m.start()]
+        lit_b = len(lit.encode("utf-8")) if lit else 0
+        if out_bytes + lit_b > cap:
+            return "", out_bytes + lit_b, True
+        if lit:
+            pieces.append(lit)
+            out_bytes += lit_b
+        entry = lower_map.get(m.group(1).lower())
+        if entry is not None:
+            repl, repl_b = entry
             matched_any = True
-        if out_len + len(repl) > cap:
-            return "", out_len + len(repl), True
+        else:
+            repl = m.group(0)
+            repl_b = len(repl.encode("utf-8"))
+        if out_bytes + repl_b > cap:
+            return "", out_bytes + repl_b, True
         pieces.append(repl)
-        out_len += len(repl)
+        out_bytes += repl_b
         last_end = m.end()
     if not matched_any:
         return s, 0, False
-    tail_len = len(s) - last_end
-    if out_len + tail_len > cap:
-        return "", out_len + tail_len, True
-    if tail_len:
-        pieces.append(s[last_end:])
-        out_len += tail_len
-    return "".join(pieces), out_len, False
+    tail = s[last_end:]
+    tail_b = len(tail.encode("utf-8")) if tail else 0
+    if out_bytes + tail_b > cap:
+        return "", out_bytes + tail_b, True
+    if tail:
+        pieces.append(tail)
+        out_bytes += tail_b
+    return "".join(pieces), out_bytes, False
 _PY_SHELL_MODULES: frozenset[str] = frozenset(
     {"os", "posix", "nt", "subprocess", "asyncio", "asyncio.subprocess", "pty"}
 )
@@ -2656,22 +2663,27 @@ def _extract_privileged_referenced_site_paths(
                 elif isinstance(node, ast.NamedExpr):
                     assign_pairs.append((node.target, node.value))
 
-            def _resolve_mod_expr(expr: ast.AST, _depth: int = 0) -> set[str]:
+            def _resolve_mod_expr(expr: ast.AST, _depth: int = 0) -> tuple[set[str], bool]:
+                """Resolve possible module names for `expr`, carrying an exhaustion/uncertainty flag (R23 H1)."""
                 if _depth > 12:
-                    return set()
+                    return set(), True
                 if isinstance(expr, ast.Name):
-                    return set(mod_aliases.get(expr.id, ()))
+                    return set(mod_aliases.get(expr.id, ())), False
                 if isinstance(expr, ast.IfExp):
-                    return _resolve_mod_expr(expr.body, _depth + 1) | _resolve_mod_expr(expr.orelse, _depth + 1)
+                    mb, hb = _resolve_mod_expr(expr.body, _depth + 1)
+                    mo, ho = _resolve_mod_expr(expr.orelse, _depth + 1)
+                    return mb | mo, hb or ho
                 if isinstance(expr, ast.Attribute):
-                    base_mods = _resolve_mod_expr(expr.value, _depth + 1)
-                    return {f"{m}.{expr.attr}" for m in base_mods}
+                    base_mods, base_h = _resolve_mod_expr(expr.value, _depth + 1)
+                    return {f"{m}.{expr.attr}" for m in base_mods}, base_h
                 if isinstance(expr, ast.Call):
-                    callees, _ = _resolve_call_targets(expr.func, _depth + 1)
+                    callees, call_h = _resolve_call_targets(expr.func, _depth + 1)
                     if ("builtins", "__import__") in callees or ("importlib", "import_module") in callees:
                         if expr.args and isinstance(expr.args[0], ast.Constant) and isinstance(expr.args[0].value, str):
-                            return {expr.args[0].value}
-                return set()
+                            return {expr.args[0].value}, call_h
+                        return set(), True
+                    return set(), call_h
+                return set(), False
 
             def _resolve_call_targets(
                 func_expr: ast.AST, _depth: int = 0
@@ -2691,34 +2703,40 @@ def _extract_privileged_referenced_site_paths(
                         targets.add(("builtins", name))
                     return targets, False
                 if isinstance(func_expr, ast.Attribute):
-                    mods = _resolve_mod_expr(func_expr.value, _depth + 1)
+                    mods, mod_h = _resolve_mod_expr(func_expr.value, _depth + 1)
                     if mods:
-                        return {(m, func_expr.attr) for m in mods}, False
-                    return set(), False
+                        return {(m, func_expr.attr) for m in mods}, mod_h
+                    return set(), mod_h
                 if isinstance(func_expr, ast.Call):
-                    callees, _ = _resolve_call_targets(func_expr.func, _depth + 1)
+                    callees, call_h = _resolve_call_targets(func_expr.func, _depth + 1)
                     if ("builtins", "getattr") in callees and len(func_expr.args) >= 2:
-                        base_mods = _resolve_mod_expr(func_expr.args[0], _depth + 1)
+                        base_mods, base_h = _resolve_mod_expr(func_expr.args[0], _depth + 1)
                         if base_mods:
                             attr_arg = func_expr.args[1]
                             if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str):
-                                return {(m, attr_arg.value) for m in base_mods}, False
+                                return {(m, attr_arg.value) for m in base_mods}, (call_h or base_h)
                             if base_mods & _PY_SHELL_MODULES:
                                 return set(), True
-                    return set(), False
+                        return set(), (call_h or base_h)
+                    return set(), call_h
                 if isinstance(func_expr, ast.Subscript):
-                    base_mods: set[str] = set()
+                    base_mods = set()
+                    base_h = False
                     if isinstance(func_expr.value, ast.Attribute) and func_expr.value.attr == "__dict__":
-                        base_mods = _resolve_mod_expr(func_expr.value.value, _depth + 1)
+                        base_mods, base_h = _resolve_mod_expr(func_expr.value.value, _depth + 1)
                     elif isinstance(func_expr.value, ast.Call):
-                        callees, _ = _resolve_call_targets(func_expr.value.func, _depth + 1)
+                        callees, call_h = _resolve_call_targets(func_expr.value.func, _depth + 1)
+                        base_h = call_h
                         if ("builtins", "vars") in callees and func_expr.value.args:
-                            base_mods = _resolve_mod_expr(func_expr.value.args[0], _depth + 1)
+                            bm2, bh2 = _resolve_mod_expr(func_expr.value.args[0], _depth + 1)
+                            base_mods = bm2
+                            base_h = base_h or bh2
                     if base_mods:
                         if isinstance(func_expr.slice, ast.Constant) and isinstance(func_expr.slice.value, str):
-                            return {(m, func_expr.slice.value) for m in base_mods}, False
+                            return {(m, func_expr.slice.value) for m in base_mods}, base_h
                         if base_mods & _PY_SHELL_MODULES:
                             return set(), True
+                    return set(), base_h
                 return set(), False
 
             # R21 H3: Budgeted dependency-driven worklist for alias propagation through full convergence
@@ -2781,7 +2799,9 @@ def _extract_privileged_referenced_site_paths(
                     return True
                 tname, rhs = flat_assigns[aidx]
                 grew = False
-                new_mods = _resolve_mod_expr(rhs)
+                new_mods, mod_h = _resolve_mod_expr(rhs)
+                if mod_h:
+                    return True
                 if new_mods:
                     cur_m = mod_aliases.setdefault(tname, set())
                     before = len(cur_m)
@@ -3177,7 +3197,8 @@ def _extract_privileged_referenced_site_paths(
                         if prog_kw is not None and _scan_argv_shell_invocation([prog_kw]):
                             return True
                 if targets & _PY_QUALIFIED_PTY_SPAWN:
-                    # pty.spawn(argv, master_read=..., stdin_read=...) — supports positional OR `argv=` keyword (R22 H4)!
+                    # pty.spawn(argv, master_read=..., stdin_read=...) — supports positional OR `argv=` keyword;
+                    # fail closed conservatively whenever `argv` (or its executable element) is non-literal (R22 H4, R23 H2)!
                     argv_node_pty: ast.AST | None = args[0] if args else None
                     if argv_node_pty is None:
                         for kw in call_node.keywords:
@@ -3185,12 +3206,19 @@ def _extract_privileged_referenced_site_paths(
                                 argv_node_pty = kw.value
                                 break
                     if argv_node_pty is not None:
-                        if isinstance(argv_node_pty, ast.Starred):
-                            return True
                         if isinstance(argv_node_pty, (ast.List, ast.Tuple)):
-                            if _scan_argv_shell_invocation(argv_node_pty.elts):
+                            if argv_node_pty.elts:
+                                if not (
+                                    isinstance(argv_node_pty.elts[0], ast.Constant)
+                                    and isinstance(argv_node_pty.elts[0].value, str)
+                                ):
+                                    return True
+                                if _scan_argv_shell_invocation(argv_node_pty.elts):
+                                    return True
+                        elif isinstance(argv_node_pty, ast.Constant) and isinstance(argv_node_pty.value, str):
+                            if _scan_argv_shell_invocation([argv_node_pty]):
                                 return True
-                        elif _scan_argv_shell_invocation([argv_node_pty]):
+                        else:
                             return True
                     elif call_node.keywords:
                         return True
@@ -3640,6 +3668,8 @@ def _extract_privileged_referenced_site_paths(
         scanned_action_calls: set[
             tuple[str, frozenset[str], frozenset[str], tuple[tuple[str, str], ...]]
         ] = set()
+        invoked_actions: set[str] = set()
+        invoked_action_union: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
         trie_cache: dict[tuple[frozenset[str], frozenset[str]], Mapping[str, Any]] = {}
 
         def _build_checkout_trie_budgeted(
@@ -3882,6 +3912,16 @@ def _extract_privileged_referenced_site_paths(
                                         return frozenset(), frozenset(), frozenset(), True
                                     if len(action_effect_cache) < 4096:
                                         action_effect_cache[cache_key] = (sub_cand, sub_foreign, sub_union)
+                                if scan_steps:
+                                    invoked_actions.add(act_rel)
+                                    prev_eff = invoked_action_union.get(act_rel)
+                                    if prev_eff is None:
+                                        invoked_action_union[act_rel] = (sub_union, sub_foreign)
+                                    else:
+                                        invoked_action_union[act_rel] = (
+                                            prev_eff[0] | sub_union,
+                                            prev_eff[1] & sub_foreign,
+                                        )
                             if scan_steps:
                                 # R21 H1: Always propagate both incoming scope AND resolved checkout dirs
                                 # (including default-input checkouts) to the action's manifest scan!
@@ -4174,33 +4214,41 @@ def _extract_privileged_referenced_site_paths(
                     return _bind_all_conservatively()
                 runs_obj = act_doc.get("runs")
                 if isinstance(runs_obj, dict) and isinstance(runs_obj.get("steps"), list):
-                    standalone_key = (
-                        rel,
-                        inherited_cand,
-                        inherited_foreign,
-                        tuple(sorted(default_inputs.items())),
-                    )
-                    cached_act_eff = action_effect_cache.get(standalone_key)
-                    if standalone_key in scanned_action_calls and cached_act_eff is not None:
-                        _a_cand, a_foreign, a_union = cached_act_eff
+                    if rel in invoked_actions:
+                        # R23 M2: All real caller invocations already scanned `runs.steps` under their
+                        # effective `with:` inputs and incoming scopes; do not synthesize a defaults-only
+                        # invocation that would invent a missing required input!
+                        inv_u, inv_f = invoked_action_union.get(rel, (inherited_cand, inherited_foreign))
+                        a_union = inherited_cand | inv_u
+                        a_foreign = inherited_foreign & inv_f
                     else:
-                        if len(scanned_action_calls) >= 4096:
-                            return _bind_all_conservatively()
-                        scanned_action_calls.add(standalone_key)
-                        _a_cand, a_foreign, a_union, act_failed = _apply_steps_with_composite_effects(
-                            runs_obj["steps"],
-                            rel_dir=rel_dir,
-                            source_rel=rel,
-                            init_cand=inherited_cand,
-                            init_foreign=inherited_foreign,
-                            inputs_map=default_inputs,
-                            visiting=frozenset({rel}),
-                            scan_steps=True,
+                        standalone_key = (
+                            rel,
+                            inherited_cand,
+                            inherited_foreign,
+                            tuple(sorted(default_inputs.items())),
                         )
-                        if act_failed:
-                            return _bind_all_conservatively()
-                        if len(action_effect_cache) < 4096:
-                            action_effect_cache[standalone_key] = (_a_cand, a_foreign, a_union)
+                        cached_act_eff = action_effect_cache.get(standalone_key)
+                        if standalone_key in scanned_action_calls and cached_act_eff is not None:
+                            _a_cand, a_foreign, a_union = cached_act_eff
+                        else:
+                            if len(scanned_action_calls) >= 4096:
+                                return _bind_all_conservatively()
+                            scanned_action_calls.add(standalone_key)
+                            _a_cand, a_foreign, a_union, act_failed = _apply_steps_with_composite_effects(
+                                runs_obj["steps"],
+                                rel_dir=rel_dir,
+                                source_rel=rel,
+                                init_cand=inherited_cand,
+                                init_foreign=inherited_foreign,
+                                inputs_map=default_inputs,
+                                visiting=frozenset({rel}),
+                                scan_steps=True,
+                            )
+                            if act_failed:
+                                return _bind_all_conservatively()
+                            if len(action_effect_cache) < 4096:
+                                action_effect_cache[standalone_key] = (_a_cand, a_foreign, a_union)
                     rem_act_foreign = frozenset(
                         fp for fp in a_foreign if fp not in a_union and fp.lower() not in {c.lower() for c in a_union}
                     )
