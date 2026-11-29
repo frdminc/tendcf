@@ -520,7 +520,7 @@ def test_compile_host_override_refusals_and_conflict_attribution(tmp_path: Path)
     _write_private_site(priv)
     lock_path = _write_lock(
         priv,
-        _make_lock_dict(foreign={"alice": _alice_entry("alice"), "bob": _alice_entry("bob")}),
+        _make_lock_dict(foreign={"alice": _alice_entry("alice")}),
     )
     site_lock = load_site_lock(lock_path, schemas=schemas, site_root=priv)
     model = load_site_model(priv / "services.yml", priv / "roles.yml", priv / "launchd-writers.yml")
@@ -611,6 +611,13 @@ def test_compile_host_override_refusals_and_conflict_attribution(tmp_path: Path)
         compile_host(model_bcoll, host, schemas, overrides={"alice": alice_ok}, site_lock=site_lock)
 
     # 9. Multiple foreign inputs (alice + bob), both private-role-bound, colliding on launchd.label -> refused!
+    priv_ab = tmp_path / "priv-ab"
+    priv_ab.mkdir()
+    lock_ab_path = _write_lock(
+        priv_ab,
+        _make_lock_dict(foreign={"alice": _alice_entry("alice"), "bob": _alice_entry("bob")}),
+    )
+    site_lock_ab = load_site_lock(lock_ab_path, schemas=schemas, site_root=priv_ab)
     alice_role = tmp_path / "alice-role"
     f_ar = _write_foreign_alice(alice_role, with_interlock=False)
     f_ar.write_text(f_ar.read_text().replace("hosts: [mac]", "role: web"), encoding="utf-8")
@@ -623,7 +630,7 @@ def test_compile_host_override_refusals_and_conflict_attribution(tmp_path: Path)
             host,
             schemas,
             overrides={"alice": alice_role, "bob": bob_role},
-            site_lock=site_lock,
+            site_lock=site_lock_ab,
         )
 
 
@@ -667,7 +674,7 @@ def test_cli_workspace_auto_discovers_site_lock_and_substitutes_override(tmp_pat
     ops = tmp_path / "tendcf-ops"
     priv = ops / "tendcf-private-djbclark"
     _write_private_site(priv)
-    _write_lock(priv, _make_lock_dict(foreign={"alice": _alice_entry("alice")}))
+    _write_lock(priv, _make_lock_dict())
 
     alice = ops / "tendcf-public-alice"
     _write_foreign_alice(alice, with_interlock=True)
@@ -685,13 +692,18 @@ def test_cli_workspace_auto_discovers_site_lock_and_substitutes_override(tmp_pat
         "--site-name", "djbclark",
     ]
 
-    # Clean release compile (no overrides) with valid site.lock -> exit 0!
+    # Clean release compile (no overrides) with valid tendcf-only site.lock -> exit 0!
     rel = _run_cli([*base_cmd, "--check-releasable"], env)
     assert rel.returncode == 0, rel.stderr.decode()
     rel_goal = json.loads(rel.stdout)
     assert set(rel_goal["domains"]["supervision"]["entries"]["service"]) == {"com.example.caddy"}
 
-    # Dev override compile with -o + --allow-tainted -> exit 0, foreign service present!
+    # Now declare foreign input 'alice' in site.lock: uncached release compile fails closed (Step 6b),
+    # while dev override compile with -o + --allow-tainted -> exit 0, foreign service present!
+    _write_lock(priv, _make_lock_dict(foreign={"alice": _alice_entry("alice")}))
+    uncached_rel = _run_cli([*base_cmd, "--check-releasable"], env)
+    assert uncached_rel.returncode == 1
+    assert b"unavailable" in uncached_rel.stderr or b"not cached" in uncached_rel.stderr
     ov_res = _run_cli(
         [*base_cmd, "--override-input", f"alice={alice}", "--allow-tainted", "-o", str(out_file)],
         env,

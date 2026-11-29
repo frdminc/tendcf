@@ -48,6 +48,12 @@ from typing import Any
 
 from . import __version__
 from .compile import SUPERVISORS, CompileError, HostSpec, compile_host
+from .input_cache import (
+    InputCacheError,
+    assert_isolated_input_cache_path,
+    default_input_cache_dir,
+)
+from .lock_cli import register_lock_subparser
 from .lockfile import (
     LockfileError,
     SiteLock,
@@ -823,6 +829,29 @@ def cmd_compile(args: argparse.Namespace) -> int:
         except (LockfileError, OSError) as exc:
             print(f"tendcf: ERROR: {exc}", file=sys.stderr)
             return 2
+
+        override_namespaces = {ov.namespace for ov in overrides}
+        needs_pinned_cache = (
+            site_lock is not None
+            and any(ns not in override_namespaces for ns in site_lock.foreign_by_namespace)
+        )
+        resolved_input_cache: Path | None = None
+        if args.input_cache is not None or needs_pinned_cache:
+            if args.input_cache is not None and (not args.input_cache.strip() or "\x00" in args.input_cache):
+                print("tendcf: ERROR: --input-cache must not be empty or contain NUL bytes", file=sys.stderr)
+                return 2
+            raw_cache = (
+                Path(args.input_cache).expanduser()
+                if args.input_cache is not None
+                else default_input_cache_dir(workspace.cache_dir if workspace is not None else None)
+            )
+            try:
+                resolved_input_cache = assert_isolated_input_cache_path(
+                    raw_cache, site_root=site_root_resolved, site_root_fd=site_root_fd
+                )
+            except InputCacheError as exc:
+                print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+                return 2
     finally:
         if model_dir_fd is not None and model_dir_fd != site_root_fd:
             os.close(model_dir_fd)
@@ -844,6 +873,8 @@ def cmd_compile(args: argparse.Namespace) -> int:
             overrides=overrides,
             tendcf_root=plugin_root,
             site_lock=site_lock,
+            input_cache=resolved_input_cache,
+            nofollow_input_cache=bool(args.check_releasable),
         )
     except CompileError as exc:
         for f in exc.findings:
@@ -1215,6 +1246,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicit canonical site.lock path (default: <site-private>/site.lock if present; must reside in site-private under --check-releasable)",
     )
     c.add_argument(
+        "--input-cache",
+        dest="input_cache",
+        help="offline content-addressed foreign input cache directory (default: $XDG_CACHE_HOME/tendcf/inputs)",
+    )
+    c.add_argument(
         "--allow-tainted",
         dest="allow_tainted",
         action="store_true",
@@ -1297,6 +1333,7 @@ def build_parser() -> argparse.ArgumentParser:
     imp.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     imp.set_defaults(func=cmd_import)
 
+    register_lock_subparser(sub)
     register_plugin_subparser(sub)
     return parser
 

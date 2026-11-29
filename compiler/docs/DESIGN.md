@@ -164,6 +164,17 @@ establish the local workspace resolver (`tendcf/workspace.py`) and
   enforce the release gate and refuse artifacts from override builds (an
   override path is unpinned, and D46 amendment (9)(b) (D-b) requires release
   compiles to evaluate only pinned, verdict-bound recipes).
+- **Offline pinned foreign inputs (`tendcf/input_cache.py`, `tendcf lock`):**
+  declared foreign namespaces in `site.lock` without a dev `--override-input`
+  are loaded offline from `$XDG_CACHE_HOME/tendcf/inputs/<tree>/` (or
+  `--input-cache DIR`) through a single-pass dir-fd Git tree verifier (40-hex
+  SHA-1 or 64-hex SHA-256) capturing `services.yml` bytes in memory before
+  composition (`CompileResult.pinned_inputs`, untainted and releasable under
+  `--check-releasable`). `tendcf lock cache-input` stages pinned trees from a
+  local git repo/mirror with optional `--verify-ref` ancestry checking;
+  `tendcf lock verify` verifies every pinned foreign tree and `services.yml`
+  schema offline. Network fetching, Gate 1 trust-root checks, and D-b
+  executable Nix/Guile import verdicts remain Step 6c.
 - **XDG runtime state:** `state_dir()` (`$XDG_STATE_HOME/tendcf` or
   `~/.local/state/tendcf`) and `cache_dir()` (`$XDG_CACHE_HOME/tendcf` or
   `~/.cache/tendcf`) keep mutable state out of git checkouts.

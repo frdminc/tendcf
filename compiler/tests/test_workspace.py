@@ -662,6 +662,25 @@ def test_cli_compile_workspace_end_to_end_and_mutual_exclusion(tmp_path: Path) -
     assert explicit_ok.returncode == 0, explicit_ok.stderr.decode()
 
     # TENDCF_SITE + TENDCF_OPS_ROOT resolves cleanly without --site or --site-name
+    # (clear foreign pin from site.lock once override check finishes so uncached baseline compiles)
+    import rfc8785
+
+    (priv / "site.lock").write_bytes(
+        rfc8785.dumps(
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {
+                        "type": "git",
+                        "url": "https://github.com/frdminc/tendcf",
+                        "ref": "master",
+                        "rev": "0" * 40,
+                        "tree": "0" * 40,
+                    }
+                },
+            }
+        )
+    )
     env_ws = _clean_env(
         tmp_path,
         TENDCF_DIR=str(tendcf),

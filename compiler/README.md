@@ -133,6 +133,15 @@ uv run tendcf compile \
   `--check-releasable` / `assert_releasable()`. Release builds never read local
   overrides; future release/signing pipelines must call the release gate and
   refuse override builds.
+- **Offline pinned foreign inputs (`tendcf lock`, `--input-cache`):** when
+  `site.lock` declares foreign input namespaces without `--override-input`,
+  `tendcf compile` loads each pinned foreign `services.yml` offline from
+  `$XDG_CACHE_HOME/tendcf/inputs/<tree>/` (or `--input-cache DIR`), verifying
+  the full cached Git tree hash (40-hex SHA-1 or 64-hex SHA-256) in a single
+  dir-fd pass before parsing (untainted and releasable under
+  `--check-releasable`). Populate and verify the offline cache from a local git
+  checkout or mirror with `tendcf lock cache-input --namespace NS --repo PATH`
+  (optional `--verify-ref` for Gate 1 ancestry) and `tendcf lock verify`.
 - **XDG runtime state:** `workspace.state_dir()` (`$XDG_STATE_HOME/tendcf` or
   `~/.local/state/tendcf`) and `workspace.cache_dir()` (`$XDG_CACHE_HOME/tendcf`
   or `~/.cache/tendcf`) keep mutable state out of git checkouts.

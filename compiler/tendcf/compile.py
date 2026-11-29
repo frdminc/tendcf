@@ -27,6 +27,7 @@ from typing import Any
 
 import rfc8785
 
+from .input_cache import InputCacheError, read_verified_cached_foreign_input
 from .lockfile import LockfileError, SiteLock, read_foreign_services
 from .plugins import PluginError, load_plugin
 from .sitemodel import (
@@ -126,6 +127,7 @@ class CompileResult:
     overrides: tuple[OverrideInput, ...] = ()
     site_lock_sha256: str | None = None
     substituted_inputs: tuple[str, ...] = ()
+    pinned_inputs: tuple[tuple[str, str], ...] = ()
 
     @property
     def tainted(self) -> bool:
@@ -702,7 +704,7 @@ def _validate_foreign_service_fields(
     return errs
 
 
-def _compose_foreign_overrides(
+def _compose_foreign_inputs(
     model: SiteModel,
     host: HostSpec,
     overrides: tuple[OverrideInput, ...],
@@ -710,15 +712,27 @@ def _compose_foreign_overrides(
     schemas: Schemas | None,
     *,
     tendcf_root: Path | None,
-) -> tuple[SiteModel, list[str], tuple[str, ...]]:
-    """Compose dev-only `--override-input <ns>=<path>` foreign `services.yml` into a fresh SiteModel.
+    input_cache: Path | None = None,
+    nofollow_input_cache: bool = False,
+) -> tuple[SiteModel, list[str], tuple[str, ...], tuple[tuple[str, str], ...]]:
+    """Compose foreign `services.yml` inputs into a fresh SiteModel.
+
+    Handles both:
+      - **Pinned offline inputs** declared in `site.lock`: read and verified against
+        their exact pinned Git `tree` hash from `input_cache` in a single dir-fd
+        pass (untainted, releasable).
+      - **Dev-only overrides** (`--override-input <ns>=<path>`): substitute a local
+        checkout for a declared foreign namespace (marks build TAINTED; never releasable).
 
     Security & composition invariants (docs/architecture/architecture-DEFINITIVE-v3.md §3,
     docs/architecture/change-process.md §2):
-      - Requires a validated `SiteLock` declaring each overridden foreign `namespace`
+      - Requires a validated `SiteLock` declaring each foreign `namespace`
         (applied at `site.lock`, never invented on the CLI; `'tendcf'` is reserved).
-      - Reads only non-symlink regular `services.yml` inside each override directory;
-        never loads foreign `roles.yml` or `launchd-writers.yml`.
+      - Every declared foreign namespace in `site.lock` is composed from either its
+        dev override (if supplied) or its verified offline `input_cache` tree
+        (failing closed if missing or tampered; never silently skipped).
+      - Reads only non-symlink regular `services.yml`; never loads foreign
+        `roles.yml` or `launchd-writers.yml`.
       - Never mutates the caller's `model` or private `domains` coverage declarations.
       - Namespaces foreign service names as `<ns>.<name>` (so auto-provided
         `service:<ns>.<name>` tokens never collide with private `service:<name>`),
@@ -728,8 +742,9 @@ def _compose_foreign_overrides(
       - Refuses collisions (conflict-as-error) and preserves exact `<path>:<line>`
         source locations for both private and foreign records.
     """
-    if not overrides:
-        return model, [], ()
+    has_locked_foreign = isinstance(site_lock, SiteLock) and bool(site_lock.foreign_by_namespace)
+    if not overrides and not has_locked_foreign:
+        return model, [], (), ()
 
     if site_lock is None:
         raise CompileError(
@@ -743,15 +758,19 @@ def _compose_foreign_overrides(
             [f"invalid site_lock {site_lock!r}: expected SiteLock"]
         )
     if schemas is None:
+        context = (
+            "dev-only --override-input" if overrides else "pinned site.lock foreign inputs"
+        )
         raise CompileError(
             [
-                "dev-only --override-input requires trusted tendcf Schemas to validate "
+                f"{context} requires trusted tendcf Schemas to validate "
                 "foreign services.yml (pass schemas=Schemas(...) or --tendcf / TENDCF_DIR)"
             ]
         )
 
     errors: list[str] = []
     declared = site_lock.declared_namespaces()
+    override_by_ns: dict[str, OverrideInput] = {}
     for ov in overrides:
         if ov.namespace == "tendcf":
             errors.append(
@@ -764,6 +783,8 @@ def _compose_foreign_overrides(
                 f"--override-input namespace {ov.namespace!r} is not declared as a foreign "
                 f"input in {site_lock.path} (declared foreign namespaces: {declared_text})"
             )
+        else:
+            override_by_ns[ov.namespace] = ov
     if errors:
         raise CompileError(errors)
 
@@ -807,14 +828,33 @@ def _compose_foreign_overrides(
 
     diagnostics: list[str] = []
     substituted: list[str] = []
+    pinned: list[tuple[str, str]] = []
     foreign_host_claims: dict[str, list[tuple[str, str, str]]] = {}
 
-    for ov in overrides:
-        ns = ov.namespace
+    for ns in declared:
+        ov = override_by_ns.get(ns)
+        locked = site_lock.foreign_by_namespace[ns]
+        origin_tag = f"override {ns!r}" if ov is not None else f"pinned input {ns!r}"
         try:
-            foreign_services_path, raw_bytes, ignored_private = read_foreign_services(
-                ov.path, namespace=ns
-            )
+            if ov is not None:
+                foreign_services_path, raw_bytes, ignored_private = read_foreign_services(
+                    ov.path, namespace=ns
+                )
+                verified_tree: str | None = None
+            else:
+                if input_cache is None:
+                    raise InputCacheError(
+                        f"pinned foreign input {ns!r} (tree {locked.tree}) declared in {site_lock.path} "
+                        "requires an offline input cache (pass --input-cache or input_cache=..., "
+                        f"or use dev-only --override-input {ns}=<path>)"
+                    )
+                cached = read_verified_cached_foreign_input(
+                    input_cache, locked, nofollow_cache_root=nofollow_input_cache
+                )
+                foreign_services_path = cached.services_path
+                raw_bytes = cached.services_bytes
+                ignored_private = list(cached.ignored_private_files)
+                verified_tree = cached.tree
             foreign_doc = load_document_bytes(
                 foreign_services_path, raw_bytes, tendcf_root=tendcf_root
             )
@@ -831,18 +871,17 @@ def _compose_foreign_overrides(
 
         if ignored_private:
             diagnostics.append(
-                f"override {ns!r}: ignored private-only file(s) in foreign checkout "
+                f"{origin_tag}: ignored private-only file(s) in foreign input "
                 f"({', '.join(ignored_private)}); foreign inputs supply services.yml recipes only"
             )
 
-        if schemas is not None:
-            schema_errs = schemas.errors(SCHEMA_FOR["services"], foreign_doc.data)
-            if schema_errs:
-                for se in schema_errs:
-                    errors.append(
-                        f"override {ns!r} ({foreign_services_path}): {se}"
-                    )
-                continue
+        schema_errs = schemas.errors(SCHEMA_FOR["services"], foreign_doc.data)
+        if schema_errs:
+            for se in schema_errs:
+                errors.append(
+                    f"{origin_tag} ({foreign_services_path}): {se}"
+                )
+            continue
 
         fdata = foreign_doc.data
         if (
@@ -852,7 +891,7 @@ def _compose_foreign_overrides(
             or not isinstance(fdata.get("services"), list)
         ):
             errors.append(
-                f"override {ns!r} ({foreign_services_path}): malformed services.yml "
+                f"{origin_tag} ({foreign_services_path}): malformed services.yml "
                 "(expected object with 'domains', 'bundles', and 'services')"
             )
             continue
@@ -864,27 +903,27 @@ def _compose_foreign_overrides(
         for bname, bdef in fdata["bundles"].items():
             if not isinstance(bname, str) or not IDENTIFIER_RE.match(bname):
                 errors.append(
-                    f"override {ns!r} ({foreign_services_path}): invalid bundle identifier {bname!r}"
+                    f"{origin_tag} ({foreign_services_path}): invalid bundle identifier {bname!r}"
                 )
                 bundle_errors = True
                 continue
             if not isinstance(bdef, dict):
                 errors.append(
-                    f"override {ns!r} ({foreign_services_path}): bundle {bname!r} must be a mapping"
+                    f"{origin_tag} ({foreign_services_path}): bundle {bname!r} must be a mapping"
                 )
                 bundle_errors = True
                 continue
             ns_bundle = f"{ns}--{bname}"
             if len(ns_bundle) > MAX_IDENTIFIER_LENGTH:
                 errors.append(
-                    f"override {ns!r} ({foreign_services_path}): namespaced bundle "
+                    f"{origin_tag} ({foreign_services_path}): namespaced bundle "
                     f"{ns_bundle!r} exceeds {MAX_IDENTIFIER_LENGTH} characters"
                 )
                 bundle_errors = True
                 continue
             if ns_bundle in merged_bundles:
                 errors.append(
-                    f"override {ns!r} ({foreign_services_path}): namespaced bundle "
+                    f"{origin_tag} ({foreign_services_path}): namespaced bundle "
                     f"{ns_bundle!r} collides with an existing bundle"
                 )
                 bundle_errors = True
@@ -894,7 +933,7 @@ def _compose_foreign_overrides(
             if "interlocks" in bdef and bdef["interlocks"] is not None:
                 if not isinstance(bdef["interlocks"], list):
                     errors.append(
-                        f"override {ns!r} ({foreign_services_path}): bundle {bname!r} interlocks must be a list"
+                        f"{origin_tag} ({foreign_services_path}): bundle {bname!r} interlocks must be a list"
                     )
                     bundle_errors = True
                     continue
@@ -902,21 +941,21 @@ def _compose_foreign_overrides(
                 for il in bdef["interlocks"]:
                     if not isinstance(il, dict):
                         errors.append(
-                            f"override {ns!r} ({foreign_services_path}): bundle {bname!r} interlock must be a mapping"
+                            f"{origin_tag} ({foreign_services_path}): bundle {bname!r} interlock must be a mapping"
                         )
                         bundle_errors = True
                         continue
                     raw_iid = il.get("id")
                     if not isinstance(raw_iid, str) or not IDENTIFIER_RE.match(raw_iid):
                         errors.append(
-                            f"override {ns!r} ({foreign_services_path}): invalid interlock id {raw_iid!r}"
+                            f"{origin_tag} ({foreign_services_path}): invalid interlock id {raw_iid!r}"
                         )
                         bundle_errors = True
                         continue
                     ns_iid = f"{ns}--{raw_iid}"
                     if len(ns_iid) > MAX_IDENTIFIER_LENGTH:
                         errors.append(
-                            f"override {ns!r} ({foreign_services_path}): namespaced interlock id "
+                            f"{origin_tag} ({foreign_services_path}): namespaced interlock id "
                             f"{ns_iid!r} exceeds {MAX_IDENTIFIER_LENGTH} characters"
                         )
                         bundle_errors = True
@@ -924,7 +963,7 @@ def _compose_foreign_overrides(
                     il_where = foreign_doc.where(il)
                     if ns_iid in seen_interlock_ids:
                         errors.append(
-                            f"{il_where}: override {ns!r} namespaced interlock id {ns_iid!r} "
+                            f"{il_where}: {origin_tag} namespaced interlock id {ns_iid!r} "
                             f"collides with {seen_interlock_ids[ns_iid]}"
                         )
                         bundle_errors = True
@@ -935,20 +974,20 @@ def _compose_foreign_overrides(
                         raw_dc = il["defines_class"]
                         if not isinstance(raw_dc, str) or not INTERLOCK_CLASS_RE.match(raw_dc):
                             errors.append(
-                                f"{il_where}: override {ns!r} invalid interlock defines_class {raw_dc!r}"
+                                f"{il_where}: {origin_tag} invalid interlock defines_class {raw_dc!r}"
                             )
                             bundle_errors = True
                             continue
                         ns_dc = f"{ns_class_prefix}__{raw_dc}"
                         if not INTERLOCK_CLASS_RE.match(ns_dc):
                             errors.append(
-                                f"{il_where}: override {ns!r} namespaced defines_class {ns_dc!r} is invalid"
+                                f"{il_where}: {origin_tag} namespaced defines_class {ns_dc!r} is invalid"
                             )
                             bundle_errors = True
                             continue
                         if ns_dc in seen_defines_classes:
                             errors.append(
-                                f"{il_where}: override {ns!r} namespaced defines_class {ns_dc!r} "
+                                f"{il_where}: {origin_tag} namespaced defines_class {ns_dc!r} "
                                 f"collides with {seen_defines_classes[ns_dc]}"
                             )
                             bundle_errors = True
@@ -974,21 +1013,21 @@ def _compose_foreign_overrides(
         for rec in fdata["services"]:
             if not isinstance(rec, dict):
                 errors.append(
-                    f"override {ns!r} ({foreign_services_path}): service entry must be a mapping"
+                    f"{origin_tag} ({foreign_services_path}): service entry must be a mapping"
                 )
                 continue
             where = foreign_doc.where(rec)
             raw_name = rec.get("name")
             if not isinstance(raw_name, str) or not IDENTIFIER_RE.match(raw_name):
                 errors.append(
-                    f"{where}: override {ns!r} invalid service name {raw_name!r} "
+                    f"{where}: {origin_tag} invalid service name {raw_name!r} "
                     "(expected bare lowercase kebab identifier without dots)"
                 )
                 continue
             raw_bundle = rec.get("bundle")
             if not isinstance(raw_bundle, str) or raw_bundle not in foreign_bundle_map:
                 errors.append(
-                    f"{where}: override {ns!r} service {raw_name!r} references bundle "
+                    f"{where}: {origin_tag} service {raw_name!r} references bundle "
                     f"{raw_bundle!r}, which is not declared in {foreign_services_path} "
                     "(foreign services cannot attach to private bundles)"
                 )
@@ -1009,7 +1048,7 @@ def _compose_foreign_overrides(
             if "depends_on" in rec_copy and rec_copy["depends_on"] is not None:
                 if not isinstance(rec_copy["depends_on"], list):
                     errors.append(
-                        f"{where}: override {ns!r} service {raw_name!r} depends_on must be a list"
+                        f"{where}: {origin_tag} service {raw_name!r} depends_on must be a list"
                     )
                     continue
                 rewritten_deps: list[str] = []
@@ -1017,13 +1056,13 @@ def _compose_foreign_overrides(
                 for dep in rec_copy["depends_on"]:
                     if not isinstance(dep, str) or not IDENTIFIER_RE.match(dep):
                         errors.append(
-                            f"{where}: override {ns!r} service {raw_name!r} has invalid depends_on target {dep!r}"
+                            f"{where}: {origin_tag} service {raw_name!r} has invalid depends_on target {dep!r}"
                         )
                         bad_dep = True
                         break
                     if dep not in raw_foreign_service_names:
                         errors.append(
-                            f"{where}: override {ns!r} service {raw_name!r} depends_on unknown "
+                            f"{where}: {origin_tag} service {raw_name!r} depends_on unknown "
                             f"foreign service {dep!r} (not declared in {foreign_services_path})"
                         )
                         bad_dep = True
@@ -1036,7 +1075,10 @@ def _compose_foreign_overrides(
             merged_sources[id(rec_copy)] = (foreign_services_path, foreign_doc.line_of(rec))
             merged_services.append(rec_copy)
 
-        substituted.append(ns)
+        if ov is not None:
+            substituted.append(ns)
+        elif verified_tree is not None:
+            pinned.append((ns, verified_tree))
 
     # Multi-foreign direct hostname collision check (architecture-DEFINITIVE-v3.md §3):
     # Two foreign inputs both claiming the same target host via `hosts:` is a compile
@@ -1072,7 +1114,28 @@ def _compose_foreign_overrides(
         roles=model.roles,
         launchd_writers=model.launchd_writers,
     )
-    return composed, diagnostics, tuple(substituted)
+    return composed, diagnostics, tuple(substituted), tuple(pinned)
+
+
+def _compose_foreign_overrides(
+    model: SiteModel,
+    host: HostSpec,
+    overrides: tuple[OverrideInput, ...],
+    site_lock: SiteLock | None,
+    schemas: Schemas | None,
+    *,
+    tendcf_root: Path | None,
+) -> tuple[SiteModel, list[str], tuple[str, ...]]:
+    """Backwards-compatible wrapper for override-only composition."""
+    composed, diagnostics, substituted, _ = _compose_foreign_inputs(
+        model,
+        host,
+        overrides,
+        site_lock,
+        schemas,
+        tendcf_root=tendcf_root,
+    )
+    return composed, diagnostics, substituted
 
 
 def compile_host(
@@ -1084,6 +1147,8 @@ def compile_host(
     *,
     tendcf_root: Path | None = None,
     site_lock: SiteLock | None = None,
+    input_cache: Path | None = None,
+    nofollow_input_cache: bool = False,
 ) -> CompileResult:
     """The whole path for one host. Raises CompileError; never emits a wrong file.
 
@@ -1099,18 +1164,27 @@ def compile_host(
 
     errors: list[str] = host_errors(host, schema_version)
     diagnostics: list[str] = []
-    if errors and override_tuple:
+    if errors and (override_tuple or (site_lock is not None and site_lock.foreign_by_namespace)):
         raise CompileError(errors)
 
-    effective_model, comp_diag, substituted_inputs = _compose_foreign_overrides(
+    effective_model, comp_diag, substituted_inputs, pinned_inputs = _compose_foreign_inputs(
         model,
         host,
         override_tuple,
         site_lock,
         schemas,
         tendcf_root=tendcf_root,
+        input_cache=input_cache,
+        nofollow_input_cache=nofollow_input_cache,
     )
     diagnostics += comp_diag
+    if pinned_inputs:
+        assert site_lock is not None
+        pinned_summary = ", ".join(f"{ns}@{tree[:12]}" for ns, tree in pinned_inputs)
+        diagnostics.append(
+            f"verified pinned foreign input(s) [{pinned_summary}] from offline input cache "
+            f"against site.lock sha256:{site_lock.sha256}"
+        )
     if override_tuple:
         assert site_lock is not None
         diagnostics.append(
@@ -1164,4 +1238,5 @@ def compile_host(
         overrides=override_tuple,
         site_lock_sha256=site_lock.sha256 if site_lock is not None else None,
         substituted_inputs=substituted_inputs,
+        pinned_inputs=pinned_inputs,
     )

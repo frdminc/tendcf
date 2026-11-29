@@ -265,7 +265,10 @@ Development happens in task worktrees, not in a deploy checkout.
   `services.yml` recipes into `compile_host`, warns loudly, records taint on
   `CompileResult`/`WorkspaceResolution`, blocks `-o` artifact writes without
   `--allow-tainted`, and fails `--check-releasable` / `assert_releasable()`
-  (pinned release-time foreign fetching and D-b verdict enforcement remain Step 6).
+  (offline content-addressed `site.lock` tree verification and untainted pinned
+  foreign `services.yml` composition are implemented in `tendcf/input_cache.py`
+  and `tendcf lock`; network fetching, Gate 1 trust-root checks, and D-b
+  executable Nix/Guile import verdict enforcement remain Step 6c).
   Future release/signing pipelines (§9.11) MUST call the release
   gate and MUST NOT accept artifacts from an override build (an override path
   is unpinned, and D46 amendment (9)(b) (D-b) requires release compiles to

@@ -1,0 +1,838 @@
+"""Tests for Step 6b offline pinned foreign-input cache, `tendcf lock` CLI, and R6 L1/L2 fixes."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+import rfc8785
+
+from tendcf import cli as cli_mod
+from tendcf.compile import CompileError, HostSpec, compile_host
+from tendcf.input_cache import (
+    InputCacheError,
+    assert_isolated_input_cache_path,
+    cache_input_from_local_git_repo,
+    read_verified_cached_foreign_input,
+    verify_and_read_tree_fd,
+)
+from tendcf.lockfile import load_site_lock, open_trusted_dir_fd
+from tendcf.plugin_env import PluginEnvError, assert_isolated_plugin_env_path
+from tendcf.plugin_manifest import PluginManifestError, TrustPolicy, compute_keyring_file_digests
+from tendcf.plugin_wot import PluginTrustError, collect_keyring_files
+from tendcf.sitemodel import Schemas, load_document, load_site_model
+
+HOST_KEY = "ed25519:" + ("a" * 64)
+
+
+def _tendcf_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "tendcf-test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "tendcf-test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+        "GIT_TERMINAL_PROMPT": "0",
+        "LC_ALL": "C",
+    }
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_git_repo(
+    repo: Path,
+    files: dict[str, tuple[bytes, int]],
+    *,
+    object_format: str | None = None,
+    branch: str = "main",
+) -> tuple[str, str]:
+    """Create a real local git repository and return `(rev, tree)` of HEAD."""
+    repo.mkdir(parents=True, exist_ok=True)
+    init_args = ["init", "-b", branch]
+    if object_format is not None:
+        init_args.extend(["--object-format", object_format])
+    _git(repo, *init_args)
+    for rel, (content, mode) in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content)
+        os.chmod(p, mode)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial")
+    rev = _git(repo, "rev-parse", "HEAD")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    return rev, tree
+
+
+def _alice_services_yaml(
+    *,
+    host: str | None = "mac",
+    role: str | None = None,
+    label_prefix: str = "com.alice",
+    service_name: str = "caddy",
+    extra_helper: bool = True,
+) -> bytes:
+    placement = f"    role: {role}\n" if role is not None else f"    hosts: [{host}]\n"
+    helper_block = ""
+    if extra_helper:
+        helper_block = (
+            f"  - name: helper\n"
+            f"    description: Foreign helper\n"
+            f"    domain: supervision\n"
+            f"    bundle: web\n"
+            f"    platform: macos\n"
+            f"{placement}"
+            f"    runs_as: _www\n"
+            f"    command: [/usr/local/bin/alice-helper]\n"
+            f"    working_dir: /var/lib/alice-helper\n"
+            f"    managed_by: cfengine\n"
+            f"    depends_on: [{service_name}]\n"
+            f"    launchd:\n"
+            f"      label: {label_prefix}.helper\n"
+            f"      domain: system\n"
+            f"      run_at_load: true\n"
+            f"      keep_alive: true\n"
+        )
+    text = (
+        "contract_version: 4\n"
+        "domains:\n"
+        "  supervision:\n"
+        "    description: Foreign supervision\n"
+        "    comprehensive: true\n"
+        "bundles:\n"
+        "  web:\n"
+        "    description: Foreign web bundle\n"
+        "    domain: supervision\n"
+        "services:\n"
+        f"  - name: {service_name}\n"
+        "    description: Foreign reverse proxy\n"
+        "    domain: supervision\n"
+        "    bundle: web\n"
+        "    platform: macos\n"
+        f"{placement}"
+        "    runs_as: _www\n"
+        "    command: [/usr/local/bin/alice-caddy, run]\n"
+        "    working_dir: /var/lib/alice-caddy\n"
+        "    managed_by: cfengine\n"
+        "    launchd:\n"
+        f"      label: {label_prefix}.{service_name}\n"
+        "      domain: system\n"
+        "      run_at_load: true\n"
+        "      keep_alive: true\n"
+        + helper_block
+    )
+    return text.encode("utf-8")
+
+
+def _write_private_site(site_dir: Path, *, require_alice: bool = True) -> None:
+    site_dir.mkdir(parents=True, exist_ok=True)
+    req_block = "    requires:\n      - service:alice.caddy\n" if require_alice else ""
+    (site_dir / "services.yml").write_text(
+        "contract_version: 4\n"
+        "domains:\n"
+        "  supervision:\n"
+        "    description: Private host supervision\n"
+        "    comprehensive: true\n"
+        "bundles:\n"
+        "  core:\n"
+        "    description: Private core services\n"
+        "    domain: supervision\n"
+        "services:\n"
+        "  - name: local-proxy\n"
+        "    description: Private proxy\n"
+        "    domain: supervision\n"
+        "    bundle: core\n"
+        "    platform: macos\n"
+        "    hosts: [mac]\n"
+        "    runs_as: _www\n"
+        "    command: [/usr/local/bin/caddy, run]\n"
+        "    working_dir: /var/lib/caddy\n"
+        "    managed_by: cfengine\n"
+        "    launchd:\n"
+        "      label: com.example.caddy\n"
+        "      domain: system\n"
+        "      run_at_load: true\n"
+        "      keep_alive: true\n"
+        f"{req_block}",
+        encoding="utf-8",
+    )
+    (site_dir / "roles.yml").write_text(
+        "contract_version: 1\nroles:\n  edge:\n    description: Edge host\n    main: mac\n",
+        encoding="utf-8",
+    )
+    (site_dir / "launchd-writers.yml").write_text(
+        "contract_version: 2\n"
+        "domain:\n"
+        "  description: Private launchd label namespace\n"
+        "writers:\n"
+        "  - prefix: com.example.*\n"
+        "    writer: cfengine\n"
+        "    repo: site-private\n"
+        "  - prefix: com.alice.*\n"
+        "    writer: cfengine\n"
+        "    repo: site-shared\n"
+        "  - prefix: com.bob.*\n"
+        "    writer: cfengine\n"
+        "    repo: site-shared\n"
+        "  - label: org.tendcf.execd\n"
+        "    writer: tendcf-install\n"
+        "    repo: tendcf\n",
+        encoding="utf-8",
+    )
+    shutil.copy2(_tendcf_root() / "compiler" / "examples" / "site" / "device-trust.json", site_dir / "device-trust.json")
+
+
+def _write_canonical_lock(site_dir: Path, foreign: dict[str, dict[str, Any]]) -> Path:
+    doc = {
+        "schema_version": 1,
+        "inputs": {
+            "tendcf": {
+                "type": "git",
+                "url": "https://github.com/frdminc/tendcf",
+                "ref": "master",
+                "rev": "a" * 40,
+                "tree": "b" * 40,
+            },
+            **foreign,
+        },
+    }
+    lock_path = site_dir / "site.lock"
+    lock_path.write_bytes(rfc8785.dumps(doc))
+    return lock_path
+
+
+# ---------------------------------------------------------------------------
+# 1. PR #129 Round 6 nonblocking Low cleanups (R6 L1 & L2)
+# ---------------------------------------------------------------------------
+
+
+def test_r6_l1_staging_and_wot_refuse_case_colliding_keyring_filenames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tendcf.plugin_manifest as pm
+    import tendcf.plugin_wot as pw
+
+    site_dir = tmp_path / "r6-l1-site"
+    kr_dir = site_dir / "plugins" / "keyring"
+    kr_dir.mkdir(parents=True)
+    anchor_file = kr_dir / "anchor.asc"
+    anchor_file.write_bytes(b"KEY-BYTES")
+
+    class _FakeEntry:
+        def __init__(self, name: str, path: str) -> None:
+            self.name = name
+            self.path = path
+
+    fake_entries = [
+        _FakeEntry("Anchor.asc", str(anchor_file)),
+        _FakeEntry("anchor.asc", str(anchor_file)),
+    ]
+
+    monkeypatch.setattr(pm.os, "scandir", lambda _p: fake_entries)
+    with pytest.raises(PluginManifestError, match="case-colliding keyring filenames"):
+        compute_keyring_file_digests(site_dir, "plugins/keyring")
+    monkeypatch.undo()
+
+    monkeypatch.setattr(pw.os, "scandir", lambda _p: fake_entries)
+    with pytest.raises(PluginTrustError, match="case-colliding keyring filenames"):
+        collect_keyring_files(kr_dir, TrustPolicy())
+    monkeypatch.undo()
+
+
+def test_r6_l2_symlink_checked_before_resolve_eloop_translated_and_ancestor_inode_independent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site_dir = tmp_path / "r6-l2-site"
+    site_dir.mkdir()
+    isolated_env = tmp_path / "r6-l2-env"
+    isolated_env.mkdir()
+
+    fd, canonical_site = open_trusted_dir_fd(site_dir, label="r6-l2 site")
+    try:
+        # 1. Symlink loop replacing site_dir MUST be rejected on lstat BEFORE resolve(),
+        #    without leaking Python 3.11 RuntimeError!
+        moved = tmp_path / "moved-r6-l2"
+        site_dir.rename(moved)
+        site_dir.symlink_to(site_dir)  # self-looping symlink!
+
+        with pytest.raises(PluginEnvError, match="changed identity|symlink or directory replacement"):
+            assert_isolated_plugin_env_path(
+                isolated_env,
+                tendcf_root=_tendcf_root(),
+                site_root=canonical_site,
+                site_root_fd=fd,
+            )
+
+        # Restore original directory to test RuntimeError translation during resolve() itself.
+        site_dir.unlink()
+        moved.rename(site_dir)
+
+        orig_resolve = Path.resolve
+
+        def _boom_resolve(self: Path, strict: bool = False) -> Path:
+            if self == canonical_site and strict:
+                raise RuntimeError("Symlink loop from ancestor")
+            return orig_resolve(self, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", _boom_resolve)
+        with pytest.raises(PluginEnvError, match="could not be resolved|Symlink loop"):
+            assert_isolated_plugin_env_path(
+                isolated_env,
+                tendcf_root=_tendcf_root(),
+                site_root=canonical_site,
+                site_root_fd=fd,
+            )
+        monkeypatch.undo()
+
+        # 2. Independent ancestor-inode check: site_dir is intact, and plugin_env points inside
+        #    site_dir via an alternate mount/symlinked parent sharing site_root_fd's inode!
+        alias_parent = tmp_path / "alias-parent"
+        alias_parent.symlink_to(site_dir)
+        nested_inside = site_dir / "sneaky-env"
+        nested_inside.mkdir()
+        with pytest.raises(PluginEnvError, match="overlaps pinned site-private"):
+            assert_isolated_plugin_env_path(
+                alias_parent / "sneaky-env",
+                tendcf_root=_tendcf_root(),
+                site_root=canonical_site,
+                site_root_fd=fd,
+            )
+    finally:
+        os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# 2. Pure-Python Git tree hash parity (real git SHA-1 + SHA-256 + sort edge cases)
+# ---------------------------------------------------------------------------
+
+
+def test_git_tree_hash_matches_real_git_sha1_and_sha256_with_tricky_names_and_modes(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "services.yml": (_alice_services_yaml(), 0o644),
+        # Git sort-order edge case: '-' (0x2D) < '/' (0x2F), so file `foo-bar` MUST sort
+        # before directory `foo/` even though 'foo-bar' > 'foo' without trailing slash!
+        "foo-bar": (b"dash file\n", 0o644),
+        "foo/nested.txt": (b"nested content\n", 0o644),
+        "scripts/check.sh": (b"#!/bin/sh\nexit 0\n", 0o755),
+        "README.md": (b"# Alice recipes\n", 0o644),
+    }
+
+    # 1. Default SHA-1 (40-hex) repository + bare mirror
+    repo_sha1 = tmp_path / "alice-sha1"
+    rev1, tree1 = _init_git_repo(repo_sha1, files)
+    assert len(rev1) == 40 and len(tree1) == 40
+
+    bare_sha1 = tmp_path / "alice-sha1.git"
+    _git(tmp_path, "clone", "--bare", str(repo_sha1), str(bare_sha1))
+
+    lock_dir1 = tmp_path / "site1"
+    lock_dir1.mkdir()
+    lock_p1 = _write_canonical_lock(
+        lock_dir1,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev1,
+                "tree": tree1,
+                "namespace": "alice",
+            }
+        },
+    )
+    lock1 = load_site_lock(lock_p1, schemas=Schemas(_tendcf_root() / "schema"))
+    cache1 = tmp_path / "cache-sha1"
+    verified1 = cache_input_from_local_git_repo(
+        bare_sha1, lock1.foreign_by_namespace["alice"], cache1, verify_ref=True
+    )
+    assert verified1.tree == tree1
+    assert verified1.services_bytes == files["services.yml"][0]
+    assert (cache1 / tree1 / "scripts" / "check.sh").stat().st_mode & 0o777 == 0o700
+    assert (cache1 / tree1 / "services.yml").stat().st_mode & 0o777 == 0o600
+
+    # 2. SHA-256 (64-hex) git repository
+    repo_sha256 = tmp_path / "alice-sha256"
+    rev2, tree2 = _init_git_repo(repo_sha256, files, object_format="sha256")
+    assert len(rev2) == 64 and len(tree2) == 64
+
+    lock_dir2 = tmp_path / "site2"
+    lock_dir2.mkdir()
+    lock_p2 = _write_canonical_lock(
+        lock_dir2,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev2,
+                "tree": tree2,
+                "namespace": "alice",
+            }
+        },
+    )
+    lock2 = load_site_lock(lock_p2, schemas=Schemas(_tendcf_root() / "schema"))
+    cache2 = tmp_path / "cache-sha256"
+    verified2 = cache_input_from_local_git_repo(
+        repo_sha256, lock2.foreign_by_namespace["alice"], cache2, verify_ref=True
+    )
+    assert verified2.tree == tree2
+    assert verified2.services_bytes == files["services.yml"][0]
+
+
+# ---------------------------------------------------------------------------
+# 3. Cache tampering, filesystem hardening, and provenance refusals
+# ---------------------------------------------------------------------------
+
+
+def test_cached_tree_tampering_and_filesystem_hardening_refusals(tmp_path: Path) -> None:
+    files = {
+        "services.yml": (_alice_services_yaml(), 0o644),
+        "scripts/run.sh": (b"#!/bin/sh\necho hi\n", 0o755),
+    }
+    repo = tmp_path / "alice-repo"
+    rev, tree = _init_git_repo(repo, files)
+
+    lock_dir = tmp_path / "priv"
+    lock_dir.mkdir()
+    lock_p = _write_canonical_lock(
+        lock_dir,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev,
+                "tree": tree,
+                "namespace": "alice",
+            }
+        },
+    )
+    locked = load_site_lock(lock_p).foreign_by_namespace["alice"]
+    cache = tmp_path / "cache"
+    cache_input_from_local_git_repo(repo, locked, cache)
+
+    # Control passes
+    ok = read_verified_cached_foreign_input(cache, locked, nofollow_cache_root=True)
+    assert ok.tree == tree
+
+    # 1. Tamper a byte in services.yml -> refused
+    svc = cache / tree / "services.yml"
+    orig_bytes = svc.read_bytes()
+    svc.write_bytes(orig_bytes + b"\n# tampered\n")
+    with pytest.raises(InputCacheError, match="cached tree hash mismatch"):
+        read_verified_cached_foreign_input(cache, locked)
+    svc.write_bytes(orig_bytes)
+
+    # 2. Flip executable bit on scripts/run.sh (100755 -> 100644) -> hash mismatch refused!
+    run_sh = cache / tree / "scripts" / "run.sh"
+    os.chmod(run_sh, 0o600)
+    with pytest.raises(InputCacheError, match="cached tree hash mismatch"):
+        read_verified_cached_foreign_input(cache, locked)
+    os.chmod(run_sh, 0o700)
+
+    # 3. Extra empty directory -> refused
+    empty_d = cache / tree / "empty-dir"
+    empty_d.mkdir()
+    with pytest.raises(InputCacheError, match="empty directory"):
+        read_verified_cached_foreign_input(cache, locked)
+    empty_d.rmdir()
+
+    # 4. Symlink inside cached tree -> refused
+    sym = cache / tree / "escape.txt"
+    sym.symlink_to("/etc/hosts")
+    with pytest.raises(InputCacheError, match="symlink.*forbidden"):
+        read_verified_cached_foreign_input(cache, locked)
+    sym.unlink()
+
+    # 5. `.git` inside cached tree -> refused
+    dotgit = cache / tree / ".git"
+    dotgit.mkdir()
+    with pytest.raises(InputCacheError, match="forbidden '.git'"):
+        read_verified_cached_foreign_input(cache, locked)
+    dotgit.rmdir()
+
+    # 6. FIFO inside cached tree -> refused without blocking
+    fifo = cache / tree / "hang.fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(InputCacheError, match="unsupported non-regular file"):
+        read_verified_cached_foreign_input(cache, locked)
+    fifo.unlink()
+
+    # 7. Corrupt existing cache entry is atomically repaired by re-running cache_input_from_local_git_repo
+    svc.write_bytes(b"corrupted")
+    repaired = cache_input_from_local_git_repo(repo, locked, cache)
+    assert repaired.services_bytes == orig_bytes
+    assert read_verified_cached_foreign_input(cache, locked).services_bytes == orig_bytes
+
+    # 8. Isolation check refuses symlinked cache root and cache overlapping site-private
+    sym_cache = tmp_path / "sym-cache"
+    sym_cache.symlink_to(cache)
+    with pytest.raises(InputCacheError, match="must not be a symlink"):
+        assert_isolated_input_cache_path(sym_cache, site_root=lock_dir)
+    with pytest.raises(InputCacheError, match="overlaps site-private"):
+        assert_isolated_input_cache_path(lock_dir / "inputs-inside", site_root=lock_dir)
+
+
+def test_cache_input_provenance_verify_ref_and_symlink_repo_refusal(tmp_path: Path) -> None:
+    repo = tmp_path / "alice-branches"
+    rev_main, tree_main = _init_git_repo(
+        repo, {"services.yml": (_alice_services_yaml(), 0o644)}, branch="main"
+    )
+    # Create an unrelated side branch commit NOT reachable from `main`.
+    _git(repo, "checkout", "-b", "side")
+    (repo / "extra.txt").write_text("side-only\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "side commit")
+    rev_side = _git(repo, "rev-parse", "HEAD")
+    tree_side = _git(repo, "rev-parse", "HEAD^{tree}")
+
+    lock_dir = tmp_path / "priv"
+    lock_dir.mkdir()
+    lock_p = _write_canonical_lock(
+        lock_dir,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev_side,
+                "tree": tree_side,
+                "namespace": "alice",
+            }
+        },
+    )
+    locked_side = load_site_lock(lock_p).foreign_by_namespace["alice"]
+    cache = tmp_path / "cache-ref"
+
+    # With verify_ref=True, rev_side is NOT an ancestor of `main` -> REFUSED!
+    with pytest.raises(InputCacheError, match="NOT an ancestor of ref"):
+        cache_input_from_local_git_repo(repo, locked_side, cache, verify_ref=True)
+
+    # Repo containing a git symlink (mode 120000) -> REFUSED during tar extraction!
+    sym_repo = tmp_path / "alice-sym-repo"
+    sym_repo.mkdir()
+    _git(sym_repo, "init", "-b", "main")
+    (sym_repo / "services.yml").write_bytes(_alice_services_yaml())
+    (sym_repo / "link.txt").symlink_to("services.yml")
+    _git(sym_repo, "add", ".")
+    _git(sym_repo, "commit", "-m", "with symlink")
+    rev_sym = _git(sym_repo, "rev-parse", "HEAD")
+    tree_sym = _git(sym_repo, "rev-parse", "HEAD^{tree}")
+    lock_sym_p = _write_canonical_lock(
+        lock_dir,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev_sym,
+                "tree": tree_sym,
+                "namespace": "alice",
+            }
+        },
+    )
+    locked_sym = load_site_lock(lock_sym_p).foreign_by_namespace["alice"]
+    with pytest.raises(InputCacheError, match="unsupported non-regular tar member"):
+        cache_input_from_local_git_repo(sym_repo, locked_sym, cache)
+
+
+# ---------------------------------------------------------------------------
+# 4. End-to-end offline pinned compilation, releasability, mixed mode, and CLI
+# ---------------------------------------------------------------------------
+
+
+def test_end_to_end_lock_cli_and_releasable_offline_pinned_compile(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ops = tmp_path / "tendcf-ops"
+    priv = ops / "tendcf-private-djbclark"
+    _write_private_site(priv, require_alice=True)
+
+    alice_repo = tmp_path / "alice-repo"
+    rev, tree = _init_git_repo(
+        alice_repo,
+        {
+            "site/services.yml": (_alice_services_yaml(), 0o644),
+            "site/roles.yml": (b"contract_version: 1\nroles: {}\n", 0o644),
+        },
+        branch="main",
+    )
+    _write_canonical_lock(
+        priv,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev,
+                "tree": tree,
+                "namespace": "alice",
+            }
+        },
+    )
+    cache = tmp_path / "offline-cache"
+
+    # 1. Before caching: `tendcf lock verify` fails with exit 1 AND `tendcf compile` refuses!
+    rc_pre = cli_mod.main(
+        [
+            "lock", "verify",
+            "--ops-root", str(ops),
+            "--site-name", "djbclark",
+            "--input-cache", str(cache),
+            "--json",
+        ]
+    )
+    pre_out = json.loads(capsys.readouterr().out)
+    assert rc_pre == 1
+    assert pre_out["ok"] is False and len(pre_out["errors"]) == 1
+
+    out_fail = tmp_path / "should-not-exist.json"
+    rc_compile_missing = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(priv / "device-trust.json"),
+            "--ops-root", str(ops),
+            "--site-name", "djbclark",
+            "--input-cache", str(cache),
+            "--check-releasable",
+            "-o", str(out_fail),
+        ]
+    )
+    err_missing = capsys.readouterr().err
+    assert rc_compile_missing == 1
+    assert not out_fail.exists()
+    assert "not cached" in err_missing or "unavailable" in err_missing
+
+    # 2. Import pinned tree offline via `tendcf lock cache-input --verify-ref --json`
+    rc_cache = cli_mod.main(
+        [
+            "lock", "cache-input",
+            "--namespace", "alice",
+            "--repo", str(alice_repo),
+            "--verify-ref",
+            "--ops-root", str(ops),
+            "--site-name", "djbclark",
+            "--input-cache", str(cache),
+            "--json",
+        ]
+    )
+    cache_out = json.loads(capsys.readouterr().out)
+    assert rc_cache == 0
+    assert cache_out["ok"] is True
+    assert cache_out["tree"] == tree
+    assert cache_out["verify_ref"] is True
+    assert len(cache_out["ignored_private_files"]) == 1
+
+    # 3. `tendcf lock verify --json` now passes with exit 0!
+    rc_ver = cli_mod.main(
+        [
+            "lock", "verify",
+            "--ops-root", str(ops),
+            "--site-name", "djbclark",
+            "--input-cache", str(cache),
+            "--json",
+        ]
+    )
+    ver_out = json.loads(capsys.readouterr().out)
+    assert rc_ver == 0
+    assert ver_out["ok"] is True
+    assert ver_out["verified"][0]["namespace"] == "alice"
+    assert ver_out["verified"][0]["tree"] == tree
+
+    # 4. Release-mode compile (`--check-releasable`, NO `--allow-tainted`!) SUCCEEDS and writes goal file!
+    out_goal = tmp_path / "releasable-goal.json"
+    rc_compile = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(priv / "device-trust.json"),
+            "--ops-root", str(ops),
+            "--site-name", "djbclark",
+            "--input-cache", str(cache),
+            "--check-releasable",
+            "-o", str(out_goal),
+        ]
+    )
+    comp_err = capsys.readouterr().err
+    assert rc_compile == 0
+    assert "TAINTED" not in comp_err
+    assert f"alice@{tree[:12]}" in comp_err
+    assert "ignored private-only file(s)" in comp_err
+    goal = json.loads(out_goal.read_bytes())
+    assert set(goal["domains"]["supervision"]["entries"]["service"]) == {
+        "com.example.caddy",
+        "com.alice.caddy",
+        "com.alice.helper",
+    }
+
+    # 5. Projection also passes cleanly on the pinned release compile!
+    out_proj = tmp_path / "releasable-proj.json"
+    rc_proj = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(priv / "device-trust.json"),
+            "--ops-root", str(ops),
+            "--site-name", "djbclark",
+            "--input-cache", str(cache),
+            "--check-releasable",
+            "--project",
+            "-o", str(out_proj),
+        ]
+    )
+    capsys.readouterr()
+    assert rc_proj == 0
+    assert out_proj.is_file()
+
+    # 6. Tamper cached file -> release compile refuses immediately!
+    (cache / tree / "site" / "services.yml").write_bytes(b"corrupted: true\n")
+    out_tampered = tmp_path / "tampered-goal.json"
+    rc_tampered = cli_mod.main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY,
+            "--device-trust", str(priv / "device-trust.json"),
+            "--ops-root", str(ops),
+            "--site-name", "djbclark",
+            "--input-cache", str(cache),
+            "--check-releasable",
+            "-o", str(out_tampered),
+        ]
+    )
+    err_tampered = capsys.readouterr().err
+    assert rc_tampered == 1
+    assert not out_tampered.exists()
+    assert "cached tree hash mismatch" in err_tampered
+
+
+def test_mixed_pinned_and_dev_override_foreign_inputs_and_missing_cache_refusal(
+    tmp_path: Path,
+) -> None:
+    tendcf = _tendcf_root()
+    schemas = Schemas(tendcf / "schema")
+
+    priv = tmp_path / "priv-mixed"
+    _write_private_site(priv, require_alice=True)
+
+    # Alice binds via private role `edge` (`hosts` omitted -> avoids multi-foreign direct-host ambiguity)
+    alice_yaml = _alice_services_yaml(host=None, role="edge", extra_helper=False)
+    alice_repo = tmp_path / "alice-mixed-repo"
+    rev_a, tree_a = _init_git_repo(alice_repo, {"services.yml": (alice_yaml, 0o644)})
+
+    bob_override = tmp_path / "bob-dev-override"
+    bob_override.mkdir()
+    (bob_override / "services.yml").write_bytes(
+        _alice_services_yaml(label_prefix="com.bob", service_name="metrics", extra_helper=False)
+    )
+
+    lock_p = _write_canonical_lock(
+        priv,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev_a,
+                "tree": tree_a,
+                "namespace": "alice",
+            },
+            "bob": {
+                "type": "git",
+                "url": "https://github.com/bob/site-shared",
+                "ref": "main",
+                "rev": "c" * 40,
+                "tree": "d" * 40,
+                "namespace": "bob",
+            },
+        },
+    )
+    site_lock = load_site_lock(lock_p, schemas=schemas)
+    cache = tmp_path / "mixed-cache"
+    cache_input_from_local_git_repo(alice_repo, site_lock.foreign_by_namespace["alice"], cache)
+
+    model = load_site_model(
+        priv / "services.yml",
+        priv / "roles.yml",
+        priv / "launchd-writers.yml",
+        tendcf_root=tendcf,
+    )
+    trust = load_document(priv / "device-trust.json", tendcf_root=tendcf).data
+    host = HostSpec(
+        name="mac",
+        platform="macos",
+        supervisor="launchd",
+        key=HOST_KEY,
+        device_trust=trust,
+    )
+
+    # 1. Mixed compile: alice loaded from verified offline cache, bob from dev override!
+    res = compile_host(
+        model,
+        host,
+        schemas=schemas,
+        overrides={"bob": bob_override},
+        tendcf_root=tendcf,
+        site_lock=site_lock,
+        input_cache=cache,
+    )
+    assert res.tainted is True
+    assert res.pinned_inputs == (("alice", tree_a),)
+    assert res.substituted_inputs == ("bob",)
+    assert set(res.goal_file["domains"]["supervision"]["entries"]["service"]) == {
+        "com.example.caddy",
+        "com.alice.caddy",
+        "com.bob.metrics",
+    }
+
+    # 2. Without input_cache, unoverridden pinned foreign input refuses fail-closed!
+    with pytest.raises(CompileError, match="requires an offline input cache"):
+        compile_host(
+            model,
+            host,
+            schemas=schemas,
+            overrides={"bob": bob_override},
+            tendcf_root=tendcf,
+            site_lock=site_lock,
+            input_cache=None,
+        )
+
+    # 3. Without trusted Schemas, pinned foreign input refuses fail-closed!
+    with pytest.raises(CompileError, match="requires trusted tendcf Schemas"):
+        compile_host(
+            model,
+            host,
+            schemas=None,
+            tendcf_root=tendcf,
+            site_lock=site_lock,
+            input_cache=cache,
+        )
