@@ -878,8 +878,8 @@ class ReleasePipelineTests(unittest.TestCase):
             # H2 + H3 + M3: Distinct synthetic merge != PR head != final merge commit; drifted base_commit or wrong B' run_id or human review REFUSED!
             final_merge_1 = "9" * 40
             self.assertEqual(len({SYNTH_MERGE_COMMIT, HEAD_COMMIT, final_merge_1}), 3)
-            # H3: Non-break-glass run_job_b WITHOUT human_review_path or expected_reviewed_preview_sha256 -> REFUSED!
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "requires signed --human-review"):
+            # H3: Non-break-glass run_job_b WITHOUT human_review_path -> REFUSED!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "requires signed human_review_path"):
                 _RP.run_job_b(
                     site_repo=SITE_REPO,
                     expected_base_commit=BASE_COMMIT,
@@ -895,6 +895,38 @@ class ReleasePipelineTests(unittest.TestCase):
                     manifest_path=m1,
                     artifacts_dir=ja1,
                     output_release_dir=d / "rel-1-nohr",
+                    targets_signers=(self.tgt_s,),
+                    snapshot_signers=(self.snap_s,),
+                    timestamp_signers=(self.ts_s,),
+                    approval_path=jbp1_out / "job-b-prime-approval.json",
+                    previous_release_version=0,
+                    first_release_bootstrap_path=bs1,
+                    plugins_toml_path=pl_p,
+                    pin_repos=pin_repos,
+                    recipe_verdicts=good_verdicts,
+                    now=NOW,
+                )
+
+            # R4 H2: Supplying the EXACT matching expected_reviewed_preview_sha256 + valid automated approval
+            # WITHOUT signed human_review_path -> STILL REFUSED!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "requires signed human_review_path"):
+                _RP.run_job_b(
+                    site_repo=SITE_REPO,
+                    expected_base_commit=BASE_COMMIT,
+                    approved_head_commit=HEAD_COMMIT,
+                    merge_commit=final_merge_1,
+                    merged_tree=HEAD_TREE,
+                    expected_job_a_run_id="gha-job-a-1",
+                    expected_job_b_prime_run_id="gha-bp-101-1",
+                    expected_reviewed_preview_sha256=eval1.preview_sha256,
+                    human_review_path=None,
+                    gate_tools_tendcf_rev=rev1,
+                    base_trust_root_path=base_tr,
+                    trusted_tuf_root_path=tuf_root,
+                    site_lock_path=lock_v1,
+                    manifest_path=m1,
+                    artifacts_dir=ja1,
+                    output_release_dir=d / "rel-1-digest-only",
                     targets_signers=(self.tgt_s,),
                     snapshot_signers=(self.snap_s,),
                     timestamp_signers=(self.ts_s,),
@@ -1021,7 +1053,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     now=NOW,
                 )
 
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "preview_sha256 \\(human-reviewed\\)"):
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "human-preview-approval preview_sha256 mismatch"):
                 _RP.run_job_b(
                     site_repo=SITE_REPO,
                     expected_base_commit=BASE_COMMIT,
@@ -1031,6 +1063,7 @@ class ReleasePipelineTests(unittest.TestCase):
                     expected_job_a_run_id="gha-job-a-1",
                     expected_job_b_prime_run_id="gha-bp-101-1",
                     expected_reviewed_preview_sha256="sha256:" + ("0" * 64),
+                    human_review_path=hr1,
                     gate_tools_tendcf_rev=rev1,
                     base_trust_root_path=base_tr,
                     trusted_tuf_root_path=tuf_root,
@@ -1361,7 +1394,7 @@ class ReleasePipelineTests(unittest.TestCase):
 
             scan_status, scan_findings = _RP.scan_foreign_git_tree_plugin_free(bad_nix_repo, bad_nix_tree)
             self.assertEqual(scan_status, "fail")
-            self.assertTrue(any("builtins.exec" in f for f in scan_findings))
+            self.assertTrue(any("disallowed-builtin" in f and "exec" in f for f in scan_findings))
 
             guix_repo = d / "guix-repo"
             guix_repo.mkdir()
@@ -1649,6 +1682,473 @@ class ReleasePipelineTests(unittest.TestCase):
             self.assertEqual(res_multi["previous_site_private_commit"], "7" * 40)
             self.assertEqual(res_multi["previous_site_private_tree"], "8" * 40)
             self.assertNotEqual(m_rev1, m_rev2)
+
+    def test_r5_h1_h2_h3_h4_h5_h6_m1_m2_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # H1: Preflight authorization expiry, failed conclusion, closed PR, manual dispatch, and single-use consumption!
+            pf_auth = d / "pf-auth.json"
+            pf_consumed = d / "pf-auth.consumed.json"
+            pf_doc = {
+                "preflight_run_id": "gha-500-1",
+                "pr_number": 42,
+                "base_commit": BASE_COMMIT,
+                "head_commit": HEAD_COMMIT,
+                "head_tree": HEAD_TREE,
+                "tendcf_rev": "3" * 40,
+                "ceremony_marker_id": None,
+                "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=5)),
+                "expires_at": _TUF.format_utc_timestamp(NOW + datetime.timedelta(minutes=55)),
+            }
+            pf_auth.write_bytes(_TUF.jcs_bytes(pf_doc))
+            ja_ts = _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=4))
+            # Valid at job-a (in_progress) and at job-b-prime (completed/success, records consumption)!
+            _RP.verify_preflight_authorization_plugin_free(
+                pf_auth,
+                stage="job-a",
+                expected_preflight_run_id="gha-500-1",
+                preflight_workflow_name="tendcf Protected Release Pipeline",
+                preflight_event="pull_request_target",
+                preflight_status="in_progress",
+                preflight_conclusion=None,
+                pr_state="open",
+                pr_head_sha=HEAD_COMMIT,
+                pr_base_sha=BASE_COMMIT,
+                job_a_run_id="gha-501-1",
+                job_a_event="workflow_dispatch",
+                job_a_triggering_actor="github-actions[bot]",
+                job_a_created_at=ja_ts,
+                expected_head_commit=HEAD_COMMIT,
+                expected_base_commit=BASE_COMMIT,
+                expected_tendcf_rev="3" * 40,
+                consumed_record_path=pf_consumed,
+                now=NOW,
+            )
+            # Failed preflight (completed/failure) -> REFUSED at job-a!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "did not authorize compile"):
+                _RP.verify_preflight_authorization_plugin_free(
+                    pf_auth,
+                    stage="job-a",
+                    expected_preflight_run_id="gha-500-1",
+                    preflight_workflow_name="tendcf Protected Release Pipeline",
+                    preflight_event="pull_request_target",
+                    preflight_status="completed",
+                    preflight_conclusion="failure",
+                    pr_state="open",
+                    pr_head_sha=HEAD_COMMIT,
+                    pr_base_sha=BASE_COMMIT,
+                    job_a_run_id="gha-501-1",
+                    job_a_event="workflow_dispatch",
+                    job_a_triggering_actor="github-actions[bot]",
+                    job_a_created_at=ja_ts,
+                    now=NOW,
+                )
+            # Expired preflight -> REFUSED!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "expired"):
+                _RP.verify_preflight_authorization_plugin_free(
+                    pf_auth,
+                    stage="job-a",
+                    expected_preflight_run_id="gha-500-1",
+                    preflight_workflow_name="tendcf Protected Release Pipeline",
+                    preflight_event="pull_request_target",
+                    preflight_status="completed",
+                    preflight_conclusion="success",
+                    pr_state="open",
+                    pr_head_sha=HEAD_COMMIT,
+                    pr_base_sha=BASE_COMMIT,
+                    job_a_run_id="gha-501-1",
+                    job_a_event="workflow_dispatch",
+                    job_a_triggering_actor="github-actions[bot]",
+                    job_a_created_at=ja_ts,
+                    now=NOW + datetime.timedelta(hours=2),
+                )
+            # Closed PR -> REFUSED!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "not open"):
+                _RP.verify_preflight_authorization_plugin_free(
+                    pf_auth,
+                    stage="job-a",
+                    expected_preflight_run_id="gha-500-1",
+                    preflight_workflow_name="tendcf Protected Release Pipeline",
+                    preflight_event="pull_request_target",
+                    preflight_status="completed",
+                    preflight_conclusion="success",
+                    pr_state="closed",
+                    pr_head_sha=HEAD_COMMIT,
+                    pr_base_sha=BASE_COMMIT,
+                    job_a_run_id="gha-501-1",
+                    job_a_event="workflow_dispatch",
+                    job_a_triggering_actor="github-actions[bot]",
+                    job_a_created_at=ja_ts,
+                    now=NOW,
+                )
+            # Manual human workflow_dispatch -> REFUSED!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "manual dispatch refused"):
+                _RP.verify_preflight_authorization_plugin_free(
+                    pf_auth,
+                    stage="job-a",
+                    expected_preflight_run_id="gha-500-1",
+                    preflight_workflow_name="tendcf Protected Release Pipeline",
+                    preflight_event="pull_request_target",
+                    preflight_status="completed",
+                    preflight_conclusion="success",
+                    pr_state="open",
+                    pr_head_sha=HEAD_COMMIT,
+                    pr_base_sha=BASE_COMMIT,
+                    job_a_run_id="gha-501-1",
+                    job_a_event="workflow_dispatch",
+                    job_a_triggering_actor="attacker-user",
+                    job_a_created_at=ja_ts,
+                    now=NOW,
+                )
+            # Job B' consumes preflight for gha-501-1 -> retry by gha-501-2 REFUSED!
+            _RP.verify_preflight_authorization_plugin_free(
+                pf_auth,
+                stage="job-b-prime",
+                expected_preflight_run_id="gha-500-1",
+                preflight_workflow_name="tendcf Protected Release Pipeline",
+                preflight_event="pull_request_target",
+                preflight_status="completed",
+                preflight_conclusion="success",
+                pr_state="open",
+                pr_head_sha=HEAD_COMMIT,
+                pr_base_sha=BASE_COMMIT,
+                job_a_run_id="gha-501-1",
+                job_a_event="workflow_dispatch",
+                job_a_triggering_actor="github-actions[bot]",
+                job_a_created_at=ja_ts,
+                job_a_conclusion="success",
+                consumed_record_path=pf_consumed,
+                record_consumed=True,
+                now=NOW,
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "already consumed"):
+                _RP.verify_preflight_authorization_plugin_free(
+                    pf_auth,
+                    stage="job-b-prime",
+                    expected_preflight_run_id="gha-500-1",
+                    preflight_workflow_name="tendcf Protected Release Pipeline",
+                    preflight_event="pull_request_target",
+                    preflight_status="completed",
+                    preflight_conclusion="success",
+                    pr_state="open",
+                    pr_head_sha=HEAD_COMMIT,
+                    pr_base_sha=BASE_COMMIT,
+                    job_a_run_id="gha-501-2",
+                    job_a_event="workflow_dispatch",
+                    job_a_triggering_actor="github-actions[bot]",
+                    job_a_created_at=ja_ts,
+                    job_a_conclusion="success",
+                    consumed_record_path=pf_consumed,
+                    record_consumed=True,
+                    now=NOW,
+                )
+
+            # M1: external_import.without_ai='refuse' governs IMPORT ONLY — B'/B still accepts exact signed Gate 5 ceremony override
+            # AND preserves authenticated reason verbatim (without stripping)!
+            tendcf_repo = d / "tendcf-m1"
+            commits = _create_test_tendcf_repo(tendcf_repo)
+            rev1, tree1 = commits["c1"]
+            acme_repo = d / "acme-m1"
+            acme_rev, acme_tree = _create_test_foreign_repo(acme_repo)
+            tr_refuse = json.loads(json.dumps(self.base_tr_doc))
+            tr_refuse["external_import"]["without_ai"] = "refuse"
+            lock_m1 = self._lock_doc(
+                rev1,
+                tree1,
+                extra_inputs={"acme": {"type": "git", "url": ACME_URL, "ref": "main", "rev": acme_rev, "tree": acme_tree}},
+            )
+            cm_unavail = {
+                "marker_id": "cer-offline-1",
+                "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=2)),
+                "admits": {
+                    "recipe_overrides": [
+                        {
+                            "tree": acme_tree,
+                            "static_scan_status": "pass",
+                            "ai_status": "unavailable",
+                            "reason": "  Audited offline verbatim  ",
+                        }
+                    ]
+                },
+            }
+            m1_verdicts = _RP.verify_recipe_verdicts_plugin_free(
+                lock_m1,
+                base_trust_root=tr_refuse,
+                pin_repos={"tendcf": tendcf_repo, "acme": acme_repo},
+                recipe_verdicts_raw=[],
+                ceremony_marker=cm_unavail,
+                expected_ai_review_run_id="gha-bp-m1",
+                now=NOW,
+            )
+            self.assertEqual(len(m1_verdicts), 1)
+            self.assertIs(m1_verdicts[0]["ceremony_override"], True)
+            self.assertEqual(m1_verdicts[0]["override_reason"], "  Audited offline verbatim  ")
+
+            # H3: Protected live foreign recipe reviewer produces signed per-run recipe-verdicts.json!
+            reviewer_py = d / "fake_ai_reviewer.py"
+            reviewer_py.write_text(
+                "import argparse, json\n"
+                "p = argparse.ArgumentParser()\n"
+                "for a in ('--input-name','--repo','--tree','--static-scan-status','--run-id','--output'):\n"
+                "    p.add_argument(a, required=True)\n"
+                "args = p.parse_args()\n"
+                "with open(args.output, 'w', encoding='utf-8') as fh:\n"
+                "    json.dump({'frontend': 'nix', 'ai_status': 'accept', 'reviewer': 'live-test-bot', 'summary': 'Clean pure recipe.'}, fh)\n",
+                encoding="utf-8",
+            )
+            lock_h3_p = d / "lock-h3.json"
+            lock_h3_p.write_bytes(_TUF.jcs_bytes(lock_m1))
+            rv_out = d / "recipe-verdicts.json"
+            produced = _RP.run_live_foreign_recipe_review_plugin_free(
+                site_lock_path=lock_h3_p,
+                pin_repos={"tendcf": tendcf_repo, "acme": acme_repo},
+                job_b_prime_run_id="gha-bp-777-1",
+                attestation_signer=self.att_s,
+                output_path=rv_out,
+                ai_review_cmd=f"{sys.executable} -I -S {reviewer_py}",
+                now=NOW,
+            )
+            self.assertEqual(len(produced), 1)
+            self.assertEqual(produced[0]["run_id"], "gha-bp-777-1")
+            checked_h3 = _RP.verify_recipe_verdicts_plugin_free(
+                lock_m1,
+                base_trust_root=tr_refuse,
+                pin_repos={"tendcf": tendcf_repo, "acme": acme_repo},
+                recipe_verdicts_raw=json.loads(rv_out.read_text(encoding="utf-8")),
+                expected_ai_review_run_id="gha-bp-777-1",
+                now=NOW,
+            )
+            self.assertEqual(checked_h3[0]["ai_status"], "accept")
+            self.assertIs(checked_h3[0]["ceremony_override"], False)
+
+            # M2: materialize_git_tree_exact refuses symlinked & non-empty existing destinations AND omits removed files on fresh dir!
+            m2_repo = d / "m2-git"
+            m2_repo.mkdir()
+            _git(m2_repo, "init", "-b", "master")
+            (m2_repo / "keep.txt").write_text("v1\n", encoding="utf-8")
+            (m2_repo / "remove-me.txt").write_text("gone\n", encoding="utf-8")
+            _git(m2_repo, "add", ".")
+            _git(m2_repo, "commit", "-m", "v1")
+            c_m2_1 = _git(m2_repo, "rev-parse", "HEAD")
+            (m2_repo / "remove-me.txt").unlink()
+            _git(m2_repo, "add", "-A")
+            _git(m2_repo, "commit", "-m", "v2 remove file")
+            c_m2_2 = _git(m2_repo, "rev-parse", "HEAD")
+
+            dst1 = d / "mat-m2-1"
+            _RP.materialize_git_tree_exact(m2_repo, c_m2_1, dst1)
+            self.assertTrue((dst1 / "remove-me.txt").exists())
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "non-empty"):
+                _RP.materialize_git_tree_exact(m2_repo, c_m2_2, dst1)
+            sym_dst = d / "mat-m2-sym"
+            os.symlink(d, sym_dst)
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "must not be a symlink"):
+                _RP.materialize_git_tree_exact(m2_repo, c_m2_2, sym_dst)
+            dst2 = d / "mat-m2-2"
+            _RP.materialize_git_tree_exact(m2_repo, c_m2_2, dst2)
+            self.assertTrue((dst2 / "keep.txt").exists())
+            self.assertFalse((dst2 / "remove-me.txt").exists())
+
+            # H5: Expanded workflow/action/signer/env classifier + external verify_signer_admission_plugin_free!
+            s_repo = d / "site-h5.git"
+            s_repo.mkdir()
+            _git(s_repo, "init", "-b", "master")
+            (s_repo / ".github" / "workflows").mkdir(parents=True)
+            (s_repo / ".github" / "actions" / "helper").mkdir(parents=True)
+            (s_repo / "custom-signer").mkdir(parents=True)
+            (s_repo / ".github" / "workflows" / "tendcf-release.yml").write_text(
+                "name: rel\nsteps:\n  - uses: ./.github/actions/helper\n  - run: ./custom-signer/sign.sh\n",
+                encoding="utf-8",
+            )
+            (s_repo / ".github" / "actions" / "helper" / "action.yml").write_text("name: helper v1\n", encoding="utf-8")
+            (s_repo / "custom-signer" / "sign.sh").write_text("#!/bin/sh\necho v1\n", encoding="utf-8")
+            (s_repo / "site-trust-root.json").write_bytes(_TUF.jcs_bytes(self.base_tr_doc))
+            (s_repo / "tuf-root.json").write_bytes(self.tuf_root_bytes)
+            lock_s_bytes = _TUF.jcs_bytes(self._lock_doc(rev1, tree1))
+            (s_repo / "site.lock").write_bytes(lock_s_bytes)
+            _git(s_repo, "add", ".")
+            _git(s_repo, "commit", "-m", "base")
+            s_base = _git(s_repo, "rev-parse", "HEAD")
+
+            # Mutate ONLY custom-signer/sign.sh referenced by an UNCHANGED workflow!
+            (s_repo / "custom-signer" / "sign.sh").write_text("#!/bin/sh\necho evil\n", encoding="utf-8")
+            _git(s_repo, "add", ".")
+            _git(s_repo, "commit", "-m", "mutate helper")
+            s_merge = _git(s_repo, "rev-parse", "HEAD")
+            s_tree = _git(s_repo, "rev-parse", "HEAD^{tree}")
+
+            d_base_mat = d / "h5-base"
+            d_merge_mat = d / "h5-merge"
+            _RP.materialize_git_tree_exact(s_repo, s_base, d_base_mat)
+            _RP.materialize_git_tree_exact(s_repo, s_merge, d_merge_mat)
+            wf_sha_h5 = _RP.classify_site_diff_plugin_free(d_base_mat, d_merge_mat)
+            self.assertIsNotNone(wf_sha_h5)
+
+            rstore = d / "rstore-h5"
+            app_dir = rstore / "approvals" / f"{s_merge}-{s_tree}" / "gha-bp-h5-1"
+            app_dir.mkdir(parents=True)
+            prev_sha_h5 = "sha256:" + ("7" * 64)
+            (app_dir / "job-b-prime-approval.json").write_bytes(
+                _sign_jcs_doc(
+                    {
+                        "schema_version": 1,
+                        "attestation_kind": "job-b-prime-approval",
+                        "site_repo": SITE_REPO,
+                        "base_commit": s_base,
+                        "head_commit": s_merge,
+                        "head_tree": s_tree,
+                        "job_a_run_id": "gha-ja-h5-1",
+                        "job_b_prime_run_id": "gha-bp-h5-1",
+                        "site_lock_sha256": _TUF.sha256_prefixed(lock_s_bytes),
+                        "job_a_manifest_sha256": "sha256:" + ("8" * 64),
+                        "previous_release_version": 0,
+                        "gate_tools_tendcf_rev": rev1,
+                        "derived_plugin_set": {"in_tree": ["yaml"], "out_of_tree": []},
+                        "preview_sha256": prev_sha_h5,
+                        "privileged_hunks_present": False,
+                        "ceremony_marker_id": "cer-h5-1",
+                        "migration": False,
+                        "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=2)),
+                        "expires_at": _TUF.format_utc_timestamp(NOW + datetime.timedelta(hours=1)),
+                    },
+                    0x42,
+                )
+            )
+            (rstore / "reviewed-previews").mkdir(parents=True)
+            self._write_human_review(
+                rstore / "reviewed-previews" / f"{s_merge}-{s_tree}.json",
+                head_commit=s_merge,
+                head_tree=s_tree,
+                job_a_run_id="gha-ja-h5-1",
+                job_b_prime_run_id="gha-bp-h5-1",
+                preview_sha256=prev_sha_h5,
+                seed_byte=0x41,
+            )
+            # Without ceremony marker -> external verify_signer_admission BLOCKS!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "signer-admission BLOCKED"):
+                _RP.verify_signer_admission_plugin_free(
+                    site_repo=SITE_REPO,
+                    site_mirror_path=s_repo,
+                    release_store_path=rstore,
+                    merge_commit=s_merge,
+                    approved_head_commit=s_merge,
+                    now=NOW,
+                )
+            # With exact ceremony marker -> external verify_signer_admission PASSES!
+            (rstore / "ceremony-markers").mkdir(parents=True)
+            (rstore / "ceremony-markers" / f"{s_merge}.json").write_bytes(
+                _sign_jcs_doc(
+                    {
+                        "schema_version": 1,
+                        "attestation_kind": "gate5-ceremony-marker",
+                        "marker_id": "cer-h5-1",
+                        "site_repo": SITE_REPO,
+                        "head_commit": s_merge,
+                        "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=1)),
+                        "expires_at": _TUF.format_utc_timestamp(NOW + datetime.timedelta(hours=1)),
+                        "admits": {"workflow_or_signer_change_sha256": wf_sha_h5},
+                    },
+                    0x41,
+                )
+            )
+            adm = _RP.verify_signer_admission_plugin_free(
+                site_repo=SITE_REPO,
+                site_mirror_path=s_repo,
+                release_store_path=rstore,
+                merge_commit=s_merge,
+                approved_head_commit=s_merge,
+                now=NOW,
+            )
+            self.assertEqual(adm["workflow_or_signer_change_sha256"], wf_sha_h5)
+            self.assertEqual(adm["ceremony_marker_id"], "cer-h5-1")
+
+            # H6: Schema migration (8 -> 9) with unchanged host projections + valid ceremony marker + changed policy-tree.tar -> REFUSED!
+            k_h6 = "ed25519:" + ("aa" * 32)
+            g_h6_v2 = _example_goal("host-a", k_h6)
+            g_h6_v1 = json.loads(json.dumps(g_h6_v2))
+            g_h6_v1["schema_version"] = g_h6_v2["schema_version"] - 1
+            rel_h6_prev = d / "rel-h6-prev"
+            (rel_h6_prev / "targets").mkdir(parents=True)
+            gb_v1 = _TUF.jcs_bytes(g_h6_v1)
+            (rel_h6_prev / "targets" / "host-a.goal.json").write_bytes(gb_v1)
+            (rel_h6_prev / "targets" / "policy-tree.tar").write_bytes(b"policy-v1")
+            lock_h6_bytes = _TUF.jcs_bytes(self._lock_doc(rev1, tree1))
+            lock_h6_p = d / "lock-h6.json"
+            lock_h6_p.write_bytes(lock_h6_bytes)
+            tr_h6_p = d / "tr-h6.json"
+            tr_h6_p.write_bytes(_TUF.jcs_bytes(self.base_tr_doc))
+            tuf_h6_p = d / "tuf-h6.json"
+            tuf_h6_p.write_bytes(self.tuf_root_bytes)
+            pub_h6 = _TUF.build_and_sign_tuf_release(
+                trusted_root_bytes=self.tuf_root_bytes,
+                release_dir=rel_h6_prev,
+                target_digests={
+                    "targets/host-a.goal.json": (len(gb_v1), _TUF.sha256_hex(gb_v1)),
+                    "targets/policy-tree.tar": (len(b"policy-v1"), _TUF.sha256_hex(b"policy-v1")),
+                },
+                custom={
+                    "release_number": 1,
+                    "site_repo": SITE_REPO,
+                    "site_private_commit": BASE_COMMIT,
+                    "approved_head_commit": BASE_COMMIT,
+                    "site_private_tree": HEAD_TREE,
+                    "site_lock_sha256": _TUF.sha256_prefixed(lock_h6_bytes),
+                    "tendcf_rev": rev1,
+                    "tendcf_tree": tree1,
+                    "gate_tools_tendcf_rev": rev1,
+                    "plugin_set": {"in_tree": ["yaml"], "out_of_tree": []},
+                    "signer_backend": "ci-env-secret",
+                    "signer_path": "job-b-ci",
+                    "break_glass": False,
+                    "job_a_run_id": "gha-ja-h6-1",
+                    "job_b_prime_run_id": "gha-bp-h6-1",
+                    "ceremony_marker_id": None,
+                },
+                release_version=1,
+                targets_signers=(self.tgt_s,),
+                snapshot_signers=(self.snap_s,),
+                timestamp_signers=(self.ts_s,),
+                previous_hwm=None,
+                now=NOW,
+            )
+            ja_h6 = d / "ja-h6"
+            m_h6 = self._write_job_a_dir(
+                ja_h6,
+                lock_h6_bytes,
+                {"host-a": g_h6_v2},
+                b"policy-v2-CHANGED",
+                tendcf_rev=rev1,
+                tendcf_tree=tree1,
+            )
+            pl_h6 = d / "plugins-h6.toml"
+            pl_h6.write_text('schema_version = 1\n[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "in-tree"\n', encoding="utf-8")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "alters policy-tree.tar digest"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=BASE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-h6-2",
+                    expected_job_a_run_id="gha-job-a-1",
+                    gate_tools_tendcf_rev=rev1,
+                    base_trust_root_path=tr_h6_p,
+                    trusted_tuf_root_path=tuf_h6_p,
+                    site_lock_path=lock_h6_p,
+                    previous_site_lock_path=lock_h6_p,
+                    manifest_path=m_h6,
+                    artifacts_dir=ja_h6,
+                    output_dir=d / "jbp-h6-out",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel_h6_prev,
+                    previous_hwm=pub_h6.next_high_water_mark,
+                    plugins_toml_path=pl_h6,
+                    previous_plugins_toml_path=pl_h6,
+                    pin_repos={"tendcf": tendcf_repo},
+                    migration=True,
+                    now=NOW,
+                )
 
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")

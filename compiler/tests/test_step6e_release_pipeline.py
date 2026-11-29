@@ -322,7 +322,7 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     ja_on = job_a_doc.get(True, job_a_doc.get("on"))
     rel_on = rel_doc.get(True, rel_doc.get("on"))
 
-    # H1 (R3): Every embedded `python3 -I -S -c '...'` snippet across BOTH workflows MUST parse & compile!
+    # H1 (R3/R4): Every shell step passes `bash -n` and every embedded `python3 -I -S -c '...'` snippet compiles verbatim!
     for doc_name, doc_obj, doc_raw in (
         ("site-private-job-a.yml", job_a_doc, job_a_raw),
         ("site-private-release.yml", rel_doc, rel_raw),
@@ -331,6 +331,9 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
         for job_name, job_cfg in doc_obj["jobs"].items():
             for step in job_cfg["steps"]:
                 run_cmd = str(step.get("run", ""))
+                if run_cmd:
+                    sh_chk = subprocess.run(["bash", "-n"], input=run_cmd, text=True, capture_output=True, check=False)
+                    assert sh_chk.returncode == 0, f"bash -n failed in {doc_name}:{job_name}:{step.get('name')}: {sh_chk.stderr}"
                 snippets = re.findall(r"python3(?:\s+-[IS])*\s+-c\s+'(.*?)'", run_cmd, re.DOTALL)
                 assert len(snippets) == run_cmd.count("python3 -I -S -c '"), (
                     f"unmatched python3 -I -S -c snippet in {doc_name}:{job_name}:{step.get('name')}"
@@ -341,17 +344,17 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
         assert compiled_count > 0 and compiled_count == doc_raw.count("python3 -I -S -c '")
 
     # H1 + H2 + M3: Job A runs ONLY via workflow_dispatch (NEVER pull_request!), zero secrets, zero environments,
-    # explicit candidate head_commit checkout, preflight verification via release-store + Actions API, persist-credentials: false!
+    # explicit candidate head_commit checkout, preflight verification via release-store + Actions/PR API, persist-credentials: false!
     assert set(ja_on.keys()) == {"workflow_dispatch"}
     assert "pull_request" not in ja_on
     assert "secrets." not in job_a_raw
-    assert job_a_doc.get("permissions") == {"contents": "read", "actions": "read"}
+    assert job_a_doc.get("permissions") == {"contents": "read", "actions": "read", "pull-requests": "read"}
     assert "ref: ${{ steps.inputs.outputs.head_commit }}" in job_a_raw
     assert '"release-store", "preflight"' in job_a_raw
     assert "preflight-ref.json" in job_a_raw
     for job_name, job_cfg in job_a_doc["jobs"].items():
         assert "environment" not in job_cfg
-        assert job_cfg.get("permissions") == {"contents": "read", "actions": "read"}
+        assert job_cfg.get("permissions") == {"contents": "read", "actions": "read", "pull-requests": "read"}
         for step in job_cfg["steps"]:
             if str(step.get("uses", "")).startswith("actions/checkout@"):
                 assert step.get("with", {}).get("persist-credentials") is False
@@ -367,10 +370,13 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     assert "job-b-refresh-timestamp" in rel_doc["jobs"]
     assert rel_doc["jobs"]["job-b-sign-release"]["concurrency"]["cancel-in-progress"] is False
 
-    # Verify R2 + R3 hardening: pre-execution gate-tools auth, H2 authoritative preflight record,
-    # H3 signed human-review + immutable per-run approval, H4/M2 materialize-tree (zero git archive / published-inputs),
-    # H7 --migration, M4 --expected-bootstrap-run-id, H6 refresh, M1 private values, M3 base_commit.
+    # Verify R2 + R3 + R4 hardening: pre-execution gate-tools auth, H1 verify-preflight-auth + single-use consumption,
+    # H3 review-foreign-recipes + signed human-review + immutable per-run approval, H4/M2 materialize-tree,
+    # H5 verify-signer-admission, H7 --migration, M4 --expected-bootstrap-run-id, H6 refresh, M1 private values.
     assert "bootstrap-verifier/tools/release_pipeline.py resolve-gate-tools" in rel_raw
+    assert '"bootstrap-verifier/tools/release_pipeline.py", "verify-preflight-auth"' in rel_raw
+    assert "bootstrap-verifier/tools/release_pipeline.py verify-signer-admission" in rel_raw
+    assert '"gate-tools/tools/release_pipeline.py", "review-foreign-recipes"' in rel_raw
     assert "gh workflow run tendcf-job-a.yml --repo \"$GH_REPO\" --ref master" in rel_raw
     assert "materialize-tree" in rel_raw
     assert "release-store/preflight/" in rel_raw
@@ -823,3 +829,292 @@ def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
     )
     assert res_v2.returncode == 0, f"stdout={res_v2.stdout}\nstderr={res_v2.stderr}"
     assert json.loads(res_v2.stdout)["release_version"] == 2
+
+
+def test_r5_h4_shared_static_scanner_corpus_parity(tmp_path: Path) -> None:
+    """Prove exact static-scanner corpus parity between compiler (`import_verdict.py`) and release gates (`release_pipeline.py`, H4)."""
+    from tendcf.import_verdict import scan_recipe_tree_dir
+
+    rp = _load_tool("_it_rp_h4_parity", REPO / "tools" / "release_pipeline.py")
+    corpus: list[tuple[str, dict[str, str], str | None, str]] = [
+        ("clean_pure", {"recipe.nix": '{ x = builtins.map (n: n + 1) [ 1 2 ]; helper = import ./helper.nix; }\n', "helper.nix": "{ ok = true; }\n"}, None, "pass"),
+        ("clean_non_nix_entry", {"entry.expr": "{ ok = builtins.length [ 1 2 3 ]; }\n"}, "entry.expr", "pass"),
+        ("refuse_non_nix_entry_exec", {"entry.expr": '{ bad = builtins.exec [ "id" ]; }\n'}, "entry.expr", "fail"),
+        ("refuse_transitive_non_nix_import", {"recipe.nix": "{ x = import ./payload.txt; }\n", "payload.txt": "{ bad = with builtins; readFile /etc/passwd; }\n"}, None, "fail"),
+        ("refuse_with_builtins", {"recipe.nix": "{ bad = with builtins; 1; }\n"}, None, "fail"),
+        ("refuse_bare_builtins", {"recipe.nix": "{ bad = builtins; }\n"}, None, "fail"),
+        ("refuse_dynamic_builtins", {"recipe.nix": '{ bad = builtins."exec"; }\n'}, None, "fail"),
+        ("refuse_fetchurl", {"recipe.nix": '{ bad = fetchurl { url = "https://example.invalid/x"; }; }\n'}, None, "fail"),
+        ("refuse_abs_path", {"recipe.nix": "{ bad = builtins.readFile /etc/passwd; }\n"}, None, "fail"),
+        ("refuse_parent_escape", {"recipe.nix": "{ bad = builtins.readFile ../secret.txt; }\n"}, None, "fail"),
+        ("refuse_list_first_class_import", {"recipe.nix": "{ bad = [ import ./helper.nix ]; }\n", "helper.nix": "{ ok = true; }\n"}, None, "fail"),
+        ("refuse_string_uri", {"recipe.nix": '{ bad = "https://evil.invalid/payload"; }\n'}, None, "fail"),
+        ("refuse_nix_store_str", {"recipe.nix": '{ bad = "/nix/store/aaaa-foo"; }\n'}, None, "fail"),
+        ("refuse_empty_tree", {"README.md": "# no nix files\n"}, None, "fail"),
+    ]
+    for case_name, files, entry_rel, expected_status in corpus:
+        repo = tmp_path / f"corpus-{case_name}"
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        for rel, body in files.items():
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", case_name)
+        tree_sha = _git(repo, "rev-parse", "HEAD^{tree}")
+
+        # Materialize clean directory without .git for compiler's scan_recipe_tree_dir!
+        clean_dir = tmp_path / f"clean-{case_name}"
+        rp.materialize_git_tree_exact(repo, tree_sha, clean_dir)
+
+        comp_res = scan_recipe_tree_dir(clean_dir, entry_relpath=entry_rel)
+        gate_status, gate_findings = rp.scan_foreign_git_tree_plugin_free(repo, tree_sha, entry_relpath=entry_rel)
+
+        assert comp_res.status == expected_status, f"{case_name}: compiler got {comp_res.status}"
+        assert gate_status == expected_status, f"{case_name}: gate got {gate_status}"
+        comp_rules = sorted(f.rule for f in comp_res.findings)
+        gate_rules = sorted(f.split(":", 1)[0] for f in gate_findings)
+        assert comp_rules == gate_rules, f"{case_name}: rule mismatch compiler={comp_rules} vs gate={gate_rules}"
+
+
+def test_r5_h3_ordinary_foreign_recipe_review_through_promotion_cli(tmp_path: Path) -> None:
+    """Exercise FULL ordinary foreign-input path: preflight -> review-foreign-recipes -> job-b-prime -> immutable approval -> human review -> job-b -> TUF verify (H3)."""
+    tuf = _load_tool("_it_tuf_h3", REPO / "tools" / "tuf_release.py")
+    openssl_bin = tuf._find_openssl_ed25519()
+
+    tendcf_mirror = tmp_path / "tendcf-mirror"
+    tendcf_mirror.mkdir()
+    _git(tendcf_mirror, "init", "-b", "master")
+    _git(tendcf_mirror, "remote", "add", "origin", TENDCF_URL + ".git")
+    (tendcf_mirror / "tools").mkdir()
+    (tendcf_mirror / "tools" / "projector.py").write_text("# v1\n", encoding="utf-8")
+    _git(tendcf_mirror, "add", ".")
+    _git(tendcf_mirror, "commit", "-m", "tendcf v1")
+    t_rev = _git(tendcf_mirror, "rev-parse", "HEAD")
+    t_tree = _git(tendcf_mirror, "rev-parse", "HEAD^{tree}")
+
+    acme_url = "https://github.com/acme/recipes"
+    acme_mirror = tmp_path / "acme-mirror"
+    acme_mirror.mkdir()
+    _git(acme_mirror, "init", "-b", "main")
+    _git(acme_mirror, "remote", "add", "origin", acme_url + ".git")
+    (acme_mirror / "recipe.nix").write_text("{ ok = builtins.length [ 1 2 3 ]; }\n", encoding="utf-8")
+    _git(acme_mirror, "add", ".")
+    _git(acme_mirror, "commit", "-m", "clean nix recipe")
+    a_rev = _git(acme_mirror, "rev-parse", "HEAD")
+    a_tree = _git(acme_mirror, "rev-parse", "HEAD^{tree}")
+
+    keys_dir = tmp_path / "keys"
+    keys_dir.mkdir()
+    r1_p, r1_k = _gen_ed25519_pem(openssl_bin, keys_dir / "r1.pem", tuf)
+    r2_p, r2_k = _gen_ed25519_pem(openssl_bin, keys_dir / "r2.pem", tuf)
+    tgt_p, tgt_k = _gen_ed25519_pem(openssl_bin, keys_dir / "tgt.pem", tuf)
+    snap_p, snap_k = _gen_ed25519_pem(openssl_bin, keys_dir / "snap.pem", tuf)
+    ts_p, ts_k = _gen_ed25519_pem(openssl_bin, keys_dir / "ts.pem", tuf)
+    att_p, att_k = _gen_ed25519_pem(openssl_bin, keys_dir / "att.pem", tuf)
+    cer_p, cer_k = _gen_ed25519_pem(openssl_bin, keys_dir / "cer.pem", tuf)
+
+    now = datetime.datetime(2026, 11, 29, 16, 0, 0, tzinfo=datetime.timezone.utc)
+    now_str = tuf.format_utc_timestamp(now)
+    tuf_root_p = tmp_path / "tuf-root.json"
+    tuf_root_p.write_bytes(
+        tuf.build_root_metadata(
+            version=1,
+            expires=now + datetime.timedelta(days=365),
+            roles={
+                "root": tuf.TufRoleSpec(keyids=(r1_k, r2_k), threshold=2),
+                "targets": tuf.TufRoleSpec(keyids=(tgt_k,), threshold=1),
+                "snapshot": tuf.TufRoleSpec(keyids=(snap_k,), threshold=1),
+                "timestamp": tuf.TufRoleSpec(keyids=(ts_k,), threshold=1),
+            },
+            signers=(
+                tuf.OpenSSLEd25519Signer(r1_p, openssl_bin=openssl_bin),
+                tuf.OpenSSLEd25519Signer(r2_p, openssl_bin=openssl_bin),
+            ),
+        )
+    )
+
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    for fname in ("services.yml", "roles.yml", "launchd-writers.yml"):
+        shutil.copy2(REPO / "examples" / fname, site_dir / fname)
+    base_tr_p = site_dir / "site-trust-root.json"
+    base_tr_p.write_bytes(
+        rfc8785.dumps(
+            {
+                "schema_version": 1,
+                "tendcf": {"url": TENDCF_URL, "branches": ["master"]},
+                "external_import": {"without_ai": "refuse"},
+                "ceremony_keys": [cer_k],
+                "attestation_keys": [att_k],
+            }
+        )
+    )
+    lock_doc = {
+        "schema_version": 1,
+        "inputs": {
+            "tendcf": {"type": "git", "url": TENDCF_URL, "ref": "master", "rev": t_rev, "tree": t_tree},
+            "acme": {"type": "git", "url": acme_url, "ref": "main", "rev": a_rev, "tree": a_tree},
+        },
+    }
+    lock_p = site_dir / "site.lock"
+    lock_p.write_bytes(rfc8785.dumps(lock_doc))
+    plugins_p = site_dir / "plugins.toml"
+    plugins_p.write_text('schema_version = 1\n[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "in-tree"\n', encoding="utf-8")
+
+    sample_goal = json.loads((REPO / "examples" / "goal-file.json").read_text(encoding="utf-8"))
+    (site_dir / "mac-trust.json").write_text(json.dumps(sample_goal["domains"]["device-trust"]), encoding="utf-8")
+    fleet_p = site_dir / "fleet.yml"
+    fleet_p.write_text(
+        "hosts:\n  - host: mac\n    platform: macos\n    supervisor: launchd\n"
+        f"    host_key: {sample_goal['host']}\n    device_trust: mac-trust.json\n",
+        encoding="utf-8",
+    )
+
+    site_repo = "https://github.com/example/site-foreign"
+    pr_base, pr_head, pr_merge, pr_tree = "0" * 40, "a" * 40, "c" * 40, "b" * 40
+    bootstrap_p = tmp_path / "bs.json"
+    bootstrap_p.write_bytes(
+        _sign_jcs_with_pem(
+            {
+                "schema_version": 1,
+                "attestation_kind": "job-b-prime-first-release-bootstrap",
+                "site_repo": site_repo,
+                "head_commit": pr_head,
+                "job_b_prime_run_id": "gha-bp-h3-1",
+                "tendcf_url": TENDCF_URL,
+                "tendcf_branch": "master",
+                "resolved_tendcf_rev": t_rev,
+                "resolved_tendcf_tree": t_tree,
+                "resolved_at": tuf.format_utc_timestamp(now - datetime.timedelta(minutes=2)),
+            },
+            att_p,
+            tuf,
+            openssl_bin,
+        )
+    )
+
+    # 1. Preflight passes on clean foreign Nix input (shared scanner!).
+    res_pf = subprocess.run(
+        [
+            sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "preflight",
+            "--site-repo", site_repo, "--head-commit", pr_head,
+            "--base-trust-root", str(base_tr_p), "--head-trust-root", str(base_tr_p),
+            "--base-site-lock", str(lock_p), "--head-site-lock", str(lock_p),
+            "--base-plugins-toml", str(plugins_p), "--head-plugins-toml", str(plugins_p),
+            "--base-site-root", str(site_dir), "--head-site-root", str(site_dir),
+            "--pin-repo", f"tendcf={tendcf_mirror}", "--pin-repo", f"acme={acme_mirror}",
+            "--now", now_str, "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert res_pf.returncode == 0, res_pf.stderr
+
+    # 2. Job A compiles fleet.
+    ja_out = tmp_path / "ja-out"
+    assert cli_main([
+        "release", "compile-fleet", "--site", str(site_dir), "--fleet", str(fleet_p),
+        "--site-lock", str(lock_p), "--output-dir", str(ja_out), "--site-repo", site_repo,
+        "--head-commit", pr_head, "--head-tree", pr_tree, "--job-a-run-id", "gha-ja-h3-1", "--json",
+    ]) == 0
+
+    # 3. Protected live reviewer produces signed recipe-verdicts.json stamped with gha-bp-h3-1!
+    reviewer_py = tmp_path / "ai_reviewer.py"
+    reviewer_py.write_text(
+        "import argparse, json\n"
+        "p = argparse.ArgumentParser()\n"
+        "for a in ('--input-name','--repo','--tree','--static-scan-status','--run-id','--output'):\n"
+        "    p.add_argument(a, required=True)\n"
+        "args = p.parse_args()\n"
+        "assert args.static_scan_status == 'pass'\n"
+        "with open(args.output, 'w', encoding='utf-8') as fh:\n"
+        "    json.dump({'frontend': 'nix', 'ai_status': 'accept', 'reviewer': 'frontier-live', 'summary': 'Accepted clean Nix.'}, fh)\n",
+        encoding="utf-8",
+    )
+    jbp_out = tmp_path / "jbp-out"
+    rv_path = jbp_out / "recipe-verdicts.json"
+    res_rev = subprocess.run(
+        [
+            sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "review-foreign-recipes",
+            "--site-lock", str(lock_p),
+            "--pin-repo", f"tendcf={tendcf_mirror}", "--pin-repo", f"acme={acme_mirror}",
+            "--job-b-prime-run-id", "gha-bp-h3-1",
+            "--attestation-key-pem", str(att_p),
+            "--ai-review-cmd", f"{sys.executable} -I -S {reviewer_py}",
+            "--output", str(rv_path), "--now", now_str, "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert res_rev.returncode == 0, res_rev.stderr
+    assert rv_path.is_file()
+
+    # 4. Job B' consumes run-scoped recipe-verdicts.json & emits approval + preview.
+    res_bp = subprocess.run(
+        [
+            sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "job-b-prime",
+            "--site-repo", site_repo, "--base-commit", pr_base, "--head-commit", pr_head, "--head-tree", pr_tree,
+            "--job-b-prime-run-id", "gha-bp-h3-1", "--expected-job-a-run-id", "gha-ja-h3-1",
+            "--gate-tools-tendcf-rev", t_rev, "--expected-gate-tools-tree", t_tree,
+            "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p), "--site-lock", str(lock_p),
+            "--manifest", str(ja_out / "job-a-manifest.json"), "--artifacts-dir", str(ja_out),
+            "--output-dir", str(jbp_out), "--attestation-key-pem", str(att_p),
+            "--first-release-bootstrap", str(bootstrap_p), "--expected-bootstrap-run-id", "gha-bp-h3-1",
+            "--plugins-toml", str(plugins_p), "--site-root", str(site_dir),
+            "--pin-repo", f"tendcf={tendcf_mirror}", "--pin-repo", f"acme={acme_mirror}",
+            "--recipe-verdicts", str(rv_path), "--now", now_str, "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert res_bp.returncode == 0, res_bp.stderr
+    prev_sha = json.loads(res_bp.stdout)["preview_sha256"]
+
+    # 5. Immutable per-run approval dir + signed human preview approval -> Job B signs TUF release!
+    imm_dir = tmp_path / "release-store" / "approvals" / f"{pr_head}-{pr_tree}" / "gha-bp-h3-1"
+    imm_dir.mkdir(parents=True)
+    for fname in ("job-b-prime-approval.json", "preview.json", "recipe-verdicts.json"):
+        shutil.copy2(jbp_out / fname, imm_dir / fname)
+    hr_p = tmp_path / "hr.json"
+    hr_p.write_bytes(
+        _sign_jcs_with_pem(
+            {
+                "schema_version": 1,
+                "attestation_kind": "human-preview-approval",
+                "site_repo": site_repo,
+                "head_commit": pr_head,
+                "head_tree": pr_tree,
+                "job_a_run_id": "gha-ja-h3-1",
+                "job_b_prime_run_id": "gha-bp-h3-1",
+                "preview_sha256": prev_sha,
+                "approved_at": tuf.format_utc_timestamp(now - datetime.timedelta(minutes=1)),
+                "expires_at": tuf.format_utc_timestamp(now + datetime.timedelta(hours=12)),
+            },
+            cer_p,
+            tuf,
+            openssl_bin,
+        )
+    )
+    rel_dir = tmp_path / "signed-rel"
+    res_b = subprocess.run(
+        [
+            sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "job-b",
+            "--site-repo", site_repo, "--expected-base-commit", pr_base,
+            "--approved-head-commit", pr_head, "--merge-commit", pr_merge, "--merged-tree", pr_tree,
+            "--expected-job-a-run-id", "gha-ja-h3-1", "--expected-job-b-prime-run-id", "gha-bp-h3-1",
+            "--human-review", str(hr_p),
+            "--gate-tools-tendcf-rev", t_rev, "--expected-gate-tools-tree", t_tree,
+            "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p), "--site-lock", str(lock_p),
+            "--manifest", str(ja_out / "job-a-manifest.json"), "--artifacts-dir", str(ja_out),
+            "--approval", str(imm_dir / "job-b-prime-approval.json"),
+            "--recipe-verdicts", str(imm_dir / "recipe-verdicts.json"),
+            "--output-release-dir", str(rel_dir),
+            "--targets-key-pem", str(tgt_p), "--snapshot-key-pem", str(snap_p), "--timestamp-key-pem", str(ts_p),
+            "--first-release-bootstrap", str(bootstrap_p), "--expected-bootstrap-run-id", "gha-bp-h3-1",
+            "--plugins-toml", str(plugins_p), "--site-root", str(site_dir),
+            "--pin-repo", f"tendcf={tendcf_mirror}", "--pin-repo", f"acme={acme_mirror}",
+            "--now", now_str, "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert res_b.returncode == 0, res_b.stderr
+    assert json.loads(res_b.stdout)["release_version"] == 1

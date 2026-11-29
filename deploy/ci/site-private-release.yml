@@ -8,9 +8,21 @@
 #     and `schedule` — NEVER `pull_request`! GitHub Actions ALWAYS loads this
 #     workflow definition strictly from protected `master` (C1).
 #   - Protected `job-b-prime-preflight` runs BEFORE untrusted Job A compiles,
-#     records an authoritative preflight authorization under protected
-#     `release-store/preflight/${PREFLIGHT_RUN_ID}.json`, and dispatches
-#     `tendcf-job-a.yml --ref master` ONLY on preflight pass (H1, H2).
+#     records an authoritative time-bounded preflight authorization under protected
+#     `release-store/preflight/${PREFLIGHT_RUN_ID}.json` (`issued_at`, `expires_at`
+#     capped by ceremony expiry), and dispatches `tendcf-job-a.yml --ref master`
+#     ONLY on preflight pass; `job-b-prime-verify` binds single-use consumption via
+#     `verify-preflight-auth` and re-verifies PR liveness + dispatch actor (H1, H2).
+#   - Protected `job-b-prime-verify` runs `review-foreign-recipes` (shared live
+#     D-b Nix static scanner + configured `vars.TENDCF_AI_REVIEW_CMD`) stamped with
+#     `JOB_BP_RUN_ID` BEFORE `job-b-prime`, and persists `recipe-verdicts.json` in
+#     the immutable per-run approval directory alongside `preview.json` (H3, H4).
+#   - Mandatory external pre-signer admission guard (H5): configure a GitHub
+#     Custom Deployment Protection Rule (or external protected verifier running
+#     OUTSIDE the merged workflow) on the `tendcf-release-signer` environment that
+#     executes `release_pipeline.py verify-signer-admission` on the exact pushed
+#     `merge_commit` BEFORE releasing TUF signing secrets. `job-b-sign-release`
+#     also re-runs `verify-signer-admission` as defense-in-depth.
 #   - Gate-tools revision & tree are cryptographically authenticated FIRST via an
 #     independently pinned bootstrap verifier (`resolve-gate-tools` against TUF +
 #     durable HWM or signed `first-release-bootstrap.json` + independent bootstrap
@@ -268,18 +280,34 @@ jobs:
               cmd.extend(["--ceremony-marker", cm])
           sys.exit(subprocess.call(cmd))
           '
-          # Record authoritative preflight decision on protected tendcf-releases BEFORE dispatching Job A (H2)!
+          # Record authoritative time-bounded preflight decision on protected tendcf-releases BEFORE dispatching Job A (H1, H2)!
           mkdir -p release-store/preflight
           python3 -I -S -c '
-          import json, os
+          import datetime, json, os
           pf_id = os.environ["PREFLIGHT_RUN_ID"]
+          head_commit = os.environ["HEAD_COMMIT"]
+          now_dt = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+          exp_dt = now_dt + datetime.timedelta(hours=1)
+          cm_id = None
+          cm_path = os.path.join("release-store", "ceremony-markers", f"{head_commit}.json")
+          if os.path.isfile(cm_path):
+              cm_doc = json.load(open(cm_path, encoding="utf-8"))
+              cm_id = cm_doc.get("marker_id")
+              cm_exp_s = cm_doc.get("expires_at")
+              if isinstance(cm_exp_s, str):
+                  cm_exp = datetime.datetime.strptime(cm_exp_s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+                  if cm_exp < exp_dt:
+                      exp_dt = cm_exp
           rec = {
               "preflight_run_id": pf_id,
               "pr_number": int(os.environ["PR_NUMBER"]),
               "base_commit": os.environ["BASE_COMMIT"],
-              "head_commit": os.environ["HEAD_COMMIT"],
+              "head_commit": head_commit,
               "head_tree": os.environ["HEAD_TREE"],
               "tendcf_rev": os.environ["HEAD_TENDCF_REV"],
+              "ceremony_marker_id": cm_id,
+              "issued_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "expires_at": exp_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
           }
           with open(os.path.join("release-store", "preflight", f"{pf_id}.json"), "w", encoding="utf-8") as fh:
               json.dump(rec, fh, sort_keys=True)
@@ -310,6 +338,7 @@ jobs:
     permissions:
       contents: write
       actions: read
+      pull-requests: read
     steps:
       - name: Checkout durable release store (tendcf-releases, no persisted credentials)
         uses: actions/checkout@v4
@@ -318,7 +347,7 @@ jobs:
           path: release-store
           persist-credentials: false
 
-      - name: Verify protected preflight authorization independently and pin bootstrap verifier (H2, C1, M3)
+      - name: Collect protected preflight metadata and pin bootstrap verifier (H1, H2, C1, M3)
         id: meta
         env:
           GH_TOKEN: ${{ github.token }}
@@ -328,7 +357,7 @@ jobs:
         run: |
           set -eu
           gh run download "$RUN_ID" --repo "$GH_REPO" --name job-a-artifacts --dir job-a-out
-          # Read ONLY preflight_run_id hint; verify it against GitHub API + protected release-store/preflight/ (H2)!
+          # Read ONLY preflight_run_id hint; verify auth, expiry, PR state, dispatch actor & single-use binding via verify-preflight-auth (H1, H2)!
           pf_info=$(python3 -I -S -c '
           import json, os, re, sys
           pf_id = json.load(open("job-a-out/preflight-ref.json", encoding="utf-8"))["preflight_run_id"]
@@ -342,16 +371,17 @@ jobs:
           for k in ("head_commit", "base_commit", "head_tree"):
               if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", rec[k]):
                   sys.exit(f"REFUSED: invalid protected preflight {k}")
-          print(pf_id, m.group(1), m.group(2), rec["head_commit"], rec["base_commit"], rec["head_tree"])
+          print(pf_id, m.group(1), m.group(2), rec["pr_number"], rec["head_commit"], rec["base_commit"], rec["head_tree"])
           ')
-          read -r pf_run_id pf_num pf_att head_commit base_commit expected_tree <<< "$pf_info"
+          read -r pf_run_id pf_num pf_att pr_num head_commit base_commit expected_tree <<< "$pf_info"
 
-          pf_check=$(gh api "repos/${GH_REPO}/actions/runs/${pf_num}/attempts/${pf_att}" \
-            --jq '"\(.name)|\(.event)|\(.conclusion)"')
-          if [ "$pf_check" != "tendcf Protected Release Pipeline|pull_request_target|success" ]; then
-            echo "REFUSED: preflight run ($pf_run_id) did not succeed on pull_request_target ($pf_check)" >&2
-            exit 1
-          fi
+          pf_run_json=$(gh api "repos/${GH_REPO}/actions/runs/${pf_num}/attempts/${pf_att}")
+          pr_json=$(gh api "repos/${GH_REPO}/pulls/${pr_num}")
+          ja_run_json=$(gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}")
+          mkdir -p preflight-api
+          printf '%s\n' "$pf_run_json" > preflight-api/pf_run.json
+          printf '%s\n' "$pr_json" > preflight-api/pr.json
+          printf '%s\n' "$ja_run_json" > preflight-api/ja_run.json
 
           git clone --bare "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" site-mirror.git
           git -C site-mirror.git fetch origin refs/heads/master:refs/remotes/origin/master "$base_commit" "$head_commit"
@@ -369,6 +399,7 @@ jobs:
           ')
           read -r verifier_rev verifier_tree <<< "$verifier_info"
           {
+            echo "preflight_run_id=$pf_run_id"
             echo "head_commit=$head_commit"
             echo "base_commit=$base_commit"
             echo "expected_tree=$expected_tree"
@@ -385,6 +416,48 @@ jobs:
           ref: ${{ steps.meta.outputs.verifier_rev }}
           path: bootstrap-verifier
           persist-credentials: false
+
+      - name: Enforce preflight auth expiry, PR state, dispatch actor, and single-use consumption (H1)
+        env:
+          PF_RUN_ID: ${{ steps.meta.outputs.preflight_run_id }}
+          JOB_A_RUN_ID: ${{ steps.meta.outputs.job_a_run_id }}
+          VERIFIER_TREE: ${{ steps.meta.outputs.verifier_tree }}
+        run: |
+          set -eu
+          actual_vtree=$(git -C bootstrap-verifier rev-parse 'HEAD^{tree}')
+          if [ "$actual_vtree" != "$VERIFIER_TREE" ]; then
+            echo "REFUSED: bootstrap-verifier tree mismatch" >&2
+            exit 1
+          fi
+          python3 -I -S -c '
+          import json, os, subprocess, sys
+          pf_id = os.environ["PF_RUN_ID"]
+          pf_run = json.load(open("preflight-api/pf_run.json", encoding="utf-8"))
+          pr = json.load(open("preflight-api/pr.json", encoding="utf-8"))
+          ja_run = json.load(open("preflight-api/ja_run.json", encoding="utf-8"))
+          cmd = [
+              sys.executable, "-I", "-S", "bootstrap-verifier/tools/release_pipeline.py", "verify-preflight-auth",
+              "--auth-record", os.path.join("release-store", "preflight", f"{pf_id}.json"),
+              "--stage", "job-b-prime",
+              "--expected-preflight-run-id", pf_id,
+              "--preflight-workflow-name", str(pf_run.get("name") or ""),
+              "--preflight-event", str(pf_run.get("event") or ""),
+              "--preflight-status", str(pf_run.get("status") or ""),
+              "--preflight-conclusion", str(pf_run.get("conclusion") or ""),
+              "--pr-state", str(pr.get("state") or ""),
+              "--pr-head-sha", str((pr.get("head") or {}).get("sha") or ""),
+              "--pr-base-sha", str((pr.get("base") or {}).get("sha") or ""),
+              "--job-a-run-id", os.environ["JOB_A_RUN_ID"],
+              "--job-a-event", str(ja_run.get("event") or ""),
+              "--job-a-triggering-actor", str((ja_run.get("triggering_actor") or {}).get("login") or ""),
+              "--job-a-created-at", str(ja_run.get("created_at") or ""),
+              "--job-a-conclusion", str(ja_run.get("conclusion") or ""),
+              "--consumed-record", os.path.join("release-store", "preflight", f"{pf_id}.consumed.json"),
+              "--record-consumed",
+              "--json",
+          ]
+          sys.exit(subprocess.call(cmd))
+          '
 
       - name: Materialize exact base/head/prev-published blobs, clone ALL mirrors, authenticate gate-tools FIRST (C1, H4, H8, M2, M4)
         id: gate
@@ -488,6 +561,69 @@ jobs:
             gate-venv/bin/python -I gate-tools/tools/schema_lint.py --check-goal-file "$gf"
           done
 
+      - name: Re-verify preflight holds and ceremony validity at Job B' consumption time (H1)
+        env:
+          SITE_REPO: ${{ steps.meta.outputs.site_repo }}
+          HEAD_COMMIT: ${{ steps.meta.outputs.head_commit }}
+          PREV_VER: ${{ steps.gate.outputs.prev_ver }}
+        run: |
+          set -eu
+          python3 -I -S -c '
+          import json, os, subprocess, sys
+          prev_dir = "prev-published" if int(os.environ["PREV_VER"]) > 0 else "base"
+          head_commit = os.environ["HEAD_COMMIT"]
+          cmd = [
+              sys.executable, "-I", "-S", "gate-tools/tools/release_pipeline.py", "preflight",
+              "--site-repo", os.environ["SITE_REPO"],
+              "--head-commit", head_commit,
+              "--base-trust-root", "base/site-trust-root.json",
+              "--head-trust-root", "head/site-trust-root.json",
+              "--base-site-lock", f"{prev_dir}/site.lock",
+              "--head-site-lock", "head/site.lock",
+              "--base-plugins-toml", f"{prev_dir}/plugins.toml",
+              "--head-plugins-toml", "head/plugins.toml",
+              "--base-site-root", prev_dir,
+              "--head-site-root", "head",
+              "--json",
+          ]
+          for name in sorted(json.load(open("head/site.lock", encoding="utf-8"))["inputs"].keys()):
+              cmd.extend(["--pin-repo", f"{name}=pin-repos/{name}.git"])
+          cm = os.path.join("release-store", "ceremony-markers", f"{head_commit}.json")
+          if os.path.isfile(cm):
+              cmd.extend(["--ceremony-marker", cm])
+          sys.exit(subprocess.call(cmd))
+          '
+
+      - name: Run live protected foreign recipe review for this Job B' attempt (H3, H4)
+        env:
+          ATTESTATION_KEY_PEM: ${{ secrets.JOB_B_PRIME_ATTESTATION_KEY_PEM }}
+          AI_REVIEW_CMD: ${{ vars.TENDCF_AI_REVIEW_CMD }}
+          JOB_BP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -eu
+          key_file=$(mktemp /dev/shm/tendcf-rev-XXXXXX.pem)
+          trap 'rm -f "$key_file"' EXIT
+          chmod 0600 "$key_file"
+          printf '%s\n' "$ATTESTATION_KEY_PEM" > "$key_file"
+          mkdir -p job-b-prime-out
+          KEY_FILE="$key_file" python3 -I -S -c '
+          import json, os, subprocess, sys
+          cmd = [
+              sys.executable, "-I", "-S", "gate-tools/tools/release_pipeline.py", "review-foreign-recipes",
+              "--site-lock", "head/site.lock",
+              "--job-b-prime-run-id", os.environ["JOB_BP_RUN_ID"],
+              "--attestation-key-pem", os.environ["KEY_FILE"],
+              "--output", "job-b-prime-out/recipe-verdicts.json",
+              "--json",
+          ]
+          ai_cmd = os.environ.get("AI_REVIEW_CMD", "").strip()
+          if ai_cmd:
+              cmd.extend(["--ai-review-cmd", ai_cmd])
+          for name in sorted(json.load(open("head/site.lock", encoding="utf-8"))["inputs"].keys()):
+              cmd.extend(["--pin-repo", f"{name}=pin-repos/{name}.git"])
+          sys.exit(subprocess.call(cmd))
+          '
+
       - name: Run pure-stdlib Job B' Gates 3-5 and sign approval record (zero package resolution, H4-H9, M1-M4)
         env:
           ATTESTATION_KEY_PEM: ${{ secrets.TENDCF_ATTESTATION_KEY_PEM }}
@@ -564,10 +700,11 @@ jobs:
           sys.exit(subprocess.call(cmd))
           '
 
-      - name: Record immutable per-run approval + preview index for human review and promotion (H3, H5)
+      - name: Record immutable per-run approval + preview index + single-use preflight consumption (H1, H3, H5)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          PF_RUN_ID: ${{ steps.meta.outputs.preflight_run_id }}
           HEAD_COMMIT: ${{ steps.meta.outputs.head_commit }}
           HEAD_TREE: ${{ steps.meta.outputs.expected_tree }}
           JOB_BP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
@@ -582,14 +719,15 @@ jobs:
           fi
           git -C release-store config user.name "tendcf-release-bot"
           git -C release-store config user.email "tendcf-release-bot@users.noreply.github.com"
-          git -C release-store add "approvals/${HEAD_COMMIT}-${HEAD_TREE}/${JOB_BP_RUN_ID}"
+          git -C release-store add "approvals/${HEAD_COMMIT}-${HEAD_TREE}/${JOB_BP_RUN_ID}" "preflight/${PF_RUN_ID}.consumed.json"
           git -C release-store commit -m "approval: record Job B' approval ${JOB_BP_RUN_ID} for ${HEAD_COMMIT}"
           git -C release-store push "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" HEAD:refs/heads/tendcf-releases
 
-  # Stage 2 (push to master ONLY): serialized protected plugin-free Job B authenticates
-  # gate-tools first, REQUIRES signed human preview approval under ceremony_keys, verifies
-  # exact run IDs + attempts + immutable base_commit (HEAD~1) + TUF-authenticated prior tree,
-  # re-runs preflight + keyless Gate 3 + pure-stdlib job-b, and publishes durably (C1, H3-H9, M1-M4).
+  # Stage 2 (push to master ONLY): serialized protected plugin-free Job B.
+  # MANDATORY EXTERNAL GUARD (H5): `tendcf-release-signer` MUST be configured as a
+  # GitHub Protected Environment with a Custom Deployment Protection Rule (running
+  # OUTSIDE this merged workflow) that executes `release_pipeline.py verify-signer-admission`
+  # for `deployment.sha` BEFORE releasing TUF signing secrets.
   job-b-sign-release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
@@ -686,6 +824,13 @@ jobs:
             echo "REFUSED: bootstrap-verifier tree mismatch" >&2
             exit 1
           fi
+          python3 -I -S bootstrap-verifier/tools/release_pipeline.py verify-signer-admission \
+            --site-repo "$SITE_REPO" \
+            --site-mirror merged-git \
+            --release-store release-store \
+            --merge-commit "$MERGE_COMMIT" \
+            --approved-head-commit "$APPROVED_HEAD_COMMIT" \
+            --json
           python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \
             --repo merged-git --commit "$PRE_MERGE_BASE" --output-dir base --json
           python3 -I -S bootstrap-verifier/tools/release_pipeline.py materialize-tree \

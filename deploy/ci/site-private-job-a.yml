@@ -42,6 +42,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read
 
 jobs:
   job-a-compile:
@@ -49,15 +50,16 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     steps:
-      - name: Checkout protected release store read-only to verify preflight authorization (H2, M3)
+      - name: Checkout protected release store read-only to verify preflight authorization (H1, H2, M3)
         uses: actions/checkout@v4
         with:
           ref: tendcf-releases
           path: release-store
           persist-credentials: false
 
-      - name: Independently verify protected preflight authorization BEFORE touching candidate code (H2)
+      - name: Independently verify protected preflight authorization, expiry, PR state, and dispatch binding BEFORE touching candidate code (H1, H2)
         id: inputs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -66,10 +68,12 @@ jobs:
           BASE_COMMIT: ${{ inputs.base_commit }}
           TENDCF_REV: ${{ inputs.tendcf_rev }}
           PREFLIGHT_RUN_ID: ${{ inputs.preflight_run_id }}
+          THIS_RUN_ID: ${{ github.run_id }}
+          THIS_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -eu
           pf_parts=$(python3 -I -S -c '
-          import json, os, re, sys
+          import datetime, json, os, re, sys
           for k in ("HEAD_COMMIT", "BASE_COMMIT", "TENDCF_REV"):
               v = os.environ[k]
               if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", v):
@@ -89,15 +93,47 @@ jobs:
               or rec.get("tendcf_rev") != os.environ["TENDCF_REV"]
           ):
               sys.exit("REFUSED: dispatch inputs do not match protected preflight authorization record")
-          print(m.group(1), m.group(2))
+          now_dt = datetime.datetime.now(datetime.timezone.utc)
+          iss = datetime.datetime.strptime(rec["issued_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+          exp = datetime.datetime.strptime(rec["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+          if exp <= iss or now_dt > exp:
+              sys.exit("REFUSED: protected preflight authorization expired (H1)")
+          consumed = os.path.join("release-store", "preflight", f"{pf_id}.consumed.json")
+          r_id = os.environ["THIS_RUN_ID"]
+          r_att = os.environ["THIS_RUN_ATTEMPT"]
+          this_id = f"gha-{r_id}-{r_att}"
+          if os.path.isfile(consumed):
+              c_doc = json.load(open(consumed, encoding="utf-8"))
+              if c_doc.get("job_a_run_id") != this_id:
+                  sys.exit("REFUSED: protected preflight authorization already consumed by another Job A run (H1)")
+          print(m.group(1), m.group(2), rec["pr_number"], rec["issued_at"], rec["expires_at"])
           ')
-          read -r pf_num pf_att <<< "$pf_parts"
+          read -r pf_num pf_att pr_num pf_iss pf_exp <<< "$pf_parts"
           pf_meta=$(gh api "repos/${GH_REPO}/actions/runs/${pf_num}/attempts/${pf_att}" \
-            --jq '"\(.name)|\(.event)|\(.status)"')
-          if [ "$pf_meta" != "tendcf Protected Release Pipeline|pull_request_target|in_progress" ] && [ "$pf_meta" != "tendcf Protected Release Pipeline|pull_request_target|completed" ]; then
-            echo "REFUSED: preflight_run_id ($PREFLIGHT_RUN_ID) is not an authorized pull_request_target preflight run ($pf_meta)" >&2
+            --jq '"\(.name)|\(.event)|\(.status)|\(.conclusion // "")"')
+          if [ "$pf_meta" != "tendcf Protected Release Pipeline|pull_request_target|in_progress|" ] && [ "$pf_meta" != "tendcf Protected Release Pipeline|pull_request_target|completed|success" ]; then
+            echo "REFUSED: preflight_run_id ($PREFLIGHT_RUN_ID) did not authorize compile ($pf_meta)" >&2
             exit 1
           fi
+          pr_meta=$(gh api "repos/${GH_REPO}/pulls/${pr_num}" \
+            --jq '"\(.state)|\(.head.sha)|\(.base.sha)"')
+          if [ "$pr_meta" != "open|${HEAD_COMMIT}|${BASE_COMMIT}" ]; then
+            echo "REFUSED: PR #${pr_num} is no longer open at (${BASE_COMMIT}, ${HEAD_COMMIT}) (got ${pr_meta})" >&2
+            exit 1
+          fi
+          ja_meta=$(gh api "repos/${GH_REPO}/actions/runs/${THIS_RUN_ID}/attempts/${THIS_RUN_ATTEMPT}" \
+            --jq '"\(.event)|\(.triggering_actor.login)|\(.created_at)"')
+          JA_META="$ja_meta" PF_ISS="$pf_iss" PF_EXP="$pf_exp" python3 -I -S -c '
+          import datetime, os, sys
+          ev, actor, created = os.environ["JA_META"].split("|", 2)
+          if ev != "workflow_dispatch" or actor != "github-actions[bot]":
+              sys.exit(f"REFUSED: Job A must be dispatched by protected preflight bot (got event={ev}, actor={actor})")
+          c_dt = datetime.datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+          iss = datetime.datetime.strptime(os.environ["PF_ISS"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+          exp = datetime.datetime.strptime(os.environ["PF_EXP"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+          if c_dt < iss - datetime.timedelta(seconds=30) or c_dt > exp:
+              sys.exit("REFUSED: Job A dispatch timestamp outside preflight validity window")
+          '
           rm -rf release-store
           {
             echo "head_commit=$HEAD_COMMIT"

@@ -38,10 +38,14 @@ import hmac
 import importlib.util
 import json
 import os
+import posixpath
 import re
+import shlex
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -65,6 +69,7 @@ def _load_sibling_tool(module_name: str, filename: str) -> Any:
 _PROJECTOR = _load_sibling_tool("_tendcf_rp_projector", "projector.py")
 _APPROVAL = _load_sibling_tool("_tendcf_rp_approval", "approval_enforce.py")
 _TUF = _load_sibling_tool("_tendcf_rp_tuf", "tuf_release.py")
+_NIX_SCAN = _load_sibling_tool("_tendcf_rp_nix_scan", "nix_static_scan.py")
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_TARGET_BYTES = 1024 * 1024 * 1024
@@ -357,6 +362,37 @@ def verify_site_lock_git_pins(
     )
 
 
+def _assert_no_symlink_target_dir(output_dir: Path) -> None:
+    """Refuse symlinked or non-empty existing destinations before materializing a Git tree (M2)."""
+    try:
+        st = os.lstat(os.fspath(output_dir))
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise ReleasePipelineError(f"REFUSED: cannot inspect materialize destination {output_dir}: {exc}") from exc
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            raise ReleasePipelineError(f"REFUSED: materialize destination must not be a symlink: {output_dir}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ReleasePipelineError(f"REFUSED: materialize destination exists and is not a directory: {output_dir}")
+        if os.listdir(os.fspath(output_dir)):
+            raise ReleasePipelineError(
+                f"REFUSED: materialize destination {output_dir} already exists and is non-empty "
+                "(stale files from a previous tree would break exact materialization, M2)"
+            )
+    parent = output_dir.parent
+    if parent != output_dir:
+        try:
+            st_p = os.lstat(os.fspath(parent))
+        except FileNotFoundError:
+            parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ReleasePipelineError(f"REFUSED: cannot inspect materialize parent {parent}: {exc}") from exc
+        else:
+            if stat.S_ISLNK(st_p.st_mode) or not stat.S_ISDIR(st_p.st_mode):
+                raise ReleasePipelineError(f"REFUSED: materialize parent must be a real non-symlink directory: {parent}")
+
+
 def materialize_git_tree_exact(
     repo_path: Path,
     commit_or_tree: str,
@@ -364,14 +400,17 @@ def materialize_git_tree_exact(
     *,
     expected_tree: str | None = None,
 ) -> str:
-    """Materialize raw Git blob bytes directly via `git ls-tree -r -z` + `cat-file blob` (H4, M2).
+    """Materialize raw Git blob bytes directly into a fresh private staged dir, then publish atomically (H4, M2).
 
     Never invokes `git archive` or `git checkout`, so candidate-controlled `.gitattributes`
-    (`export-ignore`, `export-subst`), smudge filters, and hooks cannot hide or alter files!
+    (`export-ignore`, `export-subst`), smudge filters, and hooks cannot hide or alter files.
+    Refuses symlinked or non-empty existing destinations so removed paths never survive reuse.
     Returns the verified Git tree hash.
     """
     if not _TUF.GIT_HASH_RE.match(commit_or_tree):
         raise ReleasePipelineError(f"REFUSED: materialize-tree invalid git hash {commit_or_tree!r}")
+    _assert_no_symlink_target_dir(output_dir)
+
     r_tree = _run_git(repo_path, ["rev-parse", "--verify", f"{commit_or_tree}^{{tree}}"], label="materialize-tree rev-parse")
     if r_tree.returncode != 0 or not _TUF.GIT_HASH_RE.match(r_tree.stdout.strip()):
         raise ReleasePipelineError(f"REFUSED: materialize-tree cannot resolve {commit_or_tree} in {repo_path}")
@@ -393,42 +432,92 @@ def materialize_git_tree_exact(
     if r_ls.returncode != 0:
         raise ReleasePipelineError(f"REFUSED: git ls-tree failed on {actual_tree}")
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for raw_entry in r_ls.stdout.split(b"\x00"):
-        if not raw_entry:
-            continue
-        meta_part, sep, rel_bytes = raw_entry.partition(b"\t")
-        if not sep:
-            raise ReleasePipelineError("REFUSED: malformed git ls-tree entry")
-        meta_fields = meta_part.decode("ascii").split(" ")
-        if len(meta_fields) != 3:
-            raise ReleasePipelineError(f"REFUSED: unexpected git ls-tree metadata {meta_part!r}")
-        mode_str, obj_type, oid = meta_fields
-        rel_path = rel_bytes.decode("utf-8")
-        parts = rel_path.split("/")
-        if rel_path.startswith("/") or "\\" in rel_path or "\x00" in rel_path or any(p in ("", ".", "..") for p in parts):
-            raise ReleasePipelineError(f"REFUSED: unsafe path in git tree: {rel_path!r}")
-        if mode_str == "120000" or obj_type != "blob":
-            raise ReleasePipelineError(
-                f"REFUSED: symlink/non-blob entry forbidden in materialized site tree: {rel_path!r} (mode={mode_str}, type={obj_type})"
+    stage_dir = Path(tempfile.mkdtemp(prefix=".materialize-tree-", dir=os.fspath(output_dir.parent)))
+    os.chmod(stage_dir, 0o700)
+    try:
+        for raw_entry in r_ls.stdout.split(b"\x00"):
+            if not raw_entry:
+                continue
+            meta_part, sep, rel_bytes = raw_entry.partition(b"\t")
+            if not sep:
+                raise ReleasePipelineError("REFUSED: malformed git ls-tree entry")
+            meta_fields = meta_part.decode("ascii").split(" ")
+            if len(meta_fields) != 3:
+                raise ReleasePipelineError(f"REFUSED: unexpected git ls-tree metadata {meta_part!r}")
+            mode_str, obj_type, oid = meta_fields
+            rel_path = rel_bytes.decode("utf-8")
+            parts = rel_path.split("/")
+            if rel_path.startswith("/") or "\\" in rel_path or "\x00" in rel_path or any(p in ("", ".", "..") for p in parts):
+                raise ReleasePipelineError(f"REFUSED: unsafe path in git tree: {rel_path!r}")
+            if mode_str == "120000" or obj_type != "blob":
+                raise ReleasePipelineError(
+                    f"REFUSED: symlink/non-blob entry forbidden in materialized site tree: {rel_path!r} (mode={mode_str}, type={obj_type})"
+                )
+            r_blob = subprocess.run(
+                ["git", "-C", os.fspath(repo_path), "cat-file", "blob", oid],
+                capture_output=True,
+                timeout=30,
+                check=False,
             )
-        r_blob = subprocess.run(
-            ["git", "-C", os.fspath(repo_path), "cat-file", "blob", oid],
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
-        if r_blob.returncode != 0:
-            raise ReleasePipelineError(f"REFUSED: git cat-file blob failed for {rel_path!r} ({oid})")
-        dst = output_dir.joinpath(*parts)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        file_mode = 0o755 if mode_str == "100755" else 0o644
-        _TUF.atomic_write_bytes(dst, r_blob.stdout, mode=file_mode)
+            if r_blob.returncode != 0:
+                raise ReleasePipelineError(f"REFUSED: git cat-file blob failed for {rel_path!r} ({oid})")
+            dst = stage_dir.joinpath(*parts)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            file_mode = 0o755 if mode_str == "100755" else 0o644
+            _TUF.atomic_write_bytes(dst, r_blob.stdout, mode=file_mode)
+
+        # Re-check empty destination right before atomic publish.
+        if output_dir.exists() or output_dir.is_symlink():
+            _assert_no_symlink_target_dir(output_dir)
+            os.rmdir(os.fspath(output_dir))
+        os.chmod(stage_dir, 0o755)
+        os.rename(os.fspath(stage_dir), os.fspath(output_dir))
+    except BaseException:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
     return actual_tree
 
 
+_PROTECTED_SITE_ROOT_EXACT_FILES: frozenset[str] = frozenset(
+    {
+        "tuf-root.json",
+        "site-trust-root.json",
+        "pyproject.toml",
+        "uv.lock",
+        ".python-version",
+        "flake.nix",
+        "flake.lock",
+        "Dockerfile",
+        "Containerfile",
+        "Makefile",
+        "justfile",
+    }
+)
+_PROTECTED_SITE_ROOT_PREFIXES: tuple[str, ...] = (
+    "requirements",
+    "constraints",
+    "Dockerfile.",
+    "Containerfile.",
+)
+_PROTECTED_SITE_SUBTREES: tuple[str, ...] = (
+    ".github",
+    "signer",
+    "ci",
+    "deploy/ci",
+    "scripts",
+)
+_WORKFLOW_LOCAL_REF_RE = re.compile(r"(?:^|[\s'\"=:])\./([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)")
+
+
 def _snapshot_sensitive_site_files(site_root: Path) -> dict[str, str]:
-    """Pinned `O_NOFOLLOW` digest snapshot of workflow and signer config files under `site_root` (H4)."""
+    """Pinned `O_NOFOLLOW` digest snapshot of workflow, signer, action, and env-build files under `site_root` (H4, H5).
+
+    Covers `change-process.md` §6 privileged execution/environment scope:
+      - `.github/**` (workflows, local composite actions, config)
+      - `tuf-root.json`, `site-trust-root.json`, signer/CI/script subtrees (`signer/`, `ci/`, `deploy/ci/`, `scripts/`)
+      - Root environment build files (`pyproject.toml`, `uv.lock`, `requirements*.txt`, `constraints*.txt`, `flake.*`, `Dockerfile*`, etc.)
+      - ANY additional repo-local `./...` path referenced by a workflow under `.github/workflows/`.
+    """
     try:
         st_root = os.lstat(os.fspath(site_root))
     except OSError as exc:
@@ -439,12 +528,13 @@ def _snapshot_sensitive_site_files(site_root: Path) -> dict[str, str]:
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     out: dict[str, str] = {}
+    workflow_texts: list[str] = []
 
-    def _hash_fd(fd: int, label: str) -> str:
+    def _read_fd_bounded(fd: int, label: str) -> bytes:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
             raise ReleasePipelineError(f"REFUSED: sensitive site file {label} must be a regular bounded file")
-        h = hashlib.sha256()
+        chunks: list[bytes] = []
         total = 0
         while True:
             chunk = os.read(fd, 65536)
@@ -453,65 +543,100 @@ def _snapshot_sensitive_site_files(site_root: Path) -> dict[str, str]:
             total += len(chunk)
             if total > MAX_FILE_BYTES:
                 raise ReleasePipelineError(f"REFUSED: sensitive site file {label} exceeded size limit")
-            h.update(chunk)
-        return "sha256:" + h.hexdigest()
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    def _walk_dir(cur_fd: int, prefix: str, *, collect_workflows: bool = False) -> None:
+        for name in sorted(os.listdir(cur_fd)):
+            rel = f"{prefix}/{name}"
+            st = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                raise ReleasePipelineError(f"REFUSED: symlink forbidden under {rel}")
+            if stat.S_ISDIR(st.st_mode):
+                sub_fd = os.open(name, dir_flags, dir_fd=cur_fd)
+                try:
+                    _walk_dir(sub_fd, rel, collect_workflows=collect_workflows or rel == ".github/workflows")
+                finally:
+                    os.close(sub_fd)
+            elif stat.S_ISREG(st.st_mode):
+                ffd = os.open(name, file_flags, dir_fd=cur_fd)
+                try:
+                    raw = _read_fd_bounded(ffd, rel)
+                    out[rel] = _TUF.sha256_prefixed(raw)
+                    if collect_workflows and (rel.endswith(".yml") or rel.endswith(".yaml")):
+                        workflow_texts.append(raw.decode("utf-8", errors="replace"))
+                finally:
+                    os.close(ffd)
+            else:
+                raise ReleasePipelineError(f"REFUSED: special file forbidden under {rel}")
+
+    def _snapshot_relpath(root_fd: int, rel_path: str) -> None:
+        norm = posixpath.normpath(rel_path).lstrip("/")
+        if norm in ("", ".", "..") or norm.startswith("../"):
+            return
+        parts = norm.split("/")
+        cur_fd = root_fd
+        opened_fds: list[int] = []
+        try:
+            for part in parts[:-1]:
+                try:
+                    st = os.stat(part, dir_fd=cur_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return
+                if stat.S_ISLNK(st.st_mode):
+                    raise ReleasePipelineError(f"REFUSED: symlink forbidden on protected path {norm!r}")
+                if not stat.S_ISDIR(st.st_mode):
+                    return
+                nxt = os.open(part, dir_flags, dir_fd=cur_fd)
+                opened_fds.append(nxt)
+                cur_fd = nxt
+            leaf = parts[-1]
+            try:
+                st_leaf = os.stat(leaf, dir_fd=cur_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if stat.S_ISLNK(st_leaf.st_mode):
+                raise ReleasePipelineError(f"REFUSED: symlink forbidden on protected path {norm!r}")
+            if stat.S_ISDIR(st_leaf.st_mode):
+                sub_fd = os.open(leaf, dir_flags, dir_fd=cur_fd)
+                try:
+                    _walk_dir(sub_fd, norm, collect_workflows=(norm == ".github/workflows"))
+                finally:
+                    os.close(sub_fd)
+            elif stat.S_ISREG(st_leaf.st_mode):
+                ffd = os.open(leaf, file_flags, dir_fd=cur_fd)
+                try:
+                    out[norm] = _TUF.sha256_prefixed(_read_fd_bounded(ffd, norm))
+                finally:
+                    os.close(ffd)
+            else:
+                raise ReleasePipelineError(f"REFUSED: special file forbidden on protected path {norm!r}")
+        finally:
+            for fd in reversed(opened_fds):
+                os.close(fd)
 
     root_fd = os.open(os.fspath(site_root), dir_flags)
     try:
-        # 1. Check tuf-root.json if present at site root.
-        try:
-            tr_fd = os.open("tuf-root.json", file_flags, dir_fd=root_fd)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise ReleasePipelineError(f"REFUSED: unsafe tuf-root.json in {site_root}: {exc}") from exc
-        else:
-            try:
-                out["tuf-root.json"] = _hash_fd(tr_fd, "tuf-root.json")
-            finally:
-                os.close(tr_fd)
+        # 1. Protected root-level files (tuf-root.json, site-trust-root.json, env/build specs).
+        for entry in sorted(os.listdir(root_fd)):
+            if entry in _PROTECTED_SITE_ROOT_EXACT_FILES or any(
+                entry.startswith(pref) for pref in _PROTECTED_SITE_ROOT_PREFIXES
+            ):
+                _snapshot_relpath(root_fd, entry)
 
-        # 2. Walk .github/workflows/ recursively via pinned dir-fds.
-        try:
-            gh_fd = os.open(".github", dir_flags, dir_fd=root_fd)
-        except FileNotFoundError:
-            return out
-        except OSError as exc:
-            raise ReleasePipelineError(f"REFUSED: unsafe .github directory in {site_root}: {exc}") from exc
-        try:
-            try:
-                wf_fd = os.open("workflows", dir_flags, dir_fd=gh_fd)
-            except FileNotFoundError:
-                return out
-            except OSError as exc:
-                raise ReleasePipelineError(f"REFUSED: unsafe .github/workflows in {site_root}: {exc}") from exc
-            try:
-                def _walk_wf(cur_fd: int, prefix: str) -> None:
-                    for name in sorted(os.listdir(cur_fd)):
-                        rel = f"{prefix}/{name}"
-                        st = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
-                        if stat.S_ISLNK(st.st_mode):
-                            raise ReleasePipelineError(f"REFUSED: symlink forbidden under {rel}")
-                        if stat.S_ISDIR(st.st_mode):
-                            sub_fd = os.open(name, dir_flags, dir_fd=cur_fd)
-                            try:
-                                _walk_wf(sub_fd, rel)
-                            finally:
-                                os.close(sub_fd)
-                        elif stat.S_ISREG(st.st_mode):
-                            ffd = os.open(name, file_flags, dir_fd=cur_fd)
-                            try:
-                                out[rel] = _hash_fd(ffd, rel)
-                            finally:
-                                os.close(ffd)
-                        else:
-                            raise ReleasePipelineError(f"REFUSED: special file forbidden under {rel}")
+        # 2. Protected subtrees (.github/** including actions+workflows, signer/, ci/, deploy/ci/, scripts/).
+        for subtree in _PROTECTED_SITE_SUBTREES:
+            _snapshot_relpath(root_fd, subtree)
 
-                _walk_wf(wf_fd, ".github/workflows")
-            finally:
-                os.close(wf_fd)
-        finally:
-            os.close(gh_fd)
+        # 3. Dynamically capture any local `./...` file/action/helper referenced inside .github/workflows/*.
+        extra_refs: set[str] = set()
+        for wf_text in workflow_texts:
+            for match in _WORKFLOW_LOCAL_REF_RE.finditer(wf_text):
+                cand = posixpath.normpath(match.group(1))
+                if cand not in ("", ".", "..") and not cand.startswith("../"):
+                    extra_refs.add(cand)
+        for ref_path in sorted(extra_refs):
+            _snapshot_relpath(root_fd, ref_path)
     finally:
         os.close(root_fd)
     return out
@@ -1253,26 +1378,23 @@ def verify_first_release_bootstrap_plugin_free(
     return doc
 
 
-_NIX_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("builtins.exec", re.compile(r"\bbuiltins\.exec\b")),
-    ("builtins.import", re.compile(r"\bbuiltins\.import\b")),
-    ("builtins.fetch", re.compile(r"\bbuiltins\.fetch[A-Za-z0-9_]*\b")),
-    ("builtins.getEnv", re.compile(r"\bbuiltins\.getEnv\b")),
-    ("builtins.currentSystem", re.compile(r"\bbuiltins\.currentSystem\b")),
-    ("builtins.currentTime", re.compile(r"\bbuiltins\.currentTime\b")),
-    ("builtins.storePath", re.compile(r"\bbuiltins\.storePath\b")),
-    ("builtins.derivation", re.compile(r"\b(?:builtins\.)?derivation\b")),
-    ("search-path-import", re.compile(r"\bimport\s*<[^>]+>")),
-    ("absolute-readFile", re.compile(r"\bbuiltins\.(?:readFile|readDir|pathExists)\s+/")),
-)
+MAX_FOREIGN_TREE_ENTRIES = 10_000
+MAX_FOREIGN_TREE_FILE_BYTES = 2 * 1024 * 1024
+MAX_FOREIGN_TREE_TOTAL_BYTES = 32 * 1024 * 1024
 
 
-def scan_foreign_git_tree_plugin_free(repo_path: Path, tree_sha: str) -> tuple[str, tuple[str, ...]]:
-    """Run live pure-stdlib deterministic D-b static scan directly over verified Git tree blobs (H5).
+def scan_foreign_git_tree_plugin_free(
+    repo_path: Path,
+    tree_sha: str,
+    *,
+    entry_relpath: str | None = None,
+) -> tuple[str, tuple[str, ...]]:
+    """Run live pure-stdlib deterministic D-b static scan directly over verified Git tree blobs (H4, H5).
 
-    Reads exact blob bytes from `repo_path` via `git ls-tree -r -z` + `git cat-file blob`,
-    refusing Guix/Guile files and checking `.nix` sources for forbidden impure/exec builtins.
-    Returns `("pass", ())` or `("fail", findings)`.
+    Delegates to shared `tools/nix_static_scan.py` (the EXACT same O(n) tokenizer, explicit
+    `builtins.*` allowlist, direct-application checks, path/URI rules, and transitive `import`
+    traversal used by `compiler/tendcf/import_verdict.py`). Unconditionally refuses Guix/Guile
+    files and symlinks/non-blob entries. Returns `("pass", ())` or `("fail", findings)`.
     """
     r_ls = subprocess.run(
         ["git", "-C", os.fspath(repo_path), "ls-tree", "-r", "-z", tree_sha],
@@ -1283,25 +1405,39 @@ def scan_foreign_git_tree_plugin_free(repo_path: Path, tree_sha: str) -> tuple[s
     if r_ls.returncode != 0:
         raise ReleasePipelineError(f"REFUSED: live static scan failed to list Git tree {tree_sha} in {repo_path}")
 
-    findings: list[str] = []
+    raw_bytes_map: dict[str, bytes] = {}
+    dir_set: set[str] = set()
+    symlink_or_nonblob_findings: list[str] = []
+    entry_count = 0
+    total_bytes = 0
+
     for raw_entry in r_ls.stdout.split(b"\x00"):
         if not raw_entry:
             continue
         meta_part, sep, rel_bytes = raw_entry.partition(b"\t")
         if not sep:
             continue
-        mode_str, obj_type, oid = meta_part.decode("ascii").split(" ")
+        entry_count += 1
+        if entry_count > MAX_FOREIGN_TREE_ENTRIES:
+            raise ReleasePipelineError(
+                f"REFUSED: foreign recipe tree {tree_sha} exceeds {MAX_FOREIGN_TREE_ENTRIES} entries"
+            )
+        meta_fields = meta_part.decode("ascii").split(" ")
+        if len(meta_fields) != 3:
+            raise ReleasePipelineError(f"REFUSED: malformed git ls-tree metadata {meta_part!r}")
+        mode_str, obj_type, oid = meta_fields
         rel_path = rel_bytes.decode("utf-8", errors="replace")
+        parts = rel_path.split("/")
+        if rel_path.startswith("/") or "\\" in rel_path or "\x00" in rel_path or any(p in ("", ".", "..") for p in parts):
+            raise ReleasePipelineError(f"REFUSED: unsafe path in foreign recipe tree {tree_sha}: {rel_path!r}")
         lower_rel = rel_path.lower()
         if mode_str == "120000" or obj_type != "blob":
-            findings.append(f"{rel_path}: non-regular/symlink entry")
+            symlink_or_nonblob_findings.append(f"symlink-or-nonblob:{rel_path}:1:non-regular/symlink entry")
             continue
         if lower_rel.endswith((".scm", ".guix")) or Path(lower_rel).name == "guix.scm":
             raise ReleasePipelineError(
                 f"REFUSED: Guix/Guile recipe file {rel_path!r} in tree {tree_sha} is unconditionally forbidden"
             )
-        if not lower_rel.endswith(".nix"):
-            continue
         r_blob = subprocess.run(
             ["git", "-C", os.fspath(repo_path), "cat-file", "blob", oid],
             capture_output=True,
@@ -1310,16 +1446,32 @@ def scan_foreign_git_tree_plugin_free(repo_path: Path, tree_sha: str) -> tuple[s
         )
         if r_blob.returncode != 0:
             raise ReleasePipelineError(f"REFUSED: live static scan failed to read blob {oid} ({rel_path})")
-        try:
-            text = r_blob.stdout.decode("utf-8")
-        except UnicodeDecodeError:
-            findings.append(f"{rel_path}: non-UTF-8 .nix source")
-            continue
-        for rule_name, pat in _NIX_FORBIDDEN_PATTERNS:
-            if pat.search(text):
-                findings.append(f"{rel_path}: forbidden construct {rule_name}")
-    if findings:
-        return "fail", tuple(sorted(findings))
+        blob = r_blob.stdout
+        if len(blob) > MAX_FOREIGN_TREE_FILE_BYTES:
+            raise ReleasePipelineError(
+                f"REFUSED: foreign recipe file {rel_path!r} exceeds {MAX_FOREIGN_TREE_FILE_BYTES} bytes"
+            )
+        total_bytes += len(blob)
+        if total_bytes > MAX_FOREIGN_TREE_TOTAL_BYTES:
+            raise ReleasePipelineError(
+                f"REFUSED: foreign recipe tree {tree_sha} exceeds {MAX_FOREIGN_TREE_TOTAL_BYTES} total bytes"
+            )
+        raw_bytes_map[rel_path] = blob
+        for idx in range(1, len(parts)):
+            dir_set.add("/".join(parts[:idx]))
+
+    try:
+        _, scan_findings = _NIX_SCAN.scan_nix_files_map(
+            raw_bytes_map, dir_set, entry_relpath=entry_relpath
+        )
+    except ValueError as exc:
+        raise ReleasePipelineError(f"REFUSED: live static scan entrypoint error on {tree_sha}: {exc}") from exc
+
+    formatted = list(symlink_or_nonblob_findings)
+    for finding in scan_findings:
+        formatted.append(f"{finding.rule}:{finding.file}:{finding.line}:{finding.detail}")
+    if formatted:
+        return "fail", tuple(formatted)
     return "pass", ()
 
 
@@ -1395,6 +1547,409 @@ def verify_human_preview_approval_plugin_free(
     return doc
 
 
+def verify_preflight_authorization_plugin_free(
+    auth_record_path: Path,
+    *,
+    stage: str,  # "job-a" | "job-b-prime"
+    expected_preflight_run_id: str,
+    preflight_workflow_name: str,
+    preflight_event: str,
+    preflight_status: str,
+    preflight_conclusion: str | None,
+    pr_state: str,
+    pr_head_sha: str,
+    pr_base_sha: str,
+    job_a_run_id: str,
+    job_a_event: str,
+    job_a_triggering_actor: str,
+    job_a_created_at: str,
+    job_a_conclusion: str | None = None,
+    expected_head_commit: str | None = None,
+    expected_base_commit: str | None = None,
+    expected_tendcf_rev: str | None = None,
+    consumed_record_path: Path | None = None,
+    record_consumed: bool = False,
+    expected_preflight_workflow_name: str = "tendcf Protected Release Pipeline",
+    expected_dispatch_actor: str = "github-actions[bot]",
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Independently verify protected preflight authorization, expiry, PR liveness, dispatch actor, and single-use binding (H1)."""
+    if stage not in ("job-a", "job-b-prime"):
+        raise ReleasePipelineError(f"REFUSED: unknown preflight authorization stage {stage!r}")
+    if not _TUF.RUN_ID_RE.match(expected_preflight_run_id) or not _TUF.RUN_ID_RE.match(job_a_run_id):
+        raise ReleasePipelineError("REFUSED: invalid preflight_run_id or job_a_run_id format")
+    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+
+    try:
+        raw = _TUF.read_regular_file_nofollow(auth_record_path, max_bytes=1024 * 1024, label="preflight auth record")
+        rec = _TUF.parse_canonical_json_bytes(raw, label="preflight auth record")
+    except _TUF.TufReleaseError as exc:
+        raise ReleasePipelineError(f"REFUSED: missing or invalid protected preflight record: {exc}") from exc
+
+    required = {
+        "preflight_run_id",
+        "pr_number",
+        "base_commit",
+        "head_commit",
+        "head_tree",
+        "tendcf_rev",
+        "issued_at",
+        "expires_at",
+    }
+    if not required.issubset(set(rec.keys())):
+        raise ReleasePipelineError("REFUSED: protected preflight record missing required fields")
+    if rec["preflight_run_id"] != expected_preflight_run_id:
+        raise ReleasePipelineError(
+            f"REFUSED: preflight record run_id ({rec['preflight_run_id']!r}) != {expected_preflight_run_id!r}"
+        )
+    for field in ("base_commit", "head_commit", "head_tree", "tendcf_rev"):
+        if not isinstance(rec[field], str) or not _TUF.GIT_HASH_RE.match(rec[field]):
+            raise ReleasePipelineError(f"REFUSED: preflight record invalid {field}")
+    if not isinstance(rec["pr_number"], int) or isinstance(rec["pr_number"], bool) or rec["pr_number"] < 1:
+        raise ReleasePipelineError("REFUSED: preflight record invalid pr_number")
+
+    if expected_head_commit is not None and rec["head_commit"] != expected_head_commit:
+        raise ReleasePipelineError("REFUSED: dispatch head_commit does not match protected preflight record")
+    if expected_base_commit is not None and rec["base_commit"] != expected_base_commit:
+        raise ReleasePipelineError("REFUSED: dispatch base_commit does not match protected preflight record")
+    if expected_tendcf_rev is not None and rec["tendcf_rev"] != expected_tendcf_rev:
+        raise ReleasePipelineError("REFUSED: dispatch tendcf_rev does not match protected preflight record")
+
+    # 1. Enforce preflight (and ceremony-bounded) expiry window!
+    issued_at = _TUF.parse_utc_timestamp(rec["issued_at"], label="preflight.issued_at")
+    expires_at = _TUF.parse_utc_timestamp(rec["expires_at"], label="preflight.expires_at")
+    if expires_at <= issued_at:
+        raise ReleasePipelineError("REFUSED: preflight authorization has expires_at <= issued_at")
+    if current_time > expires_at:
+        raise ReleasePipelineError(
+            f"REFUSED: preflight authorization {expected_preflight_run_id} expired at {rec['expires_at']} (H1)"
+        )
+    if current_time < issued_at - datetime.timedelta(minutes=5):
+        raise ReleasePipelineError("REFUSED: preflight authorization issued_at is in the future")
+
+    # 2. Enforce preflight workflow identity, trigger event, status, and conclusion (never failed/cancelled!).
+    if preflight_workflow_name != expected_preflight_workflow_name or preflight_event != "pull_request_target":
+        raise ReleasePipelineError(
+            f"REFUSED: preflight run {expected_preflight_run_id} is not an authorized pull_request_target "
+            f"run of {expected_preflight_workflow_name!r} (got name={preflight_workflow_name!r}, event={preflight_event!r})"
+        )
+    if stage == "job-a":
+        if preflight_status == "in_progress":
+            pass
+        elif preflight_status == "completed" and preflight_conclusion == "success":
+            pass
+        else:
+            raise ReleasePipelineError(
+                f"REFUSED: preflight run {expected_preflight_run_id} did not authorize compile "
+                f"(status={preflight_status!r}, conclusion={preflight_conclusion!r}, H1)"
+            )
+    else:
+        if preflight_status != "completed" or preflight_conclusion != "success":
+            raise ReleasePipelineError(
+                f"REFUSED: preflight run {expected_preflight_run_id} did not succeed "
+                f"(status={preflight_status!r}, conclusion={preflight_conclusion!r}, H1)"
+            )
+
+    # 3. Enforce PR is still OPEN at exact head_commit and base_commit!
+    if pr_state.lower() != "open":
+        raise ReleasePipelineError(
+            f"REFUSED: PR #{rec['pr_number']} is not open (state={pr_state!r}); preflight authorization invalidated (H1)"
+        )
+    if pr_head_sha != rec["head_commit"] or pr_base_sha != rec["base_commit"]:
+        raise ReleasePipelineError(
+            f"REFUSED: PR #{rec['pr_number']} head/base moved since preflight "
+            f"(pr=({pr_base_sha}, {pr_head_sha}) != auth=({rec['base_commit']}, {rec['head_commit']}), H1)"
+        )
+
+    # 4. Bind Job A dispatch provenance (event, bot actor, timestamp window, and conclusion at B').
+    if job_a_event != "workflow_dispatch":
+        raise ReleasePipelineError(f"REFUSED: Job A run {job_a_run_id} event must be workflow_dispatch (got {job_a_event!r})")
+    if job_a_triggering_actor != expected_dispatch_actor:
+        raise ReleasePipelineError(
+            f"REFUSED: Job A run {job_a_run_id} triggering actor {job_a_triggering_actor!r} != "
+            f"protected preflight dispatcher {expected_dispatch_actor!r} (manual dispatch refused, H1)"
+        )
+    ja_created = _TUF.parse_utc_timestamp(job_a_created_at, label="job_a_created_at")
+    if ja_created < issued_at - datetime.timedelta(seconds=30) or ja_created > expires_at:
+        raise ReleasePipelineError(
+            f"REFUSED: Job A run {job_a_run_id} created_at ({job_a_created_at}) outside preflight validity window "
+            f"[{rec['issued_at']}, {rec['expires_at']}] (H1)"
+        )
+    if stage == "job-b-prime" and job_a_conclusion != "success":
+        raise ReleasePipelineError(
+            f"REFUSED: Job A run {job_a_run_id} did not succeed (conclusion={job_a_conclusion!r})"
+        )
+
+    # 5. Enforce single-use binding: one preflight record may never authorize a second distinct Job A attempt!
+    if consumed_record_path is not None:
+        if consumed_record_path.exists() or consumed_record_path.is_symlink():
+            try:
+                c_raw = _TUF.read_regular_file_nofollow(
+                    consumed_record_path, max_bytes=256 * 1024, label="preflight consumed record"
+                )
+                c_doc = _TUF.parse_canonical_json_bytes(c_raw, label="preflight consumed record")
+            except _TUF.TufReleaseError as exc:
+                raise ReleasePipelineError(f"REFUSED: invalid preflight consumed record: {exc}") from exc
+            if c_doc.get("job_a_run_id") != job_a_run_id:
+                raise ReleasePipelineError(
+                    f"REFUSED: preflight authorization {expected_preflight_run_id} was already consumed by "
+                    f"Job A run {c_doc.get('job_a_run_id')!r}; cannot authorize {job_a_run_id!r} (re-run preflight, H1)"
+                )
+        elif record_consumed:
+            consumed_record_path.parent.mkdir(parents=True, exist_ok=True)
+            c_payload = _TUF.jcs_bytes(
+                {
+                    "preflight_run_id": expected_preflight_run_id,
+                    "job_a_run_id": job_a_run_id,
+                    "consumed_at": _TUF.format_utc_timestamp(current_time),
+                }
+            )
+            _TUF.atomic_write_bytes(consumed_record_path, c_payload, mode=0o644)
+
+    return rec
+
+
+def run_live_foreign_recipe_review_plugin_free(
+    *,
+    site_lock_path: Path,
+    pin_repos: Mapping[str, Path],
+    job_b_prime_run_id: str,
+    attestation_signer: _TUF.SignerBackend,
+    output_path: Path,
+    ai_review_cmd: str | None = None,
+    recipe_entrypoints: Mapping[str, str] | None = None,
+    now: datetime.datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Run live static scan + site-configured AI reviewer for EVERY foreign input and sign attestations for this B' run (H3).
+
+    - Runs shared `scan_foreign_git_tree_plugin_free` on every foreign input (`name != "tendcf"`).
+    - When `ai_review_cmd` is configured (from protected CI env/vars, NEVER candidate files), invokes it
+      with argv list (no shell) against the verified tree and signs each `job-b-prime-ai-review`
+      attestation bound to `job_b_prime_run_id` under `attestation_signer`.
+    - When `ai_review_cmd` is absent/empty, writes nothing and returns `[]` so `job-b-prime` fails closed
+      unless an exact verified Gate 5 ceremony marker `recipe_overrides` entry covers the tree.
+    """
+    if not _TUF.RUN_ID_RE.match(job_b_prime_run_id):
+        raise ReleasePipelineError(f"REFUSED: invalid job_b_prime_run_id {job_b_prime_run_id!r}")
+    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    site_lock_doc, _, _ = load_site_lock_plugin_free(site_lock_path)
+    foreign_inputs = {
+        name: entry for name, entry in sorted(site_lock_doc["inputs"].items()) if name != "tendcf"
+    }
+    if not foreign_inputs:
+        return []
+    if not ai_review_cmd or not ai_review_cmd.strip():
+        return []
+
+    cmd_prefix = shlex.split(ai_review_cmd)
+    if not cmd_prefix:
+        return []
+
+    signed_attestations: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="tendcf-ai-review-") as td:
+        td_path = Path(td)
+        for name, entry in foreign_inputs.items():
+            if name not in pin_repos:
+                raise ReleasePipelineError(
+                    f"REFUSED: live foreign recipe review missing --pin-repo for {name!r}"
+                )
+            tree = str(entry["tree"])
+            entry_rel = (recipe_entrypoints or {}).get(name)
+            actual_static_status, _ = scan_foreign_git_tree_plugin_free(
+                pin_repos[name], tree, entry_relpath=entry_rel
+            )
+            resp_path = td_path / f"{name}.verdict.json"
+            argv = [
+                *cmd_prefix,
+                "--input-name",
+                name,
+                "--repo",
+                os.fspath(pin_repos[name]),
+                "--tree",
+                tree,
+                "--static-scan-status",
+                actual_static_status,
+                "--run-id",
+                job_b_prime_run_id,
+                "--output",
+                os.fspath(resp_path),
+            ]
+            if entry_rel is not None:
+                argv.extend(["--entry-relpath", entry_rel])
+            try:
+                res = subprocess.run(argv, capture_output=True, text=True, timeout=300, check=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise ReleasePipelineError(
+                    f"REFUSED: live AI recipe reviewer command failed for {name!r}: {exc}"
+                ) from exc
+            if res.returncode != 0:
+                raise ReleasePipelineError(
+                    f"REFUSED: live AI recipe reviewer exited {res.returncode} for {name!r}: {res.stderr.strip()[:300]}"
+                )
+            try:
+                raw_resp = _TUF.read_regular_file_nofollow(
+                    resp_path, max_bytes=256 * 1024, label=f"AI reviewer output for {name}"
+                )
+                resp = json.loads(raw_resp.decode("utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                raise ReleasePipelineError(
+                    f"REFUSED: invalid live AI reviewer JSON output for {name!r}: {exc}"
+                ) from exc
+            if not isinstance(resp, dict):
+                raise ReleasePipelineError(f"REFUSED: live AI reviewer output for {name!r} must be a JSON object")
+            frontend = resp.get("frontend", "nix")
+            ai_status = resp.get("ai_status")
+            reviewer = resp.get("reviewer")
+            summary = resp.get("summary")
+            if frontend != "nix":
+                raise ReleasePipelineError(f"REFUSED: live AI reviewer returned unsupported frontend {frontend!r}")
+            if ai_status not in ("accept", "reject", "unavailable"):
+                raise ReleasePipelineError(f"REFUSED: live AI reviewer returned invalid ai_status {ai_status!r}")
+            if not isinstance(reviewer, str) or not reviewer.strip() or not isinstance(summary, str) or not summary.strip():
+                raise ReleasePipelineError(f"REFUSED: live AI reviewer output missing reviewer/summary for {name!r}")
+            if ai_status == "unavailable":
+                # Unavailable AI review does not emit an accepting attestation (falls through to Gate 5 override / fail-closed).
+                continue
+            unsigned_att = {
+                "schema_version": 1,
+                "attestation_kind": "job-b-prime-ai-review",
+                "tree": tree,
+                "frontend": frontend,
+                "static_scan_status": actual_static_status,
+                "ai_status": ai_status,
+                "reviewer": reviewer.strip(),
+                "summary": summary.strip(),
+                "run_id": job_b_prime_run_id,
+                "reviewed_at": _TUF.format_utc_timestamp(current_time),
+            }
+            signed_bytes = sign_job_b_prime_approval(unsigned_att, attestation_signer)
+            signed_attestations.append(json.loads(signed_bytes.decode("utf-8")))
+
+    if signed_attestations:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        _TUF.atomic_write_bytes(output_path, _TUF.jcs_bytes(signed_attestations), mode=0o644)
+    return signed_attestations
+
+
+def verify_signer_admission_plugin_free(
+    *,
+    site_repo: str,
+    site_mirror_path: Path,
+    release_store_path: Path,
+    merge_commit: str,
+    approved_head_commit: str,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Independent external pre-signer admission verifier for `tendcf-release-signer` protection rules (H5).
+
+    Designed to execute OUTSIDE the newly merged workflow (e.g. from a GitHub Custom Deployment
+    Protection Rule, separate protected repo, or external signer host) BEFORE releasing TUF signing
+    secrets:
+      1. Materializes immutable `HEAD~1` (protected base) and `merge_commit` via exact Git blobs.
+      2. Loads protected-base `site-trust-root.json` (never from merged commit).
+      3. Verifies signed `reviewed-previews/<head>-<tree>.json` under protected-base `ceremony_keys`.
+      4. Verifies exact immutable `approvals/<head>-<tree>/<jbp_run_id>/job-b-prime-approval.json`.
+      5. Classifies ALL workflow/action/signer/env-build diffs (`classify_site_diff_plugin_free`);
+         if ANY protected execution/workflow/signer file changed, REQUIRES a verified external
+         `ceremony-markers/<head>.json` admitting that EXACT `workflow_or_signer_change_sha256`!
+    """
+    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    if not _TUF.GIT_HASH_RE.match(merge_commit) or not _TUF.GIT_HASH_RE.match(approved_head_commit):
+        raise ReleasePipelineError("REFUSED: verify-signer-admission requires valid git commit hashes")
+    r_parent = _run_git(site_mirror_path, ["rev-parse", "--verify", f"{merge_commit}~1"], label="signer-admission HEAD~1")
+    if r_parent.returncode != 0 or not _TUF.GIT_HASH_RE.match(r_parent.stdout.strip()):
+        raise ReleasePipelineError(f"REFUSED: cannot resolve pre-merge parent {merge_commit}~1")
+    pre_merge_base = r_parent.stdout.strip()
+
+    with tempfile.TemporaryDirectory(prefix="tendcf-signer-adm-") as td:
+        td_path = Path(td)
+        base_dir = td_path / "base"
+        merged_dir = td_path / "merged"
+        materialize_git_tree_exact(site_mirror_path, pre_merge_base, base_dir)
+        merged_tree = materialize_git_tree_exact(site_mirror_path, merge_commit, merged_dir)
+
+        base_tr, _ = load_trust_root_plugin_free(base_dir / "site-trust-root.json")
+        hr_path = release_store_path / "reviewed-previews" / f"{approved_head_commit}-{merged_tree}.json"
+        hr = verify_human_preview_approval_plugin_free(
+            hr_path,
+            base_trust_root=base_tr,
+            expected_site_repo=site_repo,
+            expected_head_commit=approved_head_commit,
+            expected_head_tree=merged_tree,
+            now=current_time,
+        )
+        jbp_run_id = str(hr["job_b_prime_run_id"])
+        ja_run_id = str(hr["job_a_run_id"])
+        app_path = (
+            release_store_path
+            / "approvals"
+            / f"{approved_head_commit}-{merged_tree}"
+            / jbp_run_id
+            / "job-b-prime-approval.json"
+        )
+        try:
+            app_raw = _TUF.read_regular_file_nofollow(app_path, max_bytes=MAX_FILE_BYTES, label="job-b-prime-approval.json")
+        except _TUF.TufReleaseError as exc:
+            raise ReleasePipelineError(str(exc)) from exc
+        merged_lock_doc, _, merged_lock_sha = load_site_lock_plugin_free(merged_dir / "site.lock")
+        app_doc = _verify_signed_attestation_jcs(
+            app_raw,
+            allowed_signers=base_tr["attestation_keys"],
+            expected_kind="job-b-prime-approval",
+            label="job-b-prime-approval.json",
+        )
+        if (
+            app_doc.get("site_repo") != site_repo
+            or app_doc.get("head_commit") != approved_head_commit
+            or app_doc.get("head_tree") != merged_tree
+            or app_doc.get("base_commit") != pre_merge_base
+            or app_doc.get("job_a_run_id") != ja_run_id
+            or app_doc.get("job_b_prime_run_id") != jbp_run_id
+            or app_doc.get("preview_sha256") != hr["preview_sha256"]
+            or app_doc.get("site_lock_sha256") != merged_lock_sha
+        ):
+            raise ReleasePipelineError(
+                "REFUSED: signer-admission approval does not match exact merged tree, pre-merge base, or signed human review (H5)"
+            )
+
+        wf_change_sha = classify_site_diff_plugin_free(base_dir, merged_dir)
+        marker_id: str | None = None
+        if wf_change_sha is not None:
+            cm_path = release_store_path / "ceremony-markers" / f"{approved_head_commit}.json"
+            if not cm_path.exists():
+                raise ReleasePipelineError(
+                    f"REFUSED: signer-admission BLOCKED — merged commit modifies protected workflow/action/signer/env "
+                    f"files ({wf_change_sha}) without external verified ceremony marker {cm_path.name} (H5)"
+                )
+            cm = verify_ceremony_marker_plugin_free(
+                cm_path,
+                base_trust_root=base_tr,
+                expected_site_repo=site_repo,
+                expected_head_commit=approved_head_commit,
+                now=current_time,
+            )
+            if cm["admits"].get("workflow_or_signer_change_sha256") != wf_change_sha:
+                raise ReleasePipelineError(
+                    f"REFUSED: signer-admission ceremony marker {cm['marker_id']!r} workflow_or_signer_change_sha256 "
+                    f"mismatch (expected {wf_change_sha}, H5)"
+                )
+            marker_id = str(cm["marker_id"])
+
+        return {
+            "ok": True,
+            "merge_commit": merge_commit,
+            "pre_merge_base": pre_merge_base,
+            "approved_head_commit": approved_head_commit,
+            "merged_tree": merged_tree,
+            "job_a_run_id": ja_run_id,
+            "job_b_prime_run_id": jbp_run_id,
+            "preview_sha256": str(hr["preview_sha256"]),
+            "workflow_or_signer_change_sha256": wf_change_sha,
+            "ceremony_marker_id": marker_id,
+            "tendcf_rev": str(merged_lock_doc["inputs"]["tendcf"]["rev"]),
+        }
+
+
 def verify_recipe_verdicts_plugin_free(
     site_lock_doc: Mapping[str, Any],
     *,
@@ -1403,6 +1958,7 @@ def verify_recipe_verdicts_plugin_free(
     recipe_verdicts_raw: Any,
     ceremony_marker: Mapping[str, Any] | None = None,
     expected_ai_review_run_id: str | None = None,
+    recipe_entrypoints: Mapping[str, str] | None = None,
     max_age_seconds: int = 24 * 3600,
     now: datetime.datetime | None = None,
 ) -> list[dict[str, Any]]:
@@ -1494,14 +2050,16 @@ def verify_recipe_verdicts_plugin_free(
                     )
                 override_by_tree[ov["tree"]] = ov
 
-    without_ai_policy = base_trust_root["external_import"]["without_ai"]
     embedded_verdicts: list[dict[str, Any]] = []
     for name, entry in sorted(foreign_inputs.items()):
         tree = entry["tree"]
-        # H5: Always run live deterministic static scan directly on the verified foreign Git mirror tree!
+        # H4/H5: Always run shared live deterministic static scan directly on the verified foreign Git mirror tree!
         if name not in pin_repos:
             raise ReleasePipelineError(f"REFUSED: missing --pin-repo for foreign input {name!r}")
-        actual_static_status, scan_findings = scan_foreign_git_tree_plugin_free(pin_repos[name], tree)
+        entry_rel = (recipe_entrypoints or {}).get(name)
+        actual_static_status, scan_findings = scan_foreign_git_tree_plugin_free(
+            pin_repos[name], tree, entry_relpath=entry_rel
+        )
 
         att = verified_by_tree.get(tree)
         if att is not None and att["static_scan_status"] != actual_static_status:
@@ -1529,12 +2087,10 @@ def verify_recipe_verdicts_plugin_free(
             )
             continue
 
-        # Negative result (failed static scan, rejected AI, or unavailable AI): requires exact Gate 5 override (H6)!
-        if actual_ai_status == "unavailable" and without_ai_policy == "refuse":
-            raise ReleasePipelineError(
-                f"REFUSED: foreign input {name!r} (tree {tree}) missing live AI review attestation "
-                "and protected-base external_import.without_ai='refuse'"
-            )
+        # Negative result (failed static scan, rejected AI, or unavailable AI): requires exact Gate 5 override (H6, M1)!
+        # Note (`plugin-layout.md` §4 item 5): `external_import.without_ai` governs ONLY the import step;
+        # at Job B'/B an unavailable AI review always fails closed unless an exact signed Gate 5 ceremony marker
+        # `recipe_overrides` entry matches `(tree, static_scan_status, ai_status, reason)`.
         ov = override_by_tree.get(tree)
         if ov is None or ceremony_marker is None:
             raise ReleasePipelineError(
@@ -1542,14 +2098,17 @@ def verify_recipe_verdicts_plugin_free(
                 f"ai_status={actual_ai_status!r} (findings={list(scan_findings)[:3]!r}) and lacks a verified "
                 "Gate 5 ceremony marker recipe_overrides admission"
             )
-        # Exact CeremonyOverrideVerifier contract: tree + exact static_scan_status + exact ai_status + non-empty signed reason!
+        # Exact CeremonyOverrideVerifier contract: tree + exact static_scan_status + exact ai_status + verbatim signed reason!
         if ov.get("static_scan_status") != actual_static_status or ov.get("ai_status") != actual_ai_status:
             raise ReleasePipelineError(
                 f"REFUSED: Gate 5 recipe_override for {name!r} (tree {tree}) authorizes "
                 f"(static={ov.get('static_scan_status')!r}, ai={ov.get('ai_status')!r}), "
                 f"which does not match verified (static={actual_static_status!r}, ai={actual_ai_status!r}) (H6)"
             )
-        ov_reason = _validate_single_line_nonempty(ov.get("reason"), label=f"recipe_override[{name}].reason")
+        raw_ov_reason = ov.get("reason")
+        _validate_single_line_nonempty(raw_ov_reason, label=f"recipe_override[{name}].reason")
+        assert isinstance(raw_ov_reason, str)
+        ov_reason = raw_ov_reason  # preserve authenticated reason verbatim (`attestation.py:568-577`, M1)
         # Deterministic signed timestamp (att.reviewed_at if present, else ceremony_marker.issued_at — NEVER current_time!).
         det_ts = att["reviewed_at"] if att is not None else str(ceremony_marker["issued_at"])
         embedded_verdicts.append(
@@ -1833,6 +2392,7 @@ def run_job_b_prime_preflight(
     base_site_root: Path | None = None,
     head_site_root: Path | None = None,
     pin_repos: Mapping[str, Path] | None = None,
+    recipe_entrypoints: Mapping[str, str] | None = None,
     ceremony_marker_path: Path | None = None,
     now: datetime.datetime | None = None,
 ) -> PreflightResult:
@@ -1903,12 +2463,13 @@ def run_job_b_prime_preflight(
     plugin_set_changed = head_pset_sha != base_pset_sha
     workflow_change_sha = classify_site_diff_plugin_free(base_site_root, head_site_root)
 
-    # 6. Compile-side static scan hold for EVERY foreign input tree BEFORE Job A compiles (`H5`, `plugin-layout.md` §4 D-b 2.4).
+    # 6. Compile-side static scan hold for EVERY foreign input tree BEFORE Job A compiles (`H4`, `H5`, `plugin-layout.md` §4 D-b 2.4).
     failed_foreign_scans: list[tuple[str, str]] = []
     for name, entry in sorted(head_lock["inputs"].items()):
         if name == "tendcf":
             continue
-        scan_status, _ = scan_foreign_git_tree_plugin_free(pin_repos[name], entry["tree"])
+        entry_rel = (recipe_entrypoints or {}).get(name)
+        scan_status, _ = scan_foreign_git_tree_plugin_free(pin_repos[name], entry["tree"], entry_relpath=entry_rel)
         if scan_status != "pass":
             failed_foreign_scans.append((name, entry["tree"]))
 
@@ -2435,6 +2996,7 @@ def evaluate_gates_3_to_5(
     require_host_ceilings: bool = False,
     host_private_values: Mapping[str, Sequence[str]] | None = None,
     recipe_verdicts: Any = None,
+    recipe_entrypoints: Mapping[str, str] | None = None,
     migration: bool = False,
     tools_changed: bool = False,
     workflow_or_signer_change_sha256: str | None = None,
@@ -2588,6 +3150,7 @@ def evaluate_gates_3_to_5(
         recipe_verdicts_raw=recipe_verdicts,
         ceremony_marker=verified_cm,
         expected_ai_review_run_id=expected_ai_review_run_id,
+        recipe_entrypoints=recipe_entrypoints,
         now=now,
     )
 
@@ -2741,6 +3304,12 @@ def evaluate_gates_3_to_5(
             raise ReleasePipelineError(
                 f"REFUSED: Gate 5 migration release cannot remove hosts {removed_hosts!r}"
             )
+
+    if (migration or schema_version_bumped) and policy_tree_changed:
+        raise ReleasePipelineError(
+            "REFUSED: Gate 5 schema_version migration release alters policy-tree.tar digest "
+            "(adopt bundle changes before migrating so the version bump is the sole change; change-process.md §4/§6, H6)"
+        )
 
     if effective_tools_changed and previous_release_version > 0 and (any_goal_changed or policy_tree_changed):
         raise ReleasePipelineError(
@@ -2897,6 +3466,7 @@ def run_job_b_prime(
     require_host_ceilings: bool = False,
     host_private_values: Mapping[str, Sequence[str]] | None = None,
     recipe_verdicts: Any = None,
+    recipe_entrypoints: Mapping[str, str] | None = None,
     migration: bool = False,
     tools_changed: bool = False,
     workflow_or_signer_change_sha256: str | None = None,
@@ -2965,6 +3535,7 @@ def run_job_b_prime(
         require_host_ceilings=require_host_ceilings,
         host_private_values=host_private_values,
         recipe_verdicts=recipe_verdicts,
+        recipe_entrypoints=recipe_entrypoints,
         migration=migration,
         tools_changed=tools_changed,
         workflow_or_signer_change_sha256=workflow_or_signer_change_sha256,
@@ -3059,6 +3630,7 @@ def run_job_b(
     require_host_ceilings: bool = False,
     host_private_values: Mapping[str, Sequence[str]] | None = None,
     recipe_verdicts: Any = None,
+    recipe_entrypoints: Mapping[str, str] | None = None,
     migration: bool = False,
     tools_changed: bool = False,
     workflow_or_signer_change_sha256: str | None = None,
@@ -3132,6 +3704,7 @@ def run_job_b(
         require_host_ceilings=require_host_ceilings,
         host_private_values=host_private_values,
         recipe_verdicts=recipe_verdicts,
+        recipe_entrypoints=recipe_entrypoints,
         migration=migration,
         tools_changed=tools_changed,
         workflow_or_signer_change_sha256=workflow_or_signer_change_sha256,
@@ -3155,27 +3728,25 @@ def run_job_b(
         except _TUF.TufReleaseError as exc:
             raise ReleasePipelineError(str(exc)) from exc
         assert expected_job_a_run_id is not None
-        if human_review_path is None and expected_reviewed_preview_sha256 is None:
+        if human_review_path is None:
             raise ReleasePipelineError(
-                "REFUSED: non-break-glass Job B signing requires signed --human-review (human-preview-approval.json) "
-                "binding the reviewed preview and run pair (H3)"
+                "REFUSED: non-break-glass Job B signing requires signed human_review_path "
+                "(human-preview-approval.json under base ceremony_keys; expected_reviewed_preview_sha256 alone "
+                "cannot substitute for authenticated human approval, H2/H3)"
             )
-        effective_reviewed_sha = expected_reviewed_preview_sha256
-        effective_expected_bp_id = expected_job_b_prime_run_id
-        if human_review_path is not None:
-            hr = verify_human_preview_approval_plugin_free(
-                human_review_path,
-                base_trust_root=base_tr,
-                expected_site_repo=site_repo,
-                expected_head_commit=approved_head_commit,
-                expected_head_tree=merged_tree,
-                expected_job_a_run_id=expected_job_a_run_id,
-                expected_job_b_prime_run_id=expected_job_b_prime_run_id,
-                expected_preview_sha256=expected_reviewed_preview_sha256,
-                now=current_time,
-            )
-            effective_reviewed_sha = str(hr["preview_sha256"])
-            effective_expected_bp_id = str(hr["job_b_prime_run_id"])
+        hr = verify_human_preview_approval_plugin_free(
+            human_review_path,
+            base_trust_root=base_tr,
+            expected_site_repo=site_repo,
+            expected_head_commit=approved_head_commit,
+            expected_head_tree=merged_tree,
+            expected_job_a_run_id=expected_job_a_run_id,
+            expected_job_b_prime_run_id=expected_job_b_prime_run_id,
+            expected_preview_sha256=expected_reviewed_preview_sha256,
+            now=current_time,
+        )
+        effective_reviewed_sha = str(hr["preview_sha256"])
+        effective_expected_bp_id = str(hr["job_b_prime_run_id"])
         approval = verify_job_b_prime_approval_bytes(
             approval_raw,
             base_trust_root=base_tr,
@@ -3326,12 +3897,79 @@ def _parse_non_descendant_pins(entries: Sequence[str] | None) -> tuple[tuple[str
     return tuple(out)
 
 
+def _parse_recipe_entrypoints(entries: Sequence[str] | None) -> dict[str, str] | None:
+    if not entries:
+        return None
+    out: dict[str, str] = {}
+    for item in entries:
+        if "=" not in item:
+            raise ReleasePipelineError(f"REFUSED: --recipe-entrypoint must be INPUT=RELPATH (got {item!r})")
+        name, rel = item.split("=", 1)
+        if not name or not rel:
+            raise ReleasePipelineError(f"REFUSED: invalid --recipe-entrypoint {item!r}")
+        out[name] = rel
+    return out
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="release_pipeline.py",
         description="Plugin-free Job B' and Job B release gate & TUF signing pipeline (Step 6e).",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    vpa = sub.add_parser(
+        "verify-preflight-auth",
+        help="Independently verify protected preflight auth expiry, PR state, dispatch actor, and single-use binding (H1).",
+    )
+    vpa.add_argument("--auth-record", type=Path, required=True)
+    vpa.add_argument("--stage", choices=("job-a", "job-b-prime"), required=True)
+    vpa.add_argument("--expected-preflight-run-id", required=True)
+    vpa.add_argument("--preflight-workflow-name", required=True)
+    vpa.add_argument("--preflight-event", required=True)
+    vpa.add_argument("--preflight-status", required=True)
+    vpa.add_argument("--preflight-conclusion", default=None)
+    vpa.add_argument("--pr-state", required=True)
+    vpa.add_argument("--pr-head-sha", required=True)
+    vpa.add_argument("--pr-base-sha", required=True)
+    vpa.add_argument("--job-a-run-id", required=True)
+    vpa.add_argument("--job-a-event", required=True)
+    vpa.add_argument("--job-a-triggering-actor", required=True)
+    vpa.add_argument("--job-a-created-at", required=True)
+    vpa.add_argument("--job-a-conclusion", default=None)
+    vpa.add_argument("--expected-head-commit", default=None)
+    vpa.add_argument("--expected-base-commit", default=None)
+    vpa.add_argument("--expected-tendcf-rev", default=None)
+    vpa.add_argument("--consumed-record", type=Path, default=None)
+    vpa.add_argument("--record-consumed", action="store_true")
+    vpa.add_argument("--now", default=None)
+    vpa.add_argument("--json", action="store_true", dest="as_json")
+
+    rfr = sub.add_parser(
+        "review-foreign-recipes",
+        help="Run shared live static scan + configured protected AI reviewer and sign attestations for this B' run (H3).",
+    )
+    rfr.add_argument("--site-lock", type=Path, required=True)
+    rfr.add_argument("--pin-repo", action="append", default=[])
+    rfr.add_argument("--recipe-entrypoint", action="append", default=[])
+    rfr.add_argument("--job-b-prime-run-id", required=True)
+    rfr.add_argument("--attestation-key-pem", type=Path, required=True)
+    rfr.add_argument("--ai-review-cmd", default=None)
+    rfr.add_argument("--output", type=Path, required=True)
+    rfr.add_argument("--now", default=None)
+    rfr.add_argument("--json", action="store_true", dest="as_json")
+
+    vsa = sub.add_parser(
+        "verify-signer-admission",
+        help="Independent external pre-signer admission verifier for tendcf-release-signer deployment protection rules (H5).",
+    )
+    vsa.add_argument("--site-repo", required=True)
+    vsa.add_argument("--site-mirror", type=Path, required=True)
+    vsa.add_argument("--release-store", type=Path, required=True)
+    vsa.add_argument("--merge-commit", required=True)
+    vsa.add_argument("--approved-head-commit", required=True)
+    vsa.add_argument("--now", default=None)
+    vsa.add_argument("--json", action="store_true", dest="as_json")
 
     rg = sub.add_parser(
         "resolve-gate-tools",
@@ -3371,6 +4009,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pf.add_argument("--base-site-root", type=Path, default=None)
     pf.add_argument("--head-site-root", type=Path, default=None)
     pf.add_argument("--pin-repo", action="append", default=[], help="NAME=DIR git mirror/checkout for Gate 1 pin verification.")
+    pf.add_argument("--recipe-entrypoint", action="append", default=[])
     pf.add_argument("--ceremony-marker", type=Path, default=None)
     pf.add_argument("--now", default=None)
     pf.add_argument("--json", action="store_true", dest="as_json")
@@ -3408,6 +4047,7 @@ def _build_parser() -> argparse.ArgumentParser:
     bp.add_argument("--require-host-ceilings", action="store_true")
     bp.add_argument("--host-private-values", type=Path, default=None)
     bp.add_argument("--recipe-verdicts", type=Path, default=None)
+    bp.add_argument("--recipe-entrypoint", action="append", default=[])
     bp.add_argument("--migration", action="store_true")
     bp.add_argument("--tools-changed", action="store_true")
     bp.add_argument("--workflow-or-signer-change-sha256", default=None)
@@ -3458,6 +4098,7 @@ def _build_parser() -> argparse.ArgumentParser:
     jb.add_argument("--require-host-ceilings", action="store_true")
     jb.add_argument("--host-private-values", type=Path, default=None)
     jb.add_argument("--recipe-verdicts", type=Path, default=None)
+    jb.add_argument("--recipe-entrypoint", action="append", default=[])
     jb.add_argument("--migration", action="store_true")
     jb.add_argument("--tools-changed", action="store_true")
     jb.add_argument("--workflow-or-signer-change-sha256", default=None)
@@ -3474,6 +4115,72 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         now_dt = _TUF.parse_utc_timestamp(args.now, label="--now") if getattr(args, "now", None) else None
+        if args.cmd == "verify-preflight-auth":
+            rec = verify_preflight_authorization_plugin_free(
+                args.auth_record,
+                stage=args.stage,
+                expected_preflight_run_id=args.expected_preflight_run_id,
+                preflight_workflow_name=args.preflight_workflow_name,
+                preflight_event=args.preflight_event,
+                preflight_status=args.preflight_status,
+                preflight_conclusion=args.preflight_conclusion or None,
+                pr_state=args.pr_state,
+                pr_head_sha=args.pr_head_sha,
+                pr_base_sha=args.pr_base_sha,
+                job_a_run_id=args.job_a_run_id,
+                job_a_event=args.job_a_event,
+                job_a_triggering_actor=args.job_a_triggering_actor,
+                job_a_created_at=args.job_a_created_at,
+                job_a_conclusion=args.job_a_conclusion or None,
+                expected_head_commit=args.expected_head_commit,
+                expected_base_commit=args.expected_base_commit,
+                expected_tendcf_rev=args.expected_tendcf_rev,
+                consumed_record_path=args.consumed_record,
+                record_consumed=args.record_consumed,
+                now=now_dt,
+            )
+            payload = {"ok": True, **rec}
+            if args.as_json:
+                sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            else:
+                sys.stdout.write(f"verify-preflight-auth: OK ({rec['preflight_run_id']})\n")
+            return 0
+
+        if args.cmd == "review-foreign-recipes":
+            att_signer = _TUF.OpenSSLEd25519Signer(args.attestation_key_pem)
+            pins = _parse_pin_repos(args.pin_repo) or {}
+            atts = run_live_foreign_recipe_review_plugin_free(
+                site_lock_path=args.site_lock,
+                pin_repos=pins,
+                job_b_prime_run_id=args.job_b_prime_run_id,
+                attestation_signer=att_signer,
+                output_path=args.output,
+                ai_review_cmd=args.ai_review_cmd,
+                recipe_entrypoints=_parse_recipe_entrypoints(args.recipe_entrypoint),
+                now=now_dt,
+            )
+            payload = {"ok": True, "attestations": len(atts), "output": os.fspath(args.output) if atts else None}
+            if args.as_json:
+                sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            else:
+                sys.stdout.write(f"review-foreign-recipes: OK ({len(atts)} attestation(s))\n")
+            return 0
+
+        if args.cmd == "verify-signer-admission":
+            payload = verify_signer_admission_plugin_free(
+                site_repo=args.site_repo,
+                site_mirror_path=args.site_mirror,
+                release_store_path=args.release_store,
+                merge_commit=args.merge_commit,
+                approved_head_commit=args.approved_head_commit,
+                now=now_dt,
+            )
+            if args.as_json:
+                sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            else:
+                sys.stdout.write(f"verify-signer-admission: OK ({payload['merge_commit']})\n")
+            return 0
+
         if args.cmd == "materialize-tree":
             actual_tree = materialize_git_tree_exact(
                 args.repo,
@@ -3526,6 +4233,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 base_site_root=args.base_site_root,
                 head_site_root=args.head_site_root,
                 pin_repos=_parse_pin_repos(args.pin_repo),
+                recipe_entrypoints=_parse_recipe_entrypoints(args.recipe_entrypoint),
                 ceremony_marker_path=args.ceremony_marker,
                 now=now_dt,
             )
@@ -3586,6 +4294,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 require_host_ceilings=args.require_host_ceilings,
                 host_private_values=_load_json_optional(args.host_private_values, label="--host-private-values"),
                 recipe_verdicts=_load_json_optional(args.recipe_verdicts, label="--recipe-verdicts"),
+                recipe_entrypoints=_parse_recipe_entrypoints(args.recipe_entrypoint),
                 migration=args.migration,
                 tools_changed=args.tools_changed,
                 workflow_or_signer_change_sha256=args.workflow_or_signer_change_sha256,
@@ -3660,6 +4369,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 require_host_ceilings=args.require_host_ceilings,
                 host_private_values=_load_json_optional(args.host_private_values, label="--host-private-values"),
                 recipe_verdicts=_load_json_optional(args.recipe_verdicts, label="--recipe-verdicts"),
+                recipe_entrypoints=_parse_recipe_entrypoints(args.recipe_entrypoint),
                 migration=args.migration,
                 tools_changed=args.tools_changed,
                 workflow_or_signer_change_sha256=args.workflow_or_signer_change_sha256,
