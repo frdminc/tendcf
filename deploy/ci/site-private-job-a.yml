@@ -1,0 +1,92 @@
+# Reference untrusted Job A compile workflow for site-private repositories
+# (`tendcf-private-<site>/.github/workflows/tendcf-job-a.yml`).
+#
+# Security boundary (`docs/architecture/change-process.md` §6,
+# `docs/architecture/plugin-layout.md` §4, PR #133 C1 & M3):
+#   - Runs on `pull_request` with ZERO secrets, ZERO environments, minimal
+#     `permissions: contents: read`, and `persist-credentials: false` on every
+#     checkout so compiled plugins/recipes never see repository credentials or
+#     signing keys.
+#   - Emits ONLY unsigned `targets/*` and `job-a-manifest.json`.
+#   - All gate evaluation, preview generation, approval attestation (Job B'),
+#     and TUF release signing (Job B) run exclusively in the protected-branch
+#     workflow `tendcf-release.yml` (`workflow_run` / `push` to `master`),
+#     never from a candidate PR revision.
+
+name: tendcf Job A Compile
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  job-a-compile:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout candidate head (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          path: head
+          persist-credentials: false
+
+      - name: Resolve pinned tendcf commit and candidate tree
+        id: pin
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          head_commit=$(git -C head rev-parse HEAD)
+          head_tree=$(git -C head rev-parse 'HEAD^{tree}')
+          rev=$(python3 -I -S -c '
+          import json, re, sys
+          rev = json.load(open("head/site.lock"))["inputs"]["tendcf"]["rev"]
+          if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", rev):
+              sys.exit("invalid tendcf rev in head/site.lock")
+          print(rev)
+          ')
+          {
+            echo "tendcf_rev=$rev"
+            echo "head_commit=$head_commit"
+            echo "head_tree=$head_tree"
+            echo "site_repo=https://github.com/$GH_REPO"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pinned tendcf compiler (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          repository: frdminc/tendcf
+          ref: ${{ steps.pin.outputs.tendcf_rev }}
+          path: tendcf
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Compile fleet in strict release mode (Job A, zero secrets)
+        env:
+          SITE_REPO: ${{ steps.pin.outputs.site_repo }}
+          HEAD_COMMIT: ${{ steps.pin.outputs.head_commit }}
+          HEAD_TREE: ${{ steps.pin.outputs.head_tree }}
+          JOB_A_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -eu
+          uv --project tendcf/compiler run --locked tendcf release compile-fleet \
+            --site head \
+            --fleet head/fleet.yml \
+            --site-lock head/site.lock \
+            --output-dir job-a-out \
+            --site-repo "$SITE_REPO" \
+            --head-commit "$HEAD_COMMIT" \
+            --head-tree "$HEAD_TREE" \
+            --job-a-run-id "$JOB_A_RUN_ID"
+
+      - name: Upload unsigned Job A artifacts and digest manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: job-a-artifacts
+          path: job-a-out
+          if-no-files-found: error

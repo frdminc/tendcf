@@ -1,34 +1,35 @@
-# Reference two-job release pipeline workflow for site-private repositories
-# (`tendcf-private-<site>`).
+# Reference protected Job B' (PR gate/approval) and Job B (merge TUF signing)
+# workflow for site-private repositories (`tendcf-private-<site>/.github/workflows/tendcf-release.yml`).
 #
-# Implements `docs/architecture/change-process.md` §6 and
-# `docs/architecture/plugin-layout.md` §4:
-#   1. `job-b-prime-preflight` (plugin-free, zero secrets, protected base):
-#      Gate 1 trust-root anchor + Job A hold enforcement.
-#   2. `job-a-compile` (throwaway runner, zero secrets, ONLY job running plugins):
-#      `tendcf release compile-fleet` -> uploads `targets/*` + `job-a-manifest.json`.
-#   3. `job-b-prime-verify` (plugin-free, zero release signing keys):
-#      runs from previous release's tendcf pin without installing `tendcf`,
-#      validates Gates 3–5 via `tools/schema_lint.py --check-goal-file` and
-#      `tools/release_pipeline.py job-b-prime`, and emits `preview.json` +
-#      signed `job-b-prime-approval.json`.
-#   4. `job-b-sign-release` (push to `master` ONLY, protected GitHub Environment
-#      `tendcf-release-signer`, plugin-free, never installs `tendcf`):
-#      verifies `merged_tree == approved head_tree` and `job-b-prime-approval.json`
-#      against pre-merge protected base (`HEAD~1`), independently re-runs Gates 3–5,
-#      and signs TUF `targets.json`, `snapshot.json`, and `timestamp.json` via
-#      constant-time OpenSSL Ed25519 signing.
-#
-# Copy into `<site-private>/.github/workflows/tendcf-release.yml` and configure
-# branch protection on `master` (required review, dismiss stale approvals, no
-# force-push, no deletion, no admin bypass) plus the `tendcf-release-signer`
-# GitHub Environment scoped strictly to `master`.
+# Security architecture (`docs/architecture/change-process.md` §6,
+# `docs/architecture/plugin-layout.md` §4, PR #133 C1, H1-H9, M3):
+#   - Triggered ONLY by `workflow_run` (on completion of `tendcf Job A Compile`)
+#     and `push` to `master` — NEVER `pull_request`! GitHub Actions ALWAYS loads
+#     this workflow definition strictly from protected `master`, so a candidate PR
+#     can never alter its own checks, gate-tool selection, or attestor steps (C1).
+#   - `persist-credentials: false` on EVERY checkout (M3).
+#   - Gate-tools revision is derived ONLY from the authenticated prior TUF release
+#     in the durable release store (`tendcf-releases` branch), or an explicit
+#     Ed25519-signed `first-release-bootstrap.json` on release 1 (H2, H3).
+#   - Every `site.lock` pin is verified against real Git mirrors (`--pin-repo`)
+#     checking commit existence, tree hash, and protected-branch ancestry (H1).
+#   - Gate 3 `schema_lint.py --check-goal-file` runs in a ZERO-SECRET step inside
+#     a hash-locked venv (`--require-hashes -r tools/gate-tools-requirements.txt`,
+#     never installing `tendcf`); signing steps run strictly under pure-stdlib
+#     `python3 -I -S` with zero package resolution while holding keys (H9).
+#   - External ceremony markers are fetched outside the candidate commit (from
+#     a dedicated ceremony-markers branch/store keyed by `head_commit`, H6).
+#   - Job B separates `approved_head_commit` (PR head) from `merge_commit` (pushed
+#     master commit) while enforcing `merged_tree == approved head_tree` (H5),
+#     promotes artifacts by independently verified PR run IDs (H4), serializes
+#     release number allocation via `concurrency`, and publishes durably (H3, H4).
 
-name: tendcf Release Pipeline
+name: tendcf Protected Release Pipeline
 
 on:
-  pull_request:
-    branches: [master]
+  workflow_run:
+    workflows: ["tendcf Job A Compile"]
+    types: [completed]
   push:
     branches: [master]
 
@@ -36,63 +37,105 @@ permissions:
   contents: read
 
 jobs:
-  # Stage 1 (PR & push): plugin-free Gate 1 + Job A hold check from protected base.
-  job-b-prime-preflight:
+  # Stage 1 (PR via workflow_run from protected master): plugin-free Job B'
+  # verifies Git pins, authenticates prior release, runs hash-locked keyless Gate 3,
+  # then runs pure-stdlib python3 -I -S Job B' to emit preview + signed approval.
+  job-b-prime-verify:
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    environment: tendcf-job-b-prime-attestor
     permissions:
       contents: read
-    outputs:
-      head_commit: ${{ steps.meta.outputs.head_commit }}
-      head_tree: ${{ steps.meta.outputs.head_tree }}
-      gate_tools_rev: ${{ steps.meta.outputs.gate_tools_rev }}
-      site_repo: ${{ steps.meta.outputs.site_repo }}
+      actions: read
     steps:
-      - name: Checkout protected base (master)
+      - name: Checkout protected base (master, no persisted credentials)
         uses: actions/checkout@v4
         with:
           ref: master
-          fetch-depth: 2
           path: base
+          persist-credentials: false
 
-      - name: Checkout candidate head
+      - name: Checkout durable release store (tendcf-releases, no persisted credentials)
         uses: actions/checkout@v4
         with:
-          path: head
+          ref: tendcf-releases
+          path: release-store
+          persist-credentials: false
 
-      - name: Resolve metadata and gate-tools tendcf pin
+      - name: Resolve verified PR head, Job A run provenance, and authenticated gate-tools rev
         id: meta
         env:
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          GH_EVENT: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          PR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -eu
-          if [ "$GH_EVENT" = "push" ] && git -C base rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            git -C base checkout --detach HEAD~1
-          fi
-          head_commit=$(git -C head rev-parse HEAD)
-          head_tree=$(git -C head rev-parse 'HEAD^{tree}')
-          gate_tools_rev=$(python3 -I -S -c '
-          import json, re, sys
-          rev = json.load(open("base/site.lock"))["inputs"]["tendcf"]["rev"]
-          if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", rev):
-              sys.exit("invalid tendcf rev in base/site.lock")
-          print(rev)
+          # Validate PR_HEAD_SHA syntax before using it in any path or git call.
+          python3 -I -S -c '
+          import os, re, sys
+          sha = os.environ["PR_HEAD_SHA"]
+          if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", sha):
+              sys.exit(f"REFUSED: invalid PR_HEAD_SHA {sha!r}")
+          '
+          # Fetch candidate commit bytes strictly as data (no code execution from head!).
+          git clone --no-checkout --filter=blob:none "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" head-git
+          git -C head-git fetch --depth=1 origin "$PR_HEAD_SHA"
+          mkdir -p head
+          git -C head-git archive "$PR_HEAD_SHA" | tar -x -C head
+          head_tree=$(git -C head-git rev-parse "${PR_HEAD_SHA}^{tree}")
+          rm -rf head-git
+
+          # Download unsigned Job A artifacts strictly by verified workflow_run ID.
+          gh run download "$RUN_ID" --repo "$GH_REPO" --name job-a-artifacts --dir job-a-out
+
+          # Determine authenticated prior release version & gate-tools tendcf rev from release-store.
+          prev_ver=$(python3 -I -S -c '
+          import json, pathlib
+          p = pathlib.Path("release-store/current/targets.json")
+          print(json.loads(p.read_text())["signed"]["version"] if p.exists() else 0)
           ')
+          if [ "$prev_ver" -gt 0 ]; then
+            gate_tools_rev=$(python3 -I -S -c '
+            import json, re, sys
+            rev = json.loads(open("release-store/current/targets.json").read())["signed"]["custom"]["tendcf_rev"]
+            if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", rev):
+                sys.exit("invalid tendcf_rev in prior targets.json")
+            print(rev)
+            ')
+          else
+            gate_tools_rev=$(python3 -I -S -c '
+            import json, re, sys
+            rev = json.loads(open("release-store/bootstrap/first-release-bootstrap.json").read())["resolved_tendcf_rev"]
+            if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", rev):
+                sys.exit("invalid resolved_tendcf_rev in first-release-bootstrap.json")
+            print(rev)
+            ')
+          fi
           {
-            echo "head_commit=$head_commit"
+            echo "head_commit=$PR_HEAD_SHA"
             echo "head_tree=$head_tree"
+            echo "prev_ver=$prev_ver"
             echo "gate_tools_rev=$gate_tools_rev"
+            echo "job_a_run_id=gha-${RUN_ID}-${RUN_ATTEMPT}"
             echo "site_repo=https://github.com/$GH_REPO"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Checkout gate tools from previous release tendcf pin (plugin-free)
+      - name: Checkout authenticated gate tools (plugin-free, no persisted credentials)
         uses: actions/checkout@v4
         with:
           repository: frdminc/tendcf
           ref: ${{ steps.meta.outputs.gate_tools_rev }}
           path: gate-tools
+          persist-credentials: false
 
-      - name: Run plugin-free preflight (Gate 1 + Job A hold check)
+      - name: Fetch verified Git mirror for tendcf pin ancestry check (Gate 1 H1)
+        run: |
+          set -eu
+          git clone --bare --filter=blob:none https://github.com/frdminc/tendcf.git pin-repos/tendcf.git
+
+      - name: Run plugin-free preflight (Gate 1 pin ancestry + Job A hold verification)
         env:
           SITE_REPO: ${{ steps.meta.outputs.site_repo }}
           HEAD_COMMIT: ${{ steps.meta.outputs.head_commit }}
@@ -107,121 +150,38 @@ jobs:
             --head-site-lock head/site.lock \
             --base-plugins-toml base/plugins.toml \
             --head-plugins-toml head/plugins.toml \
+            --base-site-root base \
+            --head-site-root head \
+            --pin-repo tendcf=pin-repos/tendcf.git \
             --json
-          if [ -f head/ceremony-marker.json ]; then
-            set -- "$@" --ceremony-marker head/ceremony-marker.json
+          # External ceremony marker (NEVER committed inside head_commit whose hash it signs, H6).
+          if [ -f "release-store/ceremony-markers/${HEAD_COMMIT}.json" ]; then
+            set -- "$@" --ceremony-marker "release-store/ceremony-markers/${HEAD_COMMIT}.json"
           fi
           "$@"
 
-  # Stage 2 (PR only): throwaway Job A compiles fleet with ZERO secrets.
-  job-a-compile:
-    needs: [job-b-prime-preflight]
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout candidate head
-        uses: actions/checkout@v4
-        with:
-          path: head
-
-      - name: Resolve pinned tendcf commit from candidate site.lock
-        id: pin
-        run: |
-          set -eu
-          rev=$(python3 -I -S -c '
-          import json, re, sys
-          rev = json.load(open("head/site.lock"))["inputs"]["tendcf"]["rev"]
-          if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", rev):
-              sys.exit("invalid tendcf rev in head/site.lock")
-          print(rev)
-          ')
-          echo "tendcf_rev=$rev" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout pinned tendcf compiler
-        uses: actions/checkout@v4
-        with:
-          repository: frdminc/tendcf
-          ref: ${{ steps.pin.outputs.tendcf_rev }}
-          path: tendcf
-
       - uses: astral-sh/setup-uv@v5
 
-      - name: Compile fleet in strict release mode (Job A)
-        env:
-          SITE_REPO: ${{ needs.job-b-prime-preflight.outputs.site_repo }}
-          HEAD_COMMIT: ${{ needs.job-b-prime-preflight.outputs.head_commit }}
-          HEAD_TREE: ${{ needs.job-b-prime-preflight.outputs.head_tree }}
-          JOB_A_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Build hash-locked gate-tools venv and run keyless Gate 3 schema_lint (H9)
         run: |
           set -eu
-          uv --project tendcf/compiler run --locked tendcf release compile-fleet \
-            --site head \
-            --fleet head/fleet.yml \
-            --site-lock head/site.lock \
-            --output-dir job-a-out \
-            --site-repo "$SITE_REPO" \
-            --head-commit "$HEAD_COMMIT" \
-            --head-tree "$HEAD_TREE" \
-            --job-a-run-id "$JOB_A_RUN_ID"
-
-      - name: Upload unsigned Job A artifacts and digest manifest
-        uses: actions/upload-artifact@v4
-        with:
-          name: job-a-artifacts-${{ needs.job-b-prime-preflight.outputs.head_tree }}
-          path: job-a-out
-          if-no-files-found: error
-
-  # Stage 3 (PR only): plugin-free Job B' runs Gates 3-5 and signs approval binding.
-  job-b-prime-verify:
-    needs: [job-b-prime-preflight, job-a-compile]
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    environment: tendcf-job-b-prime-attestor
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout protected base (master)
-        uses: actions/checkout@v4
-        with:
-          ref: master
-          path: base
-
-      - name: Checkout candidate head
-        uses: actions/checkout@v4
-        with:
-          path: head
-
-      - name: Checkout gate tools from previous release tendcf pin (NEVER installs tendcf)
-        uses: actions/checkout@v4
-        with:
-          repository: frdminc/tendcf
-          ref: ${{ needs.job-b-prime-preflight.outputs.gate_tools_rev }}
-          path: gate-tools
-
-      - uses: astral-sh/setup-uv@v5
-
-      - name: Download Job A artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: job-a-artifacts-${{ needs.job-b-prime-preflight.outputs.head_tree }}
-          path: job-a-out
-
-      - name: Run Gate 3 schema_lint on every compiled goal file (plugin-free)
-        run: |
-          set -eu
+          uv venv --no-project gate-venv
+          uv pip install --python gate-venv/bin/python --require-hashes --no-deps \
+            -r gate-tools/tools/gate-tools-requirements.txt
           for gf in job-a-out/targets/*.goal.json; do
-            gate-tools/tools/schema_lint.py --check-goal-file "$gf"
+            [ -f "$gf" ] || { echo "REFUSED: no compiled goal files found" >&2; exit 1; }
+            gate-venv/bin/python -I gate-tools/tools/schema_lint.py --check-goal-file "$gf"
           done
 
-      - name: Run plugin-free Job B' Gates 3-5 and emit signed approval record
+      - name: Run pure-stdlib Job B' Gates 3-5 and sign approval record (zero package resolution)
         env:
           ATTESTATION_KEY_PEM: ${{ secrets.TENDCF_ATTESTATION_KEY_PEM }}
-          SITE_REPO: ${{ needs.job-b-prime-preflight.outputs.site_repo }}
-          HEAD_COMMIT: ${{ needs.job-b-prime-preflight.outputs.head_commit }}
-          HEAD_TREE: ${{ needs.job-b-prime-preflight.outputs.head_tree }}
-          GATE_TOOLS_REV: ${{ needs.job-b-prime-preflight.outputs.gate_tools_rev }}
+          SITE_REPO: ${{ steps.meta.outputs.site_repo }}
+          HEAD_COMMIT: ${{ steps.meta.outputs.head_commit }}
+          HEAD_TREE: ${{ steps.meta.outputs.head_tree }}
+          PREV_VER: ${{ steps.meta.outputs.prev_ver }}
+          GATE_TOOLS_REV: ${{ steps.meta.outputs.gate_tools_rev }}
+          JOB_A_RUN_ID: ${{ steps.meta.outputs.job_a_run_id }}
           JOB_BP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -eu
@@ -229,72 +189,205 @@ jobs:
           trap 'rm -f "$key_file"' EXIT
           chmod 0600 "$key_file"
           printf '%s\n' "$ATTESTATION_KEY_PEM" > "$key_file"
-          python3 -I -S gate-tools/tools/release_pipeline.py job-b-prime \
+          set -- python3 -I -S gate-tools/tools/release_pipeline.py job-b-prime \
             --site-repo "$SITE_REPO" \
             --head-commit "$HEAD_COMMIT" \
             --head-tree "$HEAD_TREE" \
             --job-b-prime-run-id "$JOB_BP_RUN_ID" \
+            --expected-job-a-run-id "$JOB_A_RUN_ID" \
             --gate-tools-tendcf-rev "$GATE_TOOLS_REV" \
             --base-trust-root base/site-trust-root.json \
+            --tuf-root base/tuf-root.json \
             --site-lock head/site.lock \
+            --previous-site-lock base/site.lock \
             --manifest job-a-out/job-a-manifest.json \
             --artifacts-dir job-a-out \
             --output-dir job-b-prime-out \
             --attestation-key-pem "$key_file" \
+            --previous-release-version "$PREV_VER" \
             --plugins-toml head/plugins.toml \
             --previous-plugins-toml base/plugins.toml \
+            --site-root head \
+            --previous-site-root base \
+            --pin-repo tendcf=pin-repos/tendcf.git \
+            --host-ceilings release-store/host-ceilings.json \
+            --require-host-ceilings \
             --json
+          if [ "$PREV_VER" -gt 0 ]; then
+            set -- "$@" --previous-release-dir release-store/current
+          else
+            set -- "$@" --first-release-bootstrap release-store/bootstrap/first-release-bootstrap.json
+          fi
+          if [ -f "release-store/ceremony-markers/${HEAD_COMMIT}.json" ]; then
+            set -- "$@" --ceremony-marker "release-store/ceremony-markers/${HEAD_COMMIT}.json"
+          fi
+          "$@"
 
       - name: Upload Job B' preview and signed approval record
         uses: actions/upload-artifact@v4
         with:
-          name: job-b-prime-approval-${{ needs.job-b-prime-preflight.outputs.head_tree }}
+          name: job-b-prime-approval-${{ steps.meta.outputs.head_tree }}
           path: job-b-prime-out
           if-no-files-found: error
 
-  # Stage 4 (push to master ONLY): protected plugin-free Job B verifies approval and signs TUF release.
+  # Stage 2 (push to master ONLY): serialized protected plugin-free Job B verifies
+  # PR approval + merged tree, re-runs keyless hash-locked Gate 3, signs TUF release
+  # under pure-stdlib python3 -I -S, and publishes durably to tendcf-releases.
   job-b-sign-release:
-    needs: [job-b-prime-preflight]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     environment: tendcf-release-signer
+    concurrency:
+      group: tendcf-release-publish
+      cancel-in-progress: false
     permissions:
-      contents: read
+      contents: write
+      actions: read
+      pull-requests: read
     steps:
-      - name: Checkout merged master (with parent for pre-merge protected base)
+      - name: Checkout merged master (with parent for pre-merge base, no persisted credentials)
         uses: actions/checkout@v4
         with:
           fetch-depth: 2
           path: merged
+          persist-credentials: false
 
-      - name: Materialize pre-merge protected base (HEAD~1)
+      - name: Checkout durable release store (tendcf-releases, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: tendcf-releases
+          path: release-store
+          persist-credentials: false
+
+      - name: Resolve pre-merge base, verified PR run provenance, and promoted artifacts (H2-H5)
+        id: promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MERGE_COMMIT: ${{ github.sha }}
         run: |
           set -eu
           mkdir -p base
-          if git -C merged rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            git -C merged archive HEAD~1 | tar -x -C base
-          else
-            cp -a merged/. base/
-          fi
+          git -C merged archive HEAD~1 | tar -x -C base
+          merged_tree=$(git -C merged rev-parse 'HEAD^{tree}')
 
-      - name: Checkout gate tools from previous release tendcf pin (NEVER installs tendcf)
+          # Resolve the merged PR's approved head commit from GitHub API (H5).
+          pr_head_sha=$(gh api "repos/${GH_REPO}/commits/${MERGE_COMMIT}/pulls" \
+            --jq "[.[] | select(.merged_at != null and .merge_commit_sha == \"${MERGE_COMMIT}\")][0].head.sha")
+          if [ -z "$pr_head_sha" ] || [ "$pr_head_sha" = "null" ]; then
+            echo "REFUSED: no merged pull request found for ${MERGE_COMMIT}" >&2
+            exit 1
+          fi
+          PR_HEAD_SHA="$pr_head_sha" python3 -I -S -c '
+          import os, re, sys
+          sha = os.environ["PR_HEAD_SHA"]
+          if not re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", sha):
+              sys.exit(f"REFUSED: invalid pr_head_sha {sha!r}")
+          '
+
+          # Locate the verified passing Job A and Job B' workflow runs for pr_head_sha (H4).
+          job_a_info=$(gh api "repos/${GH_REPO}/actions/runs?head_sha=${pr_head_sha}&event=pull_request&status=success" \
+            --jq '.workflow_runs[] | select(.name=="tendcf Job A Compile") | "\(.id) \(.run_attempt)"' | head -n1)
+          job_bp_info=$(gh api "repos/${GH_REPO}/actions/runs?head_sha=${pr_head_sha}&event=workflow_run&status=success" \
+            --jq '.workflow_runs[] | select(.name=="tendcf Protected Release Pipeline") | "\(.id) \(.run_attempt)"' | head -n1)
+          if [ -z "$job_a_info" ] || [ -z "$job_bp_info" ]; then
+            echo "REFUSED: missing passing Job A or Job B' workflow run for ${pr_head_sha}" >&2
+            exit 1
+          fi
+          read -r job_a_id job_a_att <<< "$job_a_info"
+          read -r job_bp_id job_bp_att <<< "$job_bp_info"
+
+          gh run download "$job_a_id" --repo "$GH_REPO" --name job-a-artifacts --dir promoted-in
+          gh run download "$job_bp_id" --repo "$GH_REPO" --name "job-b-prime-approval-${merged_tree}" --dir approval-in
+
+          prev_ver=$(python3 -I -S -c '
+          import json, pathlib
+          p = pathlib.Path("release-store/current/targets.json")
+          print(json.loads(p.read_text())["signed"]["version"] if p.exists() else 0)
+          ')
+          if [ "$prev_ver" -gt 0 ]; then
+            gate_tools_rev=$(python3 -I -S -c '
+            import json
+            print(json.loads(open("release-store/current/targets.json").read())["signed"]["custom"]["tendcf_rev"])
+            ')
+          else
+            gate_tools_rev=$(python3 -I -S -c '
+            import json
+            print(json.loads(open("release-store/bootstrap/first-release-bootstrap.json").read())["resolved_tendcf_rev"])
+            ')
+          fi
+          {
+            echo "approved_head_commit=$pr_head_sha"
+            echo "merge_commit=$MERGE_COMMIT"
+            echo "merged_tree=$merged_tree"
+            echo "prev_ver=$prev_ver"
+            echo "gate_tools_rev=$gate_tools_rev"
+            echo "expected_job_a_run_id=gha-${job_a_id}-${job_a_att}"
+            echo "site_repo=https://github.com/$GH_REPO"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout authenticated gate tools (plugin-free, no persisted credentials)
         uses: actions/checkout@v4
         with:
           repository: frdminc/tendcf
-          ref: ${{ needs.job-b-prime-preflight.outputs.gate_tools_rev }}
+          ref: ${{ steps.promote.outputs.gate_tools_rev }}
           path: gate-tools
+          persist-credentials: false
+
+      - name: Fetch verified Git mirror for tendcf pin verification (H1)
+        run: |
+          set -eu
+          git clone --bare --filter=blob:none https://github.com/frdminc/tendcf.git pin-repos/tendcf.git
+
+      - name: Re-verify plugin-free preflight on merged tree vs pre-merge base (Gate 1 + H6)
+        env:
+          SITE_REPO: ${{ steps.promote.outputs.site_repo }}
+          APPROVED_HEAD_COMMIT: ${{ steps.promote.outputs.approved_head_commit }}
+        run: |
+          set -eu
+          set -- python3 -I -S gate-tools/tools/release_pipeline.py preflight \
+            --site-repo "$SITE_REPO" \
+            --head-commit "$APPROVED_HEAD_COMMIT" \
+            --base-trust-root base/site-trust-root.json \
+            --head-trust-root merged/site-trust-root.json \
+            --base-site-lock base/site.lock \
+            --head-site-lock merged/site.lock \
+            --base-plugins-toml base/plugins.toml \
+            --head-plugins-toml merged/plugins.toml \
+            --base-site-root base \
+            --head-site-root merged \
+            --pin-repo tendcf=pin-repos/tendcf.git \
+            --json
+          if [ -f "release-store/ceremony-markers/${APPROVED_HEAD_COMMIT}.json" ]; then
+            set -- "$@" --ceremony-marker "release-store/ceremony-markers/${APPROVED_HEAD_COMMIT}.json"
+          fi
+          "$@"
 
       - uses: astral-sh/setup-uv@v5
 
-      - name: Verify approved PR artifacts, re-run Gates 3-5, and sign TUF targets/snapshot/timestamp
+      - name: Build hash-locked gate-tools venv and run keyless Gate 3 schema_lint (H9)
+        run: |
+          set -eu
+          uv venv --no-project gate-venv
+          uv pip install --python gate-venv/bin/python --require-hashes --no-deps \
+            -r gate-tools/tools/gate-tools-requirements.txt
+          for gf in promoted-in/targets/*.goal.json; do
+            [ -f "$gf" ] || { echo "REFUSED: no promoted goal files found" >&2; exit 1; }
+            gate-venv/bin/python -I gate-tools/tools/schema_lint.py --check-goal-file "$gf"
+          done
+
+      - name: Verify approval, re-run Gates 3-5, and sign TUF release (pure-stdlib python3 -I -S, H9)
         env:
           TARGETS_KEY_PEM: ${{ secrets.TENDCF_TUF_TARGETS_KEY_PEM }}
           SNAPSHOT_KEY_PEM: ${{ secrets.TENDCF_TUF_SNAPSHOT_KEY_PEM }}
           TIMESTAMP_KEY_PEM: ${{ secrets.TENDCF_TUF_TIMESTAMP_KEY_PEM }}
-          SITE_REPO: ${{ needs.job-b-prime-preflight.outputs.site_repo }}
-          HEAD_COMMIT: ${{ needs.job-b-prime-preflight.outputs.head_commit }}
-          MERGED_TREE: ${{ needs.job-b-prime-preflight.outputs.head_tree }}
-          GATE_TOOLS_REV: ${{ needs.job-b-prime-preflight.outputs.gate_tools_rev }}
+          SITE_REPO: ${{ steps.promote.outputs.site_repo }}
+          APPROVED_HEAD_COMMIT: ${{ steps.promote.outputs.approved_head_commit }}
+          MERGE_COMMIT: ${{ steps.promote.outputs.merge_commit }}
+          MERGED_TREE: ${{ steps.promote.outputs.merged_tree }}
+          PREV_VER: ${{ steps.promote.outputs.prev_ver }}
+          GATE_TOOLS_REV: ${{ steps.promote.outputs.gate_tools_rev }}
+          EXPECTED_JOB_A_RUN_ID: ${{ steps.promote.outputs.expected_job_a_run_id }}
         run: |
           set -eu
           t_key=$(mktemp /dev/shm/tendcf-tuf-t-XXXXXX.pem)
@@ -305,32 +398,64 @@ jobs:
           printf '%s\n' "$TARGETS_KEY_PEM" > "$t_key"
           printf '%s\n' "$SNAPSHOT_KEY_PEM" > "$s_key"
           printf '%s\n' "$TIMESTAMP_KEY_PEM" > "$ts_key"
-          # Fetch promoted Job A artifacts + Job B' approval matching merged tree into promoted-in/
-          # (site-specific release-store download hook populates promoted-in/ and previous-release/).
-          for gf in promoted-in/targets/*.goal.json; do
-            gate-tools/tools/schema_lint.py --check-goal-file "$gf"
-          done
-          python3 -I -S gate-tools/tools/release_pipeline.py job-b \
+          set -- python3 -I -S gate-tools/tools/release_pipeline.py job-b \
             --site-repo "$SITE_REPO" \
-            --head-commit "$HEAD_COMMIT" \
+            --approved-head-commit "$APPROVED_HEAD_COMMIT" \
+            --merge-commit "$MERGE_COMMIT" \
             --merged-tree "$MERGED_TREE" \
+            --expected-job-a-run-id "$EXPECTED_JOB_A_RUN_ID" \
             --gate-tools-tendcf-rev "$GATE_TOOLS_REV" \
             --base-trust-root base/site-trust-root.json \
             --tuf-root base/tuf-root.json \
             --site-lock merged/site.lock \
+            --previous-site-lock base/site.lock \
             --manifest promoted-in/job-a-manifest.json \
             --artifacts-dir promoted-in \
-            --approval promoted-in/job-b-prime-approval.json \
+            --approval approval-in/job-b-prime-approval.json \
             --output-release-dir signed-release \
             --targets-key-pem "$t_key" \
             --snapshot-key-pem "$s_key" \
             --timestamp-key-pem "$ts_key" \
             --signer-backend ci-env-secret \
             --signer-path job-b-ci \
+            --previous-release-version "$PREV_VER" \
             --plugins-toml merged/plugins.toml \
             --previous-plugins-toml base/plugins.toml \
+            --site-root merged \
+            --previous-site-root base \
+            --pin-repo tendcf=pin-repos/tendcf.git \
+            --host-ceilings release-store/host-ceilings.json \
+            --require-host-ceilings \
+            --write-hwm release-store/hwm.json \
             --json
+          if [ "$PREV_VER" -gt 0 ]; then
+            set -- "$@" --previous-release-dir release-store/current --previous-hwm release-store/hwm.json
+          else
+            set -- "$@" --first-release-bootstrap release-store/bootstrap/first-release-bootstrap.json
+          fi
+          if [ -f "release-store/ceremony-markers/${APPROVED_HEAD_COMMIT}.json" ]; then
+            set -- "$@" --ceremony-marker "release-store/ceremony-markers/${APPROVED_HEAD_COMMIT}.json"
+          fi
+          "$@"
+
+      - name: Verify signed release and publish durably to tendcf-releases (H3, H4)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
           python3 -I -S gate-tools/tools/tuf_release.py verify \
             --root base/tuf-root.json \
             --release-dir signed-release \
+            --hwm release-store/hwm.json \
             --json
+          new_ver=$(python3 -I -S -c 'import json; print(json.load(open("signed-release/targets.json"))["signed"]["version"])')
+          rm -rf release-store/current
+          cp -a signed-release release-store/current
+          mkdir -p "release-store/releases/v${new_ver}"
+          cp -a signed-release/. "release-store/releases/v${new_ver}/"
+          git -C release-store config user.name "tendcf-release-bot"
+          git -C release-store config user.email "tendcf-release-bot@users.noreply.github.com"
+          git -C release-store add current "releases/v${new_ver}" hwm.json
+          git -C release-store commit -m "release: publish signed TUF release v${new_ver}"
+          git -C release-store push "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" HEAD:refs/heads/tendcf-releases

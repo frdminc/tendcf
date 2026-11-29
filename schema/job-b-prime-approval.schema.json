@@ -123,6 +123,10 @@
       "required": ["in_tree", "out_of_tree"],
       "additionalProperties": false,
       "properties": {
+        "canonical_digest": {
+          "description": "Full SHA-256 digest matching SitePluginsConfig.plugin_set_digest(site_root=...) across [external_import], [trust]+keyring files, [[plugins]], and [[plugin_floors]].",
+          "$ref": "job-a-manifest.schema.json#/$defs/sha256_prefixed"
+        },
         "in_tree": {
           "type": "array",
           "uniqueItems": true,

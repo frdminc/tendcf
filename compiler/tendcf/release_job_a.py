@@ -53,8 +53,60 @@ class FleetHostEntry:
     platform: str
     supervisor: str
     host_key: str
-    device_trust_path: Path
+    device_trust_relpath: str
     target_slug: str
+
+
+def _validate_confined_relpath(raw_path: Any, *, label: str) -> str:
+    if not isinstance(raw_path, str) or not raw_path or raw_path.startswith("/") or "\\" in raw_path or "\x00" in raw_path:
+        raise ReleaseJobAError(f"REFUSED: {label} must be a relative POSIX path confined inside site_dir (got {raw_path!r})")
+    parts = raw_path.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ReleaseJobAError(f"REFUSED: {label} contains forbidden path traversal segment ({raw_path!r})")
+    return "/".join(parts)
+
+
+def _read_regular_file_pinned(root_dir: Path, relpath: str, *, max_bytes: int, label: str) -> bytes:
+    """Read a regular non-symlink file strictly under `root_dir` via step-by-step pinned `O_NOFOLLOW` dir-fds (`M2`)."""
+    clean_rel = _validate_confined_relpath(relpath, label=label)
+    parts = clean_rel.split("/")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        cur_fd = os.open(os.fspath(root_dir), dir_flags)
+    except OSError as exc:
+        raise ReleaseJobAError(f"REFUSED: cannot safely open root directory {root_dir} for {label}: {exc}") from exc
+    try:
+        for part in parts[:-1]:
+            nxt = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt
+        file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+        try:
+            st = os.fstat(file_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ReleaseJobAError(f"REFUSED: {label} ({clean_rel}) must be a regular file")
+            if st.st_size > max_bytes:
+                raise ReleaseJobAError(f"REFUSED: {label} ({clean_rel}) exceeds maximum {max_bytes} bytes")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                buf = os.read(file_fd, 65536)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > max_bytes:
+                    raise ReleaseJobAError(f"REFUSED: {label} ({clean_rel}) exceeded {max_bytes} bytes while reading")
+                chunks.append(buf)
+            return b"".join(chunks)
+        finally:
+            os.close(file_fd)
+    except ReleaseJobAError:
+        raise
+    except OSError as exc:
+        raise ReleaseJobAError(f"REFUSED: cannot safely read {label} ({clean_rel}) under {root_dir}: {exc}") from exc
+    finally:
+        os.close(cur_fd)
 
 
 def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o644) -> None:
@@ -87,48 +139,78 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o644) -> None:
 
 
 def build_deterministic_policy_tar(policy_dir: Path, out_path: Path) -> tuple[int, str]:
-    """Package `policy_dir` into a deterministic ustar tarball (`targets/policy-tree.tar`).
+    """Package `policy_dir` into a deterministic ustar tarball (`targets/policy-tree.tar`) via pinned dir-fds (`M2`).
 
+    Walks the entire tree using pinned `O_DIRECTORY | O_NOFOLLOW` file descriptors so a
+    concurrently replaced ancestor directory can never redirect what bytes get packaged.
     Refuses any symlink, FIFO, socket, or device node inside `policy_dir`. All tar headers
     use fixed `mtime=0`, `uid=0`, `gid=0`, empty `uname`/`gname`, normalized modes, and
     lexicographically sorted POSIX paths so two builds of the same tree produce identical bytes.
     """
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        st_root = os.lstat(os.fspath(policy_dir))
+        root_fd = os.open(os.fspath(policy_dir), dir_flags)
     except OSError as exc:
-        raise ReleaseJobAError(f"REFUSED: cannot stat policy directory {policy_dir}: {exc}") from exc
-    if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
-        raise ReleaseJobAError(f"REFUSED: policy directory {policy_dir} must be a non-symlink directory")
+        raise ReleaseJobAError(f"REFUSED: cannot safely open policy directory {policy_dir}: {exc}") from exc
 
-    entries: list[tuple[str, bool, Path, int]] = []  # (posix_rel, is_dir, abs_path, mode)
+    # Collect (posix_rel, is_dir, mode, bytes_or_none) strictly through pinned dir-fds.
+    entries: list[tuple[str, bool, int, bytes | None]] = []
 
-    def _walk(cur_dir: Path, rel_prefix: str) -> None:
-        names = sorted(os.listdir(os.fspath(cur_dir)))
+    def _walk_fd(dir_fd: int, rel_prefix: str) -> None:
+        names = sorted(os.listdir(dir_fd))
         for name in names:
             if name in (".", "..") or "\x00" in name or "/" in name:
                 raise ReleaseJobAError(f"REFUSED: unsafe filename {name!r} under policy/")
-            child = cur_dir / name
             rel = f"{rel_prefix}/{name}" if rel_prefix else name
-            st = os.lstat(os.fspath(child))
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
             if stat.S_ISLNK(st.st_mode):
                 raise ReleaseJobAError(f"REFUSED: symlink forbidden inside policy/: {rel}")
             if stat.S_ISDIR(st.st_mode):
-                entries.append((rel, True, child, 0o755))
-                _walk(child, rel)
+                entries.append((rel, True, 0o755, None))
+                try:
+                    sub_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    raise ReleaseJobAError(f"REFUSED: cannot safely open policy subdir {rel}: {exc}") from exc
+                try:
+                    _walk_fd(sub_fd, rel)
+                finally:
+                    os.close(sub_fd)
             elif stat.S_ISREG(st.st_mode):
-                mode = 0o755 if (st.st_mode & 0o111) else 0o644
-                entries.append((rel, False, child, mode))
+                try:
+                    file_fd = os.open(name, file_flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    raise ReleaseJobAError(f"REFUSED: cannot safely open policy file {rel}: {exc}") from exc
+                try:
+                    fst = os.fstat(file_fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        raise ReleaseJobAError(f"REFUSED: {rel} changed to non-regular file during tar")
+                    mode = 0o755 if (fst.st_mode & 0o111) else 0o644
+                    chunks: list[bytes] = []
+                    while True:
+                        chunk = os.read(file_fd, 65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+                finally:
+                    os.close(file_fd)
+                entries.append((rel, False, mode, data))
             else:
                 raise ReleaseJobAError(f"REFUSED: non-regular entry forbidden inside policy/: {rel}")
 
-    _walk(policy_dir, "")
+    try:
+        _walk_fd(root_fd, "")
+    finally:
+        os.close(root_fd)
+
     if not any(not is_dir for _, is_dir, _, _ in entries):
         raise ReleaseJobAError(f"REFUSED: policy directory {policy_dir} contains no regular files")
 
     entries.sort(key=lambda item: item[0])
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
-        for rel, is_dir, abs_path, mode in entries:
+        for rel, is_dir, mode, data in entries:
             arcname = f"policy/{rel}"
             info = tarfile.TarInfo(name=arcname)
             info.uid = 0
@@ -142,21 +224,7 @@ def build_deterministic_policy_tar(policy_dir: Path, out_path: Path) -> tuple[in
                 info.size = 0
                 tf.addfile(info)
             else:
-                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-                fd = os.open(os.fspath(abs_path), flags)
-                try:
-                    st = os.fstat(fd)
-                    if not stat.S_ISREG(st.st_mode):
-                        raise ReleaseJobAError(f"REFUSED: {rel} changed to non-regular file during tar")
-                    chunks: list[bytes] = []
-                    while True:
-                        chunk = os.read(fd, 65536)
-                        if not chunk:
-                            break
-                        chunks.append(chunk)
-                    data = b"".join(chunks)
-                finally:
-                    os.close(fd)
+                assert data is not None
                 info.type = tarfile.REGTYPE
                 info.size = len(data)
                 tf.addfile(info, io.BytesIO(data))
@@ -201,11 +269,7 @@ def load_fleet_manifest(path: Path) -> tuple[FleetHostEntry, ...]:
             raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}].supervisor {supervisor!r} unsupported")
         if not isinstance(host_key, str) or not ED25519_KEY_RE.match(host_key):
             raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}].host_key must match ed25519:<64hex>")
-        if not isinstance(trust_raw, str) or not trust_raw:
-            raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}].device_trust missing")
-        trust_path = Path(trust_raw)
-        if not trust_path.is_absolute():
-            trust_path = (base_dir / trust_path).resolve()
+        trust_rel = _validate_confined_relpath(trust_raw, label=f"fleet.hosts[{idx}].device_trust")
         slug = slug_raw if isinstance(slug_raw, str) and slug_raw else host
         if not TARGET_SLUG_RE.match(slug):
             raise ReleaseJobAError(f"REFUSED: fleet.hosts[{idx}] invalid target_slug {slug!r}")
@@ -222,7 +286,7 @@ def load_fleet_manifest(path: Path) -> tuple[FleetHostEntry, ...]:
                 platform=platform,
                 supervisor=supervisor,
                 host_key=host_key,
-                device_trust_path=trust_path,
+                device_trust_relpath=trust_rel,
                 target_slug=slug,
             )
         )
@@ -299,10 +363,18 @@ def compile_fleet_job_a(
     artifacts: dict[str, dict[str, Any]] = {}
     for entry in fleet:
         try:
-            trust_doc = json.loads(entry.device_trust_path.read_text(encoding="utf-8"))
+            trust_bytes = _read_regular_file_pinned(
+                site_dir,
+                entry.device_trust_relpath,
+                max_bytes=1024 * 1024,
+                label=f"device_trust for host {entry.host!r}",
+            )
+            trust_doc = json.loads(trust_bytes.decode("utf-8"))
+        except ReleaseJobAError:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise ReleaseJobAError(
-                f"REFUSED: cannot load device_trust for host {entry.host!r} ({entry.device_trust_path}): {exc}"
+                f"REFUSED: cannot load device_trust for host {entry.host!r} ({entry.device_trust_relpath}): {exc}"
             ) from exc
         host_spec = HostSpec(
             name=entry.host,

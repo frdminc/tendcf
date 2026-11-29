@@ -23,8 +23,10 @@ Implements `docs/paper/tendcf-architecture-guide.md` §9.11 and
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime
+import fcntl
 import hashlib
 import hmac
 import importlib.util
@@ -37,7 +39,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 
 
 def _load_sibling_tool(module_name: str, filename: str) -> Any:
@@ -539,6 +541,7 @@ class VerifiedRoot:
     roles: Mapping[str, TufRoleSpec]
     sha256: str
     raw_bytes: bytes
+    chain_digests: Mapping[int, str] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -620,6 +623,49 @@ class HighWaterMarkState:
         )
 
 
+@contextlib.contextmanager
+def _lock_hwm_path(path: Path) -> Iterator[None]:
+    """Interprocess exclusive `flock` guarding durable high-water-mark read/check/replace (`H11`)."""
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    lock_path = parent / f".{path.name}.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(os.fspath(lock_path), flags, 0o600)
+    except OSError as exc:
+        raise TufReleaseError(f"REFUSED: cannot open high-water-mark lock {lock_path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise TufReleaseError(f"REFUSED: high-water-mark lock {lock_path} must be a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _check_hwm_transition(existing: HighWaterMarkState | None, new_state: HighWaterMarkState) -> None:
+    if existing is None:
+        return
+    for role_name, old_v, old_sha, new_v, new_sha in (
+        ("root", existing.root_version, existing.root_sha256, new_state.root_version, new_state.root_sha256),
+        ("timestamp", existing.timestamp_version, existing.timestamp_sha256, new_state.timestamp_version, new_state.timestamp_sha256),
+        ("snapshot", existing.snapshot_version, existing.snapshot_sha256, new_state.snapshot_version, new_state.snapshot_sha256),
+        ("targets", existing.targets_version, existing.targets_sha256, new_state.targets_version, new_state.targets_sha256),
+    ):
+        if new_v < old_v:
+            raise TufReleaseError(
+                f"REFUSED: cannot regress durable high-water-mark {role_name} version (v{new_v} < v{old_v})"
+            )
+        if new_v == old_v and not hmac.compare_digest(new_sha, old_sha):
+            raise TufReleaseError(
+                f"REFUSED: durable high-water-mark same-version {role_name} v{new_v} digest mismatch (equivocation)"
+            )
+
+
 def load_high_water_mark(path: Path) -> HighWaterMarkState | None:
     if not path.exists():
         return None
@@ -627,17 +673,57 @@ def load_high_water_mark(path: Path) -> HighWaterMarkState | None:
     return HighWaterMarkState.from_bytes(raw)
 
 
-def save_high_water_mark(path: Path, state: HighWaterMarkState) -> None:
-    existing = load_high_water_mark(path)
-    if existing is not None:
-        if (
-            state.root_version < existing.root_version
-            or state.timestamp_version < existing.timestamp_version
-            or state.snapshot_version < existing.snapshot_version
-            or state.targets_version < existing.targets_version
-        ):
-            raise TufReleaseError("REFUSED: cannot regress durable high-water-mark versions")
-    atomic_write_bytes(path, jcs_bytes(state.to_dict()), mode=0o600)
+def save_high_water_mark(
+    path: Path,
+    state: HighWaterMarkState,
+    *,
+    expected_previous: HighWaterMarkState | None = None,
+    require_expected_match: bool = False,
+) -> None:
+    """Atomically advance durable HWM under interprocess `flock` with CAS & same-version digest checks (`H11`)."""
+    with _lock_hwm_path(path):
+        existing = load_high_water_mark(path)
+        if (expected_previous is not None or require_expected_match) and existing != expected_previous:
+            raise TufReleaseError(
+                "REFUSED: durable high-water-mark changed concurrently since verification (CAS mismatch)"
+            )
+        _check_hwm_transition(existing, state)
+        atomic_write_bytes(path, jcs_bytes(state.to_dict()), mode=0o600)
+
+
+def verify_and_advance_high_water_mark(
+    hwm_path: Path,
+    *,
+    trusted_root_bytes: bytes,
+    timestamp_bytes: bytes,
+    snapshot_bytes: bytes,
+    targets_bytes: bytes,
+    release_dir: Path | None = None,
+    target_paths: Sequence[str] | None = None,
+    root_updates: Sequence[bytes] = (),
+    require_advance: bool = False,
+    revoked_versions: Sequence[int] = (),
+    now: datetime.datetime | None = None,
+) -> VerifiedRelease:
+    """Verify a TUF release and atomically advance `hwm_path` under a single exclusive `flock` (`H11`)."""
+    with _lock_hwm_path(hwm_path):
+        current_hwm = load_high_water_mark(hwm_path)
+        verified = verify_tuf_release(
+            trusted_root_bytes=trusted_root_bytes,
+            timestamp_bytes=timestamp_bytes,
+            snapshot_bytes=snapshot_bytes,
+            targets_bytes=targets_bytes,
+            release_dir=release_dir,
+            target_paths=target_paths,
+            root_updates=root_updates,
+            high_water_mark=current_hwm,
+            require_advance=require_advance,
+            revoked_versions=revoked_versions,
+            now=now,
+        )
+        _check_hwm_transition(current_hwm, verified.next_high_water_mark)
+        atomic_write_bytes(hwm_path, jcs_bytes(verified.next_high_water_mark.to_dict()), mode=0o600)
+        return verified
 
 
 @dataclasses.dataclass(frozen=True)
@@ -823,6 +909,7 @@ def verify_root_chain(
         role_spec=current.roles["root"],
         label="trusted root.json",
     )
+    chain_digests: dict[int, str] = {current.version: current.sha256}
 
     for idx, upd_bytes in enumerate(root_updates, start=1):
         upd_label = f"root update #{idx}"
@@ -850,13 +937,14 @@ def verify_root_chain(
             label=f"{upd_label} (against new root v{nxt.version})",
         )
         current = nxt
+        chain_digests[current.version] = current.sha256
 
     if current_time >= current.expires:
         raise TufReleaseError(
             f"REFUSED: TUF root.json v{current.version} expired at {format_utc_timestamp(current.expires)} "
             f"(freeze/expiry protection)"
         )
-    return current
+    return dataclasses.replace(current, chain_digests=chain_digests)
 
 
 def _parse_metafile_entry(obj: Any, *, label: str) -> VerifiedMetaEntry:
@@ -891,7 +979,7 @@ def _validate_targets_custom(custom: Any, *, targets_version: int, label: str) -
         "job_b_prime_run_id",
         "ceremony_marker_id",
     }
-    optional_keys = {"revoked_versions"}
+    optional_keys = {"revoked_versions", "approved_head_commit"}
     if not isinstance(custom, dict):
         raise TufReleaseError(f"REFUSED: {label}.custom must be a JSON object")
     keys = set(custom.keys())
@@ -910,6 +998,9 @@ def _validate_targets_custom(custom: Any, *, targets_version: int, label: str) -
         val = custom[gf]
         if not isinstance(val, str) or not GIT_HASH_RE.match(val):
             raise TufReleaseError(f"REFUSED: {label}.custom.{gf} must be a 40- or 64-hex git hash")
+    ahc = custom.get("approved_head_commit")
+    if ahc is not None and (not isinstance(ahc, str) or not GIT_HASH_RE.match(ahc)):
+        raise TufReleaseError(f"REFUSED: {label}.custom.approved_head_commit must be null or 40/64-hex git hash")
     if not isinstance(custom["site_lock_sha256"], str) or not PREFIXED_SHA256_RE.match(custom["site_lock_sha256"]):
         raise TufReleaseError(f"REFUSED: {label}.custom.site_lock_sha256 must match sha256:<64hex>")
 
@@ -952,8 +1043,12 @@ def _validate_targets_custom(custom: Any, *, targets_version: int, label: str) -
             raise TufReleaseError(f"REFUSED: {label}.custom.ceremony_marker_id invalid")
 
     pset = custom["plugin_set"]
-    if not isinstance(pset, dict) or set(pset.keys()) != {"in_tree", "out_of_tree"}:
-        raise TufReleaseError(f"REFUSED: {label}.custom.plugin_set must have keys 'in_tree' and 'out_of_tree'")
+    if not isinstance(pset, dict) or not {"in_tree", "out_of_tree"}.issubset(set(pset.keys())) or not set(pset.keys()).issubset({"in_tree", "out_of_tree", "canonical_digest"}):
+        raise TufReleaseError(
+            f"REFUSED: {label}.custom.plugin_set must have keys 'in_tree', 'out_of_tree' (optional 'canonical_digest')"
+        )
+    if "canonical_digest" in pset and (not isinstance(pset["canonical_digest"], str) or not PREFIXED_SHA256_RE.match(pset["canonical_digest"])):
+        raise TufReleaseError(f"REFUSED: {label}.custom.plugin_set.canonical_digest invalid")
     if not isinstance(pset["in_tree"], list) or not isinstance(pset["out_of_tree"], list):
         raise TufReleaseError(f"REFUSED: {label}.custom.plugin_set entries must be lists")
 
@@ -991,18 +1086,23 @@ def verify_tuf_release(
     """Execute full TUF-subset client verification (TUF Spec §5.3–§5.7) with high-water-mark protection."""
     current_time = now or datetime.datetime.now(datetime.timezone.utc)
 
-    # 1. Verify root chain (out-of-band trusted root + optional N->N+1 rotations).
+    # 1. Verify root chain (out-of-band trusted root + optional N->N+1 rotations) and H10 continuity.
     root = verify_root_chain(trusted_root_bytes, root_updates=root_updates, now=current_time)
     if high_water_mark is not None:
         if root.version < high_water_mark.root_version:
             raise TufReleaseError(
                 f"REFUSED: root rollback detected (v{root.version} < hwm v{high_water_mark.root_version})"
             )
-        if root.version == high_water_mark.root_version and not hmac.compare_digest(
-            root.sha256, high_water_mark.root_sha256
-        ):
+        chain_sha_at_hwm = root.chain_digests.get(high_water_mark.root_version)
+        if chain_sha_at_hwm is None:
             raise TufReleaseError(
-                f"REFUSED: root v{root.version} digest mismatch against high-water mark (equivocation)"
+                f"REFUSED: root continuity failure — persisted trusted root v{high_water_mark.root_version} "
+                "is absent from the verified root chain (resume from persisted root or supply full chain)"
+            )
+        if not hmac.compare_digest(chain_sha_at_hwm, high_water_mark.root_sha256):
+            raise TufReleaseError(
+                f"REFUSED: root continuity failure — verified root v{high_water_mark.root_version} "
+                "digest does not match persisted high-water mark (alternate intermediate / equivocation)"
             )
 
     # 2. Verify timestamp.json.
@@ -1437,23 +1537,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             ts_bytes = read_file_in_dir_nofollow(rel_dir, ("timestamp.json",), max_bytes=MAX_METADATA_BYTES, label="timestamp.json")
             snap_bytes = read_file_in_dir_nofollow(rel_dir, ("snapshot.json",), max_bytes=MAX_METADATA_BYTES, label="snapshot.json")
             tgt_bytes = read_file_in_dir_nofollow(rel_dir, ("targets.json",), max_bytes=MAX_METADATA_BYTES, label="targets.json")
-            hwm = load_high_water_mark(args.hwm) if args.hwm is not None else None
-            verified = verify_tuf_release(
-                trusted_root_bytes=root_bytes,
-                timestamp_bytes=ts_bytes,
-                snapshot_bytes=snap_bytes,
-                targets_bytes=tgt_bytes,
-                release_dir=rel_dir,
-                target_paths=args.target,
-                root_updates=updates,
-                high_water_mark=hwm,
-                require_advance=args.require_advance,
-                now=now_dt,
-            )
             if args.update_hwm:
                 if args.hwm is None:
                     raise TufReleaseError("REFUSED: --update-hwm requires --hwm FILE")
-                save_high_water_mark(args.hwm, verified.next_high_water_mark)
+                verified = verify_and_advance_high_water_mark(
+                    args.hwm,
+                    trusted_root_bytes=root_bytes,
+                    timestamp_bytes=ts_bytes,
+                    snapshot_bytes=snap_bytes,
+                    targets_bytes=tgt_bytes,
+                    release_dir=rel_dir,
+                    target_paths=args.target,
+                    root_updates=updates,
+                    require_advance=args.require_advance,
+                    now=now_dt,
+                )
+            else:
+                hwm = load_high_water_mark(args.hwm) if args.hwm is not None else None
+                verified = verify_tuf_release(
+                    trusted_root_bytes=root_bytes,
+                    timestamp_bytes=ts_bytes,
+                    snapshot_bytes=snap_bytes,
+                    targets_bytes=tgt_bytes,
+                    release_dir=rel_dir,
+                    target_paths=args.target,
+                    root_updates=updates,
+                    high_water_mark=hwm,
+                    require_advance=args.require_advance,
+                    now=now_dt,
+                )
             summary = {
                 "ok": True,
                 "root_version": verified.root.version,

@@ -163,14 +163,20 @@ uv run tendcf compile \
   (`--ai-attestation` or strict HTTPS `--ai-endpoint`).
 - **Two-job release pipeline & TUF signing (`tendcf release compile-fleet`,
   `tools/release_pipeline.py`, `tools/tuf_release.py`,
-  `deploy/ci/site-private-release.yml`):** throwaway zero-secret Job A compiles
-  every fleet host and builds deterministic `targets/policy-tree.tar` +
-  `job-a-manifest.json`; plugin-free Job B′ (`python3 -I -S`) runs preflight
-  hold checks and Gates 3–5 (`tools/schema_lint.py --check-goal-file` +
-  projector + authoritative diffs) to emit signed `job-b-prime-approval.json`;
-  protected plugin-free Job B verifies the approval binding, re-runs Gates 3–5,
-  and signs TUF `targets.json`, `snapshot.json`, and `timestamp.json` with
-  pure-stdlib client verification and durable high-water-mark protection.
+  `tools/gate-tools-requirements.txt`, `deploy/ci/site-private-job-a.yml`,
+  `deploy/ci/site-private-release.yml`):** throwaway zero-secret Job A
+  (`on: pull_request`, `persist-credentials: false`) compiles every fleet host
+  and builds deterministic `targets/policy-tree.tar` + `job-a-manifest.json`;
+  protected-branch Job B′ (`on: workflow_run`, loaded strictly from `master`)
+  verifies Git pin ancestry, authenticates the prior TUF release (or signed
+  `first-release-bootstrap.json`), runs keyless hash-locked Gate 3
+  `schema_lint.py --check-goal-file`, and runs pure-stdlib `python3 -I -S`
+  Gates 3–5 to emit full `preview.json` and signed `job-b-prime-approval.json`;
+  serialized protected Job B (`on: push` to `master`) verifies the PR approval
+  and `merged_tree == approved head_tree`, re-runs Gates 3–5 under
+  `python3 -I -S`, signs TUF `targets.json`/`snapshot.json`/`timestamp.json`,
+  and publishes durably to `tendcf-releases` with interprocess-locked
+  high-water-mark anti-rollback protection.
 - **XDG runtime state:** `workspace.state_dir()` (`$XDG_STATE_HOME/tendcf` or
   `~/.local/state/tendcf`) and `workspace.cache_dir()` (`$XDG_CACHE_HOME/tendcf`
   or `~/.cache/tendcf`) keep mutable state out of git checkouts.

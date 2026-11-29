@@ -71,6 +71,13 @@
             "site_private_commit": {
               "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
             },
+            "approved_head_commit": {
+              "description": "Reviewed PR head commit whose tree matched site_private_tree when merged (distinct from merge commit SHA).",
+              "oneOf": [
+                { "type": "null" },
+                { "$ref": "ceremony-marker.schema.json#/$defs/git_hash" }
+              ]
+            },
             "site_private_tree": {
               "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
             },
