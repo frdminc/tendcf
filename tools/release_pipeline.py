@@ -31,6 +31,7 @@ Implements `docs/architecture/change-process.md` §3/§6/§8 and
 from __future__ import annotations
 
 import argparse
+import ast
 import ctypes
 import dataclasses
 import datetime
@@ -1194,6 +1195,26 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"forbidden non-JSON numeric constant {token!r}")
 
 
+def _strip_leading_dot_slashes(s: str) -> str:
+    """Strip leading `./` segments in a single O(n) pass with at most one slice (R19 M2)."""
+    i = 0
+    n = len(s)
+    while i + 1 < n and s[i] == "." and s[i + 1] == "/":
+        i += 2
+    return s[i:] if i else s
+
+
+_PY_ALWAYS_SHELL_FUNCS: frozenset[str] = frozenset(
+    {"system", "popen", "getoutput", "getstatusoutput", "create_subprocess_shell"}
+)
+_PY_SUBPROCESS_FUNCS: frozenset[str] = frozenset(
+    {"run", "Popen", "call", "check_call", "check_output"}
+)
+_SHELL_INTERPRETER_BASENAMES: frozenset[str] = frozenset(
+    {"sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "csh", "tcsh", "cmd", "cmd.exe", "powershell", "pwsh"}
+)
+
+
 def _strip_token_punctuation(raw_tok: str) -> str:
     clean = raw_tok.strip("\"'`(),;{}")
     while len(clean) >= 2 and clean[0] == "[" and clean[1] in "\"'":
@@ -1789,9 +1810,7 @@ def _extract_job_checkout_scope(
         raw_path = with_map.get("path")
         if not isinstance(raw_path, str):
             continue
-        cleaned_p = raw_path.strip()
-        while cleaned_p.startswith("./"):
-            cleaned_p = cleaned_p[2:]
+        cleaned_p = _strip_leading_dot_slashes(raw_path.strip())
         norm_p = posixpath.normpath(cleaned_p.strip("/"))
         if not norm_p or norm_p in (".", "..") or norm_p.startswith("../"):
             continue
@@ -1987,34 +2006,41 @@ def _extract_privileged_referenced_site_paths(
                 queued.add(cand)
                 queue.append(cand)
 
-        site_repo_slug = _normalize_site_repo_slug(site_root_repo := site_repo)
-        del site_root_repo
+        site_repo_slug = _normalize_site_repo_slug(site_repo)
         resolve_steps = 0
-        file_cand_prefixes: dict[str, set[str]] = {}
-        file_foreign_prefixes: dict[str, set[str]] = {}
+        file_cand_prefixes: dict[str, frozenset[str]] = {}
+        file_foreign_prefixes: dict[str, frozenset[str]] = {}
         file_has_scope: set[str] = set()
+        seen_scope_edges: set[tuple[str, frozenset[str], frozenset[str]]] = set()
         scanned_files: set[str] = set()
         scoped_pending: list[str] = []
         in_scoped_pending: set[str] = set()
 
         def _propagate_scope(
             target: str,
-            cand_paths: frozenset[str] | set[str],
-            foreign_paths: frozenset[str] | set[str],
-        ) -> None:
-            """Propagate both candidate checkout prefixes (union) and foreign exclusions (intersection) transitively through helper calls (R18 H2)."""
-            if not cand_paths and not foreign_paths:
-                return
+            cand_paths: frozenset[str],
+            foreign_paths: frozenset[str],
+        ) -> bool:
+            """Propagate candidate prefixes (union) & foreign exclusions (intersection) transitively; returns True iff resolve budget exhausted (R18 H2, R19 H1/M3)."""
+            nonlocal resolve_steps
+            edge = (target, cand_paths, foreign_paths)
+            if edge in seen_scope_edges:
+                return False
+            seen_scope_edges.add(edge)
+            old_c = file_cand_prefixes.get(target, frozenset())
+            old_f = file_foreign_prefixes.get(target, frozenset())
+            # R19 M3: Charge deterministic scope-merge work BEFORE constructing merged sets!
+            resolve_steps += 1 + len(cand_paths) + len(foreign_paths) + len(old_c) + len(old_f)
+            if resolve_steps > MAX_PRIV_DEP_RESOLVE_STEPS:
+                return True
             if target not in file_has_scope:
                 file_has_scope.add(target)
-                file_cand_prefixes[target] = set(cand_paths)
-                file_foreign_prefixes[target] = set(foreign_paths)
+                file_cand_prefixes[target] = cand_paths
+                file_foreign_prefixes[target] = foreign_paths
                 changed = True
             else:
-                old_c = file_cand_prefixes[target]
-                old_f = file_foreign_prefixes[target]
-                new_c = old_c | set(cand_paths)
-                new_f = old_f & set(foreign_paths)
+                new_c = old_c | cand_paths
+                new_f = old_f & foreign_paths
                 changed = (new_c != old_c) or (new_f != old_f)
                 if changed:
                     file_cand_prefixes[target] = new_c
@@ -2022,6 +2048,7 @@ def _extract_privileged_referenced_site_paths(
             if changed and target not in in_scoped_pending:
                 in_scoped_pending.add(target)
                 scoped_pending.append(target)
+            return False
 
         def _record_dir(dname: str) -> None:
             prefix_slash = dname.strip("/") + "/"
@@ -2036,7 +2063,7 @@ def _extract_privileged_referenced_site_paths(
             cand_root: str,
             *,
             trie: Mapping[str, Any],
-            foreign_prefixes: frozenset[str] | set[str],
+            foreign_prefixes: frozenset[str],
         ) -> tuple[list[str], bool]:
             nonlocal resolve_steps
             if len(cand_root) > 1024:
@@ -2063,14 +2090,12 @@ def _extract_privileged_referenced_site_paths(
             source_rel: str,
             is_canon_wf: bool,
             trie: Mapping[str, Any],
-            foreign_prefixes: frozenset[str] | set[str],
+            foreign_prefixes: frozenset[str],
         ) -> bool:
-            """Resolve a regex-matched path through indexed checkout-prefix stripping; returns True iff resolve budget exhausted (R16 M1, R17 M3, R18 M2)."""
-            trimmed = raw_cand.strip()
-            while trimmed.startswith("./"):
-                trimmed = trimmed[2:]
-            if len(trimmed) > 1024:
+            """Resolve a regex-matched path through indexed checkout-prefix stripping; returns True iff raw cap or resolve budget exhausted (R16 M1, R17 M3, R18/R19 M2)."""
+            if len(raw_cand) > 1024:
                 return True
+            trimmed = _strip_leading_dot_slashes(raw_cand.strip())
             cand_root = posixpath.normpath(trimmed)
             cand_rel = posixpath.normpath(posixpath.join(rel_dir, trimmed)) if rel_dir else None
             cands, exhausted = _peel_checkout_budgeted(
@@ -2092,13 +2117,11 @@ def _extract_privileged_referenced_site_paths(
             *,
             rel_dir: str,
             trie: Mapping[str, Any],
-            foreign_prefixes: frozenset[str] | set[str],
+            foreign_prefixes: frozenset[str],
         ) -> bool:
-            trimmed = raw_dir.strip().rstrip("/")
-            while trimmed.startswith("./"):
-                trimmed = trimmed[2:]
-            if len(trimmed) > 1024:
+            if len(raw_dir) > 1024:
                 return True
+            trimmed = _strip_leading_dot_slashes(raw_dir.strip().rstrip("/"))
             cand_root = posixpath.normpath(trimmed)
             cand_rel = posixpath.normpath(posixpath.join(rel_dir, trimmed)) if rel_dir else None
             cands, exhausted = _peel_checkout_budgeted(
@@ -2120,18 +2143,19 @@ def _extract_privileged_referenced_site_paths(
             source_rel: str,
             is_canon_wf: bool,
             trie: Mapping[str, Any],
-            foreign_prefixes: frozenset[str] | set[str],
+            foreign_prefixes: frozenset[str],
             from_structured: bool = False,
-            scope_cand_paths: frozenset[str] | set[str] = frozenset(),
+            scope_cand_paths: frozenset[str] = frozenset(),
+            propagate_scope: bool = True,
         ) -> bool:
-            """Match `cand_raw` against exempt site files/dirs; returns True iff any deterministic budget exhausted (R14-R18)."""
+            """Match `cand_raw` against exempt site files/dirs; returns True iff any deterministic budget exhausted (R14-R19)."""
             nonlocal glob_comparisons
-            s = cand_raw.strip()
-            if not s or len(s) > 1024 or "\x00" in s or "\n" in s or "\r" in s:
+            if len(cand_raw) > 1024:
                 return False
-            trimmed = s
-            while trimmed.startswith("./"):
-                trimmed = trimmed[2:]
+            s = cand_raw.strip()
+            if not s or "\x00" in s or "\n" in s or "\r" in s:
+                return False
+            trimmed = _strip_leading_dot_slashes(s)
             cand_root = posixpath.normpath(trimmed)
             cand_rel = posixpath.normpath(posixpath.join(rel_dir, s)) if rel_dir else None
             stripped_candidates, exhausted = _peel_checkout_budgeted(
@@ -2140,13 +2164,28 @@ def _extract_privileged_referenced_site_paths(
             if exhausted:
                 return True
 
-            if scope_cand_paths or foreign_prefixes:
+            if propagate_scope:
+                # R19 H1 & H2: ALWAYS record observed calls (even with empty scope so foreign intersections
+                # drop exclusions!), and resolve BOTH regular-file helpers AND local composite action dirs
+                # (`<dir>/action.yml`, `<dir>/action.yaml`) plus action-relative siblings!
                 helper_targets = list(stripped_candidates)
                 if cand_rel is not None and not cand_rel.startswith("..") and cand_rel not in helper_targets:
                     helper_targets.append(cand_rel)
+                if rel_dir:
+                    for c_opt in stripped_candidates:
+                        if c_opt != cand_root and not c_opt.startswith("/"):
+                            rel_opt = posixpath.normpath(posixpath.join(rel_dir, c_opt))
+                            if not rel_opt.startswith("..") and rel_opt not in helper_targets:
+                                helper_targets.append(rel_opt)
                 for cand_opt in helper_targets:
                     if cand_opt in all_files and cand_opt not in exempt_exact_set and cand_opt != source_rel:
-                        _propagate_scope(cand_opt, scope_cand_paths, foreign_prefixes)
+                        if _propagate_scope(cand_opt, scope_cand_paths, foreign_prefixes):
+                            return True
+                    for meta_name in ("action.yml", "action.yaml"):
+                        meta_rel = f"{cand_opt}/{meta_name}"
+                        if meta_rel in all_files and meta_rel != source_rel:
+                            if _propagate_scope(meta_rel, scope_cand_paths, foreign_prefixes):
+                                return True
 
             if any(ch in cand_root for ch in "$*?{%[]"):
                 matched_dyn_dir = False
@@ -2222,10 +2261,10 @@ def _extract_privileged_referenced_site_paths(
             source_rel: str,
             is_canon_wf: bool,
             trie: Mapping[str, Any],
-            foreign_prefixes: frozenset[str] | set[str],
-            scope_cand_paths: frozenset[str] | set[str],
+            foreign_prefixes: frozenset[str],
+            scope_cand_paths: frozenset[str],
         ) -> bool:
-            """Extract nested quotes and streaming shell/whitespace tokens from a quoted or JSON command string (R15 H2, R18 H3)."""
+            """Extract nested quotes and streaming shell/whitespace tokens from a shell command string (R15 H2, R18 H3, R19 H3/M1)."""
             for m in _PRIV_QUOTED_STR_RE.finditer(cmd_str):
                 decoded_sub = (
                     _decode_quoted_literal(m.group(1), is_double=True)
@@ -2277,6 +2316,185 @@ def _extract_privileged_referenced_site_paths(
                         return True
             return False
 
+        def _scan_python_ast(
+            py_source: str,
+            *,
+            rel_dir: str,
+            source_rel: str,
+            trie: Mapping[str, Any],
+            foreign_prefixes: frozenset[str],
+            scope_cand_paths: frozenset[str],
+        ) -> bool:
+            """AST-based scan for Python helpers: handles multiline/long string literals, shell-consuming calls, and dynamic shell fallback without false holds on multiplication or logging strings (R19 H3, M1)."""
+            try:
+                tree = ast.parse(py_source, filename=source_rel)
+            except (SyntaxError, ValueError, RecursionError):
+                return True
+            stack: list[ast.AST] = [tree]
+            py_nodes = 0
+            while stack:
+                py_nodes += 1
+                if py_nodes > MAX_PRIV_DEP_JSON_NODES:
+                    return True
+                node = stack.pop()
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    sv = node.value
+                    if _match_candidate_str(
+                        sv,
+                        rel_dir=rel_dir,
+                        source_rel=source_rel,
+                        is_canon_wf=False,
+                        trie=trie,
+                        foreign_prefixes=foreign_prefixes,
+                        from_structured=True,
+                        scope_cand_paths=scope_cand_paths,
+                    ):
+                        return True
+                    for m in _PRIV_EXACT_REF_RE.finditer(sv):
+                        if _record_resolved_exact_ref(
+                            m.group(1),
+                            rel_dir=rel_dir,
+                            source_rel=source_rel,
+                            is_canon_wf=False,
+                            trie=trie,
+                            foreign_prefixes=foreign_prefixes,
+                        ):
+                            return True
+                    for m in _PRIV_DIR_REF_RE.finditer(sv):
+                        if _record_resolved_dir_ref(
+                            m.group(1),
+                            rel_dir=rel_dir,
+                            trie=trie,
+                            foreign_prefixes=foreign_prefixes,
+                        ):
+                            return True
+                elif isinstance(node, ast.JoinedStr):
+                    # Reconstruct conservative wildcard template for f-strings (e.g. `f"host-{i}-trust.json"` -> `host-*-trust.json`)!
+                    parts_f: list[str] = []
+                    total_f = 0
+                    for fv in node.values:
+                        if isinstance(fv, ast.Constant) and isinstance(fv.value, str):
+                            parts_f.append(fv.value)
+                            total_f += len(fv.value)
+                        else:
+                            parts_f.append("*")
+                            total_f += 1
+                        if total_f > 1024:
+                            break
+                    if total_f <= 1024:
+                        joined_pat = "".join(parts_f)
+                        if _match_candidate_str(
+                            joined_pat,
+                            rel_dir=rel_dir,
+                            source_rel=source_rel,
+                            is_canon_wf=False,
+                            trie=trie,
+                            foreign_prefixes=foreign_prefixes,
+                            from_structured=True,
+                            scope_cand_paths=scope_cand_paths,
+                        ):
+                            return True
+                elif isinstance(node, ast.Call):
+                    func_name = (
+                        node.func.id
+                        if isinstance(node.func, ast.Name)
+                        else (node.func.attr if isinstance(node.func, ast.Attribute) else None)
+                    )
+                    if func_name in _PY_ALWAYS_SHELL_FUNCS:
+                        cmd_node: ast.AST | None = node.args[0] if node.args else None
+                        if cmd_node is None:
+                            for kw in node.keywords:
+                                if kw.arg in ("cmd", "command"):
+                                    cmd_node = kw.value
+                                    break
+                        if isinstance(cmd_node, ast.Constant) and isinstance(cmd_node.value, str):
+                            if _scan_command_string_tokens(
+                                cmd_node.value,
+                                rel_dir=rel_dir,
+                                source_rel=source_rel,
+                                is_canon_wf=False,
+                                trie=trie,
+                                foreign_prefixes=foreign_prefixes,
+                                scope_cand_paths=scope_cand_paths,
+                            ):
+                                return True
+                        else:
+                            return True
+                    elif func_name in _PY_SUBPROCESS_FUNCS:
+                        is_shell_kw = False
+                        for kw in node.keywords:
+                            if kw.arg == "shell":
+                                if not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                                    is_shell_kw = True
+                                break
+                        cmd_node = node.args[0] if node.args else None
+                        if cmd_node is None:
+                            for kw in node.keywords:
+                                if kw.arg == "args":
+                                    cmd_node = kw.value
+                                    break
+                        if is_shell_kw:
+                            if isinstance(cmd_node, ast.Constant) and isinstance(cmd_node.value, str):
+                                if _scan_command_string_tokens(
+                                    cmd_node.value,
+                                    rel_dir=rel_dir,
+                                    source_rel=source_rel,
+                                    is_canon_wf=False,
+                                    trie=trie,
+                                    foreign_prefixes=foreign_prefixes,
+                                    scope_cand_paths=scope_cand_paths,
+                                ):
+                                    return True
+                            elif isinstance(cmd_node, (ast.List, ast.Tuple)) and all(
+                                isinstance(e, ast.Constant) and isinstance(e.value, str) for e in cmd_node.elts
+                            ):
+                                for e in cmd_node.elts:
+                                    assert isinstance(e, ast.Constant) and isinstance(e.value, str)
+                                    if _scan_command_string_tokens(
+                                        e.value,
+                                        rel_dir=rel_dir,
+                                        source_rel=source_rel,
+                                        is_canon_wf=False,
+                                        trie=trie,
+                                        foreign_prefixes=foreign_prefixes,
+                                        scope_cand_paths=scope_cand_paths,
+                                    ):
+                                        return True
+                            else:
+                                return True
+                        elif isinstance(cmd_node, (ast.List, ast.Tuple)) and cmd_node.elts:
+                            # Detect explicit shell invocation without `shell=True` (e.g. `["sh", "-c", "cat *"]` or `["/usr/bin/env", "bash", "-c", ...]`)
+                            invokes_shell = False
+                            e0 = cmd_node.elts[0]
+                            if isinstance(e0, ast.Constant) and isinstance(e0.value, str):
+                                b0 = posixpath.basename(e0.value).lower()
+                                if b0 in _SHELL_INTERPRETER_BASENAMES:
+                                    invokes_shell = True
+                                elif b0 == "env" and len(cmd_node.elts) >= 2:
+                                    e1 = cmd_node.elts[1]
+                                    if isinstance(e1, ast.Constant) and isinstance(e1.value, str):
+                                        if posixpath.basename(e1.value).lower() in _SHELL_INTERPRETER_BASENAMES:
+                                            invokes_shell = True
+                            if invokes_shell:
+                                if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in cmd_node.elts):
+                                    for e in cmd_node.elts:
+                                        assert isinstance(e, ast.Constant) and isinstance(e.value, str)
+                                        if _scan_command_string_tokens(
+                                            e.value,
+                                            rel_dir=rel_dir,
+                                            source_rel=source_rel,
+                                            is_canon_wf=False,
+                                            trie=trie,
+                                            foreign_prefixes=foreign_prefixes,
+                                            scope_cand_paths=scope_cand_paths,
+                                        ):
+                                            return True
+                                else:
+                                    return True
+                for child in ast.iter_child_nodes(node):
+                    stack.append(child)
+            return False
+
         def _scan_text_chunk(
             chunk: str,
             *,
@@ -2284,12 +2502,12 @@ def _extract_privileged_referenced_site_paths(
             source_rel: str,
             is_canon_wf: bool,
             trie: Mapping[str, Any],
-            foreign_prefixes: frozenset[str] | set[str],
-            is_py: bool,
+            foreign_prefixes: frozenset[str],
             is_yaml: bool,
-            scope_cand_paths: frozenset[str] | set[str] = frozenset(),
+            scope_cand_paths: frozenset[str] = frozenset(),
+            propagate_scope: bool = True,
         ) -> bool:
-            """Streaming O(1)-memory dependency scan of one text chunk; returns True iff a deterministic budget exhausted (R17 H1/M3/M4, R18 H2/H3)."""
+            """Streaming O(1)-memory dependency scan of one non-Python text chunk; returns True iff a deterministic budget exhausted (R17-R19)."""
             for m in _PRIV_EXACT_REF_RE.finditer(chunk):
                 if _record_resolved_exact_ref(
                     m.group(1),
@@ -2323,21 +2541,9 @@ def _extract_privileged_referenced_site_paths(
                     foreign_prefixes=foreign_prefixes,
                     from_structured=True,
                     scope_cand_paths=scope_cand_paths,
+                    propagate_scope=propagate_scope,
                 ):
                     return True
-                # R18 H3: Multi-token quoted command strings (e.g. Python `subprocess.run("cat *", shell=True)`)
-                # preserve shell-command wildcards inside string literals while keeping bare `*` skipped outside quotes!
-                if any(ch.isspace() for ch in decoded):
-                    if _scan_command_string_tokens(
-                        decoded,
-                        rel_dir=rel_dir,
-                        source_rel=source_rel,
-                        is_canon_wf=is_canon_wf,
-                        trie=trie,
-                        foreign_prefixes=foreign_prefixes,
-                        scope_cand_paths=scope_cand_paths,
-                    ):
-                        return True
             if is_yaml:
                 for m in _PRIV_YAML_VAL_RE.finditer(chunk):
                     if _match_candidate_str(
@@ -2348,13 +2554,12 @@ def _extract_privileged_referenced_site_paths(
                         trie=trie,
                         foreign_prefixes=foreign_prefixes,
                         scope_cand_paths=scope_cand_paths,
+                        propagate_scope=propagate_scope,
                     ):
                         return True
             for m in _PRIV_NONSPACE_RE.finditer(chunk):
                 clean = _strip_token_punctuation(m.group(0))
                 if not clean:
-                    continue
-                if is_py and clean in ("*", "**"):
                     continue
                 if "." in clean or "/" in clean or any(ch in clean for ch in "*?["):
                     if _match_candidate_str(
@@ -2365,6 +2570,7 @@ def _extract_privileged_referenced_site_paths(
                         trie=trie,
                         foreign_prefixes=foreign_prefixes,
                         scope_cand_paths=scope_cand_paths,
+                        propagate_scope=propagate_scope,
                     ):
                         return True
             return False
@@ -2375,8 +2581,9 @@ def _extract_privileged_referenced_site_paths(
             rel_dir: str,
             source_rel: str,
             trie: Mapping[str, Any],
-            foreign_prefixes: frozenset[str] | set[str],
-            scope_cand_paths: frozenset[str] | set[str] = frozenset(),
+            foreign_prefixes: frozenset[str],
+            scope_cand_paths: frozenset[str] = frozenset(),
+            propagate_scope: bool = True,
         ) -> bool:
             stack: list[Any] = [root_obj]
             wf_nodes = 0
@@ -2395,6 +2602,7 @@ def _extract_privileged_referenced_site_paths(
                         foreign_prefixes=foreign_prefixes,
                         from_structured=True,
                         scope_cand_paths=scope_cand_paths,
+                        propagate_scope=propagate_scope,
                     ):
                         return True
                     if _scan_text_chunk(
@@ -2404,9 +2612,9 @@ def _extract_privileged_referenced_site_paths(
                         is_canon_wf=False,
                         trie=trie,
                         foreign_prefixes=foreign_prefixes,
-                        is_py=False,
                         is_yaml=False,
                         scope_cand_paths=scope_cand_paths,
+                        propagate_scope=propagate_scope,
                     ):
                         return True
                 elif isinstance(cur, dict):
@@ -2431,6 +2639,7 @@ def _extract_privileged_referenced_site_paths(
                     source_rel=source_rel,
                     trie=_DEFAULT_CHECKOUT_TRIE,
                     foreign_prefixes=frozenset(),
+                    propagate_scope=False,
                 )
             for ev_name, ev_val in on_obj.items():
                 ev_low = ev_name.lower() if isinstance(ev_name, str) else ""
@@ -2444,6 +2653,7 @@ def _extract_privileged_referenced_site_paths(
                             source_rel=source_rel,
                             trie=_DEFAULT_CHECKOUT_TRIE,
                             foreign_prefixes=frozenset(),
+                            propagate_scope=False,
                         ):
                             return True
                 elif ev_low == "schedule" and isinstance(ev_val, list):
@@ -2458,6 +2668,7 @@ def _extract_privileged_referenced_site_paths(
                                     source_rel=source_rel,
                                     trie=_DEFAULT_CHECKOUT_TRIE,
                                     foreign_prefixes=frozenset(),
+                                    propagate_scope=False,
                                 ):
                                     return True
                         elif _scan_workflow_node(
@@ -2466,22 +2677,23 @@ def _extract_privileged_referenced_site_paths(
                             source_rel=source_rel,
                             trie=_DEFAULT_CHECKOUT_TRIE,
                             foreign_prefixes=frozenset(),
+                            propagate_scope=False,
                         ):
                             return True
                 else:
-                    # `workflow_dispatch`, `workflow_call`, etc. — NEVER strip `inputs.tags` / `inputs.branches` defaults!
                     if _scan_workflow_node(
                         ev_val,
                         rel_dir=rel_dir,
                         source_rel=source_rel,
                         trie=_DEFAULT_CHECKOUT_TRIE,
                         foreign_prefixes=frozenset(),
+                        propagate_scope=False,
                     ):
                         return True
             return False
 
-        # Scan `.github/workflows/` first, then scoped helpers (so inherited candidate+foreign checkout
-        # scopes propagate transitively before unscoped helpers run), then remaining files (R16 H2, R18 H2).
+        # Scan `.github/workflows/` first, then scoped helpers/actions (so inherited candidate+foreign checkout
+        # scopes propagate transitively before unscoped helpers run), then remaining files (R16-R19).
         wf_queue: list[str] = [r for r in queue if r.startswith(".github/workflows/")]
         rest_queue: list[str] = [r for r in queue if not r.startswith(".github/workflows/")]
         wf_idx = 0
@@ -2506,7 +2718,6 @@ def _extract_privileged_referenced_site_paths(
                     rel = rest_queue[rest_idx]
                     rest_idx += 1
                 else:
-                    # Drain any newly queued files appended to `queue` during scanning.
                     while len(wf_queue) + len(rest_queue) < len(queue):
                         new_r = queue[len(wf_queue) + len(rest_queue)]
                         if new_r.startswith(".github/workflows/"):
@@ -2564,7 +2775,6 @@ def _extract_privileged_referenced_site_paths(
             is_workflow_yaml = rel.startswith(".github/workflows/") and rel.lower().endswith((".yml", ".yaml"))
 
             if is_workflow_yaml:
-                # R17 H2/M1/M2 + R18 H1/H4/M1: Parse custom workflow YAML structurally with bounded lines & nodes.
                 try:
                     wf_doc = _parse_workflow_yaml_strict(
                         text, max_nodes=MAX_PRIV_DEP_JSON_NODES, max_lines=MAX_PRIV_DEP_YAML_LINES
@@ -2577,9 +2787,11 @@ def _extract_privileged_referenced_site_paths(
                             return _bind_all_conservatively()
                     elif top_k == "jobs" and isinstance(top_v, dict):
                         for _job_id, job_obj in top_v.items():
-                            job_cand_paths, job_foreign_paths = _extract_job_checkout_scope(
+                            job_cand_s, job_foreign_s = _extract_job_checkout_scope(
                                 job_obj, site_repo_slug=site_repo_slug
                             )
+                            job_cand_paths = frozenset(job_cand_s)
+                            job_foreign_paths = frozenset(job_foreign_s)
                             if job_cand_paths or job_foreign_paths:
                                 job_trie: Mapping[str, Any] = _build_checkout_trie(
                                     (_CHECKOUT_PREFIX_NAMES - job_foreign_paths) | job_cand_paths
@@ -2593,6 +2805,7 @@ def _extract_privileged_referenced_site_paths(
                                 trie=job_trie,
                                 foreign_prefixes=job_foreign_paths,
                                 scope_cand_paths=job_cand_paths,
+                                propagate_scope=True,
                             ):
                                 return _bind_all_conservatively()
                     else:
@@ -2602,12 +2815,13 @@ def _extract_privileged_referenced_site_paths(
                             source_rel=rel,
                             trie=_DEFAULT_CHECKOUT_TRIE,
                             foreign_prefixes=frozenset(),
+                            propagate_scope=False,
                         ):
                             return _bind_all_conservatively()
                 continue
 
-            inherited_cand = file_cand_prefixes.get(rel, set())
-            inherited_foreign = file_foreign_prefixes.get(rel, set())
+            inherited_cand = file_cand_prefixes.get(rel, frozenset())
+            inherited_foreign = file_foreign_prefixes.get(rel, frozenset())
             if inherited_cand or inherited_foreign:
                 file_trie: Mapping[str, Any] = _build_checkout_trie(
                     (_CHECKOUT_PREFIX_NAMES - inherited_foreign) | inherited_cand
@@ -2675,6 +2889,43 @@ def _extract_privileged_referenced_site_paths(
                         if nodes + len(stack) + len(obj) > MAX_PRIV_DEP_JSON_NODES:
                             return _bind_all_conservatively()
                         stack.extend(obj)
+            elif rel.lower().endswith(".py"):
+                if _scan_python_ast(
+                    text,
+                    rel_dir=rel_dir,
+                    source_rel=rel,
+                    trie=file_trie,
+                    foreign_prefixes=inherited_foreign,
+                    scope_cand_paths=inherited_cand,
+                ):
+                    return _bind_all_conservatively()
+            elif posixpath.basename(rel).lower() in ("action.yml", "action.yaml"):
+                try:
+                    act_doc = _parse_workflow_yaml_strict(
+                        text, max_nodes=MAX_PRIV_DEP_JSON_NODES, max_lines=MAX_PRIV_DEP_YAML_LINES
+                    )
+                except _WorkflowYamlUnsupported:
+                    return _bind_all_conservatively()
+                act_cand_s, act_foreign_s = _extract_job_checkout_scope(
+                    act_doc.get("runs"), site_repo_slug=site_repo_slug
+                )
+                eff_cand = inherited_cand | frozenset(act_cand_s)
+                eff_foreign = (inherited_foreign - frozenset(act_cand_s)) | frozenset(act_foreign_s)
+                eff_trie: Mapping[str, Any] = (
+                    _build_checkout_trie((_CHECKOUT_PREFIX_NAMES - eff_foreign) | eff_cand)
+                    if (eff_cand or eff_foreign)
+                    else _DEFAULT_CHECKOUT_TRIE
+                )
+                if _scan_workflow_node(
+                    act_doc,
+                    rel_dir=rel_dir,
+                    source_rel=rel,
+                    trie=eff_trie,
+                    foreign_prefixes=eff_foreign,
+                    scope_cand_paths=eff_cand,
+                    propagate_scope=True,
+                ):
+                    return _bind_all_conservatively()
             else:
                 if _scan_text_chunk(
                     text,
@@ -2683,7 +2934,6 @@ def _extract_privileged_referenced_site_paths(
                     is_canon_wf=False,
                     trie=file_trie,
                     foreign_prefixes=inherited_foreign,
-                    is_py=rel.lower().endswith(".py"),
                     is_yaml=rel.lower().endswith((".yml", ".yaml")),
                     scope_cand_paths=inherited_cand,
                 ):

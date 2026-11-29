@@ -3679,18 +3679,107 @@ class ReleasePipelineTests(unittest.TestCase):
             (nh_b / "host-1-trust.json").write_text('{"k": 2}\n', encoding="utf-8")
             self.assertIsNotNone(_RP.classify_site_diff_plugin_free(nh_a, nh_b, site_repo=SITE_REPO))
 
-            # R18 H3: Python helper running a literal shell command with `*` (`subprocess.run("head -n 5 * 2>/dev/null", shell=True)`)
-            # MUST bind `services.yml`, while unquoted Python multiplication (`LIMIT = 384 * 1024 * 1024`) MUST NOT!
-            pyc_a, pyc_b = d / "r18-h3-pycmd-a", d / "r18-h3-pycmd-b"
-            for root in (pyc_a, pyc_b):
-                (root / "scripts").mkdir(parents=True)
-                (root / "scripts" / "run.py").write_text(
+            # R18 H3 + R19 H3 + R19 M1: Python AST scan binds BOTH single-line AND >512-char multiline triple-quoted
+            # shell commands AND fails closed on dynamic shell commands, while logging strings with `*`
+            # (`logging.info("area = a * b")`) and multiplication (`384 * 1024`) MUST NOT bind `services.yml`!
+            for label_py_pos, py_src_pos in (
+                (
+                    "single",
                     'import subprocess\nsubprocess.run("head -n 5 * 2>/dev/null", shell=True)\n',
+                ),
+                (
+                    "multiline-long",
+                    'import subprocess\nsubprocess.run("""\n'
+                    + ("# padding line to exceed 512 chars\n" * 20)
+                    + 'head -n 5 * 2>/dev/null\n""", shell=True)\n',
+                ),
+                (
+                    "dynamic-shell",
+                    'import subprocess\ncmd = "echo ok"\nsubprocess.run(cmd, shell=True)\n',
+                ),
+            ):
+                pyc_a, pyc_b = d / f"r19-h3-{label_py_pos}-a", d / f"r19-h3-{label_py_pos}-b"
+                for root in (pyc_a, pyc_b):
+                    (root / "scripts").mkdir(parents=True)
+                    (root / "scripts" / "run.py").write_text(py_src_pos, encoding="utf-8")
+                    (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+                (pyc_b / "services.yml").write_text("schema_version: 1\nservices: []\n# bump\n", encoding="utf-8")
+                self.assertIsNotNone(_RP.classify_site_diff_plugin_free(pyc_a, pyc_b))
+
+            # R19 M1 control: Python logging string with space-delimited `*` does NOT bind `services.yml`!
+            pylog_a, pylog_b = d / "r19-m1-pylog-a", d / "r19-m1-pylog-b"
+            for root in (pylog_a, pylog_b):
+                (root / "scripts").mkdir(parents=True)
+                (root / "scripts" / "log.py").write_text(
+                    'import logging\nlogging.info("area = a * b")\nLIMIT = 384 * 1024 * 1024\n',
                     encoding="utf-8",
                 )
                 (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
-            (pyc_b / "services.yml").write_text("schema_version: 1\nservices: []\n# bump\n", encoding="utf-8")
-            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(pyc_a, pyc_b))
+            (pylog_b / "services.yml").write_text("schema_version: 1\nservices: []\n# ordinary\n", encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(pylog_a, pylog_b))
+
+            # R19 H1: Shared helper called by Job 1 (with foreign `head`) AND Job 2 (empty scope, candidate in `head`)
+            # MUST intersect foreign exclusions to empty so `head/services.yml` IS bound!
+            sh_a, sh_b = d / "r19-h1-a", d / "r19-h1-b"
+            for root in (sh_a, sh_b):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / "scripts").mkdir(parents=True)
+                (root / ".github" / "workflows" / "shared.yml").write_text(
+                    "name: Shared Helper\n"
+                    "on:\n  push:\n    branches: ['*']\n"
+                    "jobs:\n"
+                    "  foreign_job:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - uses: actions/checkout@v4\n"
+                    "        with: {repository: org/other-repo, path: head}\n"
+                    "      - run: sh scripts/shared.sh\n"
+                    "  cand_job:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: sh scripts/shared.sh\n",
+                    encoding="utf-8",
+                )
+                (root / "scripts" / "shared.sh").write_text("cat head/services.yml\n", encoding="utf-8")
+                (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            (sh_b / "services.yml").write_text("schema_version: 1\nservices: []\n# bump\n", encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(sh_a, sh_b, site_repo=SITE_REPO))
+
+            # R19 H2: Local composite action (`uses: ./.github/actions/my-act`) resolves to `action.yml` and
+            # propagates job checkout scope into both `action.yml` AND a helper script invoked by the action!
+            ca_a, ca_b = d / "r19-h2-a", d / "r19-h2-b"
+            for root in (ca_a, ca_b):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / ".github" / "actions" / "my-act").mkdir(parents=True)
+                (root / "scripts").mkdir(parents=True)
+                (root / ".github" / "workflows" / "use-act.yml").write_text(
+                    "name: Use Local Action\n"
+                    "on:\n  push:\n    branches: ['*']\n"
+                    "jobs:\n  run:\n    runs-on: ubuntu-latest\n    steps:\n"
+                    "      - uses: actions/checkout@v4\n"
+                    "        with: {path: action-site-dest}\n"
+                    "      - uses: ./.github/actions/my-act\n",
+                    encoding="utf-8",
+                )
+                (root / ".github" / "actions" / "my-act" / "action.yml").write_text(
+                    "name: My Composite Action\n"
+                    "runs:\n"
+                    "  using: composite\n"
+                    "  steps:\n"
+                    "    - shell: bash\n"
+                    "      run: sh scripts/act_helper.sh\n",
+                    encoding="utf-8",
+                )
+                (root / "scripts" / "act_helper.sh").write_text(
+                    "cat action-site-dest/host-[0-9]-trust.json\n", encoding="utf-8"
+                )
+                (root / "host-1-trust.json").write_text('{"k": 1}\n', encoding="utf-8")
+                (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            (ca_b / "services.yml").write_text("schema_version: 1\nservices: []\n# ordinary\n", encoding="utf-8")
+            self.assertIsNone(_RP.classify_site_diff_plugin_free(ca_a, ca_b, site_repo=SITE_REPO))
+            (ca_b / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+            (ca_b / "host-1-trust.json").write_text('{"k": 2}\n', encoding="utf-8")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(ca_a, ca_b, site_repo=SITE_REPO))
 
             # R18 H4: `workflow_dispatch.inputs.tags.default` / `workflow_call.inputs.branches.default` MUST NOT be
             # stripped as Git ref filters — a default naming `services.yml` or `host-[0-9]-trust.json` binds the file!
@@ -3789,18 +3878,22 @@ class ReleasePipelineTests(unittest.TestCase):
                 self.assertTrue(inc_rs)
                 self.assertIsNotNone(_RP.classify_site_diff_plugin_free(rs_a, rs_b))
 
-            # R18 M2 (>1024-char exact-regex path match fails closed rather than allocating unbounded suffixes):
-            lp_a, lp_b = d / "r18-m2-long-a", d / "r18-m2-long-b"
-            long_pref = ("head/" * 220) + "services.yml"  # > 1024 chars!
-            for root in (lp_a, lp_b):
-                (root / "scripts").mkdir(parents=True)
-                (root / "scripts" / "long.sh").write_text(f"cat {long_pref}\n", encoding="utf-8")
-                (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
-                (root / "fleet.yml").write_text("schema_version: 1\n", encoding="utf-8")
-            (lp_b / "fleet.yml").write_text("schema_version: 1\n# bump\n", encoding="utf-8")
-            _, _, inc_lp = _RP._extract_privileged_referenced_site_paths(lp_a)
-            self.assertTrue(inc_lp)
-            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(lp_a, lp_b))
+            # R18 M2 + R19 M2 (>1024-char exact-regex path match — both `head/`-prefixed AND `./`-prefixed —
+            # hits the raw length cap BEFORE prefix stripping and fails closed cleanly):
+            for label_lp, long_pref in (
+                ("head", ("head/" * 220) + "services.yml"),
+                ("dotslash", ("./" * 600) + "services.yml"),
+            ):
+                lp_a, lp_b = d / f"r18-m2-{label_lp}-a", d / f"r18-m2-{label_lp}-b"
+                for root in (lp_a, lp_b):
+                    (root / "scripts").mkdir(parents=True)
+                    (root / "scripts" / "long.sh").write_text(f"cat {long_pref}\n", encoding="utf-8")
+                    (root / "services.yml").write_text("schema_version: 1\nservices: []\n", encoding="utf-8")
+                    (root / "fleet.yml").write_text("schema_version: 1\n", encoding="utf-8")
+                (lp_b / "fleet.yml").write_text("schema_version: 1\n# bump\n", encoding="utf-8")
+                _, _, inc_lp = _RP._extract_privileged_referenced_site_paths(lp_a)
+                self.assertTrue(inc_lp)
+                self.assertIsNotNone(_RP.classify_site_diff_plugin_free(lp_a, lp_b))
 
             # R14 M2: Deterministic glob comparison budget exhaustion activates include-all fallback (no wall-clock reliance),
             # while repeated submissions of the same glob pattern across passes are deduplicated!
