@@ -5179,6 +5179,52 @@ class ReleasePipelineTests(unittest.TestCase):
                 )
             self.assertTrue(inc_budget_fail, "R25 M1: index construction must charge MAX_PRIV_DEP_RESOLVE_STEPS")
 
+    def test_r26_h1_env_signal_options_regression(self) -> None:
+        """Direct regression suite for Round 26 H1: bare and `=SIG` GNU `env` signal options."""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for opt in (
+                "--block-signal",
+                "--default-signal",
+                "--ignore-signal",
+                "--block-signal=PIPE",
+                "--default-signal=PIPE",
+                "--ignore-signal=PIPE",
+            ):
+                slug = opt.replace("-", "_").replace("=", "_")
+                sa, sb = d / f"r26-{slug}-a", d / f"r26-{slug}-b"
+                for root, tv in ((sa, '{"v": 1}\n'), (sb, '{"v": 2}\n')):
+                    (root / "scripts").mkdir(parents=True)
+                    (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                    (root / "scripts" / "sig_sh.py").write_text(
+                        f'import pty\npty.spawn(["env", "{opt}", "sh", "-c", "cat *"])\n',
+                        encoding="utf-8",
+                    )
+                self.assertIsNotNone(
+                    _RP.classify_site_diff_plugin_free(sa, sb),
+                    f"R26 H1 ({opt}): must not skip shell executable after GNU env signal option",
+                )
+
+            # Negative control: bare and `=SIG` signal options launching `/usr/bin/printf` must not false-hold!
+            na, nb = d / "r26-neg-a", d / "r26-neg-b"
+            for root, tv in ((na, '{"v": 1}\n'), (nb, '{"v": 2}\n')):
+                (root / "scripts").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                (root / "scripts" / "sig_printf.py").write_text(
+                    "import pty\n"
+                    'pty.spawn(["env", "--block-signal", "/usr/bin/printf", "ok"])\n'
+                    'pty.spawn(["env", "--default-signal", "/usr/bin/printf", "ok"])\n'
+                    'pty.spawn(["env", "--ignore-signal", "/usr/bin/printf", "ok"])\n'
+                    'pty.spawn(["env", "--block-signal=PIPE", "/usr/bin/printf", "ok"])\n'
+                    'pty.spawn(["env", "--default-signal=PIPE", "/usr/bin/printf", "ok"])\n'
+                    'pty.spawn(["env", "--ignore-signal=PIPE", "/usr/bin/printf", "ok"])\n',
+                    encoding="utf-8",
+                )
+            self.assertIsNone(
+                _RP.classify_site_diff_plugin_free(na, nb),
+                "R26 H1 negative control: bare and =SIG GNU env signal options launching /usr/bin/printf must not hold",
+            )
+
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")
         rel_text = (REPO / "deploy" / "ci" / "site-private-release.yml").read_text(encoding="utf-8")

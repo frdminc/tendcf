@@ -3165,21 +3165,23 @@ def _extract_privileged_referenced_site_paths(
                                     if tok_s == "--split-string" or tok_s.startswith("--split-string="):
                                         invokes_shell = True
                                         break
-                                    if tok_s in (
-                                        "--unset",
-                                        "--chdir",
-                                        "--block-signal",
-                                        "--default-signal",
-                                        "--ignore-signal",
-                                        "--argv0",
-                                    ):
+                                    if tok_s in ("--unset", "--chdir", "--argv0"):
                                         if idx_e + 1 < len(elts):
                                             nxt_e = elts[idx_e + 1]
                                             if not (isinstance(nxt_e, ast.Constant) and isinstance(nxt_e.value, str)):
                                                 return True
                                         idx_e += 2
                                         continue
-                                    if tok_s in ("--ignore-environment", "--null", "--debug") or tok_s.startswith(
+                                    # GNU `env` signal options are `optional_argument`: bare forms consume NO
+                                    # following argv element; only `=SIG` carries a signal list (R26 H1)!
+                                    if tok_s in (
+                                        "--ignore-environment",
+                                        "--null",
+                                        "--debug",
+                                        "--block-signal",
+                                        "--default-signal",
+                                        "--ignore-signal",
+                                    ) or tok_s.startswith(
                                         (
                                             "--unset=",
                                             "--chdir=",
