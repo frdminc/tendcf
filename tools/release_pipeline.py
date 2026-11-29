@@ -55,6 +55,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tokenize
 import tomllib
 import zipfile
 from pathlib import Path
@@ -1144,9 +1145,12 @@ MAX_PRIV_DEP_SCAN_FILES = 512
 MAX_PRIV_DEP_MAX_ENUM_FILES = 16384
 MAX_PRIV_DEP_JSON_BYTES = 1 * 1024 * 1024
 MAX_PRIV_DEP_JSON_NODES = 50000
+MAX_PRIV_DEP_PYTHON_BYTES = 512 * 1024
+MAX_PRIV_DEP_PYTHON_TOKENS = 50000
 MAX_PRIV_DEP_YAML_LINES = 50000
 MAX_PRIV_DEP_GLOB_COMPARISONS = 100000
 MAX_PRIV_DEP_RESOLVE_STEPS = 200000
+MAX_PRIV_DEP_ACTION_DEPTH = 32
 _PRIV_QUOTED_STR_RE = re.compile(r'"((?:[^"\\\r\n]|\\.){1,512})"|\'((?:[^\'\\\r\n]|\\.){1,512})\'')
 _PRIV_YAML_VAL_RE = re.compile(r":\s+([^\r\n#]+)")
 _PRIV_NONSPACE_RE = re.compile(r"\S+")
@@ -1157,6 +1161,8 @@ _WF_REF_FILTER_KEYS: frozenset[str] = frozenset(
     {"branches", "branches-ignore", "tags", "tags-ignore"}
 )
 _WF_GITHUB_REPO_EXPR_RE = re.compile(r"^\$\{\{\s*github\.repository\s*\}\}$", re.IGNORECASE)
+_WF_ACTION_PATH_PREFIX_RE = re.compile(r"^\$\{\{\s*github\.action_path\s*\}\}/+", re.IGNORECASE)
+_WF_INPUT_EXPR_RE = re.compile(r"^\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}$", re.IGNORECASE)
 _CHECKOUT_PREFIX_NAMES: frozenset[str] = frozenset(
     {
         "head",
@@ -1204,11 +1210,169 @@ def _strip_leading_dot_slashes(s: str) -> str:
     return s[i:] if i else s
 
 
-_PY_ALWAYS_SHELL_FUNCS: frozenset[str] = frozenset(
-    {"system", "popen", "getoutput", "getstatusoutput", "create_subprocess_shell"}
+_PY_QUALIFIED_ALWAYS_SHELL: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("os", "system"),
+        ("os", "popen"),
+        ("posix", "system"),
+        ("posix", "popen"),
+        ("nt", "system"),
+        ("nt", "popen"),
+        ("subprocess", "getoutput"),
+        ("subprocess", "getstatusoutput"),
+        ("asyncio", "create_subprocess_shell"),
+        ("asyncio.subprocess", "create_subprocess_shell"),
+    }
 )
-_PY_SUBPROCESS_FUNCS: frozenset[str] = frozenset(
-    {"run", "Popen", "call", "check_call", "check_output"}
+_PY_QUALIFIED_SUBPROCESS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("subprocess", "run"),
+        ("subprocess", "Popen"),
+        ("subprocess", "call"),
+        ("subprocess", "check_call"),
+        ("subprocess", "check_output"),
+    }
+)
+_PY_QUALIFIED_EXEC_FUNCS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("asyncio", "create_subprocess_exec"),
+        ("asyncio.subprocess", "create_subprocess_exec"),
+        ("pty", "spawn"),
+    }
+    | {
+        (mod, fn)
+        for mod in ("os", "posix", "nt")
+        for fn in (
+            "execl",
+            "execle",
+            "execlp",
+            "execlpe",
+            "execv",
+            "execve",
+            "execvp",
+            "execvpe",
+            "spawnl",
+            "spawnle",
+            "spawnlp",
+            "spawnlpe",
+            "spawnv",
+            "spawnve",
+            "spawnvp",
+            "spawnvpe",
+        )
+    }
+)
+_PY_SHELL_MODULES: frozenset[str] = frozenset(
+    {"os", "posix", "nt", "subprocess", "asyncio", "asyncio.subprocess", "pty"}
+)
+_PY_LOG_METHOD_NAMES: frozenset[str] = frozenset(
+    {"debug", "info", "warning", "warn", "error", "critical", "exception", "fatal", "log"}
+)
+_PY_NON_FILE_LOG_SINKS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("builtins", "print"),
+        ("warnings", "warn"),
+        ("sys", "exit"),
+    }
+    | {("logging", m) for m in _PY_LOG_METHOD_NAMES}
+)
+_PY_FILE_CONSUMER_QUALIFIED: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("builtins", "open"),
+        ("io", "open"),
+        ("glob", "glob"),
+        ("glob", "iglob"),
+        ("fnmatch", "fnmatch"),
+        ("fnmatch", "fnmatchcase"),
+        ("fnmatch", "filter"),
+        ("fileinput", "input"),
+        ("linecache", "getline"),
+        ("zipfile", "ZipFile"),
+        ("tarfile", "open"),
+        ("sqlite3", "connect"),
+        ("importlib.util", "spec_from_file_location"),
+        ("runpy", "run_path"),
+    }
+    | {("pathlib", m) for m in ("Path", "PurePath", "PosixPath", "WindowsPath")}
+    | {
+        (mod, fn)
+        for mod in ("os", "posix", "nt")
+        for fn in (
+            "open",
+            "stat",
+            "lstat",
+            "listdir",
+            "scandir",
+            "walk",
+            "access",
+            "readlink",
+            "realpath",
+            "remove",
+            "unlink",
+            "rename",
+            "replace",
+            "chdir",
+            "chmod",
+            "chown",
+            "link",
+            "symlink",
+            "mkdir",
+            "makedirs",
+        )
+    }
+    | {
+        (mod, fn)
+        for mod in ("os.path", "posixpath", "ntpath")
+        for fn in (
+            "join",
+            "normpath",
+            "abspath",
+            "realpath",
+            "exists",
+            "isfile",
+            "isdir",
+            "islink",
+            "getsize",
+            "getmtime",
+            "expanduser",
+            "expandvars",
+        )
+    }
+    | {
+        ("shutil", fn)
+        for fn in (
+            "copy",
+            "copy2",
+            "copyfile",
+            "copytree",
+            "move",
+            "rmtree",
+            "unpack_archive",
+            "make_archive",
+        )
+    }
+)
+_PY_PATH_CONSUMER_METHODS: frozenset[str] = frozenset(
+    {
+        "open",
+        "read_text",
+        "read_bytes",
+        "write_text",
+        "write_bytes",
+        "glob",
+        "rglob",
+        "iterdir",
+        "stat",
+        "lstat",
+        "exists",
+        "is_file",
+        "is_dir",
+        "resolve",
+        "joinpath",
+        "with_name",
+        "with_suffix",
+        "read_file",
+    }
 )
 _SHELL_INTERPRETER_BASENAMES: frozenset[str] = frozenset(
     {"sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "csh", "tcsh", "cmd", "cmd.exe", "powershell", "pwsh"}
@@ -1784,6 +1948,59 @@ def _checkout_stripped_candidates(
     return out, steps, False
 
 
+def _resolve_workflow_input_expr(raw: Any, inputs_map: Mapping[str, str] | None) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if inputs_map:
+        m = _WF_INPUT_EXPR_RE.match(s)
+        if m is not None:
+            key = m.group(1)
+            if key in inputs_map:
+                return inputs_map[key].strip()
+            key_low = key.lower()
+            for ik, iv in inputs_map.items():
+                if ik.lower() == key_low:
+                    return iv.strip()
+    return s
+
+
+def _extract_step_checkout(
+    step: Any,
+    *,
+    site_repo_slug: str | None = None,
+    inputs_map: Mapping[str, str] | None = None,
+) -> tuple[str | None, bool]:
+    """Return `(norm_checkout_path, is_confirmed_foreign)` for a single `actions/checkout` step (R17-R20 H1)."""
+    if not isinstance(step, dict):
+        return None, False
+    uses = step.get("uses")
+    if not isinstance(uses, str):
+        return None, False
+    uses_low = uses.strip().lower()
+    if not (uses_low == "actions/checkout" or uses_low.startswith("actions/checkout@")):
+        return None, False
+    with_map = step.get("with")
+    if not isinstance(with_map, dict):
+        return None, False
+    raw_path = _resolve_workflow_input_expr(with_map.get("path"), inputs_map)
+    if not raw_path:
+        return None, False
+    cleaned_p = _strip_leading_dot_slashes(raw_path)
+    norm_p = posixpath.normpath(cleaned_p.strip("/"))
+    if not norm_p or norm_p in (".", "..") or norm_p.startswith("../"):
+        return None, False
+    raw_repo = _resolve_workflow_input_expr(with_map.get("repository"), inputs_map)
+    is_confirmed_foreign = False
+    if raw_repo and not _WF_GITHUB_REPO_EXPR_RE.match(raw_repo) and "${{" not in raw_repo:
+        repo_slug = _normalize_site_repo_slug(raw_repo)
+        # R18 H1: Only classify as foreign when `site_repo_slug` is known AND differs from `repo_slug`.
+        # Explicit self-checkouts (matching `site_repo_slug`) and unknown-site calls fail closed as candidate!
+        if site_repo_slug is not None and repo_slug is not None and repo_slug != site_repo_slug:
+            is_confirmed_foreign = True
+    return norm_p, is_confirmed_foreign
+
+
 def _extract_job_checkout_scope(
     job_obj: Any, *, site_repo_slug: str | None = None
 ) -> tuple[set[str], set[str]]:
@@ -1796,34 +2013,9 @@ def _extract_job_checkout_scope(
     if not isinstance(steps, list):
         return cand_paths, foreign_paths
     for step in steps:
-        if not isinstance(step, dict):
+        norm_p, is_confirmed_foreign = _extract_step_checkout(step, site_repo_slug=site_repo_slug)
+        if norm_p is None:
             continue
-        uses = step.get("uses")
-        if not isinstance(uses, str):
-            continue
-        uses_low = uses.strip().lower()
-        if not (uses_low == "actions/checkout" or uses_low.startswith("actions/checkout@")):
-            continue
-        with_map = step.get("with")
-        if not isinstance(with_map, dict):
-            continue
-        raw_path = with_map.get("path")
-        if not isinstance(raw_path, str):
-            continue
-        cleaned_p = _strip_leading_dot_slashes(raw_path.strip())
-        norm_p = posixpath.normpath(cleaned_p.strip("/"))
-        if not norm_p or norm_p in (".", "..") or norm_p.startswith("../"):
-            continue
-        raw_repo = with_map.get("repository")
-        is_confirmed_foreign = False
-        if isinstance(raw_repo, str):
-            repo_s = raw_repo.strip()
-            if repo_s and not _WF_GITHUB_REPO_EXPR_RE.match(repo_s) and "${{" not in repo_s:
-                repo_slug = _normalize_site_repo_slug(repo_s)
-                # R18 H1: Only classify as foreign when `site_repo_slug` is known AND differs from `repo_slug`.
-                # Explicit self-checkouts (matching `site_repo_slug`) and unknown-site calls fail closed as candidate!
-                if site_repo_slug is not None and repo_slug is not None and repo_slug != site_repo_slug:
-                    is_confirmed_foreign = True
         if is_confirmed_foreign:
             foreign_paths.add(norm_p)
             foreign_paths.add(norm_p.lower())
@@ -2325,18 +2517,369 @@ def _extract_privileged_referenced_site_paths(
             foreign_prefixes: frozenset[str],
             scope_cand_paths: frozenset[str],
         ) -> bool:
-            """AST-based scan for Python helpers: handles multiline/long string literals, shell-consuming calls, and dynamic shell fallback without false holds on multiplication or logging strings (R19 H3, M1)."""
+            """Bounded AST-based scan for Python helpers (R19 H3/M1, R20 H2/M1/M2).
+
+            - Enforces pre-parse byte and streaming token budgets BEFORE `ast.parse` (R20 M2).
+            - Charges every queued AST child BEFORE appending to the worklist (R20 M2).
+            - Resolves imported module/symbol identities & local aliases so renamed shell APIs are
+              tokenized while unrelated methods like `platform.system()` do not false-hold (R20 H2, M1).
+            - Conservatively handles unpacked `**kwargs` / positional `shell` on subprocess calls (R20 H2).
+            - Restricts synthesized f-string (`JoinedStr`) wildcard globs to potential file/path/shell
+              consumers so status-only formatted logs do not overbind ordinary root files (R20 M1).
+            """
+            if len(py_source) > MAX_PRIV_DEP_PYTHON_BYTES:
+                return True
+            tok_count = 0
+            try:
+                for _tok in tokenize.generate_tokens(io.StringIO(py_source).readline):
+                    tok_count += 1
+                    if tok_count > MAX_PRIV_DEP_PYTHON_TOKENS:
+                        return True
+            except (tokenize.TokenError, IndentationError, SyntaxError, ValueError):
+                return True
             try:
                 tree = ast.parse(py_source, filename=source_rel)
             except (SyntaxError, ValueError, RecursionError):
                 return True
-            stack: list[ast.AST] = [tree]
-            py_nodes = 0
-            while stack:
-                py_nodes += 1
-                if py_nodes > MAX_PRIV_DEP_JSON_NODES:
+
+            # Pre-enqueue budgeted AST collection (R20 M2).
+            parent_map: dict[ast.AST, ast.AST] = {}
+            all_nodes: list[ast.AST] = []
+            worklist: list[ast.AST] = [tree]
+            enqueued = 1
+            while worklist:
+                cur = worklist.pop()
+                all_nodes.append(cur)
+                for child in ast.iter_child_nodes(cur):
+                    enqueued += 1
+                    if enqueued > MAX_PRIV_DEP_JSON_NODES:
+                        return True
+                    parent_map[child] = cur
+                    worklist.append(child)
+
+            # Pass 1: Collect imports and propagate local module/symbol aliases (R20 H2, M1).
+            mod_aliases: dict[str, set[str]] = {}
+            sym_aliases: dict[str, set[tuple[str, str]]] = {}
+            star_modules: set[str] = set()
+            assign_pairs: list[tuple[ast.AST, ast.AST]] = []
+
+            for node in all_nodes:
+                if isinstance(node, ast.Import):
+                    for al in node.names:
+                        if al.asname:
+                            mod_aliases.setdefault(al.asname, set()).add(al.name)
+                        else:
+                            top = al.name.split(".", 1)[0]
+                            mod_aliases.setdefault(top, set()).add(top)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level == 0 and node.module:
+                        for al in node.names:
+                            if al.name == "*":
+                                star_modules.add(node.module)
+                            else:
+                                lname = al.asname or al.name
+                                sym_aliases.setdefault(lname, set()).add((node.module, al.name))
+                                mod_aliases.setdefault(lname, set()).add(f"{node.module}.{al.name}")
+                elif isinstance(node, ast.Assign):
+                    for tgt in node.targets:
+                        assign_pairs.append((tgt, node.value))
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    assign_pairs.append((node.target, node.value))
+                elif isinstance(node, ast.NamedExpr):
+                    assign_pairs.append((node.target, node.value))
+
+            def _resolve_mod_expr(expr: ast.AST, _depth: int = 0) -> set[str]:
+                if _depth > 12:
+                    return set()
+                if isinstance(expr, ast.Name):
+                    return set(mod_aliases.get(expr.id, ()))
+                if isinstance(expr, ast.Attribute):
+                    base_mods = _resolve_mod_expr(expr.value, _depth + 1)
+                    return {f"{m}.{expr.attr}" for m in base_mods}
+                if isinstance(expr, ast.Call):
+                    callees, _ = _resolve_call_targets(expr.func, _depth + 1)
+                    if ("builtins", "__import__") in callees or ("importlib", "import_module") in callees:
+                        if expr.args and isinstance(expr.args[0], ast.Constant) and isinstance(expr.args[0].value, str):
+                            return {expr.args[0].value}
+                return set()
+
+            def _resolve_call_targets(
+                func_expr: ast.AST, _depth: int = 0
+            ) -> tuple[set[tuple[str, str]], bool]:
+                if _depth > 12:
+                    return set(), False
+                if isinstance(func_expr, ast.Name):
+                    name = func_expr.id
+                    targets: set[tuple[str, str]] = set(sym_aliases.get(name, ()))
+                    for sm in star_modules:
+                        targets.add((sm, name))
+                    if not targets:
+                        targets.add(("builtins", name))
+                    return targets, False
+                if isinstance(func_expr, ast.Attribute):
+                    mods = _resolve_mod_expr(func_expr.value, _depth + 1)
+                    if mods:
+                        return {(m, func_expr.attr) for m in mods}, False
+                    return set(), False
+                if isinstance(func_expr, ast.Call):
+                    callees, _ = _resolve_call_targets(func_expr.func, _depth + 1)
+                    if ("builtins", "getattr") in callees and len(func_expr.args) >= 2:
+                        base_mods = _resolve_mod_expr(func_expr.args[0], _depth + 1)
+                        if base_mods:
+                            attr_arg = func_expr.args[1]
+                            if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str):
+                                return {(m, attr_arg.value) for m in base_mods}, False
+                            if base_mods & _PY_SHELL_MODULES:
+                                return set(), True
+                    return set(), False
+                if isinstance(func_expr, ast.Subscript):
+                    base_mods: set[str] = set()
+                    if isinstance(func_expr.value, ast.Attribute) and func_expr.value.attr == "__dict__":
+                        base_mods = _resolve_mod_expr(func_expr.value.value, _depth + 1)
+                    elif isinstance(func_expr.value, ast.Call):
+                        callees, _ = _resolve_call_targets(func_expr.value.func, _depth + 1)
+                        if ("builtins", "vars") in callees and func_expr.value.args:
+                            base_mods = _resolve_mod_expr(func_expr.value.args[0], _depth + 1)
+                    if base_mods:
+                        if isinstance(func_expr.slice, ast.Constant) and isinstance(func_expr.slice.value, str):
+                            return {(m, func_expr.slice.value) for m in base_mods}, False
+                        if base_mods & _PY_SHELL_MODULES:
+                            return set(), True
+                return set(), False
+
+            alias_additions = 0
+            for _pass in range(4):
+                changed = False
+                for tgt, rhs in assign_pairs:
+                    if isinstance(tgt, ast.Name):
+                        new_mods = _resolve_mod_expr(rhs)
+                        if new_mods:
+                            cur_m = mod_aliases.setdefault(tgt.id, set())
+                            before = len(cur_m)
+                            cur_m.update(new_mods)
+                            delta = len(cur_m) - before
+                            if delta > 0:
+                                changed = True
+                                alias_additions += delta
+                        if isinstance(rhs, (ast.Name, ast.Attribute, ast.Call, ast.Subscript)):
+                            new_syms, _ = _resolve_call_targets(rhs)
+                            # Do not record fallback `("builtins", x)` unless `rhs` actually resolved to a known API or builtin.
+                            if isinstance(rhs, ast.Name) and rhs.id not in sym_aliases and not star_modules:
+                                new_syms = {s for s in new_syms if s in _PY_FILE_CONSUMER_QUALIFIED or s in _PY_NON_FILE_LOG_SINKS}
+                            if new_syms:
+                                cur_s = sym_aliases.setdefault(tgt.id, set())
+                                before = len(cur_s)
+                                cur_s.update(new_syms)
+                                delta = len(cur_s) - before
+                                if delta > 0:
+                                    changed = True
+                                    alias_additions += delta
+                    elif (
+                        isinstance(tgt, (ast.Tuple, ast.List))
+                        and isinstance(rhs, (ast.Tuple, ast.List))
+                        and len(tgt.elts) == len(rhs.elts)
+                    ):
+                        for te, re_node in zip(tgt.elts, rhs.elts):
+                            if isinstance(te, ast.Name):
+                                new_mods = _resolve_mod_expr(re_node)
+                                if new_mods:
+                                    cur_m = mod_aliases.setdefault(te.id, set())
+                                    before = len(cur_m)
+                                    cur_m.update(new_mods)
+                                    if len(cur_m) > before:
+                                        changed = True
+                                        alias_additions += len(cur_m) - before
+                                new_syms, _ = _resolve_call_targets(re_node)
+                                if isinstance(re_node, ast.Name) and re_node.id not in sym_aliases and not star_modules:
+                                    new_syms = {s for s in new_syms if s in _PY_FILE_CONSUMER_QUALIFIED or s in _PY_NON_FILE_LOG_SINKS}
+                                if new_syms:
+                                    cur_s = sym_aliases.setdefault(te.id, set())
+                                    before = len(cur_s)
+                                    cur_s.update(new_syms)
+                                    if len(cur_s) > before:
+                                        changed = True
+                                        alias_additions += len(cur_s) - before
+                    if alias_additions > 4096:
+                        return True
+                if not changed:
+                    break
+
+            def _call_kind(call_node: ast.Call) -> str:
+                targets, dyn_hazard = _resolve_call_targets(call_node.func)
+                if dyn_hazard:
+                    return "shell_hazard"
+                if targets & _PY_QUALIFIED_ALWAYS_SHELL:
+                    return "always_shell"
+                if targets & _PY_QUALIFIED_SUBPROCESS:
+                    return "subprocess"
+                if targets & _PY_QUALIFIED_EXEC_FUNCS:
+                    return "exec"
+                if targets & _PY_FILE_CONSUMER_QUALIFIED:
+                    return "file"
+                if targets & _PY_NON_FILE_LOG_SINKS:
+                    return "log"
+                if isinstance(call_node.func, ast.Attribute):
+                    attr_n = call_node.func.attr
+                    if attr_n in _PY_PATH_CONSUMER_METHODS:
+                        return "file"
+                    if attr_n in _PY_LOG_METHOD_NAMES:
+                        return "log"
+                    if (
+                        attr_n == "write"
+                        and isinstance(call_node.func.value, ast.Attribute)
+                        and call_node.func.value.attr in ("stdout", "stderr")
+                    ):
+                        return "log"
+                return "other"
+
+            # Pass 2: Identify local functions that call file/path/shell consumers (R20 M1).
+            local_file_or_shell_funcs: set[str] = set()
+            func_enclosing: dict[ast.AST, str] = {}
+            for node in all_nodes:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    func_enclosing[node] = node.name
+
+            def _enclosing_func_name(n: ast.AST) -> str | None:
+                p = parent_map.get(n)
+                while p is not None:
+                    if p in func_enclosing:
+                        return func_enclosing[p]
+                    p = parent_map.get(p)
+                return None
+
+            for node in all_nodes:
+                if isinstance(node, ast.Call):
+                    ck = _call_kind(node)
+                    if ck in ("always_shell", "subprocess", "exec", "shell_hazard", "file"):
+                        encl = _enclosing_func_name(node)
+                        if encl:
+                            local_file_or_shell_funcs.add(encl)
+                elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+                    # Path `/` operator inside a helper function may construct a file path.
+                    if isinstance(node.right, (ast.Constant, ast.JoinedStr, ast.Name)):
+                        encl = _enclosing_func_name(node)
+                        if encl:
+                            local_file_or_shell_funcs.add(encl)
+
+            for _ in range(3):
+                added_fn = False
+                for node in all_nodes:
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                        if node.func.id in local_file_or_shell_funcs:
+                            encl = _enclosing_func_name(node)
+                            if encl and encl not in local_file_or_shell_funcs:
+                                local_file_or_shell_funcs.add(encl)
+                                added_fn = True
+                if not added_fn:
+                    break
+
+            def _synthesize_fstring_pat(jnode: ast.JoinedStr) -> str | None:
+                parts_f: list[str] = []
+                total_f = 0
+                for fv in jnode.values:
+                    if isinstance(fv, ast.Constant) and isinstance(fv.value, str):
+                        parts_f.append(fv.value)
+                        total_f += len(fv.value)
+                    else:
+                        if not parts_f or parts_f[-1] != "*":
+                            parts_f.append("*")
+                            total_f += 1
+                    if total_f > 1024:
+                        return None
+                return "".join(parts_f)
+
+            # Collect variable-assigned f-string patterns (`p = f"..."`) so they bind when passed to a consumer.
+            var_fstring_pats: dict[str, list[str]] = {}
+            for tgt, rhs in assign_pairs:
+                if isinstance(tgt, ast.Name) and isinstance(rhs, ast.JoinedStr):
+                    pat_s = _synthesize_fstring_pat(rhs)
+                    if pat_s is not None:
+                        bucket = var_fstring_pats.setdefault(tgt.id, [])
+                        if len(bucket) < 16 and pat_s not in bucket and len(var_fstring_pats) <= 256:
+                            bucket.append(pat_s)
+
+            def _fstring_consumer_class(node: ast.AST) -> str:
+                """Classify the enclosing consumer of a `JoinedStr` or f-string variable (`consumer` / `log` / `other` / `none`)."""
+                cur_n = node
+                p = parent_map.get(cur_n)
+                while p is not None:
+                    if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
+                        return "none"
+                    if isinstance(p, ast.Raise):
+                        return "log"
+                    if isinstance(p, ast.Assert) and p.msg is cur_n:
+                        return "log"
+                    if isinstance(p, ast.BinOp) and isinstance(p.op, ast.Div):
+                        return "consumer"
+                    if isinstance(p, ast.Call):
+                        if p.func is cur_n:
+                            # Transparent string-transform call (e.g. `f"host-{i}-trust.json".strip()`) forwards to outer consumer!
+                            if isinstance(cur_n, ast.Attribute) and cur_n.attr in (
+                                "strip",
+                                "lstrip",
+                                "rstrip",
+                                "lower",
+                                "upper",
+                                "replace",
+                                "format",
+                            ):
+                                cur_n = p
+                                p = parent_map.get(cur_n)
+                                continue
+                            return "none"
+                        ck = _call_kind(p)
+                        if ck in ("always_shell", "subprocess", "exec", "shell_hazard", "file"):
+                            return "consumer"
+                        if ck == "log":
+                            return "log"
+                        if isinstance(p.func, ast.Name) and p.func.id in local_file_or_shell_funcs:
+                            return "consumer"
+                        return "other"
+                    if isinstance(p, (ast.Assign, ast.AnnAssign, ast.Return)):
+                        return "none"
+                    cur_n = p
+                    p = parent_map.get(cur_n)
+                return "none"
+
+            def _scan_argv_shell_invocation(elts: Sequence[ast.AST]) -> bool:
+                """Check whether argv list starts with a shell interpreter; if so tokenize literal elements or fail closed."""
+                if not elts:
+                    return False
+                e0 = elts[0]
+                if isinstance(e0, ast.Starred):
                     return True
-                node = stack.pop()
+                invokes_shell = False
+                if isinstance(e0, ast.Constant) and isinstance(e0.value, str):
+                    b0 = posixpath.basename(e0.value).lower()
+                    if b0 in _SHELL_INTERPRETER_BASENAMES:
+                        invokes_shell = True
+                    elif b0 == "env" and len(elts) >= 2:
+                        e1 = elts[1]
+                        if isinstance(e1, ast.Starred):
+                            return True
+                        if isinstance(e1, ast.Constant) and isinstance(e1.value, str):
+                            if posixpath.basename(e1.value).lower() in _SHELL_INTERPRETER_BASENAMES:
+                                invokes_shell = True
+                if not invokes_shell:
+                    return False
+                if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in elts):
+                    for e in elts:
+                        assert isinstance(e, ast.Constant) and isinstance(e.value, str)
+                        if _scan_command_string_tokens(
+                            e.value,
+                            rel_dir=rel_dir,
+                            source_rel=source_rel,
+                            is_canon_wf=False,
+                            trie=trie,
+                            foreign_prefixes=foreign_prefixes,
+                            scope_cand_paths=scope_cand_paths,
+                        ):
+                            return True
+                    return False
+                return True
+
+            # Pass 3: Scan literals, consumer-scoped f-strings, and resolved shell/subprocess calls.
+            for node in all_nodes:
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
                     sv = node.value
                     if _match_candidate_str(
@@ -2369,44 +2912,63 @@ def _extract_privileged_referenced_site_paths(
                         ):
                             return True
                 elif isinstance(node, ast.JoinedStr):
-                    # Reconstruct conservative wildcard template for f-strings (e.g. `f"host-{i}-trust.json"` -> `host-*-trust.json`)!
-                    parts_f: list[str] = []
-                    total_f = 0
-                    for fv in node.values:
-                        if isinstance(fv, ast.Constant) and isinstance(fv.value, str):
-                            parts_f.append(fv.value)
-                            total_f += len(fv.value)
-                        else:
-                            parts_f.append("*")
-                            total_f += 1
-                        if total_f > 1024:
-                            break
-                    if total_f <= 1024:
-                        joined_pat = "".join(parts_f)
-                        if _match_candidate_str(
-                            joined_pat,
-                            rel_dir=rel_dir,
-                            source_rel=source_rel,
-                            is_canon_wf=False,
-                            trie=trie,
-                            foreign_prefixes=foreign_prefixes,
-                            from_structured=True,
-                            scope_cand_paths=scope_cand_paths,
-                        ):
-                            return True
+                    cclass = _fstring_consumer_class(node)
+                    if cclass in ("consumer", "other"):
+                        joined_pat = _synthesize_fstring_pat(node)
+                        if joined_pat is not None:
+                            # For unknown ("other") calls, require path-like literal structure (`.` or `/`)
+                            # so status/display helpers never pass bare `*` to the root-file matcher (R20 M1).
+                            if cclass == "consumer" or (
+                                ("/" in joined_pat or "." in joined_pat)
+                                and joined_pat.strip("*?/.") != ""
+                            ):
+                                if _match_candidate_str(
+                                    joined_pat,
+                                    rel_dir=rel_dir,
+                                    source_rel=source_rel,
+                                    is_canon_wf=False,
+                                    trie=trie,
+                                    foreign_prefixes=foreign_prefixes,
+                                    from_structured=True,
+                                    scope_cand_paths=scope_cand_paths,
+                                ):
+                                    return True
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in var_fstring_pats:
+                    cclass = _fstring_consumer_class(node)
+                    if cclass in ("consumer", "other"):
+                        for joined_pat in var_fstring_pats[node.id]:
+                            if cclass == "consumer" or (
+                                ("/" in joined_pat or "." in joined_pat)
+                                and joined_pat.strip("*?/.") != ""
+                            ):
+                                if _match_candidate_str(
+                                    joined_pat,
+                                    rel_dir=rel_dir,
+                                    source_rel=source_rel,
+                                    is_canon_wf=False,
+                                    trie=trie,
+                                    foreign_prefixes=foreign_prefixes,
+                                    from_structured=True,
+                                    scope_cand_paths=scope_cand_paths,
+                                ):
+                                    return True
                 elif isinstance(node, ast.Call):
-                    func_name = (
-                        node.func.id
-                        if isinstance(node.func, ast.Name)
-                        else (node.func.attr if isinstance(node.func, ast.Attribute) else None)
-                    )
-                    if func_name in _PY_ALWAYS_SHELL_FUNCS:
-                        cmd_node: ast.AST | None = node.args[0] if node.args else None
+                    ck = _call_kind(node)
+                    if ck == "shell_hazard":
+                        return True
+                    if ck == "always_shell":
+                        has_starred_args = any(isinstance(a, ast.Starred) for a in node.args)
+                        has_unpacked_kw = any(kw.arg is None for kw in node.keywords)
+                        cmd_node: ast.AST | None = (
+                            node.args[0] if (node.args and not isinstance(node.args[0], ast.Starred)) else None
+                        )
                         if cmd_node is None:
                             for kw in node.keywords:
                                 if kw.arg in ("cmd", "command"):
                                     cmd_node = kw.value
                                     break
+                        if cmd_node is None and (has_starred_args or has_unpacked_kw):
+                            return True
                         if isinstance(cmd_node, ast.Constant) and isinstance(cmd_node.value, str):
                             if _scan_command_string_tokens(
                                 cmd_node.value,
@@ -2420,20 +2982,49 @@ def _extract_privileged_referenced_site_paths(
                                 return True
                         else:
                             return True
-                    elif func_name in _PY_SUBPROCESS_FUNCS:
-                        is_shell_kw = False
+                    elif ck == "subprocess":
+                        explicit_shell_false = False
+                        could_be_shell = False
+                        has_dynamic_kw = False
+                        dict_args_node: ast.AST | None = None
                         for kw in node.keywords:
                             if kw.arg == "shell":
-                                if not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
-                                    is_shell_kw = True
-                                break
-                        cmd_node = node.args[0] if node.args else None
+                                if isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                                    explicit_shell_false = True
+                                else:
+                                    could_be_shell = True
+                            elif kw.arg is None:
+                                # R20 H2: Conservatively inspect unpacked `**kwargs` mappings!
+                                if isinstance(kw.value, ast.Dict) and all(
+                                    isinstance(k, ast.Constant) and isinstance(k.value, str) for k in kw.value.keys
+                                ):
+                                    for dk, dv in zip(kw.value.keys, kw.value.values):
+                                        assert isinstance(dk, ast.Constant) and isinstance(dk.value, str)
+                                        if dk.value == "shell":
+                                            if not (isinstance(dv, ast.Constant) and dv.value is False):
+                                                could_be_shell = True
+                                        elif dk.value == "args" and dict_args_node is None:
+                                            dict_args_node = dv
+                                else:
+                                    has_dynamic_kw = True
+                                    could_be_shell = True
+                        if explicit_shell_false:
+                            could_be_shell = False
+                        elif len(node.args) >= 9 or any(isinstance(a, ast.Starred) for a in node.args):
+                            could_be_shell = True
+
+                        cmd_node = (
+                            node.args[0] if (node.args and not isinstance(node.args[0], ast.Starred)) else None
+                        )
                         if cmd_node is None:
                             for kw in node.keywords:
                                 if kw.arg == "args":
                                     cmd_node = kw.value
                                     break
-                        if is_shell_kw:
+                        if cmd_node is None:
+                            cmd_node = dict_args_node
+
+                        if could_be_shell:
                             if isinstance(cmd_node, ast.Constant) and isinstance(cmd_node.value, str):
                                 if _scan_command_string_tokens(
                                     cmd_node.value,
@@ -2462,37 +3053,27 @@ def _extract_privileged_referenced_site_paths(
                                         return True
                             else:
                                 return True
-                        elif isinstance(cmd_node, (ast.List, ast.Tuple)) and cmd_node.elts:
-                            # Detect explicit shell invocation without `shell=True` (e.g. `["sh", "-c", "cat *"]` or `["/usr/bin/env", "bash", "-c", ...]`)
-                            invokes_shell = False
-                            e0 = cmd_node.elts[0]
-                            if isinstance(e0, ast.Constant) and isinstance(e0.value, str):
-                                b0 = posixpath.basename(e0.value).lower()
-                                if b0 in _SHELL_INTERPRETER_BASENAMES:
-                                    invokes_shell = True
-                                elif b0 == "env" and len(cmd_node.elts) >= 2:
-                                    e1 = cmd_node.elts[1]
-                                    if isinstance(e1, ast.Constant) and isinstance(e1.value, str):
-                                        if posixpath.basename(e1.value).lower() in _SHELL_INTERPRETER_BASENAMES:
-                                            invokes_shell = True
-                            if invokes_shell:
-                                if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in cmd_node.elts):
-                                    for e in cmd_node.elts:
-                                        assert isinstance(e, ast.Constant) and isinstance(e.value, str)
-                                        if _scan_command_string_tokens(
-                                            e.value,
-                                            rel_dir=rel_dir,
-                                            source_rel=source_rel,
-                                            is_canon_wf=False,
-                                            trie=trie,
-                                            foreign_prefixes=foreign_prefixes,
-                                            scope_cand_paths=scope_cand_paths,
-                                        ):
-                                            return True
-                                else:
+                        else:
+                            if (node.args and isinstance(node.args[0], ast.Starred)) or (
+                                cmd_node is None and has_dynamic_kw
+                            ):
+                                return True
+                            if isinstance(cmd_node, (ast.List, ast.Tuple)):
+                                if _scan_argv_shell_invocation(cmd_node.elts):
                                     return True
-                for child in ast.iter_child_nodes(node):
-                    stack.append(child)
+                    elif ck == "exec":
+                        # Check explicit shell invocation via `create_subprocess_exec`, `os.exec*`/`spawn*`, `pty.spawn`.
+                        if node.args:
+                            if isinstance(node.args[0], (ast.List, ast.Tuple)):
+                                if _scan_argv_shell_invocation(node.args[0].elts):
+                                    return True
+                            else:
+                                # `create_subprocess_exec("sh", "-c", "cat *")` or `os.execvp("sh", ["sh", "-c", "cat *"])`
+                                if len(node.args) >= 2 and isinstance(node.args[1], (ast.List, ast.Tuple)):
+                                    if _scan_argv_shell_invocation([node.args[0], *node.args[1].elts]):
+                                        return True
+                                elif _scan_argv_shell_invocation(node.args):
+                                    return True
             return False
 
         def _scan_text_chunk(
@@ -2693,7 +3274,7 @@ def _extract_privileged_referenced_site_paths(
             return False
 
         # Scan `.github/workflows/` first, then scoped helpers/actions (so inherited candidate+foreign checkout
-        # scopes propagate transitively before unscoped helpers run), then remaining files (R16-R19).
+        # scopes propagate transitively before unscoped helpers run), then remaining files (R16-R20).
         wf_queue: list[str] = [r for r in queue if r.startswith(".github/workflows/")]
         rest_queue: list[str] = [r for r in queue if not r.startswith(".github/workflows/")]
         wf_idx = 0
@@ -2701,6 +3282,249 @@ def _extract_privileged_referenced_site_paths(
         scoped_idx = 0
         files_scanned = 0
         scanned_bytes = 0
+        parsed_action_cache: dict[str, dict[str, Any]] = {}
+        bytes_charged_files: set[str] = set()
+        action_effect_cache: dict[
+            tuple[str, frozenset[str], frozenset[str], tuple[tuple[str, str], ...]],
+            tuple[frozenset[str], frozenset[str], frozenset[str]],
+        ] = {}
+
+        def _load_action_doc_cached(action_rel: str) -> tuple[dict[str, Any] | None, bool]:
+            """Read and strictly parse a local composite action YAML once, sharing the global byte budget (R20 H1)."""
+            nonlocal scanned_bytes
+            if action_rel in parsed_action_cache:
+                return parsed_action_cache[action_rel], False
+            if action_rel not in all_files:
+                return None, False
+            _, dec_sz = all_files[action_rel]
+            rem_b = MAX_PRIV_DEP_SCAN_BYTES - scanned_bytes
+            if dec_sz > MAX_FILE_BYTES or dec_sz > rem_b:
+                return None, True
+            raw_b = _read_rel_bytes_pinned(action_rel, max_read_bytes=min(MAX_FILE_BYTES, rem_b))
+            if raw_b is None:
+                return None, True
+            if action_rel not in bytes_charged_files:
+                bytes_charged_files.add(action_rel)
+                scanned_bytes += len(raw_b)
+            if not raw_b:
+                parsed_action_cache[action_rel] = {}
+                return {}, False
+            act_text = raw_b.decode("utf-8", errors="ignore")
+            try:
+                doc = _parse_workflow_yaml_strict(
+                    act_text, max_nodes=MAX_PRIV_DEP_JSON_NODES, max_lines=MAX_PRIV_DEP_YAML_LINES
+                )
+            except _WorkflowYamlUnsupported:
+                return None, True
+            parsed_action_cache[action_rel] = doc
+            return doc, False
+
+        def _resolve_local_action_targets(
+            uses_str: str,
+            *,
+            rel_dir: str,
+            trie: Mapping[str, Any],
+            foreign_prefixes: frozenset[str],
+        ) -> tuple[list[str], bool]:
+            """Resolve a step's local `uses:` reference to repo-relative `action.yml`/`action.yaml` path(s) (R20 H1)."""
+            s = uses_str.strip()
+            if not s or len(s) > 1024:
+                return [], len(s) > 1024
+            m_act = _WF_ACTION_PATH_PREFIX_RE.match(s)
+            if m_act is not None:
+                tail = s[m_act.end() :]
+                cand_root = posixpath.normpath(posixpath.join(rel_dir, tail) if rel_dir else tail)
+                raw_cands = [cand_root] if not cand_root.startswith("..") else []
+            elif s.startswith("./") or s.startswith("../"):
+                trimmed = _strip_leading_dot_slashes(s)
+                cand_root = posixpath.normpath(trimmed)
+                raw_cands, exhausted = _peel_checkout_budgeted(
+                    cand_root, trie=trie, foreign_prefixes=foreign_prefixes
+                )
+                if exhausted:
+                    return [], True
+                if rel_dir and s.startswith("../"):
+                    rel_opt = posixpath.normpath(posixpath.join(rel_dir, s))
+                    if not rel_opt.startswith("..") and rel_opt not in raw_cands:
+                        raw_cands.append(rel_opt)
+            else:
+                return [], False
+
+            found: list[str] = []
+            for cand in raw_cands:
+                if not cand or cand == "." or cand.startswith(".."):
+                    continue
+                if cand in all_files and posixpath.basename(cand).lower() in ("action.yml", "action.yaml"):
+                    if cand not in found:
+                        found.append(cand)
+                for meta_name in ("action.yml", "action.yaml"):
+                    meta_rel = f"{cand}/{meta_name}"
+                    if meta_rel in all_files and meta_rel not in found:
+                        found.append(meta_rel)
+            return found, False
+
+        def _build_child_action_inputs(
+            act_doc: Mapping[str, Any],
+            step_with: Any,
+            parent_inputs: Mapping[str, str] | None,
+        ) -> dict[str, str]:
+            out_inputs: dict[str, str] = {}
+            declared_inputs = act_doc.get("inputs")
+            if isinstance(declared_inputs, dict):
+                for ik, iv in declared_inputs.items():
+                    if isinstance(ik, str) and isinstance(iv, dict):
+                        dval = iv.get("default")
+                        if isinstance(dval, str):
+                            out_inputs[ik] = dval
+            if isinstance(step_with, dict):
+                for wk, wv in step_with.items():
+                    if isinstance(wk, str) and isinstance(wv, str):
+                        resolved = _resolve_workflow_input_expr(wv, parent_inputs)
+                        if resolved is not None:
+                            out_inputs[wk] = resolved
+            return out_inputs
+
+        def _apply_steps_with_composite_effects(
+            steps: list[Any],
+            *,
+            rel_dir: str,
+            source_rel: str,
+            init_cand: frozenset[str],
+            init_foreign: frozenset[str],
+            inputs_map: Mapping[str, str] | None = None,
+            depth: int = 0,
+            visiting: frozenset[str] = frozenset(),
+            scan_steps: bool = True,
+        ) -> tuple[frozenset[str], frozenset[str], frozenset[str], bool]:
+            """Execute steps in order, carrying direct AND nested composite-action checkouts to later steps (R20 H1)."""
+            nonlocal resolve_steps
+            cur_cand: set[str] = set(init_cand)
+            cur_foreign: set[str] = set(init_foreign)
+            union_cand: set[str] = set(init_cand)
+            cached_scope_key: tuple[frozenset[str], frozenset[str]] | None = None
+            step_trie: Mapping[str, Any] = _DEFAULT_CHECKOUT_TRIE
+
+            def _ensure_trie() -> tuple[Mapping[str, Any], frozenset[str], frozenset[str]]:
+                nonlocal cached_scope_key, step_trie
+                fc = frozenset(cur_cand)
+                ff = frozenset(cur_foreign)
+                key = (fc, ff)
+                if key != cached_scope_key:
+                    cached_scope_key = key
+                    step_trie = (
+                        _build_checkout_trie((_CHECKOUT_PREFIX_NAMES - ff) | fc)
+                        if (fc or ff)
+                        else _DEFAULT_CHECKOUT_TRIE
+                    )
+                return step_trie, fc, ff
+
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                trie_now, fc_now, ff_now = _ensure_trie()
+                step_is_cond = "if" in step and step.get("if") is not None
+
+                co_path, is_foreign = _extract_step_checkout(
+                    step, site_repo_slug=site_repo_slug, inputs_map=inputs_map
+                )
+                if co_path is not None:
+                    if is_foreign:
+                        if not step_is_cond:
+                            cur_foreign.add(co_path)
+                            cur_foreign.add(co_path.lower())
+                            cur_cand.discard(co_path)
+                    else:
+                        cur_cand.add(co_path)
+                        union_cand.add(co_path)
+                        cur_foreign.discard(co_path)
+                        cur_foreign.discard(co_path.lower())
+                else:
+                    raw_uses = step.get("uses")
+                    if isinstance(raw_uses, str):
+                        act_rels, exhausted = _resolve_local_action_targets(
+                            raw_uses, rel_dir=rel_dir, trie=trie_now, foreign_prefixes=ff_now
+                        )
+                        if exhausted:
+                            return frozenset(), frozenset(), frozenset(), True
+                        for act_rel in act_rels:
+                            resolve_steps += 1
+                            if resolve_steps > MAX_PRIV_DEP_RESOLVE_STEPS:
+                                return frozenset(), frozenset(), frozenset(), True
+                            if act_rel in visiting:
+                                continue
+                            if depth >= MAX_PRIV_DEP_ACTION_DEPTH:
+                                return frozenset(), frozenset(), frozenset(), True
+                            act_doc, load_failed = _load_action_doc_cached(act_rel)
+                            if load_failed:
+                                return frozenset(), frozenset(), frozenset(), True
+                            sub_cand: frozenset[str] = fc_now
+                            sub_foreign: frozenset[str] = ff_now
+                            sub_union: frozenset[str] = fc_now
+                            if (
+                                isinstance(act_doc, dict)
+                                and isinstance(act_doc.get("runs"), dict)
+                                and isinstance(act_doc["runs"].get("steps"), list)
+                            ):
+                                child_inputs = _build_child_action_inputs(act_doc, step.get("with"), inputs_map)
+                                cache_key = (
+                                    act_rel,
+                                    fc_now,
+                                    ff_now,
+                                    tuple(sorted(child_inputs.items())),
+                                )
+                                cached_eff = action_effect_cache.get(cache_key)
+                                if cached_eff is not None and not (visiting & {act_rel}):
+                                    sub_cand, sub_foreign, sub_union = cached_eff
+                                else:
+                                    sub_cand, sub_foreign, sub_union, sub_failed = _apply_steps_with_composite_effects(
+                                        act_doc["runs"]["steps"],
+                                        rel_dir=posixpath.dirname(act_rel),
+                                        source_rel=act_rel,
+                                        init_cand=fc_now,
+                                        init_foreign=ff_now,
+                                        inputs_map=child_inputs,
+                                        depth=depth + 1,
+                                        visiting=visiting | {act_rel},
+                                        scan_steps=False,
+                                    )
+                                    if sub_failed:
+                                        return frozenset(), frozenset(), frozenset(), True
+                                    if len(action_effect_cache) < 4096:
+                                        action_effect_cache[cache_key] = (sub_cand, sub_foreign, sub_union)
+                            if scan_steps:
+                                # Propagate caller's pre-call scope (plus any input-resolved candidate checkouts)
+                                # into the composite action so its own scan sees both inherited and caller-parameterized dirs.
+                                prop_cand = fc_now | (sub_union - fc_now) if step.get("with") else fc_now
+                                if _propagate_scope(act_rel, prop_cand, ff_now):
+                                    return frozenset(), frozenset(), frozenset(), True
+                            # Carry composite checkout effects back to later steps of the invoking job/action!
+                            added_cand = sub_cand - fc_now
+                            added_union = sub_union - fc_now
+                            cur_cand.update(added_cand)
+                            union_cand.update(added_union)
+                            for cp in added_union:
+                                cur_foreign.discard(cp)
+                                cur_foreign.discard(cp.lower())
+                            if not step_is_cond:
+                                added_foreign = sub_foreign - ff_now
+                                for fp in added_foreign:
+                                    if fp not in cur_cand and fp.lower() not in {c.lower() for c in cur_cand}:
+                                        cur_foreign.add(fp)
+
+                if scan_steps:
+                    trie_post, fc_post, ff_post = _ensure_trie()
+                    if _scan_workflow_node(
+                        step,
+                        rel_dir=rel_dir,
+                        source_rel=source_rel,
+                        trie=trie_post,
+                        foreign_prefixes=ff_post,
+                        scope_cand_paths=fc_post,
+                        propagate_scope=True,
+                    ):
+                        return frozenset(), frozenset(), frozenset(), True
+
+            return frozenset(cur_cand), frozenset(cur_foreign), frozenset(union_cand), False
 
         while True:
             rel: str | None = None
@@ -2738,40 +3562,62 @@ def _extract_privileged_referenced_site_paths(
             files_scanned += 1
             scanned_files.add(rel)
 
-            _, declared_size = all_files[rel]
-            remaining_bytes = MAX_PRIV_DEP_SCAN_BYTES - scanned_bytes
-            if declared_size > MAX_FILE_BYTES or declared_size > remaining_bytes:
-                return _bind_all_conservatively()
-            raw_bytes = _read_rel_bytes_pinned(rel, max_read_bytes=min(MAX_FILE_BYTES, remaining_bytes))
-            if raw_bytes is None:
-                return _bind_all_conservatively()
-            scanned_bytes += len(raw_bytes)
+            is_json_file = rel.lower().endswith(".json")
+            is_python_file = rel.lower().endswith(".py")
+            is_action_manifest = posixpath.basename(rel).lower() in ("action.yml", "action.yaml")
             rel_dir = posixpath.dirname(rel)
 
-            # M2 + R14 M3: Validate `.json` sources strictly (rejecting empty, non-UTF-8, and non-JSON
-            # numeric constants `NaN`/`Infinity`/`-Infinity`) BEFORE empty-file skip OR lossy decoding!
-            is_json_file = rel.lower().endswith(".json")
-            parsed_json: Any = None
-            if is_json_file:
-                if not raw_bytes or len(raw_bytes) > MAX_PRIV_DEP_JSON_BYTES:
+            if is_action_manifest and rel in parsed_action_cache:
+                raw_bytes = b""
+                text = ""
+                parsed_json = None
+                is_canon_wf = False
+            else:
+                _, declared_size = all_files[rel]
+                remaining_bytes = MAX_PRIV_DEP_SCAN_BYTES - scanned_bytes
+                # R20 M2: Enforce per-type size caps BEFORE reading/decoding oversized Python or JSON helpers!
+                if is_python_file and declared_size > MAX_PRIV_DEP_PYTHON_BYTES:
                     return _bind_all_conservatively()
-                try:
-                    strict_json_text = raw_bytes.decode("utf-8")
-                    parsed_json = json.loads(strict_json_text, parse_constant=_reject_json_constant)
-                except Exception:  # noqa: BLE001
+                if is_json_file and declared_size > MAX_PRIV_DEP_JSON_BYTES:
                     return _bind_all_conservatively()
-            elif not raw_bytes:
-                continue
+                if declared_size > MAX_FILE_BYTES or declared_size > remaining_bytes:
+                    return _bind_all_conservatively()
+                max_rb = min(MAX_FILE_BYTES, remaining_bytes)
+                if is_python_file:
+                    max_rb = min(max_rb, MAX_PRIV_DEP_PYTHON_BYTES)
+                elif is_json_file:
+                    max_rb = min(max_rb, MAX_PRIV_DEP_JSON_BYTES)
+                raw_bytes = _read_rel_bytes_pinned(rel, max_read_bytes=max_rb)
+                if raw_bytes is None:
+                    return _bind_all_conservatively()
+                if rel not in bytes_charged_files:
+                    bytes_charged_files.add(rel)
+                    scanned_bytes += len(raw_bytes)
 
-            is_canon_wf = bool(
-                rel in _STANDARD_RELEASE_WORKFLOW_PATHS
-                and canon_release_wf_sha is not None
-                and hmac.compare_digest(hashlib.sha256(raw_bytes).hexdigest(), canon_release_wf_sha)
-            )
-            if is_canon_wf:
-                continue
+                # M2 + R14 M3: Validate `.json` sources strictly (rejecting empty, non-UTF-8, and non-JSON
+                # numeric constants `NaN`/`Infinity`/`-Infinity`) BEFORE empty-file skip OR lossy decoding!
+                parsed_json = None
+                if is_json_file:
+                    if not raw_bytes or len(raw_bytes) > MAX_PRIV_DEP_JSON_BYTES:
+                        return _bind_all_conservatively()
+                    try:
+                        strict_json_text = raw_bytes.decode("utf-8")
+                        parsed_json = json.loads(strict_json_text, parse_constant=_reject_json_constant)
+                    except Exception:  # noqa: BLE001
+                        return _bind_all_conservatively()
+                elif not raw_bytes:
+                    continue
 
-            text = strict_json_text if is_json_file else raw_bytes.decode("utf-8", errors="ignore")
+                is_canon_wf = bool(
+                    rel in _STANDARD_RELEASE_WORKFLOW_PATHS
+                    and canon_release_wf_sha is not None
+                    and hmac.compare_digest(hashlib.sha256(raw_bytes).hexdigest(), canon_release_wf_sha)
+                )
+                if is_canon_wf:
+                    continue
+
+                text = strict_json_text if is_json_file else raw_bytes.decode("utf-8", errors="ignore")
+
             is_workflow_yaml = rel.startswith(".github/workflows/") and rel.lower().endswith((".yml", ".yaml"))
 
             if is_workflow_yaml:
@@ -2787,27 +3633,47 @@ def _extract_privileged_referenced_site_paths(
                             return _bind_all_conservatively()
                     elif top_k == "jobs" and isinstance(top_v, dict):
                         for _job_id, job_obj in top_v.items():
-                            job_cand_s, job_foreign_s = _extract_job_checkout_scope(
-                                job_obj, site_repo_slug=site_repo_slug
-                            )
-                            job_cand_paths = frozenset(job_cand_s)
-                            job_foreign_paths = frozenset(job_foreign_s)
-                            if job_cand_paths or job_foreign_paths:
-                                job_trie: Mapping[str, Any] = _build_checkout_trie(
-                                    (_CHECKOUT_PREFIX_NAMES - job_foreign_paths) | job_cand_paths
+                            if isinstance(job_obj, dict) and isinstance(job_obj.get("steps"), list):
+                                _f_cand, f_foreign, u_cand, failed_steps = _apply_steps_with_composite_effects(
+                                    job_obj["steps"],
+                                    rel_dir=rel_dir,
+                                    source_rel=rel,
+                                    init_cand=frozenset(),
+                                    init_foreign=frozenset(),
+                                    scan_steps=True,
                                 )
+                                if failed_steps:
+                                    return _bind_all_conservatively()
+                                rem_foreign = frozenset(
+                                    fp for fp in f_foreign if fp not in u_cand and fp.lower() not in {c.lower() for c in u_cand}
+                                )
+                                rem_trie: Mapping[str, Any] = (
+                                    _build_checkout_trie((_CHECKOUT_PREFIX_NAMES - rem_foreign) | u_cand)
+                                    if (u_cand or rem_foreign)
+                                    else _DEFAULT_CHECKOUT_TRIE
+                                )
+                                non_step_job = {jk: jv for jk, jv in job_obj.items() if jk != "steps"}
+                                if non_step_job and _scan_workflow_node(
+                                    non_step_job,
+                                    rel_dir=rel_dir,
+                                    source_rel=rel,
+                                    trie=rem_trie,
+                                    foreign_prefixes=rem_foreign,
+                                    scope_cand_paths=u_cand,
+                                    propagate_scope=True,
+                                ):
+                                    return _bind_all_conservatively()
                             else:
-                                job_trie = _DEFAULT_CHECKOUT_TRIE
-                            if _scan_workflow_node(
-                                job_obj,
-                                rel_dir=rel_dir,
-                                source_rel=rel,
-                                trie=job_trie,
-                                foreign_prefixes=job_foreign_paths,
-                                scope_cand_paths=job_cand_paths,
-                                propagate_scope=True,
-                            ):
-                                return _bind_all_conservatively()
+                                if _scan_workflow_node(
+                                    job_obj,
+                                    rel_dir=rel_dir,
+                                    source_rel=rel,
+                                    trie=_DEFAULT_CHECKOUT_TRIE,
+                                    foreign_prefixes=frozenset(),
+                                    scope_cand_paths=frozenset(),
+                                    propagate_scope=True,
+                                ):
+                                    return _bind_all_conservatively()
                     else:
                         if _scan_workflow_node(
                             top_v,
@@ -2889,7 +3755,7 @@ def _extract_privileged_referenced_site_paths(
                         if nodes + len(stack) + len(obj) > MAX_PRIV_DEP_JSON_NODES:
                             return _bind_all_conservatively()
                         stack.extend(obj)
-            elif rel.lower().endswith(".py"):
+            elif is_python_file:
                 if _scan_python_ast(
                     text,
                     rel_dir=rel_dir,
@@ -2899,33 +3765,63 @@ def _extract_privileged_referenced_site_paths(
                     scope_cand_paths=inherited_cand,
                 ):
                     return _bind_all_conservatively()
-            elif posixpath.basename(rel).lower() in ("action.yml", "action.yaml"):
-                try:
-                    act_doc = _parse_workflow_yaml_strict(
-                        text, max_nodes=MAX_PRIV_DEP_JSON_NODES, max_lines=MAX_PRIV_DEP_YAML_LINES
+            elif is_action_manifest:
+                if rel in parsed_action_cache:
+                    act_doc = parsed_action_cache[rel]
+                else:
+                    try:
+                        act_doc = _parse_workflow_yaml_strict(
+                            text, max_nodes=MAX_PRIV_DEP_JSON_NODES, max_lines=MAX_PRIV_DEP_YAML_LINES
+                        )
+                    except _WorkflowYamlUnsupported:
+                        return _bind_all_conservatively()
+                    parsed_action_cache[rel] = act_doc
+                runs_obj = act_doc.get("runs")
+                if isinstance(runs_obj, dict) and isinstance(runs_obj.get("steps"), list):
+                    _a_cand, a_foreign, a_union, act_failed = _apply_steps_with_composite_effects(
+                        runs_obj["steps"],
+                        rel_dir=rel_dir,
+                        source_rel=rel,
+                        init_cand=inherited_cand,
+                        init_foreign=inherited_foreign,
+                        visiting=frozenset({rel}),
+                        scan_steps=True,
                     )
-                except _WorkflowYamlUnsupported:
-                    return _bind_all_conservatively()
-                act_cand_s, act_foreign_s = _extract_job_checkout_scope(
-                    act_doc.get("runs"), site_repo_slug=site_repo_slug
-                )
-                eff_cand = inherited_cand | frozenset(act_cand_s)
-                eff_foreign = (inherited_foreign - frozenset(act_cand_s)) | frozenset(act_foreign_s)
-                eff_trie: Mapping[str, Any] = (
-                    _build_checkout_trie((_CHECKOUT_PREFIX_NAMES - eff_foreign) | eff_cand)
-                    if (eff_cand or eff_foreign)
-                    else _DEFAULT_CHECKOUT_TRIE
-                )
-                if _scan_workflow_node(
-                    act_doc,
-                    rel_dir=rel_dir,
-                    source_rel=rel,
-                    trie=eff_trie,
-                    foreign_prefixes=eff_foreign,
-                    scope_cand_paths=eff_cand,
-                    propagate_scope=True,
-                ):
-                    return _bind_all_conservatively()
+                    if act_failed:
+                        return _bind_all_conservatively()
+                    rem_act_foreign = frozenset(
+                        fp for fp in a_foreign if fp not in a_union and fp.lower() not in {c.lower() for c in a_union}
+                    )
+                    eff_trie: Mapping[str, Any] = (
+                        _build_checkout_trie((_CHECKOUT_PREFIX_NAMES - rem_act_foreign) | a_union)
+                        if (a_union or rem_act_foreign)
+                        else _DEFAULT_CHECKOUT_TRIE
+                    )
+                    non_step_act = {
+                        ak: ({rk: rv for rk, rv in av.items() if rk != "steps"} if ak == "runs" else av)
+                        for ak, av in act_doc.items()
+                    }
+                    if _scan_workflow_node(
+                        non_step_act,
+                        rel_dir=rel_dir,
+                        source_rel=rel,
+                        trie=eff_trie,
+                        foreign_prefixes=rem_act_foreign,
+                        scope_cand_paths=a_union,
+                        propagate_scope=True,
+                    ):
+                        return _bind_all_conservatively()
+                else:
+                    if _scan_workflow_node(
+                        act_doc,
+                        rel_dir=rel_dir,
+                        source_rel=rel,
+                        trie=file_trie,
+                        foreign_prefixes=inherited_foreign,
+                        scope_cand_paths=inherited_cand,
+                        propagate_scope=True,
+                    ):
+                        return _bind_all_conservatively()
             else:
                 if _scan_text_chunk(
                     text,

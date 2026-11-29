@@ -4121,6 +4121,225 @@ class ReleasePipelineTests(unittest.TestCase):
             self.assertEqual(len(m4_staged), 1)
             shutil.rmtree(m4_staged[0], ignore_errors=True)
 
+    def test_r20_composite_checkout_python_alias_fstring_and_preparse_budget_regressions(self) -> None:
+        """Direct regression suite for Round 20 findings: H1, H2, M1, M2."""
+        import ast
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # R20 H1 (direct & nested composite checkout persistence + separate-job negative control):
+            # 1) Direct composite action checks out candidate into `custom-dir`; later caller step reads it.
+            s1a, s1b = d / "h1-dir-a", d / "h1-dir-b"
+            for root, trust_val in ((s1a, '{"v": 1}\n'), (s1b, '{"v": 2}\n')):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / ".github" / "actions" / "prep").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(trust_val, encoding="utf-8")
+                (root / ".github" / "actions" / "prep" / "action.yml").write_text(
+                    "name: prep\n"
+                    "runs:\n"
+                    "  using: composite\n"
+                    "  steps:\n"
+                    "    - uses: actions/checkout@v4\n"
+                    "      with:\n"
+                    "        path: custom-dir\n",
+                    encoding="utf-8",
+                )
+                (root / ".github" / "workflows" / "ci.yml").write_text(
+                    "on: [push]\n"
+                    "jobs:\n"
+                    "  caller:\n"
+                    "    steps:\n"
+                    "      - uses: ./.github/actions/prep\n"
+                    "      - run: cat custom-dir/host-1-trust.json\n",
+                    encoding="utf-8",
+                )
+            self.assertIsNotNone(
+                _RP.classify_site_diff_plugin_free(s1a, s1b, site_repo="org/site-private"),
+                "R20 H1: checkout made by composite action must persist into later caller steps",
+            )
+
+            # 2) Nested composite actions: outer -> inner checks out candidate into `deep-dir`;
+            # later caller step reads `deep-dir/host-1-trust.json`.
+            s2a, s2b = d / "h1-nest-a", d / "h1-nest-b"
+            for root, trust_val in ((s2a, '{"v": 1}\n'), (s2b, '{"v": 2}\n')):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / ".github" / "actions" / "outer").mkdir(parents=True)
+                (root / ".github" / "actions" / "inner").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(trust_val, encoding="utf-8")
+                (root / ".github" / "actions" / "inner" / "action.yml").write_text(
+                    "name: inner\n"
+                    "runs:\n"
+                    "  using: composite\n"
+                    "  steps:\n"
+                    "    - uses: actions/checkout@v4\n"
+                    "      with:\n"
+                    "        path: deep-dir\n",
+                    encoding="utf-8",
+                )
+                (root / ".github" / "actions" / "outer" / "action.yml").write_text(
+                    "name: outer\n"
+                    "runs:\n"
+                    "  using: composite\n"
+                    "  steps:\n"
+                    "    - uses: ./.github/actions/inner\n",
+                    encoding="utf-8",
+                )
+                (root / ".github" / "workflows" / "ci.yml").write_text(
+                    "on: [push]\n"
+                    "jobs:\n"
+                    "  caller:\n"
+                    "    steps:\n"
+                    "      - uses: ./.github/actions/outer\n"
+                    "      - run: cat deep-dir/host-1-trust.json\n",
+                    encoding="utf-8",
+                )
+            self.assertIsNotNone(
+                _RP.classify_site_diff_plugin_free(s2a, s2b, site_repo="org/site-private"),
+                "R20 H1: checkout made by nested composite action must persist into later caller steps",
+            )
+
+            # 3) Negative control for R20 H1: a separate job in the same workflow that does NOT call
+            # the composite action must NOT inherit `custom-dir` as a candidate checkout prefix!
+            s3a, s3b = d / "h1-neg-a", d / "h1-neg-b"
+            for root, trust_val in ((s3a, '{"v": 1}\n'), (s3b, '{"v": 2}\n')):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / ".github" / "actions" / "prep").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(trust_val, encoding="utf-8")
+                (root / ".github" / "actions" / "prep" / "action.yml").write_text(
+                    "name: prep\n"
+                    "runs:\n"
+                    "  using: composite\n"
+                    "  steps:\n"
+                    "    - uses: actions/checkout@v4\n"
+                    "      with:\n"
+                    "        path: custom-dir\n",
+                    encoding="utf-8",
+                )
+                (root / ".github" / "workflows" / "ci.yml").write_text(
+                    "on: [push]\n"
+                    "jobs:\n"
+                    "  prep_job:\n"
+                    "    steps:\n"
+                    "      - uses: ./.github/actions/prep\n"
+                    "      - run: echo prep done\n"
+                    "  other_job:\n"
+                    "    steps:\n"
+                    "      - run: cat custom-dir/host-1-trust.json\n",
+                    encoding="utf-8",
+                )
+            self.assertIsNone(
+                _RP.classify_site_diff_plugin_free(s3a, s3b, site_repo="org/site-private"),
+                "R20 H1 negative control: separate job must not inherit composite checkout prefix",
+            )
+
+            # R20 H2: Renamed Python shell API imports, local aliases, and unpacked `**kwargs` on subprocess!
+            for case_name, py_body in (
+                (
+                    "renamed_os_system",
+                    'from os import system as run_cmd\nrun_cmd("cat *")\n',
+                ),
+                (
+                    "renamed_mod_local_alias",
+                    'import subprocess as sp\nrunner = sp.run\nrunner("cat *", shell=True)\n',
+                ),
+                (
+                    "unpacked_kwargs_shell",
+                    'import subprocess as sp\nopts = {"shell": True}\nsp.run("cat *", **opts)\n',
+                ),
+                (
+                    "unpacked_kwargs_dynamic_args",
+                    'import subprocess as sp\nopts = {"args": "cat *", "shell": True}\nsp.run(**opts)\n',
+                ),
+            ):
+                sa, sb = d / f"h2-{case_name}-a", d / f"h2-{case_name}-b"
+                for root, trust_val in ((sa, '{"v": 1}\n'), (sb, '{"v": 2}\n')):
+                    (root / "scripts").mkdir(parents=True)
+                    (root / "host-1-trust.json").write_text(trust_val, encoding="utf-8")
+                    (root / "scripts" / "helper.py").write_text(py_body, encoding="utf-8")
+                self.assertIsNotNone(
+                    _RP.classify_site_diff_plugin_free(sa, sb),
+                    f"R20 H2 failed to bind root trust file for case {case_name}",
+                )
+
+            # R20 M1: Informational Python negative controls (`platform.system()` & formatted status-only log)
+            # must NOT overbind ordinary root files, while file-consuming f-strings STILL bind!
+            m1_neg_a, m1_neg_b = d / "m1-neg-a", d / "m1-neg-b"
+            info_py = (
+                "import logging\n"
+                "import platform\n"
+                "from platform import system\n"
+                "logger = logging.getLogger(__name__)\n"
+                "status = 'ok'\n"
+                "os_name = platform.system()\n"
+                "os_name2 = system()\n"
+                "logging.info(f'{status}')\n"
+                "logger.info(f'{status}')\n"
+                "msg = f'{status}'\n"
+                "logging.info(msg)\n"
+                "print(f'os={os_name} ({os_name2}) status={status}')\n"
+            )
+            for root, trust_val in ((m1_neg_a, '{"v": 1}\n'), (m1_neg_b, '{"v": 2}\n')):
+                (root / "scripts").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(trust_val, encoding="utf-8")
+                (root / "scripts" / "info.py").write_text(info_py, encoding="utf-8")
+            exact_neg, dir_neg, inc_neg = _RP._extract_privileged_referenced_site_paths(m1_neg_a)
+            self.assertFalse(inc_neg)
+            self.assertNotIn("host-1-trust.json", exact_neg)
+            self.assertIsNone(
+                _RP.classify_site_diff_plugin_free(m1_neg_a, m1_neg_b),
+                "R20 M1 negative control: platform.system() and status-only formatted logs must not trigger hold",
+            )
+
+            # R20 M1 positive controls: f-strings flowing into file/path consumers MUST still bind!
+            for pos_name, pos_py in (
+                ("open_fstring", 'idx = 1\nwith open(f"host-{idx}-trust.json") as fh:\n    fh.read()\n'),
+                ("var_to_path", 'from pathlib import Path\nidx = 1\np = f"host-{idx}-trust.json"\nPath(p).read_text()\n'),
+                ("open_bare_fstring", 'name = "host-1-trust.json"\nopen(f"{name}").read()\n'),
+            ):
+                pa, pb = d / f"m1-pos-{pos_name}-a", d / f"m1-pos-{pos_name}-b"
+                for root, trust_val in ((pa, '{"v": 1}\n'), (pb, '{"v": 2}\n')):
+                    (root / "scripts").mkdir(parents=True)
+                    (root / "host-1-trust.json").write_text(trust_val, encoding="utf-8")
+                    (root / "scripts" / "reader.py").write_text(pos_py, encoding="utf-8")
+                self.assertIsNotNone(
+                    _RP.classify_site_diff_plugin_free(pa, pb),
+                    f"R20 M1 positive control {pos_name} must still bind host-1-trust.json",
+                )
+
+            # R20 M2: Pre-parse Python byte cap, pre-parse token cap (BOTH before `ast.parse`),
+            # and pre-enqueue AST child cap on wide nodes!
+            m2_bytes = d / "m2-bytes"
+            (m2_bytes / "scripts").mkdir(parents=True)
+            (m2_bytes / "host-1-trust.json").write_text('{"v": 1}\n', encoding="utf-8")
+            (m2_bytes / "scripts" / "big.py").write_text("x = 1\n" * 200, encoding="utf-8")
+            with (
+                mock.patch.object(_RP, "MAX_PRIV_DEP_PYTHON_BYTES", 64),
+                mock.patch.object(ast, "parse", side_effect=AssertionError("ast.parse must not run on oversized .py")),
+            ):
+                _ex, _dr, inc_b = _RP._extract_privileged_referenced_site_paths(m2_bytes)
+            self.assertTrue(inc_b)
+
+            m2_toks = d / "m2-toks"
+            (m2_toks / "scripts").mkdir(parents=True)
+            (m2_toks / "host-1-trust.json").write_text('{"v": 1}\n', encoding="utf-8")
+            (m2_toks / "scripts" / "dense.py").write_text("x = (" + "1," * 80 + ")\n", encoding="utf-8")
+            with (
+                mock.patch.object(_RP, "MAX_PRIV_DEP_PYTHON_TOKENS", 30),
+                mock.patch.object(ast, "parse", side_effect=AssertionError("ast.parse must not run over token cap")),
+            ):
+                _ex, _dr, inc_t = _RP._extract_privileged_referenced_site_paths(m2_toks)
+            self.assertTrue(inc_t)
+
+            m2_wide = d / "m2-wide"
+            (m2_wide / "scripts").mkdir(parents=True)
+            (m2_wide / "host-1-trust.json").write_text('{"v": 1}\n', encoding="utf-8")
+            (m2_wide / "scripts" / "wide.py").write_text("x = (" + "1," * 40 + ")\n", encoding="utf-8")
+            with mock.patch.object(_RP, "MAX_PRIV_DEP_JSON_NODES", 20):
+                _ex, _dr, inc_w = _RP._extract_privileged_referenced_site_paths(m2_wide)
+            self.assertTrue(inc_w)
+
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")
         rel_text = (REPO / "deploy" / "ci" / "site-private-release.yml").read_text(encoding="utf-8")
