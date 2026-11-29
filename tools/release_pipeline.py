@@ -2056,9 +2056,9 @@ def _extract_step_checkout(
     site_repo_slug: str | None = None,
     inputs_map: Mapping[str, str] | None = None,
     expansion_budget_left: int = MAX_PRIV_DEP_INPUT_EXPANSION_BYTES,
-    inputs_index: tuple[dict[str, str], dict[str, int]] | None = None,
+    inputs_index_getter: Callable[[], tuple[tuple[dict[str, str], dict[str, int]] | None, bool]] | None = None,
 ) -> tuple[str | None, bool, int, bool]:
-    """Return `(norm_checkout_path, is_confirmed_foreign, expansion_bytes, unresolved_or_exhausted)` for an `actions/checkout` step (R17-R24)."""
+    """Return `(norm_checkout_path, is_confirmed_foreign, expansion_bytes, unresolved_or_exhausted)` for an `actions/checkout` step (R17-R25)."""
     if not isinstance(step, dict):
         return None, False, 0, False
     uses = step.get("uses")
@@ -2072,19 +2072,39 @@ def _extract_step_checkout(
         return None, False, 0, False
 
     used_bytes = 0
+    resolved_index: tuple[dict[str, str], dict[str, int]] | None = None
+    index_loaded = False
+
+    def _lazy_index() -> tuple[tuple[dict[str, str], dict[str, int]] | None, bool]:
+        nonlocal resolved_index, index_loaded
+        if not index_loaded:
+            index_loaded = True
+            if inputs_index_getter is not None:
+                resolved_index, idx_ex = inputs_index_getter()
+                if idx_ex:
+                    return None, True
+        return resolved_index, False
+
     raw_repo_val = with_map.get("repository")
     raw_repo: str | None = None
     if isinstance(raw_repo_val, str):
-        exp_repo, b_repo, ex_repo = _interpolate_workflow_inputs_bounded(
-            raw_repo_val.strip(),
-            inputs_map,
-            budget_left=expansion_budget_left,
-            inputs_index=inputs_index,
-        )
-        used_bytes += b_repo
-        if ex_repo:
-            return None, False, used_bytes, True
-        raw_repo = exp_repo.strip()
+        repo_s = raw_repo_val.strip()
+        if "${{" in repo_s and inputs_map:
+            idx_r, idx_ex = _lazy_index()
+            if idx_ex:
+                return None, False, used_bytes, True
+            exp_repo, b_repo, ex_repo = _interpolate_workflow_inputs_bounded(
+                repo_s,
+                inputs_map,
+                budget_left=expansion_budget_left,
+                inputs_index=idx_r,
+            )
+            used_bytes += b_repo
+            if ex_repo:
+                return None, False, used_bytes, True
+            raw_repo = exp_repo.strip()
+        else:
+            raw_repo = repo_s
     is_confirmed_foreign = False
     if raw_repo and not _WF_GITHUB_REPO_EXPR_RE.match(raw_repo) and "${{" not in raw_repo:
         repo_slug = _normalize_site_repo_slug(raw_repo)
@@ -2096,16 +2116,23 @@ def _extract_step_checkout(
     raw_path_val = with_map.get("path")
     if not isinstance(raw_path_val, str):
         return None, is_confirmed_foreign, used_bytes, False
-    exp_path, b_path, ex_path = _interpolate_workflow_inputs_bounded(
-        raw_path_val.strip(),
-        inputs_map,
-        budget_left=max(0, expansion_budget_left - used_bytes),
-        inputs_index=inputs_index,
-    )
-    used_bytes += b_path
-    if ex_path:
-        return None, is_confirmed_foreign, used_bytes, True
-    raw_path = exp_path.strip()
+    path_s = raw_path_val.strip()
+    if "${{" in path_s and inputs_map:
+        idx_p, idx_ex = _lazy_index()
+        if idx_ex:
+            return None, is_confirmed_foreign, used_bytes, True
+        exp_path, b_path, ex_path = _interpolate_workflow_inputs_bounded(
+            path_s,
+            inputs_map,
+            budget_left=max(0, expansion_budget_left - used_bytes),
+            inputs_index=idx_p,
+        )
+        used_bytes += b_path
+        if ex_path:
+            return None, is_confirmed_foreign, used_bytes, True
+        raw_path = exp_path.strip()
+    else:
+        raw_path = path_s
     if not raw_path:
         return None, is_confirmed_foreign, used_bytes, False
     # R22 H1: An unresolved `${{ ... }}` expression in a candidate checkout destination cannot be matched
@@ -3130,26 +3157,74 @@ def _extract_privileged_referenced_site_paths(
                                     after_ddash = True
                                     idx_e += 1
                                     continue
-                                if (
-                                    tok_s in ("-S", "--split-string")
-                                    or tok_s.startswith("--split-string=")
-                                    or (tok_s.startswith("-") and not tok_s.startswith("--") and "S" in tok_s[1:])
-                                ):
-                                    invokes_shell = True
-                                    break
-                                if tok_s in ("-u", "--unset", "-C", "--chdir", "-P"):
-                                    if idx_e + 1 < len(elts):
-                                        nxt_e = elts[idx_e + 1]
-                                        if not (isinstance(nxt_e, ast.Constant) and isinstance(nxt_e.value, str)):
-                                            return True
-                                    idx_e += 2
-                                    continue
-                                if tok_s.startswith("-"):
+                                if tok_s == "-":
+                                    # POSIX synonym for `-i`
                                     idx_e += 1
                                     continue
-                                if "=" in tok_s and not tok_s.startswith("="):
-                                    idx_e += 1
+                                if tok_s.startswith("--"):
+                                    if tok_s == "--split-string" or tok_s.startswith("--split-string="):
+                                        invokes_shell = True
+                                        break
+                                    if tok_s in (
+                                        "--unset",
+                                        "--chdir",
+                                        "--block-signal",
+                                        "--default-signal",
+                                        "--ignore-signal",
+                                        "--argv0",
+                                    ):
+                                        if idx_e + 1 < len(elts):
+                                            nxt_e = elts[idx_e + 1]
+                                            if not (isinstance(nxt_e, ast.Constant) and isinstance(nxt_e.value, str)):
+                                                return True
+                                        idx_e += 2
+                                        continue
+                                    if tok_s in ("--ignore-environment", "--null", "--debug") or tok_s.startswith(
+                                        (
+                                            "--unset=",
+                                            "--chdir=",
+                                            "--block-signal=",
+                                            "--default-signal=",
+                                            "--ignore-signal=",
+                                            "--argv0=",
+                                        )
+                                    ):
+                                        idx_e += 1
+                                        continue
+                                    # Unknown long option: cannot determine whether next token is an operand -> fail closed!
+                                    return True
+                                if tok_s.startswith("-") and len(tok_s) >= 2:
+                                    # Parse short option clusters per POSIX/BSD/GNU `env` (R25 H1):
+                                    # `-i`/`-0`/`-v` take no operand; `-u`/`-C`/`-P`/`-a` take an operand (either
+                                    # the remainder of the cluster or the next argv element if at cluster end);
+                                    # `-S` splits a command string; unknown short flags fail closed!
+                                    flags = tok_s[1:]
+                                    consumed_next = False
+                                    found_split = False
+                                    for fi, fch in enumerate(flags):
+                                        if fch == "S":
+                                            found_split = True
+                                            break
+                                        if fch in ("i", "0", "v"):
+                                            continue
+                                        if fch in ("u", "C", "P", "a"):
+                                            if fi + 1 == len(flags):
+                                                if idx_e + 1 < len(elts):
+                                                    nxt_e = elts[idx_e + 1]
+                                                    if not (isinstance(nxt_e, ast.Constant) and isinstance(nxt_e.value, str)):
+                                                        return True
+                                                consumed_next = True
+                                            break
+                                        return True
+                                    if found_split:
+                                        invokes_shell = True
+                                        break
+                                    idx_e += 2 if consumed_next else 1
                                     continue
+                            # Both macOS/BSD and GNU `env` continue consuming `NAME=VALUE` assignments AFTER `--` (R25 H1)!
+                            if "=" in tok_s and not tok_s.startswith("="):
+                                idx_e += 1
+                                continue
                             prog_base = posixpath.basename(tok_s).lower()
                             if prog_base == "env":
                                 after_ddash = False
@@ -3587,36 +3662,52 @@ def _extract_privileged_referenced_site_paths(
             return False
 
         input_expansion_bytes = 0
-        inputs_index_cache: dict[int, tuple[Mapping[str, str], dict[str, str], dict[str, int]]] = {}
 
-        def _get_inputs_index(
+        def _make_lazy_inputs_index_getter(
             inputs_map: Mapping[str, str] | None,
-        ) -> tuple[dict[str, str], dict[str, int]] | None:
-            if not inputs_map:
-                return None
-            mid = id(inputs_map)
-            cached = inputs_index_cache.get(mid)
-            if cached is not None and cached[0] is inputs_map:
-                return cached[1], cached[2]
-            lower_vals = {k.lower(): v for k, v in inputs_map.items()}
-            size_cache: dict[str, int] = {}
-            if len(inputs_index_cache) < 512:
-                inputs_index_cache[mid] = (inputs_map, lower_vals, size_cache)
-            return lower_vals, size_cache
+        ) -> Callable[[], tuple[tuple[dict[str, str], dict[str, int]] | None, bool]]:
+            """Build a per-invocation lazy, budgeted index getter (zero work on non-interpolating steps; O(1) reuse across all steps without capacity cliff; R25 M1)."""
+            box: list[tuple[dict[str, str], dict[str, int]] | None] = [None]
+
+            def _get() -> tuple[tuple[dict[str, str], dict[str, int]] | None, bool]:
+                nonlocal resolve_steps
+                if not inputs_map:
+                    return None, False
+                if box[0] is not None:
+                    return box[0], False
+                resolve_steps += len(inputs_map) + 1
+                if resolve_steps > MAX_PRIV_DEP_RESOLVE_STEPS:
+                    return None, True
+                idx_pair: tuple[dict[str, str], dict[str, int]] = (
+                    {k.lower(): v for k, v in inputs_map.items()},
+                    {},
+                )
+                box[0] = idx_pair
+                return idx_pair, False
+
+            return _get
 
         def _expand_inputs_budgeted(
-            raw: str, inputs_map: Mapping[str, str] | None
+            raw: str,
+            inputs_map: Mapping[str, str] | None,
+            *,
+            inputs_index_getter: Callable[[], tuple[tuple[dict[str, str], dict[str, int]] | None, bool]] | None = None,
         ) -> tuple[str, bool]:
-            """Expand `${{ inputs.<k> }}` lazily under the shared cumulative `MAX_PRIV_DEP_INPUT_EXPANSION_BYTES` budget (R22-R24 M1)."""
+            """Expand `${{ inputs.<k> }}` lazily under the shared cumulative `MAX_PRIV_DEP_INPUT_EXPANSION_BYTES` budget (R22-R25 M1)."""
             nonlocal input_expansion_bytes
             if "${{" not in raw or not inputs_map:
                 return raw, False
+            idx_pair: tuple[dict[str, str], dict[str, int]] | None = None
+            if inputs_index_getter is not None:
+                idx_pair, idx_ex = inputs_index_getter()
+                if idx_ex:
+                    return "", True
             budget_left = MAX_PRIV_DEP_INPUT_EXPANSION_BYTES - input_expansion_bytes
             expanded, used_b, exhausted = _interpolate_workflow_inputs_bounded(
                 raw,
                 inputs_map,
                 budget_left=budget_left,
-                inputs_index=_get_inputs_index(inputs_map),
+                inputs_index=idx_pair,
             )
             input_expansion_bytes += used_b
             if exhausted or input_expansion_bytes > MAX_PRIV_DEP_INPUT_EXPANSION_BYTES:
@@ -3633,7 +3724,13 @@ def _extract_privileged_referenced_site_paths(
             scope_cand_paths: frozenset[str] = frozenset(),
             propagate_scope: bool = True,
             inputs_map: Mapping[str, str] | None = None,
+            inputs_index_getter: Callable[[], tuple[tuple[dict[str, str], dict[str, int]] | None, bool]] | None = None,
         ) -> bool:
+            local_getter = (
+                inputs_index_getter
+                if inputs_index_getter is not None
+                else (_make_lazy_inputs_index_getter(inputs_map) if inputs_map else None)
+            )
             stack: list[Any] = [root_obj]
             wf_nodes = 0
             while stack:
@@ -3644,7 +3741,9 @@ def _extract_privileged_referenced_site_paths(
                 if isinstance(cur, str):
                     to_scan = [cur]
                     if inputs_map and "${{" in cur:
-                        subst, exp_exhausted = _expand_inputs_budgeted(cur, inputs_map)
+                        subst, exp_exhausted = _expand_inputs_budgeted(
+                            cur, inputs_map, inputs_index_getter=local_getter
+                        )
                         if exp_exhausted:
                             return True
                         if subst != cur:
@@ -3876,8 +3975,10 @@ def _extract_privileged_referenced_site_paths(
             act_doc: Mapping[str, Any],
             step_with: Any,
             parent_inputs: Mapping[str, str] | None,
+            *,
+            parent_inputs_getter: Callable[[], tuple[tuple[dict[str, str], dict[str, int]] | None, bool]] | None = None,
         ) -> tuple[dict[str, str], bool]:
-            """Resolve declared defaults + caller `with:` using bounded inline interpolation (R22 H1, M1)."""
+            """Resolve declared defaults + caller `with:` using bounded inline interpolation (R22-R25)."""
             out_inputs: dict[str, str] = {}
             declared_inputs = act_doc.get("inputs")
             if isinstance(declared_inputs, dict):
@@ -3889,7 +3990,9 @@ def _extract_privileged_referenced_site_paths(
             if isinstance(step_with, dict):
                 for wk, wv in step_with.items():
                     if isinstance(wk, str) and isinstance(wv, str):
-                        resolved, exp_exhausted = _expand_inputs_budgeted(wv, parent_inputs)
+                        resolved, exp_exhausted = _expand_inputs_budgeted(
+                            wv, parent_inputs, inputs_index_getter=parent_inputs_getter
+                        )
                         if exp_exhausted:
                             return {}, True
                         out_inputs[wk] = resolved.strip()
@@ -3907,7 +4010,7 @@ def _extract_privileged_referenced_site_paths(
             visiting: frozenset[str] = frozenset(),
             scan_steps: bool = True,
         ) -> tuple[frozenset[str], frozenset[str], frozenset[str], bool]:
-            """Execute steps in order with immutable scope reuse, budgeted trie rebuilds, exact unconditional/conditional composite merges, and unified bounded input interpolation (R20-R22)."""
+            """Execute steps in order with immutable scope reuse, budgeted trie rebuilds, exact unconditional/conditional composite merges, and lazy budgeted input indexing (R20-R25)."""
             nonlocal resolve_steps, input_expansion_bytes
             fc_state: frozenset[str] = init_cand
             ff_state: frozenset[str] = init_foreign
@@ -3915,6 +4018,7 @@ def _extract_privileged_referenced_site_paths(
             trie_state, init_exhausted = _build_checkout_trie_budgeted(fc_state, ff_state)
             if init_exhausted:
                 return frozenset(), frozenset(), frozenset(), True
+            lazy_inputs_getter = _make_lazy_inputs_index_getter(inputs_map) if inputs_map else None
 
             for step in steps:
                 if not isinstance(step, dict):
@@ -3932,7 +4036,7 @@ def _extract_privileged_referenced_site_paths(
                     site_repo_slug=site_repo_slug,
                     inputs_map=inputs_map,
                     expansion_budget_left=exp_left,
-                    inputs_index=_get_inputs_index(inputs_map),
+                    inputs_index_getter=lazy_inputs_getter,
                 )
                 input_expansion_bytes += co_exp_bytes
                 if co_unresolved or input_expansion_bytes > MAX_PRIV_DEP_INPUT_EXPANSION_BYTES:
@@ -3950,7 +4054,9 @@ def _extract_privileged_referenced_site_paths(
                 else:
                     raw_uses = step.get("uses")
                     if isinstance(raw_uses, str):
-                        uses_expanded, uses_exp_exhausted = _expand_inputs_budgeted(raw_uses, inputs_map)
+                        uses_expanded, uses_exp_exhausted = _expand_inputs_budgeted(
+                            raw_uses, inputs_map, inputs_index_getter=lazy_inputs_getter
+                        )
                         if uses_exp_exhausted:
                             return frozenset(), frozenset(), frozenset(), True
                         act_rels, exhausted = _resolve_local_action_targets(
@@ -3978,7 +4084,10 @@ def _extract_privileged_referenced_site_paths(
                                 and isinstance(act_doc["runs"].get("steps"), list)
                             ):
                                 child_inputs, ci_exhausted = _build_child_action_inputs(
-                                    act_doc, step.get("with"), inputs_map
+                                    act_doc,
+                                    step.get("with"),
+                                    inputs_map,
+                                    parent_inputs_getter=lazy_inputs_getter,
                                 )
                                 if ci_exhausted:
                                     return frozenset(), frozenset(), frozenset(), True
@@ -4059,6 +4168,7 @@ def _extract_privileged_referenced_site_paths(
                         scope_cand_paths=fc_state,
                         propagate_scope=True,
                         inputs_map=inputs_map,
+                        inputs_index_getter=lazy_inputs_getter,
                     ):
                         return frozenset(), frozenset(), frozenset(), True
 

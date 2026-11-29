@@ -5085,6 +5085,100 @@ class ReleasePipelineTests(unittest.TestCase):
             self.assertEqual(out_tight, "")
             self.assertEqual(b_tight, 9)
 
+    def test_r25_h1_m1_regressions(self) -> None:
+        """Direct regression suite for ALL Round 25 findings: H1 and M1."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # R25 H1: `env` post-`--` assignments, clustered short options ending in operand-taking flags
+            # (`-iu HOME`), attached cluster operands (`-iuHOME`), `-` synonym, unknown option fail-closed,
+            # and non-shell negative controls!
+            for env_case, env_py in (
+                ("ddash_assign", 'import pty\npty.spawn(["env", "--", "FOO=bar", "sh", "-c", "cat *"])\n'),
+                ("cluster_separate_op", 'import pty\npty.spawn(["env", "-iu", "HOME", "sh", "-c", "cat *"])\n'),
+                ("cluster_attached_op", 'import pty\npty.spawn(["env", "-iuHOME", "sh", "-c", "cat *"])\n'),
+                ("single_dash_synonym", 'import pty\npty.spawn(["env", "-", "FOO=bar", "bash", "-c", "cat *"])\n'),
+                ("unknown_short_opt", 'import pty\npty.spawn(["env", "-Z", "arg", "sh", "-c", "cat *"])\n'),
+                ("subproc_ddash", 'import subprocess\nsubprocess.run(["env", "--", "FOO=bar", "sh", "-c", "cat *"])\n'),
+            ):
+                sa, sb = d / f"r25-h1-{env_case}-a", d / f"r25-h1-{env_case}-b"
+                for root, tv in ((sa, '{"v": 1}\n'), (sb, '{"v": 2}\n')):
+                    (root / "scripts").mkdir(parents=True)
+                    (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                    (root / "scripts" / "env_adv.py").write_text(env_py, encoding="utf-8")
+                self.assertIsNotNone(
+                    _RP.classify_site_diff_plugin_free(sa, sb),
+                    f"R25 H1 ({env_case}): must resolve effective shell after env options/assignments or fail closed",
+                )
+
+            h1_na, h1_nb = d / "r25-h1-neg-a", d / "r25-h1-neg-b"
+            for root, tv in ((h1_na, '{"v": 1}\n'), (h1_nb, '{"v": 2}\n')):
+                (root / "scripts").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                (root / "scripts" / "env_safe.py").write_text(
+                    'import pty\n'
+                    'pty.spawn(["env", "--", "FOO=bar", "/bin/echo", "ok"])\n'
+                    'pty.spawn(["env", "-iu", "HOME", "/bin/echo", "ok"])\n',
+                    encoding="utf-8",
+                )
+            self.assertIsNone(
+                _RP.classify_site_diff_plugin_free(h1_na, h1_nb),
+                "R25 H1 negative control: env -- assign and env -iu HOME launching /bin/echo must not trigger hold",
+            )
+
+            # R25 M1: Lazy invocation-scoped input index:
+            # 1) Non-interpolating steps NEVER build the index (0 charge for 100 unused inputs)!
+            m1_nointerp = d / "r25-m1-nointerp"
+            (m1_nointerp / ".github" / "workflows").mkdir(parents=True)
+            (m1_nointerp / ".github" / "actions" / "plain").mkdir(parents=True)
+            (m1_nointerp / "host-1-trust.json").write_text('{"v": 1}\n', encoding="utf-8")
+            inputs_100 = "".join(f"  k{i}:\n    default: v{i}\n" for i in range(100))
+            plain_steps = "".join(f"    - run: echo step-{i}\n" for i in range(10))
+            (m1_nointerp / ".github" / "actions" / "plain" / "action.yml").write_text(
+                "name: plain\ninputs:\n" + inputs_100 + "runs:\n  using: composite\n  steps:\n" + plain_steps,
+                encoding="utf-8",
+            )
+            (m1_nointerp / ".github" / "workflows" / "ci.yml").write_text(
+                "on: [push]\njobs:\n  j:\n    steps:\n      - uses: ./.github/actions/plain\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(_RP, "MAX_PRIV_DEP_RESOLVE_STEPS", 80):
+                _ex, _dr, inc_ni = _RP._extract_privileged_referenced_site_paths(
+                    m1_nointerp, site_repo="org/site-private"
+                )
+            self.assertFalse(inc_ni, "R25 M1: steps without interpolation must not build the input index")
+
+            # 2) Interpolating steps build the index ONCE (reused across all steps, no per-step rebuild)
+            # AND explicitly charge `len(inputs_map) + 1` against `MAX_PRIV_DEP_RESOLVE_STEPS`!
+            m1_reuse = d / "r25-m1-reuse"
+            (m1_reuse / ".github" / "workflows").mkdir(parents=True)
+            (m1_reuse / ".github" / "actions" / "many").mkdir(parents=True)
+            (m1_reuse / "host-1-trust.json").write_text('{"v": 1}\n', encoding="utf-8")
+            inputs_40 = "  dest:\n    default: okdir\n" + "".join(f"  k{i}:\n    default: v{i}\n" for i in range(39))
+            interp_steps = "".join("    - run: echo ${{ inputs.dest }}\n" for _ in range(12))
+            (m1_reuse / ".github" / "actions" / "many" / "action.yml").write_text(
+                "name: many\ninputs:\n" + inputs_40 + "runs:\n  using: composite\n  steps:\n" + interp_steps,
+                encoding="utf-8",
+            )
+            (m1_reuse / ".github" / "workflows" / "ci.yml").write_text(
+                "on: [push]\njobs:\n  j:\n    steps:\n      - uses: ./.github/actions/many\n",
+                encoding="utf-8",
+            )
+            # With budget 150 (1 lazy build of 40 + overhead fits; 12 rebuilds of 40 = 480 would fail!):
+            with mock.patch.object(_RP, "MAX_PRIV_DEP_RESOLVE_STEPS", 150):
+                _ex, _dr, inc_reuse_ok = _RP._extract_privileged_referenced_site_paths(
+                    m1_reuse, site_repo="org/site-private"
+                )
+            self.assertFalse(inc_reuse_ok, "R25 M1: active invocation must reuse lazy index across steps")
+            # With budget 30 (< 40 inputs): explicit index-build charge must fail closed!
+            with mock.patch.object(_RP, "MAX_PRIV_DEP_RESOLVE_STEPS", 30):
+                _ex, _dr, inc_budget_fail = _RP._extract_privileged_referenced_site_paths(
+                    m1_reuse, site_repo="org/site-private"
+                )
+            self.assertTrue(inc_budget_fail, "R25 M1: index construction must charge MAX_PRIV_DEP_RESOLVE_STEPS")
+
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")
         rel_text = (REPO / "deploy" / "ci" / "site-private-release.yml").read_text(encoding="utf-8")
