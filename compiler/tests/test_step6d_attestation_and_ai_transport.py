@@ -18,6 +18,7 @@ import rfc8785
 from tendcf.ai_reviewer import (
     AIReviewConfig,
     AIReviewerError,
+    _post_https_ai_request,
     _read_bounded_response_with_deadline,
     build_untrusted_recipe_review_payload,
     make_https_ai_reviewer,
@@ -1761,3 +1762,139 @@ def test_round1_regressions_h1_h2_m1_m2_m3(
             timeout=0.14,
         )
     assert slow_resp.calls <= 4
+
+    # R2 H1: Signed verification flags on eval-nix without --verdicts MUST refuse (never fall through to direct eval),
+    # and --ai-attestation / --ai-endpoint without --strict-release MUST refuse on both eval-nix and recipe verify!
+    eval_called = {"n": 0}
+    monkeypatch.setattr(
+        "tendcf.cli.load_plugin",
+        lambda *a, **kw: types.SimpleNamespace(
+            eval_nix_file=lambda entry, recipe_dir: (eval_called.__setitem__("n", eval_called["n"] + 1) or {"ok": True})
+        ),
+    )
+    for bad_eval_argv in (
+        ["eval-nix", str(rec_dir / "recipe.nix"), "--ai-attestation", str(good_ai_att_p)],
+        ["eval-nix", str(rec_dir / "recipe.nix"), "--ceremony-marker", str(tmp_path / "missing-cm.json")],
+    ):
+        assert cli_main(bad_eval_argv) == 1
+        assert "--verdicts" in capsys.readouterr().err
+    assert eval_called["n"] == 0
+
+    for bad_non_strict_argv in (
+        [
+            "eval-nix",
+            str(rec_dir / "recipe.nix"),
+            "--verdicts",
+            str(verdicts_p),
+            "--base-trust-root",
+            str(base_tr_p),
+            "--ai-attestation",
+            str(good_ai_att_p),
+            "--expected-run-id",
+            run_id,
+        ],
+        [
+            "recipe",
+            "verify",
+            str(rec_dir),
+            "--verdicts",
+            str(verdicts_p),
+            "--base-trust-root",
+            str(base_tr_p),
+            "--ai-attestation",
+            str(good_ai_att_p),
+            "--expected-run-id",
+            run_id,
+        ],
+    ):
+        assert cli_main(bad_non_strict_argv) == 1
+        assert "require --strict-release" in capsys.readouterr().err
+    assert eval_called["n"] == 0
+
+    with pytest.raises(ImportVerdictError, match="strict_release=True"):
+        verify_recipe_verdict(
+            rec_dir,
+            load_import_verdicts(verdicts_p, schemas=SCHEMAS),
+            strict_release=False,
+            live_ai_reviewer=lambda s: AIReviewRecord("accept", "x", "ok", None, False),
+        )
+
+    # R2 H2: Reverse mismatch — passing static scan + RECORDED AI REJECT + (pass, unavailable) marker
+    # + NO live AI MUST BE REFUSED (live negative 'unavailable' cannot suppress recorded 'reject' veto)!
+    st_rej_with_unavail_marker, _, _ = record_recipe_verdict(
+        rec_dir,
+        ImportVerdictStore(verdicts={}),
+        ai_status="reject",
+        ai_reviewer="local",
+        ai_summary="Recorded rejection.",
+        ceremony_override=CeremonyOverrideRecord(
+            marker_id="ceremony-pass-unavail-h2",
+            bound_tree=scan.tree,
+            reason=signed_reason_unavail,
+        ),
+    )
+    with pytest.raises(ImportVerdictError, match="distinct live status"):
+        verify_recipe_verdict(
+            rec_dir,
+            st_rej_with_unavail_marker,
+            strict_release=True,
+            live_ai_reviewer=None,
+            ceremony_verifier=CeremonyOverrideVerifier(cm_pass_unavail),
+        )
+
+    # R2 M1: Legacy 2-arg ceremony_verifier callback is REJECTED in strict_release=True!
+    with pytest.raises(ImportVerdictError, match="legacy 2-argument callbacks are rejected"):
+        verify_recipe_verdict(
+            rec_dir,
+            st_acc_override,
+            strict_release=True,
+            live_ai_reviewer=None,
+            ceremony_verifier=lambda ov, tree: True,
+        )
+
+    # R2 M2: Over-budget path metadata with negligible 1-byte file contents is refused incrementally!
+    long_paths = tuple(f"{'d' * 180}/f_{idx:04d}.nix" for idx in range(2800))
+    tiny_files = tuple((p, b"1") for p in long_paths)
+    meta_heavy_scan = StaticScanResult(
+        frontend="nix",
+        tree=scan.tree,
+        hash_alg="sha1",
+        scanned_nix_files=long_paths,
+        findings=(),
+        verified_files=tiny_files,
+    )
+    with pytest.raises(AIReviewerError, match="scanned_files path metadata exceeds"):
+        build_untrusted_recipe_review_payload(meta_heavy_scan, model="gpt-6.2-astra")
+
+    # R2 M3: Independently enforced overall deadline aborts BOTH blocking opener.open AND late EOF!
+    import urllib.request as _urlreq
+
+    class _BlockingOpener:
+        def open(self, req: Any, timeout: float = 0) -> Any:
+            time.sleep(1.5)
+            raise AssertionError("should have been aborted by deadline")
+
+    monkeypatch.setattr(_urlreq, "build_opener", lambda *a, **kw: _BlockingOpener())
+    t_open = time.monotonic()
+    with pytest.raises(AIReviewerError, match="exceeded total deadline"):
+        _post_https_ai_request(
+            "https://ai.example.com/v1/chat/completions",
+            b"{}",
+            bearer_token=None,
+            timeout=0.12,
+            max_response_bytes=4096,
+        )
+    assert time.monotonic() - t_open < 0.7
+
+    class _LateEofResp:
+        def read1(self, _n: int) -> bytes:
+            time.sleep(0.08)
+            return b""
+
+    with pytest.raises(AIReviewerError, match="exceeded total deadline"):
+        _read_bounded_response_with_deadline(
+            _LateEofResp(),
+            max_response_bytes=4096,
+            deadline=time.monotonic() + 0.03,
+            timeout=0.03,
+        )

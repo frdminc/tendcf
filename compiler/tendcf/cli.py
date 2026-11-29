@@ -1070,12 +1070,31 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
             print(f"tendcf: ERROR: {exc}", file=sys.stderr)
             return 2
 
-    need_verdict = bool(args.require_verdict or args.strict_release or args.verdicts is not None)
+    has_step6d_flags = any(
+        [
+            getattr(args, "base_trust_root", None) is not None,
+            bool(getattr(args, "base_trust_root_absent", False)),
+            getattr(args, "ceremony_marker", None) is not None,
+            getattr(args, "site_repo", None) is not None,
+            getattr(args, "head_commit", None) is not None,
+            getattr(args, "ai_attestation", None) is not None,
+            getattr(args, "expected_run_id", None) is not None,
+            getattr(args, "ai_attestation_max_age", None) is not None,
+            getattr(args, "ai_endpoint", None) is not None,
+            getattr(args, "ai_model", None) is not None,
+            getattr(args, "ai_token_file", None) is not None,
+            getattr(args, "ai_timeout", None) is not None,
+        ]
+    )
+    need_verdict = bool(
+        args.require_verdict or args.strict_release or args.verdicts is not None or has_step6d_flags
+    )
     if need_verdict:
         if args.verdicts is None:
             print(
-                "tendcf: REFUSED: --require-verdict / --strict-release requires --verdicts FILE "
-                "(decision D-b; external recipes must have a digest-bound accepting verdict)",
+                "tendcf: REFUSED: --require-verdict, --strict-release, and Step 6d attestation/AI "
+                "verification flags require --verdicts FILE (decision D-b; refusing to silently "
+                "ignore signed/strict verification flags)",
                 file=sys.stderr,
             )
             return 1

@@ -1843,10 +1843,19 @@ def _evaluate_verdict_against_live_scan(
             f"REFUSED: verdict tree digest mismatch ({verdict.tree} != {live_scan.tree})"
         )
 
-    # H6 + Step 6d (H2, M1): ceremony_override NEVER authenticates itself! Requires an
-    # independent Gate 5 ceremony_verifier callback authenticating the marker for this exact
-    # tree, exact (static_scan_status, ai_status) pair, and signed explanation.
-    def _authenticate_override_for(*, static_status: str, ai_status: str) -> str | None:
+    # R2 H1: Never silently ignore a configured live_ai_reviewer in non-strict advisory mode.
+    if not strict_release and live_ai_reviewer is not None:
+        raise ImportVerdictError(
+            "REFUSED: live_ai_reviewer is only evaluated in strict_release=True mode; "
+            "refusing to silently ignore live AI verification in advisory mode"
+        )
+
+    # H6 + Step 6d (R1 H2/M1, R2 H2/M1): ceremony_override NEVER authenticates itself!
+    # Strict overrides REQUIRE the status- and signed-reason-aware `authenticated_reason`
+    # contract (rejecting legacy 2-arg callbacks that cannot verify statuses or signed reasons).
+    def _authenticate_override_for(
+        *, static_status: str, ai_status: str, require_strict_contract: bool
+    ) -> str | None:
         """Return authenticated explanation string if Gate 5 verifier authorizes override, else None."""
         if verdict.ceremony_override is None or ceremony_verifier is None:
             return None
@@ -1861,28 +1870,22 @@ def _evaluate_verdict_against_live_scan(
                 ai_status=ai_status,
             )
             return res if isinstance(res, str) else None
-        verify_with_status = getattr(ceremony_verifier, "verify_override", None)
-        if callable(verify_with_status):
-            ok = (
-                verify_with_status(
-                    verdict.ceremony_override,
-                    live_scan.tree,
-                    static_scan_status=static_status,
-                    ai_status=ai_status,
-                )
-                is True
+        if require_strict_contract:
+            raise ImportVerdictError(
+                "REFUSED: strict_release requires a status- and signed-reason-aware Gate 5 "
+                "ceremony verifier (CeremonyOverrideVerifier); legacy 2-argument callbacks are "
+                "rejected in strict mode"
             )
-            return verdict.ceremony_override.reason if ok else None
         if ceremony_verifier(verdict.ceremony_override, live_scan.tree) is True:
             return verdict.ceremony_override.reason
         return None
 
     warnings: list[str] = []
 
-    # 1. Strict release mode (Job B', H7 + R1 H2): ALWAYS derive live static and live AI results
-    # independently, never skip a configured live_ai_reviewer, never report an advisory stored
-    # 'accept' as effective non-advisory when live AI was unavailable, and preserve recorded
-    # static/AI rejections as additional vetoes requiring matching Gate 5 authorization!
+    # 1. Strict release mode (Job B', H7 + R1 H2 + R2 H2/M1): ALWAYS derive live static and live AI
+    # results independently, never skip a configured live_ai_reviewer, never report an advisory
+    # stored 'accept' as effective non-advisory when live AI was unavailable, and require matching
+    # Gate 5 authorization for EVERY applicable live negative AND recorded veto!
     if strict_release:
         live_static_status = "pass" if live_scan.ok else "fail"
         if live_ai_reviewer is not None:
@@ -1918,26 +1921,46 @@ def _evaluate_verdict_against_live_scan(
                 warnings=tuple(warnings),
             )
 
-        # Determine exact (static_status, ai_status) that Gate 5 must authorize:
-        # - Whenever the live pair itself is negative/non-accept, authorize the EXACT live pair
-        #   so a marker for 'reject' can NEVER authorize an 'unavailable' live review!
-        # - When the live pair is ("pass", "accept") and only a recorded veto fired (A3),
-        #   authorize the recorded veto status.
+        # R2 H2: Collect EVERY distinct (static, ai) status pair that MUST be authorized so a
+        # live negative (e.g. ai='unavailable') can NEVER suppress a distinct recorded veto
+        # (e.g. recorded ai='reject' or recorded static='fail').
+        required_pairs: set[tuple[str, str]] = set()
         if live_static_status != "pass" or live_ai.status != "accept":
-            req_static = live_static_status
-            req_ai = live_ai.status
-        else:
-            req_static = "fail" if recorded_static_fail else "pass"
-            req_ai = "reject" if recorded_ai_reject else live_ai.status
+            required_pairs.add((live_static_status, live_ai.status))
+        if recorded_static_fail:
+            required_pairs.add(("fail", live_ai.status))
+            if recorded_ai_reject:
+                required_pairs.add(("fail", "reject"))
+        if recorded_ai_reject:
+            required_pairs.add((live_static_status, "reject"))
 
-        signed_reason = _authenticate_override_for(static_status=req_static, ai_status=req_ai)
-        if signed_reason is None:
+        ordered_pairs = sorted(required_pairs)
+        signed_reason: str | None = None
+        missing_pairs: list[tuple[str, str]] = []
+        for req_s, req_a in ordered_pairs:
+            reason_for_pair = _authenticate_override_for(
+                static_status=req_s, ai_status=req_a, require_strict_contract=True
+            )
+            if reason_for_pair is None:
+                missing_pairs.append((req_s, req_a))
+            elif signed_reason is None:
+                signed_reason = reason_for_pair
+
+        if missing_pairs or signed_reason is None:
+            pairs_desc = ", ".join(f"(static={s}, ai={a})" for s, a in (missing_pairs or ordered_pairs))
             unauth_note = (
                 " (ceremony_override in JSON is ignored without an independent Gate 5 ceremony "
-                f"verifier matching tree, signed reason, and status static={req_static}, ai={req_ai})"
+                f"verifier matching tree, signed reason, and ALL required statuses: {pairs_desc})"
                 if verdict.ceremony_override is not None
                 else ""
             )
+            if len(ordered_pairs) > 1 and verdict.ceremony_override is not None:
+                raise ImportVerdictError(
+                    f"REFUSED: recipe tree {live_scan.tree} has distinct live status "
+                    f"(static={live_static_status}, ai={live_ai.status}) and recorded veto "
+                    f"(static={verdict.static_scan_status}, ai={verdict.ai_review.status}); "
+                    f"uncovered required authorizations: {pairs_desc}{unauth_note}"
+                )
             if live_static_status != "pass" or recorded_static_fail:
                 rules = ", ".join(sorted({f.rule for f in live_scan.findings})) or "recorded-fail"
                 raise ImportVerdictError(
@@ -1963,9 +1986,10 @@ def _evaluate_verdict_against_live_scan(
             )
 
         assert verdict.ceremony_override is not None
+        cov_desc = ", ".join(f"static={s}, ai={a}" for s, a in ordered_pairs)
         warnings.append(
             f"CEREMONY-OVERRIDE authenticated ({verdict.ceremony_override.marker_id}) for Job B' "
-            f"strict release (static={req_static}, ai={req_ai}) on tree {live_scan.tree[:12]}: "
+            f"strict release ({cov_desc}) on tree {live_scan.tree[:12]}: "
             f"{signed_reason}"
         )
         return VerdictCheckResult(
@@ -1985,7 +2009,7 @@ def _evaluate_verdict_against_live_scan(
     # 2a. Static scan gate (live scan is authoritative; recorded verdict is advisory!).
     if not live_scan.ok or verdict.static_scan_status != "pass":
         signed_reason = _authenticate_override_for(
-            static_status="fail", ai_status=verdict.ai_review.status
+            static_status="fail", ai_status=verdict.ai_review.status, require_strict_contract=False
         )
         if signed_reason is None:
             rules = ", ".join(sorted({f.rule for f in live_scan.findings})) or "recorded-fail"
@@ -2021,7 +2045,9 @@ def _evaluate_verdict_against_live_scan(
     # 2b. Recorded AI rejection on matching digest stops evaluation without Gate 5 override.
     ai = verdict.ai_review
     if ai.status == "reject":
-        signed_reason = _authenticate_override_for(static_status="pass", ai_status="reject")
+        signed_reason = _authenticate_override_for(
+            static_status="pass", ai_status="reject", require_strict_contract=False
+        )
         if signed_reason is None:
             unauth_note = (
                 " (unauthenticated ceremony_override in JSON is ignored without an independent "

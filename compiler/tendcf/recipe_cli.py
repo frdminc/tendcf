@@ -267,20 +267,49 @@ def build_step6d_verifiers(
     trust_root: SiteTrustRoot,
     schemas: Schemas | None,
 ) -> tuple[Callable[[StaticScanResult], AIReviewRecord] | None, CeremonyOverrideVerifier | None]:
-    """Construct verified Step 6d `(live_ai_reviewer, ceremony_verifier)` callbacks from CLI args."""
+    """Construct verified Step 6d `(live_ai_reviewer, ceremony_verifier)` callbacks from CLI args (`R2 H1`).
+
+    Refuses inconsistent or orphan AI/attestation flags so signed evidence is never silently ignored.
+    """
     ai_att = getattr(args, "ai_attestation", None)
     ai_ep = getattr(args, "ai_endpoint", None)
+    exp_run = getattr(args, "expected_run_id", None)
+    max_age_raw = getattr(args, "ai_attestation_max_age", None)
+    model = getattr(args, "ai_model", None)
+    tok_raw = getattr(args, "ai_token_file", None)
+    timeout_raw = getattr(args, "ai_timeout", None)
+    cm_path = getattr(args, "ceremony_marker", None)
+    site_repo = getattr(args, "site_repo", None)
+    head_commit = getattr(args, "head_commit", None)
+    strict_release = bool(getattr(args, "strict_release", False))
+
     if ai_att is not None and ai_ep is not None:
         raise TrustRootError("pass at most one of --ai-attestation FILE or --ai-endpoint URL")
 
+    if (ai_att is not None or ai_ep is not None) and not strict_release:
+        raise TrustRootError(
+            "REFUSED: --ai-attestation and --ai-endpoint require --strict-release so live AI "
+            "verification evidence is never silently ignored in advisory mode"
+        )
+    if ai_att is None and (exp_run is not None or max_age_raw is not None):
+        raise TrustRootError(
+            "REFUSED: --expected-run-id and --ai-attestation-max-age require --ai-attestation FILE"
+        )
+    if ai_ep is None and (model is not None or tok_raw is not None or timeout_raw is not None):
+        raise AIReviewerError(
+            "REFUSED: --ai-model, --ai-token-file, and --ai-timeout require --ai-endpoint URL"
+        )
+    if cm_path is None and (site_repo is not None or head_commit is not None):
+        raise TrustRootError(
+            "REFUSED: --site-repo and --head-commit require --ceremony-marker FILE"
+        )
+
     live_ai: Callable[[StaticScanResult], AIReviewRecord] | None = None
     if ai_att is not None:
-        exp_run = getattr(args, "expected_run_id", None)
         if not exp_run:
             raise TrustRootError(
                 "--ai-attestation requires --expected-run-id to bind the Job B' run"
             )
-        max_age_raw = getattr(args, "ai_attestation_max_age", None)
         max_age = (
             int(max_age_raw)
             if max_age_raw is not None
@@ -294,11 +323,8 @@ def build_step6d_verifiers(
             max_age_seconds=max_age,
         )
     elif ai_ep is not None:
-        model = getattr(args, "ai_model", None)
         if not model:
             raise AIReviewerError("--ai-endpoint requires --ai-model")
-        tok_raw = getattr(args, "ai_token_file", None)
-        timeout_raw = getattr(args, "ai_timeout", None)
         live_ai = make_https_ai_reviewer(
             AIReviewConfig(
                 endpoint_url=ai_ep,
@@ -309,10 +335,7 @@ def build_step6d_verifiers(
         )
 
     ceremony_verifier: CeremonyOverrideVerifier | None = None
-    cm_path = getattr(args, "ceremony_marker", None)
     if cm_path is not None:
-        site_repo = getattr(args, "site_repo", None)
-        head_commit = getattr(args, "head_commit", None)
         if not site_repo or not head_commit:
             raise TrustRootError("--ceremony-marker requires --site-repo URL and --head-commit SHA")
         marker = load_and_verify_ceremony_marker(

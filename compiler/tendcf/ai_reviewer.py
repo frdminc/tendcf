@@ -18,6 +18,7 @@ import json
 import math
 import os
 import stat
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -180,7 +181,7 @@ def build_untrusted_recipe_review_payload(
             "(refusing to re-read mutable source directory)"
         )
 
-    # 1. Measure fixed outer + metadata envelope overhead first.
+    # 1. Measure ONLY the constant-size outer skeleton first (empty scanned_files and files, R2 M2).
     empty_user = json.dumps(
         {
             "untrusted_recipe_data": True,
@@ -188,7 +189,7 @@ def build_untrusted_recipe_review_payload(
             "tree": live_scan.tree,
             "hash_alg": live_scan.hash_alg,
             "static_scan_status": live_scan.status,
-            "scanned_files": list(live_scan.scanned_nix_files),
+            "scanned_files": [],
             "files": [],
         },
         sort_keys=True,
@@ -212,6 +213,24 @@ def build_untrusted_recipe_review_payload(
         raise AIReviewerError(
             f"REFUSED: AI review request metadata alone exceeds maximum {MAX_AI_REQUEST_BYTES} bytes"
         )
+
+    # 1b. Incrementally budget `scanned_files` path metadata BEFORE building any list (`R2 M2`).
+    scanned_paths_budgeted: list[str] = []
+    for idx, sf in enumerate(live_scan.scanned_nix_files):
+        if len(sf.encode("utf-8")) > remaining:
+            raise AIReviewerError(
+                f"REFUSED: scanned_files path metadata exceeds maximum AI review request budget "
+                f"({MAX_AI_REQUEST_BYTES} bytes)"
+            )
+        inner_sf = json.dumps(sf)
+        escaped_sf_cost = len(json.dumps(inner_sf).encode("utf-8")) - 2 + (1 if idx > 0 else 0)
+        remaining -= escaped_sf_cost
+        if remaining < 0:
+            raise AIReviewerError(
+                f"REFUSED: scanned_files path metadata exceeds maximum AI review request budget "
+                f"({MAX_AI_REQUEST_BYTES} bytes)"
+            )
+        scanned_paths_budgeted.append(sf)
 
     # 2. Fast preflight on total raw byte length before touching/decoding any file bytes.
     raw_total = 0
@@ -265,7 +284,7 @@ def build_untrusted_recipe_review_payload(
         "tree": live_scan.tree,
         "hash_alg": live_scan.hash_alg,
         "static_scan_status": live_scan.status,
-        "scanned_files": list(live_scan.scanned_nix_files),
+        "scanned_files": scanned_paths_budgeted,
         "files": files_payload,
     }
     body = {
@@ -360,8 +379,7 @@ def parse_ai_review_response_json(
     )
 
 
-def _set_response_socket_timeout(resp: Any, remaining: float) -> None:
-    """Best-effort update of underlying socket timeout on an HTTPResponse so chunk reads respect total deadline."""
+def _extract_response_socket(resp: Any) -> Any | None:
     for attr_chain in (
         ("fp", "raw", "_sock"),
         ("raw", "_fp", "fp", "raw", "_sock"),
@@ -371,12 +389,33 @@ def _set_response_socket_timeout(resp: Any, remaining: float) -> None:
             cur = getattr(cur, attr, None)
             if cur is None:
                 break
-        if cur is not None and hasattr(cur, "settimeout"):
-            try:
-                cur.settimeout(max(0.001, remaining))
-            except OSError:
-                pass
-            return
+        if cur is not None:
+            return cur
+    return None
+
+
+def _set_response_socket_timeout(resp: Any, remaining: float) -> None:
+    """Best-effort update of underlying socket timeout on an HTTPResponse so chunk reads respect total deadline."""
+    sock = _extract_response_socket(resp)
+    if sock is not None and hasattr(sock, "settimeout"):
+        try:
+            sock.settimeout(max(0.001, remaining))
+        except OSError:
+            pass
+
+
+def _close_response_best_effort(resp: Any) -> None:
+    sock = _extract_response_socket(resp)
+    if sock is not None and hasattr(sock, "close"):
+        try:
+            sock.close()
+        except OSError:
+            pass
+    if resp is not None and hasattr(resp, "close"):
+        try:
+            resp.close()
+        except OSError:
+            pass
 
 
 def _read_bounded_response_with_deadline(
@@ -385,12 +424,21 @@ def _read_bounded_response_with_deadline(
     max_response_bytes: int,
     deadline: float,
     timeout: float,
+    cancel_event: threading.Event | None = None,
 ) -> bytes:
-    """Read HTTP response body in bounded chunks enforcing an overall monotonic deadline (`M3`)."""
+    """Read HTTP response body using single-read chunks (`read1` when available) enforcing an overall deadline (`R2 M3`)."""
     chunks: list[bytes] = []
     total = 0
     limit = max_response_bytes + 1
+    read_fn = getattr(resp, "read1", None)
+    if not callable(read_fn):
+        read_fn = resp.read
+
     while total < limit:
+        if cancel_event is not None and cancel_event.is_set():
+            raise AIReviewerError(
+                f"REFUSED: AI reviewer HTTPS response exceeded total deadline ({timeout:.2f}s)"
+            )
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
             raise AIReviewerError(
@@ -398,17 +446,17 @@ def _read_bounded_response_with_deadline(
             )
         _set_response_socket_timeout(resp, remaining)
         to_read = min(_AI_READ_CHUNK_BYTES, limit - total)
-        chunk = resp.read(to_read)
+        chunk = read_fn(to_read)
+        if time.monotonic() > deadline or (cancel_event is not None and cancel_event.is_set()):
+            raise AIReviewerError(
+                f"REFUSED: AI reviewer HTTPS response exceeded total deadline ({timeout:.2f}s)"
+            )
         if not chunk:
             break
         total += len(chunk)
         if total > max_response_bytes:
             raise AIReviewerError(
                 f"REFUSED: AI reviewer response exceeded maximum {max_response_bytes} bytes"
-            )
-        if time.monotonic() > deadline:
-            raise AIReviewerError(
-                f"REFUSED: AI reviewer HTTPS response exceeded total deadline ({timeout:.2f}s)"
             )
         chunks.append(chunk)
     return b"".join(chunks)
@@ -422,6 +470,12 @@ def _post_https_ai_request(
     timeout: float,
     max_response_bytes: int,
 ) -> bytes:
+    """Execute HTTPS POST under an independently enforced overall monotonic deadline (`R2 M3`).
+
+    Guards connect, TLS, response header parsing (`opener.open`), chunked body reading,
+    EOF, and cleanup via a cancellable worker thread + socket teardown so slow-drip
+    servers cannot hold Job B' past `timeout`.
+    """
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -432,32 +486,63 @@ def _post_https_ai_request(
     req = urllib.request.Request(endpoint_url, data=payload, headers=headers, method="POST")
     opener = urllib.request.build_opener(_NoRedirectHandler())
     deadline = time.monotonic() + timeout
-    try:
-        rem_open = deadline - time.monotonic()
-        if rem_open <= 0.0:
-            raise AIReviewerError(
-                f"REFUSED: AI reviewer HTTPS request exceeded total deadline ({timeout:.2f}s)"
-            )
-        with opener.open(req, timeout=rem_open) as resp:
+    cancel_event = threading.Event()
+    state: dict[str, Any] = {"resp": None, "result": None, "error": None}
+
+    def _run_io() -> None:
+        resp = None
+        try:
+            rem_open = deadline - time.monotonic()
+            if rem_open <= 0.0 or cancel_event.is_set():
+                raise AIReviewerError(
+                    f"REFUSED: AI reviewer HTTPS request exceeded total deadline ({timeout:.2f}s)"
+                )
+            resp = opener.open(req, timeout=rem_open)
+            state["resp"] = resp
+            if time.monotonic() > deadline or cancel_event.is_set():
+                raise AIReviewerError(
+                    f"REFUSED: AI reviewer HTTPS request exceeded total deadline ({timeout:.2f}s)"
+                )
             status_code = getattr(resp, "status", None)
             if status_code != 200:
                 raise AIReviewerError(
                     f"REFUSED: AI reviewer endpoint returned HTTP {status_code} (expected 200)"
                 )
-            return _read_bounded_response_with_deadline(
+            state["result"] = _read_bounded_response_with_deadline(
                 resp,
                 max_response_bytes=max_response_bytes,
                 deadline=deadline,
                 timeout=timeout,
+                cancel_event=cancel_event,
             )
-    except AIReviewerError:
-        raise
-    except urllib.error.HTTPError as exc:
+        except AIReviewerError as exc:
+            state["error"] = exc
+        except urllib.error.HTTPError as exc:
+            state["error"] = AIReviewerError(
+                f"REFUSED: AI reviewer endpoint returned HTTP {exc.code}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            state["error"] = AIReviewerError(f"REFUSED: AI reviewer HTTPS request failed: {exc}")
+        finally:
+            _close_response_best_effort(resp)
+
+    worker = threading.Thread(target=_run_io, name="tendcf-ai-https", daemon=True)
+    worker.start()
+    wait_s = max(0.0, deadline - time.monotonic())
+    worker.join(timeout=wait_s)
+    if worker.is_alive():
+        cancel_event.set()
+        _close_response_best_effort(state["resp"])
+        worker.join(timeout=0.05)
         raise AIReviewerError(
-            f"REFUSED: AI reviewer endpoint returned HTTP {exc.code}"
-        ) from exc
-    except Exception as exc:  # noqa: BLE001
-        raise AIReviewerError(f"REFUSED: AI reviewer HTTPS request failed: {exc}") from exc
+            f"REFUSED: AI reviewer HTTPS request exceeded total deadline ({timeout:.2f}s)"
+        )
+    if state["error"] is not None:
+        raise state["error"]
+    result = state["result"]
+    if not isinstance(result, bytes):
+        raise AIReviewerError("REFUSED: AI reviewer HTTPS request produced no response bytes")
+    return result
 
 
 def make_https_ai_reviewer(
