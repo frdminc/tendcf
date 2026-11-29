@@ -81,10 +81,15 @@
           "enum": ["accept", "reject", "unavailable"]
         },
         "reviewer": {
-          "type": ["string", "null"],
-          "minLength": 1,
-          "maxLength": 256,
-          "not": { "pattern": "[\\u0000-\\u001f\\u007f]" }
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "not": { "pattern": "[\\u0000-\\u001f\\u007f]" }
+            }
+          ]
         },
         "summary": {
           "$ref": "#/$defs/nonempty_line"

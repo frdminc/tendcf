@@ -3,14 +3,17 @@
 Implements Step 6c decision D-b (`docs/architecture/change-process.md` §2 rule 7,
 §6 gate 2; `docs/architecture/plugin-layout.md` §4 "Frontend inputs are code"):
   - `tendcf recipe scan <RECIPE_DIR>`: single-pass dir-fd Git tree digest and
-    deterministic Nix static scan (refuses `guile`/`guix` fail-closed).
-  - `tendcf recipe record <RECIPE_DIR> --verdicts FILE`: scans `<RECIPE_DIR>`,
-    enforces D-b `without_ai` and negative-result rules, atomically writes
-    canonical RFC 8785 `import-verdicts.json`, and flags prior `unavailable`
-    entries for AI rescan whenever AI is present.
+    fail-closed transitive Nix static scan (refuses `guile`/`guix` fail-closed).
+  - `tendcf recipe record <RECIPE_DIR> --verdicts FILE`: flock-serialized
+    read-modify-write into canonical RFC 8785 `import-verdicts.json`, honoring
+    the site's trusted `external_import.without_ai` floor (callers may only
+    tighten it) and failing closed (exit 1, `rescan_required=true`) if prior
+    no-AI verdicts remain pending when AI is present. Never self-mints
+    unauthenticated ceremony overrides.
   - `tendcf recipe verify <RECIPE_DIR> --verdicts FILE`: live dir-fd re-digest
-    and static re-scan checked against the advisory verdict store under local
-    or strict Job B' (`--strict-release`) rules.
+    and static re-scan checked against the advisory verdict store; under
+    `--strict-release` (Job B'), refuses advisory stored AI approvals without
+    a live AI review.
 """
 
 from __future__ import annotations
@@ -23,19 +26,27 @@ from pathlib import Path
 from typing import Any
 
 from .import_verdict import (
-    CeremonyOverrideRecord,
     ImportVerdictError,
+    find_verdicts_needing_ai_rescan,
     load_import_verdicts,
     record_recipe_verdict,
-    save_import_verdicts,
     scan_recipe_tree_dir,
+    update_import_verdicts_atomic,
     validate_recipe_frontend,
     verify_recipe_verdict,
 )
 from .lockfile import LockfileError
 from .plugins import in_tree_tendcf_for_file
 from .sitemodel import Schemas
-from .trust_root import DEFAULT_WITHOUT_AI, TrustRootError, WITHOUT_AI_VALUES
+from .trust_root import (
+    DEFAULT_TRUST_ROOT,
+    SiteTrustRoot,
+    TrustRootError,
+    WITHOUT_AI_VALUES,
+    find_and_load_site_trust_root,
+    load_site_trust_root,
+    resolve_effective_without_ai,
+)
 
 
 def _resolve_schemas(explicit_tendcf: str | None) -> Schemas | None:
@@ -43,11 +54,30 @@ def _resolve_schemas(explicit_tendcf: str | None) -> Schemas | None:
         root = Path(explicit_tendcf).expanduser().resolve(strict=False)
     else:
         env = os.environ.get("TENDCF_DIR")
-        root = Path(env).expanduser().resolve(strict=False) if env else in_tree_tendcf_for_file(Path(__file__))
+        root = (
+            Path(env).expanduser().resolve(strict=False)
+            if env
+            else in_tree_tendcf_for_file(Path(__file__))
+        )
     if root is None:
         return None
     schema_dir = root / "schema"
     return Schemas(schema_dir) if schema_dir.is_dir() else None
+
+
+def _resolve_site_trust_root(
+    *,
+    trust_root_path: str | None,
+    site_dir: str | None,
+    schemas: Schemas | None,
+) -> SiteTrustRoot:
+    if trust_root_path is not None and site_dir is not None:
+        raise TrustRootError("pass at most one of --trust-root or --site")
+    if trust_root_path is not None:
+        return load_site_trust_root(Path(trust_root_path).expanduser(), schemas=schemas)
+    if site_dir is not None:
+        return find_and_load_site_trust_root(Path(site_dir).expanduser(), schemas=schemas)
+    return DEFAULT_TRUST_ROOT
 
 
 def cmd_recipe_scan(args: argparse.Namespace) -> int:
@@ -57,6 +87,7 @@ def cmd_recipe_scan(args: argparse.Namespace) -> int:
             Path(args.recipe_dir).expanduser(),
             frontend=args.frontend,
             hash_alg=args.hash_alg,
+            entry_relpath=args.entry,
         )
     except (ImportVerdictError, LockfileError, OSError) as exc:
         print(f"tendcf: ERROR: {exc}", file=sys.stderr)
@@ -82,7 +113,7 @@ def cmd_recipe_scan(args: argparse.Namespace) -> int:
         status = "PASS" if res.ok else "FAIL"
         print(
             f"recipe scan [{status}] frontend={res.frontend} tree={res.tree} "
-            f"({len(res.scanned_nix_files)} .nix file(s), {len(res.findings)} finding(s))"
+            f"({len(res.scanned_nix_files)} file(s) scanned, {len(res.findings)} finding(s))"
         )
         for finding in res.findings:
             print(
@@ -96,42 +127,35 @@ def cmd_recipe_record(args: argparse.Namespace) -> int:
     try:
         validate_recipe_frontend(args.frontend)
         schemas = _resolve_schemas(args.tendcf)
+        trust_root = _resolve_site_trust_root(
+            trust_root_path=args.trust_root, site_dir=args.site, schemas=schemas
+        )
+        effective_without_ai = resolve_effective_without_ai(
+            site_policy=trust_root.without_ai, cli_override=args.without_ai
+        )
         verdicts_path = Path(args.verdicts).expanduser()
-        store = load_import_verdicts(verdicts_path, schemas=schemas, allow_missing=True)
+        recipe_path = Path(args.recipe_dir).expanduser()
 
-        override: CeremonyOverrideRecord | None = None
-        if args.ceremony_override:
-            if not args.ceremony_reason or not args.ceremony_reason.strip():
-                raise ImportVerdictError(
-                    "--ceremony-reason is required when --ceremony-override is passed"
-                )
-            # Scan once to bind override strictly to the live tree digest (or caller can verify match).
-            pre_scan = scan_recipe_tree_dir(
-                Path(args.recipe_dir).expanduser(),
+        def _mutate(current_store: Any) -> tuple[Any, Any]:
+            new_store, verdict, warnings = record_recipe_verdict(
+                recipe_path,
+                current_store,
                 frontend=args.frontend,
                 hash_alg=args.hash_alg,
+                ai_status=args.ai_status,
+                ai_reviewer=args.ai_reviewer,
+                ai_summary=args.ai_summary,
+                without_ai=effective_without_ai,
+                human_ack=bool(args.human_ack),
+                ceremony_override=None,  # H6: never self-mint unauthenticated overrides via CLI!
+                input_name=args.input_name,
+                namespace=args.namespace,
             )
-            override = CeremonyOverrideRecord(
-                marker_id=args.ceremony_override,
-                bound_tree=pre_scan.tree,
-                reason=args.ceremony_reason.strip(),
-            )
+            return new_store, (verdict, warnings)
 
-        new_store, verdict, warnings = record_recipe_verdict(
-            Path(args.recipe_dir).expanduser(),
-            store,
-            frontend=args.frontend,
-            hash_alg=args.hash_alg,
-            ai_status=args.ai_status,
-            ai_reviewer=args.ai_reviewer,
-            ai_summary=args.ai_summary,
-            without_ai=args.without_ai,
-            human_ack=bool(args.human_ack),
-            ceremony_override=override,
-            input_name=args.input_name,
-            namespace=args.namespace,
+        new_store, (verdict, warnings) = update_import_verdicts_atomic(
+            verdicts_path, _mutate, schemas=schemas
         )
-        save_import_verdicts(verdicts_path, new_store, schemas=schemas)
     except (ImportVerdictError, TrustRootError, LockfileError, OSError) as exc:
         print(f"tendcf: ERROR: {exc}", file=sys.stderr)
         return 2
@@ -139,8 +163,18 @@ def cmd_recipe_record(args: argparse.Namespace) -> int:
     for w in warnings:
         print(f"tendcf: {w}", file=sys.stderr)
 
+    # M3: When AI is present, do not report complete success while older no-AI entries remain pending!
+    pending_trees: list[str] = []
+    if args.ai_status in ("accept", "reject"):
+        pending_trees = [v.tree for v in find_verdicts_needing_ai_rescan(new_store)]
+
+    complete = len(pending_trees) == 0
     payload: dict[str, Any] = {
-        "ok": True,
+        "ok": complete,
+        "recorded": True,
+        "rescan_required": not complete,
+        "rescan_pending_trees": pending_trees,
+        "effective_without_ai": effective_without_ai,
         "verdicts_file": str(verdicts_path),
         "verdict": verdict.to_dict(),
         "warnings": list(warnings),
@@ -153,13 +187,25 @@ def cmd_recipe_record(args: argparse.Namespace) -> int:
             f"recorded verdict for tree={verdict.tree} "
             f"(static={verdict.static_scan_status}, ai={verdict.ai_review.status}) -> {verdicts_path}"
         )
-    return 0
+        if pending_trees:
+            print(
+                "tendcf: INCOMPLETE: prior verdicts still lack AI review and must be rescanned "
+                f"now that AI is present: {', '.join(pending_trees)}",
+                file=sys.stderr,
+            )
+    return 0 if complete else 1
 
 
 def cmd_recipe_verify(args: argparse.Namespace) -> int:
     try:
         validate_recipe_frontend(args.frontend)
         schemas = _resolve_schemas(args.tendcf)
+        trust_root = _resolve_site_trust_root(
+            trust_root_path=args.trust_root, site_dir=args.site, schemas=schemas
+        )
+        effective_without_ai = resolve_effective_without_ai(
+            site_policy=trust_root.without_ai, cli_override=args.without_ai
+        )
         verdicts_path = Path(args.verdicts).expanduser()
         store = load_import_verdicts(verdicts_path, schemas=schemas, allow_missing=False)
         check = verify_recipe_verdict(
@@ -167,7 +213,8 @@ def cmd_recipe_verify(args: argparse.Namespace) -> int:
             store,
             frontend=args.frontend,
             hash_alg=args.hash_alg,
-            without_ai=args.without_ai,
+            entry_relpath=args.entry,
+            without_ai=effective_without_ai,
             strict_release=bool(args.strict_release),
         )
     except (ImportVerdictError, TrustRootError, LockfileError, OSError) as exc:
@@ -183,10 +230,12 @@ def cmd_recipe_verify(args: argparse.Namespace) -> int:
                 "ok": check.accepted,
                 "tree": check.tree,
                 "frontend": check.frontend,
+                "advisory_ai_verdict": check.advisory_ai_verdict,
                 "overridden": check.overridden,
                 "needs_ai_rescan": check.needs_ai_rescan,
+                "effective_without_ai": effective_without_ai,
                 "static_scan": check.live_scan.to_dict(),
-                "ai_review": check.verdict.ai_review.to_dict(),
+                "ai_review": check.effective_ai_review.to_dict(),
                 "warnings": list(check.warnings),
             },
             sys.stdout,
@@ -195,10 +244,10 @@ def cmd_recipe_verify(args: argparse.Namespace) -> int:
         )
         sys.stdout.write("\n")
     else:
-        suffix = " [CEREMONY-OVERRIDE]" if check.overridden else ""
+        suffix = " [ADVISORY-AI]" if check.advisory_ai_verdict else ""
         print(
             f"OK recipe tree={check.tree} frontend={check.frontend} "
-            f"static={check.live_scan.status} ai={check.verdict.ai_review.status}{suffix}"
+            f"static={check.live_scan.status} ai={check.effective_ai_review.status}{suffix}"
         )
     return 0
 
@@ -212,9 +261,10 @@ def register_recipe_subparser(subparsers: argparse._SubParsersAction) -> None:
 
     sc = rsub.add_parser(
         "scan",
-        help="compute dir-fd Git tree digest and run deterministic static scan on a recipe directory",
+        help="compute dir-fd Git tree digest and run fail-closed transitive static scan on a recipe directory",
     )
     sc.add_argument("recipe_dir", help="complete -I recipe directory to digest and scan")
+    sc.add_argument("--entry", help="optional relative entrypoint path inside recipe_dir to scan regardless of suffix")
     sc.add_argument("--frontend", default="nix", help="recipe frontend (only 'nix' allowed; 'guile'/'guix' refused)")
     sc.add_argument("--hash-alg", dest="hash_alg", choices=["sha1", "sha256"], default="sha1")
     sc.add_argument("--json", action="store_true", help="emit machine-readable JSON")
@@ -222,7 +272,7 @@ def register_recipe_subparser(subparsers: argparse._SubParsersAction) -> None:
 
     rr = rsub.add_parser(
         "record",
-        help="scan recipe directory and atomically record an advisory D-b verdict in import-verdicts.json",
+        help="scan recipe directory and flock-atomically record an advisory D-b verdict in import-verdicts.json",
     )
     rr.add_argument("recipe_dir", help="complete -I recipe directory to digest and scan")
     rr.add_argument("--verdicts", required=True, help="canonical import-verdicts.json path")
@@ -237,12 +287,14 @@ def register_recipe_subparser(subparsers: argparse._SubParsersAction) -> None:
     )
     rr.add_argument("--ai-reviewer", dest="ai_reviewer", help="AI reviewer identifier (required for accept/reject)")
     rr.add_argument("--ai-summary", dest="ai_summary", required=True, help="one-line AI review or no-AI summary")
+    rr.add_argument("--trust-root", dest="trust_root", help="site-trust-root.json supplying external_import.without_ai floor")
+    rr.add_argument("--site", help="site-private directory holding optional site-trust-root.json")
     rr.add_argument(
         "--without-ai",
         dest="without_ai",
         choices=list(WITHOUT_AI_VALUES),
-        default=DEFAULT_WITHOUT_AI,
-        help="external_import.without_ai policy when --ai-status=unavailable",
+        default=None,
+        help="optional tightening override for external_import.without_ai (cannot weaken site policy)",
     )
     rr.add_argument(
         "--human-ack",
@@ -250,8 +302,6 @@ def register_recipe_subparser(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         help="record explicit operator hand-review acknowledgement when no AI is reachable",
     )
-    rr.add_argument("--ceremony-override", dest="ceremony_override", help="bound gate-5 ceremony marker id")
-    rr.add_argument("--ceremony-reason", dest="ceremony_reason", help="reason recorded with ceremony override")
     rr.add_argument("--input-name", dest="input_name", help="optional site.lock input slug provenance")
     rr.add_argument("--namespace", help="optional foreign namespace provenance")
     rr.add_argument("--tendcf", help="tendcf checkout holding schema/ (default: $TENDCF_DIR or in-tree)")
@@ -264,20 +314,23 @@ def register_recipe_subparser(subparsers: argparse._SubParsersAction) -> None:
     )
     rv.add_argument("recipe_dir", help="complete -I recipe directory to verify")
     rv.add_argument("--verdicts", required=True, help="canonical import-verdicts.json path")
+    rv.add_argument("--entry", help="optional relative entrypoint path inside recipe_dir to scan regardless of suffix")
     rv.add_argument("--frontend", default="nix", help="recipe frontend (only 'nix' allowed)")
     rv.add_argument("--hash-alg", dest="hash_alg", choices=["sha1", "sha256"], default=None)
+    rv.add_argument("--trust-root", dest="trust_root", help="site-trust-root.json supplying external_import.without_ai floor")
+    rv.add_argument("--site", help="site-private directory holding optional site-trust-root.json")
     rv.add_argument(
         "--without-ai",
         dest="without_ai",
         choices=list(WITHOUT_AI_VALUES),
-        default=DEFAULT_WITHOUT_AI,
-        help="external_import.without_ai policy (ignored when --strict-release is set)",
+        default=None,
+        help="optional tightening override for external_import.without_ai (cannot weaken site policy)",
     )
     rv.add_argument(
         "--strict-release",
         dest="strict_release",
         action="store_true",
-        help="enforce Job B' strict mode (unavailable AI refused without bound ceremony override)",
+        help="enforce Job B' strict mode (never trusts advisory stored AI verdicts without live AI review)",
     )
     rv.add_argument("--tendcf", help="tendcf checkout holding schema/ (default: $TENDCF_DIR or in-tree)")
     rv.add_argument("--json", action="store_true", help="emit machine-readable JSON")

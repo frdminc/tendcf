@@ -1,46 +1,54 @@
-"""D-b executable Nix/Guile recipe static scanner and advisory import verdict store.
+"""D-b executable Nix/Guile recipe static scanner, immutable snapshot evaluator, and advisory verdict store.
 
 Implements Step 6c decision D-b (`docs/architecture/change-process.md` §2 rule 7,
 §6 gate 2; `docs/architecture/plugin-layout.md` §4 "Frontend inputs are code"):
 
   - **No Guix/Guile frontend:** refuses `"guile"` / `"guix"` fail-closed until a
     sandbox design exists (`plugin-layout.md` §4 item 4).
-  - **Whole-tree dir-fd digest + static scan (zero TOCTOU):** walks the complete
-    `-I RECIPE_DIR` tree through anchored directory descriptors (`O_DIRECTORY |
-    O_NOFOLLOW` on subdirectories, `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat`
-    regular-file checks on leaves), refuses all symlinks and special files,
-    computes the exact Git tree object hash (40-hex SHA-1 or 64-hex SHA-256),
-    and runs the deterministic Nix static scanner over every `.nix` file in that
-    same pass.
-  - **Advisory verdict enforcement:** recorded verdicts in canonical RFC 8785
-    `import-verdicts.json` are advisory — `verify_recipe_verdict` ALWAYS
-    re-computes the dir-fd tree digest and re-runs the deterministic static scan
-    live before accepting a recipe.
-  - **Negative-result and `without_ai` policy:**
-    - A failed static scan or rejecting AI review stops evaluation unless a
-      `ceremony_override` bound to that exact `tree` digest is present. Neither
-      an AI accept nor `without_ai` can override a failed static scan, and
-      `without_ai` never overrides a rejecting AI review.
-    - When `ai_review.status == "unavailable"`: `strict_release` (Job B′)
-      always refuses unless a bound `ceremony_override` is present; local runs
-      follow `external_import.without_ai` (`require-human-ack`, `warn`,
-      `refuse`) and flag `needs_ai_rescan=True` so the next AI-enabled import
-      re-scans pending entries.
+  - **Whole-tree dir-fd digest + fail-closed Nix static scan + immutable snapshot
+    (zero TOCTOU):** walks the complete `-I RECIPE_DIR` tree in one dir-fd pass
+    (`O_DIRECTORY | O_NOFOLLOW`, `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, refusing
+    all symlinks and special files), hashes those exact bytes into the Git tree
+    digest (40-hex SHA-1 or 64-hex SHA-256), scans all `.nix` files plus the
+    explicit entrypoint and every statically resolved transitive `import` target
+    regardless of filename extension using an explicit `builtins.*` allowlist
+    and fail-closed syntax checks (`O(n)` tokenizer with hard token budget), and
+    materializes a private read-only (`0500`/`0400`) snapshot for evaluation so
+    concurrent edits to the mutable source tree cannot alter evaluated bytes.
+  - **Advisory verdict enforcement (`H6`, `H7`):**
+    - Recorded verdicts in canonical RFC 8785 `import-verdicts.json` are
+      advisory: `verify_recipe_verdict` ALWAYS re-computes the dir-fd tree
+      digest and re-runs the deterministic static scan live.
+    - Self-asserted `ceremony_override` entries in JSON NEVER authenticate
+      themselves: negative results (failed static scan or rejecting AI review)
+      are unconditionally refused unless an independent Gate 5
+      `ceremony_verifier` callback authenticates the override for that exact
+      tree digest.
+    - Under `strict_release=True` (Job B′), stored `"ai_review": {"status":
+      "accept"}` is NEVER trusted: a fresh `live_ai_reviewer(live_scan)` run is
+      required on the verified digest (else fail closed).
+  - **Concurrent recording safety (`M4`):** `update_import_verdicts_atomic`
+    serializes load-modify-save under an exclusive `flock` lock file inside a
+    verified private `0700`/ACL-free parent directory.
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime
-import errno
+import fcntl
 import hashlib
 import hmac
 import json
 import os
+import posixpath
 import re
 import secrets
+import shutil
 import stat
-import sys
-from collections.abc import Callable
+import tempfile
+import threading
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -76,12 +84,87 @@ STATIC_SCANNER_VERSION = 1
 MAX_VERDICTS_BYTES = 1 * 1024 * 1024
 MAX_VERDICTS_DEPTH = 16
 MAX_FINDINGS_PER_SCAN = 256
+MAX_TOKENS_PER_FILE = 250_000
 
 _SUPPORTED_HASH_ALGS = {"sha1": hashlib.sha1, "sha256": hashlib.sha256}
 
-_FORBIDDEN_EXEC_IDENTS = frozenset({"exec", "importNative", "scopedImport", "wasm"})
-_FORBIDDEN_NETWORK_IDENTS = frozenset(
+# Explicit allowlist for `builtins.<name>` (fail closed on ANY unlisted builtin!).
+_ALLOWED_PURE_BUILTINS = frozenset(
     {
+        "abort",
+        "add",
+        "all",
+        "any",
+        "attrNames",
+        "bitAnd",
+        "bitOr",
+        "bitXor",
+        "catAttrs",
+        "ceil",
+        "compareVersions",
+        "concatLists",
+        "concatMap",
+        "concatStringsSep",
+        "deepSeq",
+        "div",
+        "elem",
+        "elemAt",
+        "filter",
+        "floor",
+        "foldl'",
+        "fromJSON",
+        "genList",
+        "groupBy",
+        "hasAttr",
+        "hashString",
+        "head",
+        "isAttrs",
+        "isBool",
+        "isFloat",
+        "isFunction",
+        "isInt",
+        "isList",
+        "isNull",
+        "isPath",
+        "isString",
+        "length",
+        "lessThan",
+        "listToAttrs",
+        "map",
+        "mapAttrs",
+        "match",
+        "mul",
+        "parseDrvName",
+        "partition",
+        "removeAttrs",
+        "replaceStrings",
+        "seq",
+        "sort",
+        "split",
+        "splitVersion",
+        "stringLength",
+        "sub",
+        "substring",
+        "tail",
+        "throw",
+        "toJSON",
+        "toString",
+        "trace",
+        "tryEval",
+        "typeOf",
+        "zipAttrsWith",
+    }
+)
+_ALLOWED_STATIC_PATH_BUILTINS = frozenset({"readFile", "readDir", "pathExists"})
+
+_FORBIDDEN_BARE_IDENTS = frozenset(
+    {
+        # Exec / native code
+        "exec",
+        "importNative",
+        "scopedImport",
+        "wasm",
+        # Network fetches
         "fetchurl",
         "fetchTarball",
         "fetchGit",
@@ -93,10 +176,7 @@ _FORBIDDEN_NETWORK_IDENTS = frozenset(
         "fetchgit",
         "fetchzip",
         "getFlake",
-    }
-)
-_FORBIDDEN_IFD_IDENTS = frozenset(
-    {
+        # Derivations / IFD
         "derivation",
         "derivationStrict",
         "mkDerivation",
@@ -106,10 +186,7 @@ _FORBIDDEN_IFD_IDENTS = frozenset(
         "writeText",
         "writeShellScript",
         "writeShellApplication",
-    }
-)
-_FORBIDDEN_OUTSIDE_IDENTS = frozenset(
-    {
+        # Impure / outside-tree / reflection / path coercion
         "storePath",
         "findFile",
         "filterSource",
@@ -117,17 +194,29 @@ _FORBIDDEN_OUTSIDE_IDENTS = frozenset(
         "currentSystem",
         "currentTime",
         "nixPath",
+        "toPath",
+        "getAttr",
+        "placeholder",
+        "unsafeDiscardStringContext",
+        "unsafeDiscardOutputDependency",
+        "appendContext",
+        "getContext",
+        "hasContext",
+        "fromTOML",
     }
 )
+
 _URI_SCHEME_RE = re.compile(
     r"(?i)\b(?:https?|ftp|ssh|file|tarball\+https?|git\+[a-z][a-z0-9+.-]*)://"
 )
-_BARE_URI_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:[A-Za-z0-9%/?:@&=+$,_.!~*'()-]+")
-_NIX_PATH_CHAR_RE = re.compile(r"[A-Za-z0-9._+-]")
-_NIX_IDENT_START_RE = re.compile(r"[A-Za-z_]")
-_NIX_IDENT_CONT_RE = re.compile(r"[A-Za-z0-9_' -]")
+_SEARCH_PATH_RE = re.compile(r"<[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*>")
+_BARE_URI_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9%/?:@&=+$,_.!~*'()-]+")
 _MARKER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{5,127}\Z")
 _RFC3339_UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+
+_PATH_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-")
+_IDENT_START_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
+_IDENT_CONT_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_'-")
 
 
 class ImportVerdictError(LockfileError):
@@ -265,6 +354,8 @@ class VerdictCheckResult:
     frontend: str
     live_scan: StaticScanResult
     verdict: RecipeVerdict
+    effective_ai_review: AIReviewRecord
+    advisory_ai_verdict: bool = True
     overridden: bool = False
     needs_ai_rescan: bool = False
     warnings: tuple[str, ...] = ()
@@ -288,7 +379,7 @@ def validate_recipe_frontend(frontend: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Deterministic Nix tokenizer & static scanner
+# Linear-time Nix tokenizer & fail-closed static scanner
 # ---------------------------------------------------------------------------
 
 
@@ -297,23 +388,34 @@ class _NixTok:
     kind: str  # IDENT | PATH | SEARCH_PATH | URI | STRING | OP | LBRACE | RBRACE
     value: str
     line: int
+    in_interp: bool = False
 
 
 def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) -> list[_NixTok]:
-    """Tokenize Nix source while handling comments, strings, `${...}` interpolations, paths, and URIs."""
+    """O(n) Nix tokenizer handling comments, strings, `${...}` interpolations, paths, and URIs."""
     tokens: list[_NixTok] = []
     n = len(text)
     i = 0
     line = 1
-    # Stack of active string modes when inside `${ ... }` interpolation: ("dbl" | "ind", brace_depth)
+    # Stack of active string modes when inside `${ ... }`: (mode: "dbl" | "ind", brace_depth)
     interp_stack: list[tuple[str, int]] = []
 
     def _add_finding(rule: str, ln: int, detail: str) -> None:
         if len(findings) < MAX_FINDINGS_PER_SCAN:
             findings.append(StaticScanFinding(rule=rule, file=relpath, line=ln, detail=detail[:500]))
 
-    def _scan_string_body(mode: str, start_idx: int, start_line: int) -> tuple[int, int, bool]:
-        """Scan string body until closing delimiter or `${`. Returns `(new_i, new_line, entered_interp)`."""
+    def _emit(kind: str, val: str, ln: int) -> bool:
+        if len(tokens) >= MAX_TOKENS_PER_FILE:
+            _add_finding(
+                "token-budget-exceeded",
+                ln,
+                f"Nix source exceeds maximum token budget ({MAX_TOKENS_PER_FILE})",
+            )
+            return False
+        tokens.append(_NixTok(kind, val, ln, in_interp=bool(interp_stack)))
+        return True
+
+    def _scan_string_body(mode: str, start_idx: int, start_line: int) -> tuple[int, int, bool, bool]:
         pos = start_idx
         ln = start_line
         buf: list[str] = []
@@ -331,16 +433,16 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
                     pos += 1
                     continue
                 if ch == '"':
-                    tokens.append(_NixTok("STRING", "".join(buf), start_line))
-                    return pos + 1, ln, False
+                    ok = _emit("STRING", "".join(buf), start_line)
+                    return pos + 1, ln, False, ok
                 if ch == "$" and pos + 1 < n and text[pos + 1] == "{":
-                    tokens.append(_NixTok("STRING", "".join(buf), start_line))
-                    return pos + 2, ln, True
+                    ok = _emit("STRING", "".join(buf), start_line)
+                    return pos + 2, ln, True, ok
                 if ch == "\n":
                     ln += 1
                 buf.append(ch)
                 pos += 1
-            else:  # indented string '' ... ''
+            else:
                 if ch == "'" and pos + 1 < n and text[pos + 1] == "'":
                     if pos + 2 < n and text[pos + 2] == "'":
                         buf.append("''")
@@ -359,35 +461,34 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
                             continue
                         pos += 3
                         continue
-                    tokens.append(_NixTok("STRING", "".join(buf), start_line))
-                    return pos + 2, ln, False
+                    ok = _emit("STRING", "".join(buf), start_line)
+                    return pos + 2, ln, False, ok
                 if ch == "$" and pos + 1 < n and text[pos + 1] == "{":
-                    tokens.append(_NixTok("STRING", "".join(buf), start_line))
-                    return pos + 2, ln, True
+                    ok = _emit("STRING", "".join(buf), start_line)
+                    return pos + 2, ln, True, ok
                 if ch == "\n":
                     ln += 1
                 buf.append(ch)
                 pos += 1
         _add_finding("unclosed-string", start_line, f"unterminated Nix {mode} string literal")
-        return pos, ln, False
+        return pos, ln, False, False
 
     while i < n:
         ch = text[i]
 
-        # Whitespace
         if ch in " \t\r\n":
             if ch == "\n":
                 line += 1
             i += 1
             continue
 
-        # Line comment `# ...`
         if ch == "#":
-            while i < n and text[i] != "\n":
-                i += 1
+            nl = text.find("\n", i + 1)
+            if nl == -1:
+                break
+            i = nl
             continue
 
-        # Block comment `/* ... */`
         if ch == "/" and i + 1 < n and text[i + 1] == "*":
             start_ln = line
             end = text.find("*/", i + 2)
@@ -398,125 +499,144 @@ def _tokenize_nix(text: str, relpath: str, findings: list[StaticScanFinding]) ->
             i = end + 2
             continue
 
-        # Interpolation closing `}` resumes enclosing string!
         if ch == "}" and interp_stack:
             mode, depth = interp_stack[-1]
             if depth == 0:
                 interp_stack.pop()
-                tokens.append(_NixTok("RBRACE", "}", line))
-                i, line, entered = _scan_string_body(mode, i + 1, line)
+                if not _emit("RBRACE", "}", line):
+                    break
+                i, line, entered, ok = _scan_string_body(mode, i + 1, line)
+                if not ok:
+                    break
                 if entered:
                     interp_stack.append((mode, 0))
-                    tokens.append(_NixTok("LBRACE", "${", line))
+                    if not _emit("LBRACE", "${", line):
+                        break
                 continue
             interp_stack[-1] = (mode, depth - 1)
-            tokens.append(_NixTok("RBRACE", "}", line))
+            if not _emit("RBRACE", "}", line):
+                break
             i += 1
             continue
 
         if ch == "{" and interp_stack:
             mode, depth = interp_stack[-1]
             interp_stack[-1] = (mode, depth + 1)
-            tokens.append(_NixTok("LBRACE", "{", line))
+            if not _emit("LBRACE", "{", line):
+                break
             i += 1
             continue
 
-        # Double-quoted string
         if ch == '"':
-            i, line, entered = _scan_string_body("dbl", i + 1, line)
+            i, line, entered, ok = _scan_string_body("dbl", i + 1, line)
+            if not ok:
+                break
             if entered:
                 interp_stack.append(("dbl", 0))
-                tokens.append(_NixTok("LBRACE", "${", line))
+                if not _emit("LBRACE", "${", line):
+                    break
             continue
 
-        # Indented string ''...''
         if ch == "'" and i + 1 < n and text[i + 1] == "'":
-            i, line, entered = _scan_string_body("ind", i + 2, line)
+            i, line, entered, ok = _scan_string_body("ind", i + 2, line)
+            if not ok:
+                break
             if entered:
                 interp_stack.append(("ind", 0))
-                tokens.append(_NixTok("LBRACE", "${", line))
+                if not _emit("LBRACE", "${", line):
+                    break
             continue
 
-        # Search path `<nixpkgs>` or `<nixpkgs/lib>`
         if ch == "<":
-            m = re.match(r"<[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*>", text[i:])
+            m = _SEARCH_PATH_RE.match(text, i)
             if m:
-                tokens.append(_NixTok("SEARCH_PATH", m.group(0), line))
-                i += len(m.group(0))
+                if not _emit("SEARCH_PATH", m.group(0), line):
+                    break
+                i = m.end()
                 continue
-            tokens.append(_NixTok("OP", "<", line))
+            if not _emit("OP", "<", line):
+                break
             i += 1
             continue
 
-        # Home path `~/...`
         if ch == "~" and i + 1 < n and text[i + 1] == "/":
             j = i + 2
-            while j < n and (text[j] == "/" or _NIX_PATH_CHAR_RE.match(text[j])):
+            while j < n and (text[j] == "/" or text[j] in _PATH_CHARS):
                 j += 1
-            tokens.append(_NixTok("PATH", text[i:j], line))
+            if not _emit("PATH", text[i:j], line):
+                break
             i = j
             continue
 
-        # Path literals: `/abs/...`, `./...`, `../...`, or `foo/bar`
         if ch == "/" or (ch == "." and i + 1 < n and text[i + 1] in ("/", ".")):
             if ch == "/" and i + 1 < n and text[i + 1] == "/":
-                tokens.append(_NixTok("OP", "//", line))
+                if not _emit("OP", "//", line):
+                    break
                 i += 2
                 continue
             j = i
-            while j < n and (text[j] == "/" or _NIX_PATH_CHAR_RE.match(text[j])):
+            while j < n and (text[j] == "/" or text[j] in _PATH_CHARS):
                 j += 1
             cand = text[i:j]
             if "/" in cand and len(cand) > 1:
-                tokens.append(_NixTok("PATH", cand, line))
+                if not _emit("PATH", cand, line):
+                    break
                 i = j
                 continue
 
-        # Identifiers, bare URIs, and relative paths with `/` (`dir/file.nix`)
-        if _NIX_IDENT_START_RE.match(ch):
-            # Check bare URI first (`https://...`)
-            m_uri = _BARE_URI_RE.match(text[i:])
-            if m_uri and "://" in m_uri.group(0):
-                tokens.append(_NixTok("URI", m_uri.group(0), line))
-                i += len(m_uri.group(0))
+        if ch in _IDENT_START_CHARS:
+            m_uri = _BARE_URI_RE.match(text, i)
+            if m_uri:
+                if not _emit("URI", m_uri.group(0), line):
+                    break
+                i = m_uri.end()
                 continue
             j = i + 1
-            while j < n and re.match(r"[A-Za-z0-9_'-]", text[j]):
+            while j < n and text[j] in _IDENT_CONT_CHARS:
                 j += 1
-            # Relative path like `foo/bar` (no spaces around `/`)
-            if j < n and text[j] == "/" and j + 1 < n and (
-                _NIX_PATH_CHAR_RE.match(text[j + 1]) or text[j + 1] == "/"
-            ):
-                if text[j + 1] != "/":  # not Nix `//` attrset update operator
-                    k = j
-                    while k < n and (text[k] == "/" or _NIX_PATH_CHAR_RE.match(text[k])):
-                        k += 1
-                    tokens.append(_NixTok("PATH", text[i:k], line))
-                    i = k
-                    continue
-            tokens.append(_NixTok("IDENT", text[i:j], line))
+            if j < n and text[j] == "/" and j + 1 < n and text[j + 1] in _PATH_CHARS:
+                k = j
+                while k < n and (text[k] == "/" or text[k] in _PATH_CHARS):
+                    k += 1
+                if not _emit("PATH", text[i:k], line):
+                    break
+                i = k
+                continue
+            if not _emit("IDENT", text[i:j], line):
+                break
             i = j
             continue
 
-        # Operators / punctuation
         if ch == "$" and i + 1 < n and text[i + 1] == "{":
-            tokens.append(_NixTok("LBRACE", "${", line))
+            if not _emit("LBRACE", "${", line):
+                break
             i += 2
             continue
+
         if ch in ".+-*/=;:?,()[]{}@!":
-            tokens.append(_NixTok("OP", ch, line))
+            if not _emit("OP", ch, line):
+                break
             i += 1
             continue
 
-        # Numbers or other characters
         i += 1
 
     return tokens
 
 
-def scan_nix_source(text: str, relpath: str) -> list[StaticScanFinding]:
-    """Run deterministic D-b static scan over one Nix source file."""
+def _is_safe_static_rel_path(val: str) -> bool:
+    if not val or val.startswith("/") or val.startswith("~/"):
+        return False
+    parts = val.split("/")
+    return ".." not in parts
+
+
+def _scan_nix_source_with_imports(
+    text: str, relpath: str
+) -> tuple[list[StaticScanFinding], list[tuple[int, str]]]:
+    """Fail-closed static scan returning `(findings, static_import_paths)`."""
     findings: list[StaticScanFinding] = []
+    static_imports: list[tuple[int, str]] = []
 
     def _flag(rule: str, line: int, detail: str) -> None:
         if len(findings) < MAX_FINDINGS_PER_SCAN:
@@ -524,10 +644,23 @@ def scan_nix_source(text: str, relpath: str) -> list[StaticScanFinding]:
 
     if "\x00" in text:
         _flag("nul-byte", 1, "Nix source contains NUL byte")
-        return findings
+        return findings, static_imports
 
     toks = _tokenize_nix(text, relpath, findings)
     nt = len(toks)
+
+    def _is_isolated_safe_path_at(pos: int) -> bool:
+        if pos >= nt or toks[pos].kind != "PATH":
+            return False
+        if not _is_safe_static_rel_path(toks[pos].value):
+            return False
+        # Must not be part of path arithmetic (`./a + ...`) or interpolation (`./a${...}`).
+        if pos + 1 < nt and (
+            (toks[pos + 1].kind == "OP" and toks[pos + 1].value == "+")
+            or toks[pos + 1].kind == "LBRACE"
+        ):
+            return False
+        return True
 
     for idx, tok in enumerate(toks):
         if tok.kind == "SEARCH_PATH":
@@ -540,7 +673,7 @@ def scan_nix_source(text: str, relpath: str) -> list[StaticScanFinding]:
 
         if tok.kind == "STRING":
             if _URI_SCHEME_RE.search(tok.value):
-                _flag("network-uri", tok.line, f"forbidden URI scheme in string literal")
+                _flag("network-uri", tok.line, "forbidden URI scheme in string literal")
             if "/nix/store/" in tok.value:
                 _flag("outside-store-path", tok.line, "forbidden /nix/store/ path reference in string")
             continue
@@ -551,36 +684,36 @@ def scan_nix_source(text: str, relpath: str) -> list[StaticScanFinding]:
                 _flag("absolute-path", tok.line, f"forbidden absolute/home path literal {val}")
             elif ".." in val.split("/"):
                 _flag("parent-path-escape", tok.line, f"forbidden parent-traversal path {val}")
-            # Flag dynamic path arithmetic (`./. + ...` or `./foo${...}`) that can escape tree!
-            if idx + 1 < nt and (
-                (toks[idx + 1].kind == "OP" and toks[idx + 1].value == "+")
-                or toks[idx + 1].kind == "LBRACE"
+            if tok.in_interp:
+                _flag(
+                    "path-in-interpolation",
+                    tok.line,
+                    f"forbidden path literal {val} inside string interpolation",
+                )
+            if (idx > 0 and toks[idx - 1].kind == "OP" and toks[idx - 1].value == "+") or (
+                idx + 1 < nt
+                and (
+                    (toks[idx + 1].kind == "OP" and toks[idx + 1].value == "+")
+                    or toks[idx + 1].kind == "LBRACE"
+                )
             ):
                 _flag(
                     "dynamic-path-concat",
                     tok.line,
-                    f"forbidden dynamic path construction starting from {val}",
+                    f"forbidden dynamic path construction involving {val}",
                 )
             continue
 
         if tok.kind == "IDENT":
             ident = tok.value
-            if ident in _FORBIDDEN_EXEC_IDENTS:
-                _flag("exec-escape", tok.line, f"forbidden exec/native builtin {ident!r}")
-            elif ident in _FORBIDDEN_NETWORK_IDENTS or (
-                ident.startswith("fetch") and idx > 0 and toks[idx - 1].value == "."
-            ):
-                _flag("network-fetch", tok.line, f"forbidden network fetch primitive {ident!r}")
-            elif ident in _FORBIDDEN_IFD_IDENTS:
-                _flag("ifd-derivation", tok.line, f"forbidden derivation/IFD primitive {ident!r}")
-            elif ident in _FORBIDDEN_OUTSIDE_IDENTS:
-                _flag(
-                    "outside-tree-builtin",
-                    tok.line,
-                    f"forbidden impure/outside-tree builtin {ident!r}",
-                )
-            elif ident == "builtins":
-                # Catch `builtins."exec"`, `builtins.${...}`, or passing bare `builtins` to getAttr!
+
+            # `with builtins;` brings disallowed builtins into bare scope -> fail closed!
+            if ident == "with" and idx + 1 < nt and toks[idx + 1].kind == "IDENT" and toks[idx + 1].value == "builtins":
+                _flag("with-builtins", tok.line, "forbidden 'with builtins;' scope widening")
+                continue
+
+            # Explicit allowlist on ALL `builtins.<attr>` references!
+            if ident == "builtins":
                 if idx + 2 < nt and toks[idx + 1].kind == "OP" and toks[idx + 1].value == ".":
                     nxt = toks[idx + 2]
                     if nxt.kind in ("STRING", "LBRACE"):
@@ -589,38 +722,107 @@ def scan_nix_source(text: str, relpath: str) -> list[StaticScanFinding]:
                             tok.line,
                             "forbidden dynamic or quoted attribute access on builtins",
                         )
-                elif not (idx + 1 < nt and toks[idx + 1].kind == "OP" and toks[idx + 1].value == "."):
+                    elif nxt.kind != "IDENT":
+                        _flag(
+                            "disallowed-builtin",
+                            tok.line,
+                            f"unexpected token after builtins.: {nxt.value!r}",
+                        )
+                    else:
+                        bname = nxt.value
+                        if bname in _ALLOWED_STATIC_PATH_BUILTINS:
+                            if not _is_isolated_safe_path_at(idx + 3):
+                                _flag(
+                                    "unproven-fs-arg",
+                                    nxt.line,
+                                    f"builtins.{bname} requires a direct static safe relative path literal",
+                                )
+                        elif bname not in _ALLOWED_PURE_BUILTINS:
+                            _flag(
+                                "disallowed-builtin",
+                                nxt.line,
+                                f"builtin builtins.{bname!r} is not on the D-b safe pure allowlist",
+                            )
+                else:
                     _flag(
                         "bare-builtins-ref",
                         tok.line,
                         "forbidden bare reference to builtins attrset (prevents reflection bypass)",
                     )
-            elif ident == "getAttr":
-                _flag("dynamic-getattr", tok.line, "forbidden dynamic getAttr reflection")
-            elif ident in ("readFile", "readDir", "pathExists", "import"):
-                if idx + 1 < nt and toks[idx + 1].kind == "STRING":
-                    sval = toks[idx + 1].value
-                    if (
-                        sval.startswith("/")
-                        or sval.startswith("~/")
-                        or ".." in sval.replace("\\", "/").split("/")
-                    ):
-                        _flag(
-                            "string-path-escape",
-                            tok.line,
-                            f"forbidden outside-tree string path passed to {ident!r}",
-                        )
+                continue
 
+            # Skip the `<attr>` identifier right after `builtins.` (already judged above).
+            if idx >= 2 and toks[idx - 1].kind == "OP" and toks[idx - 1].value == "." and toks[idx - 2].kind == "IDENT" and toks[idx - 2].value == "builtins":
+                continue
+
+            if ident == "import":
+                if not _is_isolated_safe_path_at(idx + 1):
+                    _flag(
+                        "dynamic-import",
+                        tok.line,
+                        "import requires a direct static safe relative path literal",
+                    )
+                else:
+                    static_imports.append((tok.line, toks[idx + 1].value))
+                continue
+
+            if ident in _ALLOWED_STATIC_PATH_BUILTINS:
+                if not _is_isolated_safe_path_at(idx + 1):
+                    _flag(
+                        "unproven-fs-arg",
+                        tok.line,
+                        f"{ident} requires a direct static safe relative path literal",
+                    )
+                continue
+
+            if ident in _FORBIDDEN_BARE_IDENTS:
+                _flag("forbidden-primitive", tok.line, f"forbidden Nix primitive {ident!r}")
+                continue
+
+            if ident.startswith("fetch") and idx > 0 and toks[idx - 1].kind == "OP" and toks[idx - 1].value == ".":
+                _flag("network-fetch", tok.line, f"forbidden fetch attribute {ident!r}")
+
+    return findings, static_imports
+
+
+def scan_nix_source(text: str, relpath: str) -> list[StaticScanFinding]:
+    """Run deterministic D-b static scan over one Nix source file."""
+    findings, _ = _scan_nix_source_with_imports(text, relpath)
     return findings
 
 
-def scan_recipe_tree_dir(
+def _resolve_static_import_relpath(
+    importer_rel: str,
+    raw_import_path: str,
+    file_bytes_map: dict[str, bytes],
+    dir_set: set[str],
+) -> str | None:
+    """Resolve a relative Nix `import` literal inside the scanned tree (or None if missing/escaping)."""
+    base_dir = posixpath.dirname(importer_rel)
+    joined = posixpath.normpath(posixpath.join(base_dir, raw_import_path) if base_dir else raw_import_path)
+    if joined in ("", ".", "..") or joined.startswith("../") or joined.startswith("/"):
+        return None
+    if joined in file_bytes_map:
+        return joined
+    if joined in dir_set:
+        default_nix = posixpath.join(joined, "default.nix")
+        if default_nix in file_bytes_map:
+            return default_nix
+    return None
+
+
+def _read_tree_and_scan_single_pass(
     recipe_dir: Path,
     *,
     frontend: str = "nix",
     hash_alg: str = "sha1",
-) -> StaticScanResult:
-    """Single-pass dir-fd Git tree hasher + deterministic Nix static scanner (zero TOCTOU)."""
+    entry_relpath: str | None = None,
+) -> tuple[StaticScanResult, dict[str, tuple[bytes, int]], list[str]]:
+    """Single-pass dir-fd reader + Git tree hasher + transitive Nix scanner.
+
+    Returns `(StaticScanResult, files_map {relpath: (raw_bytes, mode)}, sorted_dirs)`.
+    Every file byte in `files_map` is the EXACT byte sequence hashed and scanned.
+    """
     norm_fe = validate_recipe_frontend(frontend)
     if hash_alg not in _SUPPORTED_HASH_ALGS:
         raise ImportVerdictError(
@@ -633,8 +835,8 @@ def scan_recipe_tree_dir(
     )
     file_count = 0
     total_bytes = 0
-    scanned_nix: list[str] = []
-    all_findings: list[StaticScanFinding] = []
+    files_map: dict[str, tuple[bytes, int]] = {}
+    dirs_list: list[str] = []
 
     def _walk(dir_fd: int, rel_prefix: str, depth: int) -> bytes:
         nonlocal file_count, total_bytes
@@ -679,6 +881,7 @@ def scan_recipe_tree_dir(
                     raise ImportVerdictError(
                         f"recipe directory {resolved_root}: exceeds {MAX_CACHED_TREE_ENTRIES} entries"
                     )
+                dirs_list.append(rel_path)
                 child_fd = open_trusted_child_dir_fd(
                     dir_fd,
                     name,
@@ -723,7 +926,8 @@ def scan_recipe_tree_dir(
                             )
                         chunks.append(chunk)
                     raw = b"".join(chunks)
-                    mode_b = b"100755" if (st_f.st_mode & stat.S_IXUSR) else b"100644"
+                    is_exec = bool(st_f.st_mode & stat.S_IXUSR)
+                    mode_b = b"100755" if is_exec else b"100644"
                 finally:
                     os.close(fd)
 
@@ -733,24 +937,7 @@ def scan_recipe_tree_dir(
                         f"recipe directory {resolved_root}: exceeds {MAX_CACHED_TREE_TOTAL_BYTES} bytes"
                     )
                 entries.append((mode_b, name_b, _git_blob_digest(raw, hash_fn)))
-
-                if name.lower().endswith(".nix"):
-                    scanned_nix.append(rel_path)
-                    try:
-                        text = raw.decode("utf-8")
-                    except UnicodeDecodeError as exc:
-                        all_findings.append(
-                            StaticScanFinding(
-                                rule="invalid-nix-encoding",
-                                file=rel_path,
-                                line=1,
-                                detail=f"invalid UTF-8 in Nix file: {exc}",
-                            )
-                        )
-                    else:
-                        for finding in scan_nix_source(text, rel_path):
-                            if len(all_findings) < MAX_FINDINGS_PER_SCAN:
-                                all_findings.append(finding)
+                files_map[rel_path] = (raw, 0o500 if is_exec else 0o400)
             else:
                 raise ImportVerdictError(
                     f"REFUSED: recipe tree contains unsupported non-regular entry {disp}"
@@ -764,17 +951,86 @@ def scan_recipe_tree_dir(
     finally:
         os.close(root_fd)
 
-    return StaticScanResult(
+    # Scan EVERY `.nix` file, PLUS explicit `entry_relpath`, PLUS every transitive static
+    # `import` target regardless of filename extension!
+    raw_bytes_only = {k: v[0] for k, v in files_map.items()}
+    dir_set = set(dirs_list)
+    queue: list[str] = sorted(k for k in files_map if k.lower().endswith(".nix"))
+    if entry_relpath is not None:
+        norm_entry = posixpath.normpath(entry_relpath)
+        if norm_entry not in files_map:
+            raise ImportVerdictError(
+                f"recipe entrypoint {entry_relpath!r} is not a regular file inside {resolved_root}"
+            )
+        if norm_entry not in queue:
+            queue.insert(0, norm_entry)
+
+    scanned: set[str] = set()
+    all_findings: list[StaticScanFinding] = []
+    while queue:
+        rel = queue.pop(0)
+        if rel in scanned:
+            continue
+        scanned.add(rel)
+        raw = raw_bytes_only[rel]
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if len(all_findings) < MAX_FINDINGS_PER_SCAN:
+                all_findings.append(
+                    StaticScanFinding(
+                        rule="invalid-nix-encoding",
+                        file=rel,
+                        line=1,
+                        detail=f"invalid UTF-8 in Nix file: {exc}",
+                    )
+                )
+            continue
+        file_findings, imports = _scan_nix_source_with_imports(text, rel)
+        for finding in file_findings:
+            if len(all_findings) < MAX_FINDINGS_PER_SCAN:
+                all_findings.append(finding)
+        for imp_line, imp_raw in imports:
+            target = _resolve_static_import_relpath(rel, imp_raw, raw_bytes_only, dir_set)
+            if target is None:
+                if len(all_findings) < MAX_FINDINGS_PER_SCAN:
+                    all_findings.append(
+                        StaticScanFinding(
+                            rule="invalid-import-target",
+                            file=rel,
+                            line=imp_line,
+                            detail=f"static import target {imp_raw!r} does not resolve inside recipe tree",
+                        )
+                    )
+            elif target not in scanned:
+                queue.append(target)
+
+    scan_result = StaticScanResult(
         frontend=norm_fe,
         tree=tree_hex,
         hash_alg=hash_alg,
-        scanned_nix_files=tuple(sorted(scanned_nix)),
+        scanned_nix_files=tuple(sorted(scanned)),
         findings=tuple(all_findings),
     )
+    return scan_result, files_map, sorted(dirs_list)
+
+
+def scan_recipe_tree_dir(
+    recipe_dir: Path,
+    *,
+    frontend: str = "nix",
+    hash_alg: str = "sha1",
+    entry_relpath: str | None = None,
+) -> StaticScanResult:
+    """Single-pass dir-fd Git tree hasher + fail-closed transitive Nix static scanner."""
+    res, _, _ = _read_tree_and_scan_single_pass(
+        recipe_dir, frontend=frontend, hash_alg=hash_alg, entry_relpath=entry_relpath
+    )
+    return res
 
 
 # ---------------------------------------------------------------------------
-# Canonical JCS import-verdicts store
+# Canonical JCS import-verdicts store & flock-serialized RMW
 # ---------------------------------------------------------------------------
 
 
@@ -808,9 +1064,7 @@ def _parse_verdicts_bytes(
     except Exception as exc:
         raise ImportVerdictError(f"{path}: cannot serialize canonical RFC 8785 JSON: {exc}") from exc
     if raw != canonical:
-        raise ImportVerdictError(
-            f"{path}: bytes are not canonical RFC 8785 (JCS) JSON"
-        )
+        raise ImportVerdictError(f"{path}: bytes are not canonical RFC 8785 (JCS) JSON")
 
     if schemas is not None:
         errs = schemas.errors("import-verdicts.schema.json", data)
@@ -837,9 +1091,7 @@ def _parse_verdicts_bytes(
             raise ImportVerdictError(f"{path}: verdict {key!r} must be an object")
         fe = entry.get("frontend")
         if fe != "nix":
-            raise ImportVerdictError(
-                f"{path}: verdict {key!r} frontend must be 'nix' (got {fe!r})"
-            )
+            raise ImportVerdictError(f"{path}: verdict {key!r} frontend must be 'nix' (got {fe!r})")
         tree_val = entry.get("tree")
         if not isinstance(tree_val, str) or tree_val != key:
             raise ImportVerdictError(
@@ -853,7 +1105,9 @@ def _parse_verdicts_bytes(
             raise ImportVerdictError(f"{path}: verdict {key!r} invalid static_scan.status")
         scanner_ver = scan_obj.get("scanner_version")
         if isinstance(scanner_ver, bool) or scanner_ver != STATIC_SCANNER_VERSION:
-            raise ImportVerdictError(f"{path}: verdict {key!r} unsupported scanner_version {scanner_ver!r}")
+            raise ImportVerdictError(
+                f"{path}: verdict {key!r} unsupported scanner_version {scanner_ver!r}"
+            )
         raw_findings = scan_obj.get("findings")
         if not isinstance(raw_findings, list):
             raise ImportVerdictError(f"{path}: verdict {key!r} static_scan.findings must be a list")
@@ -894,12 +1148,14 @@ def _parse_verdicts_bytes(
         if ai_status == "unavailable":
             if ai_reviewer is not None or ai_wmode not in ("require-human-ack", "warn"):
                 raise ImportVerdictError(
-                    f"{path}: verdict {key!r} unavailable ai_review requires reviewer=null and without_ai_mode in ('require-human-ack', 'warn')"
+                    f"{path}: verdict {key!r} unavailable ai_review requires reviewer=null "
+                    "and without_ai_mode in ('require-human-ack', 'warn')"
                 )
         else:
             if not isinstance(ai_reviewer, str) or not ai_reviewer or ai_wmode is not None or ai_ack:
                 raise ImportVerdictError(
-                    f"{path}: verdict {key!r} {ai_status} ai_review requires reviewer string, without_ai_mode=null, human_ack=false"
+                    f"{path}: verdict {key!r} {ai_status} ai_review requires reviewer string, "
+                    "without_ai_mode=null, human_ack=false"
                 )
 
         override_rec: CeremonyOverrideRecord | None = None
@@ -951,6 +1207,33 @@ def _parse_verdicts_bytes(
     )
 
 
+def _load_import_verdicts_in_fd(
+    parent_fd: int,
+    parent_resolved: Path,
+    filename: str,
+    *,
+    schemas: Schemas | None = None,
+    allow_missing: bool = False,
+) -> ImportVerdictStore:
+    disp = parent_resolved / filename
+    try:
+        raw = read_regular_file_from_dir_fd(
+            parent_fd,
+            filename,
+            display_path=disp,
+            max_bytes=MAX_VERDICTS_BYTES,
+            label="import verdicts store",
+        )
+    except LockfileError as exc:
+        if allow_missing:
+            try:
+                os.lstat(filename, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return ImportVerdictStore(verdicts={}, path=disp, sha256=None)
+        raise ImportVerdictError(str(exc)) from exc
+    return _parse_verdicts_bytes(raw, disp, schemas=schemas)
+
+
 def load_import_verdicts(
     path: Path,
     *,
@@ -965,25 +1248,119 @@ def load_import_verdicts(
         raw_path.parent, label="verdicts parent directory", nofollow=False
     )
     try:
-        disp = parent_resolved / raw_path.name
-        try:
-            raw = read_regular_file_from_dir_fd(
-                parent_fd,
-                raw_path.name,
-                display_path=disp,
-                max_bytes=MAX_VERDICTS_BYTES,
-                label="import verdicts store",
-            )
-        except LockfileError as exc:
-            if allow_missing:
-                try:
-                    os.lstat(raw_path.name, dir_fd=parent_fd)
-                except FileNotFoundError:
-                    return ImportVerdictStore(verdicts={}, path=disp, sha256=None)
-            raise ImportVerdictError(str(exc)) from exc
+        return _load_import_verdicts_in_fd(
+            parent_fd, parent_resolved, raw_path.name, schemas=schemas, allow_missing=allow_missing
+        )
     finally:
         os.close(parent_fd)
-    return _parse_verdicts_bytes(raw, disp, schemas=schemas)
+
+
+def _save_import_verdicts_in_fd(
+    parent_fd: int,
+    parent_resolved: Path,
+    filename: str,
+    store: ImportVerdictStore,
+    *,
+    schemas: Schemas | None = None,
+) -> bytes:
+    disp = parent_resolved / filename
+    canonical = store.canonical_bytes()
+    _parse_verdicts_bytes(canonical, disp, schemas=schemas)
+
+    try:
+        _assert_private_writer_fd(parent_fd, parent_resolved, expect_dir=True)
+    except InputCacheError as exc:
+        raise ImportVerdictError(str(exc)) from exc
+
+    try:
+        st_target = os.lstat(filename, dir_fd=parent_fd)
+    except FileNotFoundError:
+        st_target = None
+    except OSError as exc:
+        raise ImportVerdictError(f"cannot inspect {disp}: {exc}") from exc
+    if st_target is not None and (stat.S_ISLNK(st_target.st_mode) or not stat.S_ISREG(st_target.st_mode)):
+        raise ImportVerdictError(f"refusing non-regular/symlinked verdicts target {disp}")
+
+    tmp_name = f".{filename}.tmp-{secrets.token_hex(6)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    tmp_fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
+    try:
+        view = memoryview(canonical)
+        written = 0
+        while written < len(view):
+            written += os.write(tmp_fd, view[written:])
+        os.fsync(tmp_fd)
+    except BaseException:
+        os.close(tmp_fd)
+        try:
+            os.unlink(tmp_name, dir_fd=parent_fd)
+        except OSError:
+            pass
+        raise
+    else:
+        os.close(tmp_fd)
+    try:
+        os.rename(tmp_name, filename, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=parent_fd)
+        except OSError:
+            pass
+        raise
+    return canonical
+
+
+_VERDICTS_THREAD_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _verdicts_file_lock(path: Path) -> Iterator[tuple[int, Path, str]]:
+    """Pin parent dir, verify exclusive `0700`/ACL-free boundary, and hold `.<name>.lock` via thread lock + `flock`."""
+    raw_path = Path(path)
+    if "\x00" in str(raw_path) or raw_path.name in ("", ".", ".."):
+        raise ImportVerdictError(f"invalid verdicts file path: {path}")
+    with _VERDICTS_THREAD_LOCK:
+        parent_fd, parent_resolved = open_trusted_dir_fd(
+            raw_path.parent, label="verdicts parent directory", nofollow=False
+        )
+        lock_fd: int | None = None
+        try:
+            try:
+                _assert_private_writer_fd(parent_fd, parent_resolved, expect_dir=True)
+            except InputCacheError as exc:
+                raise ImportVerdictError(str(exc)) from exc
+            lock_name = f".{raw_path.name}.lock"
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            for attempt in range(2):
+                try:
+                    lock_fd = os.open(lock_name, flags, 0o600, dir_fd=parent_fd)
+                    break
+                except FileNotFoundError:
+                    if attempt == 0:
+                        continue
+                    raise
+                except OSError as exc:
+                    raise ImportVerdictError(
+                        f"cannot open verdicts lock {parent_resolved / lock_name}: {exc}"
+                    ) from exc
+            assert lock_fd is not None
+            try:
+                _assert_private_writer_fd(lock_fd, parent_resolved / lock_name, expect_dir=False)
+            except InputCacheError as exc:
+                raise ImportVerdictError(str(exc)) from exc
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            try:
+                _assert_private_writer_fd(parent_fd, parent_resolved, expect_dir=True)
+            except InputCacheError as exc:
+                raise ImportVerdictError(str(exc)) from exc
+            yield parent_fd, parent_resolved, raw_path.name
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
+            os.close(parent_fd)
 
 
 def save_import_verdicts(
@@ -992,63 +1369,29 @@ def save_import_verdicts(
     *,
     schemas: Schemas | None = None,
 ) -> bytes:
-    """Atomically write canonical RFC 8785 `import-verdicts.json` via pinned private parent dir-fd."""
-    raw_path = Path(path)
-    if "\x00" in str(raw_path) or raw_path.name in ("", ".", ".."):
-        raise ImportVerdictError(f"invalid verdicts file path: {path}")
-    canonical = store.canonical_bytes()
-    # Self-validate before touching disk!
-    _parse_verdicts_bytes(canonical, raw_path, schemas=schemas)
+    """Atomically write canonical RFC 8785 `import-verdicts.json` under exclusive `flock`."""
+    with _verdicts_file_lock(path) as (parent_fd, parent_resolved, filename):
+        return _save_import_verdicts_in_fd(
+            parent_fd, parent_resolved, filename, store, schemas=schemas
+        )
 
-    parent_fd, parent_resolved = open_trusted_dir_fd(
-        raw_path.parent, label="verdicts parent directory", nofollow=False
-    )
-    try:
-        try:
-            _assert_private_writer_fd(parent_fd, parent_resolved, expect_dir=True)
-        except InputCacheError as exc:
-            raise ImportVerdictError(str(exc)) from exc
 
-        try:
-            st_target = os.lstat(raw_path.name, dir_fd=parent_fd)
-        except FileNotFoundError:
-            st_target = None
-        except OSError as exc:
-            raise ImportVerdictError(f"cannot inspect {parent_resolved / raw_path.name}: {exc}") from exc
-        if st_target is not None and (stat.S_ISLNK(st_target.st_mode) or not stat.S_ISREG(st_target.st_mode)):
-            raise ImportVerdictError(
-                f"refusing non-regular/symlinked verdicts target {parent_resolved / raw_path.name}"
-            )
-
-        tmp_name = f".{raw_path.name}.tmp-{secrets.token_hex(6)}"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        tmp_fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
-        try:
-            view = memoryview(canonical)
-            written = 0
-            while written < len(view):
-                written += os.write(tmp_fd, view[written:])
-            os.fsync(tmp_fd)
-        except BaseException:
-            os.close(tmp_fd)
-            try:
-                os.unlink(tmp_name, dir_fd=parent_fd)
-            except OSError:
-                pass
-            raise
-        else:
-            os.close(tmp_fd)
-        try:
-            os.rename(tmp_name, raw_path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-        except BaseException:
-            try:
-                os.unlink(tmp_name, dir_fd=parent_fd)
-            except OSError:
-                pass
-            raise
-    finally:
-        os.close(parent_fd)
-    return canonical
+def update_import_verdicts_atomic(
+    path: Path,
+    mutator: Callable[[ImportVerdictStore], tuple[ImportVerdictStore, Any]],
+    *,
+    schemas: Schemas | None = None,
+) -> tuple[ImportVerdictStore, Any]:
+    """Serialize read-modify-write on `import-verdicts.json` under exclusive `flock` (`M4`)."""
+    with _verdicts_file_lock(path) as (parent_fd, parent_resolved, filename):
+        current = _load_import_verdicts_in_fd(
+            parent_fd, parent_resolved, filename, schemas=schemas, allow_missing=True
+        )
+        new_store, extra = mutator(current)
+        _save_import_verdicts_in_fd(
+            parent_fd, parent_resolved, filename, new_store, schemas=schemas
+        )
+        return new_store, extra
 
 
 def find_verdicts_needing_ai_rescan(store: ImportVerdictStore) -> tuple[RecipeVerdict, ...]:
@@ -1092,7 +1435,9 @@ def record_recipe_verdict(
 
     if ceremony_override is not None:
         if not _MARKER_ID_RE.match(ceremony_override.marker_id):
-            raise ImportVerdictError(f"invalid ceremony_override.marker_id {ceremony_override.marker_id!r}")
+            raise ImportVerdictError(
+                f"invalid ceremony_override.marker_id {ceremony_override.marker_id!r}"
+            )
         if not hmac.compare_digest(ceremony_override.bound_tree, live_scan.tree):
             raise ImportVerdictError(
                 f"ceremony_override.bound_tree {ceremony_override.bound_tree!r} "
@@ -1126,9 +1471,7 @@ def record_recipe_verdict(
         )
     else:
         if not isinstance(ai_reviewer, str) or not ai_reviewer.strip():
-            raise ImportVerdictError(
-                f"ai_reviewer is required when ai_status is {ai_status!r}"
-            )
+            raise ImportVerdictError(f"ai_reviewer is required when ai_status is {ai_status!r}")
         ai_rec = AIReviewRecord(
             status=ai_status,
             reviewer=ai_reviewer.strip(),
@@ -1156,9 +1499,7 @@ def record_recipe_verdict(
     # Re-scan trigger (plugin-layout.md §4 item 5): when AI is present, re-scan prior
     # verdicts lacking an AI review!
     if ai_status in ("accept", "reject"):
-        pending = [
-            v for v in find_verdicts_needing_ai_rescan(store) if v.tree != verdict.tree
-        ]
+        pending = [v for v in find_verdicts_needing_ai_rescan(store) if v.tree != verdict.tree]
         for old_v in pending:
             if rescan_pending_cb is not None:
                 new_ai = rescan_pending_cb(old_v)
@@ -1190,45 +1531,16 @@ def record_recipe_verdict(
     return new_store, verdict, tuple(warnings)
 
 
-def verify_recipe_verdict(
+def _evaluate_verdict_against_live_scan(
+    live_scan: StaticScanResult,
     recipe_dir: Path,
     store: ImportVerdictStore,
     *,
-    frontend: str = "nix",
-    hash_alg: str | None = None,
-    without_ai: str = DEFAULT_WITHOUT_AI,
-    strict_release: bool = False,
+    without_ai: str,
+    strict_release: bool,
+    live_ai_reviewer: Callable[[StaticScanResult], AIReviewRecord] | None = None,
+    ceremony_verifier: Callable[[CeremonyOverrideRecord, str], bool] | None = None,
 ) -> VerdictCheckResult:
-    """Verify `recipe_dir` against `store` live (re-digesting & re-scanning; zero trust in JSON alone).
-
-    Enforces EVERY D-b rule (`plugin-layout.md` §4 items 1, 2, 4, 5):
-      - Refuses `guile`/`guix` fail-closed.
-      - Re-computes whole-tree dir-fd Git hash AND re-runs static scan live.
-      - Missing verdict or digest mismatch -> REFUSED.
-      - Failed live OR recorded static scan -> REFUSED unless bound `ceremony_override`
-        (AI review and `without_ai` NEVER override a failed static scan).
-      - Rejecting AI review -> REFUSED unless bound `ceremony_override` (`without_ai`
-        NEVER overrides a rejecting AI review).
-      - Unavailable AI review -> REFUSED in `strict_release` (Job B′) unless bound
-        `ceremony_override`; locally governed by `without_ai` and flagged `needs_ai_rescan`.
-    """
-    validate_recipe_frontend(frontend)
-    validate_without_ai_mode(without_ai)
-
-    # Auto-select sha1/sha256 if caller didn't force hash_alg and store holds sha256 entries.
-    chosen_alg = hash_alg
-    if chosen_alg is None:
-        live_sha1 = scan_recipe_tree_dir(recipe_dir, frontend=frontend, hash_alg="sha1")
-        if live_sha1.tree in store.verdicts:
-            live_scan = live_sha1
-        elif any(len(k) == 64 for k in store.verdicts):
-            live_sha256 = scan_recipe_tree_dir(recipe_dir, frontend=frontend, hash_alg="sha256")
-            live_scan = live_sha256 if live_sha256.tree in store.verdicts else live_sha1
-        else:
-            live_scan = live_sha1
-    else:
-        live_scan = scan_recipe_tree_dir(recipe_dir, frontend=frontend, hash_alg=chosen_alg)
-
     verdict = store.verdicts.get(live_scan.tree)
     if verdict is None:
         raise ImportVerdictError(
@@ -1240,25 +1552,38 @@ def verify_recipe_verdict(
             f"REFUSED: verdict tree digest mismatch ({verdict.tree} != {live_scan.tree})"
         )
 
-    has_bound_override = (
-        verdict.ceremony_override is not None
-        and hmac.compare_digest(verdict.ceremony_override.bound_tree, live_scan.tree)
-    )
+    # H6: ceremony_override NEVER authenticates itself! Requires an independent
+    # Gate 5 ceremony_verifier callback authenticating the marker for this exact tree.
+    has_authenticated_override = False
+    if verdict.ceremony_override is not None:
+        if (
+            ceremony_verifier is not None
+            and hmac.compare_digest(verdict.ceremony_override.bound_tree, live_scan.tree)
+            and ceremony_verifier(verdict.ceremony_override, live_scan.tree) is True
+        ):
+            has_authenticated_override = True
+
     warnings: list[str] = []
 
     # 1. Static scan gate (live scan is authoritative; recorded verdict is advisory!).
     if not live_scan.ok or verdict.static_scan_status != "pass":
-        if not has_bound_override:
+        if not has_authenticated_override:
             rules = ", ".join(sorted({f.rule for f in live_scan.findings})) or "recorded-fail"
+            unauth_note = (
+                " (unauthenticated ceremony_override in JSON is ignored without an independent "
+                "Gate 5 ceremony verifier)"
+                if verdict.ceremony_override is not None
+                else ""
+            )
             raise ImportVerdictError(
                 f"REFUSED: recipe tree {live_scan.tree} failed D-b static scan ({rules}); "
-                "neither AI review nor without_ai can override a failed static scan "
-                "(only a bound gate-5 ceremony marker overrides a negative result)"
+                "neither AI review nor without_ai can override a failed static scan"
+                f"{unauth_note}"
             )
         assert verdict.ceremony_override is not None
         warnings.append(
-            f"CEREMONY-OVERRIDE active ({verdict.ceremony_override.marker_id}) for failed static scan "
-            f"on tree {live_scan.tree[:12]}: {verdict.ceremony_override.reason}"
+            f"CEREMONY-OVERRIDE authenticated ({verdict.ceremony_override.marker_id}) for failed "
+            f"static scan on tree {live_scan.tree[:12]}: {verdict.ceremony_override.reason}"
         )
         return VerdictCheckResult(
             accepted=True,
@@ -1266,12 +1591,78 @@ def verify_recipe_verdict(
             frontend="nix",
             live_scan=live_scan,
             verdict=verdict,
+            effective_ai_review=verdict.ai_review,
+            advisory_ai_verdict=not strict_release,
             overridden=True,
             needs_ai_rescan=verdict.ai_review.status == "unavailable",
             warnings=tuple(warnings),
         )
 
-    # 2. AI review gate
+    # 2. H7: Under strict_release (Job B'), NEVER trust stored advisory AI approvals!
+    # Require a live AI reviewer callback on the verified digest (or authenticated Gate 5 override).
+    if strict_release:
+        if live_ai_reviewer is None:
+            if has_authenticated_override:
+                assert verdict.ceremony_override is not None
+                warnings.append(
+                    f"CEREMONY-OVERRIDE authenticated ({verdict.ceremony_override.marker_id}) "
+                    f"for strict release without live AI on tree {live_scan.tree[:12]}"
+                )
+                return VerdictCheckResult(
+                    accepted=True,
+                    tree=live_scan.tree,
+                    frontend="nix",
+                    live_scan=live_scan,
+                    verdict=verdict,
+                    effective_ai_review=verdict.ai_review,
+                    advisory_ai_verdict=False,
+                    overridden=True,
+                    needs_ai_rescan=True,
+                    warnings=tuple(warnings),
+                )
+            raise ImportVerdictError(
+                f"REFUSED: strict release mode (Job B') never trusts advisory stored AI verdicts "
+                f"for tree {live_scan.tree} and requires a live AI review on the verified digest "
+                "(change-process.md §2 rule 7; plugin-layout.md §4 item 2.4)"
+            )
+        fresh_ai = live_ai_reviewer(live_scan)
+        if fresh_ai.status == "accept":
+            return VerdictCheckResult(
+                accepted=True,
+                tree=live_scan.tree,
+                frontend="nix",
+                live_scan=live_scan,
+                verdict=verdict,
+                effective_ai_review=fresh_ai,
+                advisory_ai_verdict=False,
+                overridden=False,
+                needs_ai_rescan=False,
+                warnings=tuple(warnings),
+            )
+        if not has_authenticated_override:
+            raise ImportVerdictError(
+                f"REFUSED: strict release (Job B') live AI review returned {fresh_ai.status!r} "
+                f"for recipe tree {live_scan.tree}: {fresh_ai.summary}"
+            )
+        assert verdict.ceremony_override is not None
+        warnings.append(
+            f"CEREMONY-OVERRIDE authenticated ({verdict.ceremony_override.marker_id}) for Job B' "
+            f"live AI status {fresh_ai.status!r} on tree {live_scan.tree[:12]}"
+        )
+        return VerdictCheckResult(
+            accepted=True,
+            tree=live_scan.tree,
+            frontend="nix",
+            live_scan=live_scan,
+            verdict=verdict,
+            effective_ai_review=fresh_ai,
+            advisory_ai_verdict=False,
+            overridden=True,
+            needs_ai_rescan=fresh_ai.status == "unavailable",
+            warnings=tuple(warnings),
+        )
+
+    # 3. Local (non-Job-B') advisory AI review check
     ai = verdict.ai_review
     if ai.status == "accept":
         return VerdictCheckResult(
@@ -1280,22 +1671,30 @@ def verify_recipe_verdict(
             frontend="nix",
             live_scan=live_scan,
             verdict=verdict,
+            effective_ai_review=ai,
+            advisory_ai_verdict=True,
             overridden=False,
             needs_ai_rescan=False,
             warnings=tuple(warnings),
         )
 
     if ai.status == "reject":
-        if not has_bound_override:
+        if not has_authenticated_override:
+            unauth_note = (
+                " (unauthenticated ceremony_override in JSON is ignored without an independent "
+                "Gate 5 ceremony verifier)"
+                if verdict.ceremony_override is not None
+                else ""
+            )
             raise ImportVerdictError(
                 f"REFUSED: recipe tree {live_scan.tree} has a rejecting AI review "
-                f"({ai.reviewer}: {ai.summary}); without_ai never overrides a negative result "
-                "(only a bound gate-5 ceremony marker overrides a rejection)"
+                f"({ai.reviewer}: {ai.summary}); without_ai never overrides a negative result"
+                f"{unauth_note}"
             )
         assert verdict.ceremony_override is not None
         warnings.append(
-            f"CEREMONY-OVERRIDE active ({verdict.ceremony_override.marker_id}) for rejected AI review "
-            f"on tree {live_scan.tree[:12]}: {verdict.ceremony_override.reason}"
+            f"CEREMONY-OVERRIDE authenticated ({verdict.ceremony_override.marker_id}) for rejected "
+            f"AI review on tree {live_scan.tree[:12]}: {verdict.ceremony_override.reason}"
         )
         return VerdictCheckResult(
             accepted=True,
@@ -1303,35 +1702,14 @@ def verify_recipe_verdict(
             frontend="nix",
             live_scan=live_scan,
             verdict=verdict,
+            effective_ai_review=ai,
+            advisory_ai_verdict=True,
             overridden=True,
             needs_ai_rescan=False,
             warnings=tuple(warnings),
         )
 
-    # ai.status == "unavailable"
-    if strict_release:
-        if not has_bound_override:
-            raise ImportVerdictError(
-                f"REFUSED: recipe tree {live_scan.tree} lacks an AI review and strict release "
-                "mode (Job B') requires an accepting AI review or bound ceremony override "
-                "(external_import.without_ai never relaxes Job B')"
-            )
-        assert verdict.ceremony_override is not None
-        warnings.append(
-            f"CEREMONY-OVERRIDE active ({verdict.ceremony_override.marker_id}) for unavailable AI "
-            f"on tree {live_scan.tree[:12]}: {verdict.ceremony_override.reason}"
-        )
-        return VerdictCheckResult(
-            accepted=True,
-            tree=live_scan.tree,
-            frontend="nix",
-            live_scan=live_scan,
-            verdict=verdict,
-            overridden=True,
-            needs_ai_rescan=True,
-            warnings=tuple(warnings),
-        )
-
+    # ai.status == "unavailable" (local mode governed by site without_ai floor)
     if without_ai == "refuse":
         raise ImportVerdictError(
             f"REFUSED: recipe tree {live_scan.tree} has no AI review and "
@@ -1353,12 +1731,13 @@ def verify_recipe_verdict(
             frontend="nix",
             live_scan=live_scan,
             verdict=verdict,
+            effective_ai_review=ai,
+            advisory_ai_verdict=True,
             overridden=False,
             needs_ai_rescan=True,
             warnings=tuple(warnings),
         )
 
-    # without_ai == "warn"
     warnings.append(
         f"WARNING: recipe tree {live_scan.tree[:12]} has no AI review "
         "(external_import.without_ai=warn); next AI-enabled import must rescan"
@@ -1369,7 +1748,155 @@ def verify_recipe_verdict(
         frontend="nix",
         live_scan=live_scan,
         verdict=verdict,
+        effective_ai_review=ai,
+        advisory_ai_verdict=True,
         overridden=False,
         needs_ai_rescan=True,
         warnings=tuple(warnings),
     )
+
+
+def verify_recipe_verdict(
+    recipe_dir: Path,
+    store: ImportVerdictStore,
+    *,
+    frontend: str = "nix",
+    hash_alg: str | None = None,
+    entry_relpath: str | None = None,
+    without_ai: str = DEFAULT_WITHOUT_AI,
+    strict_release: bool = False,
+    live_ai_reviewer: Callable[[StaticScanResult], AIReviewRecord] | None = None,
+    ceremony_verifier: Callable[[CeremonyOverrideRecord, str], bool] | None = None,
+) -> VerdictCheckResult:
+    """Verify `recipe_dir` against `store` live (re-digesting & re-scanning)."""
+    validate_recipe_frontend(frontend)
+    validate_without_ai_mode(without_ai)
+
+    chosen_alg = hash_alg
+    if chosen_alg is None:
+        live_sha1 = scan_recipe_tree_dir(
+            recipe_dir, frontend=frontend, hash_alg="sha1", entry_relpath=entry_relpath
+        )
+        if live_sha1.tree in store.verdicts:
+            live_scan = live_sha1
+        elif any(len(k) == 64 for k in store.verdicts):
+            live_sha256 = scan_recipe_tree_dir(
+                recipe_dir, frontend=frontend, hash_alg="sha256", entry_relpath=entry_relpath
+            )
+            live_scan = live_sha256 if live_sha256.tree in store.verdicts else live_sha1
+        else:
+            live_scan = live_sha1
+    else:
+        live_scan = scan_recipe_tree_dir(
+            recipe_dir, frontend=frontend, hash_alg=chosen_alg, entry_relpath=entry_relpath
+        )
+
+    return _evaluate_verdict_against_live_scan(
+        live_scan,
+        recipe_dir,
+        store,
+        without_ai=without_ai,
+        strict_release=strict_release,
+        live_ai_reviewer=live_ai_reviewer,
+        ceremony_verifier=ceremony_verifier,
+    )
+
+
+def _materialize_readonly_snapshot(
+    snap_root: Path,
+    files_map: dict[str, tuple[bytes, int]],
+    dirs_list: list[str],
+) -> None:
+    """Write exact verified bytes into private `snap_root` and lock permissions read-only (`0500`/`0400`)."""
+    os.chmod(snap_root, 0o700)
+    for rel_dir in dirs_list:
+        dpath = snap_root / rel_dir
+        dpath.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for rel_file, (raw, ro_mode) in files_map.items():
+        fpath = snap_root / rel_file
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(fpath, flags, 0o600)
+        try:
+            view = memoryview(raw)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fchmod(fd, ro_mode)
+        finally:
+            os.close(fd)
+    # Lock subdirectories read-only bottom-up, then snap_root itself.
+    for rel_dir in sorted(dirs_list, key=lambda p: p.count("/"), reverse=True):
+        os.chmod(snap_root / rel_dir, 0o500)
+    os.chmod(snap_root, 0o500)
+
+
+def _cleanup_readonly_snapshot(snap_root: Path, dirs_list: list[str]) -> None:
+    try:
+        os.chmod(snap_root, 0o700)
+    except OSError:
+        pass
+    for rel_dir in sorted(dirs_list, key=lambda p: p.count("/")):
+        try:
+            os.chmod(snap_root / rel_dir, 0o700)
+        except OSError:
+            pass
+    shutil.rmtree(snap_root, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def verified_immutable_recipe_snapshot(
+    recipe_dir: Path,
+    *,
+    entry_relpath: str,
+    store: ImportVerdictStore,
+    frontend: str = "nix",
+    hash_alg: str | None = None,
+    without_ai: str = DEFAULT_WITHOUT_AI,
+    strict_release: bool = False,
+    live_ai_reviewer: Callable[[StaticScanResult], AIReviewRecord] | None = None,
+    ceremony_verifier: Callable[[CeremonyOverrideRecord, str], bool] | None = None,
+) -> Iterator[tuple[Path, Path, VerdictCheckResult]]:
+    """Single-pass digest + scan + verify + private read-only snapshot for TOCTOU-free Nix evaluation (`H8`)."""
+    validate_recipe_frontend(frontend)
+    validate_without_ai_mode(without_ai)
+
+    chosen_alg = hash_alg
+    if chosen_alg is None:
+        live_sha1, files_map, dirs_list = _read_tree_and_scan_single_pass(
+            recipe_dir, frontend=frontend, hash_alg="sha1", entry_relpath=entry_relpath
+        )
+        if live_sha1.tree in store.verdicts:
+            live_scan = live_sha1
+        elif any(len(k) == 64 for k in store.verdicts):
+            live_sha256, files_map, dirs_list = _read_tree_and_scan_single_pass(
+                recipe_dir, frontend=frontend, hash_alg="sha256", entry_relpath=entry_relpath
+            )
+            live_scan = live_sha256 if live_sha256.tree in store.verdicts else live_sha1
+        else:
+            live_scan = live_sha1
+    else:
+        live_scan, files_map, dirs_list = _read_tree_and_scan_single_pass(
+            recipe_dir, frontend=frontend, hash_alg=chosen_alg, entry_relpath=entry_relpath
+        )
+
+    check = _evaluate_verdict_against_live_scan(
+        live_scan,
+        recipe_dir,
+        store,
+        without_ai=without_ai,
+        strict_release=strict_release,
+        live_ai_reviewer=live_ai_reviewer,
+        ceremony_verifier=ceremony_verifier,
+    )
+
+    norm_entry = posixpath.normpath(entry_relpath)
+    snap_parent = Path(tempfile.mkdtemp(prefix="tendcf-recipe-snap-"))
+    os.chmod(snap_parent, 0o700)
+    snap_root = snap_parent / "tree"
+    snap_root.mkdir(mode=0o700)
+    try:
+        _materialize_readonly_snapshot(snap_root, files_map, dirs_list)
+        yield snap_root, snap_root / norm_entry, check
+    finally:
+        _cleanup_readonly_snapshot(snap_root, dirs_list)
+        shutil.rmtree(snap_parent, ignore_errors=True)

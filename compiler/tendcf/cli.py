@@ -52,7 +52,7 @@ from .import_verdict import (
     ImportVerdictError,
     load_import_verdicts,
     validate_recipe_frontend,
-    verify_recipe_verdict,
+    verified_immutable_recipe_snapshot,
 )
 from .input_cache import (
     InputCacheError,
@@ -61,7 +61,14 @@ from .input_cache import (
 )
 from .lock_cli import register_lock_subparser
 from .recipe_cli import register_recipe_subparser
-from .trust_root import DEFAULT_WITHOUT_AI, WITHOUT_AI_VALUES
+from .trust_root import (
+    DEFAULT_TRUST_ROOT,
+    TrustRootError,
+    WITHOUT_AI_VALUES,
+    find_and_load_site_trust_root,
+    load_site_trust_root,
+    resolve_effective_without_ai,
+)
 from .lockfile import (
     LockfileError,
     SiteLock,
@@ -1035,6 +1042,30 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
         print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
         return 1
 
+    # H10: Under --strict-release, reject developer $TENDCF_DIR override BEFORE importing
+    # schemas or plugin code, and pin strictly to the verified in-tree checkout!
+    if args.strict_release:
+        if os.environ.get("TENDCF_DIR"):
+            print(
+                "tendcf: REFUSED: --strict-release forbids ambient $TENDCF_DIR override "
+                "(release evaluation must use only the verified in-tree tendcf checkout)",
+                file=sys.stderr,
+            )
+            return 1
+        tendcf_root = in_tree_tendcf_for_file(Path(__file__))
+        if tendcf_root is None or not (tendcf_root / "schema").is_dir():
+            print(
+                "tendcf: REFUSED: --strict-release requires a verified in-tree tendcf checkout with schema/",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        try:
+            tendcf_root = _resolve_dev_plugin_root(_tendcf_dir(None))
+        except PluginError as exc:
+            print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+            return 2
+
     need_verdict = bool(args.require_verdict or args.strict_release or args.verdicts is not None)
     if need_verdict:
         if args.verdicts is None:
@@ -1044,30 +1075,68 @@ def cmd_eval_nix(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        target_dir = Path(args.recipe_dir).expanduser() if args.recipe_dir is not None else Path(args.file).expanduser().parent
+        raw_file = Path(args.file).expanduser()
+        if ".." in raw_file.parts:
+            print("tendcf: REFUSED: Nix recipe path must not contain '..' traversal segments", file=sys.stderr)
+            return 1
+        target_dir = Path(args.recipe_dir).expanduser() if args.recipe_dir is not None else raw_file.parent
+        if ".." in target_dir.parts:
+            print("tendcf: REFUSED: --recipe-dir must not contain '..' traversal segments", file=sys.stderr)
+            return 1
         try:
-            tendcf_root = _resolve_dev_plugin_root(_tendcf_dir(None))
+            st_dir = os.lstat(target_dir)
+            if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+                raise ImportVerdictError(f"recipe directory must be a real non-symlink directory: {target_dir}")
+            resolved_dir = target_dir.resolve(strict=True)
+            resolved_file = raw_file.resolve(strict=True)
+            if not resolved_file.is_relative_to(resolved_dir) or resolved_file == resolved_dir:
+                raise ImportVerdictError(
+                    f"Nix recipe {raw_file} resolves outside allowed directory {resolved_dir}"
+                )
+            entry_rel = resolved_file.relative_to(resolved_dir).as_posix()
+
             schemas = Schemas(tendcf_root / "schema") if (tendcf_root / "schema").is_dir() else None
-            store = load_import_verdicts(Path(args.verdicts).expanduser(), schemas=schemas)
-            verdict_res = verify_recipe_verdict(
-                target_dir,
-                store,
-                frontend=args.frontend,
-                without_ai=args.without_ai,
-                strict_release=bool(args.strict_release),
+            if args.trust_root is not None and args.site is not None:
+                raise TrustRootError("pass at most one of --trust-root or --site")
+            if args.trust_root is not None:
+                trust_root = load_site_trust_root(Path(args.trust_root).expanduser(), schemas=schemas)
+            elif args.site is not None:
+                trust_root = find_and_load_site_trust_root(Path(args.site).expanduser(), schemas=schemas)
+            else:
+                trust_root = DEFAULT_TRUST_ROOT
+            effective_without_ai = resolve_effective_without_ai(
+                site_policy=trust_root.without_ai, cli_override=args.without_ai
             )
-        except (ImportVerdictError, LockfileError, PluginError, OSError) as exc:
+
+            store = load_import_verdicts(Path(args.verdicts).expanduser(), schemas=schemas)
+            nix_plugin = load_plugin("frontend", "nix", tendcf_root=tendcf_root)
+
+            # H8: Evaluate ONLY the verified private read-only snapshot (zero TOCTOU)!
+            with verified_immutable_recipe_snapshot(
+                target_dir,
+                entry_relpath=entry_rel,
+                store=store,
+                frontend=args.frontend,
+                without_ai=effective_without_ai,
+                strict_release=bool(args.strict_release),
+            ) as (snap_root, snap_entry, verdict_res):
+                for warn in verdict_res.warnings:
+                    print(f"tendcf: {warn}", file=sys.stderr)
+                value = nix_plugin.eval_nix_file(snap_entry, recipe_dir=snap_root)
+        except (ImportVerdictError, TrustRootError, LockfileError, PluginError, OSError) as exc:
             print(f"tendcf: REFUSED: {exc}", file=sys.stderr)
             return 1
-        for warn in verdict_res.warnings:
-            print(f"tendcf: {warn}", file=sys.stderr)
+        except Exception as exc:
+            if type(exc).__name__ == "NixEvalError":
+                print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+                return 2
+            raise
+        json.dump(value, sys.stdout, indent=2, sort_keys=True)
+        sys.stdout.write("\n")
+        return 0
 
     try:
-        nix_plugin = load_plugin(
-            "frontend",
-            "nix",
-            tendcf_root=_resolve_dev_plugin_root(_tendcf_dir(None)),
-        )
+        nix_plugin = load_plugin("frontend", "nix", tendcf_root=tendcf_root)
     except PluginError as exc:
         print(f"tendcf: ERROR: {exc}", file=sys.stderr)
         return 2
@@ -1376,14 +1445,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--strict-release",
         dest="strict_release",
         action="store_true",
-        help="enforce Job B' strict verdict mode (implies --require-verdict; refuses unavailable AI without ceremony override)",
+        help="enforce Job B' strict verdict mode (pins in-tree checkout, refuses $TENDCF_DIR, refuses advisory stored AI verdicts)",
     )
+    e.add_argument("--trust-root", dest="trust_root", help="site-trust-root.json supplying external_import.without_ai floor")
+    e.add_argument("--site", help="site-private directory holding optional site-trust-root.json")
     e.add_argument(
         "--without-ai",
         dest="without_ai",
         choices=list(WITHOUT_AI_VALUES),
-        default=DEFAULT_WITHOUT_AI,
-        help="external_import.without_ai policy for local runs when AI review is unavailable",
+        default=None,
+        help="optional tightening override for external_import.without_ai (cannot weaken site policy)",
     )
     e.set_defaults(func=cmd_eval_nix)
 

@@ -6,23 +6,25 @@ Implements Step 6c (`docs/architecture/change-process.md` §2 rules 2, 3, 6; §6
     100% offline).
   - **Pre-fetch Gate 1 enforcement:** rejects non-HTTPS URLs, malformed refs,
     and any `tendcf` pin whose `url` or `ref` disagrees with the site trust root
-    BEFORE opening any network connection.
+    BEFORE opening any network connection. For `tendcf`, fetches the exact
+    approved `trust_root.tendcf_url`.
   - **Hardened ephemeral bare-repo fetch:** fetches strictly over HTTPS
     (`GIT_ALLOW_PROTOCOL=https`, `protocol.allow=never`,
-    `protocol.https.allow=always`, `http.followRedirects=initial`,
+    `protocol.https.allow=always`, `http.followRedirects=false`,
     `transfer.fsckObjects=true`, `fetch.fsckObjects=true`,
     `core.hooksPath=/dev/null`, `core.symlinks=false`, `submodule.recurse=false`,
     `GIT_TERMINAL_PROMPT=0`, `--no-tags`, `--no-replace-objects`, ambient `GIT_*`
-    stripped) into a private `0700` temporary bare repository with bounded
-    monotonic timeout and concurrent stdout/stderr draining.
-  - **Gate 1 Rule 3 provenance proof:** verifies offline inside the ephemeral
-    bare repo that `locked.rev` exists, is an ancestor of the fetched `ref` tip
-    (`git merge-base --is-ancestor`), and has `rev^{tree} == locked.tree`.
+    stripped) into a private `0700` temporary bare repository inside a dedicated
+    process group (`start_new_session=True`), killing the entire process tree on
+    timeout or pack-storage budget breach (`MAX_FETCH_REPO_BYTES`).
+  - **Gate 1 Rule 3 provenance + descent proof:** verifies offline inside the
+    ephemeral bare repo that `locked.rev` exists, is an ancestor of the fetched
+    `ref` tip (`git merge-base --is-ancestor`), has `rev^{tree} == locked.tree`,
+    and (when `previous_rev` is supplied) whether `locked.rev` descends from
+    `previous_rev` (detecting rollbacks / non-descendant moves).
   - **Offline cache promotion:** promotes verified foreign inputs into
     `$XDG_CACHE_HOME/tendcf/inputs/<tree>/` via Step 6b's
-    `cache_input_from_local_git_repo` (strictly offline raw-blob extraction,
-    pure-Python dir-fd Git tree re-verification, and exclusive `0700`/ACL-free
-    writer boundary).
+    `cache_input_from_local_git_repo`.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ import hmac
 import math
 import os
 import selectors
+import signal
 import subprocess
 import tempfile
 import time
@@ -56,6 +59,7 @@ from .trust_root import (
 
 DEFAULT_FETCH_TIMEOUT = 120.0
 MAX_FETCH_STDOUT_BYTES = 256 * 1024
+MAX_FETCH_REPO_BYTES = 256 * 1024 * 1024  # 256 MiB bounded pack/object storage
 _PINNED_FETCH_LOCAL_REF = "refs/remotes/tendcf/pinned-ref"
 
 _SAFE_FETCH_ENV_PASSTHROUGH = (
@@ -88,6 +92,7 @@ class FetchedInputResult:
     ref_tip_commit: str
     rev: str
     tree: str
+    is_descendant_of_previous: bool | None = None
     verified_cache: VerifiedCachedInput | None = None
 
 
@@ -118,7 +123,7 @@ def _online_https_git_env(bare_repo: Path) -> dict[str, str]:
 
 
 def _online_https_git_cmd(bare_repo: Path, url: str, refspec: str) -> list[str]:
-    """Hardened HTTPS-only `git fetch` argv with fsck, no hooks, no symlinks, no tags."""
+    """Hardened HTTPS-only `git fetch` argv with no redirects, fsck, no hooks, no symlinks, no tags."""
     return [
         "git",
         "-C",
@@ -129,7 +134,7 @@ def _online_https_git_cmd(bare_repo: Path, url: str, refspec: str) -> list[str]:
         "-c",
         "protocol.https.allow=always",
         "-c",
-        "http.followRedirects=initial",
+        "http.followRedirects=false",
         "-c",
         "transfer.fsckObjects=true",
         "-c",
@@ -151,6 +156,43 @@ def _online_https_git_cmd(bare_repo: Path, url: str, refspec: str) -> list[str]:
     ]
 
 
+def _dir_storage_bytes(root: Path) -> int:
+    """Measure regular-file byte usage under `root` without following symlinks."""
+    total = 0
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if os.path.isdir(entry.path) and not entry.is_symlink():
+                        stack.append(Path(entry.path))
+                    else:
+                        total += st.st_size
+        except OSError:
+            continue
+    return total
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate the entire process group started with `start_new_session=True`."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _run_bounded_process(
     cmd: list[str],
     *,
@@ -159,8 +201,10 @@ def _run_bounded_process(
     label: str,
     max_stdout_bytes: int = MAX_FETCH_STDOUT_BYTES,
     max_stderr_bytes: int = MAX_GIT_STDERR_BYTES,
+    watch_dir: Path | None = None,
+    max_watch_bytes: int | None = None,
 ) -> tuple[int, bytes, bytes]:
-    """Run subprocess with concurrent non-blocking stdout/stderr draining under one monotonic deadline."""
+    """Run subprocess in its own process group with bounded diagnostics, timeout, and pack storage."""
     deadline = time.monotonic() + timeout
     try:
         proc = subprocess.Popen(
@@ -169,6 +213,7 @@ def _run_bounded_process(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
+            start_new_session=True,
         )
     except OSError as exc:
         raise LockFetchError(f"{label}: failed to launch git: {exc}") from exc
@@ -188,9 +233,16 @@ def _run_bounded_process(
         while sel.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                proc.kill()
-                proc.wait(timeout=5.0)
+                _kill_process_tree(proc)
                 raise LockFetchError(f"{label}: timed out after {timeout}s")
+            if watch_dir is not None and max_watch_bytes is not None:
+                used = _dir_storage_bytes(watch_dir)
+                if used > max_watch_bytes:
+                    _kill_process_tree(proc)
+                    raise LockFetchError(
+                        f"{label}: fetched pack/object storage ({used} bytes) exceeded "
+                        f"limit ({max_watch_bytes} bytes)"
+                    )
             events = sel.select(timeout=min(remaining, 0.25))
             for key, _ in events:
                 stream = key.fileobj
@@ -214,23 +266,24 @@ def _run_bounded_process(
                         err_bytes += len(take)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            proc.kill()
-            proc.wait(timeout=5.0)
+            _kill_process_tree(proc)
             raise LockFetchError(f"{label}: timed out after {timeout}s")
         try:
             rc = proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired as exc:
-            proc.kill()
-            proc.wait(timeout=5.0)
+            _kill_process_tree(proc)
             raise LockFetchError(f"{label}: timed out after {timeout}s") from exc
+        if watch_dir is not None and max_watch_bytes is not None:
+            used = _dir_storage_bytes(watch_dir)
+            if used > max_watch_bytes:
+                raise LockFetchError(
+                    f"{label}: fetched pack/object storage ({used} bytes) exceeded "
+                    f"limit ({max_watch_bytes} bytes)"
+                )
         return rc, b"".join(out_chunks), b"".join(err_chunks)
     except BaseException:
         if proc.poll() is None:
-            proc.kill()
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                pass
+            _kill_process_tree(proc)
         raise
     finally:
         sel.close()
@@ -256,10 +309,25 @@ def _init_ephemeral_bare_repo(bare_repo: Path, *, hash_len: int, timeout: float)
         raise LockFetchError(f"cannot initialize ephemeral bare git repo: {detail}")
 
 
-def _run_https_fetch(bare_repo: Path, url: str, refspec: str, *, timeout: float, label: str) -> None:
+def _run_https_fetch(
+    bare_repo: Path,
+    url: str,
+    refspec: str,
+    *,
+    timeout: float,
+    label: str,
+    max_repo_bytes: int = MAX_FETCH_REPO_BYTES,
+) -> None:
     env = _online_https_git_env(bare_repo)
     cmd = _online_https_git_cmd(bare_repo, url, refspec)
-    rc, out, err = _run_bounded_process(cmd, env=env, timeout=timeout, label=label)
+    rc, out, err = _run_bounded_process(
+        cmd,
+        env=env,
+        timeout=timeout,
+        label=label,
+        watch_dir=bare_repo,
+        max_watch_bytes=max_repo_bytes,
+    )
     if rc != 0:
         detail = (err or out).decode("utf-8", errors="replace").strip()
         raise LockFetchError(f"{label}: git fetch failed (exit {rc}): {detail}")
@@ -270,21 +338,13 @@ def fetch_locked_input_from_remote(
     input_cache_dir: Path,
     *,
     trust_root: SiteTrustRoot = DEFAULT_TRUST_ROOT,
+    previous_rev: str | None = None,
     site_root: Path | None = None,
     site_root_fd: int | None = None,
     timeout: float = DEFAULT_FETCH_TIMEOUT,
+    max_repo_bytes: int = MAX_FETCH_REPO_BYTES,
 ) -> FetchedInputResult:
-    """Fetch `locked` strictly over HTTPS, verify Gate 1 rules, and cache verified foreign trees.
-
-    Verification sequence:
-      1. Validate `locked.url` (strict HTTPS), `locked.ref`, and `rev`/`tree` hashes.
-      2. For `tendcf`, enforce Gate 1 `trust_root` `url` and `branches` allowlist BEFORE network.
-      3. Fetch `locked.ref` into a private `0700` ephemeral bare repo with HTTPS-only flags.
-      4. Verify offline in that bare repo: `locked.rev` exists, `locked.rev` is an ancestor of
-         the fetched `ref` tip (Gate 1 Rule 3), and `locked.rev^{tree} == locked.tree`.
-      5. For foreign inputs (`locked.namespace is not None`), stage & re-verify the full tree
-         into `input_cache_dir` via `cache_input_from_local_git_repo`.
-    """
+    """Fetch `locked` strictly over HTTPS (no redirects), verify Gate 1 rules & descent, and cache foreign trees."""
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise LockFetchError(f"timeout must be a positive finite number, got {timeout!r}")
 
@@ -292,20 +352,32 @@ def fetch_locked_input_from_remote(
     _hash_factory(locked.tree)
     if len(locked.rev) != len(locked.tree):
         raise LockFetchError(f"pinned input {locked.name!r}: rev/tree hash length mismatch")
+    if previous_rev is not None:
+        _hash_factory(previous_rev)
 
     canonicalize_git_https_url(locked.url)
     refspec = _build_fetch_refspec(locked.ref)
 
+    fetch_url = locked.url
     if locked.name == "tendcf":
         verify_gate1_tendcf_pin(locked, trust_root)
+        # Always contact the exact approved endpoint declared by the site trust root.
+        fetch_url = trust_root.tendcf_url
 
     with tempfile.TemporaryDirectory(prefix="tendcf-fetch-") as td:
         os.chmod(td, 0o700)
         bare_repo = Path(td) / "repo.git"
         _init_ephemeral_bare_repo(bare_repo, hash_len=len(locked.rev), timeout=timeout)
 
-        label = f"fetch pinned input {locked.name!r} ({locked.url} ref {locked.ref!r})"
-        _run_https_fetch(bare_repo, locked.url, refspec, timeout=timeout, label=label)
+        label = f"fetch pinned input {locked.name!r} ({fetch_url} ref {locked.ref!r})"
+        _run_https_fetch(
+            bare_repo,
+            fetch_url,
+            refspec,
+            timeout=timeout,
+            label=label,
+            max_repo_bytes=max_repo_bytes,
+        )
 
         # Strictly offline verification inside bare_repo from here on.
         try:
@@ -322,7 +394,7 @@ def fetch_locked_input_from_remote(
         except InputCacheError as exc:
             raise LockFetchError(
                 f"Gate 1 REFUSED: pinned input {locked.name!r}: commit {locked.rev} not reachable "
-                f"from fetched ref {locked.ref!r} at {locked.url}: {exc}"
+                f"from fetched ref {locked.ref!r} at {fetch_url}: {exc}"
             ) from exc
 
         if not hmac.compare_digest(actual_rev, locked.rev):
@@ -339,7 +411,7 @@ def fetch_locked_input_from_remote(
         if rc == 1:
             raise LockFetchError(
                 f"Gate 1 REFUSED: pinned input {locked.name!r}: rev {locked.rev} is NOT an "
-                f"ancestor of fetched ref {locked.ref!r} ({ref_tip_commit}) at {locked.url} "
+                f"ancestor of fetched ref {locked.ref!r} ({ref_tip_commit}) at {fetch_url} "
                 "(change-process.md §2 rule 3)"
             )
         if rc != 0:
@@ -365,13 +437,26 @@ def fetch_locked_input_from_remote(
                 f"{actual_tree}, expected {locked.tree}"
             )
 
+        # Descent check against previous release pin (detects rollbacks / non-descendant moves).
+        is_descendant: bool | None = None
+        if previous_rev is not None:
+            if hmac.compare_digest(previous_rev, locked.rev):
+                is_descendant = True
+            else:
+                rc_desc, _out_d, _err_d = _run_git_bounded(
+                    bare_repo,
+                    ["merge-base", "--is-ancestor", "--", previous_rev, locked.rev],
+                    label=f"Gate 1 descent check for {locked.name!r}",
+                )
+                is_descendant = rc_desc == 0
+
         verified_cache: VerifiedCachedInput | None = None
         if locked.namespace is not None:
             verified_cache = cache_input_from_local_git_repo(
                 bare_repo,
                 locked,
                 input_cache_dir,
-                verify_ref=False,  # Already proven ancestor of fetched ref above.
+                verify_ref=False,
                 site_root=site_root,
                 site_root_fd=site_root_fd,
             )
@@ -379,10 +464,11 @@ def fetch_locked_input_from_remote(
         return FetchedInputResult(
             input_name=locked.name,
             namespace=locked.namespace,
-            url=locked.url,
+            url=fetch_url,
             ref=locked.ref,
             ref_tip_commit=ref_tip_commit,
             rev=locked.rev,
             tree=locked.tree,
+            is_descendant_of_previous=is_descendant,
             verified_cache=verified_cache,
         )
