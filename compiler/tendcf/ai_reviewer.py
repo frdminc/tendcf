@@ -648,13 +648,13 @@ def _kill_worker_process_group(proc: subprocess.Popen[bytes]) -> None:
 
 
 def _build_worker_env() -> dict[str, str]:
-    """Build the minimal sanitized environment for the isolated HTTPS worker (`R4 H1`, `R5 M1`).
+    """Build the minimal sanitized environment for the isolated HTTPS worker (`R4 H1`, `R5 M1`, `R6 M1`).
 
     - Never inherits `PYTHONPATH` or any `PYTHON*` env var (`python -I -S` ignores them too).
     - Requires `SSL_CERT_FILE` and every `os.pathsep`-delimited entry of `SSL_CERT_DIR` to be
-      non-empty absolute paths when set, refusing relative paths with an actionable diagnostic
-      so the worker's neutral root `cwd` never silently redirects TLS trust roots and never
-      resolves relative CA paths against an untrusted checkout.
+      non-empty absolute paths whenever present (only unset/`None` permits default OpenSSL
+      lookup), refusing empty or relative paths with an actionable diagnostic so the worker's
+      neutral root `cwd` never silently redirects or broadens TLS trust roots.
     """
     worker_env: dict[str, str] = {}
     for k in (
@@ -670,21 +670,21 @@ def _build_worker_env() -> dict[str, str]:
             worker_env[k] = v
 
     ssl_cert_file = os.environ.get("SSL_CERT_FILE")
-    if ssl_cert_file:
-        if not os.path.isabs(ssl_cert_file):
+    if ssl_cert_file is not None:
+        if not ssl_cert_file or not os.path.isabs(ssl_cert_file):
             raise AIReviewerError(
-                f"REFUSED: SSL_CERT_FILE must be an absolute path (got {ssl_cert_file!r}); "
-                "the isolated HTTPS worker runs from the filesystem root and refuses relative TLS paths"
+                f"REFUSED: SSL_CERT_FILE must be a non-empty absolute path (got {ssl_cert_file!r}); "
+                "the isolated HTTPS worker runs from the filesystem root and refuses empty or relative TLS paths"
             )
         worker_env["SSL_CERT_FILE"] = ssl_cert_file
 
     ssl_cert_dir = os.environ.get("SSL_CERT_DIR")
-    if ssl_cert_dir:
+    if ssl_cert_dir is not None:
         entries = ssl_cert_dir.split(os.pathsep)
         if any((not entry) or (not os.path.isabs(entry)) for entry in entries):
             raise AIReviewerError(
                 f"REFUSED: SSL_CERT_DIR entries must be non-empty absolute paths (got {ssl_cert_dir!r}); "
-                "the isolated HTTPS worker runs from the filesystem root and refuses relative TLS paths"
+                "the isolated HTTPS worker runs from the filesystem root and refuses empty or relative TLS paths"
             )
         worker_env["SSL_CERT_DIR"] = ssl_cert_dir
 

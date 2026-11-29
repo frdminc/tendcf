@@ -2181,16 +2181,29 @@ def test_r4_h1_https_worker_isolated_import_resolution(
     assert res_bad.returncode == 1
     assert b"expected approved module" in res_bad.stderr
 
-    # 4. R5 M1: Relative SSL_CERT_FILE / SSL_CERT_DIR entries are refused with an actionable
-    #    diagnostic BEFORE launching the worker, while absolute TLS paths are forwarded intact
-    #    to the real child running at the filesystem root anchor (never inheriting PYTHONPATH).
+    # 4. R5 M1 + R6 M1: Relative OR explicitly empty SSL_CERT_FILE / SSL_CERT_DIR entries are
+    #    refused with an actionable diagnostic BEFORE launching the worker (only unset/None uses
+    #    defaults), while absolute TLS paths are forwarded intact to the real child running at the
+    #    filesystem root anchor (never inheriting PYTHONPATH).
     monkeypatch.setenv("SSL_CERT_FILE", "certs/ca.pem")
     monkeypatch.delenv("SSL_CERT_DIR", raising=False)
-    with pytest.raises(AIReviewerError, match="SSL_CERT_FILE must be an absolute path"):
+    with pytest.raises(AIReviewerError, match="SSL_CERT_FILE must be a non-empty absolute path"):
         _post_https_ai_request(
             "https://ai.example.com/v1/chat/completions",
             b"{}",
             bearer_token="sk-rel-file",
+            timeout=5.0,
+            max_response_bytes=4096,
+        )
+
+    # Explicitly empty SSL_CERT_FILE="" (with SSL_CERT_DIR unset) MUST refuse rather than drop.
+    monkeypatch.setenv("SSL_CERT_FILE", "")
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    with pytest.raises(AIReviewerError, match="SSL_CERT_FILE must be a non-empty absolute path"):
+        _post_https_ai_request(
+            "https://ai.example.com/v1/chat/completions",
+            b"{}",
+            bearer_token="sk-empty-file",
             timeout=5.0,
             max_response_bytes=4096,
         )
@@ -2208,6 +2221,18 @@ def test_r4_h1_https_worker_isolated_import_resolution(
             max_response_bytes=4096,
         )
 
+    # Explicitly empty SSL_CERT_DIR="" (with SSL_CERT_FILE unset) MUST refuse rather than broaden defaults.
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setenv("SSL_CERT_DIR", "")
+    with pytest.raises(AIReviewerError, match="SSL_CERT_DIR entries must be non-empty absolute paths"):
+        _post_https_ai_request(
+            "https://ai.example.com/v1/chat/completions",
+            b"{}",
+            bearer_token="sk-empty-dir",
+            timeout=5.0,
+            max_response_bytes=4096,
+        )
+
     # Empty segment in colon-separated SSL_CERT_DIR (`:/abs/dir`) implies cwd in OpenSSL -> refused!
     monkeypatch.setenv("SSL_CERT_DIR", f"{os.pathsep}{abs_ca_dir}")
     with pytest.raises(AIReviewerError, match="SSL_CERT_DIR entries must be non-empty absolute paths"):
@@ -2219,13 +2244,13 @@ def test_r4_h1_https_worker_isolated_import_resolution(
             max_response_bytes=4096,
         )
 
-    # Empty string SSL_CERT_FILE="" / SSL_CERT_DIR="" are cleanly omitted from worker env.
-    monkeypatch.setenv("SSL_CERT_FILE", "")
-    monkeypatch.setenv("SSL_CERT_DIR", "")
-    empty_env = ai_mod._build_worker_env()
-    assert "SSL_CERT_FILE" not in empty_env
-    assert "SSL_CERT_DIR" not in empty_env
-    assert "PYTHONPATH" not in empty_env
+    # Only truly unset (None) SSL_CERT_FILE / SSL_CERT_DIR are omitted from worker env.
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    unset_env = ai_mod._build_worker_env()
+    assert "SSL_CERT_FILE" not in unset_env
+    assert "SSL_CERT_DIR" not in unset_env
+    assert "PYTHONPATH" not in unset_env
 
     # Absolute SSL_CERT_FILE + multi-entry absolute SSL_CERT_DIR reach the real child worker intact.
     abs_ca_file = tmp_path / "ca-bundle.pem"
