@@ -120,13 +120,19 @@ uv run tendcf compile \
   `--tendcf`, and `$TENDCF_DIR` overrides so release builds run strictly from
   the verified in-tree tendcf checkout (D46 §4 Activation step 7 / F9).
 - **Dev-only `--override-input NS=PATH`** (repeatable on `compile` and
-  `workspace`): today it validates the namespace and target directory, warns
-  loudly on stderr, records taint on `WorkspaceResolution` and `CompileResult`,
-  refuses `-o`/`--output` writes unless `--allow-tainted` is also passed, and
-  fails `--check-releasable` / `assert_releasable()`. Actual `site.lock`
-  foreign-input substitution is not yet wired into `compile_host`; future
-  release/signing pipelines must call the release gate and refuse override
-  builds.
+  `workspace`): on `tendcf workspace`, validates namespace/directory syntax,
+  marks `WorkspaceResolution` tainted, and fails `--check-releasable` without
+  reading `site.lock` or composing recipes; on `tendcf compile`, additionally
+  requires a validated canonical `site.lock` (`schema/site-lock.schema.json`,
+  `--site-lock` or `<site-private>/site.lock`), loads bounded non-symlink
+  foreign `services.yml` recipes into `compile_host` under `<ns>.<service>` /
+  `<ns>--<bundle>` isolation (never loading foreign `roles.yml` or
+  `launchd-writers.yml` and keeping private `domains` authoritative), warns
+  loudly on stderr, records taint on `CompileResult`, refuses `-o`/`--output`
+  writes unless `--allow-tainted` is also passed, and fails
+  `--check-releasable` / `assert_releasable()`. Release builds never read local
+  overrides; future release/signing pipelines must call the release gate and
+  refuse override builds.
 - **XDG runtime state:** `workspace.state_dir()` (`$XDG_STATE_HOME/tendcf` or
   `~/.local/state/tendcf`) and `workspace.cache_dir()` (`$XDG_CACHE_HOME/tendcf`
   or `~/.cache/tendcf`) keep mutable state out of git checkouts.

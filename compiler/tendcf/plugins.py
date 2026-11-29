@@ -846,6 +846,8 @@ def load_out_of_tree_plugin(
     config: Any,  # SitePluginsConfig
     plugin_env: Path,
     site_root: Path | None = None,
+    site_root_fd: int | None = None,
+    keyring_site_root: Path | None = None,
     tendcf_root: Path | None = None,
     check_releasable: bool = False,
     now: datetime | None = None,
@@ -911,6 +913,7 @@ def load_out_of_tree_plugin(
             "(anti-freeze protection; refresh with `tendcf plugin update`)"
         )
 
+    effective_keyring_root = keyring_site_root if keyring_site_root is not None else site_root
     try:
         for fpr in sorted({pin.signer_fingerprint, pin.signing_subkey_fingerprint or pin.signer_fingerprint}):
             evaluate_revocation_policy(
@@ -922,7 +925,7 @@ def load_out_of_tree_plugin(
         verify_signer_reachable_in_wot(
             pin.signer_fingerprint,
             signing_subkey_fingerprint=pin.signing_subkey_fingerprint,
-            site_root=site_root,
+            site_root=effective_keyring_root,
             policy=config.trust,
             historical=False,
         )
@@ -937,6 +940,8 @@ def load_out_of_tree_plugin(
             config=config,
             tendcf_root=tendcf_root,
             site_root=site_root,
+            site_root_fd=site_root_fd,
+            keyring_site_root=effective_keyring_root,
             check_releasable=check_releasable,
         )
     except (PluginEnvError, PluginManifestError, OSError) as exc:
@@ -955,7 +960,7 @@ def load_out_of_tree_plugin(
 
     mod_name, _, attr_path = ep.value.partition(":")
     resolved_env = plugin_env.resolve(strict=True)
-    expected_digest = config.plugin_set_digest(site_root=site_root)
+    expected_digest = config.plugin_set_digest(site_root=effective_keyring_root)
     snap_key = (str(resolved_env), kind, name)
 
     top_pkg = mod_name.split(".", 1)[0]
@@ -1091,6 +1096,8 @@ def load_configured_plugin(
     plugin_env: Path | None = None,
     tendcf_root: Path | None = None,
     site_root: Path | None = None,
+    site_root_fd: int | None = None,
+    keyring_site_root: Path | None = None,
     check_releasable: bool = False,
     now: datetime | None = None,
 ) -> Any:
@@ -1123,6 +1130,8 @@ def load_configured_plugin(
         plugin_env=plugin_env,
         tendcf_root=tendcf_root,
         site_root=site_root,
+        site_root_fd=site_root_fd,
+        keyring_site_root=keyring_site_root,
         check_releasable=check_releasable,
         now=now,
     )

@@ -410,7 +410,53 @@ def test_parse_override_inputs_and_release_gate(tmp_path: Path) -> None:
         parse_override_inputs([f"alice={file_target}"])
 
 
+def _write_canonical_site_lock(dest: Path, *, namespaces: tuple[str, ...] = ("alice",)) -> Path:
+    import rfc8785
+
+    inputs: dict[str, dict[str, str]] = {
+        "tendcf": {
+            "type": "git",
+            "url": "https://github.com/frdminc/tendcf",
+            "ref": "master",
+            "rev": "af0e0c5781ba6eb0123a9fe65db37e6a0ea74905",
+            "tree": "fdde52257509a9157f270861da1c020297936b41",
+        }
+    }
+    for idx, ns in enumerate(namespaces, start=1):
+        h = f"{idx:040x}"
+        inputs[ns] = {
+            "type": "git",
+            "url": f"https://github.com/{ns}/site-shared",
+            "ref": "main",
+            "rev": h,
+            "tree": h,
+            "namespace": ns,
+        }
+    lock_path = dest / "site.lock"
+    lock_path.write_bytes(rfc8785.dumps({"schema_version": 1, "inputs": inputs}))
+    return lock_path
+
+
+def _write_empty_foreign_services(dest: Path) -> Path:
+    svc = dest / "services.yml"
+    svc.write_text(
+        "contract_version: 4\n"
+        "domains:\n"
+        "  supervision:\n"
+        "    description: Foreign recipe domain\n"
+        "bundles:\n"
+        "  recipes:\n"
+        "    description: Foreign recipe bundle\n"
+        "    domain: supervision\n"
+        "services: []\n",
+        encoding="utf-8",
+    )
+    return svc
+
+
 def test_compile_result_records_override_taint_without_altering_goal_file(tmp_path: Path) -> None:
+    from tendcf.lockfile import load_site_lock
+
     tendcf = _tendcf_root()
     schemas = Schemas(tendcf / "schema")
     model = load_site_model(SITE / "services.yml", SITE / "roles.yml", SITE / "launchd-writers.yml")
@@ -425,13 +471,20 @@ def test_compile_result_records_override_taint_without_altering_goal_file(tmp_pa
     assert clean.tainted is False
     clean.assert_releasable()
 
+    lock_dir = tmp_path / "lock-site"
+    lock_dir.mkdir()
+    site_lock = load_site_lock(_write_canonical_site_lock(lock_dir), schemas=schemas)
+
     local_alice = tmp_path / "tendcf-public-alice"
     local_alice.mkdir()
+    _write_empty_foreign_services(local_alice)
     ov = parse_override_inputs([f"alice={local_alice}"])
-    tainted = compile_host(model, host, schemas, overrides=ov)
+    tainted = compile_host(model, host, schemas, overrides=ov, site_lock=site_lock)
     assert tainted.tainted is True
     assert tainted.overrides == ov
-    assert tainted.canonical == clean.canonical  # goal file stays schema-valid
+    assert tainted.substituted_inputs == ("alice",)
+    assert tainted.site_lock_sha256 == site_lock.sha256
+    assert tainted.canonical == clean.canonical  # empty foreign services.yml leaves goal file identical
     assert any("TAINTED" in d and "alice=" in d for d in tainted.diagnostics)
     with pytest.raises(WorkspaceError, match="refused"):
         tainted.assert_releasable()
@@ -528,8 +581,10 @@ def test_cli_compile_workspace_end_to_end_and_mutual_exclusion(tmp_path: Path) -
     ops = tmp_path / "tendcf-ops"
     ops.mkdir()
     priv = _plant_site(ops, "djbclark-lab", with_public=True, in_subdir=True)
+    _write_canonical_site_lock(priv)
     override_dir = tmp_path / "foreign-alice"
     override_dir.mkdir()
+    _write_empty_foreign_services(override_dir)
     trust = priv / "site" / "device-trust.json"
 
     env = _clean_env(tmp_path, TENDCF_DIR=str(tendcf))
@@ -570,7 +625,7 @@ def test_cli_compile_workspace_end_to_end_and_mutual_exclusion(tmp_path: Path) -
     assert "tendcf: workspace: site=djbclark-lab source=cli" in err
     assert "WARNING: dev-only --override-input active" in err
     assert "TAINTED (not releasable)" in err
-    assert "not yet wired into compile_host" in err
+    assert "substituted foreign services.yml" in err
 
     # Mutual exclusion: --site with --site-name or --ops-root or --workspace exits 2
     for extra in (["--site-name", "djbclark-lab"], ["--ops-root", str(ops)], ["--workspace"]):
@@ -955,6 +1010,8 @@ def test_apfs_exact_case_site_directory_refusal(tmp_path: Path) -> None:
 
 
 def test_override_taint_output_gate_check_releasable_and_compile_host_mapping(tmp_path: Path) -> None:
+    from tendcf.lockfile import load_site_lock
+
     tendcf = _tendcf_root()
     schemas = Schemas(tendcf / "schema")
     model = load_site_model(SITE / "services.yml", SITE / "roles.yml", SITE / "launchd-writers.yml")
@@ -965,26 +1022,39 @@ def test_override_taint_output_gate_check_releasable_and_compile_host_mapping(tm
         key=HOST_KEY,
         device_trust=load_document(SITE / "device-trust.json").data,
     )
+    lock_dir = tmp_path / "lock-site"
+    lock_dir.mkdir()
+    lock_path = _write_canonical_site_lock(lock_dir)
+    site_lock = load_site_lock(lock_path, schemas=schemas)
+
     ov_dir = tmp_path / "local-alice"
     ov_dir.mkdir()
+    _write_empty_foreign_services(ov_dir)
 
-    # compile_host normalizes Mapping[str, Path] cleanly.
-    res_map = compile_host(model, host, schemas, overrides={"alice": ov_dir})
+    # compile_host normalizes Mapping[str, Path] cleanly and substitutes against site.lock.
+    res_map = compile_host(model, host, schemas, overrides={"alice": ov_dir}, site_lock=site_lock)
     assert res_map.tainted is True
     assert res_map.overrides == (OverrideInput(namespace="alice", path=ov_dir),)
-    assert any("not yet wired" in d for d in res_map.diagnostics)
+    assert res_map.substituted_inputs == ("alice",)
+    assert res_map.site_lock_sha256 == site_lock.sha256
+    assert any("substituted foreign services.yml" in d for d in res_map.diagnostics)
+
+    # Without site_lock, compile_host refuses overrides fail-closed.
+    with pytest.raises(CompileError, match="requires a validated site.lock"):
+        compile_host(model, host, schemas, overrides={"alice": ov_dir})
 
     # Invalid overrides raise CompileError (never AttributeError).
     with pytest.raises(CompileError):
-        compile_host(model, host, schemas, overrides="alice=/tmp")  # type: ignore[arg-type]
+        compile_host(model, host, schemas, overrides="alice=/tmp", site_lock=site_lock)  # type: ignore[arg-type]
     with pytest.raises(CompileError):
-        compile_host(model, host, schemas, overrides={"BadCaps": ov_dir})
+        compile_host(model, host, schemas, overrides={"BadCaps": ov_dir}, site_lock=site_lock)
     with pytest.raises(CompileError):
         compile_host(
             model,
             host,
             schemas,
             overrides=[OverrideInput("alice", ov_dir), OverrideInput("alice", ov_dir)],
+            site_lock=site_lock,
         )
 
     # CLI buildfile -o taint gate and --check-releasable
@@ -1001,22 +1071,37 @@ def test_override_taint_output_gate_check_releasable_and_compile_host_mapping(tm
     ]
 
     # -o with --override-input WITHOUT --allow-tainted -> exit 1, file not written!
-    refused_out = _run_cli([*base_cmd, "--override-input", f"alice={ov_dir}", "-o", str(out_file)], env)
+    refused_out = _run_cli(
+        [*base_cmd, "--site-lock", str(lock_path), "--override-input", f"alice={ov_dir}", "-o", str(out_file)],
+        env,
+    )
     assert refused_out.returncode == 1
     assert b"REFUSED:" in refused_out.stderr and b"--allow-tainted" in refused_out.stderr
     assert not out_file.exists()
 
     # -o with --override-input WITH --allow-tainted -> exit 0, file written, loud honest warning!
     allowed_out = _run_cli(
-        [*base_cmd, "--override-input", f"alice={ov_dir}", "-o", str(out_file), "--allow-tainted"],
+        [
+            *base_cmd,
+            "--site-lock",
+            str(lock_path),
+            "--override-input",
+            f"alice={ov_dir}",
+            "-o",
+            str(out_file),
+            "--allow-tainted",
+        ],
         env,
     )
     assert allowed_out.returncode == 0, allowed_out.stderr.decode()
     assert out_file.is_file()
-    assert b"not yet wired into compile_host" in allowed_out.stderr
+    assert b"substituted foreign services.yml" in allowed_out.stderr
 
     # --check-releasable with --override-input -> exit 1!
-    refused_rel = _run_cli([*base_cmd, "--override-input", f"alice={ov_dir}", "--check-releasable"], env)
+    refused_rel = _run_cli(
+        [*base_cmd, "--site-lock", str(lock_path), "--override-input", f"alice={ov_dir}", "--check-releasable"],
+        env,
+    )
     assert refused_rel.returncode == 1
     assert b"REFUSED:" in refused_rel.stderr and refused_rel.stdout == b""
 

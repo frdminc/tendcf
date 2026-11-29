@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,12 +37,20 @@ class Document:
     path: Path
     data: Any
     lines: dict[int, int] = field(default_factory=dict)
+    sources: dict[int, tuple[Path, int | None]] = field(default_factory=dict)
 
     def line_of(self, mapping: Any) -> int | None:
+        src = self.sources.get(id(mapping))
+        if src is not None:
+            return src[1]
         return self.lines.get(id(mapping))
 
     def where(self, mapping: Any) -> str:
-        line = self.line_of(mapping)
+        src = self.sources.get(id(mapping))
+        if src is not None:
+            src_path, src_line = src
+            return f"{src_path}:{src_line}" if src_line else str(src_path)
+        line = self.lines.get(id(mapping))
         return f"{self.path}:{line}" if line else str(self.path)
 
 
@@ -64,12 +73,43 @@ SCHEMA_FOR: dict[str, str] = {
     "launchd_writers": "launchd-writers.schema.json",
 }
 GOAL_FILE_SCHEMA = "goal-file.schema.json"
+SITE_LOCK_SCHEMA = "site-lock.schema.json"
 
 
 def load_document(path: Path, *, tendcf_root: Path | None = None) -> Document:
     """Parse a `.yml`/`.yaml` or `.json` file via the in-tree YAML frontend plugin."""
     yaml_plugin = load_plugin("frontend", "yaml", tendcf_root=tendcf_root)
     return yaml_plugin.load_document(path)
+
+
+def load_document_bytes(
+    path: Path, raw_bytes: bytes, *, tendcf_root: Path | None = None
+) -> Document:
+    """Parse already-read bounded bytes via the in-tree YAML frontend plugin.
+
+    Falls back to a private 0700 temp snapshot + `load_document()` when running
+    against an older `--tendcf` checkout whose YAML plugin lacks `load_document_bytes`.
+    """
+    yaml_plugin = load_plugin("frontend", "yaml", tendcf_root=tendcf_root)
+    if hasattr(yaml_plugin, "load_document_bytes"):
+        return yaml_plugin.load_document_bytes(path, raw_bytes)
+    suffix = path.suffix if path.suffix in (".yml", ".yaml", ".json") else ".yml"
+    with tempfile.TemporaryDirectory(prefix="tendcf-legacy-doc-") as tmp_dir:
+        os.chmod(tmp_dir, 0o700)
+        snap = Path(tmp_dir) / f"document{suffix}"
+        snap.write_bytes(raw_bytes)
+        try:
+            doc: Document = yaml_plugin.load_document(snap)
+        except (UnicodeDecodeError, RecursionError) as exc:
+            raise SiteModelError(f"{path} could not be parsed: {exc}") from exc
+    snap_keys = {snap, snap.resolve(strict=False)}
+    doc.path = path
+    if hasattr(doc, "sources") and isinstance(doc.sources, dict):
+        doc.sources = {
+            k: (path if (sp in snap_keys or sp.resolve(strict=False) in snap_keys) else sp, ln)
+            for k, (sp, ln) in doc.sources.items()
+        }
+    return doc
 
 
 def load_site_model(

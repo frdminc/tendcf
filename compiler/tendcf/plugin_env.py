@@ -1291,6 +1291,7 @@ def assert_isolated_plugin_env_path(
     *,
     tendcf_root: Path | None = None,
     site_root: Path | None = None,
+    site_root_fd: int | None = None,
 ) -> Path:
     """Fail closed if `plugin_env` overlaps sys.prefix, gate/tools, tendcf checkout, or site-private."""
     if not str(plugin_env).strip() or "\x00" in str(plugin_env):
@@ -1311,7 +1312,41 @@ def assert_isolated_plugin_env_path(
         forbidden_roots.append(("tendcf checkout root", tr))
         forbidden_roots.append(("tendcf gate/tools directory", (tr / "tools").resolve()))
     if site_root is not None:
-        forbidden_roots.append(("site-private git checkout", site_root.resolve()))
+        if site_root_fd is not None:
+            if not site_root.is_absolute() or ".." in site_root.parts:
+                raise PluginEnvError(f"canonical site_root must be an absolute normalized path: {site_root}")
+            try:
+                st_fd = os.fstat(site_root_fd)
+                st_live = os.lstat(site_root)
+                live_resolved = site_root.resolve(strict=True)
+            except OSError as exc:
+                raise PluginEnvError(
+                    f"selected site directory {site_root} changed or became inaccessible during compile: {exc}"
+                ) from exc
+            if (
+                stat.S_ISLNK(st_live.st_mode)
+                or not stat.S_ISDIR(st_live.st_mode)
+                or (st_live.st_dev, st_live.st_ino) != (st_fd.st_dev, st_fd.st_ino)
+                or live_resolved != site_root
+            ):
+                raise PluginEnvError(
+                    f"selected site directory {site_root} changed identity during compile "
+                    "(symlink or directory replacement detected); refusing plugin activation"
+                )
+            forbidden_roots.append(("site-private git checkout", site_root))
+            fd_id = (st_fd.st_dev, st_fd.st_ino)
+            for cand in (resolved_env, *resolved_env.parents):
+                try:
+                    st_c = os.lstat(cand)
+                except OSError:
+                    continue
+                if (st_c.st_dev, st_c.st_ino) == fd_id:
+                    raise PluginEnvError(
+                        f"plugin environment {resolved_env} overlaps pinned site-private git checkout ({site_root}); "
+                        "third-party plugins must install strictly into an isolated plugin environment"
+                    )
+        else:
+            forbidden_roots.append(("site-private git checkout", site_root.resolve()))
 
     for label, forbidden in forbidden_roots:
         if (
@@ -1448,9 +1483,13 @@ def _collect_expected_pins_checked(
 _SITE_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 
-def _site_root_binding_sha256(site_root: Path | None) -> str | None:
+def _site_root_binding_sha256(site_root: Path | None, *, canonical: bool = False) -> str | None:
     if site_root is None:
         return None
+    if canonical:
+        if not site_root.is_absolute() or ".." in site_root.parts:
+            raise PluginEnvError(f"canonical site_root must be an absolute normalized path: {site_root}")
+        return hashlib.sha256(str(site_root).encode("utf-8")).hexdigest()
     return hashlib.sha256(str(site_root.resolve(strict=False)).encode("utf-8")).hexdigest()
 
 
@@ -1783,21 +1822,24 @@ def _discover_env_entry_points_and_wheels(
     config: SitePluginsConfig,
     tendcf_root: Path | None = None,
     site_root: Path | None = None,
+    site_root_fd: int | None = None,
+    keyring_site_root: Path | None = None,
     check_releasable: bool = False,
 ) -> tuple[dict[str, dict[str, DiscoveredEntryPoint]], dict[tuple[str, str], VerifiedWheel]]:
     """Internal implementation returning both discovered entry points and in-memory verified wheels."""
     resolved_env = assert_isolated_plugin_env_path(
-        plugin_env, tendcf_root=tendcf_root, site_root=site_root
+        plugin_env, tendcf_root=tendcf_root, site_root=site_root, site_root_fd=site_root_fd
     )
     if not resolved_env.is_dir():
         raise PluginEnvError(f"isolated plugin environment does not exist: {resolved_env}")
 
     # Verify receipt matches current plugins.toml + keyring digest (M4).
     receipt_path = resolved_env / RECEIPT_FILENAME
+    digest_root = keyring_site_root if keyring_site_root is not None else site_root
     try:
         receipt_bytes = read_regular_file_bytes(receipt_path, max_bytes=MAX_WHEEL_BYTES, label="plugin env receipt")
         receipt = json.loads(receipt_bytes.decode("utf-8"))
-        expected_digest = config.plugin_set_digest(site_root=site_root)
+        expected_digest = config.plugin_set_digest(site_root=digest_root)
     except (PluginManifestError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PluginEnvError(f"invalid or missing plugin env receipt {receipt_path}: {exc}") from exc
     if not isinstance(receipt, dict) or receipt.get("schema_version") != RECEIPT_SCHEMA_VERSION:
@@ -1807,7 +1849,7 @@ def _discover_env_entry_points_and_wheels(
             f"isolated plugin env receipt digest ({receipt.get('plugin_set_digest')}) does not match "
             f"current plugins.toml digest ({expected_digest}); re-stage with `tendcf plugin restage`"
         )
-    expected_site_sha = _site_root_binding_sha256(site_root)
+    expected_site_sha = _site_root_binding_sha256(site_root, canonical=(site_root_fd is not None))
     receipt_site_sha = _parse_receipt_site_binding(receipt, receipt_path=receipt_path)
     if expected_site_sha is not None:
         if receipt_site_sha is None:
@@ -2029,6 +2071,8 @@ def discover_env_entry_points(
     config: SitePluginsConfig,
     tendcf_root: Path | None = None,
     site_root: Path | None = None,
+    site_root_fd: int | None = None,
+    keyring_site_root: Path | None = None,
     check_releasable: bool = False,
 ) -> dict[str, dict[str, DiscoveredEntryPoint]]:
     """Anchor an isolated plugin env byte-for-byte to `plugins.toml` pins and scan `*.dist-info` (H1, M3, M4)."""
@@ -2037,6 +2081,8 @@ def discover_env_entry_points(
         config=config,
         tendcf_root=tendcf_root,
         site_root=site_root,
+        site_root_fd=site_root_fd,
+        keyring_site_root=keyring_site_root,
         check_releasable=check_releasable,
     )
     return discovered
@@ -2050,6 +2096,8 @@ def load_verified_plugin_closure(
     config: SitePluginsConfig,
     tendcf_root: Path | None = None,
     site_root: Path | None = None,
+    site_root_fd: int | None = None,
+    keyring_site_root: Path | None = None,
     check_releasable: bool = False,
 ) -> tuple[DiscoveredEntryPoint, tuple[VerifiedWheel, ...]]:
     """Verify `plugin_env` and return the entry point + in-memory verified wheel closure STRICTLY for `(kind, name)` (H2, H4)."""
@@ -2058,6 +2106,8 @@ def load_verified_plugin_closure(
         config=config,
         tendcf_root=tendcf_root,
         site_root=site_root,
+        site_root_fd=site_root_fd,
+        keyring_site_root=keyring_site_root,
         check_releasable=check_releasable,
     )
     pin = config.get_plugin(kind, name)

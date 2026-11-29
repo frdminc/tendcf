@@ -95,10 +95,12 @@ lives under XDG (`$XDG_STATE_HOME/tendcf`, `$XDG_CACHE_HOME/tendcf`, exposed by
 git checkouts. **The composition boundary above is unchanged:** no device and
 no release build ever reads a sibling checkout — builds take only what
 `site.lock` pins. For local preview/test compiles only,
-`--override-input <ns>=<path>` validates paths, warns loudly, records taint on
+`--override-input <ns>=<path>` validates paths against a canonical `site.lock`
+(`schema/site-lock.schema.json`), substitutes namespaced foreign `services.yml`
+recipes into `compile_host`, warns loudly, records taint on
 `CompileResult`/`WorkspaceResolution`, blocks `-o` artifact writes without
 `--allow-tainted`, and fails `--check-releasable` / `assert_releasable()`
-(foreign-input substitution itself awaits `site.lock` composition). Future
+(pinned release-time foreign fetching and D-b verdict enforcement remain Step 6). Future
 release/signing pipelines (§3, §6, map §9.11) MUST call the release gate and
 MUST NOT accept artifacts from an override build (an override path is unpinned,
 and D46 amendment (9)(b) (D-b) requires release compiles to evaluate only

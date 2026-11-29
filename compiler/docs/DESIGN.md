@@ -147,17 +147,23 @@ establish the local workspace resolver (`tendcf/workspace.py`) and
   no `--site` or explicit file flags). `--site DIR` and explicit file flags
   stay backward compatible and are mutually exclusive with workspace flags.
 - **Dev-only `--override-input <ns>=<path>`:** repeatable on `compile` and
-  `workspace`. Today it validates `<ns>` as a strict slug, refuses duplicate
-  namespaces (never last-wins), verifies `<path>` exists as a directory,
-  records the canonical path on `WorkspaceResolution` and `CompileResult`
-  (`tainted = True`), warns loudly on stderr, blocks `compile -o` artifact
-  writes unless `--allow-tainted` is passed, and fails
+  `workspace`. Validates `<ns>` as a strict slug, refuses duplicate namespaces
+  (never last-wins), verifies `<path>` exists as a directory, records the
+  canonical path (`tainted = True`), warns loudly on stderr, and fails
   `refuse_release_if_tainted()` / `assert_releasable()` / `--check-releasable`.
-  Foreign-input substitution itself awaits `site.lock` composition; future
-  release/signing pipelines (§9.11) must enforce the release gate and refuse
-  artifacts from override builds (an override path is unpinned, and D46
-  amendment (9)(b) (D-b) requires release compiles to evaluate only pinned,
-  verdict-bound recipes).
+  `tendcf workspace` inspects and taints workspace metadata only (without
+  reading `site.lock` or composing recipes); `tendcf compile` additionally
+  requires a validated canonical `site.lock` (`schema/site-lock.schema.json`,
+  `tendcf/lockfile.py`) declaring `<ns>` as a foreign input namespace, reads
+  bounded non-symlink foreign `services.yml` recipes via anchored directory
+  descriptors into `compile_host` under `<ns>.<service>` / `<ns>--<bundle>`
+  isolation (never loading foreign `roles.yml` or `launchd-writers.yml` and
+  keeping private `domains` authoritative), records `site_lock_sha256` on
+  `CompileResult`, and blocks `compile -o` artifact writes unless
+  `--allow-tainted` is passed. Future release/signing pipelines (§9.11) must
+  enforce the release gate and refuse artifacts from override builds (an
+  override path is unpinned, and D46 amendment (9)(b) (D-b) requires release
+  compiles to evaluate only pinned, verdict-bound recipes).
 - **XDG runtime state:** `state_dir()` (`$XDG_STATE_HOME/tendcf` or
   `~/.local/state/tendcf`) and `cache_dir()` (`$XDG_CACHE_HOME/tendcf` or
   `~/.cache/tendcf`) keep mutable state out of git checkouts.

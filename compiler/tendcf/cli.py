@@ -42,14 +42,33 @@ import json
 import os
 import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from . import __version__
 from .compile import SUPERVISORS, CompileError, HostSpec, compile_host
+from .lockfile import (
+    LockfileError,
+    SiteLock,
+    find_and_load_site_lock,
+    list_dir_fd_names,
+    load_site_lock,
+    open_trusted_child_dir_fd,
+    open_trusted_dir_fd,
+    read_regular_file_from_dir_fd,
+)
 from .plugin_cli import register_plugin_subparser
 from .plugin_env import PluginEnvError, default_plugin_env_dir
-from .plugin_manifest import PluginManifestError, SitePluginsConfig, load_site_plugins_config
+from .plugin_manifest import (
+    KEYRING_FILE_EXTS,
+    MAX_KEY_DIGEST_FILE_BYTES,
+    MAX_TOML_BYTES,
+    PluginManifestError,
+    SitePluginsConfig,
+    load_site_plugins_config,
+    parse_site_plugins_toml,
+)
 from .plugins import (
     STATIC_PLUGIN_TABLE,
     PluginError,
@@ -159,6 +178,210 @@ def load_projector(tendcf: Path) -> Any:
         raise SiteModelError(str(exc)) from exc
 
 
+def _snapshot_pinned_keyring_root(
+    plugins_dir_fd: int,
+    keyring_rel: str,
+    *,
+    display_root: Path,
+    snap_root: Path,
+) -> None:
+    """Materialize a pinned non-symlink keyring snapshot from `plugins_dir_fd` into `snap_root`.
+
+    Traverses each path component of `keyring_rel` strictly relative to `plugins_dir_fd`
+    with `O_DIRECTORY | O_NOFOLLOW` so directory replacement cannot swap trust evidence
+    between manifest discovery, plugin-set digesting, and WoT activation.
+    """
+    parts = keyring_rel.split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise PluginManifestError(f"unsafe keyring_dir component in {keyring_rel!r}")
+
+    opened_fds: list[int] = []
+    cur_fd = plugins_dir_fd
+    cur_display = display_root
+    try:
+        for part in parts:
+            cur_display = cur_display / part
+            try:
+                st = os.lstat(part, dir_fd=cur_fd)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise PluginManifestError(f"cannot inspect keyring directory {cur_display}: {exc}") from exc
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise PluginManifestError(
+                    f"keyring directory component must be a real non-symlink directory: {cur_display}"
+                )
+            next_fd = open_trusted_child_dir_fd(
+                cur_fd,
+                part,
+                display_path=cur_display,
+                label="keyring directory",
+                nofollow=True,
+            )
+            opened_fds.append(next_fd)
+            cur_fd = next_fd
+
+        kr_snap = snap_root / Path(*parts)
+        kr_snap.mkdir(parents=True, mode=0o700, exist_ok=True)
+        seen_folded: dict[str, str] = {}
+        create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        for name in sorted(
+            list_dir_fd_names(cur_fd, label="keyring directory", display_dir=cur_display)
+        ):
+            if name.startswith("."):
+                continue
+            entry_display = cur_display / name
+            try:
+                st = os.lstat(name, dir_fd=cur_fd)
+            except OSError as exc:
+                raise PluginManifestError(f"cannot inspect keyring file {entry_display}: {exc}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise PluginManifestError(
+                    f"symlink forbidden inside site-private keyring: {entry_display}"
+                )
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if Path(name).suffix.lower() not in KEYRING_FILE_EXTS:
+                continue
+            folded = name.casefold()
+            if folded in seen_folded:
+                raise PluginManifestError(
+                    f"case-colliding keyring filenames refused in {cur_display}: "
+                    f"{seen_folded[folded]!r} and {name!r}"
+                )
+            seen_folded[folded] = name
+            raw = read_regular_file_from_dir_fd(
+                cur_fd,
+                name,
+                display_path=entry_display,
+                label=f"keyring file {name}",
+                max_bytes=MAX_KEY_DIGEST_FILE_BYTES,
+            )
+            dest = kr_snap / name
+            try:
+                out_fd = os.open(dest, create_flags, 0o600)
+            except FileExistsError as exc:
+                raise PluginManifestError(
+                    f"keyring filename collision when snapshotting {entry_display}: {name!r}"
+                ) from exc
+            try:
+                fh = os.fdopen(out_fd, "wb")
+            except BaseException:
+                os.close(out_fd)
+                dest.unlink(missing_ok=True)
+                raise
+            try:
+                with fh:
+                    fh.write(raw)
+                    os.fchmod(fh.fileno(), 0o600)
+            except BaseException:
+                dest.unlink(missing_ok=True)
+                raise
+    except LockfileError as exc:
+        raise PluginManifestError(str(exc)) from exc
+    finally:
+        for fd in reversed(opened_fds):
+            os.close(fd)
+
+
+def _load_site_model_anchored(
+    frontend_obj: Any,
+    *,
+    frontend_name: str,
+    paths: dict[str, Path],
+    explicit_attrs: set[str],
+    model_dir_fd: int | None,
+    allow_doc_shortcut: bool = False,
+) -> SiteModel:
+    """Load private Site Model inputs anchored to `model_dir_fd` per default input.
+
+    - Explicitly supplied `--services`/`--roles`/`--launchd-writers` flags keep
+      caller-selected pathname semantics.
+    - Every default (site/workspace) input is read directly from `model_dir_fd`
+      with `O_NOFOLLOW | O_NONBLOCK` and `max_bytes=None` (preserving private
+      size semantics), eliminating pathname TOCTOU across default YAML,
+      configured built-in YAML, legacy YAML checkouts lacking
+      `load_document_bytes`, and path-only custom/out-of-tree frontends.
+    - The per-document `load_document_bytes` shortcut is restricted strictly to
+      the known built-in YAML frontend (`allow_doc_shortcut=True`); every other
+      frontend executes its full `load_site_model()` against a private `0700`
+      snapshot, with both `Document.path` and `Document.sources` translated back
+      to their logical paths.
+    """
+    pinned_bytes: dict[str, bytes] = {}
+    if model_dir_fd is not None:
+        for attr, default_name in SITE_FILES.items():
+            if attr not in explicit_attrs:
+                pinned_bytes[attr] = read_regular_file_from_dir_fd(
+                    model_dir_fd,
+                    default_name,
+                    display_path=paths[attr],
+                    label=f"Site Model {default_name}",
+                    max_bytes=None,
+                )
+
+    if (
+        allow_doc_shortcut
+        and pinned_bytes
+        and hasattr(frontend_obj, "load_document_bytes")
+        and hasattr(frontend_obj, "load_document")
+    ):
+        docs = {}
+        for attr in SITE_FILES:
+            if attr in pinned_bytes:
+                docs[attr] = frontend_obj.load_document_bytes(paths[attr], pinned_bytes[attr])
+            else:
+                docs[attr] = frontend_obj.load_document(paths[attr])
+        return SiteModel(
+            services=docs["services"],
+            roles=docs["roles"],
+            launchd_writers=docs["launchd_writers"],
+        )
+
+    if not hasattr(frontend_obj, "load_site_model"):
+        raise PluginError(
+            f"frontend plugin {frontend_name!r} does not expose load_site_model(services, roles, launchd_writers)"
+        )
+
+    if pinned_bytes:
+        with tempfile.TemporaryDirectory(prefix="tendcf-pinned-model-") as tmp_dir:
+            os.chmod(tmp_dir, 0o700)
+            tmp_root = Path(tmp_dir)
+            call_paths: dict[str, Path] = {}
+            snap_to_logical: dict[Path, Path] = {}
+            for attr, default_name in SITE_FILES.items():
+                if attr in pinned_bytes:
+                    snap_file = tmp_root / default_name
+                    snap_file.write_bytes(pinned_bytes[attr])
+                    call_paths[attr] = snap_file
+                    snap_to_logical[snap_file] = paths[attr]
+                    snap_to_logical[snap_file.resolve(strict=False)] = paths[attr]
+                else:
+                    call_paths[attr] = paths[attr]
+            model: SiteModel = frontend_obj.load_site_model(
+                call_paths["services"], call_paths["roles"], call_paths["launchd_writers"]
+            )
+        for attr in SITE_FILES:
+            doc = getattr(model, attr, None)
+            if doc is None:
+                continue
+            if attr in pinned_bytes and hasattr(doc, "path"):
+                doc.path = paths[attr]
+            if hasattr(doc, "sources") and isinstance(doc.sources, dict):
+                new_sources = {}
+                for k, (src_path, src_line) in doc.sources.items():
+                    mapped = snap_to_logical.get(src_path) or snap_to_logical.get(
+                        src_path.resolve(strict=False)
+                    )
+                    new_sources[k] = (mapped if mapped is not None else src_path, src_line)
+                doc.sources = new_sources
+        return model
+
+    return frontend_obj.load_site_model(
+        paths["services"], paths["roles"], paths["launchd_writers"]
+    )
+
+
 def cmd_compile(args: argparse.Namespace) -> int:
     for flag, val in (
         ("--site", args.site),
@@ -171,6 +394,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
         ("--frontend", args.frontend),
         ("--plugins-config", args.plugins_config),
         ("--plugin-env", args.plugin_env),
+        ("--site-lock", args.site_lock),
     ):
         if val is not None and not str(val).strip():
             print(f"tendcf: ERROR: {flag} must not be empty", file=sys.stderr)
@@ -254,173 +478,356 @@ def cmd_compile(args: argparse.Namespace) -> int:
         and not has_explicit_files
         and (has_workspace_flags or "TENDCF_SITE" in os.environ)
     )
-    if use_workspace:
-        try:
-            workspace = resolve_workspace(
-                ops_root=args.ops_root,
-                site_name=args.site_name,
-                overrides=overrides,
-            )
-            site = resolve_site_input_dir(workspace.private_dir)
-        except WorkspaceError as exc:
-            print(f"tendcf: ERROR: {exc}", file=sys.stderr)
-            return 2
-        print(
-            f"tendcf: workspace: site={workspace.site_slug} source={workspace.selection_source} "
-            f"private={workspace.private_dir} public={workspace.public_dir or 'none'}",
-            file=sys.stderr,
-        )
-
-    if overrides:
-        print(
-            f"tendcf: WARNING: dev-only --override-input active ({format_overrides_summary(overrides)}): "
-            "paths validated and build marked TAINTED (not releasable); site.lock foreign-input "
-            "substitution is not yet wired into compile_host (Site Model inputs are not substituted "
-            "from the override path)",
-            file=sys.stderr,
-        )
-
-    paths = {}
-    for attr, default_name in SITE_FILES.items():
-        override = getattr(args, attr)
-        if override is not None:
-            paths[attr] = Path(override)
-        elif site is not None:
-            paths[attr] = site / default_name
-        else:
+    site_root_fd: int | None = None
+    model_dir_fd: int | None = None
+    site_root_resolved: Path | None = None
+    try:
+        if use_workspace:
+            try:
+                workspace = resolve_workspace(
+                    ops_root=args.ops_root,
+                    site_name=args.site_name,
+                    overrides=overrides,
+                )
+                ops_fd, _ = open_trusted_dir_fd(
+                    workspace.ops_root, label="ops root directory", nofollow=False
+                )
+                try:
+                    site_root_fd = open_trusted_child_dir_fd(
+                        ops_fd,
+                        f"tendcf-private-{workspace.site_slug}",
+                        display_path=workspace.private_dir,
+                        label="primary site directory",
+                        nofollow=True,
+                    )
+                finally:
+                    os.close(ops_fd)
+                site_root_resolved = workspace.private_dir
+                site = resolve_site_input_dir(workspace.private_dir)
+                root_st = os.fstat(site_root_fd)
+                cur_st = os.stat(workspace.private_dir)
+                if (cur_st.st_dev, cur_st.st_ino) != (root_st.st_dev, root_st.st_ino):
+                    raise LockfileError(
+                        f"site-private directory {workspace.private_dir} was replaced during workspace resolution"
+                    )
+                if site == workspace.private_dir / "site":
+                    model_dir_fd = open_trusted_child_dir_fd(
+                        site_root_fd,
+                        "site",
+                        display_path=site,
+                        label="site subdirectory",
+                        nofollow=True,
+                    )
+                else:
+                    model_dir_fd = site_root_fd
+            except (WorkspaceError, LockfileError, OSError) as exc:
+                print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+                return 2
             print(
-                f"tendcf: ERROR: --{attr.replace('_', '-')} or --site is required "
-                "(or select a workspace site with --site-name / --workspace / TENDCF_SITE)",
+                f"tendcf: workspace: site={workspace.site_slug} source={workspace.selection_source} "
+                f"private={workspace.private_dir} public={workspace.public_dir or 'none'}",
                 file=sys.stderr,
             )
-            return 2
-
-    # Resolve optional site-private plugins.toml (explicit --plugins-config, else workspace/site plugins.toml if present).
-    # L9: under --check-releasable, refuse --plugins-config outside the resolved site/workspace private directory.
-    plugins_cfg: SitePluginsConfig | None = None
-    plugins_site_root: Path | None = None
-    try:
-        if args.plugins_config is not None:
-            cfg_p = Path(args.plugins_config).expanduser()
-            if args.check_releasable:
-                expected_site_root = workspace.private_dir if workspace is not None else (
-                    site.resolve(strict=False) if site is not None else None
+        elif has_site_dir and site is not None:
+            try:
+                site_root_fd, site_root_resolved = open_trusted_dir_fd(
+                    site, label="site directory", nofollow=False
                 )
-                if expected_site_root is None or cfg_p.resolve(strict=False).parent != expected_site_root:
-                    print(
-                        "tendcf: REFUSED: --check-releasable forbids --plugins-config outside the resolved "
-                        "site-private directory",
-                        file=sys.stderr,
-                    )
-                    return 1
-            plugins_cfg = load_site_plugins_config(cfg_p, allow_missing=False)
-            plugins_site_root = workspace.private_dir if workspace is not None else cfg_p.parent.resolve(strict=False)
-        elif workspace is not None and (
-            (workspace.private_dir / "plugins.toml").exists()
-            or (workspace.private_dir / "plugins.toml").is_symlink()
-        ):
-            plugins_cfg = load_site_plugins_config(workspace.private_dir / "plugins.toml", allow_missing=False)
-            plugins_site_root = workspace.private_dir
-        elif site is not None and (
-            (site / "plugins.toml").exists() or (site / "plugins.toml").is_symlink()
-        ):
-            plugins_cfg = load_site_plugins_config(site / "plugins.toml", allow_missing=False)
-            plugins_site_root = site.resolve(strict=False)
-    except (PluginManifestError, OSError) as exc:
-        print(f"tendcf: ERROR: {exc}", file=sys.stderr)
-        return 2
+                model_dir_fd = site_root_fd
+            except (LockfileError, OSError) as exc:
+                print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+                return 2
 
-    frontend_name = args.frontend or "yaml"
-    resolved_plugin_env: Path | None = None
-    try:
-        if args.plugin_env is not None:
-            resolved_plugin_env = Path(args.plugin_env).expanduser()
-        elif plugins_cfg is not None and plugins_site_root is not None:
-            env_state_dir = workspace.state_dir if workspace is not None else state_dir()
-            env_slug = workspace.site_slug if workspace is not None else plugins_site_root.name
-            resolved_plugin_env = default_plugin_env_dir(
-                env_state_dir,
-                env_slug,
-                plugins_cfg.plugin_set_digest(site_root=plugins_site_root),
+        if overrides:
+            print(
+                f"tendcf: WARNING: dev-only --override-input active ({format_overrides_summary(overrides)}): "
+                "build will be marked TAINTED (not releasable)",
+                file=sys.stderr,
             )
-    except (PluginManifestError, OSError) as exc:
-        print(f"tendcf: ERROR: {exc}", file=sys.stderr)
-        return 2
 
-    if frontend_name not in STATIC_PLUGIN_TABLE["frontend"] and plugins_cfg is None:
-        print(
-            f"tendcf: REFUSED: frontend plugin {frontend_name!r} is not a built-in in-tree plugin "
-            "and no site-private plugins.toml was provided (pass --plugins-config or use a workspace with plugins.toml)",
-            file=sys.stderr,
-        )
-        return 1
-
-    try:
-        yaml_plugin = load_plugin("frontend", "yaml", tendcf_root=plugin_root)
-        trust_doc = yaml_plugin.load_document(Path(args.device_trust))
-        if plugins_cfg is not None or frontend_name != "yaml":
-            frontend_obj = load_configured_plugin(
-                "frontend",
-                frontend_name,
-                config=plugins_cfg,
-                plugin_env=resolved_plugin_env,
-                tendcf_root=plugin_root,
-                site_root=plugins_site_root,
-                check_releasable=args.check_releasable,
-            )
-            pin_rec = plugins_cfg.get_plugin("frontend", frontend_name) if plugins_cfg is not None else None
-            if pin_rec is not None and pin_rec.source == "out-of-tree" and resolved_plugin_env is not None:
-                snap = get_active_plugin_snapshot(resolved_plugin_env.resolve(strict=True), "frontend", frontend_name)
-                if snap is None:
-                    raise PluginError(
-                        f"internal error: verified runtime snapshot missing for frontend plugin {frontend_name!r}"
-                    )
-                with plugin_env_import_context(
-                    snap.snapshot_dir,
-                    tendcf_root=plugin_root,
-                    allowed_snapshot_pkgs=snap.allowed_top_pkgs,
-                    snapshot=snap,
-                ):
-                    if not hasattr(frontend_obj, "load_site_model") and callable(frontend_obj):
-                        frontend_obj = frontend_obj()
-                    if not hasattr(frontend_obj, "load_site_model"):
-                        raise PluginError(
-                            f"frontend plugin {frontend_name!r} does not expose load_site_model(services, roles, launchd_writers)"
-                        )
-                    model: SiteModel = frontend_obj.load_site_model(
-                        paths["services"], paths["roles"], paths["launchd_writers"]
-                    )
+        paths = {}
+        explicit_attrs: set[str] = set()
+        for attr, default_name in SITE_FILES.items():
+            override = getattr(args, attr)
+            if override is not None:
+                paths[attr] = Path(override)
+                explicit_attrs.add(attr)
+            elif site is not None:
+                paths[attr] = site / default_name
             else:
-                if not hasattr(frontend_obj, "load_site_model") and callable(frontend_obj):
-                    frontend_obj = frontend_obj()
-                if not hasattr(frontend_obj, "load_site_model"):
-                    raise PluginError(
-                        f"frontend plugin {frontend_name!r} does not expose load_site_model(services, roles, launchd_writers)"
-                    )
-                model = frontend_obj.load_site_model(
-                    paths["services"], paths["roles"], paths["launchd_writers"]
+                print(
+                    f"tendcf: ERROR: --{attr.replace('_', '-')} or --site is required "
+                    "(or select a workspace site with --site-name / --workspace / TENDCF_SITE)",
+                    file=sys.stderr,
                 )
-        else:
-            model = yaml_plugin.load_site_model(
-                paths["services"], paths["roles"], paths["launchd_writers"]
-            )
-    except (SiteModelError, PluginError, PluginEnvError, PluginManifestError, OSError) as exc:
-        print(f"tendcf: ERROR: {exc}", file=sys.stderr)
-        return 2
+                return 2
 
-    schemas: Schemas | None = None
-    if tendcf is not None:
+        # Resolve optional site-private plugins.toml anchored to `site_root_fd` (and nested
+        # `model_dir_fd` when distinct, root-first precedence), and snapshot its relative
+        # keyring from that exact same directory descriptor so manifest, digest, and WoT
+        # verification can never diverge on directory replacement.
+        # L9: under --check-releasable, refuse --plugins-config outside the resolved site/workspace private directory.
+        plugins_cfg: SitePluginsConfig | None = None
+        plugins_site_root: Path | None = None
+        plugins_dir_fd: int | None = None
+        trust_snap_dir: tempfile.TemporaryDirectory[str] | None = None
+        pinned_trust_root: Path | None = None
         try:
-            schemas = Schemas(tendcf / "schema")
-        except SiteModelError as exc:
+            if args.plugins_config is not None:
+                cfg_p = Path(args.plugins_config).expanduser()
+                if args.check_releasable:
+                    if site_root_fd is None or site_root_resolved is None:
+                        print(
+                            "tendcf: REFUSED: --check-releasable forbids --plugins-config outside the resolved "
+                            "site-private directory",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    try:
+                        parent_st = os.stat(cfg_p.parent)
+                        root_st = os.fstat(site_root_fd)
+                    except OSError:
+                        parent_st = None
+                        root_st = None
+                    if (
+                        parent_st is None
+                        or root_st is None
+                        or (parent_st.st_dev, parent_st.st_ino) != (root_st.st_dev, root_st.st_ino)
+                    ):
+                        print(
+                            "tendcf: REFUSED: --check-releasable forbids --plugins-config outside the resolved "
+                            "site-private directory",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    raw_plugins = read_regular_file_from_dir_fd(
+                        site_root_fd,
+                        cfg_p.name,
+                        display_path=site_root_resolved / cfg_p.name,
+                        label="plugins.toml",
+                        max_bytes=MAX_TOML_BYTES,
+                    )
+                    plugins_cfg = parse_site_plugins_toml(
+                        raw_plugins, source_label=str(site_root_resolved / cfg_p.name)
+                    )
+                    plugins_site_root = site_root_resolved
+                    plugins_dir_fd = site_root_fd
+                else:
+                    plugins_cfg = load_site_plugins_config(cfg_p, allow_missing=False)
+                    plugins_site_root = (
+                        workspace.private_dir
+                        if workspace is not None
+                        else cfg_p.parent.resolve(strict=False)
+                    )
+                    if site_root_fd is not None and site_root_resolved is not None:
+                        try:
+                            cfg_parent_st = os.stat(cfg_p.parent)
+                            root_st = os.fstat(site_root_fd)
+                            if (cfg_parent_st.st_dev, cfg_parent_st.st_ino) == (
+                                root_st.st_dev,
+                                root_st.st_ino,
+                            ):
+                                plugins_dir_fd = site_root_fd
+                                plugins_site_root = site_root_resolved
+                        except OSError:
+                            pass
+            elif site_root_fd is not None and site_root_resolved is not None:
+                manifest_candidates: list[tuple[int, Path]] = [(site_root_fd, site_root_resolved)]
+                if model_dir_fd is not None and model_dir_fd != site_root_fd and site is not None:
+                    manifest_candidates.append((model_dir_fd, site))
+                for cand_fd, cand_path in manifest_candidates:
+                    try:
+                        os.lstat("plugins.toml", dir_fd=cand_fd)
+                    except FileNotFoundError:
+                        continue
+                    raw_plugins = read_regular_file_from_dir_fd(
+                        cand_fd,
+                        "plugins.toml",
+                        display_path=cand_path / "plugins.toml",
+                        label="plugins.toml",
+                        max_bytes=MAX_TOML_BYTES,
+                    )
+                    plugins_cfg = parse_site_plugins_toml(
+                        raw_plugins, source_label=str(cand_path / "plugins.toml")
+                    )
+                    plugins_site_root = cand_path
+                    plugins_dir_fd = cand_fd
+                    break
+            if plugins_cfg is not None and plugins_dir_fd is not None and plugins_site_root is not None:
+                trust_snap_dir = tempfile.TemporaryDirectory(prefix="tendcf-pinned-trust-")
+                os.chmod(trust_snap_dir.name, 0o700)
+                pinned_trust_root = Path(trust_snap_dir.name).resolve(strict=True)
+                _snapshot_pinned_keyring_root(
+                    plugins_dir_fd,
+                    plugins_cfg.trust.keyring_dir,
+                    display_root=plugins_site_root,
+                    snap_root=pinned_trust_root,
+                )
+        except (PluginManifestError, LockfileError, OSError) as exc:
+            if trust_snap_dir is not None:
+                trust_snap_dir.cleanup()
             print(f"tendcf: ERROR: {exc}", file=sys.stderr)
             return 2
-        problems = validate_site_model(model, schemas)
-        if problems:
-            for p in problems:
-                print(f"tendcf: FAIL: {p}", file=sys.stderr)
-            print(f"tendcf: {len(problems)} Site Model schema finding(s); not compiled", file=sys.stderr)
-            return 1
+
+        effective_trust_site_root = (
+            pinned_trust_root if pinned_trust_root is not None else plugins_site_root
+        )
+        try:
+            frontend_name = args.frontend or "yaml"
+            resolved_plugin_env: Path | None = None
+            try:
+                if args.plugin_env is not None:
+                    resolved_plugin_env = Path(args.plugin_env).expanduser()
+                elif plugins_cfg is not None and plugins_site_root is not None:
+                    env_state_dir = workspace.state_dir if workspace is not None else state_dir()
+                    env_slug = workspace.site_slug if workspace is not None else plugins_site_root.name
+                    resolved_plugin_env = default_plugin_env_dir(
+                        env_state_dir,
+                        env_slug,
+                        plugins_cfg.plugin_set_digest(site_root=effective_trust_site_root),
+                    )
+            except (PluginManifestError, OSError) as exc:
+                print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+                return 2
+
+            if frontend_name not in STATIC_PLUGIN_TABLE["frontend"] and plugins_cfg is None:
+                print(
+                    f"tendcf: REFUSED: frontend plugin {frontend_name!r} is not a built-in in-tree plugin "
+                    "and no site-private plugins.toml was provided (pass --plugins-config or use a workspace with plugins.toml)",
+                    file=sys.stderr,
+                )
+                return 1
+
+            try:
+                yaml_plugin = load_plugin("frontend", "yaml", tendcf_root=plugin_root)
+                trust_doc = yaml_plugin.load_document(Path(args.device_trust))
+                if plugins_cfg is not None or frontend_name != "yaml":
+                    frontend_obj = load_configured_plugin(
+                        "frontend",
+                        frontend_name,
+                        config=plugins_cfg,
+                        plugin_env=resolved_plugin_env,
+                        tendcf_root=plugin_root,
+                        site_root=plugins_site_root,
+                        site_root_fd=plugins_dir_fd,
+                        keyring_site_root=effective_trust_site_root,
+                        check_releasable=args.check_releasable,
+                    )
+                    pin_rec = plugins_cfg.get_plugin("frontend", frontend_name) if plugins_cfg is not None else None
+                    if pin_rec is not None and pin_rec.source == "out-of-tree" and resolved_plugin_env is not None:
+                        snap = get_active_plugin_snapshot(resolved_plugin_env.resolve(strict=True), "frontend", frontend_name)
+                        if snap is None:
+                            raise PluginError(
+                                f"internal error: verified runtime snapshot missing for frontend plugin {frontend_name!r}"
+                            )
+                        with plugin_env_import_context(
+                            snap.snapshot_dir,
+                            tendcf_root=plugin_root,
+                            allowed_snapshot_pkgs=snap.allowed_top_pkgs,
+                            snapshot=snap,
+                        ):
+                            if not hasattr(frontend_obj, "load_site_model") and callable(frontend_obj):
+                                frontend_obj = frontend_obj()
+                            model = _load_site_model_anchored(
+                                frontend_obj,
+                                frontend_name=frontend_name,
+                                paths=paths,
+                                explicit_attrs=explicit_attrs,
+                                model_dir_fd=model_dir_fd,
+                                allow_doc_shortcut=False,
+                            )
+                    else:
+                        if not hasattr(frontend_obj, "load_site_model") and callable(frontend_obj):
+                            frontend_obj = frontend_obj()
+                        model = _load_site_model_anchored(
+                            frontend_obj,
+                            frontend_name=frontend_name,
+                            paths=paths,
+                            explicit_attrs=explicit_attrs,
+                            model_dir_fd=model_dir_fd,
+                            allow_doc_shortcut=(frontend_obj is yaml_plugin and frontend_name == "yaml"),
+                        )
+                else:
+                    model = _load_site_model_anchored(
+                        yaml_plugin,
+                        frontend_name="yaml",
+                        paths=paths,
+                        explicit_attrs=explicit_attrs,
+                        model_dir_fd=model_dir_fd,
+                        allow_doc_shortcut=True,
+                    )
+            except (SiteModelError, PluginError, PluginEnvError, PluginManifestError, LockfileError, OSError) as exc:
+                print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+                return 2
+        finally:
+            if trust_snap_dir is not None:
+                trust_snap_dir.cleanup()
+
+        schemas: Schemas | None = None
+        if tendcf is not None:
+            try:
+                schemas = Schemas(tendcf / "schema")
+            except SiteModelError as exc:
+                print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+                return 2
+            problems = validate_site_model(model, schemas)
+            if problems:
+                for p in problems:
+                    print(f"tendcf: FAIL: {p}", file=sys.stderr)
+                print(f"tendcf: {len(problems)} Site Model schema finding(s); not compiled", file=sys.stderr)
+                return 1
+
+        # Load and validate site.lock pinned to the SAME `site_root_fd` acquired at
+        # workspace/--site selection (no pathname re-resolution between model and lock).
+        site_lock: SiteLock | None = None
+        try:
+            if args.site_lock is not None:
+                lock_p = Path(args.site_lock).expanduser()
+                if args.check_releasable:
+                    if site_root_fd is None or site_root_resolved is None:
+                        print(
+                            "tendcf: REFUSED: --check-releasable forbids --site-lock outside the resolved "
+                            "site-private directory",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    try:
+                        parent_st = os.stat(lock_p.parent)
+                        root_st = os.fstat(site_root_fd)
+                    except OSError:
+                        parent_st = None
+                        root_st = None
+                    if (
+                        parent_st is None
+                        or root_st is None
+                        or (parent_st.st_dev, parent_st.st_ino) != (root_st.st_dev, root_st.st_ino)
+                    ):
+                        print(
+                            "tendcf: REFUSED: --check-releasable forbids --site-lock outside the resolved "
+                            "site-private directory",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    site_lock = load_site_lock(
+                        lock_p,
+                        schemas=schemas,
+                        site_root=site_root_resolved,
+                        site_root_fd=site_root_fd,
+                    )
+                else:
+                    site_lock = load_site_lock(lock_p, schemas=schemas)
+            elif site_root_fd is not None and site_root_resolved is not None:
+                site_lock = find_and_load_site_lock(
+                    site_root_resolved, schemas=schemas, site_root_fd=site_root_fd
+                )
+        except (LockfileError, OSError) as exc:
+            print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        if model_dir_fd is not None and model_dir_fd != site_root_fd:
+            os.close(model_dir_fd)
+        if site_root_fd is not None:
+            os.close(site_root_fd)
 
     host = HostSpec(
         name=args.host,
@@ -436,6 +843,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
             schemas,
             overrides=overrides,
             tendcf_root=plugin_root,
+            site_lock=site_lock,
         )
     except CompileError as exc:
         for f in exc.findings:
@@ -443,8 +851,6 @@ def cmd_compile(args: argparse.Namespace) -> int:
         print(f"tendcf: {len(exc.findings)} finding(s); no goal file written", file=sys.stderr)
         return 1
     for d in result.diagnostics:
-        if d.startswith("TAINTED (not releasable):"):
-            continue
         print(f"tendcf: note: {d}", file=sys.stderr)
 
     out = result.canonical
@@ -801,7 +1207,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="override_input",
         action="append",
         metavar="NS=PATH",
-        help="repeatable dev-only local checkout binding; validates path, marks output TAINTED, blocks -o without --allow-tainted, and fails --check-releasable",
+        help="repeatable dev-only local checkout binding; substitutes foreign services.yml declared in site.lock, marks output TAINTED, blocks -o without --allow-tainted, and fails --check-releasable",
+    )
+    c.add_argument(
+        "--site-lock",
+        dest="site_lock",
+        help="explicit canonical site.lock path (default: <site-private>/site.lock if present; must reside in site-private under --check-releasable)",
     )
     c.add_argument(
         "--allow-tainted",

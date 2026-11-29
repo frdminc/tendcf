@@ -66,26 +66,35 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return dict(pairs)
 
 
-def load_document(path: Path) -> Document:
-    """Parse a `.yml`/`.yaml` or `.json` file, refusing duplicate keys."""
+def load_document_bytes(path: Path, raw_bytes: bytes) -> Document:
+    """Parse bounded bytes of a `.yml`/`.yaml` or `.json` file, refusing duplicate keys."""
     try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise SiteModelError(f"cannot read {path}: {exc}") from exc
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SiteModelError(f"{path} is not valid UTF-8: {exc}") from exc
     if path.suffix == ".json":
         try:
             data = json.loads(raw, object_pairs_hook=_reject_duplicate_keys)
-        except json.JSONDecodeError as exc:
-            raise SiteModelError(f"{path} is not JSON: {exc}") from exc
+        except (json.JSONDecodeError, RecursionError) as exc:
+            raise SiteModelError(f"{path} is not valid JSON: {exc}") from exc
         return Document(path, data)
     loader = _LineLoader(raw)
     try:
         data = loader.get_single_data()
-    except yaml.YAMLError as exc:
-        raise SiteModelError(f"{path} is not YAML: {exc}") from exc
+    except (yaml.YAMLError, RecursionError) as exc:
+        raise SiteModelError(f"{path} is not valid YAML: {exc}") from exc
     finally:
         loader.dispose()
     return Document(path, data, loader.lines)
+
+
+def load_document(path: Path) -> Document:
+    """Parse a `.yml`/`.yaml` or `.json` file, refusing duplicate keys."""
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        raise SiteModelError(f"cannot read {path}: {exc}") from exc
+    return load_document_bytes(path, raw_bytes)
 
 
 def load_site_model(services: Path, roles: Path, launchd_writers: Path) -> SiteModel:
@@ -104,5 +113,6 @@ __all__ = [
     "SiteModel",
     "SiteModelError",
     "load_document",
+    "load_document_bytes",
     "load_site_model",
 ]

@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/frdminc/tendcf/schema/site-lock.schema.json",
+  "title": "Site lockfile (site.lock)",
+  "description": "Canonical RFC 8785 JSON lockfile in site-private pinning tendcf, optional site-shared, and optional foreign site-shared inputs (docs/architecture/change-process.md §2). Foreign inputs carry `namespace`, applied at the lockfile rather than invented at compile time. Serialized as canonical JCS bytes (no trailing newline, NFC strings, no duplicate keys) so its SHA-256 binds deterministically into release metadata.",
+
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "description": "Exact lockfile schema version pin.",
+      "type": "integer",
+      "const": 1
+    },
+    "inputs": {
+      "description": "Pinned git inputs keyed by lowercase ASCII input slug. Must include `tendcf` (without a foreign `namespace`).",
+      "type": "object",
+      "minProperties": 1,
+      "required": ["tendcf"],
+      "propertyNames": { "$ref": "#/$defs/input_slug" },
+      "properties": {
+        "tendcf": {
+          "description": "Core tendcf input pin (schemas, compiler, projector, policy, overlay). Must not declare a foreign `namespace`.",
+          "allOf": [
+            { "$ref": "#/$defs/git_input" },
+            { "not": { "required": ["namespace"] } }
+          ]
+        }
+      },
+      "additionalProperties": { "$ref": "#/$defs/git_input" }
+    }
+  },
+  "required": ["schema_version", "inputs"],
+  "additionalProperties": false,
+
+  "$defs": {
+    "input_slug": {
+      "description": "Lowercase ASCII slug matching workspace/override namespace rules (no dots, path separators, uppercase, or newlines).",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+      "not": { "pattern": "\\n" },
+      "maxLength": 64
+    },
+    "git_hash": {
+      "description": "Lowercase hexadecimal git object hash (40-char SHA-1 or 64-char SHA-256).",
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+      "not": { "pattern": "\\n" }
+    },
+    "git_input": {
+      "description": "One pinned git source input. `rev` is the commit audit trail and `tree` is the verified tree object hash; builds never follow a moving `ref`.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "git"
+        },
+        "url": {
+          "description": "HTTPS git repository URL with valid hostname (optional port), no userinfo/query/fragment, and non-empty path.",
+          "type": "string",
+          "pattern": "^https://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::[1-9][0-9]{0,4})?/(?:[^\\s/?#\\u0000-\\u001f\\u007f\\ufffe\\uffff]+)(?:/[^\\s/?#\\u0000-\\u001f\\u007f\\ufffe\\uffff]+)*$",
+          "not": { "pattern": "\\n" },
+          "minLength": 10,
+          "maxLength": 2048
+        },
+        "ref": {
+          "description": "Git refname checked for provenance (`git check-ref-format` rules: no whitespace, control/noncharacters, git-forbidden chars `~^:?*[\\`, leading `-`/`.`/`/`, trailing `.`/`/`, `..`, `//`, `@{`, lone `@`, component starting with `.`, or component ending in `.lock`).",
+          "type": "string",
+          "pattern": "^[^-/.\\s~^:?*\\[\\\\\\u0000-\\u001f\\u007f\\ufffe\\uffff](?:[^\\s~^:?*\\[\\\\\\u0000-\\u001f\\u007f\\ufffe\\uffff]*[^/.\\s~^:?*\\[\\\\\\u0000-\\u001f\\u007f\\ufffe\\uffff])?$",
+          "not": { "pattern": "\\n" },
+          "allOf": [
+            { "not": { "const": "@" } },
+            { "not": { "pattern": "\\.\\." } },
+            { "not": { "pattern": "//" } },
+            { "not": { "pattern": "@\\{" } },
+            { "not": { "pattern": "/\\." } },
+            { "not": { "pattern": "\\.lock/" } }
+          ],
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "rev": {
+          "$ref": "#/$defs/git_hash"
+        },
+        "tree": {
+          "$ref": "#/$defs/git_hash"
+        },
+        "namespace": {
+          "description": "Foreign-input composition namespace (`<namespace>.<service>`, map §3). Forbidden on `tendcf` and never equal to `tendcf`.",
+          "allOf": [
+            { "$ref": "#/$defs/input_slug" },
+            { "not": { "const": "tendcf" } }
+          ]
+        }
+      },
+      "required": ["type", "url", "ref", "rev", "tree"],
+      "additionalProperties": false
+    }
+  }
+}

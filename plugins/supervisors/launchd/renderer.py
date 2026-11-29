@@ -99,7 +99,21 @@ def render_service_entry(
     """Render one Site Model service record into `(entry_id, entry_doc, errors)`."""
     errors: list[str] = []
     name = record.get("name", "<unnamed>")
-    launchd = record["launchd"]
+    launchd = record.get("launchd")
+    if not isinstance(launchd, dict) or not isinstance(launchd.get("label"), str) or not launchd["label"]:
+        errors.append(
+            f"{where}: service {name!r} selected for launchd host is missing a valid "
+            "`launchd.label` block. Resolution: add `launchd: {{ label: ... }}` or restrict `platform:`"
+        )
+        return None, None, errors
+    runs_as = record.get("runs_as")
+    command = record.get("command")
+    if not isinstance(runs_as, str) or not runs_as:
+        errors.append(f"{where}: service {name!r} is missing a valid string `runs_as`")
+        return None, None, errors
+    if not isinstance(command, list) or not command or not all(isinstance(c, str) for c in command):
+        errors.append(f"{where}: service {name!r} is missing a valid non-empty string-list `command`")
+        return None, None, errors
     launchd_domain = launchd.get("domain", LAUNCHD_DOMAIN_DEFAULT)
     if launchd_domain == "user":
         errors.append(
