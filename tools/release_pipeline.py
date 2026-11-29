@@ -1144,21 +1144,14 @@ MAX_PRIV_DEP_MAX_ENUM_FILES = 16384
 MAX_PRIV_DEP_JSON_BYTES = 1 * 1024 * 1024
 MAX_PRIV_DEP_JSON_NODES = 50000
 MAX_PRIV_DEP_GLOB_COMPARISONS = 100000
+MAX_PRIV_DEP_RESOLVE_STEPS = 200000
 _PRIV_QUOTED_STR_RE = re.compile(r'"((?:[^"\\\r\n]|\\.){1,512})"|\'((?:[^\'\\\r\n]|\\.){1,512})\'')
 _PRIV_YAML_VAL_RE = re.compile(r":\s+([^\r\n#]+)")
 _PRIV_NONSPACE_RE = re.compile(r"\S+")
-_WF_TOP_ON_RE = re.compile(r"^(?:on|'on'|\"on\")\s*:(.*)$")
-_WF_REF_KEY_RE = re.compile(r"^(\s*)(?:branches|branches-ignore|tags|tags-ignore)\s*:(.*)$")
-_WF_CRON_LINE_RE = re.compile(r"^\s*(?:-\s+)?cron\s*:\s*['\"]?[0-9*,\-/ ]+['\"]?\s*(?:#.*)?$")
-_WF_SEQ_ITEM_RE = re.compile(r"^\s*-\s+(.*)$")
-_WF_FLOW_REF_FIELD_RE = re.compile(
-    r"\b(?:branches|branches-ignore|tags|tags-ignore)\s*:\s*"
-    r"(?:\[[^\[\]{}]*\]|'[^'\r\n]*'|\"[^\"\r\n]*\"|[^,\[\]{}\r\n]+)"
+_WF_NONFILE_TRIGGER_KEYS: frozenset[str] = frozenset(
+    {"branches", "branches-ignore", "tags", "tags-ignore", "cron"}
 )
-_WF_FLOW_CRON_FIELD_RE = re.compile(r"\bcron\s*:\s*['\"]?[0-9*,\-/ ]+['\"]?")
-_WF_STEP_USES_CHECKOUT_RE = re.compile(r"^\s*(?:-\s+)?uses\s*:\s*['\"]?actions/checkout(?:@|\s|$)", re.IGNORECASE)
-_WF_WITH_KEY_RE = re.compile(r"^(\s*)with\s*:\s*(?:#.*)?$")
-_WF_PATH_KEY_RE = re.compile(r"^(\s*)path\s*:\s*([^\r\n#]+)")
+_WF_GITHUB_REPO_EXPR_RE = re.compile(r"^\$\{\{\s*github\.repository\s*\}\}$", re.IGNORECASE)
 _CHECKOUT_PREFIX_NAMES: frozenset[str] = frozenset(
     {
         "head",
@@ -1191,223 +1184,569 @@ def _strip_token_punctuation(raw_tok: str) -> str:
     return clean
 
 
-def _is_arithmetic_star(tokens: Sequence[str], idx: int) -> bool:
-    """Return True iff `tokens[idx]` is a bare `*` flanked by numeric operands (e.g. `384 * 1024`, `64) * 1024`, R16 H1)."""
-    if tokens[idx] != "*" or idx <= 0 or idx >= len(tokens) - 1:
-        return False
-    left = tokens[idx - 1].rstrip(")")
-    right = tokens[idx + 1].lstrip("(")
-    return bool(left and right and left[-1].isdigit() and right[0].isdigit())
-
-
-def _flow_brace_delta(line: str) -> int:
-    """Compute net `{` minus `}` outside quoted strings on a single YAML line."""
-    delta = 0
-    in_sq = False
-    in_dq = False
-    escaped = False
-    for ch in line:
-        if escaped:
-            escaped = False
-            continue
-        if in_dq:
-            if ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_dq = False
-            continue
-        if in_sq:
-            if ch == "'":
-                in_sq = False
-            continue
-        if ch == "#":
+def _stream_shlex_tokens(text: str) -> Any:
+    """Stream POSIX shell tokens in O(1) memory without materializing a token list (R17 M4)."""
+    lex = shlex.shlex(text, posix=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    while True:
+        tok = lex.get_token()
+        if tok is None:
             break
-        if ch == '"':
-            in_dq = True
-        elif ch == "'":
-            in_sq = True
-        elif ch == "{":
-            delta += 1
-        elif ch == "}":
-            delta -= 1
-    return delta
+        yield tok
 
 
-def _strip_workflow_nonfile_trigger_lines(text: str) -> str:
-    """Strip ONLY top-level `on:` Git ref (`branches*`/`tags*`) and `cron:` trigger fields from workflow YAML (R15 H1, R16 M2).
+class _WorkflowYamlUnsupported(Exception):
+    """Raised when a workflow YAML uses unsupported/invalid syntax or exceeds node budget (fail-closed)."""
 
-    Handles block mappings (both indented and YAML indentless sequences) AND flow mappings (`on: { ... }`,
-    `push: { ... }`) while leaving `paths:`/`paths-ignore:` and all `jobs:`/`steps:`/`run:` lines intact.
+
+def _parse_workflow_yaml_strict(text: str, *, max_nodes: int = MAX_PRIV_DEP_JSON_NODES) -> dict[str, Any]:
+    """Bounded, pure-stdlib structural YAML parser for GitHub Actions workflows (R17 H2, M1, M2).
+
+    Supports block mappings, indented & indentless block sequences, single/multiline flow `{...}` & `[...]`,
+    single/double quoted strings, and literal/folded block scalars (`|`, `>`). Raises `_WorkflowYamlUnsupported`
+    on anchors/aliases/tags/tabs/duplicate keys/syntax errors/node overflow so callers fail closed cleanly.
     """
-    out: list[str] = []
-    in_on_block = False
-    in_on_flow = False
-    on_flow_depth = 0
-    in_ref_list = False
-    ref_key_indent = 0
-    for line in text.splitlines():
-        stripped = line.lstrip(" ")
-        indent = len(line) - len(stripped)
-        if not stripped or stripped.startswith("#"):
-            out.append(line)
-            continue
-        if in_on_flow:
-            cleaned = _WF_FLOW_CRON_FIELD_RE.sub("", _WF_FLOW_REF_FIELD_RE.sub("", line))
-            on_flow_depth += _flow_brace_delta(line)
-            if on_flow_depth <= 0:
-                in_on_flow = False
-                on_flow_depth = 0
-            out.append(cleaned)
-            continue
-        if indent == 0:
-            in_ref_list = False
-            m_on = _WF_TOP_ON_RE.match(line)
-            if m_on is not None:
-                rest = m_on.group(1).strip()
-                if rest == "" or rest.startswith("#"):
-                    in_on_block = True
-                    out.append(line)
-                    continue
-                if "{" in rest:
-                    in_on_block = False
-                    cleaned = _WF_FLOW_CRON_FIELD_RE.sub("", _WF_FLOW_REF_FIELD_RE.sub("", line))
-                    on_flow_depth = _flow_brace_delta(rest)
-                    in_on_flow = on_flow_depth > 0
-                    out.append(cleaned)
-                    continue
-                in_on_block = False
+    n_len = len(text)
+    nodes = 0
+    max_depth = 64
+
+    def _tick(extra: int = 1) -> None:
+        nonlocal nodes
+        nodes += extra
+        if nodes > max_nodes:
+            raise _WorkflowYamlUnsupported("workflow YAML node budget exceeded")
+
+    # Precompute line start/end offsets once (O(len(text)) offsets, no copied slices until scalar extract).
+    line_bounds: list[tuple[int, int]] = []
+    pos = 0
+    while pos <= n_len:
+        nl = text.find("\n", pos)
+        if nl == -1:
+            end = n_len - 1 if (n_len > pos and text[n_len - 1] == "\r") else n_len
+            line_bounds.append((pos, end))
+            break
+        end = nl - 1 if (nl > pos and text[nl - 1] == "\r") else nl
+        line_bounds.append((pos, end))
+        pos = nl + 1
+
+    def _find_line_after(char_pos: int) -> int:
+        # Binary search for first line whose start offset >= char_pos (or containing char_pos if remainder is blank/comment).
+        lo, hi = 0, len(line_bounds)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if line_bounds[mid][1] < char_pos:
+                lo = mid + 1
             else:
-                in_on_block = False
-            out.append(line)
-            continue
-        if in_on_block:
-            if in_ref_list:
-                m_seq = _WF_SEQ_ITEM_RE.match(line)
-                if indent >= ref_key_indent and m_seq is not None:
-                    item_val = m_seq.group(1).strip()
-                    if (
-                        item_val not in ("|", "|-", "|+", ">", ">-", ">+")
-                        and ": " not in item_val
-                        and not item_val.endswith(":")
-                    ):
-                        out.append("")
+                hi = mid
+        if lo < len(line_bounds):
+            _, lend = line_bounds[lo]
+            rem = text[char_pos:lend].strip()
+            if not rem or rem.startswith("#"):
+                return lo + 1
+            raise _WorkflowYamlUnsupported(f"unexpected trailing content after flow value: {rem!r}")
+        return lo
+
+    def _parse_quoted_at(p: int) -> tuple[str, int]:
+        q = text[p]
+        if q == "'":
+            i = p + 1
+            buf: list[str] = []
+            while i < n_len:
+                ch = text[i]
+                if ch == "'":
+                    if i + 1 < n_len and text[i + 1] == "'":
+                        buf.append("'")
+                        i += 2
                         continue
-                in_ref_list = False
-            if _WF_CRON_LINE_RE.match(line):
-                out.append("")
-                continue
-            if "{" in line:
-                out.append(_WF_FLOW_CRON_FIELD_RE.sub("", _WF_FLOW_REF_FIELD_RE.sub("", line)))
-                continue
-            m_ref = _WF_REF_KEY_RE.match(line)
-            if m_ref is not None:
-                rest = m_ref.group(2).strip()
-                if rest == "" or rest.startswith("#"):
-                    in_ref_list = True
-                    ref_key_indent = len(m_ref.group(1))
-                    out.append(line)
-                    continue
-                if not rest.startswith(("|", ">")) and ": " not in rest:
-                    out.append("")
-                    continue
-        out.append(line)
-    return "\n".join(out)
-
-
-def _extract_workflow_checkout_paths(text: str) -> set[str]:
-    """Extract custom `actions/checkout` `with: path:` destinations declared in workflow YAML (R16 H2)."""
-    found: set[str] = set()
-    lines = text.splitlines()
-    step_indent: int | None = None
-    step_has_checkout = False
-    step_with_indent: int | None = None
-    step_paths: list[str] = []
-
-    def _flush_step() -> None:
-        if step_has_checkout:
-            for raw_p in step_paths:
-                cleaned = raw_p.strip().strip("\"'")
-                while cleaned.startswith("./"):
-                    cleaned = cleaned[2:]
-                norm = posixpath.normpath(cleaned.strip("/"))
-                if norm and norm not in (".", "..") and not norm.startswith("../"):
-                    found.add(norm)
-
-    for line in lines:
-        stripped = line.lstrip(" ")
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(line) - len(stripped)
-        is_seq = stripped.startswith("- ")
-        if step_indent is not None:
-            if indent < step_indent or (indent == step_indent and is_seq):
-                _flush_step()
-                step_indent = None
-                step_has_checkout = False
-                step_with_indent = None
-                step_paths = []
-        if is_seq and step_indent is None:
-            step_indent = indent
-            step_has_checkout = False
-            step_with_indent = None
-            step_paths = []
-        if step_indent is not None:
-            if _WF_STEP_USES_CHECKOUT_RE.match(line):
-                step_has_checkout = True
-            m_with = _WF_WITH_KEY_RE.match(line)
-            if m_with is not None and indent > step_indent:
-                step_with_indent = len(m_with.group(1))
-                continue
-            if step_with_indent is not None:
-                if indent <= step_with_indent:
-                    step_with_indent = None
-                else:
-                    m_path = _WF_PATH_KEY_RE.match(line)
-                    if m_path is not None:
-                        step_paths.append(m_path.group(2))
-    _flush_step()
-    return found
-
-
-def _checkout_stripped_candidates(cand_root: str, *, extra_prefixes: frozenset[str] | set[str] = frozenset()) -> list[str]:
-    """Return candidate paths obtained by peeling ONLY recognized/declared checkout/env prefixes (R15 M1, R16 H2).
-
-    Preserves unrelated relative directories such as `reports/*.yml` or `job-a-out/targets/*.goal.json`
-    so they never collapse onto root-level site files like `services.yml`.
-    """
-    out: list[str] = [cand_root]
-    if "/" not in cand_root:
-        return out
-
-    def _peel(cur: str) -> None:
-        # 1. Peel declared multi- or single-segment workflow `actions/checkout` `path:` prefixes (R16 H2).
-        for ep in extra_prefixes:
-            ep_slash = f"{ep}/"
-            if cur.startswith(ep_slash):
-                rem = cur[len(ep_slash) :]
-                if rem and rem not in out:
-                    out.append(rem)
-                    _peel(rem)
-        if "/" not in cur:
-            return
-        parts = cur.split("/")
-        i = 0
-        while i < len(parts) - 1:
-            comp = parts[i]
-            comp_low = comp.lower()
-            is_env_prefix = any(ch in comp for ch in "${}%")
-            is_github_ws = comp_low == "github" and i + 1 < len(parts) - 1 and parts[i + 1].lower() == "workspace"
-            if comp == "" or is_env_prefix or comp_low in _CHECKOUT_PREFIX_NAMES or is_github_ws:
+                    return "".join(buf), i + 1
+                buf.append(ch)
                 i += 1
-                suffix = "/".join(parts[i:])
-                if suffix and suffix not in out:
-                    out.append(suffix)
-                    _peel(suffix)
+            raise _WorkflowYamlUnsupported("unterminated single-quoted string")
+        # Double-quoted
+        i = p + 1
+        while i < n_len:
+            ch = text[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                raw_inner = text[p + 1 : i]
+                return _decode_quoted_literal(raw_inner, is_double=True), i + 1
+            i += 1
+        raise _WorkflowYamlUnsupported("unterminated double-quoted string")
+
+    def _skip_flow_ws(p: int) -> int:
+        while p < n_len:
+            ch = text[p]
+            if ch in " \t\r\n":
+                p += 1
+            elif ch == "#":
+                nl = text.find("\n", p)
+                p = n_len if nl == -1 else nl + 1
             else:
                 break
+        return p
 
-    _peel(cand_root)
-    return out
+    def _parse_flow_value(p: int, depth: int) -> tuple[Any, int]:
+        if depth > max_depth:
+            raise _WorkflowYamlUnsupported("flow nesting depth exceeded")
+        _tick()
+        p = _skip_flow_ws(p)
+        if p >= n_len:
+            raise _WorkflowYamlUnsupported("unexpected EOF in flow collection")
+        ch = text[p]
+        if ch in "&*!":
+            raise _WorkflowYamlUnsupported(f"unsupported YAML directive/alias {ch!r}")
+        if ch in ("'", '"'):
+            return _parse_quoted_at(p)
+        if ch == "[":
+            p += 1
+            items: list[Any] = []
+            while True:
+                p = _skip_flow_ws(p)
+                if p >= n_len:
+                    raise _WorkflowYamlUnsupported("unterminated flow sequence")
+                if text[p] == "]":
+                    return items, p + 1
+                val, p = _parse_flow_value(p, depth + 1)
+                items.append(val)
+                p = _skip_flow_ws(p)
+                if p < n_len and text[p] == ",":
+                    p += 1
+                    continue
+                if p < n_len and text[p] == "]":
+                    return items, p + 1
+                raise _WorkflowYamlUnsupported("expected ',' or ']' in flow sequence")
+        if ch == "{":
+            p += 1
+            mapping: dict[str, Any] = {}
+            while True:
+                p = _skip_flow_ws(p)
+                if p >= n_len:
+                    raise _WorkflowYamlUnsupported("unterminated flow mapping")
+                if text[p] == "}":
+                    return mapping, p + 1
+                if text[p] in ("'", '"'):
+                    key, p = _parse_quoted_at(p)
+                else:
+                    kstart = p
+                    while p < n_len and text[p] not in ":{}[],\r\n":
+                        p += 1
+                    key = text[kstart:p].strip()
+                if not key or key.startswith(("&", "*", "!")):
+                    raise _WorkflowYamlUnsupported(f"invalid flow mapping key {key!r}")
+                p = _skip_flow_ws(p)
+                if p >= n_len or text[p] != ":":
+                    raise _WorkflowYamlUnsupported(f"expected ':' after flow key {key!r}")
+                p += 1
+                p = _skip_flow_ws(p)
+                if p < n_len and text[p] in (",", "}"):
+                    val: Any = None
+                else:
+                    val, p = _parse_flow_value(p, depth + 1)
+                if key in mapping:
+                    raise _WorkflowYamlUnsupported(f"duplicate flow mapping key {key!r}")
+                mapping[key] = val
+                p = _skip_flow_ws(p)
+                if p < n_len and text[p] == ",":
+                    p += 1
+                    continue
+                if p < n_len and text[p] == "}":
+                    return mapping, p + 1
+                raise _WorkflowYamlUnsupported("expected ',' or '}' in flow mapping")
+        # Plain flow scalar
+        start = p
+        while p < n_len:
+            c = text[p]
+            if c in ",]}\r\n":
+                break
+            if c == "#" and p > start and text[p - 1] in " \t":
+                break
+            p += 1
+        return text[start:p].strip(), p
+
+    def _strip_unquoted_comment(s: str) -> str:
+        for idx_c, ch in enumerate(s):
+            if ch == "#" and (idx_c == 0 or s[idx_c - 1] in " \t"):
+                return s[:idx_c].rstrip()
+        return s.rstrip()
+
+    def _split_mapping_line(s: str) -> tuple[str, str] | None:
+        if not s:
+            return None
+        if s[0] in ("'", '"'):
+            q = s[0]
+            i = 1
+            while i < len(s):
+                if q == '"' and s[i] == "\\":
+                    i += 2
+                    continue
+                if q == "'" and s[i] == "'" and i + 1 < len(s) and s[i + 1] == "'":
+                    i += 2
+                    continue
+                if s[i] == q:
+                    after = s[i + 1 :].lstrip(" ")
+                    if after.startswith(":"):
+                        rest = after[1:]
+                        if rest == "" or rest[0] == " ":
+                            raw_k = s[1:i]
+                            key = raw_k.replace("''", "'") if q == "'" else _decode_quoted_literal(raw_k, is_double=True)
+                            return key, rest.lstrip(" ")
+                    return None
+                i += 1
+            return None
+        for idx_c, ch in enumerate(s):
+            if ch == "#":
+                return None
+            if ch == ":":
+                if idx_c + 1 == len(s) or s[idx_c + 1] == " ":
+                    key = s[:idx_c].strip()
+                    if key:
+                        return key, s[idx_c + 1 :].lstrip(" ")
+        return None
+
+    def _is_block_scalar_header(rest: str) -> bool:
+        core = _strip_unquoted_comment(rest).strip()
+        if not core or core[0] not in ("|", ">"):
+            return False
+        tail = core[1:]
+        return all(ch in "+-0123456789" for ch in tail) and len(tail) <= 2
+
+    def _parse_single_scalar(rest: str) -> str:
+        r = rest.strip()
+        if not r:
+            return ""
+        if r[0] in ("&", "*", "!"):
+            raise _WorkflowYamlUnsupported(f"unsupported YAML alias/anchor/tag in scalar: {r!r}")
+        if r[0] in ("'", '"'):
+            q = r[0]
+            i = 1
+            while i < len(r):
+                if q == '"' and r[i] == "\\":
+                    i += 2
+                    continue
+                if q == "'" and r[i] == "'" and i + 1 < len(r) and r[i + 1] == "'":
+                    i += 2
+                    continue
+                if r[i] == q:
+                    trailing = r[i + 1 :].strip()
+                    if trailing and not trailing.startswith("#"):
+                        raise _WorkflowYamlUnsupported(f"unexpected trailing content after quoted scalar: {trailing!r}")
+                    inner = r[1:i]
+                    return inner.replace("''", "'") if q == "'" else _decode_quoted_literal(inner, is_double=True)
+                i += 1
+            raise _WorkflowYamlUnsupported("unterminated quoted scalar")
+        return _strip_unquoted_comment(r)
+
+    def _line_info(lidx: int) -> tuple[int, str, int]:
+        s, e = line_bounds[lidx]
+        line = text[s:e]
+        ind = 0
+        while ind < len(line) and line[ind] == " ":
+            ind += 1
+        if ind < len(line) and line[ind] == "\t":
+            raise _WorkflowYamlUnsupported("tab indentation in workflow YAML")
+        return ind, line[ind:], s + ind
+
+    def _next_content_line(lidx: int) -> int:
+        while lidx < len(line_bounds):
+            _, content, _ = _line_info(lidx)
+            if not content or content.startswith("#") or content in ("---", "..."):
+                lidx += 1
+                continue
+            break
+        return lidx
+
+    def _parse_block_scalar(lidx: int, parent_indent: int) -> tuple[str, int]:
+        collected: list[str] = []
+        block_indent: int | None = None
+        while lidx < len(line_bounds):
+            s, e = line_bounds[lidx]
+            raw_line = text[s:e]
+            if not raw_line.strip():
+                collected.append("")
+                lidx += 1
+                continue
+            ind = 0
+            while ind < len(raw_line) and raw_line[ind] == " ":
+                ind += 1
+            if ind <= parent_indent:
+                break
+            if block_indent is None:
+                block_indent = ind
+            collected.append(raw_line[min(ind, block_indent) :])
+            lidx += 1
+        return "\n".join(collected), lidx
+
+    def _parse_value_from_rest(rest: str, rest_abs_pos: int, lidx: int, parent_indent: int, depth: int) -> tuple[Any, int]:
+        r_clean = rest.strip()
+        if not r_clean or r_clean.startswith("#"):
+            nxt = _next_content_line(lidx + 1)
+            if nxt >= len(line_bounds):
+                return None, nxt
+            n_ind, n_content, _ = _line_info(nxt)
+            if n_ind > parent_indent:
+                return _parse_block_node(nxt, n_ind, depth + 1)
+            if n_ind == parent_indent and (n_content == "-" or n_content.startswith("- ")):
+                return _parse_block_sequence(nxt, n_ind, depth + 1)
+            return None, nxt
+        if r_clean[0] in ("{", "["):
+            val, end_pos = _parse_flow_value(rest_abs_pos, depth + 1)
+            return val, _find_line_after(end_pos)
+        if _is_block_scalar_header(r_clean):
+            return _parse_block_scalar(lidx + 1, parent_indent)
+        return _parse_single_scalar(r_clean), lidx + 1
+
+    def _parse_block_sequence(lidx: int, seq_indent: int, depth: int) -> tuple[list[Any], int]:
+        if depth > max_depth:
+            raise _WorkflowYamlUnsupported("block sequence depth exceeded")
+        _tick()
+        out: list[Any] = []
+        while True:
+            lidx = _next_content_line(lidx)
+            if lidx >= len(line_bounds):
+                break
+            ind, content, abs_pos = _line_info(lidx)
+            if ind != seq_indent or not (content == "-" or content.startswith("- ")):
+                break
+            _tick()
+            after_dash = content[1:]
+            ws_len = len(after_dash) - len(after_dash.lstrip(" "))
+            item_rest = after_dash[ws_len:]
+            item_abs_pos = abs_pos + 1 + ws_len
+            item_col = seq_indent + 1 + ws_len
+            if not item_rest or item_rest.startswith("#"):
+                nxt = _next_content_line(lidx + 1)
+                if nxt >= len(line_bounds):
+                    out.append(None)
+                    lidx = nxt
+                    break
+                n_ind, _, _ = _line_info(nxt)
+                if n_ind > seq_indent:
+                    val, lidx = _parse_block_node(nxt, n_ind, depth + 1)
+                    out.append(val)
+                else:
+                    out.append(None)
+                    lidx = nxt
+                continue
+            if item_rest[0] in ("{", "["):
+                val, end_pos = _parse_flow_value(item_abs_pos, depth + 1)
+                out.append(val)
+                lidx = _find_line_after(end_pos)
+                continue
+            if _is_block_scalar_header(item_rest):
+                val, lidx = _parse_block_scalar(lidx + 1, seq_indent)
+                out.append(val)
+                continue
+            kv = _split_mapping_line(item_rest)
+            if kv is not None:
+                k0, r0 = kv
+                if k0.startswith(("&", "*", "!")) or k0 == "<<":
+                    raise _WorkflowYamlUnsupported(f"unsupported mapping key {k0!r}")
+                item_map: dict[str, Any] = {}
+                r0_pos = item_abs_pos + item_rest.find(r0) if r0 else item_abs_pos + len(item_rest)
+                v0, lidx = _parse_value_from_rest(r0, r0_pos, lidx, item_col, depth + 1)
+                item_map[k0] = v0
+                # Continue reading sibling keys of this sequence-item mapping at `item_col`
+                while True:
+                    lidx = _next_content_line(lidx)
+                    if lidx >= len(line_bounds):
+                        break
+                    k_ind, k_content, k_abs = _line_info(lidx)
+                    if k_ind != item_col or k_content == "-" or k_content.startswith("- "):
+                        break
+                    kv_n = _split_mapping_line(k_content)
+                    if kv_n is None:
+                        raise _WorkflowYamlUnsupported(f"expected mapping key at line {lidx + 1}")
+                    kn, rn = kv_n
+                    if kn in item_map or kn.startswith(("&", "*", "!")) or kn == "<<":
+                        raise _WorkflowYamlUnsupported(f"duplicate/unsupported key {kn!r}")
+                    _tick()
+                    rn_pos = k_abs + k_content.find(rn) if rn else k_abs + len(k_content)
+                    vn, lidx = _parse_value_from_rest(rn, rn_pos, lidx, item_col, depth + 1)
+                    item_map[kn] = vn
+                out.append(item_map)
+                continue
+            out.append(_parse_single_scalar(item_rest))
+            lidx += 1
+        return out, lidx
+
+    def _parse_block_mapping(lidx: int, map_indent: int, depth: int) -> tuple[dict[str, Any], int]:
+        if depth > max_depth:
+            raise _WorkflowYamlUnsupported("block mapping depth exceeded")
+        _tick()
+        out: dict[str, Any] = {}
+        while True:
+            lidx = _next_content_line(lidx)
+            if lidx >= len(line_bounds):
+                break
+            ind, content, abs_pos = _line_info(lidx)
+            if ind < map_indent:
+                break
+            if ind > map_indent:
+                raise _WorkflowYamlUnsupported(f"unexpected indentation at line {lidx + 1}")
+            if content == "-" or content.startswith("- "):
+                break
+            kv = _split_mapping_line(content)
+            if kv is None:
+                raise _WorkflowYamlUnsupported(f"expected mapping entry at line {lidx + 1}")
+            key, rest = kv
+            if key in out or key.startswith(("&", "*", "!")) or key == "<<":
+                raise _WorkflowYamlUnsupported(f"duplicate/unsupported mapping key {key!r}")
+            _tick()
+            rest_pos = abs_pos + content.find(rest) if rest else abs_pos + len(content)
+            val, lidx = _parse_value_from_rest(rest, rest_pos, lidx, map_indent, depth + 1)
+            out[key] = val
+        return out, lidx
+
+    def _parse_block_node(lidx: int, node_indent: int, depth: int) -> tuple[Any, int]:
+        ind, content, abs_pos = _line_info(lidx)
+        if content == "-" or content.startswith("- "):
+            return _parse_block_sequence(lidx, ind, depth)
+        if content[0] in ("{", "["):
+            val, end_pos = _parse_flow_value(abs_pos, depth + 1)
+            return val, _find_line_after(end_pos)
+        if _split_mapping_line(content) is not None:
+            return _parse_block_mapping(lidx, ind, depth)
+        return _parse_single_scalar(content), lidx + 1
+
+    start_lidx = _next_content_line(0)
+    if start_lidx >= len(line_bounds):
+        return {}
+    top_ind, _, _ = _line_info(start_lidx)
+    if top_ind != 0:
+        raise _WorkflowYamlUnsupported("top-level workflow mapping must start at column 0")
+    doc, end_lidx = _parse_block_node(start_lidx, 0, 0)
+    if _next_content_line(end_lidx) < len(line_bounds):
+        raise _WorkflowYamlUnsupported("unparsed trailing content in workflow YAML")
+    if not isinstance(doc, dict):
+        raise _WorkflowYamlUnsupported("workflow YAML top-level document must be a mapping")
+    return doc
+
+
+def _build_checkout_trie(prefixes: Sequence[str] | set[str] | frozenset[str]) -> dict[str, Any]:
+    """Build a component-indexed prefix trie for O(path-depth) checkout-prefix resolution (R17 M3)."""
+    trie: dict[str, Any] = {}
+    for p in prefixes:
+        norm = posixpath.normpath(p.strip().strip("/"))
+        if not norm or norm in (".", "..") or norm.startswith("../"):
+            continue
+        node = trie
+        for comp in norm.split("/"):
+            node = node.setdefault(comp, {})
+        node[None] = True
+    return trie
+
+
+_DEFAULT_CHECKOUT_TRIE: dict[str, Any] = _build_checkout_trie(_CHECKOUT_PREFIX_NAMES)
+
+
+def _checkout_stripped_candidates(
+    cand_root: str,
+    *,
+    trie: Mapping[str, Any],
+    foreign_prefixes: frozenset[str] | set[str] = frozenset(),
+    budget_left: int = MAX_PRIV_DEP_RESOLVE_STEPS,
+) -> tuple[list[str], int, bool]:
+    """Return `(candidates, steps_used, exhausted)` by peeling indexed checkout/env prefixes in O(depth) (R15 M1, R16 H2, R17 M1/M3)."""
+    out: list[str] = [cand_root]
+    if "/" not in cand_root:
+        return out, 0, False
+    parts = cand_root.split("/")
+    n_parts = len(parts)
+    steps = 0
+    pending: list[int] = [0]
+    seen_pos: set[int] = {0}
+
+    def _enqueue(nxt: int) -> None:
+        if nxt < n_parts and nxt not in seen_pos:
+            seen_pos.add(nxt)
+            pending.append(nxt)
+            suffix = "/".join(parts[nxt:])
+            if suffix:
+                out.append(suffix)
+
+    p_idx = 0
+    while p_idx < len(pending):
+        pos = pending[p_idx]
+        p_idx += 1
+        steps += 1
+        if steps > budget_left:
+            return out, steps, True
+        if pos >= n_parts - 1:
+            continue
+        comp = parts[pos]
+        comp_low = comp.lower()
+        # 1. Leading slash, dynamic env prefix (`${WORKSPACE}`, `$SITE_ROOT`), or `github/workspace`
+        if comp == "" or any(ch in comp for ch in "${}%"):
+            _enqueue(pos + 1)
+        elif comp_low == "github" and pos + 1 < n_parts - 1 and parts[pos + 1].lower() == "workspace":
+            _enqueue(pos + 2)
+        # 2. Component-indexed trie walk for declared + built-in checkout prefixes (zero scan over destination list!)
+        node: Mapping[str, Any] | None = trie
+        j = pos
+        while node is not None and j < n_parts - 1:
+            steps += 1
+            if steps > budget_left:
+                return out, steps, True
+            c_part = parts[j]
+            nxt_node = node.get(c_part)
+            if nxt_node is None and j == pos:
+                c_low = c_part.lower()
+                if c_low not in foreign_prefixes:
+                    nxt_node = node.get(c_low)
+            if nxt_node is None:
+                break
+            if None in nxt_node:
+                _enqueue(j + 1)
+            node = nxt_node
+            j += 1
+    return out, steps, False
+
+
+def _extract_job_checkout_scope(job_obj: Any) -> tuple[set[str], set[str]]:
+    """Return `(candidate_paths, foreign_paths)` for all `actions/checkout` steps in one workflow job (R17 H2, M1)."""
+    cand_paths: set[str] = set()
+    foreign_paths: set[str] = set()
+    if not isinstance(job_obj, dict):
+        return cand_paths, foreign_paths
+    steps = job_obj.get("steps")
+    if not isinstance(steps, list):
+        return cand_paths, foreign_paths
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        uses = step.get("uses")
+        if not isinstance(uses, str):
+            continue
+        uses_low = uses.strip().lower()
+        if not (uses_low == "actions/checkout" or uses_low.startswith("actions/checkout@")):
+            continue
+        with_map = step.get("with")
+        if not isinstance(with_map, dict):
+            continue
+        raw_path = with_map.get("path")
+        if not isinstance(raw_path, str):
+            continue
+        cleaned_p = raw_path.strip()
+        while cleaned_p.startswith("./"):
+            cleaned_p = cleaned_p[2:]
+        norm_p = posixpath.normpath(cleaned_p.strip("/"))
+        if not norm_p or norm_p in (".", "..") or norm_p.startswith("../"):
+            continue
+        raw_repo = with_map.get("repository")
+        is_foreign_repo = False
+        if isinstance(raw_repo, str):
+            repo_s = raw_repo.strip()
+            if repo_s and not _WF_GITHUB_REPO_EXPR_RE.match(repo_s) and "${{" not in repo_s:
+                is_foreign_repo = True
+        if is_foreign_repo:
+            foreign_paths.add(norm_p)
+            foreign_paths.add(norm_p.lower())
+        else:
+            cand_paths.add(norm_p)
+    return cand_paths, foreign_paths
 
 
 def _decode_quoted_literal(raw_inner: str, *, is_double: bool) -> str:
@@ -1580,7 +1919,8 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                 queued.add(cand)
                 queue.append(cand)
 
-        extra_checkout_prefixes: set[str] = set()
+        resolve_steps = 0
+        file_checkout_prefixes: dict[str, set[str]] = {}
 
         def _record_dir(dname: str) -> None:
             prefix_slash = dname.strip("/") + "/"
@@ -1591,16 +1931,48 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                         queued.add(fpath)
                         queue.append(fpath)
 
+        def _peel_checkout_budgeted(
+            cand_root: str,
+            *,
+            trie: Mapping[str, Any],
+            foreign_prefixes: frozenset[str] | set[str],
+        ) -> tuple[list[str], bool]:
+            nonlocal resolve_steps
+            budget_left = MAX_PRIV_DEP_RESOLVE_STEPS - resolve_steps
+            if budget_left <= 0:
+                resolve_steps = MAX_PRIV_DEP_RESOLVE_STEPS + 1
+                return [], True
+            cands, used, exhausted = _checkout_stripped_candidates(
+                cand_root,
+                trie=trie,
+                foreign_prefixes=foreign_prefixes,
+                budget_left=budget_left,
+            )
+            resolve_steps += used
+            if exhausted or resolve_steps > MAX_PRIV_DEP_RESOLVE_STEPS:
+                return [], True
+            return cands, False
+
         def _record_resolved_exact_ref(
-            raw_cand: str, *, rel_dir: str, source_rel: str, is_canon_wf: bool
-        ) -> None:
-            """Resolve a regex-matched path through `_checkout_stripped_candidates` so unrelated dirs like `reports/services.yml` never collapse onto root files (R16 M1)."""
+            raw_cand: str,
+            *,
+            rel_dir: str,
+            source_rel: str,
+            is_canon_wf: bool,
+            trie: Mapping[str, Any],
+            foreign_prefixes: frozenset[str] | set[str],
+        ) -> bool:
+            """Resolve a regex-matched path through indexed checkout-prefix stripping; returns True iff resolve budget exhausted (R16 M1, R17 M3)."""
             trimmed = raw_cand.strip()
             while trimmed.startswith("./"):
                 trimmed = trimmed[2:]
             cand_root = posixpath.normpath(trimmed)
             cand_rel = posixpath.normpath(posixpath.join(rel_dir, trimmed)) if rel_dir else None
-            cands = _checkout_stripped_candidates(cand_root, extra_prefixes=extra_checkout_prefixes)
+            cands, exhausted = _peel_checkout_budgeted(
+                cand_root, trie=trie, foreign_prefixes=foreign_prefixes
+            )
+            if exhausted:
+                return True
             if cand_rel is not None and not cand_rel.startswith("..") and cand_rel not in cands:
                 cands.append(cand_rel)
             for cand_opt in cands:
@@ -1608,19 +1980,31 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                     cand_opt in exempt_exact_set or _is_ordinary_nonexec_site_data(cand_opt, False)
                 ):
                     _record_exact(cand_opt, is_authenticated_canon_release_wf=is_canon_wf)
+            return False
 
-        def _record_resolved_dir_ref(raw_dir: str, *, rel_dir: str) -> None:
+        def _record_resolved_dir_ref(
+            raw_dir: str,
+            *,
+            rel_dir: str,
+            trie: Mapping[str, Any],
+            foreign_prefixes: frozenset[str] | set[str],
+        ) -> bool:
             trimmed = raw_dir.strip().rstrip("/")
             while trimmed.startswith("./"):
                 trimmed = trimmed[2:]
             cand_root = posixpath.normpath(trimmed)
             cand_rel = posixpath.normpath(posixpath.join(rel_dir, trimmed)) if rel_dir else None
-            cands = _checkout_stripped_candidates(cand_root, extra_prefixes=extra_checkout_prefixes)
+            cands, exhausted = _peel_checkout_budgeted(
+                cand_root, trie=trie, foreign_prefixes=foreign_prefixes
+            )
+            if exhausted:
+                return True
             if cand_rel is not None and not cand_rel.startswith("..") and cand_rel not in cands:
                 cands.append(cand_rel)
             for cand_opt in cands:
                 if cand_opt in ("device-trust", "policy", "plugins/keyring"):
                     _record_dir(cand_opt)
+            return False
 
         def _match_candidate_str(
             cand_raw: str,
@@ -1628,9 +2012,12 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
             rel_dir: str,
             source_rel: str,
             is_canon_wf: bool,
+            trie: Mapping[str, Any],
+            foreign_prefixes: frozenset[str] | set[str],
             from_structured: bool = False,
+            job_cand_paths: frozenset[str] | set[str] = frozenset(),
         ) -> bool:
-            """Match `cand_raw` against exempt site files/dirs; returns True iff deterministic glob budget exhausted (R14 M2, R15/R16 H1/H2/M1)."""
+            """Match `cand_raw` against exempt site files/dirs; returns True iff any deterministic budget exhausted (R14-R17)."""
             nonlocal glob_comparisons
             s = cand_raw.strip()
             if not s or len(s) > 1024 or "\x00" in s or "\n" in s or "\r" in s:
@@ -1640,12 +2027,17 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                 trimmed = trimmed[2:]
             cand_root = posixpath.normpath(trimmed)
             cand_rel = posixpath.normpath(posixpath.join(rel_dir, s)) if rel_dir else None
-            stripped_candidates = _checkout_stripped_candidates(cand_root, extra_prefixes=extra_checkout_prefixes)
+            stripped_candidates, exhausted = _peel_checkout_budgeted(
+                cand_root, trie=trie, foreign_prefixes=foreign_prefixes
+            )
+            if exhausted:
+                return True
 
-            # H1 + R15/R16 H1/H2/M1 + R14 M2: Check dynamic/glob expressions (`$*?{%[]`) BEFORE any exact-match shortcut;
-            # peel recognized AND workflow-declared `actions/checkout` prefixes (retaining unrelated dirs like `reports/*.yml`),
-            # preserve standalone shell wildcards (`*`, `**`) and prefix globs (`services*`), reuse ordered inventories,
-            # deduplicate patterns, and enforce deterministic `MAX_PRIV_DEP_GLOB_COMPARISONS`!
+            if job_cand_paths:
+                for cand_opt in stripped_candidates:
+                    if cand_opt in all_files and cand_opt not in exempt_exact_set and cand_opt != source_rel:
+                        file_checkout_prefixes.setdefault(cand_opt, set()).update(job_cand_paths)
+
             if any(ch in cand_root for ch in "$*?{%[]"):
                 matched_dyn_dir = False
                 for data_dir in ("device-trust", "policy", "plugins/keyring"):
@@ -1713,8 +2105,141 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                             _record_exact(cand_opt, is_authenticated_canon_release_wf=is_canon_wf)
             return False
 
-        # Scan `.github/workflows/` first so declared `actions/checkout` `path:` prefixes are available
-        # to all helper scripts and actions scanned afterwards (R16 H2).
+        def _scan_text_chunk(
+            chunk: str,
+            *,
+            rel_dir: str,
+            source_rel: str,
+            is_canon_wf: bool,
+            trie: Mapping[str, Any],
+            foreign_prefixes: frozenset[str] | set[str],
+            is_py: bool,
+            is_yaml: bool,
+            job_cand_paths: frozenset[str] | set[str] = frozenset(),
+        ) -> bool:
+            """Streaming O(1)-memory dependency scan of one text chunk; returns True iff a deterministic budget exhausted (R17 H1/M3/M4)."""
+            for m in _PRIV_EXACT_REF_RE.finditer(chunk):
+                if _record_resolved_exact_ref(
+                    m.group(1),
+                    rel_dir=rel_dir,
+                    source_rel=source_rel,
+                    is_canon_wf=is_canon_wf,
+                    trie=trie,
+                    foreign_prefixes=foreign_prefixes,
+                ):
+                    return True
+            for m in _PRIV_DIR_REF_RE.finditer(chunk):
+                if _record_resolved_dir_ref(
+                    m.group(1),
+                    rel_dir=rel_dir,
+                    trie=trie,
+                    foreign_prefixes=foreign_prefixes,
+                ):
+                    return True
+            for m in _PRIV_QUOTED_STR_RE.finditer(chunk):
+                decoded = (
+                    _decode_quoted_literal(m.group(1), is_double=True)
+                    if m.group(1) is not None
+                    else _decode_quoted_literal(m.group(2), is_double=False)
+                )
+                if _match_candidate_str(
+                    decoded,
+                    rel_dir=rel_dir,
+                    source_rel=source_rel,
+                    is_canon_wf=is_canon_wf,
+                    trie=trie,
+                    foreign_prefixes=foreign_prefixes,
+                    from_structured=True,
+                    job_cand_paths=job_cand_paths,
+                ):
+                    return True
+            if is_yaml:
+                for m in _PRIV_YAML_VAL_RE.finditer(chunk):
+                    if _match_candidate_str(
+                        m.group(1),
+                        rel_dir=rel_dir,
+                        source_rel=source_rel,
+                        is_canon_wf=is_canon_wf,
+                        trie=trie,
+                        foreign_prefixes=foreign_prefixes,
+                        job_cand_paths=job_cand_paths,
+                    ):
+                        return True
+            for m in _PRIV_NONSPACE_RE.finditer(chunk):
+                clean = _strip_token_punctuation(m.group(0))
+                if not clean:
+                    continue
+                if is_py and clean in ("*", "**"):
+                    continue
+                if "." in clean or "/" in clean or any(ch in clean for ch in "*?["):
+                    if _match_candidate_str(
+                        clean,
+                        rel_dir=rel_dir,
+                        source_rel=source_rel,
+                        is_canon_wf=is_canon_wf,
+                        trie=trie,
+                        foreign_prefixes=foreign_prefixes,
+                        job_cand_paths=job_cand_paths,
+                    ):
+                        return True
+            return False
+
+        def _scan_workflow_node(
+            root_obj: Any,
+            *,
+            rel_dir: str,
+            source_rel: str,
+            trie: Mapping[str, Any],
+            foreign_prefixes: frozenset[str] | set[str],
+            skip_trigger_keys: bool = False,
+            job_cand_paths: frozenset[str] | set[str] = frozenset(),
+        ) -> bool:
+            stack: list[Any] = [root_obj]
+            wf_nodes = 0
+            while stack:
+                wf_nodes += 1
+                if wf_nodes > MAX_PRIV_DEP_JSON_NODES:
+                    return True
+                cur = stack.pop()
+                if isinstance(cur, str):
+                    if _match_candidate_str(
+                        cur,
+                        rel_dir=rel_dir,
+                        source_rel=source_rel,
+                        is_canon_wf=False,
+                        trie=trie,
+                        foreign_prefixes=foreign_prefixes,
+                        from_structured=True,
+                        job_cand_paths=job_cand_paths,
+                    ):
+                        return True
+                    if _scan_text_chunk(
+                        cur,
+                        rel_dir=rel_dir,
+                        source_rel=source_rel,
+                        is_canon_wf=False,
+                        trie=trie,
+                        foreign_prefixes=foreign_prefixes,
+                        is_py=False,
+                        is_yaml=False,
+                        job_cand_paths=job_cand_paths,
+                    ):
+                        return True
+                elif isinstance(cur, dict):
+                    if wf_nodes + len(stack) + len(cur) * 2 > MAX_PRIV_DEP_JSON_NODES:
+                        return True
+                    for k, v in cur.items():
+                        if skip_trigger_keys and isinstance(k, str) and k.lower() in _WF_NONFILE_TRIGGER_KEYS:
+                            continue
+                        stack.append(v)
+                elif isinstance(cur, list):
+                    if wf_nodes + len(stack) + len(cur) > MAX_PRIV_DEP_JSON_NODES:
+                        return True
+                    stack.extend(cur)
+            return False
+
+        # Scan `.github/workflows/` first so job-scoped `actions/checkout` `path:` prefixes are attached
+        # to any local helper scripts referenced by those jobs (R16 H2, R17 M1).
         queue.sort(key=lambda r: (0 if r.startswith(".github/workflows/") else 1, r))
 
         scanned_bytes = 0
@@ -1754,24 +2279,75 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                 and canon_release_wf_sha is not None
                 and hmac.compare_digest(hashlib.sha256(raw_bytes).hexdigest(), canon_release_wf_sha)
             )
+            # Canonical in-tree `deploy/ci/site-private-release.yml` is cryptographically authenticated by exact
+            # SHA-256 and has audited inputs (`site-trust-root.json`, `tuf-root.json`, `recipe-entrypoints.json`,
+            # all non-exempt; `site.lock`/`plugins.toml` handled by dedicated Gate 1/5 verifiers).
+            if is_canon_wf:
+                continue
+
             text = strict_json_text if is_json_file else raw_bytes.decode("utf-8", errors="ignore")
             is_workflow_yaml = rel.startswith(".github/workflows/") and rel.lower().endswith((".yml", ".yaml"))
+
             if is_workflow_yaml:
-                extra_checkout_prefixes.update(_extract_workflow_checkout_paths(text))
-            scan_text = _strip_workflow_nonfile_trigger_lines(text) if is_workflow_yaml else text
+                # R17 H2/M1/M2: Parse custom workflow YAML structurally (handles block, indentless sequence,
+                # single/multiline flow `on: { ... }`, and block/flow `actions/checkout` `with: { path, repository }`)
+                # per job; fail closed to `_bind_all_conservatively()` on any unsupported/malformed workflow YAML!
+                try:
+                    wf_doc = _parse_workflow_yaml_strict(text, max_nodes=MAX_PRIV_DEP_JSON_NODES)
+                except _WorkflowYamlUnsupported:
+                    return _bind_all_conservatively()
+                for top_k, top_v in wf_doc.items():
+                    if top_k == "on":
+                        if _scan_workflow_node(
+                            top_v,
+                            rel_dir=rel_dir,
+                            source_rel=rel,
+                            trie=_DEFAULT_CHECKOUT_TRIE,
+                            foreign_prefixes=frozenset(),
+                            skip_trigger_keys=True,
+                        ):
+                            return _bind_all_conservatively()
+                    elif top_k == "jobs" and isinstance(top_v, dict):
+                        for _job_id, job_obj in top_v.items():
+                            job_cand_paths, job_foreign_paths = _extract_job_checkout_scope(job_obj)
+                            if job_cand_paths or job_foreign_paths:
+                                job_trie: Mapping[str, Any] = _build_checkout_trie(
+                                    (_CHECKOUT_PREFIX_NAMES - job_foreign_paths) | job_cand_paths
+                                )
+                            else:
+                                job_trie = _DEFAULT_CHECKOUT_TRIE
+                            if _scan_workflow_node(
+                                job_obj,
+                                rel_dir=rel_dir,
+                                source_rel=rel,
+                                trie=job_trie,
+                                foreign_prefixes=job_foreign_paths,
+                                skip_trigger_keys=False,
+                                job_cand_paths=job_cand_paths,
+                            ):
+                                return _bind_all_conservatively()
+                    else:
+                        if _scan_workflow_node(
+                            top_v,
+                            rel_dir=rel_dir,
+                            source_rel=rel,
+                            trie=_DEFAULT_CHECKOUT_TRIE,
+                            foreign_prefixes=frozenset(),
+                            skip_trigger_keys=False,
+                        ):
+                            return _bind_all_conservatively()
+                continue
 
-            # 1. Regex pass for root/data-dir refs resolved through checkout-prefix stripping (R16 M1).
-            for m in _PRIV_EXACT_REF_RE.finditer(scan_text):
-                _record_resolved_exact_ref(
-                    m.group(1), rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf
-                )
-            for m in _PRIV_DIR_REF_RE.finditer(scan_text):
-                _record_resolved_dir_ref(m.group(1), rel_dir=rel_dir)
+            inherited_prefixes = file_checkout_prefixes.get(rel)
+            file_trie: Mapping[str, Any] = (
+                _build_checkout_trie(_CHECKOUT_PREFIX_NAMES | inherited_prefixes)
+                if inherited_prefixes
+                else _DEFAULT_CHECKOUT_TRIE
+            )
 
-            # 2. Format-aware JSON string extraction (decodes \uXXXX Unicode escapes & spaces, H2, M2, M3!).
-            # Valid JSON files were already strictly parsed above, so avoid scanning raw JSON array punctuation,
-            # while still extracting command arguments (including standalone `*`) from whitespace-bearing JSON strings (R15 H2, R16 H1)!
             if is_json_file:
+                # 2. Format-aware JSON string extraction (decodes \uXXXX Unicode escapes & spaces, H2, M2, M3)
+                # with streaming O(1)-memory command-token extraction (R15 H2, R16 H1, R17 M4)!
                 stack: list[Any] = [parsed_json]
                 nodes = 0
                 while stack:
@@ -1781,15 +2357,33 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                     obj = stack.pop()
                     if isinstance(obj, str):
                         if _match_candidate_str(
-                            obj, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf, from_structured=True
+                            obj,
+                            rel_dir=rel_dir,
+                            source_rel=rel,
+                            is_canon_wf=False,
+                            trie=file_trie,
+                            foreign_prefixes=frozenset(),
+                            from_structured=True,
                         ):
                             return _bind_all_conservatively()
                         for m in _PRIV_EXACT_REF_RE.finditer(obj):
-                            _record_resolved_exact_ref(
-                                m.group(1), rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf
-                            )
+                            if _record_resolved_exact_ref(
+                                m.group(1),
+                                rel_dir=rel_dir,
+                                source_rel=rel,
+                                is_canon_wf=False,
+                                trie=file_trie,
+                                foreign_prefixes=frozenset(),
+                            ):
+                                return _bind_all_conservatively()
                         for m in _PRIV_DIR_REF_RE.finditer(obj):
-                            _record_resolved_dir_ref(m.group(1), rel_dir=rel_dir)
+                            if _record_resolved_dir_ref(
+                                m.group(1),
+                                rel_dir=rel_dir,
+                                trie=file_trie,
+                                foreign_prefixes=frozenset(),
+                            ):
+                                return _bind_all_conservatively()
                         if any(ch.isspace() for ch in obj):
                             for m in _PRIV_QUOTED_STR_RE.finditer(obj):
                                 decoded_sub = (
@@ -1801,35 +2395,40 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                                     decoded_sub,
                                     rel_dir=rel_dir,
                                     source_rel=rel,
-                                    is_canon_wf=is_canon_wf,
+                                    is_canon_wf=False,
+                                    trie=file_trie,
+                                    foreign_prefixes=frozenset(),
                                     from_structured=True,
                                 ):
                                     return _bind_all_conservatively()
                             try:
-                                sh_tokens = shlex.split(obj)
-                            except ValueError:
-                                sh_tokens = []
-                            for t_idx, tok in enumerate(sh_tokens):
-                                if (
-                                    tok
-                                    and tok != obj
-                                    and not _is_arithmetic_star(sh_tokens, t_idx)
-                                    and ("." in tok or "/" in tok or any(ch in tok for ch in "$*?{%[]"))
-                                ):
-                                    if _match_candidate_str(
-                                        tok, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf
+                                for tok in _stream_shlex_tokens(obj):
+                                    if tok and tok != obj and (
+                                        "." in tok or "/" in tok or any(ch in tok for ch in "$*?{%[]")
                                     ):
-                                        return _bind_all_conservatively()
-                            raw_tokens = [_strip_token_punctuation(t) for t in _PRIV_NONSPACE_RE.findall(obj)]
-                            for t_idx, clean in enumerate(raw_tokens):
-                                if (
-                                    clean
-                                    and clean != obj
-                                    and not _is_arithmetic_star(raw_tokens, t_idx)
-                                    and ("." in clean or "/" in clean or any(ch in clean for ch in "$*?{%[]"))
+                                        if _match_candidate_str(
+                                            tok,
+                                            rel_dir=rel_dir,
+                                            source_rel=rel,
+                                            is_canon_wf=False,
+                                            trie=file_trie,
+                                            foreign_prefixes=frozenset(),
+                                        ):
+                                            return _bind_all_conservatively()
+                            except ValueError:
+                                pass
+                            for m in _PRIV_NONSPACE_RE.finditer(obj):
+                                clean = _strip_token_punctuation(m.group(0))
+                                if clean and clean != obj and (
+                                    "." in clean or "/" in clean or any(ch in clean for ch in "$*?{%[]")
                                 ):
                                     if _match_candidate_str(
-                                        clean, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf
+                                        clean,
+                                        rel_dir=rel_dir,
+                                        source_rel=rel,
+                                        is_canon_wf=False,
+                                        trie=file_trie,
+                                        foreign_prefixes=frozenset(),
                                     ):
                                         return _bind_all_conservatively()
                     elif isinstance(obj, dict):
@@ -1844,33 +2443,17 @@ def _extract_privileged_referenced_site_paths(site_root: Path) -> tuple[set[str]
                             return _bind_all_conservatively()
                         stack.extend(obj)
             else:
-                # 3. Quoted string literals (decodes \uXXXX / escapes & preserves spaces in Python/YAML/TOML/shell, O(len(scan_text))).
-                for m in _PRIV_QUOTED_STR_RE.finditer(scan_text):
-                    if m.group(1) is not None:
-                        decoded = _decode_quoted_literal(m.group(1), is_double=True)
-                    else:
-                        decoded = _decode_quoted_literal(m.group(2), is_double=False)
-                    if _match_candidate_str(
-                        decoded, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf, from_structured=True
-                    ):
-                        return _bind_all_conservatively()
-
-                # 4. Unquoted YAML `key: value` strings (preserves spaces) & streaming whitespace tokens (O(1) memory, M3, R16 H1).
-                if rel.lower().endswith((".yml", ".yaml")):
-                    for m in _PRIV_YAML_VAL_RE.finditer(scan_text):
-                        if _match_candidate_str(m.group(1), rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf):
-                            return _bind_all_conservatively()
-                for line in scan_text.splitlines():
-                    line_raw = _PRIV_NONSPACE_RE.findall(line)
-                    if not line_raw:
-                        continue
-                    line_clean = [_strip_token_punctuation(t) for t in line_raw]
-                    for t_idx, clean in enumerate(line_clean):
-                        if not clean or _is_arithmetic_star(line_clean, t_idx):
-                            continue
-                        if "." in clean or "/" in clean or any(ch in clean for ch in "*?["):
-                            if _match_candidate_str(clean, rel_dir=rel_dir, source_rel=rel, is_canon_wf=is_canon_wf):
-                                return _bind_all_conservatively()
+                if _scan_text_chunk(
+                    text,
+                    rel_dir=rel_dir,
+                    source_rel=rel,
+                    is_canon_wf=False,
+                    trie=file_trie,
+                    foreign_prefixes=frozenset(),
+                    is_py=rel.lower().endswith(".py"),
+                    is_yaml=rel.lower().endswith((".yml", ".yaml")),
+                ):
+                    return _bind_all_conservatively()
     finally:
         os.close(root_fd)
     return exact_refs, dir_refs, False
