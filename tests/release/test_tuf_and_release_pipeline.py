@@ -5200,6 +5200,12 @@ class ReleasePipelineTests(unittest.TestCase):
                         f'import pty\npty.spawn(["env", "{opt}", "sh", "-c", "cat *"])\n',
                         encoding="utf-8",
                     )
+                exact_s, _dirs_s, inc_s = _RP._extract_privileged_referenced_site_paths(sa)
+                self.assertFalse(
+                    inc_s,
+                    f"R26 H1 / R27 M1 ({opt}): must recognize shell directly rather than falling back to include_all",
+                )
+                self.assertIn("host-1-trust.json", exact_s)
                 self.assertIsNotNone(
                     _RP.classify_site_diff_plugin_free(sa, sb),
                     f"R26 H1 ({opt}): must not skip shell executable after GNU env signal option",
