@@ -47,6 +47,7 @@ from typing import Any
 
 from . import __version__
 from .compile import SUPERVISORS, CompileError, HostSpec, compile_host
+from .lockfile import LockfileError, SiteLock, find_site_lock, load_site_lock
 from .plugin_cli import register_plugin_subparser
 from .plugin_env import PluginEnvError, default_plugin_env_dir
 from .plugin_manifest import PluginManifestError, SitePluginsConfig, load_site_plugins_config
@@ -171,6 +172,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
         ("--frontend", args.frontend),
         ("--plugins-config", args.plugins_config),
         ("--plugin-env", args.plugin_env),
+        ("--site-lock", args.site_lock),
     ):
         if val is not None and not str(val).strip():
             print(f"tendcf: ERROR: {flag} must not be empty", file=sys.stderr)
@@ -274,9 +276,8 @@ def cmd_compile(args: argparse.Namespace) -> int:
     if overrides:
         print(
             f"tendcf: WARNING: dev-only --override-input active ({format_overrides_summary(overrides)}): "
-            "paths validated and build marked TAINTED (not releasable); site.lock foreign-input "
-            "substitution is not yet wired into compile_host (Site Model inputs are not substituted "
-            "from the override path)",
+            "paths validated, foreign services.yml substituted from local checkout(s) against "
+            "site.lock, and build marked TAINTED (not releasable)",
             file=sys.stderr,
         )
 
@@ -422,6 +423,37 @@ def cmd_compile(args: argparse.Namespace) -> int:
             print(f"tendcf: {len(problems)} Site Model schema finding(s); not compiled", file=sys.stderr)
             return 1
 
+    # Load and validate site.lock (explicit --site-lock, else auto-discovered from site-private).
+    site_lock: SiteLock | None = None
+    try:
+        if args.site_lock is not None:
+            lock_p = Path(args.site_lock).expanduser()
+            lock_site_root: Path | None = None
+            if args.check_releasable:
+                expected_site_root = workspace.private_dir if workspace is not None else (
+                    site.resolve(strict=False) if site is not None else None
+                )
+                if expected_site_root is None or lock_p.resolve(strict=False).parent != expected_site_root:
+                    print(
+                        "tendcf: REFUSED: --check-releasable forbids --site-lock outside the resolved "
+                        "site-private directory",
+                        file=sys.stderr,
+                    )
+                    return 1
+                lock_site_root = expected_site_root
+            site_lock = load_site_lock(lock_p, schemas=schemas, site_root=lock_site_root)
+        elif workspace is not None:
+            found_lock = find_site_lock(workspace.private_dir)
+            if found_lock is not None:
+                site_lock = load_site_lock(found_lock, schemas=schemas, site_root=workspace.private_dir)
+        elif site is not None:
+            found_lock = find_site_lock(site)
+            if found_lock is not None:
+                site_lock = load_site_lock(found_lock, schemas=schemas, site_root=site)
+    except (LockfileError, OSError) as exc:
+        print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+        return 2
+
     host = HostSpec(
         name=args.host,
         platform=args.platform,
@@ -436,6 +468,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
             schemas,
             overrides=overrides,
             tendcf_root=plugin_root,
+            site_lock=site_lock,
         )
     except CompileError as exc:
         for f in exc.findings:
@@ -801,7 +834,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="override_input",
         action="append",
         metavar="NS=PATH",
-        help="repeatable dev-only local checkout binding; validates path, marks output TAINTED, blocks -o without --allow-tainted, and fails --check-releasable",
+        help="repeatable dev-only local checkout binding; substitutes foreign services.yml declared in site.lock, marks output TAINTED, blocks -o without --allow-tainted, and fails --check-releasable",
+    )
+    c.add_argument(
+        "--site-lock",
+        dest="site_lock",
+        help="explicit canonical site.lock path (default: <site-private>/site.lock if present; must reside in site-private under --check-releasable)",
     )
     c.add_argument(
         "--allow-tainted",

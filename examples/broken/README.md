@@ -599,6 +599,19 @@ Issue #54 R1 + operator rulings Q1 & Q2 (`Ref: ANTIGRAVITY-120`, 2026-11-25, ext
 | 278 | `278-systemd-command0-exec-prefix` | systemd goal file with `command[0]: "+/usr/bin/id"` (systemd root-escalation prefix) | schema (`pattern`) |
 | 279 | `279-launchd-command-nonchar` | launchd goal file with `U+FFFE` XML 1.0 noncharacter in `command[1]` | schema (`not`) |
 
+## Site lockfile (`site-lock.schema.json`) cases (280-285)
+
+Step 6a (`site.lock`, `docs/architecture/change-process.md` §2): canonical RFC 8785 JSON lockfile pinning `tendcf` (without a foreign `namespace`) and optional foreign inputs carrying unique non-`"tendcf"` `namespace` slugs, with matching git object hash lengths (`rev`/`tree`).
+
+| # | Case | Broken input | Caught by |
+|---|------|--------------|-----------|
+| 280 | `280-site-lock-missing-tendcf` | `site-lock.json` omitting required `inputs.tendcf` | schema (`required`) |
+| 281 | `281-site-lock-tendcf-with-namespace` | `site-lock.json` declaring a `namespace` on `inputs.tendcf` | schema (`not`) |
+| 282 | `282-site-lock-bad-rev` | `site-lock.json` with non-hex `rev` hash | schema (`pattern`) |
+| 283 | `283-site-lock-unknown-field` | `site-lock.json` with extra `$comment` field on an input | schema (`additionalProperties`) |
+| 284 | `284-site-lock-duplicate-namespace` | `site-lock.json` with two inputs declaring the same `namespace` | cross-file |
+| 285 | `285-site-lock-mixed-hash-lengths` | `site-lock.json` input mixing 40-char `rev` and 64-char `tree` | cross-file |
+
 ## Every class has a fixture
 
 `check_class_coverage()` asks the declarations' question from the other

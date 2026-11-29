@@ -21,11 +21,13 @@ Rules enforced here (operator rulings 2026-11-24, Ref: ANTIGRAVITY-we, ANTIGRAVI
    checkout; never accept bare `tendcf-private`, `site-private`, `.mysite`, or uncoupled
    public/private selectors.
 3. No release build reads sibling checkouts (D21/D34/D35/D46). Explicit dev-only
-   `--override-input <ns>=<path>` validates paths, warns loudly, records taint on
-   `WorkspaceResolution` / `CompileResult`, blocks `-o` artifact writes without
-   `--allow-tainted`, and fails `--check-releasable` / `assert_releasable()` (foreign-input
-   substitution itself awaits `site.lock` composition; future release/signing pipelines must
-   call the release gate and refuse override builds, per D46(9b)).
+   `--override-input <ns>=<path>` validates paths against a canonical `site.lock`
+   (`tendcf/lockfile.py`), substitutes namespaced foreign `services.yml` recipes into
+   `compile_host` (leaving private `domains`/`roles`/`launchd-writers` authoritative),
+   warns loudly, records taint on `WorkspaceResolution` / `CompileResult`, blocks `-o`
+   artifact writes without `--allow-tainted`, and fails `--check-releasable` /
+   `assert_releasable()` (future release/signing pipelines must call the release gate
+   and refuse override builds, per D46(9b)).
 4. Mutable runtime state lives under XDG (`state_dir()`, `cache_dir()`), never inside
    git checkouts.
 """

@@ -88,7 +88,7 @@ BYTE_CLASS_DIR = EXAMPLE_DIR / "broken-bytes"
 PROJECTION_DIR = EXAMPLE_DIR / "broken-projection"
 GOLDEN = EXAMPLE_DIR / "host_specific.json"
 PROJECTOR = Path(__file__).resolve().with_name("projector.py")
-EXPECTED_BROKEN = 246
+EXPECTED_BROKEN = 252
 EXPECTED_BYTE_CLASS = 6
 EXPECTED_PROJECTION = 38
 
@@ -100,6 +100,7 @@ EXAMPLES: dict[str, tuple[str, bool]] = {
     "services.yml": ("services.schema.json", False),
     "roles.yml": ("roles.schema.json", False),
     "launchd-writers.yml": ("launchd-writers.schema.json", False),
+    "site-lock.json": ("site-lock.schema.json", False),
     "report-rows.yml": ("report-row.schema.json", True),
     "audit-envelopes.yml": ("audit-envelope.schema.json", True),
     "goal-file.json": ("goal-file.schema.json", False),
@@ -143,6 +144,12 @@ APPROVAL_EXAMPLES = (
 # everything else; this list is checked for existence and for overlap with
 # EXAMPLES so it cannot quietly widen.
 OUTPUT_ONLY_EXAMPLES = frozenset({"host_specific.json"})
+
+# Canonical JSON fixtures that are site-wide rather than per-host goal-file
+# family artifacts. They still pass Layer 3 (canonical JCS bytes, NFC, no
+# duplicate keys), Layer 4 (schema), and Layer 5 (cross-file), and are excluded
+# only from the per-host `host` agreement check in `check_goal_file_family()`.
+SITE_WIDE_JSON_EXAMPLES = frozenset({"site-lock.json"})
 
 # Both answers to one ceremony, held to the same rules. §11 requires a
 # reject-with-annotations fixture, and one accept fixture cannot supply it:
@@ -1956,6 +1963,40 @@ def check_cross_file(loaded: dict[str, Any]) -> None:
                 "a peer is explicitly not a candidate for main", rule=RULE_CROSS_FILE
             )
 
+    # --- site.lock (site-lock.json) ----------------------------------------
+    site_lock = loaded.get("site-lock.json")
+    if isinstance(site_lock, dict):
+        lock_inputs = site_lock.get("inputs")
+        if isinstance(lock_inputs, dict):
+            seen_ns: dict[str, str] = {}
+            for input_name, entry in sorted(lock_inputs.items()):
+                if not isinstance(entry, dict):
+                    continue
+                rev = entry.get("rev")
+                tree = entry.get("tree")
+                if (
+                    isinstance(rev, str)
+                    and isinstance(tree, str)
+                    and len(rev) in (40, 64)
+                    and len(tree) in (40, 64)
+                    and len(rev) != len(tree)
+                ):
+                    fail(
+                        f"site-lock: input {input_name!r} mixes rev ({len(rev)} hex) "
+                        f"and tree ({len(tree)} hex) hash lengths",
+                        rule=RULE_CROSS_FILE,
+                    )
+                ns = entry.get("namespace")
+                if isinstance(ns, str):
+                    if ns in seen_ns:
+                        fail(
+                            f"site-lock: duplicate namespace {ns!r} declared by inputs "
+                            f"{seen_ns[ns]!r} and {input_name!r}",
+                            rule=RULE_CROSS_FILE,
+                        )
+                    else:
+                        seen_ns[ns] = input_name
+
 
 # A template key (`getty@.service`) names the instances of one template.
 # schema-v5-dpkg-reconciliation-2026-11-02.md §2.2(1).
@@ -2616,7 +2657,9 @@ def check_goal_file_family(loaded: dict[str, Any]) -> None:
     hosts = {
         name: doc.get("host")
         for name, doc in loaded.items()
-        if name.endswith(".json") and isinstance(doc, dict)
+        if name.endswith(".json")
+        and name not in SITE_WIDE_JSON_EXAMPLES
+        and isinstance(doc, dict)
     }
     if len(set(hosts.values())) > 1:
         fail(

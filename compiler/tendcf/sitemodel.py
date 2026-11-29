@@ -36,12 +36,20 @@ class Document:
     path: Path
     data: Any
     lines: dict[int, int] = field(default_factory=dict)
+    sources: dict[int, tuple[Path, int | None]] = field(default_factory=dict)
 
     def line_of(self, mapping: Any) -> int | None:
+        src = self.sources.get(id(mapping))
+        if src is not None:
+            return src[1]
         return self.lines.get(id(mapping))
 
     def where(self, mapping: Any) -> str:
-        line = self.line_of(mapping)
+        src = self.sources.get(id(mapping))
+        if src is not None:
+            src_path, src_line = src
+            return f"{src_path}:{src_line}" if src_line else str(src_path)
+        line = self.lines.get(id(mapping))
         return f"{self.path}:{line}" if line else str(self.path)
 
 
@@ -64,6 +72,7 @@ SCHEMA_FOR: dict[str, str] = {
     "launchd_writers": "launchd-writers.schema.json",
 }
 GOAL_FILE_SCHEMA = "goal-file.schema.json"
+SITE_LOCK_SCHEMA = "site-lock.schema.json"
 
 
 def load_document(path: Path, *, tendcf_root: Path | None = None) -> Document:

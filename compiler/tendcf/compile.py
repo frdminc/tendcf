@@ -27,8 +27,17 @@ from typing import Any
 
 import rfc8785
 
+from .lockfile import LockfileError, SiteLock, resolve_foreign_services_path
 from .plugins import PluginError, load_plugin
-from .sitemodel import GOAL_FILE_SCHEMA, Schemas, SiteModel
+from .sitemodel import (
+    GOAL_FILE_SCHEMA,
+    SCHEMA_FOR,
+    Document,
+    Schemas,
+    SiteModel,
+    SiteModelError,
+    load_document,
+)
 from .workspace import (
     OverrideInput,
     WorkspaceError,
@@ -75,6 +84,9 @@ INTERLOCK_TIMEOUT_DEFAULT = 30
 
 TOKEN = re.compile(r"^(service|port|path|class|package|device|network|secret):(.+)\Z")
 UNCHECKED_TOKEN_KINDS = frozenset({"path", "secret"})
+IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
+INTERLOCK_CLASS_RE = re.compile(r"^[a-z][a-z0-9_]*\Z")
+MAX_IDENTIFIER_LENGTH = 64
 
 
 class CompileError(Exception):
@@ -112,6 +124,8 @@ class CompileResult:
     diagnostics: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     overrides: tuple[OverrideInput, ...] = ()
+    site_lock_sha256: str | None = None
+    substituted_inputs: tuple[str, ...] = ()
 
     @property
     def tainted(self) -> bool:
@@ -265,6 +279,23 @@ def conflict_check(model: SiteModel, host: HostSpec, selected: list[Selected]) -
             )
         else:
             by_id[entry_id] = sel
+
+    by_systemd_unit: dict[str, Selected] = {}
+    for sel in selected:
+        systemd = sel.record.get("systemd")
+        if not isinstance(systemd, dict) or "unit" not in systemd:
+            continue
+        unit_id = systemd["unit"]
+        if unit_id in by_systemd_unit:
+            prior = by_systemd_unit[unit_id]
+            errors.append(
+                f"systemd unit {unit_id!r} on host {host.name!r} is claimed by two "
+                f"services: {prior.record['name']!r} ({prior.where}) and "
+                f"{sel.record['name']!r} ({sel.where}). Resolution: give one a "
+                "different systemd unit, or move one off this host"
+            )
+        else:
+            by_systemd_unit[unit_id] = sel
 
     providers: dict[str, list[Selected]] = {}
     for sel in selected:
@@ -493,6 +524,7 @@ def render_goal_file(
         service_entries[entry_id] = entry
 
     interlock_entries: dict[str, Any] = {}
+    seen_interlock_classes: dict[str, tuple[str, str]] = {}
     for bundle_id in sorted(used_bundles):
         for interlock in bundles[bundle_id].get("interlocks") or []:
             iid = interlock["id"]
@@ -512,6 +544,15 @@ def render_goal_file(
                     "file requires one. Resolution: add `defines_class: <class>`"
                 )
                 continue
+            defines_class = interlock["defines_class"]
+            if defines_class in seen_interlock_classes:
+                prior_id, prior_where = seen_interlock_classes[defines_class]
+                errors.append(
+                    f"{where}: interlock {iid!r} defines_class {defines_class!r} collides "
+                    f"with interlock {prior_id!r} ({prior_where})"
+                )
+                continue
+            seen_interlock_classes[defines_class] = (iid, where)
             pre = interlock["pre_action"]
             interlock_entries[iid] = {
                 "state": "present",
@@ -521,7 +562,7 @@ def render_goal_file(
                     "expect_exit": pre.get("expect_exit", INTERLOCK_EXPECT_EXIT_DEFAULT),
                     "timeout_seconds": pre.get("timeout_seconds", INTERLOCK_TIMEOUT_DEFAULT),
                 },
-                "defines_class": interlock["defines_class"],
+                "defines_class": defines_class,
                 "blocks": "enclosing-bundle",
                 "report": True,
             }
@@ -580,6 +621,336 @@ def canonical_bytes(doc: dict[str, Any]) -> bytes:
         raise CompileError([f"goal file carries a value JCS cannot represent: {type(exc).__name__}: {exc}"]) from exc
 
 
+def _compose_foreign_overrides(
+    model: SiteModel,
+    overrides: tuple[OverrideInput, ...],
+    site_lock: SiteLock | None,
+    schemas: Schemas | None,
+    *,
+    tendcf_root: Path | None,
+) -> tuple[SiteModel, list[str], tuple[str, ...]]:
+    """Compose dev-only `--override-input <ns>=<path>` foreign `services.yml` into a fresh SiteModel.
+
+    Security & composition invariants (docs/architecture/architecture-DEFINITIVE-v3.md §3,
+    docs/architecture/change-process.md §2):
+      - Requires a validated `SiteLock` declaring each overridden foreign `namespace`
+        (applied at `site.lock`, never invented on the CLI; `'tendcf'` is reserved).
+      - Reads only non-symlink regular `services.yml` inside each override directory;
+        never loads foreign `roles.yml` or `launchd-writers.yml`.
+      - Never mutates the caller's `model` or private `domains` coverage declarations.
+      - Namespaces foreign service names as `<ns>.<name>` (so auto-provided
+        `service:<ns>.<name>` tokens never collide with private `service:<name>`),
+        foreign bundles as `<ns>--<bundle>` (<= 64 chars, valid goal-file identifier),
+        foreign interlock ids as `<ns>--<id>` (<= 64 chars), and foreign interlock
+        `defines_class` as `<ns_underscore>__<defines_class>`.
+      - Refuses collisions (conflict-as-error) and preserves exact `<path>:<line>`
+        source locations for both private and foreign records.
+    """
+    if not overrides:
+        return model, [], ()
+
+    if site_lock is None:
+        raise CompileError(
+            [
+                "dev-only --override-input requires a validated site.lock declaring each "
+                "overridden foreign namespace (place site.lock in site-private or pass --site-lock)"
+            ]
+        )
+    if not isinstance(site_lock, SiteLock):
+        raise CompileError(
+            [f"invalid site_lock {site_lock!r}: expected SiteLock"]
+        )
+
+    errors: list[str] = []
+    declared = site_lock.declared_namespaces()
+    for ov in overrides:
+        if ov.namespace == "tendcf":
+            errors.append(
+                "--override-input namespace 'tendcf' is reserved for the core tendcf input "
+                "(use --tendcf in dev mode, never --override-input)"
+            )
+        elif not site_lock.has_namespace(ov.namespace):
+            declared_text = ", ".join(declared) if declared else "(none)"
+            errors.append(
+                f"--override-input namespace {ov.namespace!r} is not declared as a foreign "
+                f"input in {site_lock.path} (declared foreign namespaces: {declared_text})"
+            )
+    if errors:
+        raise CompileError(errors)
+
+    private_data = model.services.data if isinstance(model.services.data, dict) else {}
+    merged_domains: dict[str, Any] = copy.deepcopy(private_data.get("domains") or {})
+    merged_bundles: dict[str, Any] = {}
+    merged_services: list[dict[str, Any]] = []
+    merged_sources: dict[int, tuple[Path, int | None]] = {}
+    seen_interlock_ids: dict[str, str] = {}
+    seen_defines_classes: dict[str, str] = {}
+
+    for bname, bdef in (private_data.get("bundles") or {}).items():
+        if not isinstance(bdef, dict):
+            merged_bundles[bname] = copy.deepcopy(bdef)
+            continue
+        b_copy = copy.deepcopy(bdef)
+        if isinstance(bdef.get("interlocks"), list):
+            new_interlocks: list[dict[str, Any]] = []
+            for il in bdef["interlocks"]:
+                il_copy = copy.deepcopy(il)
+                il_line = model.services.line_of(il)
+                il_where = (
+                    f"{model.services.path}:{il_line}" if il_line else str(model.services.path)
+                )
+                merged_sources[id(il_copy)] = (model.services.path, il_line)
+                if isinstance(il_copy, dict):
+                    iid = il_copy.get("id")
+                    if isinstance(iid, str):
+                        seen_interlock_ids.setdefault(iid, il_where)
+                    dc = il_copy.get("defines_class")
+                    if isinstance(dc, str):
+                        seen_defines_classes.setdefault(dc, il_where)
+                new_interlocks.append(il_copy)
+            b_copy["interlocks"] = new_interlocks
+        merged_bundles[bname] = b_copy
+
+    for rec in private_data.get("services") or []:
+        rec_copy = copy.deepcopy(rec)
+        merged_sources[id(rec_copy)] = (model.services.path, model.services.line_of(rec))
+        merged_services.append(rec_copy)
+
+    diagnostics: list[str] = []
+    substituted: list[str] = []
+
+    for ov in overrides:
+        ns = ov.namespace
+        try:
+            foreign_services_path, ignored_private = resolve_foreign_services_path(
+                ov.path, namespace=ns
+            )
+            foreign_doc = load_document(foreign_services_path, tendcf_root=tendcf_root)
+        except (LockfileError, SiteModelError, PluginError, OSError) as exc:
+            errors.append(str(exc))
+            continue
+
+        if ignored_private:
+            diagnostics.append(
+                f"override {ns!r}: ignored private-only file(s) in foreign checkout "
+                f"({', '.join(ignored_private)}); foreign inputs supply services.yml recipes only"
+            )
+
+        if schemas is not None:
+            schema_errs = schemas.errors(SCHEMA_FOR["services"], foreign_doc.data)
+            if schema_errs:
+                for se in schema_errs:
+                    errors.append(
+                        f"override {ns!r} ({foreign_services_path}): {se}"
+                    )
+                continue
+
+        fdata = foreign_doc.data
+        if (
+            not isinstance(fdata, dict)
+            or not isinstance(fdata.get("domains"), dict)
+            or not isinstance(fdata.get("bundles"), dict)
+            or not isinstance(fdata.get("services"), list)
+        ):
+            errors.append(
+                f"override {ns!r} ({foreign_services_path}): malformed services.yml "
+                "(expected object with 'domains', 'bundles', and 'services')"
+            )
+            continue
+
+        foreign_bundle_map: dict[str, str] = {}
+        ns_class_prefix = ns.replace("-", "_")
+        bundle_errors = False
+
+        for bname, bdef in fdata["bundles"].items():
+            if not isinstance(bname, str) or not IDENTIFIER_RE.match(bname):
+                errors.append(
+                    f"override {ns!r} ({foreign_services_path}): invalid bundle identifier {bname!r}"
+                )
+                bundle_errors = True
+                continue
+            if not isinstance(bdef, dict):
+                errors.append(
+                    f"override {ns!r} ({foreign_services_path}): bundle {bname!r} must be a mapping"
+                )
+                bundle_errors = True
+                continue
+            ns_bundle = f"{ns}--{bname}"
+            if len(ns_bundle) > MAX_IDENTIFIER_LENGTH:
+                errors.append(
+                    f"override {ns!r} ({foreign_services_path}): namespaced bundle "
+                    f"{ns_bundle!r} exceeds {MAX_IDENTIFIER_LENGTH} characters"
+                )
+                bundle_errors = True
+                continue
+            if ns_bundle in merged_bundles:
+                errors.append(
+                    f"override {ns!r} ({foreign_services_path}): namespaced bundle "
+                    f"{ns_bundle!r} collides with an existing bundle"
+                )
+                bundle_errors = True
+                continue
+
+            b_copy = copy.deepcopy(bdef)
+            if "interlocks" in bdef and bdef["interlocks"] is not None:
+                if not isinstance(bdef["interlocks"], list):
+                    errors.append(
+                        f"override {ns!r} ({foreign_services_path}): bundle {bname!r} interlocks must be a list"
+                    )
+                    bundle_errors = True
+                    continue
+                new_interlocks = []
+                for il in bdef["interlocks"]:
+                    if not isinstance(il, dict):
+                        errors.append(
+                            f"override {ns!r} ({foreign_services_path}): bundle {bname!r} interlock must be a mapping"
+                        )
+                        bundle_errors = True
+                        continue
+                    raw_iid = il.get("id")
+                    if not isinstance(raw_iid, str) or not IDENTIFIER_RE.match(raw_iid):
+                        errors.append(
+                            f"override {ns!r} ({foreign_services_path}): invalid interlock id {raw_iid!r}"
+                        )
+                        bundle_errors = True
+                        continue
+                    ns_iid = f"{ns}--{raw_iid}"
+                    if len(ns_iid) > MAX_IDENTIFIER_LENGTH:
+                        errors.append(
+                            f"override {ns!r} ({foreign_services_path}): namespaced interlock id "
+                            f"{ns_iid!r} exceeds {MAX_IDENTIFIER_LENGTH} characters"
+                        )
+                        bundle_errors = True
+                        continue
+                    il_where = foreign_doc.where(il)
+                    if ns_iid in seen_interlock_ids:
+                        errors.append(
+                            f"{il_where}: override {ns!r} namespaced interlock id {ns_iid!r} "
+                            f"collides with {seen_interlock_ids[ns_iid]}"
+                        )
+                        bundle_errors = True
+                        continue
+                    il_copy = copy.deepcopy(il)
+                    il_copy["id"] = ns_iid
+                    if "defines_class" in il and il["defines_class"] is not None:
+                        raw_dc = il["defines_class"]
+                        if not isinstance(raw_dc, str) or not INTERLOCK_CLASS_RE.match(raw_dc):
+                            errors.append(
+                                f"{il_where}: override {ns!r} invalid interlock defines_class {raw_dc!r}"
+                            )
+                            bundle_errors = True
+                            continue
+                        ns_dc = f"{ns_class_prefix}__{raw_dc}"
+                        if not INTERLOCK_CLASS_RE.match(ns_dc):
+                            errors.append(
+                                f"{il_where}: override {ns!r} namespaced defines_class {ns_dc!r} is invalid"
+                            )
+                            bundle_errors = True
+                            continue
+                        if ns_dc in seen_defines_classes:
+                            errors.append(
+                                f"{il_where}: override {ns!r} namespaced defines_class {ns_dc!r} "
+                                f"collides with {seen_defines_classes[ns_dc]}"
+                            )
+                            bundle_errors = True
+                            continue
+                        il_copy["defines_class"] = ns_dc
+                        seen_defines_classes[ns_dc] = il_where
+                    seen_interlock_ids[ns_iid] = il_where
+                    merged_sources[id(il_copy)] = (foreign_services_path, foreign_doc.line_of(il))
+                    new_interlocks.append(il_copy)
+                b_copy["interlocks"] = new_interlocks
+
+            merged_bundles[ns_bundle] = b_copy
+            foreign_bundle_map[bname] = ns_bundle
+
+        if bundle_errors:
+            continue
+
+        raw_foreign_service_names: set[str] = {
+            rec["name"]
+            for rec in fdata["services"]
+            if isinstance(rec, dict) and isinstance(rec.get("name"), str)
+        }
+        for rec in fdata["services"]:
+            if not isinstance(rec, dict):
+                errors.append(
+                    f"override {ns!r} ({foreign_services_path}): service entry must be a mapping"
+                )
+                continue
+            where = foreign_doc.where(rec)
+            raw_name = rec.get("name")
+            if not isinstance(raw_name, str) or not IDENTIFIER_RE.match(raw_name):
+                errors.append(
+                    f"{where}: override {ns!r} invalid service name {raw_name!r} "
+                    "(expected bare lowercase kebab identifier without dots)"
+                )
+                continue
+            raw_bundle = rec.get("bundle")
+            if not isinstance(raw_bundle, str) or raw_bundle not in foreign_bundle_map:
+                errors.append(
+                    f"{where}: override {ns!r} service {raw_name!r} references bundle "
+                    f"{raw_bundle!r}, which is not declared in {foreign_services_path} "
+                    "(foreign services cannot attach to private bundles)"
+                )
+                continue
+
+            rec_copy = copy.deepcopy(rec)
+            rec_copy["name"] = f"{ns}.{raw_name}"
+            rec_copy["bundle"] = foreign_bundle_map[raw_bundle]
+            if "depends_on" in rec_copy and rec_copy["depends_on"] is not None:
+                if not isinstance(rec_copy["depends_on"], list):
+                    errors.append(
+                        f"{where}: override {ns!r} service {raw_name!r} depends_on must be a list"
+                    )
+                    continue
+                rewritten_deps: list[str] = []
+                bad_dep = False
+                for dep in rec_copy["depends_on"]:
+                    if not isinstance(dep, str) or not IDENTIFIER_RE.match(dep):
+                        errors.append(
+                            f"{where}: override {ns!r} service {raw_name!r} has invalid depends_on target {dep!r}"
+                        )
+                        bad_dep = True
+                        break
+                    if dep not in raw_foreign_service_names:
+                        errors.append(
+                            f"{where}: override {ns!r} service {raw_name!r} depends_on unknown "
+                            f"foreign service {dep!r} (not declared in {foreign_services_path})"
+                        )
+                        bad_dep = True
+                        break
+                    rewritten_deps.append(f"{ns}.{dep}")
+                if bad_dep:
+                    continue
+                rec_copy["depends_on"] = rewritten_deps
+
+            merged_sources[id(rec_copy)] = (foreign_services_path, foreign_doc.line_of(rec))
+            merged_services.append(rec_copy)
+
+        substituted.append(ns)
+
+    if errors:
+        raise CompileError(errors)
+
+    merged_doc_data = dict(private_data)
+    merged_doc_data["domains"] = merged_domains
+    merged_doc_data["bundles"] = merged_bundles
+    merged_doc_data["services"] = merged_services
+    merged_services_doc = Document(
+        path=model.services.path,
+        data=merged_doc_data,
+        lines=dict(model.services.lines),
+        sources=merged_sources,
+    )
+    composed = SiteModel(
+        services=merged_services_doc,
+        roles=model.roles,
+        launchd_writers=model.launchd_writers,
+    )
+    return composed, diagnostics, tuple(substituted)
+
+
 def compile_host(
     model: SiteModel,
     host: HostSpec,
@@ -588,6 +959,7 @@ def compile_host(
     overrides: Iterable[OverrideInput] | Mapping[str, Path | str] | None = None,
     *,
     tendcf_root: Path | None = None,
+    site_lock: SiteLock | None = None,
 ) -> CompileResult:
     """The whole path for one host. Raises CompileError; never emits a wrong file.
 
@@ -598,16 +970,31 @@ def compile_host(
         override_tuple = normalize_overrides(overrides)
     except WorkspaceError as exc:
         raise CompileError([str(exc)]) from exc
+    if site_lock is not None and not isinstance(site_lock, SiteLock):
+        raise CompileError([f"invalid site_lock {site_lock!r}: expected SiteLock"])
+
     errors: list[str] = host_errors(host, schema_version)
     diagnostics: list[str] = []
+    if errors and override_tuple:
+        raise CompileError(errors)
+
+    effective_model, comp_diag, substituted_inputs = _compose_foreign_overrides(
+        model,
+        override_tuple,
+        site_lock,
+        schemas,
+        tendcf_root=tendcf_root,
+    )
+    diagnostics += comp_diag
     if override_tuple:
+        assert site_lock is not None
         diagnostics.append(
             f"TAINTED (not releasable): dev-only --override-input active "
-            f"({format_overrides_summary(override_tuple)}); foreign-input substitution "
-            "is not yet wired into compile_host"
+            f"({format_overrides_summary(override_tuple)}); substituted foreign services.yml "
+            f"for [{', '.join(substituted_inputs)}] against site.lock sha256:{site_lock.sha256}"
         )
 
-    selected, diag, errs = select_services(model, host)
+    selected, diag, errs = select_services(effective_model, host)
     diagnostics += diag
     errors += errs
     if host.supervisor in SUPERVISORS:
@@ -615,14 +1002,14 @@ def compile_host(
     if errors:
         raise CompileError(errors)
 
-    errs, diag = conflict_check(model, host, selected)
+    errs, diag = conflict_check(effective_model, host, selected)
     errors += errs
     diagnostics += diag
     if errors:
         raise CompileError(errors)
 
     doc, errs = render_goal_file(
-        model, host, selected, schema_version, tendcf_root=tendcf_root
+        effective_model, host, selected, schema_version, tendcf_root=tendcf_root
     )
     errors += errs
     if errors:
@@ -650,4 +1037,6 @@ def compile_host(
         canonical=raw,
         diagnostics=diagnostics,
         overrides=override_tuple,
+        site_lock_sha256=site_lock.sha256 if site_lock is not None else None,
+        substituted_inputs=substituted_inputs,
     )
