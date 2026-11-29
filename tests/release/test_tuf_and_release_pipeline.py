@@ -4606,6 +4606,200 @@ class ReleasePipelineTests(unittest.TestCase):
                 )
             self.assertTrue(inc_m2, "R21 M2: repeated trie rebuilds must charge MAX_PRIV_DEP_RESOLVE_STEPS and fail closed")
 
+    def test_r22_h1_to_h4_m1_regressions(self) -> None:
+        """Direct regression suite for ALL Round 22 findings: H1, H2, H3, H4, M1."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # R22 H1: Embedded `${{ inputs.* }}` in checkout path & nested action forwarding, plus
+            # fail-closed on unresolved candidate checkout destination!
+            h1a, h1b = d / "r22-h1-emb-a", d / "r22-h1-emb-b"
+            for root, tv in ((h1a, '{"v": 1}\n'), (h1b, '{"v": 2}\n')):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / ".github" / "actions" / "outer").mkdir(parents=True)
+                (root / ".github" / "actions" / "inner").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                (root / ".github" / "actions" / "inner" / "action.yml").write_text(
+                    "name: inner\n"
+                    "inputs:\n"
+                    "  sub:\n"
+                    "    default: fallback\n"
+                    "runs:\n"
+                    "  using: composite\n"
+                    "  steps:\n"
+                    "    - uses: actions/checkout@v4\n"
+                    "      with:\n"
+                    "        path: pkg-${{ inputs.sub }}\n",
+                    encoding="utf-8",
+                )
+                (root / ".github" / "actions" / "outer" / "action.yml").write_text(
+                    "name: outer\n"
+                    "inputs:\n"
+                    "  dest:\n"
+                    "    default: docs\n"
+                    "runs:\n"
+                    "  using: composite\n"
+                    "  steps:\n"
+                    "    - uses: ./.github/actions/inner\n"
+                    "      with:\n"
+                    "        sub: sub-${{ inputs.dest }}\n",
+                    encoding="utf-8",
+                )
+                (root / ".github" / "workflows" / "ci.yml").write_text(
+                    "on: [push]\n"
+                    "jobs:\n"
+                    "  caller:\n"
+                    "    steps:\n"
+                    "      - uses: ./.github/actions/outer\n"
+                    "      - run: cat pkg-sub-docs/host-1-trust.json\n",
+                    encoding="utf-8",
+                )
+            self.assertIsNotNone(
+                _RP.classify_site_diff_plugin_free(h1a, h1b, site_repo="org/site-private"),
+                "R22 H1: embedded input interpolation must match across forwarding, checkout state, and caller reads",
+            )
+
+            h1ua, h1ub = d / "r22-h1-unres-a", d / "r22-h1-unres-b"
+            for root, tv in ((h1ua, '{"v": 1}\n'), (h1ub, '{"v": 2}\n')):
+                (root / ".github" / "workflows").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                (root / ".github" / "workflows" / "ci.yml").write_text(
+                    "on: [push]\n"
+                    "jobs:\n"
+                    "  caller:\n"
+                    "    steps:\n"
+                    "      - uses: actions/checkout@v4\n"
+                    "        with:\n"
+                    "          path: pkg-${{ env.DYNAMIC_OUT }}\n"
+                    "      - run: echo ok\n",
+                    encoding="utf-8",
+                )
+            _ex, _dr, inc_unres = _RP._extract_privileged_referenced_site_paths(
+                h1ua, site_repo="org/site-private"
+            )
+            self.assertTrue(inc_unres, "R22 H1: unresolved candidate checkout path must fail closed")
+
+            # R22 H2: Large conditional RHS (>64 AST nodes before the alias branch) must NOT truncate
+            # dependency discovery; dependent assignment must be revisited when `late_fn` resolves!
+            h2a, h2b = d / "r22-h2-a", d / "r22-h2-b"
+            big_branch = " + ".join(["1"] * 90)
+            h2_py = (
+                "import os\n"
+                "flag = False\n"
+                f"chosen = ({big_branch}) if flag else late_fn\n"
+                "late_fn = os.system\n"
+                'chosen("cat *")\n'
+            )
+            for root, tv in ((h2a, '{"v": 1}\n'), (h2b, '{"v": 2}\n')):
+                (root / "scripts").mkdir(parents=True)
+                (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                (root / "scripts" / "cond_alias.py").write_text(h2_py, encoding="utf-8")
+            self.assertIsNotNone(
+                _RP.classify_site_diff_plugin_free(h2a, h2b),
+                "R22 H2: dependency graph walk must not stop at 64 AST nodes before reaching alias branch",
+            )
+
+            # R22 H3: F-string store overflow (BOTH >16 patterns/key AND >256 distinct keys) must fail closed
+            # rather than silently dropping the extra pattern; duplicates must NOT trigger overflow!
+            h3_perkey_a, h3_perkey_b = d / "r22-h3-pk-a", d / "r22-h3-pk-b"
+            pk_lines = ["def pick(idx, sel):\n"]
+            for k in range(1, 18):
+                kw = "if" if k == 1 else "elif"
+                pk_lines.append(f"    {kw} sel == {k}:\n        p = f'host-{{idx}}-m{k}-trust.json'\n")
+            pk_lines.append("    return p\nopen(pick(1, 17)).read()\n")
+            pk_py = "".join(pk_lines)
+            for root, tv in ((h3_perkey_a, '{"v": 1}\n'), (h3_perkey_b, '{"v": 2}\n')):
+                (root / "scripts").mkdir(parents=True)
+                (root / "host-1-m17-trust.json").write_text(tv, encoding="utf-8")
+                (root / "scripts" / "many_pats.py").write_text(pk_py, encoding="utf-8")
+            _ex, _dr, inc_pk = _RP._extract_privileged_referenced_site_paths(h3_perkey_a)
+            self.assertTrue(inc_pk, "R22 H3: >16 distinct f-string patterns for one name must fail closed")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(h3_perkey_a, h3_perkey_b))
+
+            h3_keys_a, h3_keys_b = d / "r22-h3-k-a", d / "r22-h3-k-b"
+            keys_lines = ["idx = 1\n"]
+            for k in range(1, 258):
+                keys_lines.append(f"v{k} = f'host-{{idx}}-k{k}-trust.json'\n")
+            keys_lines.append("open(v257).read()\n")
+            keys_py = "".join(keys_lines)
+            for root, tv in ((h3_keys_a, '{"v": 1}\n'), (h3_keys_b, '{"v": 2}\n')):
+                (root / "scripts").mkdir(parents=True)
+                (root / "host-1-k257-trust.json").write_text(tv, encoding="utf-8")
+                (root / "scripts" / "many_keys.py").write_text(keys_py, encoding="utf-8")
+            _ex, _dr, inc_keys = _RP._extract_privileged_referenced_site_paths(h3_keys_a)
+            self.assertTrue(inc_keys, "R22 H3: >256 distinct f-string variable names must fail closed")
+            self.assertIsNotNone(_RP.classify_site_diff_plugin_free(h3_keys_a, h3_keys_b))
+
+            # Duplicate pattern repeated 20 times on one variable does NOT spuriously fail closed!
+            h3_dup = d / "r22-h3-dup"
+            (h3_dup / "scripts").mkdir(parents=True)
+            (h3_dup / "host-1-trust.json").write_text('{"v": 1}\n', encoding="utf-8")
+            (h3_dup / "scripts" / "dup.py").write_text(
+                "import logging\ns = 'ok'\n" + "msg = f'{s}'\n" * 20 + "logging.info(msg)\n",
+                encoding="utf-8",
+            )
+            _ex, _dr, inc_dup = _RP._extract_privileged_referenced_site_paths(h3_dup)
+            self.assertFalse(inc_dup, "R22 H3: duplicate f-string patterns must not trigger overflow")
+
+            # R22 H4: `pty.spawn(argv=...)` keyword binding AND unioned variadic `spawnl`/`spawnle` & `execl`/`execle`!
+            for h4_name, h4_py in (
+                ("pty_kw_argv", 'import pty\npty.spawn(argv=["sh", "-c", "cat *"])\n'),
+                (
+                    "union_spawnl_spawnle",
+                    'import os\ncond = True\nfn = os.spawnl if cond else os.spawnle\nfn(os.P_WAIT, "/bin/sh", "sh", "-c", "cat *")\n',
+                ),
+                (
+                    "union_execl_execle",
+                    'import os\ncond = True\nfn = os.execl if cond else os.execle\nfn("/bin/sh", "sh", "-c", "cat *")\n',
+                ),
+            ):
+                sa, sb = d / f"r22-h4-{h4_name}-a", d / f"r22-h4-{h4_name}-b"
+                for root, tv in ((sa, '{"v": 1}\n'), (sb, '{"v": 2}\n')):
+                    (root / "scripts").mkdir(parents=True)
+                    (root / "host-1-trust.json").write_text(tv, encoding="utf-8")
+                    (root / "scripts" / "call.py").write_text(h4_py, encoding="utf-8")
+                self.assertIsNotNone(
+                    _RP.classify_site_diff_plugin_free(sa, sb),
+                    f"R22 H4 ({h4_name}): must bind root file from shell command",
+                )
+
+            # R22 M1: Input interpolation enforces cumulative expansion budget BEFORE allocating full result!
+            exp_out, _used_b, exp_ex = _RP._interpolate_workflow_inputs_bounded(
+                "${{ inputs.x }}" * 50,
+                {"x": "A" * 100},
+                budget_left=512,
+                single_cap=512,
+            )
+            self.assertTrue(exp_ex)
+            self.assertEqual(exp_out, "")
+
+            m1_dir = d / "r22-m1-exp"
+            (m1_dir / ".github" / "workflows").mkdir(parents=True)
+            (m1_dir / ".github" / "actions" / "bomb").mkdir(parents=True)
+            (m1_dir / "host-1-trust.json").write_text('{"v": 1}\n', encoding="utf-8")
+            (m1_dir / ".github" / "actions" / "bomb" / "action.yml").write_text(
+                "name: bomb\n"
+                "inputs:\n"
+                "  pad:\n"
+                f"    default: {'A' * 200}\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                f"    - run: echo {'${{ inputs.pad }}' * 20}\n",
+                encoding="utf-8",
+            )
+            (m1_dir / ".github" / "workflows" / "ci.yml").write_text(
+                "on: [push]\njobs:\n  j:\n    steps:\n      - uses: ./.github/actions/bomb\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(_RP, "MAX_PRIV_DEP_INPUT_EXPANSION_BYTES", 512):
+                _ex, _dr, inc_m1 = _RP._extract_privileged_referenced_site_paths(
+                    m1_dir, site_repo="org/site-private"
+                )
+            self.assertTrue(inc_m1, "R22 M1: exceeding cumulative input expansion budget must fail closed")
+
     def test_split_workflow_templates_basic_invariants(self) -> None:
         job_a_text = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")
         rel_text = (REPO / "deploy" / "ci" / "site-private-release.yml").read_text(encoding="utf-8")

@@ -1152,6 +1152,10 @@ MAX_PRIV_DEP_GLOB_COMPARISONS = 100000
 MAX_PRIV_DEP_RESOLVE_STEPS = 200000
 MAX_PRIV_DEP_ACTION_DEPTH = 32
 MAX_PRIV_DEP_ALIAS_STEPS = 16384
+MAX_PRIV_DEP_FSTRING_KEYS = 256
+MAX_PRIV_DEP_FSTRING_PATS_PER_KEY = 16
+MAX_PRIV_DEP_INPUT_EXPANSION_BYTES = 2 * 1024 * 1024
+MAX_PRIV_DEP_SINGLE_EXPANSION_BYTES = 256 * 1024
 _PRIV_QUOTED_STR_RE = re.compile(r'"((?:[^"\\\r\n]|\\.){1,512})"|\'((?:[^\'\\\r\n]|\\.){1,512})\'')
 _PRIV_YAML_VAL_RE = re.compile(r":\s+([^\r\n#]+)")
 _PRIV_NONSPACE_RE = re.compile(r"\S+")
@@ -1269,16 +1273,52 @@ _PY_QUALIFIED_EXEC_FUNCS: frozenset[tuple[str, str]] = (
 )
 
 
-def _substitute_inputs_inline(s: str, inputs_map: Mapping[str, str] | None) -> str:
+def _interpolate_workflow_inputs_bounded(
+    s: str,
+    inputs_map: Mapping[str, str] | None,
+    *,
+    budget_left: int = MAX_PRIV_DEP_INPUT_EXPANSION_BYTES,
+    single_cap: int = MAX_PRIV_DEP_SINGLE_EXPANSION_BYTES,
+) -> tuple[str, int, bool]:
+    """Expand inline `${{ inputs.<name> }}` references without allocating past `budget_left` or `single_cap` (R22 H1, M1).
+
+    Returns `(expanded_str, expanded_bytes_charged, exhausted)`.
+    """
     if "${{" not in s or not inputs_map:
-        return s
+        return s, 0, False
     lower_map = {k.lower(): v for k, v in inputs_map.items()}
-
-    def _repl(m: re.Match[str]) -> str:
+    cap = min(budget_left, single_cap)
+    if cap < 0:
+        return "", 0, True
+    pieces: list[str] = []
+    out_len = 0
+    last_end = 0
+    matched_any = False
+    for m in _WF_INPUT_INLINE_RE.finditer(s):
+        lit_len = m.start() - last_end
+        if out_len + lit_len > cap:
+            return "", out_len + lit_len, True
+        if lit_len:
+            pieces.append(s[last_end : m.start()])
+            out_len += lit_len
         val = lower_map.get(m.group(1).lower())
-        return val if val is not None else m.group(0)
-
-    return _WF_INPUT_INLINE_RE.sub(_repl, s)
+        repl = val if val is not None else m.group(0)
+        if val is not None:
+            matched_any = True
+        if out_len + len(repl) > cap:
+            return "", out_len + len(repl), True
+        pieces.append(repl)
+        out_len += len(repl)
+        last_end = m.end()
+    if not matched_any:
+        return s, 0, False
+    tail_len = len(s) - last_end
+    if out_len + tail_len > cap:
+        return "", out_len + tail_len, True
+    if tail_len:
+        pieces.append(s[last_end:])
+        out_len += tail_len
+    return "".join(pieces), out_len, False
 _PY_SHELL_MODULES: frozenset[str] = frozenset(
     {"os", "posix", "nt", "subprocess", "asyncio", "asyncio.subprocess", "pty"}
 )
@@ -1965,49 +2005,37 @@ def _checkout_stripped_candidates(
     return out, steps, False
 
 
-def _resolve_workflow_input_expr(raw: Any, inputs_map: Mapping[str, str] | None) -> str | None:
-    if not isinstance(raw, str):
-        return None
-    s = raw.strip()
-    if inputs_map:
-        m = _WF_INPUT_EXPR_RE.match(s)
-        if m is not None:
-            key = m.group(1)
-            if key in inputs_map:
-                return inputs_map[key].strip()
-            key_low = key.lower()
-            for ik, iv in inputs_map.items():
-                if ik.lower() == key_low:
-                    return iv.strip()
-    return s
-
-
 def _extract_step_checkout(
     step: Any,
     *,
     site_repo_slug: str | None = None,
     inputs_map: Mapping[str, str] | None = None,
-) -> tuple[str | None, bool]:
-    """Return `(norm_checkout_path, is_confirmed_foreign)` for a single `actions/checkout` step (R17-R20 H1)."""
+    expansion_budget_left: int = MAX_PRIV_DEP_INPUT_EXPANSION_BYTES,
+) -> tuple[str | None, bool, int, bool]:
+    """Return `(norm_checkout_path, is_confirmed_foreign, expansion_bytes, unresolved_or_exhausted)` for an `actions/checkout` step (R17-R22 H1/M1)."""
     if not isinstance(step, dict):
-        return None, False
+        return None, False, 0, False
     uses = step.get("uses")
     if not isinstance(uses, str):
-        return None, False
+        return None, False, 0, False
     uses_low = uses.strip().lower()
     if not (uses_low == "actions/checkout" or uses_low.startswith("actions/checkout@")):
-        return None, False
+        return None, False, 0, False
     with_map = step.get("with")
     if not isinstance(with_map, dict):
-        return None, False
-    raw_path = _resolve_workflow_input_expr(with_map.get("path"), inputs_map)
-    if not raw_path:
-        return None, False
-    cleaned_p = _strip_leading_dot_slashes(raw_path)
-    norm_p = posixpath.normpath(cleaned_p.strip("/"))
-    if not norm_p or norm_p in (".", "..") or norm_p.startswith("../"):
-        return None, False
-    raw_repo = _resolve_workflow_input_expr(with_map.get("repository"), inputs_map)
+        return None, False, 0, False
+
+    used_bytes = 0
+    raw_repo_val = with_map.get("repository")
+    raw_repo: str | None = None
+    if isinstance(raw_repo_val, str):
+        exp_repo, b_repo, ex_repo = _interpolate_workflow_inputs_bounded(
+            raw_repo_val.strip(), inputs_map, budget_left=expansion_budget_left
+        )
+        used_bytes += b_repo
+        if ex_repo:
+            return None, False, used_bytes, True
+        raw_repo = exp_repo.strip()
     is_confirmed_foreign = False
     if raw_repo and not _WF_GITHUB_REPO_EXPR_RE.match(raw_repo) and "${{" not in raw_repo:
         repo_slug = _normalize_site_repo_slug(raw_repo)
@@ -2015,7 +2043,30 @@ def _extract_step_checkout(
         # Explicit self-checkouts (matching `site_repo_slug`) and unknown-site calls fail closed as candidate!
         if site_repo_slug is not None and repo_slug is not None and repo_slug != site_repo_slug:
             is_confirmed_foreign = True
-    return norm_p, is_confirmed_foreign
+
+    raw_path_val = with_map.get("path")
+    if not isinstance(raw_path_val, str):
+        return None, is_confirmed_foreign, used_bytes, False
+    exp_path, b_path, ex_path = _interpolate_workflow_inputs_bounded(
+        raw_path_val.strip(),
+        inputs_map,
+        budget_left=max(0, expansion_budget_left - used_bytes),
+    )
+    used_bytes += b_path
+    if ex_path:
+        return None, is_confirmed_foreign, used_bytes, True
+    raw_path = exp_path.strip()
+    if not raw_path:
+        return None, is_confirmed_foreign, used_bytes, False
+    # R22 H1: An unresolved `${{ ... }}` expression in a candidate checkout destination cannot be matched
+    # reliably against later reads; fail closed conservatively!
+    if "${{" in raw_path:
+        return None, is_confirmed_foreign, used_bytes, (not is_confirmed_foreign)
+    cleaned_p = _strip_leading_dot_slashes(raw_path)
+    norm_p = posixpath.normpath(cleaned_p.strip("/"))
+    if not norm_p or norm_p in (".", "..") or norm_p.startswith("../"):
+        return None, is_confirmed_foreign, used_bytes, False
+    return norm_p, is_confirmed_foreign, used_bytes, False
 
 
 def _extract_job_checkout_scope(
@@ -2030,7 +2081,7 @@ def _extract_job_checkout_scope(
     if not isinstance(steps, list):
         return cand_paths, foreign_paths
     for step in steps:
-        norm_p, is_confirmed_foreign = _extract_step_checkout(step, site_repo_slug=site_repo_slug)
+        norm_p, is_confirmed_foreign, _used, _unres = _extract_step_checkout(step, site_repo_slug=site_repo_slug)
         if norm_p is None:
             continue
         if is_confirmed_foreign:
@@ -2626,7 +2677,7 @@ def _extract_privileged_referenced_site_paths(
                 func_expr: ast.AST, _depth: int = 0
             ) -> tuple[set[tuple[str, str]], bool]:
                 if _depth > 12:
-                    return set(), False
+                    return set(), True
                 if isinstance(func_expr, ast.IfExp):
                     tb, hb = _resolve_call_targets(func_expr.body, _depth + 1)
                     to, ho = _resolve_call_targets(func_expr.orelse, _depth + 1)
@@ -2685,22 +2736,34 @@ def _extract_privileged_referenced_site_paths(
                         if isinstance(te, ast.Name):
                             flat_assigns.append((te.id, re_node))
 
-            def _expr_referenced_names(expr: ast.AST) -> set[str]:
+            # R21 H3 & R22 H2: Complete dependency discovery under the shared AST node budget (failing closed
+            # if exhausted; never silently truncating RHS name discovery at a fixed node limit).
+            dep_walk_nodes = 0
+
+            def _expr_referenced_names(expr: ast.AST) -> tuple[set[str], bool]:
+                nonlocal dep_walk_nodes
                 names: set[str] = set()
                 wl: list[ast.AST] = [expr]
-                seen_n = 0
-                while wl and seen_n < 64:
-                    seen_n += 1
+                dep_walk_nodes += 1
+                if dep_walk_nodes > MAX_PRIV_DEP_JSON_NODES:
+                    return set(), True
+                while wl:
                     nd = wl.pop()
                     if isinstance(nd, ast.Name):
                         names.add(nd.id)
-                    else:
-                        wl.extend(ast.iter_child_nodes(nd))
-                return names
+                    for ch in ast.iter_child_nodes(nd):
+                        dep_walk_nodes += 1
+                        if dep_walk_nodes > MAX_PRIV_DEP_JSON_NODES:
+                            return set(), True
+                        wl.append(ch)
+                return names, False
 
             alias_dependents: dict[str, list[int]] = {}
             for aidx, (_tname, arhs) in enumerate(flat_assigns):
-                for rname in _expr_referenced_names(arhs):
+                rnames, dep_exhausted = _expr_referenced_names(arhs)
+                if dep_exhausted:
+                    return True
+                for rname in rnames:
                     alias_dependents.setdefault(rname, []).append(aidx)
 
             alias_pending: list[int] = list(range(len(flat_assigns)))
@@ -2728,7 +2791,9 @@ def _extract_privileged_referenced_site_paths(
                         grew = True
                         alias_additions += delta
                 if isinstance(rhs, (ast.Name, ast.Attribute, ast.Call, ast.Subscript, ast.IfExp)):
-                    new_syms, _ = _resolve_call_targets(rhs)
+                    new_syms, dyn_h = _resolve_call_targets(rhs)
+                    if dyn_h:
+                        return True
                     # Do not record fallback `("builtins", x)` unless `rhs` actually resolved to a known API or builtin.
                     if isinstance(rhs, ast.Name) and rhs.id not in sym_aliases and not star_modules:
                         new_syms = {
@@ -2824,7 +2889,7 @@ def _extract_privileged_referenced_site_paths(
                         local_file_or_shell_funcs.add(caller_n)
                         fn_wl.append(caller_n)
 
-            def _synthesize_fstring_pat(jnode: ast.JoinedStr) -> str | None:
+            def _synthesize_fstring_pat(jnode: ast.JoinedStr) -> tuple[str | None, bool]:
                 parts_f: list[str] = []
                 total_f = 0
                 for fv in jnode.values:
@@ -2836,8 +2901,8 @@ def _extract_privileged_referenced_site_paths(
                             parts_f.append("*")
                             total_f += 1
                     if total_f > 1024:
-                        return None
-                return "".join(parts_f)
+                        return None, True
+                return "".join(parts_f), False
 
             def _is_path_shaped_fstring_pat(pat: str) -> bool:
                 return (
@@ -2846,27 +2911,37 @@ def _extract_privileged_referenced_site_paths(
                     and not any(ch.isspace() for ch in pat)
                 )
 
-            # Collect variable-assigned f-string patterns AND function-returned f-string patterns (R20 M1, R21 H4).
+            # Collect variable-assigned f-string patterns AND function-returned f-string patterns (R20 M1, R21 H4, R22 H3).
             var_fstring_pats: dict[str, list[str]] = {}
             func_return_fstring_pats: dict[str, list[str]] = {}
 
-            def _add_pat(store: dict[str, list[str]], key: str, pat_s: str) -> bool:
-                if key not in store and len(store) >= 256:
-                    return False
-                bucket = store.setdefault(key, [])
-                if len(bucket) < 16 and pat_s not in bucket:
+            def _add_pat(store: dict[str, list[str]], key: str, pat_s: str) -> tuple[bool, bool]:
+                """Insert `pat_s` under `key`, distinguishing `(inserted, exhausted)` so store limits fail closed (R22 H3)."""
+                bucket = store.get(key)
+                if bucket is not None:
+                    if pat_s in bucket:
+                        return False, False
+                    if len(bucket) >= MAX_PRIV_DEP_FSTRING_PATS_PER_KEY:
+                        return False, True
                     bucket.append(pat_s)
-                    return True
-                return False
+                    return True, False
+                if len(store) >= MAX_PRIV_DEP_FSTRING_KEYS:
+                    return False, True
+                store[key] = [pat_s]
+                return True, False
 
             for tname, rhs in flat_assigns:
                 if isinstance(rhs, ast.JoinedStr):
-                    pat_s = _synthesize_fstring_pat(rhs)
+                    pat_s, pat_exhausted = _synthesize_fstring_pat(rhs)
+                    if pat_exhausted:
+                        return True
                     if pat_s is not None:
-                        _add_pat(var_fstring_pats, tname, pat_s)
+                        _ins, store_exhausted = _add_pat(var_fstring_pats, tname, pat_s)
+                        if store_exhausted:
+                            return True
 
             # Propagate f-string patterns across variable copies (`q = p`), function returns (`return f"..."` / `return p`),
-            # and call assignments (`p = trust_path(i)`), converged with a budgeted worklist (R21 H4).
+            # and call assignments (`p = trust_path(i)`), converged with a budgeted worklist (R21 H4, R22 H3).
             f_edges_var: dict[str, list[tuple[str, str]]] = {}  # src_var -> [(kind: "var"|"fn", dst_name)]
             f_edges_fn: dict[str, list[tuple[str, str]]] = {}  # src_fn -> [(kind: "var"|"fn", dst_name)]
             for tname, rhs in flat_assigns:
@@ -2879,9 +2954,13 @@ def _extract_privileged_referenced_site_paths(
                     encl = _enclosing_func_name(node)
                     if encl:
                         if isinstance(node.value, ast.JoinedStr):
-                            pat_s = _synthesize_fstring_pat(node.value)
+                            pat_s, pat_exhausted = _synthesize_fstring_pat(node.value)
+                            if pat_exhausted:
+                                return True
                             if pat_s is not None:
-                                _add_pat(func_return_fstring_pats, encl, pat_s)
+                                _ins, store_exhausted = _add_pat(func_return_fstring_pats, encl, pat_s)
+                                if store_exhausted:
+                                    return True
                         elif isinstance(node.value, ast.Name):
                             f_edges_var.setdefault(node.value.id, []).append(("fn", encl))
                         elif isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
@@ -2908,7 +2987,10 @@ def _extract_privileged_referenced_site_paths(
                     dst_store = var_fstring_pats if dst_kind == "var" else func_return_fstring_pats
                     dst_grew = False
                     for ps in list(src_pats):
-                        if _add_pat(dst_store, dst_name, ps):
+                        inserted, store_exhausted = _add_pat(dst_store, dst_name, ps)
+                        if store_exhausted:
+                            return True
+                        if inserted:
                             dst_grew = True
                     if dst_grew and (dst_kind, dst_name) not in f_in_wl:
                         f_in_wl.add((dst_kind, dst_name))
@@ -3021,7 +3103,7 @@ def _extract_privileged_referenced_site_paths(
                 return False
 
             def _scan_exec_or_spawn_call(call_node: ast.Call, targets: set[tuple[str, str]]) -> bool:
-                """Decode `os.spawn*`, `os.exec*`, `asyncio.create_subprocess_exec`, and `pty.spawn` using exact parameter positions (R21 H5)."""
+                """Decode `os.spawn*`, `os.exec*`, `asyncio.create_subprocess_exec`, and `pty.spawn` using exact parameter positions, keyword bindings, and independent signature unions (R21 H5, R22 H4)."""
                 if any(kw.arg is None for kw in call_node.keywords):
                     return True
                 args = call_node.args
@@ -3036,17 +3118,25 @@ def _extract_privileged_referenced_site_paths(
                             prog_n = kw.value
                         elif kw.arg == "args" and argv_n is None:
                             argv_n = kw.value
+                    if prog_n is None and call_node.keywords:
+                        return True
                     if prog_n is not None and _scan_prog_and_argv_vec(prog_n, argv_n):
                         return True
-                if targets & (_PY_QUALIFIED_SPAWN_L | _PY_QUALIFIED_SPAWN_LE):
-                    # os.spawnl(mode, path, arg0, ...) / os.spawnle(mode, path, arg0, ..., env)
-                    is_le = bool(targets & _PY_QUALIFIED_SPAWN_LE)
-                    if any(isinstance(a, ast.Starred) for a in (args if is_le else args[:3])):
+                # R22 H4: Check ordinary variadic and env-variadic families INDEPENDENTLY so unioned
+                # callables (e.g. `spawnl if cond else spawnle`) never drop the last argument for `spawnl`!
+                if targets & _PY_QUALIFIED_SPAWN_L:
+                    # os.spawnl(mode, path, arg0, ...) / os.spawnlp(mode, file, arg0, ...)
+                    if any(isinstance(a, ast.Starred) for a in args[:3]) or call_node.keywords:
                         return True
                     if len(args) >= 2:
-                        prog_n = args[1]
-                        tail_n = list(args[3:-1] if is_le else args[3:])
-                        if _scan_argv_shell_invocation([prog_n, *tail_n]):
+                        if _scan_argv_shell_invocation([args[1], *args[3:]]):
+                            return True
+                if targets & _PY_QUALIFIED_SPAWN_LE:
+                    # os.spawnle(mode, path, arg0, ..., env) / os.spawnlpe(mode, file, arg0, ..., env)
+                    if any(isinstance(a, ast.Starred) for a in args) or call_node.keywords:
+                        return True
+                    if len(args) >= 2:
+                        if _scan_argv_shell_invocation([args[1], *args[3:-1]]):
                             return True
                 if targets & _PY_QUALIFIED_EXEC_V:
                     # os.execv(path, args), execvp(file, args), execve/execvpe(..., env)
@@ -3059,33 +3149,51 @@ def _extract_privileged_referenced_site_paths(
                             prog_n = kw.value
                         elif kw.arg == "args" and argv_n is None:
                             argv_n = kw.value
+                    if prog_n is None and call_node.keywords:
+                        return True
                     if prog_n is not None and _scan_prog_and_argv_vec(prog_n, argv_n):
                         return True
-                if targets & (_PY_QUALIFIED_EXEC_L | _PY_QUALIFIED_EXEC_LE):
-                    # os.execl(path, arg0, ...) / os.execle(path, arg0, ..., env)
-                    is_le = bool(targets & _PY_QUALIFIED_EXEC_LE)
-                    if any(isinstance(a, ast.Starred) for a in (args if is_le else args[:2])):
+                if targets & _PY_QUALIFIED_EXEC_L:
+                    # os.execl(path, arg0, ...) / os.execlp(file, arg0, ...)
+                    if any(isinstance(a, ast.Starred) for a in args[:2]) or call_node.keywords:
                         return True
                     if len(args) >= 1:
-                        prog_n = args[0]
-                        tail_n = list(args[2:-1] if is_le else args[2:])
-                        if _scan_argv_shell_invocation([prog_n, *tail_n]):
+                        if _scan_argv_shell_invocation([args[0], *args[2:]]):
+                            return True
+                if targets & _PY_QUALIFIED_EXEC_LE:
+                    # os.execle(path, arg0, ..., env) / os.execlpe(file, arg0, ..., env)
+                    if any(isinstance(a, ast.Starred) for a in args) or call_node.keywords:
+                        return True
+                    if len(args) >= 1:
+                        if _scan_argv_shell_invocation([args[0], *args[2:-1]]):
                             return True
                 if targets & _PY_QUALIFIED_ASYNC_EXEC:
                     # asyncio.create_subprocess_exec(program, *args, ...)
-                    if args and _scan_argv_shell_invocation(args):
-                        return True
-                if targets & _PY_QUALIFIED_PTY_SPAWN:
-                    # pty.spawn(argv, ...)
                     if args:
-                        a0 = args[0]
-                        if isinstance(a0, ast.Starred):
+                        if _scan_argv_shell_invocation(args):
                             return True
-                        if isinstance(a0, (ast.List, ast.Tuple)):
-                            if _scan_argv_shell_invocation(a0.elts):
+                    else:
+                        prog_kw = next((kw.value for kw in call_node.keywords if kw.arg == "program"), None)
+                        if prog_kw is not None and _scan_argv_shell_invocation([prog_kw]):
+                            return True
+                if targets & _PY_QUALIFIED_PTY_SPAWN:
+                    # pty.spawn(argv, master_read=..., stdin_read=...) — supports positional OR `argv=` keyword (R22 H4)!
+                    argv_node_pty: ast.AST | None = args[0] if args else None
+                    if argv_node_pty is None:
+                        for kw in call_node.keywords:
+                            if kw.arg == "argv":
+                                argv_node_pty = kw.value
+                                break
+                    if argv_node_pty is not None:
+                        if isinstance(argv_node_pty, ast.Starred):
+                            return True
+                        if isinstance(argv_node_pty, (ast.List, ast.Tuple)):
+                            if _scan_argv_shell_invocation(argv_node_pty.elts):
                                 return True
-                        elif _scan_argv_shell_invocation([a0]):
+                        elif _scan_argv_shell_invocation([argv_node_pty]):
                             return True
+                    elif call_node.keywords:
+                        return True
                 return False
 
             # Pass 3: Scan literals, consumer-scoped/returned f-strings, and resolved shell/subprocess/exec/spawn calls.
@@ -3124,7 +3232,9 @@ def _extract_privileged_referenced_site_paths(
                 elif isinstance(node, ast.JoinedStr):
                     cclass = _fstring_consumer_class(node)
                     if cclass in ("consumer", "other", "return"):
-                        joined_pat = _synthesize_fstring_pat(node)
+                        joined_pat, pat_exhausted = _synthesize_fstring_pat(node)
+                        if pat_exhausted:
+                            return True
                         if joined_pat is not None:
                             # For file/shell consumers emit any synthesized glob; for returned values and
                             # unknown calls retain path-shaped patterns (R20 M1, R21 H4).
@@ -3368,6 +3478,24 @@ def _extract_privileged_referenced_site_paths(
                         return True
             return False
 
+        input_expansion_bytes = 0
+
+        def _expand_inputs_budgeted(
+            raw: str, inputs_map: Mapping[str, str] | None
+        ) -> tuple[str, bool]:
+            """Expand `${{ inputs.<k> }}` under the shared cumulative `MAX_PRIV_DEP_INPUT_EXPANSION_BYTES` budget (R22 H1, M1)."""
+            nonlocal input_expansion_bytes
+            if "${{" not in raw or not inputs_map:
+                return raw, False
+            budget_left = MAX_PRIV_DEP_INPUT_EXPANSION_BYTES - input_expansion_bytes
+            expanded, used_b, exhausted = _interpolate_workflow_inputs_bounded(
+                raw, inputs_map, budget_left=budget_left
+            )
+            input_expansion_bytes += used_b
+            if exhausted or input_expansion_bytes > MAX_PRIV_DEP_INPUT_EXPANSION_BYTES:
+                return "", True
+            return expanded, False
+
         def _scan_workflow_node(
             root_obj: Any,
             *,
@@ -3389,7 +3517,9 @@ def _extract_privileged_referenced_site_paths(
                 if isinstance(cur, str):
                     to_scan = [cur]
                     if inputs_map and "${{" in cur:
-                        subst = _substitute_inputs_inline(cur, inputs_map)
+                        subst, exp_exhausted = _expand_inputs_budgeted(cur, inputs_map)
+                        if exp_exhausted:
+                            return True
                         if subst != cur:
                             to_scan.append(subst)
                     for sval in to_scan:
@@ -3617,7 +3747,8 @@ def _extract_privileged_referenced_site_paths(
             act_doc: Mapping[str, Any],
             step_with: Any,
             parent_inputs: Mapping[str, str] | None,
-        ) -> dict[str, str]:
+        ) -> tuple[dict[str, str], bool]:
+            """Resolve declared defaults + caller `with:` using bounded inline interpolation (R22 H1, M1)."""
             out_inputs: dict[str, str] = {}
             declared_inputs = act_doc.get("inputs")
             if isinstance(declared_inputs, dict):
@@ -3629,10 +3760,11 @@ def _extract_privileged_referenced_site_paths(
             if isinstance(step_with, dict):
                 for wk, wv in step_with.items():
                     if isinstance(wk, str) and isinstance(wv, str):
-                        resolved = _resolve_workflow_input_expr(wv, parent_inputs)
-                        if resolved is not None:
-                            out_inputs[wk] = resolved
-            return out_inputs
+                        resolved, exp_exhausted = _expand_inputs_budgeted(wv, parent_inputs)
+                        if exp_exhausted:
+                            return {}, True
+                        out_inputs[wk] = resolved.strip()
+            return out_inputs, False
 
         def _apply_steps_with_composite_effects(
             steps: list[Any],
@@ -3646,8 +3778,8 @@ def _extract_privileged_referenced_site_paths(
             visiting: frozenset[str] = frozenset(),
             scan_steps: bool = True,
         ) -> tuple[frozenset[str], frozenset[str], frozenset[str], bool]:
-            """Execute steps in order with immutable scope reuse, budgeted trie rebuilds, exact unconditional/conditional composite merges, and input-aware action scanning (R20 H1, R21 H1/H2/M1/M2)."""
-            nonlocal resolve_steps
+            """Execute steps in order with immutable scope reuse, budgeted trie rebuilds, exact unconditional/conditional composite merges, and unified bounded input interpolation (R20-R22)."""
+            nonlocal resolve_steps, input_expansion_bytes
             fc_state: frozenset[str] = init_cand
             ff_state: frozenset[str] = init_foreign
             union_cand_state: frozenset[str] = init_cand
@@ -3665,9 +3797,16 @@ def _extract_privileged_referenced_site_paths(
                 fc_next = fc_state
                 ff_next = ff_state
 
-                co_path, is_foreign = _extract_step_checkout(
-                    step, site_repo_slug=site_repo_slug, inputs_map=inputs_map
+                exp_left = MAX_PRIV_DEP_INPUT_EXPANSION_BYTES - input_expansion_bytes
+                co_path, is_foreign, co_exp_bytes, co_unresolved = _extract_step_checkout(
+                    step,
+                    site_repo_slug=site_repo_slug,
+                    inputs_map=inputs_map,
+                    expansion_budget_left=exp_left,
                 )
+                input_expansion_bytes += co_exp_bytes
+                if co_unresolved or input_expansion_bytes > MAX_PRIV_DEP_INPUT_EXPANSION_BYTES:
+                    return frozenset(), frozenset(), frozenset(), True
                 if co_path is not None:
                     if is_foreign:
                         if not step_is_cond:
@@ -3681,8 +3820,11 @@ def _extract_privileged_referenced_site_paths(
                 else:
                     raw_uses = step.get("uses")
                     if isinstance(raw_uses, str):
+                        uses_expanded, uses_exp_exhausted = _expand_inputs_budgeted(raw_uses, inputs_map)
+                        if uses_exp_exhausted:
+                            return frozenset(), frozenset(), frozenset(), True
                         act_rels, exhausted = _resolve_local_action_targets(
-                            raw_uses, rel_dir=rel_dir, trie=trie_state, foreign_prefixes=ff_state
+                            uses_expanded, rel_dir=rel_dir, trie=trie_state, foreign_prefixes=ff_state
                         )
                         if exhausted:
                             return frozenset(), frozenset(), frozenset(), True
@@ -3705,7 +3847,11 @@ def _extract_privileged_referenced_site_paths(
                                 and isinstance(act_doc.get("runs"), dict)
                                 and isinstance(act_doc["runs"].get("steps"), list)
                             ):
-                                child_inputs = _build_child_action_inputs(act_doc, step.get("with"), inputs_map)
+                                child_inputs, ci_exhausted = _build_child_action_inputs(
+                                    act_doc, step.get("with"), inputs_map
+                                )
+                                if ci_exhausted:
+                                    return frozenset(), frozenset(), frozenset(), True
                                 cache_key = (
                                     act_rel,
                                     fc_next,
@@ -4023,7 +4169,9 @@ def _extract_privileged_referenced_site_paths(
                     except _WorkflowYamlUnsupported:
                         return _bind_all_conservatively()
                     parsed_action_cache[rel] = act_doc
-                default_inputs = _build_child_action_inputs(act_doc, None, None)
+                default_inputs, di_exhausted = _build_child_action_inputs(act_doc, None, None)
+                if di_exhausted:
+                    return _bind_all_conservatively()
                 runs_obj = act_doc.get("runs")
                 if isinstance(runs_obj, dict) and isinstance(runs_obj.get("steps"), list):
                     standalone_key = (
