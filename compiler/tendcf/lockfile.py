@@ -711,33 +711,38 @@ def load_site_lock(
     site_root_fd: int | None = None,
     nofollow_root: bool = False,
     require_canonical: bool = True,
+    enforce_exact_name: bool = True,
 ) -> SiteLock:
     """Read, canonical-check, and validate a `site.lock` file anchored to a parent dir_fd.
 
-    When `site_root` or `site_root_fd` is provided, enforces exact basename `site.lock`,
+    When `site_root` or `site_root_fd` is provided, enforces exact basename `site.lock`
+    (unless `enforce_exact_name=False` for explicit standalone `--site-lock` paths),
     exact casing in the anchored directory, and reads strictly via `dir_fd` so concurrent
     directory rebinds cannot redirect the open to an external file.
     """
     if site_root_fd is not None:
-        if path.name != SITE_LOCK_FILENAME:
+        if not path.name or path.name in (".", ".."):
+            raise LockfileError(f"invalid site lockfile path: {path}")
+        if enforce_exact_name and path.name != SITE_LOCK_FILENAME:
             raise LockfileError(
                 f"site lockfile must be named {SITE_LOCK_FILENAME!r}, got {path.name!r}: {path}"
             )
+        leaf_name = SITE_LOCK_FILENAME if enforce_exact_name else path.name
         display_root = site_root if site_root is not None else path.parent
         exact, case_mismatch = _find_exact_name_in_fd(
-            site_root_fd, SITE_LOCK_FILENAME, label="site directory", display_dir=display_root
+            site_root_fd, leaf_name, label="site directory", display_dir=display_root
         )
         if not exact:
             if case_mismatch is not None:
                 raise LockfileError(
                     f"site lockfile under {display_root} has wrong casing: "
-                    f"found {case_mismatch!r}, expected exact {SITE_LOCK_FILENAME!r}"
+                    f"found {case_mismatch!r}, expected exact {leaf_name!r}"
                 )
-            raise LockfileError(f"cannot open site lockfile {display_root / SITE_LOCK_FILENAME}: not found")
-        display_path = display_root / SITE_LOCK_FILENAME
+            raise LockfileError(f"cannot open site lockfile {display_root / leaf_name}: not found")
+        display_path = display_root / leaf_name
         raw = _read_leaf_from_dir_fd(
             site_root_fd,
-            SITE_LOCK_FILENAME,
+            leaf_name,
             display_path=display_path,
             label="site lockfile",
             max_bytes=MAX_SITE_LOCK_BYTES,

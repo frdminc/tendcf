@@ -1152,3 +1152,240 @@ def test_r1_m5_git_mode_parity_uses_owner_exec_bit_s_ixusr_only(tmp_path: Path) 
         read_verified_cached_foreign_input(cache, locked)
     os.chmod(exec_f, 0o700)
     assert read_verified_cached_foreign_input(cache, locked).tree == tree
+
+
+# ---------------------------------------------------------------------------
+# 6. PR #130 Round 2 frontier review regressions (H1, H2, M1, M2, L1)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_h1_explicit_site_lock_pins_parent_fd_and_ancestry_walk_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import tendcf.input_cache as ic_mod
+    import tendcf.lock_cli as lcli_mod
+
+    priv = tmp_path / "priv-standalone-lock"
+    priv.mkdir()
+    moved_priv = tmp_path / "moved-standalone-lock"
+    alice_repo = tmp_path / "alice-r2-h1"
+    rev, tree = _init_git_repo(alice_repo, {"services.yml": (_alice_services_yaml(), 0o644)})
+    lock_p = _write_canonical_lock(
+        priv,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev,
+                "tree": tree,
+                "namespace": "alice",
+            }
+        },
+    )
+
+    # 1. Standalone `--site-lock`: rename `priv` -> `moved_priv` right after lock load,
+    #    then point `--input-cache` inside `moved_priv`. Pinned `site_root_fd` MUST still
+    #    detect kernel-inode overlap and REFUSE!
+    orig_load_lock = lcli_mod.load_site_lock
+    swapped = {"done": False}
+
+    def _swap_after_lock(*args: Any, **kwargs: Any) -> Any:
+        res = orig_load_lock(*args, **kwargs)
+        if not swapped["done"]:
+            swapped["done"] = True
+            priv.rename(moved_priv)
+        return res
+
+    monkeypatch.setattr(lcli_mod, "load_site_lock", _swap_after_lock)
+    cache_inside_moved = moved_priv / "sneaky-cache"
+    rc = cli_mod.main(
+        [
+            "lock", "cache-input",
+            "--namespace", "alice",
+            "--repo", str(alice_repo),
+            "--site-lock", str(lock_p),
+            "--input-cache", str(cache_inside_moved),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert swapped["done"] is True
+    assert rc == 2
+    assert "overlaps site-private" in err
+    assert not cache_inside_moved.exists()
+    monkeypatch.undo()
+
+    # 2. `_walk_fd_ancestor_inodes` MUST fail closed if `os.open("..", ...)` fails!
+    orig_open = os.open
+
+    def _deny_dotdot(path: Any, *args: Any, **kwargs: Any) -> int:
+        if path == ".." and "dir_fd" in kwargs:
+            raise PermissionError("EACCES on parent")
+        return orig_open(path, *args, **kwargs)
+
+    d_fd, _ = open_trusted_dir_fd(moved_priv, label="moved priv")
+    try:
+        monkeypatch.setattr(ic_mod.os, "open", _deny_dotdot)
+        with pytest.raises(InputCacheError, match="cannot verify directory ancestry"):
+            ic_mod._walk_fd_ancestor_inodes(d_fd)
+    finally:
+        monkeypatch.undo()
+        os.close(d_fd)
+
+
+def test_r2_h2_corrupt_entry_repair_quarantines_without_recursive_deletion(
+    tmp_path: Path,
+) -> None:
+    alice_repo = tmp_path / "alice-r2-h2"
+    rev, tree = _init_git_repo(alice_repo, {"services.yml": (_alice_services_yaml(), 0o644)})
+    lock_dir = tmp_path / "priv-r2-h2"
+    lock_dir.mkdir()
+    lock_p = _write_canonical_lock(
+        lock_dir,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev,
+                "tree": tree,
+                "namespace": "alice",
+            }
+        },
+    )
+    locked = load_site_lock(lock_p).foreign_by_namespace["alice"]
+    cache = tmp_path / "cache-r2-h2"
+
+    # Plant a corrupt entry containing an untrusted nested subtree (simulating a nested mount).
+    corrupt_dir = cache / tree / "nested-mount"
+    corrupt_dir.mkdir(parents=True)
+    precious = corrupt_dir / "precious.txt"
+    precious.write_bytes(b"DO-NOT-DELETE")
+
+    verified = cache_input_from_local_git_repo(alice_repo, locked, cache)
+    assert verified.tree == tree
+    assert (cache / tree / "services.yml").is_file()
+    assert not (cache / tree / "nested-mount").exists()
+
+    # Untrusted old entry MUST be quarantined intact under `.corrupt-*`, NOT recursively deleted!
+    quarantined = [p for p in cache.iterdir() if p.name.startswith(f".corrupt-{tree[:12]}-")]
+    assert len(quarantined) == 1
+    assert (quarantined[0] / "nested-mount" / "precious.txt").read_bytes() == b"DO-NOT-DELETE"
+
+
+def test_r2_m1_cache_creation_verifies_parent_before_mkdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tendcf.input_cache as ic_mod
+
+    priv = tmp_path / "priv-r2-m1"
+    priv.mkdir()
+    alice_repo = tmp_path / "alice-r2-m1"
+    rev, tree = _init_git_repo(alice_repo, {"services.yml": (_alice_services_yaml(), 0o644)})
+    lock_p = _write_canonical_lock(
+        priv,
+        {
+            "alice": {
+                "type": "git",
+                "url": "https://github.com/alice/site-shared",
+                "ref": "main",
+                "rev": rev,
+                "tree": tree,
+                "namespace": "alice",
+            }
+        },
+    )
+    locked = load_site_lock(lock_p).foreign_by_namespace["alice"]
+
+    parent_dir = tmp_path / "parent-r2-m1"
+    parent_dir.mkdir()
+    moved_parent = tmp_path / "moved-parent-r2-m1"
+    cache_target = parent_dir / "new-level-1" / "inputs"
+
+    # Swap `parent_dir` -> symlink to `priv` RIGHT AFTER `assert_isolated_input_cache_path`
+    # and BEFORE `_open_or_create_isolated_cache_dir_fd` calls `os.mkdir`!
+    orig_assert = ic_mod.assert_isolated_input_cache_path
+    swapped = {"done": False}
+
+    def _swap_before_mkdir(*args: Any, **kwargs: Any) -> Path:
+        res = orig_assert(*args, **kwargs)
+        if not swapped["done"]:
+            swapped["done"] = True
+            parent_dir.rename(moved_parent)
+            parent_dir.symlink_to(priv)
+        return res
+
+    site_fd, site_canonical = open_trusted_dir_fd(priv, label="priv-r2-m1")
+    try:
+        monkeypatch.setattr(ic_mod, "assert_isolated_input_cache_path", _swap_before_mkdir)
+        with pytest.raises(InputCacheError, match="symlink|overlaps site-private"):
+            cache_input_from_local_git_repo(
+                alice_repo, locked, cache_target, site_root=site_canonical, site_root_fd=site_fd
+            )
+        assert swapped["done"] is True
+        # ZERO directories created inside `priv`!
+        assert not (priv / "new-level-1").exists()
+    finally:
+        monkeypatch.undo()
+        os.close(site_fd)
+
+
+def test_r2_m2_streaming_ls_tree_handles_long_shared_prefix_above_4mib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tendcf.input_cache as ic_mod
+
+    # Build 4,000 short filenames under a 1,100-byte shared directory prefix (~4.6 MiB raw ls-tree output,
+    # well within MAX_CACHED_TREE_ENTRIES=4096 and MAX_CACHED_TREE_DEPTH=32!).
+    prefix_parts = [f"seg{i:02d}_" + ("x" * 100) for i in range(10)]
+    prefix = "/".join(prefix_parts)
+    assert len(prefix) > 1050
+    oid = "e" * 40
+    records = [f"100644 blob {oid}\tservices.yml\x00".encode("ascii")]
+    for idx in range(4000):
+        records.append(f"100644 blob {oid}\t{prefix}/f{idx:04d}\x00".encode("ascii"))
+    stream = b"".join(records)
+    assert len(stream) > 4 * 1024 * 1024
+
+    def _fake_run_git_bounded(*args: Any, on_stdout_chunk: Any = None, **kwargs: Any) -> tuple[int, bytes, bytes]:
+        assert on_stdout_chunk is not None
+        step = 65536
+        for off in range(0, len(stream), step):
+            on_stdout_chunk(stream[off : off + step])
+        return 0, b"", b""
+
+    monkeypatch.setattr(ic_mod, "_run_git_bounded", _fake_run_git_bounded)
+    blobs = ic_mod._enumerate_raw_tree_blobs(
+        tmp_path, "f" * 40, expected_hash_len=40, label="long-prefix-test"
+    )
+    assert len(blobs) == 4001
+
+    # Single record exceeding MAX_LS_TREE_RECORD_BYTES is still refused immediately.
+    huge_rec = f"100644 blob {oid}\t{'a' * (ic_mod.MAX_LS_TREE_RECORD_BYTES + 16)}\x00".encode("ascii")
+
+    def _fake_huge(*args: Any, on_stdout_chunk: Any = None, **kwargs: Any) -> tuple[int, bytes, bytes]:
+        on_stdout_chunk(huge_rec)
+        return 0, b"", b""
+
+    monkeypatch.setattr(ic_mod, "_run_git_bounded", _fake_huge)
+    with pytest.raises(InputCacheError, match="ls-tree record exceeds"):
+        ic_mod._enumerate_raw_tree_blobs(tmp_path, "f" * 40, expected_hash_len=40, label="huge-rec")
+
+
+def test_r2_l1_cat_file_failure_does_not_leak_binary_stdout_in_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tendcf.input_cache as ic_mod
+
+    monkeypatch.setattr(
+        ic_mod,
+        "_run_git_bounded",
+        lambda *args, **kwargs: (1, b"SECRET-BINARY-BLOB-PAYLOAD-XYZ", b""),
+    )
+    with pytest.raises(InputCacheError) as exc_info:
+        ic_mod._read_raw_git_blobs_batch(
+            tmp_path, [(b"100644", b"a" * 40, ("services.yml",))], label="l1-test"
+        )
+    msg = str(exc_info.value)
+    assert "exit 1" in msg and "<no stderr>" in msg
+    assert "SECRET-BINARY-BLOB-PAYLOAD-XYZ" not in msg

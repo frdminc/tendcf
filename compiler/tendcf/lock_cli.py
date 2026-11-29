@@ -98,7 +98,19 @@ def _open_lock_and_cache(
 
         if args.site_lock is not None:
             lock_p = Path(args.site_lock).expanduser()
-            site_lock = load_site_lock(lock_p, schemas=schemas)
+            if site_root_fd is None:
+                site_root_fd, site_root_resolved = open_trusted_dir_fd(
+                    lock_p.parent, label="site lockfile parent directory", nofollow=False
+                )
+                site_lock = load_site_lock(
+                    lock_p,
+                    schemas=schemas,
+                    site_root=site_root_resolved,
+                    site_root_fd=site_root_fd,
+                    enforce_exact_name=False,
+                )
+            else:
+                site_lock = load_site_lock(lock_p, schemas=schemas)
         elif site_root_fd is not None and site_root_resolved is not None:
             site_lock = find_and_load_site_lock(
                 site_root_resolved, schemas=schemas, site_root_fd=site_root_fd

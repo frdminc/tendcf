@@ -40,7 +40,7 @@ import selectors
 import stat
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -61,7 +61,7 @@ MAX_CACHED_TREE_FILES = MAX_CACHED_TREE_ENTRIES  # alias for backwards compatibi
 MAX_CACHED_TREE_DEPTH = 32
 MAX_CACHED_TREE_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB per file
 MAX_CACHED_TREE_TOTAL_BYTES = 32 * 1024 * 1024  # 32 MiB total tree payload
-MAX_LS_TREE_BYTES = 4 * 1024 * 1024
+MAX_LS_TREE_RECORD_BYTES = 8192  # single NUL-delimited ls-tree record cap
 MAX_GIT_STDERR_BYTES = 64 * 1024
 GIT_SUBPROCESS_TIMEOUT = 30.0
 
@@ -123,20 +123,39 @@ def _git_tree_digest(entries: list[tuple[bytes, bytes, bytes]], hash_fn) -> byte
 
 
 def _walk_fd_ancestor_inodes(start_fd: int) -> set[tuple[int, int]]:
-    """Return `(st_dev, st_ino)` for `start_fd` and every directory ancestor up to `/`."""
+    """Return `(st_dev, st_ino)` for `start_fd` and every directory ancestor up to `/`.
+
+    Fails closed (`InputCacheError`) if opening any parent directory fails before
+    reaching the filesystem root, so a partial ancestor set can never pass a
+    disjointness check.
+    """
     inodes: set[tuple[int, int]] = set()
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     cur_fd = os.dup(start_fd)
     try:
         while True:
-            st = os.fstat(cur_fd)
+            try:
+                st = os.fstat(cur_fd)
+            except OSError as exc:
+                raise InputCacheError(f"cannot inspect directory descriptor during ancestry walk: {exc}") from exc
             key = (st.st_dev, st.st_ino)
-            if key in inodes:
-                break
             inodes.add(key)
             try:
                 parent_fd = os.open("..", dir_flags, dir_fd=cur_fd)
-            except OSError:
+            except OSError as exc:
+                raise InputCacheError(
+                    f"cannot verify directory ancestry (failed opening parent directory): {exc}"
+                ) from exc
+            try:
+                pst = os.fstat(parent_fd)
+            except OSError as exc:
+                os.close(parent_fd)
+                raise InputCacheError(
+                    f"cannot inspect parent directory during ancestry walk: {exc}"
+                ) from exc
+            pkey = (pst.st_dev, pst.st_ino)
+            if pkey == key or pkey in inodes:
+                os.close(parent_fd)
                 break
             os.close(cur_fd)
             cur_fd = parent_fd
@@ -154,6 +173,7 @@ def _verify_cache_fd_disjoint_from_site(
     *,
     site_root: Path | None = None,
     site_root_fd: int | None = None,
+    allow_ancestor_of_site: bool = False,
 ) -> None:
     """Prove `cache_fd` is non-symlink, matches `resolved_cache`, and is disjoint from site-private."""
     try:
@@ -185,23 +205,30 @@ def _verify_cache_fd_disjoint_from_site(
         site_id = (st_site.st_dev, st_site.st_ino)
         cache_id = (st_cache_fd.st_dev, st_cache_fd.st_ino)
         cache_ancestors = _walk_fd_ancestor_inodes(cache_fd)
-        site_ancestors = _walk_fd_ancestor_inodes(site_root_fd)
-        if site_id in cache_ancestors or cache_id in site_ancestors:
+        if site_id in cache_ancestors:
             raise InputCacheError(
                 f"input cache directory {resolved_cache} overlaps site-private directory "
                 f"({site_root or '<pinned site>'}); keep the offline input cache outside site-private"
             )
+        if not allow_ancestor_of_site:
+            site_ancestors = _walk_fd_ancestor_inodes(site_root_fd)
+            if cache_id in site_ancestors:
+                raise InputCacheError(
+                    f"input cache directory {resolved_cache} overlaps site-private directory "
+                    f"({site_root or '<pinned site>'}); keep the offline input cache outside site-private"
+                )
 
     if site_root is not None:
         try:
             site_cmp = site_root if site_root_fd is not None else site_root.resolve(strict=False)
         except (OSError, RuntimeError) as exc:
             raise InputCacheError(f"cannot resolve site directory {site_root}: {exc}") from exc
-        if (
-            resolved_cache == site_cmp
-            or resolved_cache.is_relative_to(site_cmp)
-            or site_cmp.is_relative_to(resolved_cache)
-        ):
+        if resolved_cache == site_cmp or resolved_cache.is_relative_to(site_cmp):
+            raise InputCacheError(
+                f"input cache directory {resolved_cache} overlaps site-private directory ({site_cmp}); "
+                "keep the offline input cache outside site-private"
+            )
+        if not allow_ancestor_of_site and site_cmp.is_relative_to(resolved_cache):
             raise InputCacheError(
                 f"input cache directory {resolved_cache} overlaps site-private directory ({site_cmp}); "
                 "keep the offline input cache outside site-private"
@@ -637,7 +664,8 @@ def _run_git_bounded(
     *,
     label: str,
     stdin_bytes: bytes | None = None,
-    max_stdout_bytes: int = 1024 * 1024,
+    max_stdout_bytes: int | None = 1024 * 1024,
+    on_stdout_chunk: Callable[[bytes], None] | None = None,
     max_stderr_bytes: int = MAX_GIT_STDERR_BYTES,
     timeout: float = GIT_SUBPROCESS_TIMEOUT,
 ) -> tuple[int, bytes, bytes]:
@@ -711,13 +739,16 @@ def _run_git_bounded(
                         fileobj.close()
                         continue
                     stdout_total += len(chunk)
-                    if stdout_total > max_stdout_bytes:
+                    if max_stdout_bytes is not None and stdout_total > max_stdout_bytes:
                         proc.kill()
                         proc.wait(timeout=5.0)
                         raise InputCacheError(
                             f"git {label} stdout exceeded {max_stdout_bytes} bytes"
                         )
-                    stdout_chunks.append(chunk)
+                    if on_stdout_chunk is not None:
+                        on_stdout_chunk(chunk)
+                    else:
+                        stdout_chunks.append(chunk)
                 elif tag == "stderr":
                     try:
                         chunk = os.read(fileobj.fileno(), 65536)
@@ -772,42 +803,25 @@ def _run_git_stdout(resolved_repo: Path, args: list[str], *, label: str) -> str:
 def _enumerate_raw_tree_blobs(
     resolved_repo: Path, tree_hash: str, *, expected_hash_len: int, label: str
 ) -> list[tuple[bytes, bytes, tuple[str, ...]]]:
-    """Enumerate raw Git tree blobs via `git ls-tree -r -z --full-tree` (ignores `.gitattributes`).
+    """Stream raw Git tree blobs via `git ls-tree -r -z --full-tree` (ignores `.gitattributes`).
 
-    Returns `[(mode_bytes, oid_bytes, path_parts), ...]`, enforcing the exact same
-    `MAX_CACHED_TREE_ENTRIES` (files + distinct dirs), `MAX_CACHED_TREE_DEPTH`,
-    non-symlink/non-submodule, non-`.git`, and case-collision rules as on-disk verification.
+    Parses NUL-delimited records incrementally as chunks arrive (killing `git`
+    immediately on budget overflow without buffering an arbitrary multi-megabyte
+    listing), enforcing `MAX_CACHED_TREE_ENTRIES` (files + distinct dirs),
+    `MAX_CACHED_TREE_DEPTH`, per-record size cap (`MAX_LS_TREE_RECORD_BYTES`),
+    non-symlink/non-submodule, non-`.git`, and case-collision rules.
     """
-    rc, out, err = _run_git_bounded(
-        resolved_repo,
-        ["ls-tree", "-r", "-z", "--full-tree", "--", tree_hash],
-        label=f"ls-tree {label}",
-        max_stdout_bytes=MAX_LS_TREE_BYTES,
-    )
-    if rc != 0:
-        detail = (err or out).decode("utf-8", errors="replace").strip()
-        raise InputCacheError(f"git ls-tree for {label} failed (exit {rc}): {detail}")
-    if not out:
-        raise InputCacheError(f"{label}: Git tree {tree_hash} is empty")
-    if not out.endswith(b"\x00"):
-        raise InputCacheError(f"{label}: malformed git ls-tree output (missing NUL terminator)")
-
     blobs: list[tuple[bytes, bytes, tuple[str, ...]]] = []
     seen_dirs: set[tuple[str, ...]] = set()
     seen_files: set[tuple[str, ...]] = set()
     seen_folded_by_dir: dict[tuple[str, ...], dict[str, str]] = {}
     entry_count = 0
+    buf = bytearray()
 
-    pos = 0
-    end = len(out)
-    while pos < end:
-        nul = out.find(b"\x00", pos)
-        if nul == -1:
-            break
-        rec = out[pos:nul]
-        pos = nul + 1
+    def _process_record(rec: bytes) -> None:
+        nonlocal entry_count
         if not rec:
-            continue
+            return
         tab = rec.find(b"\t")
         if tab == -1:
             raise InputCacheError(f"{label}: malformed ls-tree record {rec!r}")
@@ -842,7 +856,6 @@ def _enumerate_raw_tree_blobs(
             raise InputCacheError(f"{label}: duplicate path {path_str!r} in Git tree")
         seen_files.add(parts)
 
-        # Register ancestor directories + leaf and enforce unified entry count budget incrementally.
         for idx in range(len(parts)):
             parent_key = parts[:idx]
             comp = parts[idx]
@@ -873,8 +886,40 @@ def _enumerate_raw_tree_blobs(
             )
         blobs.append((mode_b, oid_b, parts))
 
+    def _on_chunk(chunk: bytes) -> None:
+        buf.extend(chunk)
+        start = 0
+        while True:
+            nul = buf.find(b"\x00", start)
+            if nul == -1:
+                break
+            if nul - start > MAX_LS_TREE_RECORD_BYTES:
+                raise InputCacheError(
+                    f"{label}: git ls-tree record exceeds {MAX_LS_TREE_RECORD_BYTES} bytes"
+                )
+            _process_record(bytes(buf[start:nul]))
+            start = nul + 1
+        if start:
+            del buf[:start]
+        if len(buf) > MAX_LS_TREE_RECORD_BYTES:
+            raise InputCacheError(
+                f"{label}: git ls-tree record exceeds {MAX_LS_TREE_RECORD_BYTES} bytes"
+            )
+
+    rc, _, err = _run_git_bounded(
+        resolved_repo,
+        ["ls-tree", "-r", "-z", "--full-tree", "--", tree_hash],
+        label=f"ls-tree {label}",
+        max_stdout_bytes=None,
+        on_stdout_chunk=_on_chunk,
+    )
+    if rc != 0:
+        detail = err.decode("utf-8", errors="replace").strip() or "<no stderr>"
+        raise InputCacheError(f"git ls-tree for {label} failed (exit {rc}): {detail}")
+    if buf:
+        raise InputCacheError(f"{label}: malformed git ls-tree output (missing NUL terminator)")
     if not blobs:
-        raise InputCacheError(f"{label}: Git tree {tree_hash} contains no regular files")
+        raise InputCacheError(f"{label}: Git tree {tree_hash} is empty")
     return blobs
 
 
@@ -895,7 +940,8 @@ def _read_raw_git_blobs_batch(
         max_stdout_bytes=max_batch_out,
     )
     if rc != 0:
-        detail = (err or out).decode("utf-8", errors="replace").strip()
+        # Never dump raw binary cat-file stdout into diagnostics; report status + bounded stderr only.
+        detail = err.decode("utf-8", errors="replace").strip() or "<no stderr>"
         raise InputCacheError(f"git cat-file --batch for {label} failed (exit {rc}): {detail}")
 
     results: list[tuple[bytes, tuple[str, ...], bytes]] = []
@@ -1002,47 +1048,161 @@ def _write_blob_under_dir_fd(
             os.close(fd)
 
 
-def _rmtree_dir_fd(parent_fd: int, name: str) -> None:
-    """Recursively remove `name` strictly relative to `parent_fd` without following symlinks."""
-    try:
-        st = os.lstat(name, dir_fd=parent_fd)
-    except FileNotFoundError:
-        return
-    except OSError:
-        return
-    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
-        try:
-            os.unlink(name, dir_fd=parent_fd)
-        except OSError:
-            pass
-        return
+def _rmtree_stage_dir_fd(
+    parent_fd: int,
+    name: str,
+    *,
+    max_depth: int = MAX_CACHED_TREE_DEPTH + 1,
+    max_entries: int = MAX_CACHED_TREE_ENTRIES + 1,
+) -> None:
+    """Bounded dir-fd-relative cleanup strictly for OUR OWN freshly staged `.stage-*` directory.
 
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        child_fd = os.open(name, dir_flags, dir_fd=parent_fd)
-    except OSError:
-        return
-    try:
-        dup_fd = os.dup(child_fd)
-        entries: list[str] = []
+    Never called on untrusted pre-existing cache entries (corrupt destinations are
+    quarantined as `.corrupt-*` without recursive deletion so nested mount points
+    or unbounded trees can never be traversed or deleted).
+    """
+    visited = 0
+
+    def _rec(cur_parent_fd: int, target_name: str, depth: int) -> None:
+        nonlocal visited
+        if depth > max_depth or visited > max_entries:
+            return
         try:
-            with os.scandir(dup_fd) as it:
-                entries = [e.name for e in it]
-        finally:
+            st = os.lstat(target_name, dir_fd=cur_parent_fd)
+        except OSError:
+            return
+        visited += 1
+        if visited > max_entries:
+            return
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
             try:
-                os.fstat(dup_fd)
+                os.unlink(target_name, dir_fd=cur_parent_fd)
             except OSError:
                 pass
-            else:
-                os.close(dup_fd)
-        for child_name in entries:
-            _rmtree_dir_fd(child_fd, child_name)
-    finally:
-        os.close(child_fd)
+            return
+
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            child_fd = os.open(target_name, dir_flags, dir_fd=cur_parent_fd)
+        except OSError:
+            return
+        try:
+            dup_fd = os.dup(child_fd)
+            entries: list[str] = []
+            try:
+                with os.scandir(dup_fd) as it:
+                    for e in it:
+                        if visited + len(entries) > max_entries:
+                            break
+                        entries.append(e.name)
+            finally:
+                try:
+                    os.fstat(dup_fd)
+                except OSError:
+                    pass
+                else:
+                    os.close(dup_fd)
+            for child_name in entries:
+                _rec(child_fd, child_name, depth + 1)
+        finally:
+            os.close(child_fd)
+        try:
+            os.rmdir(target_name, dir_fd=cur_parent_fd)
+        except OSError:
+            pass
+
+    _rec(parent_fd, name, 0)
+
+
+def _open_or_create_isolated_cache_dir_fd(
+    input_cache_dir: Path,
+    *,
+    site_root: Path | None = None,
+    site_root_fd: int | None = None,
+) -> tuple[int, Path]:
+    """Anchor existing ancestor, verify disjointness BEFORE any mkdir, and step via dir_fds."""
+    resolved_target = assert_isolated_input_cache_path(
+        input_cache_dir, site_root=site_root, site_root_fd=site_root_fd
+    )
+    # Find deepest existing ancestor without creating anything yet.
+    missing_rev: list[str] = []
+    probe = resolved_target
+    while True:
+        try:
+            st = os.lstat(probe)
+        except FileNotFoundError:
+            if probe.parent == probe:
+                raise InputCacheError(f"cannot locate existing ancestor for input cache {input_cache_dir}")
+            missing_rev.append(probe.name)
+            probe = probe.parent
+            continue
+        except OSError as exc:
+            raise InputCacheError(f"cannot inspect input cache ancestor {probe}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise InputCacheError(f"input cache path component must not be a symlink: {probe}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise InputCacheError(f"input cache path component is not a directory: {probe}")
+        break
+
+    missing_parts = list(reversed(missing_rev))
+    cur_fd, cur_resolved = open_trusted_dir_fd(
+        probe, label="input cache parent directory", nofollow=True
+    )
     try:
-        os.rmdir(name, dir_fd=parent_fd)
-    except OSError:
-        pass
+        # Verify pinned existing ancestor is NOT inside site-private BEFORE any mkdir!
+        _verify_cache_fd_disjoint_from_site(
+            cur_fd,
+            cur_resolved,
+            site_root=site_root,
+            site_root_fd=site_root_fd,
+            allow_ancestor_of_site=bool(missing_parts),
+        )
+        site_id: tuple[int, int] | None = None
+        if site_root_fd is not None:
+            st_site = os.fstat(site_root_fd)
+            site_id = (st_site.st_dev, st_site.st_ino)
+
+        for idx, part in enumerate(missing_parts):
+            next_display = cur_resolved / part
+            is_last = idx == len(missing_parts) - 1
+            try:
+                os.mkdir(part, 0o700, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise InputCacheError(f"cannot create input cache directory {next_display}: {exc}") from exc
+            next_fd = open_trusted_child_dir_fd(
+                cur_fd,
+                part,
+                display_path=next_display,
+                label="offline input cache directory",
+                nofollow=True,
+            )
+            os.close(cur_fd)
+            cur_fd = next_fd
+            cur_resolved = next_display
+            if site_id is not None:
+                st_cur = os.fstat(cur_fd)
+                if (st_cur.st_dev, st_cur.st_ino) == site_id:
+                    raise InputCacheError(
+                        f"input cache directory {cur_resolved} overlaps site-private directory "
+                        f"({site_root or '<pinned site>'}); keep the offline input cache outside site-private"
+                    )
+            if is_last:
+                _verify_cache_fd_disjoint_from_site(
+                    cur_fd,
+                    cur_resolved,
+                    site_root=site_root,
+                    site_root_fd=site_root_fd,
+                    allow_ancestor_of_site=False,
+                )
+        return cur_fd, cur_resolved
+    except BaseException:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        raise
 
 
 @contextlib.contextmanager
@@ -1052,23 +1212,12 @@ def _input_cache_lock(
     site_root: Path | None = None,
     site_root_fd: int | None = None,
 ) -> Iterator[tuple[int, Path]]:
-    """Pin `input_cache_dir` as `cache_fd`, verify disjointness from site-private, and hold `.cache.lock`."""
-    assert_isolated_input_cache_path(
+    """Pin `input_cache_dir` as `cache_fd`, verify disjointness BEFORE writes, and hold `.cache.lock`."""
+    cache_fd, resolved_cache = _open_or_create_isolated_cache_dir_fd(
         input_cache_dir, site_root=site_root, site_root_fd=site_root_fd
-    )
-    try:
-        input_cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    except OSError as exc:
-        raise InputCacheError(f"cannot create input cache directory {input_cache_dir}: {exc}") from exc
-
-    cache_fd, resolved_cache = open_trusted_dir_fd(
-        input_cache_dir, label="offline input cache directory", nofollow=True
     )
     lock_fd: int | None = None
     try:
-        _verify_cache_fd_disjoint_from_site(
-            cache_fd, resolved_cache, site_root=site_root, site_root_fd=site_root_fd
-        )
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         try:
             lock_fd = os.open(".cache.lock", flags, 0o600, dir_fd=cache_fd)
@@ -1171,11 +1320,13 @@ def cache_input_from_local_git_repo(
     Availability / recovery semantics (corrupt-entry repair):
       - Valid existing cache entries are never moved or disrupted.
       - When repairing an already-corrupt destination directory under `_input_cache_lock`,
-        the corrupt directory is renamed to a hidden `.replace-*` sibling before the
-        verified staging directory is renamed into place. Concurrent lock-free readers
-        may transiently observe a missing entry during that brief repair window (never
-        unauthenticated bytes), and an interrupted repair can be retried cleanly by
-        re-running `tendcf lock cache-input`.
+        the untrusted old directory is quarantined without recursive deletion via a
+        `cache_fd`-relative rename to a hidden `.corrupt-<tree12>-<rand>` sibling before
+        the verified staging directory is renamed into place. This avoids crossing nested
+        mount points or bind mounts and avoids unbounded traversal of untrusted trees.
+      - Concurrent lock-free readers may transiently observe a missing entry during that
+        brief repair window (never unauthenticated bytes), and an interrupted repair can
+        be retried cleanly by re-running `tendcf lock cache-input`.
     """
     if locked.namespace is None:
         raise InputCacheError(
@@ -1240,7 +1391,7 @@ def cache_input_from_local_git_repo(
 
         stage_name = f".stage-{locked.tree[:12]}-{secrets.token_hex(6)}"
         stage_display = resolved_cache / stage_name
-        backup_name: str | None = None
+        quarantine_name: str | None = None
         try:
             os.mkdir(stage_name, 0o700, dir_fd=cache_fd)
             stage_fd = open_trusted_child_dir_fd(
@@ -1264,11 +1415,12 @@ def cache_input_from_local_git_repo(
                 try:
                     existing = _verify_existing_entry_in_fd(cache_fd, resolved_cache, locked)
                 except LockfileError:
-                    backup_name = f".replace-{locked.tree[:12]}-{secrets.token_hex(6)}"
-                    os.rename(locked.tree, backup_name, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
+                    # Quarantine untrusted corrupt entry WITHOUT recursive deletion (mount/bind-mount safe).
+                    quarantine_name = f".corrupt-{locked.tree[:12]}-{secrets.token_hex(6)}"
+                    os.rename(locked.tree, quarantine_name, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
                     os.rename(stage_name, locked.tree, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
                 else:
-                    _rmtree_dir_fd(cache_fd, stage_name)
+                    _rmtree_stage_dir_fd(cache_fd, stage_name)
                     return existing
             else:
                 try:
@@ -1276,22 +1428,19 @@ def cache_input_from_local_git_repo(
                 except OSError as exc:
                     if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
                         existing = _verify_existing_entry_in_fd(cache_fd, resolved_cache, locked)
-                        _rmtree_dir_fd(cache_fd, stage_name)
+                        _rmtree_stage_dir_fd(cache_fd, stage_name)
                         return existing
                     raise InputCacheError(f"cannot promote cached tree {dest_display}: {exc}") from exc
         except BaseException:
-            if backup_name is not None:
+            if quarantine_name is not None:
                 try:
                     os.lstat(locked.tree, dir_fd=cache_fd)
                 except FileNotFoundError:
                     try:
-                        os.rename(backup_name, locked.tree, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
+                        os.rename(quarantine_name, locked.tree, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
                     except OSError:
                         pass
-            _rmtree_dir_fd(cache_fd, stage_name)
+            _rmtree_stage_dir_fd(cache_fd, stage_name)
             raise
-        else:
-            if backup_name is not None:
-                _rmtree_dir_fd(cache_fd, backup_name)
 
         return _verify_existing_entry_in_fd(cache_fd, resolved_cache, locked)
