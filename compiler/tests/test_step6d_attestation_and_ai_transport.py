@@ -2180,3 +2180,96 @@ def test_r4_h1_https_worker_isolated_import_resolution(
     )
     assert res_bad.returncode == 1
     assert b"expected approved module" in res_bad.stderr
+
+    # 4. R5 M1: Relative SSL_CERT_FILE / SSL_CERT_DIR entries are refused with an actionable
+    #    diagnostic BEFORE launching the worker, while absolute TLS paths are forwarded intact
+    #    to the real child running at the filesystem root anchor (never inheriting PYTHONPATH).
+    monkeypatch.setenv("SSL_CERT_FILE", "certs/ca.pem")
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    with pytest.raises(AIReviewerError, match="SSL_CERT_FILE must be an absolute path"):
+        _post_https_ai_request(
+            "https://ai.example.com/v1/chat/completions",
+            b"{}",
+            bearer_token="sk-rel-file",
+            timeout=5.0,
+            max_response_bytes=4096,
+        )
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    abs_ca_dir = tmp_path / "ca-dir-1"
+    abs_ca_dir.mkdir()
+    monkeypatch.setenv("SSL_CERT_DIR", f"{abs_ca_dir}{os.pathsep}relative-certs")
+    with pytest.raises(AIReviewerError, match="SSL_CERT_DIR entries must be non-empty absolute paths"):
+        _post_https_ai_request(
+            "https://ai.example.com/v1/chat/completions",
+            b"{}",
+            bearer_token="sk-rel-dir",
+            timeout=5.0,
+            max_response_bytes=4096,
+        )
+
+    # Empty segment in colon-separated SSL_CERT_DIR (`:/abs/dir`) implies cwd in OpenSSL -> refused!
+    monkeypatch.setenv("SSL_CERT_DIR", f"{os.pathsep}{abs_ca_dir}")
+    with pytest.raises(AIReviewerError, match="SSL_CERT_DIR entries must be non-empty absolute paths"):
+        _post_https_ai_request(
+            "https://ai.example.com/v1/chat/completions",
+            b"{}",
+            bearer_token="sk-empty-seg",
+            timeout=5.0,
+            max_response_bytes=4096,
+        )
+
+    # Empty string SSL_CERT_FILE="" / SSL_CERT_DIR="" are cleanly omitted from worker env.
+    monkeypatch.setenv("SSL_CERT_FILE", "")
+    monkeypatch.setenv("SSL_CERT_DIR", "")
+    empty_env = ai_mod._build_worker_env()
+    assert "SSL_CERT_FILE" not in empty_env
+    assert "SSL_CERT_DIR" not in empty_env
+    assert "PYTHONPATH" not in empty_env
+
+    # Absolute SSL_CERT_FILE + multi-entry absolute SSL_CERT_DIR reach the real child worker intact.
+    abs_ca_file = tmp_path / "ca-bundle.pem"
+    abs_ca_file.write_text("", encoding="utf-8")
+    abs_ca_dir_2 = tmp_path / "ca-dir-2"
+    abs_ca_dir_2.mkdir()
+    monkeypatch.setenv("SSL_CERT_FILE", str(abs_ca_file))
+    monkeypatch.setenv("SSL_CERT_DIR", f"{abs_ca_dir}{os.pathsep}{abs_ca_dir_2}")
+
+    # Verify via real child process what cwd + env the worker actually receives.
+    probe_out = tmp_path / "worker-env-probe.json"
+    monkeypatch.setattr(
+        ai_mod,
+        "_https_worker_command",
+        lambda: [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            (
+                "import json, os, sys; "
+                "sys.stdin.read(); "
+                f"open({str(probe_out)!r}, 'w').write(json.dumps({{"
+                "'cwd': os.getcwd(), "
+                "'SSL_CERT_FILE': os.environ.get('SSL_CERT_FILE'), "
+                "'SSL_CERT_DIR': os.environ.get('SSL_CERT_DIR'), "
+                "'PYTHONPATH': os.environ.get('PYTHONPATH')"
+                "})); "
+                "sys.stdout.write('{}')"
+            ),
+        ],
+    )
+    assert (
+        _post_https_ai_request(
+            "https://ai.example.com/v1/chat/completions",
+            b"{}",
+            bearer_token="sk-abs-ok",
+            timeout=5.0,
+            max_response_bytes=4096,
+        )
+        == b"{}"
+    )
+    probed = json.loads(probe_out.read_text(encoding="utf-8"))
+    assert probed["cwd"] == str(Path(ai_mod.__file__).resolve().anchor)
+    assert probed["SSL_CERT_FILE"] == str(abs_ca_file)
+    assert probed["SSL_CERT_DIR"] == f"{abs_ca_dir}{os.pathsep}{abs_ca_dir_2}"
+    assert probed["PYTHONPATH"] is None

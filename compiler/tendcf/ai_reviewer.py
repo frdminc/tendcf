@@ -647,6 +647,50 @@ def _kill_worker_process_group(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _build_worker_env() -> dict[str, str]:
+    """Build the minimal sanitized environment for the isolated HTTPS worker (`R4 H1`, `R5 M1`).
+
+    - Never inherits `PYTHONPATH` or any `PYTHON*` env var (`python -I -S` ignores them too).
+    - Requires `SSL_CERT_FILE` and every `os.pathsep`-delimited entry of `SSL_CERT_DIR` to be
+      non-empty absolute paths when set, refusing relative paths with an actionable diagnostic
+      so the worker's neutral root `cwd` never silently redirects TLS trust roots and never
+      resolves relative CA paths against an untrusted checkout.
+    """
+    worker_env: dict[str, str] = {}
+    for k in (
+        "PATH",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "SYSTEMROOT",
+    ):
+        v = os.environ.get(k)
+        if v is not None:
+            worker_env[k] = v
+
+    ssl_cert_file = os.environ.get("SSL_CERT_FILE")
+    if ssl_cert_file:
+        if not os.path.isabs(ssl_cert_file):
+            raise AIReviewerError(
+                f"REFUSED: SSL_CERT_FILE must be an absolute path (got {ssl_cert_file!r}); "
+                "the isolated HTTPS worker runs from the filesystem root and refuses relative TLS paths"
+            )
+        worker_env["SSL_CERT_FILE"] = ssl_cert_file
+
+    ssl_cert_dir = os.environ.get("SSL_CERT_DIR")
+    if ssl_cert_dir:
+        entries = ssl_cert_dir.split(os.pathsep)
+        if any((not entry) or (not os.path.isabs(entry)) for entry in entries):
+            raise AIReviewerError(
+                f"REFUSED: SSL_CERT_DIR entries must be non-empty absolute paths (got {ssl_cert_dir!r}); "
+                "the isolated HTTPS worker runs from the filesystem root and refuses relative TLS paths"
+            )
+        worker_env["SSL_CERT_DIR"] = ssl_cert_dir
+
+    return worker_env
+
+
 def _post_https_ai_request(
     endpoint_url: str,
     payload: bytes,
@@ -655,14 +699,16 @@ def _post_https_ai_request(
     timeout: float,
     max_response_bytes: int,
 ) -> bytes:
-    """Execute HTTPS POST inside an isolated terminable worker process enforcing an overall deadline (`R3 M3`, `R4 H1`).
+    """Execute HTTPS POST inside an isolated terminable worker process enforcing an overall deadline (`R3 M3`, `R4 H1`, `R5 M1`).
 
     Launches the worker with `python -I -S`, `cwd` pinned to the filesystem root anchor, no
-    `PYTHONPATH`/`PYTHON*` env vars, and explicit approved `tendcf` + dependency roots, then
-    verifies `realpath(tendcf.ai_reviewer.__file__)` matches the parent before reading the
-    bearer token from stdin. On timeout or failure, kills the entire worker process group via
-    `SIGKILL` and reaps it before returning so no threads, sockets, or credentials survive.
+    `PYTHONPATH`/`PYTHON*` env vars, absolute-only `SSL_CERT_FILE`/`SSL_CERT_DIR`, and explicit
+    approved `tendcf` + dependency roots, then verifies `realpath(tendcf.ai_reviewer.__file__)`
+    matches the parent before reading the bearer token from stdin. On timeout or failure, kills
+    the entire worker process group via `SIGKILL` and reaps it before returning so no threads,
+    sockets, or credentials survive.
     """
+    worker_env = _build_worker_env()
     worker_input = json.dumps(
         {
             "endpoint_url": endpoint_url,
@@ -673,23 +719,6 @@ def _post_https_ai_request(
         },
         separators=(",", ":"),
     ).encode("utf-8")
-
-    # Minimal sanitized environment for the worker process:
-    # never inherit PYTHONPATH or any PYTHON* env var (`python -I -S` ignores them too).
-    worker_env: dict[str, str] = {}
-    for k in (
-        "PATH",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "NO_PROXY",
-        "no_proxy",
-        "SYSTEMROOT",
-    ):
-        v = os.environ.get(k)
-        if v is not None:
-            worker_env[k] = v
 
     proc = subprocess.Popen(
         _https_worker_command(),
