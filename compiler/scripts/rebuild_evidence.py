@@ -613,16 +613,32 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if all(a["outcome"] == "pass" for a in attempts) else 1
 
 
+def failure_kind(case: dict) -> str:
+    """Why a case failed: an input that could not be retrieved is not an output result."""
+    if case["id"].startswith("network.") and "git fetch failed" in case.get("message", ""):
+        return "input-unavailable"
+    if case.get("command") == "check":
+        return "assertion-failed"
+    return "unexpected-command-result"
+
+
 def compare(records: list[dict]) -> dict:
-    """Agreement across builder records. One builder alone is never agreement."""
+    """Agreement across builder records. One builder alone is never agreement.
+
+    `agreement` needs every attempt to pass. `outputs_agree` answers the narrower
+    question (equal inputs, digests and offline outcomes on two machines), so a
+    failed network probe is visible without being read as differing output.
+    """
     problems: list[str] = []
+    differences: list[str] = []
+    failures: list[dict] = []
     seen: dict[str, tuple[str, object]] = {}
 
     def same(key: str, value: object, where: str) -> None:
         if key not in seen:
             seen[key] = (where, value)
         elif seen[key][1] != value:
-            problems.append(f"{key} differs: {seen[key][0]} vs {where}")
+            differences.append(f"{key} differs: {seen[key][0]} vs {where}")
 
     labels = []
     for rec in records:
@@ -638,8 +654,17 @@ def compare(records: list[dict]) -> dict:
             where = f"{label}#{a.get('attempt')}"
             if a.get("outcome") != "pass":
                 problems.append(f"{where}: outcome {a.get('outcome')}")
+                for c in a.get("cases", []):
+                    if c["id"] in a.get("failed_cases", []):
+                        failures.append({"where": where, "case": c["id"], "kind": failure_kind(c),
+                                         "message": c.get("message", c.get("detail", ""))[-300:]})
+                if "error" in a:
+                    kind = ("input-unavailable" if "NOT retrieved" in a.get(
+                        "input_availability", "") else "attempt-error")
+                    failures.append({"where": where, "case": None, "kind": kind,
+                                     "message": a["error"][-300:]})
             if not a.get("digests") or any(v is None for v in a["digests"].values()):
-                problems.append(f"{where}: missing digests")
+                differences.append(f"{where}: missing digests")
             same("inputs", a.get("inputs"), where)
             same("digests", a.get("digests"), where)
             # Network probes are optional per record; offline cases must match.
@@ -654,10 +679,17 @@ def compare(records: list[dict]) -> dict:
         for r in records if "builder" in r
     }
     if len(records) < 2 or len(machines) < 2:
-        problems.append("fewer than two distinct builders reported")
+        differences.append("fewer than two distinct builders reported")
     providers = sorted({m[0] for m in machines})
+    # Anything that undermines the output comparison itself, plus failed offline cases.
+    offline_failed = [f for f in failures if not str(f["case"]).startswith("network.")]
+    outputs_agree = not differences and not offline_failed and not any(
+        p.endswith(("unknown record schema", "no attempts", "labels")) for p in problems)
+    problems = differences + problems
     return {
         "agreement": not problems,
+        "outputs_agree": outputs_agree,
+        "failures": failures,
         "builders": labels,
         "distinct_machines": len(machines),
         "providers": providers,

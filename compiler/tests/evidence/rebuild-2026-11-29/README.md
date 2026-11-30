@@ -86,6 +86,28 @@ signed attestation: the repository's workflow lint forbids the `id-token` and
 - Cache cases are single-process; concurrent writers are covered elsewhere.
 - No release signature, device, or VM is involved.
 
+## A failed run, kept (`failed-run-46336960638/`)
+
+[Run 46336960638](https://github.com/frdminc/tendcf/actions/runs/46336960638) at
+`e839119` (same runner file as above) **failed**: on ubuntu-24.04-arm, attempt 1,
+`network.fetch-public-tendcf-pin` expected accepted and got exit 2,
+`[Errno 39] Directory not empty: 'objects'`. Attempt 2 and both x86_64 attempts
+passed. The compare job was skipped. All four attempts have the same pinned-goal
+digest, and the later comparison logic reports `agreement: false`,
+`outputs_agree: true` for these two records.
+
+- This was not an unavailable input in the "fetch could not retrieve" sense, and
+  not differing output. It is an error raised by the compiler's `lock fetch`.
+- Mechanism: tracing the compiler's own fetch command (git 2.56.1, Mac) shows it
+  starts `git maintenance run --auto --detach`. `lock_fetch.py` does not disable
+  it, and fetches into a `TemporaryDirectory`.
+- Inference, not reproduced: the detached process wrote under `objects/` while
+  that directory was being removed, so an otherwise finished fetch exited 2.
+- Not fixed here: the code is `compiler/tendcf/lock_fetch.py`, and these records
+  test the pinned revision. A fix would pass `-c maintenance.auto=false`
+  (and `-c gc.auto=0`) to the fetch, in its own reviewed change. Until the pin
+  includes one, this probe can fail intermittently. The runner does not retry.
+
 ## Release side: rotation and rollback (separate, owned by Step 6f / 6e)
 
 Measured on the Mac at `f3a2dc3`, not part of the rebuild records:

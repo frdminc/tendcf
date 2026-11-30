@@ -147,3 +147,37 @@ def test_compare_needs_two_distinct_builders_and_equal_digests() -> None:
         changed = copy.deepcopy(b)
         mutate(changed)
         assert ev.compare([a, changed])["agreement"] is False
+
+
+def test_compare_separates_a_failed_probe_from_differing_output() -> None:
+    """Regression for run 46336960638: one network probe failed, outputs matched."""
+    a, b = _record("a", "x86_64"), _record("b", "aarch64")
+
+    def fail(record: dict, case_id: str, message: str) -> dict:
+        changed = copy.deepcopy(record)
+        att = changed["attempts"][0]
+        att.update(outcome="fail", failed_cases=[case_id])
+        row = {"id": case_id, "command": "lock fetch", "observed": "refused", "message": message}
+        if case_id.startswith("network."):
+            att["cases"].append(row)
+        else:
+            att["cases"][0].update(row)
+        return changed
+
+    probe = "network.fetch-public-tendcf-pin"
+    for message, kind in (
+        ("ERROR: [Errno 39] Directory not empty: 'objects'", "unexpected-command-result"),
+        ("ERROR: git fetch failed (exit 128): fatal: unable to access", "input-unavailable"),
+    ):
+        result = ev.compare([a, fail(b, probe, message)])
+        assert result["agreement"] is False and result["outputs_agree"] is True
+        assert [(f["case"], f["kind"]) for f in result["failures"]] == [(probe, kind)]
+
+    # The same failed probe does not hide a real digest difference.
+    differing = fail(b, probe, "git fetch failed")
+    differing["attempts"][0]["digests"]["pinned_goal"] = "other"
+    assert ev.compare([a, differing])["outputs_agree"] is False
+    # A failed offline case is never "outputs agree".
+    assert ev.compare([a, fail(b, "baseline.compile", "boom")])["outputs_agree"] is False
+    assert ev.compare([a])["outputs_agree"] is False
+

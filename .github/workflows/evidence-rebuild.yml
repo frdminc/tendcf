@@ -54,6 +54,9 @@ jobs:
 
   compare:
     needs: rebuild
+    # Runs after a failed rebuild job too, so the comparison is never hidden;
+    # it still fails, and names each failure and whether outputs agree.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

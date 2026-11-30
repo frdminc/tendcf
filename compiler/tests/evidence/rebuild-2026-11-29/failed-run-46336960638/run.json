@@ -1,0 +1,38 @@
+{
+ "artifact_digests": {
+  "rebuild-record-ubuntu-24.04": "sha256:779b9e1365db04f1cd384b1bbbef27af59aec28b36231d36ab3080a48131758c",
+  "rebuild-record-ubuntu-24.04-arm": "sha256:a5d1be23ed51a7319801857b8bf48c90ab22ea0c04b3dfeae3460f6d288c24bc"
+ },
+ "jobs": [
+  {
+   "conclusion": "success",
+   "html_url": "https://github.com/frdminc/tendcf/actions/runs/46336960638/job/141579395699",
+   "name": "rebuild (ubuntu-24.04)",
+   "runner_name": "GitHub Actions 1000009912"
+  },
+  {
+   "conclusion": "failure",
+   "html_url": "https://github.com/frdminc/tendcf/actions/runs/46336960638/job/141579396003",
+   "name": "rebuild (ubuntu-24.04-arm)",
+   "runner_name": "GitHub Actions 1000009913"
+  },
+  {
+   "conclusion": "skipped",
+   "html_url": "https://github.com/frdminc/tendcf/actions/runs/46336960638/job/141579991178",
+   "name": "compare",
+   "runner_name": null
+  }
+ ],
+ "note": "compare-reclassified.json was produced afterwards by the later compare logic; in the run itself the compare job was skipped",
+ "record_sha256": {
+  "record-ubuntu-24.04-arm.json": "ef0b32774382cadc2be696aec63af01763094f20818c17d7b4890444cd2621ff",
+  "record-ubuntu-24.04.json": "b3dde70e364f4907df9ced6c2169da89976696153a46339667e1c4ae3b61ee5a"
+ },
+ "run": {
+  "conclusion": "failure",
+  "head_sha": "e8391191c5eb1acf45fb806df18cb0d87ae9c25e",
+  "html_url": "https://github.com/frdminc/tendcf/actions/runs/46336960638",
+  "id": 46336960638,
+  "run_attempt": 1
+ }
+}

@@ -1,0 +1,34 @@
+{
+ "agreement": false,
+ "builders": [
+  "github-ubuntu-24.04",
+  "github-ubuntu-24.04-arm"
+ ],
+ "digests": {
+  "example_goal": "3c8b36d8803e8bb31d9295ecd91473662f03c05f161d30a13fda48ea23b20e7c",
+  "example_projection": "73596897a5181f8db8c1a76cf833f11f609459648f1fb03a3ad29a5aea98050c",
+  "foreign_rev": "f2f2f1fcb7fca218d22a74114c9ebdc5a5526868",
+  "foreign_tree": "79a7d6a7ae2308734e50d58d4039a78add3d3c06",
+  "pinned_goal": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751",
+  "pinned_projection": "9366208d00c4c0762d12206e6ab4d780b6504a202a50f1d4dd490b1d4af57a34",
+  "site_lock": "6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c"
+ },
+ "distinct_machines": 2,
+ "failures": [
+  {
+   "case": "network.fetch-public-tendcf-pin",
+   "kind": "unexpected-command-result",
+   "message": "tendcf: ERROR: [Errno 39] Directory not empty: 'objects'",
+   "where": "github-ubuntu-24.04-arm#1"
+  }
+ ],
+ "more_than_one_provider": false,
+ "note": "provider and platform are self-reported by each record; verify hosted runs against the CI service's API",
+ "outputs_agree": true,
+ "problems": [
+  "github-ubuntu-24.04-arm#1: outcome fail"
+ ],
+ "providers": [
+  "github-hosted"
+ ]
+}
