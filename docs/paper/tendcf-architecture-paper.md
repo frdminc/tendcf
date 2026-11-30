@@ -152,27 +152,27 @@ identifies outstanding questions.
 
 ### 2.1 The Site Model: facts in layers, behavior in tendcf
 
-Git-repo count is not the composition mechanism. Layers are roles:
+An operator can keep several sites under `~/tendcf-ops/` (or the directory
+named by `TENDCF_OPS_ROOT`). The workspace uses these checkout names:
 
-- **tendcf** (public) — engine, schemas/types, generic adapters, default
-  advisor prompt, and the compiler with its plugins (§2.2).
-- **site-shared** (optional, public) — reusable recipes, not live inventory.
-- **foreign site-shared** — other people's recipes, listed as read-only inputs.
-- **site-private** (never an input) — this site's facts: inventory,
-  allocations, secret *names*, trust policy, extra advisor prompt. Holds the
-  lockfile that pins everything else.
-- **tool forks** (optional) — sudo-secretspec, Shizuku, only if patching
-  them.
+- **`tendcf/`** — optional development checkout of the public engine,
+  schemas, adapters, default advisor prompt, compiler and plugins (§2.2).
+- **`tendcf-private-<site>/`** — required site root containing inventory,
+  allocations, secret *names*, trust policy, the local advisor prompt and
+  `site.lock`.
+- **`tendcf-public-<site>/`** — optional companion for reusable recipes
+  and explicitly exported site data. It shares the private checkout's suffix.
+- **`tendcf-public-<other>/`** — optional read-only checkout of another
+  site's recipes. Release builds obtain foreign inputs from the lockfile.
 
-Site-private holds a lockfile (flake-style inputs) that pins tendcf,
-site-shared, foreign shared sites, and optional tool forks. The compiler is
+The private site's lockfile pins tendcf, shared inputs and optional tool forks. The compiler is
 part of tendcf, so one tendcf pin covers schemas and compiler together
 (decided and done 2026-11-13: the compiler is under `compiler/`, and the
 separate `frdminc/nix2cf` repository is archived). The signed release is
 the deploy
 artifact. There is no lockstep of sibling checkouts
 that must share one tag. Collision of the same identity from two peer inputs
-is a **compile error**. Only site-private may bind a winner
+is a **compile error**. Only the private site may bind a winner
 (`caddy: from: alice`) or a short name. Never silent last-wins. Foreign
 inputs are namespaced (`alice.caddy`) so auto-provided service tokens do not
 collide.
@@ -184,7 +184,7 @@ CFEngine, the toolchain bootstrapper, Nix for builds — is a *consumer* of
 that data and is individually replaceable. An adopter supplies their own Site
 Model through the same schema.
 
-**Inventory is private by default.** Site-shared may ship device *kinds*,
+**Inventory is private by default.** The public companion may ship device *kinds*,
 example inventories, and explicit exports (public endpoints, role
 advertisements) only for fields the private site marked exportable. A host
 identity in trust and ChangePlans is the **device public key**, not the
@@ -231,7 +231,7 @@ deferred. The device policy and the compiler have different coverage:
 the policy can run a systemd service from already-projected data.
 
 In-tree plugins use a static import table. Out-of-tree plugins require
-a site-private pin, verification against an offline OpenPGP trust policy,
+a pin in the private site, verification against an offline OpenPGP trust policy,
 and isolated wheel staging. The compiler can select one site from a
 multi-site workspace and resolve pinned foreign inputs from a local
 content-addressed cache. Release checks reject development overrides.
@@ -470,7 +470,7 @@ exact fields it is summarizing.
 We never run their model, see their prompt, or see the conversation. We
 offer a change and accept a signed yes/no, the same shape as a Kubernetes
 admission webhook. At install they enroll an **advisor key** (or a local
-app/socket) in site-private. tendcf ships a suggested default prompt as a
+app/socket) in `tendcf-private-<site>/`. tendcf ships a suggested default prompt as a
 replaceable public file; they may append or replace it. Modes: auto-review,
 or a conversation with them first. Return path: `accept | reject`, signed by
 a key the owner has authorized for this decision, bound to the per-change nonce. Timeout is deny. Advisor down
@@ -573,9 +573,9 @@ and plist below — but it shows what `caddy`'s record above would look like
 as typed options rather than as YAML, `mkOption`/`types.*` and all:
 
 ```nix
-# site/services/edge-http.nix — the same caddy record via the Nix authoring
-# frontend §2.1 describes; would render to the identical YAML/JSON above.
-# ILLUSTRATIVE — the NixOS-style module frontend is planned.
+# Illustrative path: ~/tendcf-ops/tendcf-private-lab/services/edge-http.nix
+# The planned Nix frontend (§2.1) would render this caddy record
+# to the same YAML/JSON shown above.
 { lib, ... }:
 let
   inherit (lib) mkOption types;

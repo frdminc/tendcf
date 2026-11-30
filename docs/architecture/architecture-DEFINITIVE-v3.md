@@ -86,19 +86,12 @@ cannot start its own privileged helper”).
 ## 1. The architecture in one screen
 
 ```
-  tendcf                 engine: schemas/types, generic adapters,
-  (public)               default advisor prompt, and the compiler
-                         with its plugins (one repository, D46)
-
-  site-shared            reusable recipes (a Caddy role, an apt pattern).
-  (optional, public)     Not live inventory.
-
-  foreign site-shared    other people's recipes, listed as inputs.
-  (read-only)
-
-  site-private           THIS site's facts: inventory, allocations,
-  (never an input)       secret names, trust policy, extra advisor prompt.
-                         Holds the lockfile that pins everything else.
+  ~/tendcf-ops/                 local workspace (example site: lab)
+    tendcf/                     optional engine checkout for development
+    tendcf-private-lab/         primary site: inventory, allocations,
+                                secret names, trust policy and site.lock
+    tendcf-public-lab/          optional recipes and explicit public exports
+    tendcf-public-alice/        optional local copy of another site's recipes
 
   tool forks (optional)  sudo-secretspec, Shizuku, … only if
                          patching them.

@@ -123,8 +123,9 @@ uv run tendcf compile \
   `workspace`): on `tendcf workspace`, validates namespace/directory syntax,
   marks `WorkspaceResolution` tainted, and fails `--check-releasable` without
   reading `site.lock` or composing recipes; on `tendcf compile`, additionally
-  requires a validated canonical `site.lock` (`schema/site-lock.schema.json`,
-  `--site-lock` or `<site-private>/site.lock`), loads bounded non-symlink
+  requires a canonical lockfile validated against `schema/site-lock.schema.json`
+  (default for `lab`: `~/tendcf-ops/tendcf-private-lab/site.lock`, override with
+  `--site-lock`), loads bounded non-symlink
   foreign `services.yml` recipes into `compile_host` under `<ns>.<service>` /
   `<ns>--<bundle>` isolation (never loading foreign `roles.yml` or
   `launchd-writers.yml` and keeping private `domains` authoritative), warns

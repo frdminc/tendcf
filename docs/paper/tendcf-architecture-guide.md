@@ -52,19 +52,12 @@ without administrative experience can run their own site.
 ## 2. The picture
 
 ```
-  tendcf                 engine: schemas/types, generic adapters,
-  (public)               default advisor prompt, and the compiler
-                         with its plugins (one repository, §4)
-
-  site-shared            reusable recipes (a Caddy role, an apt pattern).
-  (optional, public)     Not live inventory.
-
-  foreign site-shared    other people's recipes, listed as inputs.
-  (read-only)
-
-  site-private           this site's facts: inventory, allocations,
-  (never an input)       secret names, trust policy, extra advisor prompt.
-                         Holds the lockfile that pins everything else.
+  ~/tendcf-ops/                 local workspace (example site: lab)
+    tendcf/                     optional engine checkout for development
+    tendcf-private-lab/         primary site: inventory, allocations,
+                                secret names, trust policy and site.lock
+    tendcf-public-lab/          optional recipes and explicit public exports
+    tendcf-public-alice/        optional local copy of another site's recipes
 
   tool forks (optional)  sudo-secretspec, Shizuku, … only if
                          patching them.
@@ -93,9 +86,16 @@ without administrative experience can run their own site.
                          Android, owner open elsewhere
 ```
 
-Git-repo count is not the composition mechanism. Layers are roles.
-Site-private holds a lockfile (flake-style inputs) that pins tendcf,
-site-shared, foreign shared sites, and optional tool forks. The compiler
+For a site named `<site>`, the required checkout is `tendcf-private-<site>/`.
+Its optional companion is `tendcf-public-<site>/`. Design records call these
+two roles *site-private* and *site-shared*. The compiler pairs the checkouts
+by site name. For the layout above, run `tendcf workspace --site-name lab`
+to inspect the selected paths. Set `TENDCF_OPS_ROOT` to use a different
+workspace root. See the [workspace CLI examples](../../compiler/README.md#multi-site-workspace-tendcf-workspace-and---site-name).
+
+The private checkout holds `site.lock`. It pins the engine (including
+schemas and adapters), shared recipes, and optional tool forks. A local
+public checkout alone adds no recipes to a release. The compiler
 is part of tendcf, so one tendcf pin covers schemas and compiler together
 (decided 2026-11-13 and done the same day: the compiler is under
 `compiler/`, and the separate `frdminc/nix2cf` repository is archived;
@@ -104,7 +104,7 @@ signed release is the deploy artifact. There is no lockstep of sibling
 checkouts that must share one tag.
 
 Collision of the same identity from two peer inputs is a **compile error**.
-Only site-private may bind a winner (`caddy: from: alice`) or a short name.
+Only the private site may bind a winner (`caddy: from: alice`) or a short name.
 Never silent last-wins.
 
 Six ideas in this picture come from [Bcfg2](https://www.usenix.org/legacy/events/lisa05/tech/full_papers/desai/desai.pdf),
@@ -132,7 +132,7 @@ change is site data. They do not move together. The files are
 [`schema/`](../../schema/) and [`examples/`](../../examples/) in this
 repository.
 
-**Inventory is private by default.** Site-shared may ship device *kinds*,
+**Inventory is private by default.** The public companion may ship device *kinds*,
 example inventories, and **explicit exports** (public endpoints, role
 advertisements) for fields the private site marked exportable. USB serials,
 RFC1918 addresses, and the full host list stay private. Two foreign sites
@@ -212,7 +212,7 @@ deferred. The device policy and the compiler have different coverage:
 the policy can run a systemd service from already-projected data.
 
 In-tree plugins use a static import table. Out-of-tree plugins require
-a site-private pin, verification against an offline OpenPGP trust policy,
+a pin in the private site, verification against an offline OpenPGP trust policy,
 and isolated wheel staging. The compiler can select one site from a
 multi-site workspace and resolve pinned foreign inputs from a local
 content-addressed cache. Release checks reject development overrides.
@@ -582,7 +582,7 @@ offer a change and accept a signed yes/no. Same shape as a
 [Kubernetes admission webhook](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/).
 
 - At install they enroll an **advisor key** (or a local app/socket) in
-  site-private.
+  `tendcf-private-<site>/`.
 - tendcf ships a **suggested default prompt** as a replaceable public file.
   They may append or replace it.
 - Modes: auto-review, or a conversation with them first.
