@@ -165,6 +165,8 @@ def test_step6e_openssl_signed_release_to_step6f_device_push_apply_and_run(tmp_p
     proj_out.parent.mkdir(parents=True)
     pol_link = tmp_path / "inputs-tendcf"
 
+    test_env = {**os.environ, "TENDCF_ALLOW_TEST_CLOCK": "1"}
+
     # 1. init
     r_init = subprocess.run(
         [
@@ -176,7 +178,7 @@ def test_step6e_openssl_signed_release_to_step6f_device_push_apply_and_run(tmp_p
             "--expected-supervisor", "systemd",
             "--now", now_str,
         ],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, env=test_env,
     )
     assert json.loads(r_init.stdout)["status"] == "initialized"
 
@@ -194,7 +196,7 @@ def test_step6e_openssl_signed_release_to_step6f_device_push_apply_and_run(tmp_p
             "--policy-symlink", str(pol_link),
             "--now", now_str,
         ],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, env=test_env,
     )
     push_doc = json.loads(r_push.stdout)
     assert push_doc["status"] == "applied"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -17,6 +18,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent.parent
@@ -327,31 +329,34 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
             self.assertFalse(proj_out.exists())
 
             # 5. Push via CLI subprocess transport (`push` -> `apply --bundle -`)
-            rc_push, out_push, err_push = _DV.push_release_to_host(
-                rel1_dir,
-                host_id="host-a",
-                transport_cmd=[
-                    sys.executable,
-                    "-I",
-                    "-S",
-                    str(REPO / "tools" / "tendcf_validate.py"),
-                    "apply",
-                    "--state-dir",
-                    str(state_a),
-                    "--bundle",
-                    "-",
-                    "--projection-out",
-                    str(proj_out),
-                    "--policy-symlink",
-                    str(policy_link),
-                    "--now",
-                    _TUF.format_utc_timestamp(NOW),
-                ],
-            )
+            with unittest.mock.patch.dict(os.environ, {"TENDCF_ALLOW_TEST_CLOCK": "1"}):
+                rc_push, out_push, err_push = _DV.push_release_to_host(
+                    rel1_dir,
+                    host_id="host-a",
+                    transport_cmd=[
+                        sys.executable,
+                        "-I",
+                        "-S",
+                        str(REPO / "tools" / "tendcf_validate.py"),
+                        "apply",
+                        "--state-dir",
+                        str(state_a),
+                        "--bundle",
+                        "-",
+                        "--projection-out",
+                        str(proj_out),
+                        "--policy-symlink",
+                        str(policy_link),
+                        "--now",
+                        _TUF.format_utc_timestamp(NOW),
+                    ],
+                )
             self.assertEqual(rc_push, 0, f"push failed: stdout={out_push} stderr={err_push}")
             push_doc = json.loads(out_push)
             self.assertEqual(push_doc["status"], "applied")
             self.assertEqual(push_doc["new_version"], 1)
+            self.assertFalse(os.path.lexists(state_a / "current-policy"))
+            self.assertEqual(os.readlink(policy_link), str(state_a.resolve() / "current" / "policy"))
             self.assertEqual(stat.S_IMODE(os.lstat(proj_out).st_mode), 0o600)
             proj_data = json.loads(proj_out.read_text(encoding="utf-8"))
             self.assertEqual(proj_data["vars"]["tendcf_service"]["com.tendcf.demo.main"]["command"], ["/usr/bin/demo", "v1"])
@@ -823,7 +828,7 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
                 self.assertTrue(dead, f"grandchild pid {gpid} survived process-group timeout kill")
 
             # 3. On-disk tampering of extracted policy file refuses launch!
-            pol_file = state_a / "current-policy" / "promises.cf"
+            pol_file = state_a / "current" / "policy" / "promises.cf"
             pol_file.write_bytes(b"# EVIL TAMPER\n")
             ran_flag = d / "should-not-exist"
             with self.assertRaises(_DV.DeviceValidateError) as cm_tamper:
@@ -840,6 +845,493 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
                 )
             self.assertEqual(cm_tamper.exception.code, "integrity_error")
             self.assertFalse(ran_flag.exists())
+
+    def test_crash_safe_root_rotation_recovery_and_hwm_loss_rollback_guard(self) -> None:
+        """Crash between hwm.json and trusted-root.json recovers cleanly; deleting hwm.json blocks status/run/rollback."""
+        kr = _make_tuf_keyring()
+        pol = _build_policy_tar_bytes({"promises.cf": (0o644, b"# v1\n")})
+        goal = _make_goal_bytes(host_key=HOST_A_KEY, policy_tar_bytes=pol)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            state_a = d / "state-a"
+            proj_out = d / "host_specific.json"
+            _DV.init_device_state(
+                state_a,
+                bootstrap_root_bytes=kr["root_v1"],
+                host_id="host-a",
+                host_key=HOST_A_KEY,
+                now=NOW,
+            )
+            rel1 = d / "rel-1"
+            v1 = _cut_release(
+                rel1,
+                kr=kr,
+                trusted_root_bytes=kr["root_v1"],
+                release_version=1,
+                policy_tar_bytes=pol,
+                host_goals={"host-a": goal},
+                now=NOW,
+            )
+            _DV.verify_and_apply_release(state_a, release_source=rel1, projection_out=proj_out, now=NOW)
+
+            # Build root_v2 rotating timestamp key to ts2
+            r4, r4k = _mk_signer(14)
+            ts2, ts2k = _mk_signer(29)
+            r1, r2, r3 = kr["root_signers"]
+            _r1k, r2k, r3k = kr["root_keys"]
+            roles_v2 = {
+                "root": _TUF.TufRoleSpec(keyids=(r2k, r3k, r4k), threshold=2),
+                "timestamp": _TUF.TufRoleSpec(keyids=(ts2k,), threshold=1),
+                "snapshot": kr["roles"]["snapshot"],
+                "targets": kr["roles"]["targets"],
+            }
+            root_v2 = _TUF.build_root_metadata(
+                version=2,
+                expires=NOW + datetime.timedelta(days=365),
+                roles=roles_v2,
+                signers=(r1, r2, r4),
+            )
+            snap_bytes = (rel1 / "snapshot.json").read_bytes()
+            ts_v2_signed = {
+                "_type": "timestamp",
+                "spec_version": _TUF.TUF_SPEC_VERSION,
+                "version": 2,
+                "expires": _TUF.format_utc_timestamp(NOW + datetime.timedelta(hours=8)),
+                "snapshot_meta": {
+                    "version": 1,
+                    "length": len(snap_bytes),
+                    "hashes": {"sha256": _TUF.sha256_hex(snap_bytes)},
+                },
+            }
+            ts_v2_bytes = _TUF.sign_tuf_metadata("timestamp", ts_v2_signed, (ts2,))
+            _TUF.atomic_write_bytes(rel1 / "2.root.json", root_v2, mode=0o644)
+            _TUF.atomic_write_bytes(rel1 / "timestamp.json", ts_v2_bytes, mode=0o644)
+
+            # Inject crash right when replacing trusted-root.json (after roots/2.root.json and hwm.json are saved!)
+            orig_write = _DV._atomic_write_file_strict
+
+            def _crash_on_trusted_root(path: Path, data: bytes, **kwargs):
+                if path.name == "trusted-root.json":
+                    raise OSError(errno.EIO, "simulated power loss before trusted-root swap")
+                return orig_write(path, data, **kwargs)
+
+            with unittest.mock.patch.object(_DV, "_atomic_write_file_strict", side_effect=_crash_on_trusted_root):
+                with self.assertRaises(_DV.DeviceValidateError) as cm_io:
+                    _DV.verify_and_apply_release(state_a, release_source=rel1, now=NOW + datetime.timedelta(hours=1))
+                self.assertEqual(cm_io.exception.code, "io_error")
+
+            # After crash: hwm is at root v2, roots/2.root.json exists, trusted-root.json is still v1.
+            # Status still verifies cleanly via roots/2.root.json, and retrying apply completes trusted-root swap!
+            self.assertTrue((state_a / "roots" / "2.root.json").is_file())
+            self.assertEqual(_DV.get_device_status(state_a)["root_version"], 2)
+            # Remove 2.root.json from release_dir too so recovery proves saved roots/2.root.json suffices!
+            (rel1 / "2.root.json").unlink()
+            rec_rep = _DV.verify_and_apply_release(state_a, release_source=rel1, now=NOW + datetime.timedelta(hours=1))
+            self.assertEqual(rec_rep["status"], "refreshed")
+            self.assertTrue(rec_rep["root_rotated"])
+            self.assertEqual((state_a / "trusted-root.json").read_bytes(), root_v2)
+
+            # Now cut and apply v2 under root_v2 + ts2, then delete hwm.json -> must refuse status, run, AND v1 rollback!
+            kr_v2 = {**kr, "ts": ts2}
+            pol_v2 = _build_policy_tar_bytes({"promises.cf": (0o644, b"# v2\n")})
+            goal_v2 = _make_goal_bytes(host_key=HOST_A_KEY, policy_tar_bytes=pol_v2, service_cmd=["/usr/bin/demo", "v2"])
+            rel2 = d / "rel-2"
+            hwm_before_v2 = _TUF.HighWaterMarkState.from_bytes((state_a / "hwm.json").read_bytes())
+            _cut_release(
+                rel2,
+                kr=kr_v2,
+                trusted_root_bytes=root_v2,
+                release_version=2,
+                policy_tar_bytes=pol_v2,
+                host_goals={"host-a": goal_v2},
+                previous_hwm=hwm_before_v2,
+                now=NOW + datetime.timedelta(hours=2),
+            )
+            _DV.verify_and_apply_release(state_a, release_source=rel2, projection_out=proj_out, now=NOW + datetime.timedelta(hours=2))
+
+            (state_a / "hwm.json").unlink()
+            with self.assertRaises(_DV.DeviceValidateError) as cm_st:
+                _DV.get_device_status(state_a)
+            self.assertEqual(cm_st.exception.code, "integrity_error")
+            with self.assertRaises(_DV.DeviceValidateError) as cm_run:
+                _DV.run_converge(state_a, projection_out=proj_out, command=[sys.executable, "-I", "-S", "-c", "pass"])
+            self.assertEqual(cm_run.exception.code, "integrity_error")
+            with self.assertRaises(_DV.DeviceValidateError) as cm_rb:
+                _DV.verify_and_apply_release(state_a, release_source=rel1, now=NOW + datetime.timedelta(hours=2))
+            self.assertEqual(cm_rb.exception.code, "integrity_error")
+
+    def test_cryptographic_generation_integrity_and_repair_path(self) -> None:
+        """Coordinated goal.json + release-meta.json tamper fails signed targets.json check; hardlinks/bad modes fail; re-push repairs."""
+        kr = _make_tuf_keyring()
+        pol = _build_policy_tar_bytes({"promises.cf": (0o644, b"# ok\n")})
+        goal = _make_goal_bytes(host_key=HOST_A_KEY, policy_tar_bytes=pol, service_cmd=["/usr/bin/demo", "good"])
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            state_a = d / "state-a"
+            proj_out = d / "host_specific.json"
+            _DV.init_device_state(
+                state_a,
+                bootstrap_root_bytes=kr["root_v1"],
+                host_id="host-a",
+                host_key=HOST_A_KEY,
+                now=NOW,
+            )
+            rel1 = d / "rel-1"
+            _cut_release(
+                rel1,
+                kr=kr,
+                trusted_root_bytes=kr["root_v1"],
+                release_version=1,
+                policy_tar_bytes=pol,
+                host_goals={"host-a": goal},
+                now=NOW,
+            )
+            _DV.verify_and_apply_release(state_a, release_source=rel1, projection_out=proj_out, now=NOW)
+
+            # 1. Coordinated tamper of BOTH goal.json AND release-meta.json (Astra H4)
+            cur_dir = (state_a / "current").resolve()
+            evil_goal = _make_goal_bytes(host_key=HOST_A_KEY, policy_tar_bytes=pol, service_cmd=["/usr/bin/evil"])
+            _, evil_proj = _DV.validate_device_goal_file(
+                evil_goal,
+                expected_host_key=HOST_A_KEY,
+                policy_tar_bytes=pol,
+                max_schema_version=9,
+            )
+            meta_dict = json.loads((cur_dir / "release-meta.json").read_text(encoding="utf-8"))
+            meta_dict["goal_sha256"] = _TUF.sha256_hex(evil_goal)
+            meta_dict["projection_sha256"] = _TUF.sha256_hex(evil_proj)
+            (cur_dir / "goal.json").write_bytes(evil_goal)
+            (cur_dir / "release-meta.json").write_bytes(_TUF.jcs_bytes(meta_dict))
+
+            with self.assertRaises(_DV.DeviceValidateError) as cm_h4:
+                _DV.get_device_status(state_a)
+            self.assertEqual(cm_h4.exception.code, "integrity_error")
+            with self.assertRaises(_DV.DeviceValidateError) as cm_h4_run:
+                _DV.run_converge(state_a, projection_out=proj_out, command=[sys.executable, "-I", "-S", "-c", "pass"])
+            self.assertEqual(cm_h4_run.exception.code, "integrity_error")
+
+            # 2. Re-pushing the valid signed release REPAIRS the damaged active generation cleanly (Astra M8 / Fable L5)!
+            rep = _DV.verify_and_apply_release(state_a, release_source=rel1, projection_out=proj_out, now=NOW)
+            self.assertEqual(rep["status"], "repaired")
+            self.assertTrue(_DV.get_device_status(state_a)["integrity_verified"])
+
+            # 3. Hard-link inside current/policy/ fails st_nlink==1 check (Astra M7)
+            cur_dir = (state_a / "current").resolve()
+            extra_link = d / "outside-hardlink"
+            os.link(cur_dir / "policy" / "promises.cf", extra_link)
+            with self.assertRaises(_DV.DeviceValidateError) as cm_hl:
+                _DV.get_device_status(state_a)
+            self.assertEqual(cm_hl.exception.code, "integrity_error")
+            extra_link.unlink()
+
+            # 4. Relaxed dir mode on current/policy/ fails mode 0o755 check (Astra M7), and re-push repairs it
+            os.chmod(cur_dir / "policy", 0o775)
+            with self.assertRaises(_DV.DeviceValidateError) as cm_dm:
+                _DV.get_device_status(state_a)
+            self.assertEqual(cm_dm.exception.code, "integrity_error")
+            rep2 = _DV.verify_and_apply_release(state_a, release_source=rel1, projection_out=proj_out, now=NOW)
+            self.assertEqual(rep2["status"], "repaired")
+            self.assertEqual(stat.S_IMODE(os.lstat((state_a / "current" / "policy").resolve()).st_mode), 0o755)
+
+    def test_v9_state_domain_schema_enforcement_and_ceiling_clamp(self) -> None:
+        """Pure-stdlib v9 validator enforces state domains, supervisor allOf rules, and clamps max_schema_version <= 9."""
+        kr = _make_tuf_keyring()
+        pol = _build_policy_tar_bytes({"promises.cf": (0o644, b"# ok\n")})
+
+        # Init refuses max_schema_version > SUPPORTED_GOAL_SCHEMA_VERSION (Fable L4)
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(_DV.DeviceValidateError) as cm_ceil:
+                _DV.init_device_state(
+                    Path(td) / "state-bad-ceil",
+                    bootstrap_root_bytes=kr["root_v1"],
+                    host_id="host-a",
+                    host_key=HOST_A_KEY,
+                    max_schema_version=10,
+                    now=NOW,
+                )
+            self.assertEqual(cm_ceil.exception.code, "usage_error")
+
+        base_goal = json.loads(_make_goal_bytes(host_key=HOST_A_KEY, policy_tar_bytes=pol))
+
+        # 1. Unknown state kind ('file') rejected
+        bad_kind = json.loads(json.dumps(base_goal))
+        bad_kind["domains"]["supervision"]["entries"]["file"] = {"/etc/motd": {"state": "present"}}
+        with self.assertRaises(_DV.DeviceValidateError) as cm:
+            _DV.validate_device_goal_file(_TUF.jcs_bytes(bad_kind), expected_host_key=HOST_A_KEY, policy_tar_bytes=pol, max_schema_version=9)
+        self.assertEqual(cm.exception.code, "schema_invalid")
+
+        # 2. deliberately-unmanaged domain with entries rejected
+        bad_unm = json.loads(json.dumps(base_goal))
+        bad_unm["domains"]["supervision"]["coverage"] = "deliberately-unmanaged"
+        with self.assertRaises(_DV.DeviceValidateError) as cm:
+            _DV.validate_device_goal_file(_TUF.jcs_bytes(bad_unm), expected_host_key=HOST_A_KEY, policy_tar_bytes=pol, max_schema_version=9)
+        self.assertEqual(cm.exception.code, "schema_invalid")
+
+        # 3. systemd host with launchd service unit rejected
+        bad_flav = json.loads(json.dumps(base_goal))
+        bad_flav["domains"]["supervision"]["entries"]["service"]["com.tendcf.demo.main"]["unit"] = {
+            "launchd": {"domain": "system", "keep_alive": True, "run_at_load": True}
+        }
+        with self.assertRaises(_DV.DeviceValidateError) as cm:
+            _DV.validate_device_goal_file(_TUF.jcs_bytes(bad_flav), expected_host_key=HOST_A_KEY, policy_tar_bytes=pol, max_schema_version=9)
+        self.assertEqual(cm.exception.code, "schema_invalid")
+
+        # 4. nixos host without supervision: deliberately-unmanaged rejected; nixos with supervision deliberately-unmanaged accepted!
+        nix_ok = json.loads(_make_goal_bytes(host_key=HOST_A_KEY, policy_tar_bytes=pol, supervisor="nixos"))
+        _DV.validate_device_goal_file(_TUF.jcs_bytes(nix_ok), expected_host_key=HOST_A_KEY, policy_tar_bytes=pol, max_schema_version=9)
+        nix_missing_sup = json.loads(json.dumps(nix_ok))
+        del nix_missing_sup["domains"]["supervision"]
+        with self.assertRaises(_DV.DeviceValidateError) as cm:
+            _DV.validate_device_goal_file(_TUF.jcs_bytes(nix_missing_sup), expected_host_key=HOST_A_KEY, policy_tar_bytes=pol, max_schema_version=9)
+        self.assertEqual(cm.exception.code, "schema_invalid")
+
+        # 5. Invalid agent.version release_stamp rejected
+        bad_stamp = json.loads(json.dumps(base_goal))
+        bad_stamp["domains"]["device-trust"]["entries"]["agent"]["tendcf-agent"]["version"] = "not a valid stamp!"
+        with self.assertRaises(_DV.DeviceValidateError) as cm:
+            _DV.validate_device_goal_file(_TUF.jcs_bytes(bad_stamp), expected_host_key=HOST_A_KEY, policy_tar_bytes=pol, max_schema_version=9)
+        self.assertEqual(cm.exception.code, "schema_invalid")
+
+        # 6. Ceiling > 9 in direct API call still refuses schema_version=10 with version_above_ceiling (Fable L4)
+        v10 = _make_goal_bytes(host_key=HOST_A_KEY, policy_tar_bytes=pol, schema_version=10)
+        with self.assertRaises(_DV.DeviceValidateError) as cm:
+            _DV.validate_device_goal_file(v10, expected_host_key=HOST_A_KEY, policy_tar_bytes=pol, max_schema_version=99)
+        self.assertEqual(cm.exception.code, "version_above_ceiling")
+
+    def test_tar_pax_headers_signed_size_cap_and_fsync_io_error(self) -> None:
+        """PAX headers refused (Astra M4), signed oversized policy tar refused before read (Astra M5), fsync EIO fails closed (Astra M3)."""
+        kr = _make_tuf_keyring()
+
+        # 1. Tar with PAX extended headers refused (Astra M4)
+        pax_buf = io.BytesIO()
+        with tarfile.open(fileobj=pax_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            ti = tarfile.TarInfo(name="policy/promises.cf")
+            ti.type = tarfile.REGTYPE
+            ti.mode = 0o644
+            ti.size = 5
+            ti.pax_headers = {"SCHILY.xattr.user.evil": "1"}
+            tf.addfile(ti, io.BytesIO(b"# ok\n"))
+        with self.assertRaises(_DV.DeviceValidateError) as cm_pax:
+            _DV._parse_and_validate_policy_tar_bytes(pax_buf.getvalue())
+        self.assertEqual(cm_pax.exception.code, "tar_unsafe")
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            state_a = d / "state-a"
+            _DV.init_device_state(
+                state_a,
+                bootstrap_root_bytes=kr["root_v1"],
+                host_id="host-a",
+                host_key=HOST_A_KEY,
+                now=NOW,
+            )
+
+            # 2. Signed targets.json declaring policy-tree.tar > 64 MiB refused BEFORE reading target bytes (Astra M5)
+            rel_big = d / "rel-big"
+            (rel_big / "targets").mkdir(parents=True)
+            _TUF.atomic_write_bytes(rel_big / "root.json", kr["root_v1"], mode=0o644)
+            pol = _build_policy_tar_bytes({"promises.cf": (0o644, b"# ok\n")})
+            goal = _make_goal_bytes(host_key=HOST_A_KEY, policy_tar_bytes=pol)
+            _TUF.atomic_write_bytes(rel_big / "targets" / "host-a.goal.json", goal, mode=0o644)
+            # Deliberately do NOT write a 65 MiB policy-tree.tar file — metadata cap MUST reject before touching disk!
+            tgt_big_bytes = _TUF.sign_tuf_metadata(
+                "targets",
+                {
+                    "_type": "targets",
+                    "spec_version": _TUF.TUF_SPEC_VERSION,
+                    "version": 1,
+                    "expires": _TUF.format_utc_timestamp(NOW + datetime.timedelta(days=30)),
+                    "custom": _base_custom(1),
+                    "targets": {
+                        "targets/policy-tree.tar": {
+                            "length": _DV.MAX_POLICY_TAR_TOTAL_BYTES + 1,
+                            "hashes": {"sha256": "a" * 64},
+                        },
+                        "targets/host-a.goal.json": {
+                            "length": len(goal),
+                            "hashes": {"sha256": _TUF.sha256_hex(goal)},
+                        },
+                    },
+                },
+                (kr["tg"],),
+            )
+            snap_big_bytes = _TUF.sign_tuf_metadata(
+                "snapshot",
+                {
+                    "_type": "snapshot",
+                    "spec_version": _TUF.TUF_SPEC_VERSION,
+                    "version": 1,
+                    "expires": _TUF.format_utc_timestamp(NOW + datetime.timedelta(days=7)),
+                    "meta": {
+                        "targets.json": {
+                            "version": 1,
+                            "length": len(tgt_big_bytes),
+                            "hashes": {"sha256": _TUF.sha256_hex(tgt_big_bytes)},
+                        }
+                    },
+                },
+                (kr["sn"],),
+            )
+            ts_big_bytes = _TUF.sign_tuf_metadata(
+                "timestamp",
+                {
+                    "_type": "timestamp",
+                    "spec_version": _TUF.TUF_SPEC_VERSION,
+                    "version": 1,
+                    "expires": _TUF.format_utc_timestamp(NOW + datetime.timedelta(hours=6)),
+                    "snapshot_meta": {
+                        "version": 1,
+                        "length": len(snap_big_bytes),
+                        "hashes": {"sha256": _TUF.sha256_hex(snap_big_bytes)},
+                    },
+                },
+                (kr["ts"],),
+            )
+            _TUF.atomic_write_bytes(rel_big / "targets.json", tgt_big_bytes, mode=0o644)
+            _TUF.atomic_write_bytes(rel_big / "snapshot.json", snap_big_bytes, mode=0o644)
+            _TUF.atomic_write_bytes(rel_big / "timestamp.json", ts_big_bytes, mode=0o644)
+            with self.assertRaises(_DV.DeviceValidateError) as cm_big:
+                _DV.verify_and_apply_release(state_a, release_source=rel_big, now=NOW)
+            self.assertEqual(cm_big.exception.code, "tar_unsafe")
+
+            # 3. Strict fsync propagates EIO as io_error (Astra M3)
+            rel_ok = d / "rel-ok"
+            _cut_release(
+                rel_ok,
+                kr=kr,
+                trusted_root_bytes=kr["root_v1"],
+                release_version=1,
+                policy_tar_bytes=pol,
+                host_goals={"host-a": goal},
+                now=NOW,
+            )
+            with unittest.mock.patch("os.fsync", side_effect=OSError(errno.EIO, "disk full / EIO")):
+                with self.assertRaises(_DV.DeviceValidateError) as cm_eio:
+                    _DV.verify_and_apply_release(state_a, release_source=rel_ok, now=NOW)
+                self.assertEqual(cm_eio.exception.code, "io_error")
+
+    def test_relative_state_dir_resumable_init_cli_gates_and_signal_cleanup(self) -> None:
+        """Relative state_dir, resumable init, CLI --now/isolation gates, SIGINT-immune grandchild cleanup, and 128+sig."""
+        kr = _make_tuf_keyring()
+        pol = _build_policy_tar_bytes({"promises.cf": (0o644, b"# ok\n")})
+        goal = _make_goal_bytes(host_key=HOST_A_KEY, policy_tar_bytes=pol)
+        validator = str(REPO / "tools" / "tendcf_validate.py")
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # 1. CLI without -I -S refuses with isolation_required (Fable L7)
+            r_noiso = subprocess.run(
+                [sys.executable, validator, "status", "--state-dir", str(d / "nope")],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_noiso.returncode, _DV.EXIT_USAGE)
+            self.assertEqual(json.loads(r_noiso.stderr)["code"], "isolation_required")
+
+            # 2. CLI --now without TENDCF_ALLOW_TEST_CLOCK=1 refuses (Fable L3)
+            root_file = d / "root.json"
+            root_file.write_bytes(kr["root_v1"])
+            env_clean = {k: v for k, v in os.environ.items() if k != "TENDCF_ALLOW_TEST_CLOCK"}
+            r_now = subprocess.run(
+                [
+                    sys.executable, "-I", "-S", validator, "init",
+                    "--state-dir", str(d / "st-now"),
+                    "--bootstrap-root", str(root_file),
+                    "--host-id", "host-a",
+                    "--host-key", HOST_A_KEY,
+                    "--now", _TUF.format_utc_timestamp(NOW),
+                ],
+                capture_output=True, text=True, check=False, env=env_clean,
+            )
+            self.assertEqual(r_now.returncode, _DV.EXIT_USAGE)
+            self.assertEqual(json.loads(r_now.stderr)["code"], "usage_error")
+
+            # 3. Interrupted init with matching trusted-root.json resumes cleanly; mismatched root refuses (Astra L1)
+            st_res = d / "st-resume"
+            st_res.mkdir(mode=0o700)
+            (st_res / "trusted-root.json").write_bytes(kr["root_v1"])
+            os.chmod(st_res / "trusted-root.json", 0o600)
+            res_rep = _DV.init_device_state(
+                st_res, bootstrap_root_bytes=kr["root_v1"], host_id="host-a", host_key=HOST_A_KEY, now=NOW
+            )
+            self.assertEqual(res_rep["status"], "initialized")
+
+            st_diff = d / "st-diff-root"
+            st_diff.mkdir(mode=0o700)
+            (st_diff / "trusted-root.json").write_bytes(b'{"different":true}')
+            os.chmod(st_diff / "trusted-root.json", 0o600)
+            with self.assertRaises(_DV.DeviceValidateError) as cm_diff:
+                _DV.init_device_state(
+                    st_diff, bootstrap_root_bytes=kr["root_v1"], host_id="host-a", host_key=HOST_A_KEY, now=NOW
+                )
+            self.assertEqual(cm_diff.exception.code, "already_initialized")
+
+            # 4. Relative state_dir resolves external policy_symlink to realpath(state_dir)/current/policy (Astra L2 / Fable L6)
+            rel_dir = d / "rel-1"
+            _cut_release(
+                rel_dir,
+                kr=kr,
+                trusted_root_bytes=kr["root_v1"],
+                release_version=1,
+                policy_tar_bytes=pol,
+                host_goals={"host-a": goal},
+                now=NOW,
+            )
+            pol_link = d / "ext-policy-link"
+            proj_out = d / "proj.json"
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(d)
+                _DV.verify_and_apply_release(
+                    Path("st-resume"),
+                    release_source=rel_dir,
+                    projection_out=proj_out,
+                    policy_symlink=pol_link,
+                    now=NOW,
+                )
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(os.readlink(pol_link), str(st_res.resolve() / "current" / "policy"))
+            self.assertEqual((pol_link / "promises.cf").read_bytes(), b"# ok\n")
+
+            # 5. Child killed by SIGTERM returns POSIX 128 + 15 = 143 (Fable L2)
+            rc_sig, rep_sig = _DV.run_converge(
+                st_res,
+                projection_out=proj_out,
+                command=[sys.executable, "-I", "-S", "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"],
+                timeout_seconds=10.0,
+            )
+            self.assertEqual(rc_sig, 128 + signal.SIGTERM)
+            self.assertEqual(rep_sig["exit_code"], 128 + signal.SIGTERM)
+
+            # 6. Leader dies on SIGINT while grandchild ignores SIGINT -> group escalation kills grandchild (Astra M1 / Fable L1)
+            gpid_file = d / "stubborn-gc.pid"
+            stubborn_gc = "import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(60)"
+            leader_code = (
+                "import pathlib, signal, subprocess, sys, time\n"
+                f"c = subprocess.Popen([sys.executable, '-I', '-S', '-c', {stubborn_gc!r}])\n"
+                f"pathlib.Path({str(gpid_file)!r}).write_text(str(c.pid), encoding='utf-8')\n"
+                "signal.signal(signal.SIGINT, lambda *_: sys.exit(0))\n"
+                "time.sleep(60)\n"
+            )
+            rc_esc, _ = _DV.run_converge(
+                st_res,
+                projection_out=proj_out,
+                command=[sys.executable, "-I", "-S", "-c", leader_code],
+                timeout_seconds=1.0,
+            )
+            self.assertEqual(rc_esc, _DV.EXIT_TIMEOUT)
+            self.assertTrue(gpid_file.exists())
+            gpid = int(gpid_file.read_text(encoding="utf-8").strip())
+            dead = False
+            for _ in range(30):
+                try:
+                    os.kill(gpid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    dead = True
+                    break
+            self.assertTrue(dead, f"SIGINT-immune grandchild {gpid} survived process-group escalation")
 
 
 if __name__ == "__main__":

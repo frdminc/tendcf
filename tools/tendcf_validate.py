@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I -S
 """Pure-stdlib on-device TUF release validator and push-apply engine (Step 6f).
 
 Runs under `python3 -I -S -W error` with zero third-party dependencies and zero
@@ -12,28 +12,30 @@ Implements the device-side half of Step 6 ("Signed releases, push-only"):
   - `docs/architecture/tendcf-validate-proposal-2026-11-03.md` §1
 
 Capabilities:
-  1. `init`: bootstrap `<state_dir>` (`0700`) with a verified TUF `trusted-root.json`
-     (`0600`) and pinned `device-config.json` (`host_id`, `host_key`,
-     `max_schema_version`, optional `expected_supervisor`).
-  2. `verify` / `apply`: verify a signed TUF release directory or per-host scoped
-     bundle tarball (`--bundle PATH|-`) against persisted `trusted-root.json` and
-     durable `hwm.json` (with consecutive N->N+1 root rotation, expiry/freeze,
-     rollback/equivocation, and revocation checks); validate the host's canonical
-     goal file (TC-11 cross-device host-key check, `schema_version` ceiling check,
-     §9.8 `policy-tree.tree.sha256` binding against the verified in-memory
-     `policy-tree.tar` bytes, Step 6 operator-tier consent gate, and `projector.py`
-     N-series projection); extract the verified `policy-tree.tar` safely via pinned
-     `O_DIRECTORY | O_NOFOLLOW` dir-fds; atomically commit `trusted-root.json`,
-     `hwm.json`, `current`/`current-policy` symlinks, and `host_specific.json`.
-  3. `run`: non-blocking `flock` convergence wrapper (`cf-execd` `exec_command`
-     handoff) that re-verifies `current` generation integrity (including byte-for-byte
-     `policy/` tree verification against `policy-tree.tar`), re-projects
-     `host_specific.json`, and runs the child command in its own process group with
-     signal forwarding and bounded process-group deadline termination.
-  4. `status`: inspect current device state and verify active generation integrity.
-  5. `bundle-host` / `push`: operator push-only helpers that package ONLY TUF
-     metadata + `targets/policy-tree.tar` + `targets/<host_id>.goal.json` (never
-     sibling hosts' goal files) and stream them to a host transport command.
+  1. `init`: bootstrap `<state_dir>` (`0700`, owner-checked) with a verified TUF
+     `trusted-root.json` (`0600`), `roots/<ver>.root.json`, and `device-config.json`
+     (`host_id`, `host_key`, `max_schema_version <= 9`, optional `expected_supervisor`).
+  2. `verify` / `apply`: unpack any unsigned per-host bundle BEFORE taking the lock;
+     verify signed TUF release directories/bundles against persisted `trusted-root.json`
+     + `roots/` and durable `hwm.json` (consecutive `N->N+1` root rotation with
+     crash-safe commit order `roots/ -> hwm.json -> trusted-root.json`, freeze/expiry,
+     rollback/equivocation, and revocation checks); enforce full pure-stdlib v9
+     `goal-file.schema.json` contract + TC-11 cross-device `host_key` check +
+     `schema_version` ceiling dispatch + §9.8 `policy-tree.tree.sha256` binding +
+     Step 6 operator-tier consent gate + `projector.py` N-series projection; stream-parse
+     and safely extract verified `policy-tree.tar` via depth-bounded `O_DIRECTORY | O_NOFOLLOW`
+     dir-fds; persist signed `targets.json` inside each generation so `run`/`status`
+     cryptographically re-authenticate `goal.json` and `policy-tree.tar` from
+     `hwm.targets_sha256`; swap ONE single atomic generation symlink `<state_dir>/current`
+     (deriving `<state_dir>/current/policy` from it so data and policy swap atomically).
+  3. `run`: non-blocking `flock` convergence wrapper that re-verifies `current` from
+     `hwm.json -> targets.json -> goal.json & policy-tree.tar -> policy/` (including
+     dir modes, uid ownership, and `st_nlink == 1`), re-projects `host_specific.json`,
+     and runs the child command in its own process group with pre-launch signal masking,
+     `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT` forwarding, and group-liveness-tracked
+     `SIGINT -> SIGTERM -> SIGKILL` deadline termination.
+  4. `status` / `bundle-host` / `push`: read-only verified status and per-host scoped
+     push-only bundling/transport helpers (omitting sibling hosts' goal files).
 """
 
 from __future__ import annotations
@@ -44,7 +46,6 @@ import dataclasses
 import datetime
 import errno
 import fcntl
-import hashlib
 import hmac
 import importlib.util
 import io
@@ -96,8 +97,37 @@ MAX_REJECT_FILES = 64
 HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 ROOT_UPDATE_NAME_RE = re.compile(r"^([1-9][0-9]{0,9})\.root\.json\Z")
 GEN_LINK_RE = re.compile(r"^gen/([1-9][0-9]{0,17}-[0-9a-f]{16})\Z")
+GEN_DIR_NAME_RE = re.compile(r"^[1-9][0-9]{0,17}-[0-9a-f]{16}\Z")
+
+# Exact v9 goal-file.schema.json + common.schema.json regexes
+IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}\Z")
+RELEASE_STAMP_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
+SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]{0,127}\Z")
+RUN_AS_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")
+ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*\Z")
+FORBIDDEN_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\ufffe\uffff]")
+ABS_PATH_RE = re.compile(r"^(?:/|(?!/.*\.\.(?:/|\Z))(?!/.*\.(?:/|\Z))(?:/[^/]+)+)\Z")
+SYSTEMD_CMD0_RE = re.compile(r'^/[^"\\$%\x00-\x1f\x7f\ufffe\uffff]*[^/"\\$%\x00-\x1f\x7f\ufffe\uffff]\Z')
+SYSTEMD_ARG_RE = re.compile(r'^[^"\\$%\x00-\x1f\x7f\ufffe\uffff]+\Z')
+SYSTEMD_WORKDIR_RE = re.compile(r"^(?:/|(?:(?:/[A-Za-z0-9._+@:-]+)+))\Z")
+SYSTEMD_WANTED_BY_RE = re.compile(r"^[a-z][a-z0-9-]*\.target\Z")
+INTERLOCK_CMD0_RE = re.compile(r"^/[A-Za-z0-9._+@:=,/-]+\Z")
+INTERLOCK_ARG_RE = re.compile(r"^[A-Za-z0-9._+@:=,/-]+\Z")
+DEFINES_CLASS_RE = re.compile(r"^[a-z][a-z0-9_]*\Z")
+UNIT_WRITER_LAUNCHD_RE = re.compile(r"^[a-z][a-z0-9]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+(?:\.\*)?\Z")
+UNIT_WRITER_SYSTEMD_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*@?\.(?:service|socket|timer|path)|[A-Za-z0-9._-]+[.-]\*)\Z"
+)
+UNIT_WRITER_RUNIT_RE = re.compile(r"^[a-z][a-z0-9]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+\.\*\Z")
+UNIT_PACKAGE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+\Z")
+
 ALLOWED_SUPERVISORS = frozenset({"launchd", "systemd", "runit", "nixos"})
 ALLOWED_TIERS = frozenset({"operator", "managed", "consented"})
+ALLOWED_COVERAGES = frozenset({"comprehensive", "not-yet-migrated", "deliberately-unmanaged"})
+ALLOWED_STATE_KINDS = frozenset({"service", "interlock", "unit-writer", "unit-package"})
+ALLOWED_LAUNCHD_DOMAINS = frozenset({"system", "user-gui", "user-background"})
+ALLOWED_SYSTEMD_RESTARTS = frozenset({"no", "on-failure", "always"})
+ALLOWED_WRITERS = frozenset({"cfengine", "mise", "nix-darwin", "tendcf-install", "homebrew", "apple", "third-party"})
 
 EXIT_OK = 0
 EXIT_REFUSED = 1
@@ -151,8 +181,16 @@ class DeviceConfig:
         host_id = _validate_host_id(doc["host_id"])
         host_key = _validate_ed25519_key(doc["host_key"], label="device-config.host_key")
         max_sv = doc["max_schema_version"]
-        if isinstance(max_sv, bool) or not isinstance(max_sv, int) or max_sv < 1 or max_sv > _TUF.MAX_SAFE_INT:
-            raise DeviceValidateError("REFUSED: invalid device-config.max_schema_version", code="integrity_error")
+        if (
+            isinstance(max_sv, bool)
+            or not isinstance(max_sv, int)
+            or max_sv < 1
+            or max_sv > SUPPORTED_GOAL_SCHEMA_VERSION
+        ):
+            raise DeviceValidateError(
+                f"REFUSED: device-config.max_schema_version must be in 1..{SUPPORTED_GOAL_SCHEMA_VERSION}",
+                code="integrity_error",
+            )
         exp_sup = doc.get("expected_supervisor")
         if exp_sup is not None and (not isinstance(exp_sup, str) or exp_sup not in ALLOWED_SUPERVISORS):
             raise DeviceValidateError("REFUSED: invalid device-config.expected_supervisor", code="integrity_error")
@@ -262,7 +300,7 @@ class GenerationMeta:
 
 
 # ---------------------------------------------------------------------------
-# Primitives: safe fsync, symlink-safe open/write, locking
+# Primitives: durability fsync, trusted ownership, pinned dir-fd I/O, locking
 # ---------------------------------------------------------------------------
 
 
@@ -284,38 +322,143 @@ def _validate_ed25519_key(key: Any, *, label: str) -> str:
     return str(key)
 
 
-def _fsync_dir(path: Path) -> None:
+def _fsync_fd_strict(fd: int, *, label: str) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: fsync failed for {label}: {exc}", code="io_error") from exc
+
+
+def _fsync_dir_fd_strict(fd: int, *, label: str) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno == errno.EINVAL:
+            return
+        raise DeviceValidateError(f"REFUSED: directory fsync failed for {label}: {exc}", code="io_error") from exc
+
+
+def _fsync_dir_strict(path: Path) -> None:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(os.fspath(path), flags)
-    except OSError:
-        return
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot open directory {path} for fsync: {exc}", code="io_error") from exc
     try:
-        os.fsync(fd)
-    except OSError:
-        pass
+        _fsync_dir_fd_strict(fd, label=str(path))
     finally:
         os.close(fd)
 
 
-def _fsync_fd(fd: int) -> None:
+def _open_owned_dir_fd(path: Path, *, label: str, require_private: bool = False) -> int:
+    """Open `path` with `O_DIRECTORY|O_NOFOLLOW` and verify owner == `geteuid()` (and no group/world write)."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        os.fsync(fd)
-    except OSError:
-        pass
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot safely open {label} {path}: {exc}", code="integrity_error") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise DeviceValidateError(f"REFUSED: {label} {path} is not a directory", code="integrity_error")
+        euid = os.geteuid()
+        if st.st_uid != euid:
+            raise DeviceValidateError(
+                f"REFUSED: {label} {path} owned by uid {st.st_uid} != expected uid {euid}",
+                code="integrity_error",
+            )
+        if st.st_mode & 0o022:
+            raise DeviceValidateError(
+                f"REFUSED: {label} {path} has unsafe group/world write bits (0o{stat.S_IMODE(st.st_mode):o})",
+                code="integrity_error",
+            )
+        if require_private and (st.st_mode & 0o077):
+            raise DeviceValidateError(
+                f"REFUSED: {label} {path} must not grant group/other permissions (0o{stat.S_IMODE(st.st_mode):o})",
+                code="integrity_error",
+            )
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
-def _ensure_private_dir(path: Path, *, mode: int = 0o700) -> None:
-    """Create or verify a non-symlink directory with restricted permissions."""
+def _check_privileged_ancestors(path: Path, *, label: str) -> None:
+    """When running as root (euid==0), verify every ancestor is root-owned and non-group/world-writable."""
+    if os.geteuid() != 0:
+        return
+    resolved = path.resolve()
+    for anc in (resolved, *resolved.parents):
+        try:
+            st = os.lstat(os.fspath(anc))
+        except OSError as exc:
+            raise DeviceValidateError(f"REFUSED: cannot stat ancestor {anc} of {label}: {exc}", code="integrity_error") from exc
+        if st.st_uid != 0 or (st.st_mode & 0o022):
+            raise DeviceValidateError(
+                f"REFUSED: privileged ancestor {anc} of {label} has untrusted uid/mode (uid={st.st_uid}, mode=0o{stat.S_IMODE(st.st_mode):o})",
+                code="integrity_error",
+            )
+
+
+def _resolve_state_dir(state_dir: Path, *, must_exist: bool = True) -> Path:
+    """Validate `state_dir` itself is not a symlink and return an absolute normalized path anchored at parent's realpath."""
+    try:
+        st = os.lstat(os.fspath(state_dir))
+    except FileNotFoundError:
+        if must_exist:
+            raise DeviceValidateError(f"REFUSED: state_dir does not exist: {state_dir}", code="integrity_error")
+        parent = state_dir.parent
+        abs_parent = Path(os.path.realpath(os.fspath(parent))) if parent.exists() else parent.resolve()
+        return abs_parent / state_dir.name
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot inspect state_dir {state_dir}: {exc}", code="integrity_error") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise DeviceValidateError(f"REFUSED: state_dir {state_dir} must be a real directory (not a symlink)", code="integrity_error")
+    abs_path = Path(os.path.realpath(os.fspath(state_dir)))
+    _check_privileged_ancestors(abs_path, label="state_dir")
+    return abs_path
+
+
+def _ensure_owned_private_dir(path: Path, *, mode: int = 0o700, label: str = "directory") -> None:
+    """Create or verify an owned non-symlink directory with restricted permissions (never adopts foreign-owned dirs)."""
+    euid = os.geteuid()
     try:
         st = os.lstat(os.fspath(path))
     except FileNotFoundError:
-        path.mkdir(parents=True, mode=mode, exist_ok=True)
-        os.chmod(os.fspath(path), mode)
+        try:
+            path.mkdir(parents=True, mode=mode, exist_ok=False)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise DeviceValidateError(f"REFUSED: cannot create {label} {path}: {exc}", code="io_error") from exc
         st = os.lstat(os.fspath(path))
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot inspect {label} {path}: {exc}", code="io_error") from exc
+
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise DeviceValidateError(f"REFUSED: {path} must be a real directory (not a symlink)", code="integrity_error")
-    os.chmod(os.fspath(path), mode)
+        raise DeviceValidateError(f"REFUSED: {label} {path} must be a real directory (not a symlink)", code="integrity_error")
+    if st.st_uid != euid:
+        raise DeviceValidateError(
+            f"REFUSED: {label} {path} owned by uid {st.st_uid} != expected uid {euid}",
+            code="integrity_error",
+        )
+    # Pin via O_DIRECTORY|O_NOFOLLOW before fchmod so a concurrent swap cannot chmod another target.
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        dfd = os.open(os.fspath(path), dir_flags)
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot open {label} {path}: {exc}", code="io_error") from exc
+    try:
+        fst = os.fstat(dfd)
+        if not stat.S_ISDIR(fst.st_mode) or fst.st_uid != euid:
+            raise DeviceValidateError(f"REFUSED: {label} {path} ownership/type changed concurrently", code="integrity_error")
+        os.fchmod(dfd, mode)
+    except DeviceValidateError:
+        raise
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot chmod {label} {path}: {exc}", code="io_error") from exc
+    finally:
+        os.close(dfd)
 
 
 def _assert_not_symlink_dir(path: Path, *, label: str) -> None:
@@ -327,70 +470,159 @@ def _assert_not_symlink_dir(path: Path, *, label: str) -> None:
         raise DeviceValidateError(f"REFUSED: {label} {path} must be a real directory (not a symlink)", code="integrity_error")
 
 
-def _atomic_write_file_strict(path: Path, data: bytes, *, mode: int = 0o600) -> None:
-    """Atomically write bytes with `O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync`, `os.replace`, and parent dir `fsync`."""
+def _atomic_write_file_strict(path: Path, data: bytes, *, mode: int = 0o600, check_parent_owner: bool = True) -> None:
+    """Atomically write bytes via a pinned parent dir-fd with `O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync`, `rename`, and parent `fsync`."""
     parent = path.parent
-    _assert_not_symlink_dir(parent, label=f"parent of {path.name}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    tmp_path = parent / f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
-    fd = os.open(os.fspath(tmp_path), flags, mode)
+    fname = path.name
+    if not fname or fname in (".", "..") or "/" in fname or "\x00" in fname:
+        raise DeviceValidateError(f"REFUSED: invalid output filename {fname!r}", code="usage_error", exit_code=EXIT_USAGE)
+    _check_privileged_ancestors(parent, label=f"parent of {fname}")
+    if check_parent_owner:
+        pfd = _open_owned_dir_fd(parent, label=f"parent of {fname}")
+    else:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            pfd = os.open(os.fspath(parent), flags)
+        except OSError as exc:
+            raise DeviceValidateError(f"REFUSED: cannot safely open parent {parent}: {exc}", code="io_error") from exc
+
+    tmp_name = f".{fname}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
+    wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        os.fchmod(fd, mode)
-        view = memoryview(data)
-        written = 0
-        while written < len(view):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise OSError(f"short write to {tmp_path}")
-            written += n
-        os.fsync(fd)
-    except BaseException:
         try:
-            os.close(fd)
-        except OSError:
-            pass
+            fd = os.open(tmp_name, wflags, mode, dir_fd=pfd)
+        except OSError as exc:
+            raise DeviceValidateError(f"REFUSED: cannot create temp file for {path}: {exc}", code="io_error") from exc
         try:
-            os.unlink(os.fspath(tmp_path))
-        except OSError:
-            pass
-        raise
-    os.close(fd)
-    try:
-        os.replace(os.fspath(tmp_path), os.fspath(path))
-    except BaseException:
+            os.fchmod(fd, mode)
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError(f"short write to {path}")
+                written += n
+            _fsync_fd_strict(fd, label=str(path))
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(tmp_name, dir_fd=pfd)
+            except OSError:
+                pass
+            raise
+        os.close(fd)
         try:
-            os.unlink(os.fspath(tmp_path))
-        except OSError:
-            pass
-        raise
-    _fsync_dir(parent)
+            os.replace(tmp_name, fname, src_dir_fd=pfd, dst_dir_fd=pfd)
+        except OSError as exc:
+            try:
+                os.unlink(tmp_name, dir_fd=pfd)
+            except OSError:
+                pass
+            raise DeviceValidateError(f"REFUSED: atomic replace failed for {path}: {exc}", code="io_error") from exc
+        _fsync_dir_fd_strict(pfd, label=str(parent))
+    finally:
+        os.close(pfd)
 
 
-def _atomic_replace_symlink(link_path: Path, target_str: str) -> None:
-    """Atomically replace a symlink via a unique sibling temp symlink + `os.replace` + parent `fsync`."""
+def _atomic_replace_symlink(link_path: Path, target_str: str, *, check_parent_owner: bool = True) -> None:
+    """Atomically replace a symlink via a pinned parent dir-fd + temp symlink + `os.replace` + parent `fsync`."""
     parent = link_path.parent
-    _assert_not_symlink_dir(parent, label=f"parent of symlink {link_path.name}")
-    # Refuse if existing target is a real directory (would raise EISDIR on rename anyway, fail loudly).
-    try:
-        st = os.lstat(os.fspath(link_path))
-        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
-            raise DeviceValidateError(
-                f"REFUSED: {link_path} is a real directory, not a symlink",
-                code="integrity_error",
-            )
-    except FileNotFoundError:
-        pass
-    tmp_link = parent / f".{link_path.name}.lnk-{os.getpid()}-{secrets.token_hex(8)}"
-    os.symlink(target_str, os.fspath(tmp_link))
-    try:
-        os.replace(os.fspath(tmp_link), os.fspath(link_path))
-    except BaseException:
+    lname = link_path.name
+    if not lname or lname in (".", "..") or "/" in lname or "\x00" in lname:
+        raise DeviceValidateError(f"REFUSED: invalid symlink name {lname!r}", code="usage_error", exit_code=EXIT_USAGE)
+    _check_privileged_ancestors(parent, label=f"parent of symlink {lname}")
+    if check_parent_owner:
+        pfd = _open_owned_dir_fd(parent, label=f"parent of symlink {lname}")
+    else:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
-            os.unlink(os.fspath(tmp_link))
-        except OSError:
+            pfd = os.open(os.fspath(parent), flags)
+        except OSError as exc:
+            raise DeviceValidateError(f"REFUSED: cannot safely open parent {parent}: {exc}", code="io_error") from exc
+
+    tmp_name = f".{lname}.lnk-{os.getpid()}-{secrets.token_hex(8)}"
+    try:
+        try:
+            st = os.stat(lname, dir_fd=pfd, follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                raise DeviceValidateError(
+                    f"REFUSED: {link_path} is a real directory, not a symlink",
+                    code="integrity_error",
+                )
+        except FileNotFoundError:
             pass
-        raise
-    _fsync_dir(parent)
+        try:
+            os.symlink(target_str, tmp_name, dir_fd=pfd)
+        except OSError as exc:
+            raise DeviceValidateError(f"REFUSED: cannot create temp symlink for {link_path}: {exc}", code="io_error") from exc
+        try:
+            os.replace(tmp_name, lname, src_dir_fd=pfd, dst_dir_fd=pfd)
+        except OSError as exc:
+            try:
+                os.unlink(tmp_name, dir_fd=pfd)
+            except OSError:
+                pass
+            raise DeviceValidateError(f"REFUSED: atomic symlink replace failed for {link_path}: {exc}", code="io_error") from exc
+        _fsync_dir_fd_strict(pfd, label=str(parent))
+    finally:
+        os.close(pfd)
+
+
+def _read_owned_state_file(state_dir: Path, rel_parts: Sequence[str], *, max_bytes: int, label: str) -> bytes:
+    """Read a regular file inside `state_dir` via pinned `O_NOFOLLOW` fds, verifying uid ownership."""
+    euid = os.geteuid()
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    cur_fd = _open_owned_dir_fd(state_dir, label="state_dir")
+    try:
+        for seg in rel_parts[:-1]:
+            if seg in ("", ".", "..") or "/" in seg or "\x00" in seg:
+                raise DeviceValidateError(f"REFUSED: unsafe path segment {seg!r} for {label}", code="integrity_error")
+            try:
+                nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                raise DeviceValidateError(f"REFUSED: cannot open {label}: {exc}", code="integrity_error") from exc
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            dst = os.fstat(cur_fd)
+            if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != euid or (dst.st_mode & 0o022):
+                raise DeviceValidateError(f"REFUSED: untrusted directory on path to {label}", code="integrity_error")
+        leaf = rel_parts[-1]
+        if leaf in ("", ".", "..") or "/" in leaf or "\x00" in leaf:
+            raise DeviceValidateError(f"REFUSED: unsafe filename {leaf!r} for {label}", code="integrity_error")
+        try:
+            ffd = os.open(leaf, file_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            raise DeviceValidateError(f"REFUSED: cannot open {label}: {exc}", code="integrity_error") from exc
+        try:
+            fst = os.fstat(ffd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise DeviceValidateError(f"REFUSED: {label} is not a regular file", code="integrity_error")
+            if fst.st_uid != euid or (fst.st_mode & 0o022):
+                raise DeviceValidateError(
+                    f"REFUSED: {label} has untrusted owner/mode (uid={fst.st_uid}, mode=0o{stat.S_IMODE(fst.st_mode):o})",
+                    code="integrity_error",
+                )
+            if fst.st_size > max_bytes:
+                raise DeviceValidateError(f"REFUSED: {label} exceeds {max_bytes} bytes", code="integrity_error")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(ffd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise DeviceValidateError(f"REFUSED: {label} exceeded {max_bytes} bytes during read", code="integrity_error")
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            os.close(ffd)
+    finally:
+        os.close(cur_fd)
 
 
 @contextlib.contextmanager
@@ -400,23 +632,26 @@ def _acquire_state_lock(
     nonblocking: bool = False,
     timeout_seconds: float = 30.0,
 ) -> Iterator[bool]:
-    """Acquire exclusive `flock` on `<state_dir>/lock`.
-
-    Yields `True` if acquired, or `False` ONLY when `nonblocking=True` and the lock is busy.
-    Raises `DeviceValidateError(..., code="lock_timeout", exit_code=EXIT_LOCK_TIMEOUT)` on timeout.
-    """
-    _assert_not_symlink_dir(state_dir, label="state_dir")
-    lock_path = state_dir / "lock"
+    """Acquire exclusive `flock` on `<state_dir>/lock` via pinned owned `state_dir` fd."""
+    pfd = _open_owned_dir_fd(state_dir, label="state_dir", require_private=True)
+    euid = os.geteuid()
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(os.fspath(lock_path), flags, 0o600)
-    except OSError as exc:
-        raise DeviceValidateError(f"REFUSED: cannot open state lock {lock_path}: {exc}", code="io_error") from exc
+        try:
+            fd = os.open("lock", flags, 0o600, dir_fd=pfd)
+        except OSError as exc:
+            raise DeviceValidateError(f"REFUSED: cannot open state lock {state_dir / 'lock'}: {exc}", code="io_error") from exc
+    finally:
+        os.close(pfd)
+
     acquired = False
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise DeviceValidateError(f"REFUSED: state lock {lock_path} must be a regular file", code="integrity_error")
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != euid:
+            raise DeviceValidateError(
+                f"REFUSED: state lock {state_dir / 'lock'} must be a regular file owned by uid {euid}",
+                code="integrity_error",
+            )
         os.fchmod(fd, 0o600)
         if nonblocking:
             try:
@@ -429,7 +664,7 @@ def _acquire_state_lock(
                 if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                     yield False
                     return
-                raise DeviceValidateError(f"REFUSED: flock failed on {lock_path}: {exc}", code="io_error") from exc
+                raise DeviceValidateError(f"REFUSED: flock failed on state lock: {exc}", code="io_error") from exc
         else:
             deadline = time.monotonic() + max(0.0, timeout_seconds)
             while True:
@@ -439,10 +674,10 @@ def _acquire_state_lock(
                     break
                 except OSError as exc:
                     if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                        raise DeviceValidateError(f"REFUSED: flock failed on {lock_path}: {exc}", code="io_error") from exc
+                        raise DeviceValidateError(f"REFUSED: flock failed on state lock: {exc}", code="io_error") from exc
                     if time.monotonic() >= deadline:
                         raise DeviceValidateError(
-                            f"REFUSED: timed out after {timeout_seconds:.1f}s waiting for {lock_path}",
+                            f"REFUSED: timed out after {timeout_seconds:.1f}s waiting for state lock",
                             code="lock_timeout",
                             exit_code=EXIT_LOCK_TIMEOUT,
                         ) from exc
@@ -458,23 +693,25 @@ def _acquire_state_lock(
 
 
 # ---------------------------------------------------------------------------
-# Policy-tree tarball parsing, safe extraction, and byte-for-byte verification
+# Policy-tree tarball streaming parse, bounded-fd extraction, & verification
 # ---------------------------------------------------------------------------
 
 
 def _parse_and_validate_policy_tar_bytes(tar_bytes: bytes) -> dict[str, tuple[bool, int, bytes | None]]:
-    """Parse in-memory verified `policy-tree.tar` into `{rel_posix: (is_dir, mode, bytes_or_none)}`.
+    """Stream-parse verified in-memory `policy-tree.tar` into `{rel_posix: (is_dir, mode, bytes_or_none)}`.
 
-    Strictly validates:
-      - Only `tarfile.REGTYPE` and `tarfile.DIRTYPE` members (no symlinks, hardlinks, FIFOs, devices).
-      - Every path starts with `policy/` with clean segments (no `..`, `.`, empty, `\\x00`, leading `/`).
-      - Zero setuid/setgid/sticky bits (`mode & 0o7000 == 0`).
-      - Hard bounds on member count, depth, per-file size, and total uncompressed size.
-      - No duplicate paths and no file/directory collisions.
-      - At least one regular file present.
+    Enforces raw archive cap (`<= MAX_POLICY_TAR_TOTAL_BYTES`), streaming `tf.next()` member cap
+    (never calling `getmembers()`), zero PAX/GNU extended headers, only `REGTYPE`/`DIRTYPE`,
+    strict `policy/` confinement, zero special mode bits (`0o7000`), no duplicates/collisions,
+    and at least one regular file.
     """
     if not tar_bytes:
         raise DeviceValidateError("REFUSED: policy-tree.tar is empty", code="tar_unsafe")
+    if len(tar_bytes) > MAX_POLICY_TAR_TOTAL_BYTES:
+        raise DeviceValidateError(
+            f"REFUSED: policy-tree.tar raw size {len(tar_bytes)} exceeds {MAX_POLICY_TAR_TOTAL_BYTES}",
+            code="tar_unsafe",
+        )
     entries: dict[str, tuple[bool, int, bytes | None]] = {}
     dir_paths: set[str] = set()
     file_paths: set[str] = set()
@@ -487,11 +724,22 @@ def _parse_and_validate_policy_tar_bytes(tar_bytes: bytes) -> dict[str, tuple[bo
         raise DeviceValidateError(f"REFUSED: invalid policy-tree.tar archive: {exc}", code="tar_unsafe") from exc
 
     with tf:
-        for info in tf.getmembers():
+        while True:
+            try:
+                info = tf.next()
+            except (tarfile.TarError, OSError, EOFError) as exc:
+                raise DeviceValidateError(f"REFUSED: malformed tar header in policy-tree.tar: {exc}", code="tar_unsafe") from exc
+            if info is None:
+                break
             member_count += 1
             if member_count > MAX_POLICY_TAR_MEMBERS:
                 raise DeviceValidateError(
                     f"REFUSED: policy-tree.tar exceeds {MAX_POLICY_TAR_MEMBERS} members",
+                    code="tar_unsafe",
+                )
+            if info.pax_headers:
+                raise DeviceValidateError(
+                    f"REFUSED: PAX extended headers forbidden in policy-tree.tar ({info.name!r})",
                     code="tar_unsafe",
                 )
             if info.type not in (tarfile.REGTYPE, tarfile.DIRTYPE):
@@ -512,7 +760,6 @@ def _parse_and_validate_policy_tar_bytes(tar_bytes: bytes) -> dict[str, tuple[bo
             raw_name = info.name
             if not raw_name or "\x00" in raw_name or raw_name.startswith("/") or "\\" in raw_name:
                 raise DeviceValidateError(f"REFUSED: unsafe tar member name {raw_name!r}", code="tar_unsafe")
-            # Strip trailing slash only for DIRTYPE
             cleaned = raw_name.rstrip("/") if info.type == tarfile.DIRTYPE else raw_name
             if cleaned == "policy" and info.type == tarfile.DIRTYPE:
                 continue
@@ -531,7 +778,6 @@ def _parse_and_validate_policy_tar_bytes(tar_bytes: bytes) -> dict[str, tuple[bo
                     f"REFUSED: duplicate member path {norm_rel!r} in policy-tree.tar",
                     code="tar_unsafe",
                 )
-            # Check ancestor collisions with existing regular files
             for i in range(1, len(parts)):
                 anc = "/".join(parts[:i])
                 if anc in file_paths:
@@ -570,7 +816,6 @@ def _parse_and_validate_policy_tar_bytes(tar_bytes: bytes) -> dict[str, tuple[bo
                 file_paths.add(norm_rel)
                 entries[norm_rel] = (False, norm_mode, data)
 
-    # Ensure no regular file shadows a directory prefix
     for fpath in file_paths:
         if any(dp.startswith(fpath + "/") for dp in dir_paths) or any(
             op.startswith(fpath + "/") for op in file_paths
@@ -581,45 +826,56 @@ def _parse_and_validate_policy_tar_bytes(tar_bytes: bytes) -> dict[str, tuple[bo
     return entries
 
 
+def _open_rel_dir_bounded(root_fd: int, rel_dir: str, *, create: bool) -> int:
+    """Walk `rel_dir` from `root_fd` keeping at most 2 fds open at any time (prevents fd exhaustion on deep/wide trees)."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if not rel_dir:
+        return os.dup(root_fd)
+    cur_fd = os.dup(root_fd)
+    try:
+        for part in rel_dir.split("/"):
+            if create:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+            nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            if create:
+                os.fchmod(cur_fd, 0o755)
+        return cur_fd
+    except BaseException:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        raise
+
+
 def extract_verified_policy_tar_bytes(tar_bytes: bytes, dest_dir: Path) -> tuple[int, int]:
-    """Safely extract already-verified in-memory `policy-tree.tar` into fresh `dest_dir` via pinned dir-fds.
+    """Safely extract already-verified in-memory `policy-tree.tar` into fresh `dest_dir` with O(1) concurrent fds.
 
     Returns `(num_files, total_bytes)`.
     """
     entries = _parse_and_validate_policy_tar_bytes(tar_bytes)
-    _ensure_private_dir(dest_dir, mode=0o755)
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    _ensure_owned_private_dir(dest_dir, mode=0o755, label="extracted policy dir")
     file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-
-    root_fd = os.open(os.fspath(dest_dir), dir_flags)
-    dir_fds: dict[str, int] = {"": root_fd}
+    root_fd = _open_owned_dir_fd(dest_dir, label="extracted policy dir")
+    created_dirs: set[str] = {""}
     try:
-        def _ensure_subdir_fd(rel_dir: str) -> int:
-            if rel_dir in dir_fds:
-                return dir_fds[rel_dir]
-            parts = rel_dir.split("/")
-            cur_key = ""
-            cur_fd = root_fd
-            for part in parts:
-                nxt_key = f"{cur_key}/{part}" if cur_key else part
-                if nxt_key not in dir_fds:
-                    try:
-                        os.mkdir(part, 0o755, dir_fd=cur_fd)
-                    except FileExistsError:
-                        pass
-                    sub_fd = os.open(part, dir_flags, dir_fd=cur_fd)
-                    os.fchmod(sub_fd, 0o755)
-                    dir_fds[nxt_key] = sub_fd
-                cur_key = nxt_key
-                cur_fd = dir_fds[nxt_key]
-            return cur_fd
-
         num_files = 0
         total_bytes = 0
-        # Create explicit directories first, then regular files in sorted order.
         for rel, (is_dir, _mode, _data) in sorted(entries.items()):
             if is_dir:
-                _ensure_subdir_fd(rel)
+                try:
+                    dfd = _open_rel_dir_bounded(root_fd, rel, create=True)
+                except OSError as exc:
+                    raise DeviceValidateError(f"REFUSED: cannot create policy subdir {rel}: {exc}", code="io_error") from exc
+                os.close(dfd)
+                parts = rel.split("/")
+                for i in range(1, len(parts) + 1):
+                    created_dirs.add("/".join(parts[:i]))
 
         for rel, (is_dir, mode, data) in sorted(entries.items()):
             if is_dir:
@@ -628,39 +884,52 @@ def extract_verified_policy_tar_bytes(tar_bytes: bytes, dest_dir: Path) -> tuple
             parts = rel.split("/")
             parent_rel = "/".join(parts[:-1])
             fname = parts[-1]
-            parent_fd = _ensure_subdir_fd(parent_rel)
-            ffd = os.open(fname, file_flags, mode, dir_fd=parent_fd)
             try:
-                os.fchmod(ffd, mode)
-                view = memoryview(data)
-                written = 0
-                while written < len(view):
-                    n = os.write(ffd, view[written:])
-                    if n <= 0:
-                        raise OSError(f"short write extracting {rel}")
-                    written += n
-                os.fsync(ffd)
+                pfd = _open_rel_dir_bounded(root_fd, parent_rel, create=True)
+            except OSError as exc:
+                raise DeviceValidateError(f"REFUSED: cannot open policy parent dir {parent_rel}: {exc}", code="io_error") from exc
+            for i in range(1, len(parts)):
+                created_dirs.add("/".join(parts[:i]))
+            try:
+                try:
+                    ffd = os.open(fname, file_flags, mode, dir_fd=pfd)
+                except OSError as exc:
+                    raise DeviceValidateError(f"REFUSED: cannot extract policy file {rel}: {exc}", code="io_error") from exc
+                try:
+                    os.fchmod(ffd, mode)
+                    view = memoryview(data)
+                    written = 0
+                    while written < len(view):
+                        n = os.write(ffd, view[written:])
+                        if n <= 0:
+                            raise OSError(f"short write extracting {rel}")
+                        written += n
+                    _fsync_fd_strict(ffd, label=rel)
+                finally:
+                    os.close(ffd)
             finally:
-                os.close(ffd)
+                os.close(pfd)
             num_files += 1
             total_bytes += len(data)
 
-        # Fsync every directory deepest-first so directory entries are durable.
-        for key in sorted(dir_fds.keys(), key=lambda k: k.count("/"), reverse=True):
-            _fsync_fd(dir_fds[key])
+        # Fsync every created directory deepest-first (opening one fd at a time).
+        for drel in sorted(created_dirs, key=lambda k: (k.count("/") + (1 if k else 0)), reverse=True):
+            try:
+                dfd = _open_rel_dir_bounded(root_fd, drel, create=False)
+            except OSError as exc:
+                raise DeviceValidateError(f"REFUSED: cannot open policy dir {drel or '.'} for fsync: {exc}", code="io_error") from exc
+            try:
+                _fsync_dir_fd_strict(dfd, label=f"policy/{drel}")
+            finally:
+                os.close(dfd)
         return num_files, total_bytes
     finally:
-        for fd in dir_fds.values():
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        os.close(root_fd)
 
 
 def verify_extracted_policy_tree(policy_dir: Path, tar_bytes: bytes) -> None:
-    """Prove on-disk `policy_dir` matches verified `tar_bytes` byte-for-byte with zero extra/symlink entries."""
+    """Prove on-disk `policy_dir` matches verified `tar_bytes` byte-for-byte with strict owner, dir mode, and `st_nlink==1`."""
     expected_entries = _parse_and_validate_policy_tar_bytes(tar_bytes)
-    # Derive the full set of expected directories (including implicit parent directories of files).
     expected_dirs: set[str] = set()
     expected_files: dict[str, tuple[int, bytes]] = {}
     for rel, (is_dir, mode, data) in expected_entries.items():
@@ -673,75 +942,102 @@ def verify_extracted_policy_tree(policy_dir: Path, tar_bytes: bytes) -> None:
             assert data is not None
             expected_files[rel] = (mode, data)
 
+    euid = os.geteuid()
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    root_fd = _open_owned_dir_fd(policy_dir, label="extracted policy dir")
     try:
-        root_fd = os.open(os.fspath(policy_dir), dir_flags)
-    except OSError as exc:
-        raise DeviceValidateError(f"REFUSED: cannot safely open policy dir {policy_dir}: {exc}", code="integrity_error") from exc
+        rst = os.fstat(root_fd)
+        if stat.S_IMODE(rst.st_mode) != 0o755:
+            raise DeviceValidateError(
+                f"REFUSED: extracted policy root dir mode drift (0o{stat.S_IMODE(rst.st_mode):o} != 0o755)",
+                code="integrity_error",
+            )
 
-    seen_dirs: set[str] = set()
-    seen_files: set[str] = set()
+        seen_dirs: set[str] = set()
+        seen_files: set[str] = set()
 
-    def _walk(dir_fd: int, prefix: str, depth: int) -> None:
-        if depth > MAX_POLICY_TAR_DEPTH:
-            raise DeviceValidateError("REFUSED: extracted policy dir exceeds max depth", code="integrity_error")
-        for name in sorted(os.listdir(dir_fd)):
-            if name in (".", "..") or "\x00" in name or "/" in name:
-                raise DeviceValidateError(f"REFUSED: unsafe name {name!r} in policy dir", code="integrity_error")
-            rel = f"{prefix}/{name}" if prefix else name
-            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-            if stat.S_ISLNK(st.st_mode):
-                raise DeviceValidateError(f"REFUSED: symlink detected in extracted policy dir: {rel}", code="integrity_error")
-            if stat.S_ISDIR(st.st_mode):
-                if rel not in expected_dirs:
-                    raise DeviceValidateError(f"REFUSED: unexpected directory in extracted policy dir: {rel}", code="integrity_error")
-                seen_dirs.add(rel)
-                sub_fd = os.open(name, dir_flags, dir_fd=dir_fd)
-                try:
-                    _walk(sub_fd, rel, depth + 1)
-                finally:
-                    os.close(sub_fd)
-            elif stat.S_ISREG(st.st_mode):
-                if rel not in expected_files:
-                    raise DeviceValidateError(f"REFUSED: unexpected file in extracted policy dir: {rel}", code="integrity_error")
-                exp_mode, exp_data = expected_files[rel]
-                ffd = os.open(name, file_flags, dir_fd=dir_fd)
-                try:
-                    fst = os.fstat(ffd)
-                    if not stat.S_ISREG(fst.st_mode):
-                        raise DeviceValidateError(f"REFUSED: non-regular file in extracted policy dir: {rel}", code="integrity_error")
-                    if stat.S_IMODE(fst.st_mode) != exp_mode:
-                        raise DeviceValidateError(
-                            f"REFUSED: mode drift on extracted policy file {rel} (0o{stat.S_IMODE(fst.st_mode):o} != 0o{exp_mode:o})",
-                            code="integrity_error",
-                        )
-                    if fst.st_size != len(exp_data):
-                        raise DeviceValidateError(
-                            f"REFUSED: size drift on extracted policy file {rel} ({fst.st_size} != {len(exp_data)})",
-                            code="integrity_error",
-                        )
-                    chunks: list[bytes] = []
-                    total = 0
-                    while True:
-                        chunk = os.read(ffd, 65536)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if total > len(exp_data):
-                            raise DeviceValidateError(f"REFUSED: size drift while reading {rel}", code="integrity_error")
-                        chunks.append(chunk)
-                    actual_data = b"".join(chunks)
-                finally:
-                    os.close(ffd)
-                if not hmac.compare_digest(actual_data, exp_data):
-                    raise DeviceValidateError(f"REFUSED: content drift on extracted policy file {rel}", code="integrity_error")
-                seen_files.add(rel)
-            else:
-                raise DeviceValidateError(f"REFUSED: non-regular entry in extracted policy dir: {rel}", code="integrity_error")
+        def _walk(dir_fd: int, prefix: str, depth: int) -> None:
+            if depth > MAX_POLICY_TAR_DEPTH:
+                raise DeviceValidateError("REFUSED: extracted policy dir exceeds max depth", code="integrity_error")
+            for name in sorted(os.listdir(dir_fd)):
+                if name in (".", "..") or "\x00" in name or "/" in name:
+                    raise DeviceValidateError(f"REFUSED: unsafe name {name!r} in policy dir", code="integrity_error")
+                rel = f"{prefix}/{name}" if prefix else name
+                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode):
+                    raise DeviceValidateError(f"REFUSED: symlink detected in extracted policy dir: {rel}", code="integrity_error")
+                if stat.S_ISDIR(st.st_mode):
+                    if rel not in expected_dirs:
+                        raise DeviceValidateError(f"REFUSED: unexpected directory in extracted policy dir: {rel}", code="integrity_error")
+                    sub_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                    try:
+                        sst = os.fstat(sub_fd)
+                        if not stat.S_ISDIR(sst.st_mode) or sst.st_uid != euid:
+                            raise DeviceValidateError(
+                                f"REFUSED: untrusted owner/type on extracted policy dir {rel} (uid={sst.st_uid})",
+                                code="integrity_error",
+                            )
+                        if stat.S_IMODE(sst.st_mode) != 0o755:
+                            raise DeviceValidateError(
+                                f"REFUSED: mode drift on extracted policy dir {rel} (0o{stat.S_IMODE(sst.st_mode):o} != 0o755)",
+                                code="integrity_error",
+                            )
+                        seen_dirs.add(rel)
+                        _walk(sub_fd, rel, depth + 1)
+                    finally:
+                        os.close(sub_fd)
+                elif stat.S_ISREG(st.st_mode):
+                    if rel not in expected_files:
+                        raise DeviceValidateError(f"REFUSED: unexpected file in extracted policy dir: {rel}", code="integrity_error")
+                    exp_mode, exp_data = expected_files[rel]
+                    ffd = os.open(name, file_flags, dir_fd=dir_fd)
+                    try:
+                        fst = os.fstat(ffd)
+                        if not stat.S_ISREG(fst.st_mode):
+                            raise DeviceValidateError(f"REFUSED: non-regular file in extracted policy dir: {rel}", code="integrity_error")
+                        if fst.st_uid != euid:
+                            raise DeviceValidateError(
+                                f"REFUSED: untrusted owner on extracted policy file {rel} (uid={fst.st_uid} != {euid})",
+                                code="integrity_error",
+                            )
+                        if fst.st_nlink != 1:
+                            raise DeviceValidateError(
+                                f"REFUSED: hard-linked extracted policy file {rel} (st_nlink={fst.st_nlink} != 1)",
+                                code="integrity_error",
+                            )
+                        if stat.S_IMODE(fst.st_mode) != exp_mode:
+                            raise DeviceValidateError(
+                                f"REFUSED: mode drift on extracted policy file {rel} (0o{stat.S_IMODE(fst.st_mode):o} != 0o{exp_mode:o})",
+                                code="integrity_error",
+                            )
+                        if fst.st_size != len(exp_data):
+                            raise DeviceValidateError(
+                                f"REFUSED: size drift on extracted policy file {rel} ({fst.st_size} != {len(exp_data)})",
+                                code="integrity_error",
+                            )
+                        chunks: list[bytes] = []
+                        total = 0
+                        while True:
+                            chunk = os.read(ffd, 65536)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > len(exp_data):
+                                raise DeviceValidateError(f"REFUSED: size drift while reading {rel}", code="integrity_error")
+                            chunks.append(chunk)
+                        actual_data = b"".join(chunks)
+                    finally:
+                        os.close(ffd)
+                    if not hmac.compare_digest(actual_data, exp_data):
+                        raise DeviceValidateError(f"REFUSED: content drift on extracted policy file {rel}", code="integrity_error")
+                    seen_files.add(rel)
+                else:
+                    raise DeviceValidateError(f"REFUSED: non-regular entry in extracted policy dir: {rel}", code="integrity_error")
 
-    try:
         _walk(root_fd, "", 0)
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: IO error verifying extracted policy dir {policy_dir}: {exc}", code="integrity_error") from exc
     finally:
         os.close(root_fd)
 
@@ -755,8 +1051,213 @@ def verify_extracted_policy_tree(policy_dir: Path, tar_bytes: bytes) -> None:
 
 
 # ---------------------------------------------------------------------------
-# On-device goal-file validation & projection
+# Pure-stdlib v9 `goal-file.schema.json` structural validation & projection
 # ---------------------------------------------------------------------------
+
+
+def _check_abs_path(val: Any, *, label: str) -> None:
+    if (
+        not isinstance(val, str)
+        or not val
+        or len(val) > 1024
+        or FORBIDDEN_CTRL_RE.search(val)
+        or not ABS_PATH_RE.match(val)
+    ):
+        raise DeviceValidateError(f"REFUSED: invalid abs_path {label}", code="schema_invalid")
+
+
+def _validate_state_domains_v9(domains: Mapping[str, Any], *, supervisor: str) -> None:
+    """Enforce full `goal-file.schema.json` v9 rules across every state domain and supervisor `allOf` constraints."""
+    if supervisor == "nixos":
+        sup_dom = domains.get("supervision")
+        if not isinstance(sup_dom, dict) or sup_dom.get("coverage") != "deliberately-unmanaged" or "entries" in sup_dom:
+            raise DeviceValidateError(
+                "REFUSED: nixos host requires domains.supervision with coverage='deliberately-unmanaged' and no entries",
+                code="schema_invalid",
+            )
+    for dom_name, dom_obj in domains.items():
+        if not isinstance(dom_name, str) or not IDENTIFIER_RE.match(dom_name):
+            raise DeviceValidateError(f"REFUSED: invalid domain identifier {dom_name!r}", code="schema_invalid")
+        if dom_name == "device-trust":
+            continue
+        if not isinstance(dom_obj, dict):
+            raise DeviceValidateError(f"REFUSED: domains.{dom_name} must be an object", code="schema_invalid")
+        if not set(dom_obj.keys()).issubset({"coverage", "entries"}) or "coverage" not in dom_obj:
+            raise DeviceValidateError(f"REFUSED: domains.{dom_name} has invalid keys", code="schema_invalid")
+        cov = dom_obj["coverage"]
+        if not isinstance(cov, str) or cov not in ALLOWED_COVERAGES:
+            raise DeviceValidateError(f"REFUSED: domains.{dom_name}.coverage {cov!r} invalid", code="schema_invalid")
+        if cov == "deliberately-unmanaged" and "entries" in dom_obj:
+            raise DeviceValidateError(
+                f"REFUSED: deliberately-unmanaged domain {dom_name!r} must not carry entries",
+                code="schema_invalid",
+            )
+        if "entries" not in dom_obj:
+            continue
+        entries = dom_obj["entries"]
+        if not isinstance(entries, dict) or not entries:
+            raise DeviceValidateError(f"REFUSED: domains.{dom_name}.entries must be a non-empty object", code="schema_invalid")
+        unknown_kinds = sorted(set(entries.keys()) - ALLOWED_STATE_KINDS)
+        if unknown_kinds:
+            raise DeviceValidateError(
+                f"REFUSED: domains.{dom_name}.entries contains unknown kind(s): {unknown_kinds}",
+                code="schema_invalid",
+            )
+        if supervisor == "nixos":
+            # Schema allOf[0]: nixos forbids service, interlock, unit-writer, unit-package in EVERY domain!
+            raise DeviceValidateError(
+                f"REFUSED: nixos host forbids supervision/unit kinds in domain {dom_name!r}",
+                code="schema_invalid",
+            )
+
+        if "service" in entries:
+            svc_map = entries["service"]
+            if not isinstance(svc_map, dict) or not svc_map:
+                raise DeviceValidateError(f"REFUSED: domains.{dom_name}.entries.service must be a non-empty object", code="schema_invalid")
+            for sid, sobj in svc_map.items():
+                if not isinstance(sid, str) or not SERVICE_ID_RE.match(sid):
+                    raise DeviceValidateError(f"REFUSED: invalid service id {sid!r}", code="schema_invalid")
+                if not isinstance(sobj, dict) or "state" not in sobj:
+                    raise DeviceValidateError(f"REFUSED: service {sid!r} must be an object with state", code="schema_invalid")
+                if sobj["state"] == "absent":
+                    if set(sobj.keys()) != {"state"}:
+                        raise DeviceValidateError(f"REFUSED: absent service {sid!r} must contain only 'state'", code="schema_invalid")
+                    continue
+                if sobj["state"] != "present":
+                    raise DeviceValidateError(f"REFUSED: service {sid!r} invalid state {sobj['state']!r}", code="schema_invalid")
+                req_s = {"state", "bundle", "run_as", "command", "working_dir", "unit"}
+                all_s = req_s | {"env"}
+                if not req_s.issubset(sobj.keys()) or not set(sobj.keys()).issubset(all_s):
+                    raise DeviceValidateError(f"REFUSED: present service {sid!r} has invalid keys", code="schema_invalid")
+                if not isinstance(sobj["bundle"], str) or not IDENTIFIER_RE.match(sobj["bundle"]):
+                    raise DeviceValidateError(f"REFUSED: service {sid!r} invalid bundle", code="schema_invalid")
+                if not isinstance(sobj["run_as"], str) or not RUN_AS_RE.match(sobj["run_as"]):
+                    raise DeviceValidateError(f"REFUSED: service {sid!r} invalid run_as", code="schema_invalid")
+                cmd = sobj["command"]
+                if not isinstance(cmd, list) or not cmd or any(
+                    (not isinstance(a, str) or not a or FORBIDDEN_CTRL_RE.search(a)) for a in cmd
+                ):
+                    raise DeviceValidateError(f"REFUSED: service {sid!r} invalid command", code="schema_invalid")
+                _check_abs_path(sobj["working_dir"], label=f"service {sid!r}.working_dir")
+                if "env" in sobj:
+                    env_obj = sobj["env"]
+                    if not isinstance(env_obj, dict) or not env_obj:
+                        raise DeviceValidateError(f"REFUSED: service {sid!r}.env must be a non-empty object", code="schema_invalid")
+                    for ek, ev in env_obj.items():
+                        if not isinstance(ek, str) or not ENV_NAME_RE.match(ek) or not isinstance(ev, str) or not ENV_NAME_RE.match(ev):
+                            raise DeviceValidateError(f"REFUSED: service {sid!r}.env invalid entry {ek!r}", code="schema_invalid")
+                unit_obj = sobj["unit"]
+                if not isinstance(unit_obj, dict) or len(unit_obj) != 1:
+                    raise DeviceValidateError(f"REFUSED: service {sid!r}.unit must select exactly one supervisor", code="schema_invalid")
+                if supervisor not in unit_obj:
+                    raise DeviceValidateError(
+                        f"REFUSED: service {sid!r}.unit flavour {sorted(unit_obj.keys())} != host supervisor {supervisor!r}",
+                        code="schema_invalid",
+                    )
+                uval = unit_obj[supervisor]
+                if not isinstance(uval, dict):
+                    raise DeviceValidateError(f"REFUSED: service {sid!r}.unit.{supervisor} must be an object", code="schema_invalid")
+                if supervisor == "launchd":
+                    if (
+                        set(uval.keys()) != {"domain", "run_at_load", "keep_alive"}
+                        or uval["domain"] not in ALLOWED_LAUNCHD_DOMAINS
+                        or not isinstance(uval["run_at_load"], bool)
+                        or not isinstance(uval["keep_alive"], bool)
+                    ):
+                        raise DeviceValidateError(f"REFUSED: service {sid!r}.unit.launchd invalid", code="schema_invalid")
+                elif supervisor == "systemd":
+                    if (
+                        set(uval.keys()) != {"enabled", "restart", "wanted_by"}
+                        or not isinstance(uval["enabled"], bool)
+                        or uval["restart"] not in ALLOWED_SYSTEMD_RESTARTS
+                        or not isinstance(uval["wanted_by"], str)
+                        or len(uval["wanted_by"]) > 64
+                        or not SYSTEMD_WANTED_BY_RE.match(uval["wanted_by"])
+                    ):
+                        raise DeviceValidateError(f"REFUSED: service {sid!r}.unit.systemd invalid", code="schema_invalid")
+                    if not SYSTEMD_CMD0_RE.match(cmd[0]) or any(not SYSTEMD_ARG_RE.match(a) for a in cmd):
+                        raise DeviceValidateError(f"REFUSED: systemd service {sid!r}.command violates safe alphabet", code="schema_invalid")
+                    if not SYSTEMD_WORKDIR_RE.match(sobj["working_dir"]):
+                        raise DeviceValidateError(f"REFUSED: systemd service {sid!r}.working_dir violates safe alphabet", code="schema_invalid")
+                elif supervisor == "runit":
+                    if set(uval.keys()) != {"enabled"} or not isinstance(uval["enabled"], bool):
+                        raise DeviceValidateError(f"REFUSED: service {sid!r}.unit.runit invalid", code="schema_invalid")
+
+        if "interlock" in entries:
+            il_map = entries["interlock"]
+            if not isinstance(il_map, dict) or not il_map:
+                raise DeviceValidateError(f"REFUSED: domains.{dom_name}.entries.interlock must be a non-empty object", code="schema_invalid")
+            for il_id, il_obj in il_map.items():
+                if not isinstance(il_id, str) or not IDENTIFIER_RE.match(il_id):
+                    raise DeviceValidateError(f"REFUSED: invalid interlock id {il_id!r}", code="schema_invalid")
+                if not isinstance(il_obj, dict) or set(il_obj.keys()) != {
+                    "state", "bundle", "pre_action", "defines_class", "blocks", "report"
+                }:
+                    raise DeviceValidateError(f"REFUSED: interlock {il_id!r} has invalid keys", code="schema_invalid")
+                if (
+                    il_obj["state"] != "present"
+                    or not isinstance(il_obj["bundle"], str)
+                    or not IDENTIFIER_RE.match(il_obj["bundle"])
+                    or not isinstance(il_obj["defines_class"], str)
+                    or not DEFINES_CLASS_RE.match(il_obj["defines_class"])
+                    or il_obj["blocks"] != "enclosing-bundle"
+                    or il_obj["report"] is not True
+                ):
+                    raise DeviceValidateError(f"REFUSED: interlock {il_id!r} invalid fields", code="schema_invalid")
+                pa = il_obj["pre_action"]
+                if not isinstance(pa, dict) or set(pa.keys()) != {"command", "expect_exit", "timeout_seconds"}:
+                    raise DeviceValidateError(f"REFUSED: interlock {il_id!r}.pre_action invalid keys", code="schema_invalid")
+                pcmd = pa["command"]
+                if (
+                    not isinstance(pcmd, list)
+                    or not pcmd
+                    or not isinstance(pcmd[0], str)
+                    or not INTERLOCK_CMD0_RE.match(pcmd[0])
+                    or any(not isinstance(a, str) or not INTERLOCK_ARG_RE.match(a) for a in pcmd)
+                ):
+                    raise DeviceValidateError(f"REFUSED: interlock {il_id!r}.pre_action.command invalid", code="schema_invalid")
+                ee = pa["expect_exit"]
+                ts = pa["timeout_seconds"]
+                if isinstance(ee, bool) or not isinstance(ee, int) or ee < 0 or ee > 255:
+                    raise DeviceValidateError(f"REFUSED: interlock {il_id!r}.pre_action.expect_exit invalid", code="schema_invalid")
+                if isinstance(ts, bool) or not isinstance(ts, int) or ts < 1 or ts > 3600:
+                    raise DeviceValidateError(f"REFUSED: interlock {il_id!r}.pre_action.timeout_seconds invalid", code="schema_invalid")
+
+        if "unit-writer" in entries:
+            uw_map = entries["unit-writer"]
+            if not isinstance(uw_map, dict) or not uw_map:
+                raise DeviceValidateError(f"REFUSED: domains.{dom_name}.entries.unit-writer must be a non-empty object", code="schema_invalid")
+            for uk, uo in uw_map.items():
+                if not isinstance(uk, str) or "\n" in uk:
+                    raise DeviceValidateError(f"REFUSED: invalid unit-writer key {uk!r}", code="schema_invalid")
+                if not isinstance(uo, dict) or set(uo.keys()) != {"state", "writer"} or uo["state"] != "present" or uo["writer"] not in ALLOWED_WRITERS:
+                    raise DeviceValidateError(f"REFUSED: invalid unit-writer entry {uk!r}", code="schema_invalid")
+                writer = uo["writer"]
+                if supervisor == "launchd":
+                    if not UNIT_WRITER_LAUNCHD_RE.match(uk):
+                        raise DeviceValidateError(f"REFUSED: launchd unit-writer key {uk!r} invalid", code="schema_invalid")
+                    if uk.endswith("*") and writer == "tendcf-install":
+                        raise DeviceValidateError(f"REFUSED: launchd prefix unit-writer {uk!r} forbids tendcf-install", code="schema_invalid")
+                elif supervisor == "systemd":
+                    if not UNIT_WRITER_SYSTEMD_RE.match(uk):
+                        raise DeviceValidateError(f"REFUSED: systemd unit-writer key {uk!r} invalid", code="schema_invalid")
+                    if uk.endswith("*") and writer != "cfengine":
+                        raise DeviceValidateError(f"REFUSED: systemd prefix unit-writer {uk!r} requires writer='cfengine'", code="schema_invalid")
+                elif supervisor == "runit":
+                    if not UNIT_WRITER_RUNIT_RE.match(uk) or writer == "tendcf-install":
+                        raise DeviceValidateError(f"REFUSED: runit unit-writer {uk!r} invalid", code="schema_invalid")
+
+        if "unit-package" in entries:
+            if supervisor != "systemd":
+                raise DeviceValidateError(f"REFUSED: unit-package is forbidden on {supervisor!r} hosts", code="schema_invalid")
+            up_map = entries["unit-package"]
+            if not isinstance(up_map, dict) or not up_map:
+                raise DeviceValidateError(f"REFUSED: domains.{dom_name}.entries.unit-package must be a non-empty object", code="schema_invalid")
+            for pk, po in up_map.items():
+                if not isinstance(pk, str) or not UNIT_PACKAGE_ID_RE.match(pk):
+                    raise DeviceValidateError(f"REFUSED: invalid unit-package id {pk!r}", code="schema_invalid")
+                if not isinstance(po, dict) or set(po.keys()) != {"state", "writer"} or po["state"] != "present" or po["writer"] != "dpkg":
+                    raise DeviceValidateError(f"REFUSED: invalid unit-package entry {pk!r}", code="schema_invalid")
 
 
 def validate_device_goal_file(
@@ -768,24 +1269,7 @@ def validate_device_goal_file(
     expected_supervisor: str | None = None,
     prior_goal_doc: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bytes]:
-    """Validate canonical per-host goal file against device trust invariants and project `host_specific.json`.
-
-    Checks in strict order:
-      1. Size ceiling (`<= 5 MiB`) and exact canonical RFC 8785 JCS wire format.
-      2. `schema_version` dispatched FIRST: `> max_schema_version` raises
-         `DeviceValidateError(..., code="version_above_ceiling", exit_code=EXIT_VERSION_ABOVE_CEILING)`.
-      3. Exact supported `schema_version == 9` and top-level keys `{"schema_version", "host", "domains"}`.
-      4. TC-11 cross-device replay check: `goal["host"] == expected_host_key` (`hmac.compare_digest`).
-      5. `device-trust` domain: `coverage == "comprehensive"`, required kinds (`policy-tree`, `trust-policy`,
-         `agent`, `supervisor`), `advisor-key` does not contain device's own `host_key`, `supervisor` matches
-         optional `expected_supervisor` (and `nixos` requires `supervision.coverage == "deliberately-unmanaged"`
-         with no `entries`), and `agent.tendcf-agent` has valid `state`/`version`/`sha256`.
-      6. Map §9.8 policy-tree digest binding: `device-trust.entries["policy-tree"]["tree"]["sha256"]` equals
-         `"sha256:" + sha256_hex(policy_tar_bytes)` (`hmac.compare_digest`).
-      7. Step 6 operator-tier push-only consent gate: refuses `tier == "consented"` or `local_yes_required is True`
-         (and refuses downgrading a baseline that required local yes) since Step 9 local consent is not active.
-      8. Pure projection via `tools/projector.py` (`project()` runs full N-series `check_projection()`).
-    """
+    """Validate canonical per-host goal file against full v9 schema + device trust invariants and project `host_specific.json`."""
     if len(goal_bytes) > MAX_GOAL_FILE_BYTES:
         raise DeviceValidateError(
             f"REFUSED: goal file exceeds {MAX_GOAL_FILE_BYTES} bytes ({len(goal_bytes)})",
@@ -796,13 +1280,14 @@ def validate_device_goal_file(
     except _TUF.TufReleaseError as exc:
         raise DeviceValidateError(str(exc), code="schema_invalid") from exc
 
-    # 1. Dispatch on schema_version FIRST (goal-file.schema.json §schema_version).
+    # 1. Dispatch on schema_version FIRST, clamping device ceiling to SUPPORTED_GOAL_SCHEMA_VERSION (Fable L4).
+    effective_ceiling = min(max_schema_version, SUPPORTED_GOAL_SCHEMA_VERSION)
     sv = goal_doc.get("schema_version")
     if isinstance(sv, bool) or not isinstance(sv, int) or sv < 1:
         raise DeviceValidateError("REFUSED: goal.json schema_version must be a positive integer", code="schema_invalid")
-    if sv > max_schema_version:
+    if sv > effective_ceiling:
         raise DeviceValidateError(
-            f"REFUSED: goal.json schema_version {sv} exceeds device ceiling {max_schema_version}",
+            f"REFUSED: goal.json schema_version {sv} exceeds device ceiling {effective_ceiling}",
             code="version_above_ceiling",
             exit_code=EXIT_VERSION_ABOVE_CEILING,
         )
@@ -815,7 +1300,7 @@ def validate_device_goal_file(
     if set(goal_doc.keys()) != {"schema_version", "host", "domains"}:
         raise DeviceValidateError("REFUSED: goal.json must have exact top-level keys schema_version, host, domains", code="schema_invalid")
 
-    # 2. TC-11 cross-device replay check: device identity IS the Ed25519 host key.
+    # 2. TC-11 cross-device replay check.
     goal_host = goal_doc["host"]
     if not isinstance(goal_host, str) or not _TUF.ED25519_KEY_ID_RE.match(goal_host):
         raise DeviceValidateError("REFUSED: goal.json host is not a valid ed25519 keyid", code="schema_invalid")
@@ -842,7 +1327,7 @@ def validate_device_goal_file(
     ):
         raise DeviceValidateError("REFUSED: domains.device-trust.entries missing required or has unknown kinds", code="schema_invalid")
 
-    # 4. Policy-tree digest binding (map §9.8).
+    # 4. Map §9.8 policy-tree digest binding.
     pt_map = dt_entries["policy-tree"]
     if not isinstance(pt_map, dict) or set(pt_map.keys()) != {"tree"}:
         raise DeviceValidateError("REFUSED: device-trust.policy-tree must contain exact singleton 'tree'", code="schema_invalid")
@@ -862,7 +1347,7 @@ def validate_device_goal_file(
             code="policy_digest_mismatch",
         )
 
-    # 5. Agent entry check.
+    # 5. Agent entry check (strict release_stamp per common.schema.json).
     agent_map = dt_entries["agent"]
     if not isinstance(agent_map, dict) or set(agent_map.keys()) != {"tendcf-agent"}:
         raise DeviceValidateError("REFUSED: device-trust.agent must contain exact singleton 'tendcf-agent'", code="schema_invalid")
@@ -872,13 +1357,13 @@ def validate_device_goal_file(
         or set(agent_entry.keys()) != {"state", "version", "sha256"}
         or agent_entry["state"] != "present"
         or not isinstance(agent_entry["version"], str)
-        or not agent_entry["version"]
+        or not RELEASE_STAMP_RE.match(agent_entry["version"])
         or not isinstance(agent_entry["sha256"], str)
         or not _TUF.PREFIXED_SHA256_RE.match(agent_entry["sha256"])
     ):
         raise DeviceValidateError("REFUSED: device-trust.agent.tendcf-agent invalid", code="schema_invalid")
 
-    # 6. Advisor-key live check: device's own host key must never appear in advisor-key.
+    # 6. Advisor-key check: device's own host key must never appear in advisor-key.
     if "advisor-key" in dt_entries:
         ak_map = dt_entries["advisor-key"]
         if not isinstance(ak_map, dict) or not ak_map:
@@ -899,7 +1384,7 @@ def validate_device_goal_file(
             ):
                 raise DeviceValidateError(f"REFUSED: invalid advisor-key entry {kid!r}", code="schema_invalid")
 
-    # 7. Supervisor consistency check.
+    # 7. Supervisor consistency & full v9 state-domain schema validation (Astra H5 + Fable M3).
     sup_map = dt_entries["supervisor"]
     if not isinstance(sup_map, dict) or set(sup_map.keys()) != {"host"}:
         raise DeviceValidateError("REFUSED: device-trust.supervisor must contain exact singleton 'host'", code="schema_invalid")
@@ -929,6 +1414,7 @@ def validate_device_goal_file(
                 "REFUSED: nixos host requires domains.supervision with coverage='deliberately-unmanaged' and no entries",
                 code="schema_invalid",
             )
+    _validate_state_domains_v9(domains, supervisor=sup_name)
 
     # 8. Step 6 operator-tier push-only consent gate.
     tp_map = dt_entries["trust-policy"]
@@ -974,7 +1460,7 @@ def validate_device_goal_file(
 
 
 # ---------------------------------------------------------------------------
-# Device state initialization, root-update discovery, & per-host bundling
+# Device initialization, root-chain discovery, & per-host bundling
 # ---------------------------------------------------------------------------
 
 
@@ -988,11 +1474,24 @@ def init_device_state(
     expected_supervisor: str | None = None,
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
-    """Initialize device `<state_dir>` (`0700`) with verified `trusted-root.json` and `device-config.json`."""
+    """Initialize device `<state_dir>` (`0700`, owned by `geteuid()`) with verified `trusted-root.json` and `device-config.json`.
+
+    Resumes cleanly ONLY if an earlier interrupted `init` wrote the exact same `bootstrap_root_bytes`
+    without yet writing `device-config.json`, `hwm.json`, or `current` (Astra L1).
+    """
     host_id = _validate_host_id(host_id)
     host_key = _validate_ed25519_key(host_key, label="host_key")
-    if isinstance(max_schema_version, bool) or not isinstance(max_schema_version, int) or max_schema_version < 1:
-        raise DeviceValidateError("REFUSED: max_schema_version must be a positive integer", code="usage_error", exit_code=EXIT_USAGE)
+    if (
+        isinstance(max_schema_version, bool)
+        or not isinstance(max_schema_version, int)
+        or max_schema_version < 1
+        or max_schema_version > SUPPORTED_GOAL_SCHEMA_VERSION
+    ):
+        raise DeviceValidateError(
+            f"REFUSED: max_schema_version must be an integer in 1..{SUPPORTED_GOAL_SCHEMA_VERSION}",
+            code="usage_error",
+            exit_code=EXIT_USAGE,
+        )
     if expected_supervisor is not None and expected_supervisor not in ALLOWED_SUPERVISORS:
         raise DeviceValidateError(f"REFUSED: invalid expected_supervisor {expected_supervisor!r}", code="usage_error", exit_code=EXIT_USAGE)
 
@@ -1002,17 +1501,35 @@ def init_device_state(
     except _TUF.TufReleaseError as exc:
         raise DeviceValidateError(str(exc), code="tuf_error") from exc
 
-    _ensure_private_dir(state_dir, mode=0o700)
-    with _acquire_state_lock(state_dir, nonblocking=False, timeout_seconds=30.0):
-        root_path = state_dir / "trusted-root.json"
-        cfg_path = state_dir / "device-config.json"
-        if root_path.exists() or cfg_path.exists() or os.path.lexists(os.fspath(root_path)) or os.path.lexists(os.fspath(cfg_path)):
+    abs_state = _resolve_state_dir(state_dir, must_exist=False)
+    _check_privileged_ancestors(abs_state.parent, label="parent of state_dir")
+    _ensure_owned_private_dir(abs_state, mode=0o700, label="state_dir")
+    with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=30.0):
+        root_path = abs_state / "trusted-root.json"
+        cfg_path = abs_state / "device-config.json"
+        hwm_path = abs_state / "hwm.json"
+        cur_link = abs_state / "current"
+        if (
+            os.path.lexists(os.fspath(cfg_path))
+            or os.path.lexists(os.fspath(hwm_path))
+            or os.path.lexists(os.fspath(cur_link))
+        ):
             raise DeviceValidateError(
-                f"REFUSED: device state directory {state_dir} is already initialized",
+                f"REFUSED: device state directory {abs_state} is already initialized",
                 code="already_initialized",
             )
-        _ensure_private_dir(state_dir / "gen", mode=0o700)
-        _ensure_private_dir(state_dir / "rejects", mode=0o700)
+        if os.path.lexists(os.fspath(root_path)):
+            existing_root = _read_owned_state_file(
+                abs_state, ("trusted-root.json",), max_bytes=_TUF.MAX_METADATA_BYTES, label="trusted-root.json"
+            )
+            if not hmac.compare_digest(existing_root, verified_root.raw_bytes):
+                raise DeviceValidateError(
+                    f"REFUSED: device state directory {abs_state} already contains a different trusted-root.json",
+                    code="already_initialized",
+                )
+        _ensure_owned_private_dir(abs_state / "gen", mode=0o700, label="gen")
+        _ensure_owned_private_dir(abs_state / "roots", mode=0o700, label="roots")
+        _ensure_owned_private_dir(abs_state / "rejects", mode=0o700, label="rejects")
         cfg = DeviceConfig(
             host_id=host_id,
             host_key=host_key,
@@ -1020,11 +1537,12 @@ def init_device_state(
             expected_supervisor=expected_supervisor,
             created_at=_TUF.format_utc_timestamp(current_time),
         )
+        _atomic_write_file_strict(abs_state / "roots" / f"{verified_root.version}.root.json", verified_root.raw_bytes, mode=0o600)
         _atomic_write_file_strict(root_path, verified_root.raw_bytes, mode=0o600)
         _atomic_write_file_strict(cfg_path, _TUF.jcs_bytes(cfg.to_dict()), mode=0o600)
         return {
             "status": "initialized",
-            "state_dir": str(state_dir),
+            "state_dir": str(abs_state),
             "host_id": host_id,
             "host_key": host_key,
             "root_version": verified_root.version,
@@ -1034,52 +1552,74 @@ def init_device_state(
         }
 
 
-def _discover_root_updates(release_dir: Path, *, current_root_version: int) -> tuple[bytes, ...]:
-    """Read consecutive `<N>.root.json` rotation files (`N = current_root_version + 1, ...`) safely."""
+def _discover_root_updates(
+    release_dir: Path,
+    *,
+    current_root_version: int,
+    saved_roots_dir: Path | None = None,
+) -> tuple[bytes, ...]:
+    """Read consecutive `<N>.root.json` rotation files (`N = current_root_version + 1, ...`) from saved roots + release_dir."""
     _assert_not_symlink_dir(release_dir, label="release_dir")
-    numbered: dict[int, str] = {}
+    by_ver: dict[int, bytes] = {}
+
+    if saved_roots_dir is not None and saved_roots_dir.exists():
+        rfd = _open_owned_dir_fd(saved_roots_dir, label="roots", require_private=True)
+        try:
+            saved_names = sorted(os.listdir(rfd))
+        finally:
+            os.close(rfd)
+        for name in saved_names:
+            m = ROOT_UPDATE_NAME_RE.match(name)
+            if not m:
+                continue
+            ver = int(m.group(1))
+            if ver > current_root_version:
+                raw = _read_owned_state_file(
+                    saved_roots_dir, (name,), max_bytes=_TUF.MAX_METADATA_BYTES, label=f"roots/{name}"
+                )
+                by_ver[ver] = raw
+
     for name in sorted(os.listdir(os.fspath(release_dir))):
         m = ROOT_UPDATE_NAME_RE.match(name)
         if not m:
             continue
         ver = int(m.group(1))
         if ver > current_root_version:
-            numbered[ver] = name
-    if not numbered:
+            try:
+                raw = _TUF.read_file_in_dir_nofollow(
+                    release_dir, (name,), max_bytes=_TUF.MAX_METADATA_BYTES, label=name
+                )
+            except _TUF.TufReleaseError as exc:
+                raise DeviceValidateError(str(exc), code="tuf_error") from exc
+            if ver in by_ver and not hmac.compare_digest(by_ver[ver], raw):
+                raise DeviceValidateError(
+                    f"REFUSED: conflicting root rotation {name} vs locally saved roots/{name}",
+                    code="tuf_error",
+                )
+            by_ver[ver] = raw
+
+    if not by_ver:
         return ()
-    if len(numbered) > MAX_ROOT_ROTATION_STEPS:
+    if len(by_ver) > MAX_ROOT_ROTATION_STEPS:
         raise DeviceValidateError(
-            f"REFUSED: too many root rotation files ({len(numbered)} > {MAX_ROOT_ROTATION_STEPS})",
+            f"REFUSED: too many root rotation files ({len(by_ver)} > {MAX_ROOT_ROTATION_STEPS})",
             code="tuf_error",
         )
     expected_ver = current_root_version + 1
     updates: list[bytes] = []
-    for ver in sorted(numbered.keys()):
+    for ver in sorted(by_ver.keys()):
         if ver != expected_ver:
             raise DeviceValidateError(
                 f"REFUSED: non-consecutive root rotation chain (expected {expected_ver}.root.json, found {ver}.root.json)",
                 code="tuf_error",
             )
-        try:
-            raw = _TUF.read_file_in_dir_nofollow(
-                release_dir,
-                (numbered[ver],),
-                max_bytes=_TUF.MAX_METADATA_BYTES,
-                label=numbered[ver],
-            )
-        except _TUF.TufReleaseError as exc:
-            raise DeviceValidateError(str(exc), code="tuf_error") from exc
-        updates.append(raw)
+        updates.append(by_ver[ver])
         expected_ver += 1
     return tuple(updates)
 
 
 def bundle_host_release(release_dir: Path, *, host_id: str, out_bundle_path: Path | None = None) -> bytes:
-    """Package ONLY TUF metadata + `targets/policy-tree.tar` + `targets/<host_id>.goal.json` into a deterministic tar.
-
-    Guarantees per `change-process.md` §3.2 that sibling hosts' `.goal.json` files never leave the
-    operator workstation when pushing a release to `host_id`.
-    """
+    """Package ONLY TUF metadata + `targets/policy-tree.tar` + `targets/<host_id>.goal.json` into a deterministic tar."""
     host_id = _validate_host_id(host_id)
     _assert_not_symlink_dir(release_dir, label="release_dir")
     host_goal_rel = f"targets/{host_id}.goal.json"
@@ -1090,7 +1630,6 @@ def bundle_host_release(release_dir: Path, *, host_id: str, out_bundle_path: Pat
         ("targets/policy-tree.tar", ("targets", "policy-tree.tar"), MAX_POLICY_TAR_TOTAL_BYTES),
         (host_goal_rel, ("targets", f"{host_id}.goal.json"), MAX_GOAL_FILE_BYTES),
     ]
-    # Include optional root.json and numbered <N>.root.json rotation metadata if present.
     optional_roots: list[str] = []
     for name in sorted(os.listdir(os.fspath(release_dir))):
         if name == "root.json" or ROOT_UPDATE_NAME_RE.match(name):
@@ -1135,7 +1674,7 @@ def bundle_host_release(release_dir: Path, *, host_id: str, out_bundle_path: Pat
 
 
 def _unpack_host_bundle_safely(bundle_bytes: bytes, *, host_id: str, dest_dir: Path) -> None:
-    """Safely unpack a per-host release bundle into fresh `dest_dir`, accepting ONLY allowed paths for `host_id`."""
+    """Stream-unpack a per-host release bundle into fresh `dest_dir`, rejecting PAX/GNU headers and unexpected paths."""
     if not bundle_bytes or len(bundle_bytes) > MAX_BUNDLE_BYTES:
         raise DeviceValidateError(
             f"REFUSED: host bundle size invalid ({len(bundle_bytes)} bytes)",
@@ -1149,8 +1688,8 @@ def _unpack_host_bundle_safely(bundle_bytes: bytes, *, host_id: str, dest_dir: P
         "targets/policy-tree.tar",
         f"targets/{host_id}.goal.json",
     }
-    _ensure_private_dir(dest_dir, mode=0o700)
-    _ensure_private_dir(dest_dir / "targets", mode=0o700)
+    _ensure_owned_private_dir(dest_dir, mode=0o700, label="bundle unpack dir")
+    _ensure_owned_private_dir(dest_dir / "targets", mode=0o700, label="bundle targets dir")
     seen: set[str] = set()
     member_count = 0
     total_bytes = 0
@@ -1159,10 +1698,18 @@ def _unpack_host_bundle_safely(bundle_bytes: bytes, *, host_id: str, dest_dir: P
     except (tarfile.TarError, OSError, EOFError) as exc:
         raise DeviceValidateError(f"REFUSED: invalid host bundle archive: {exc}", code="tar_unsafe") from exc
     with tf:
-        for info in tf.getmembers():
+        while True:
+            try:
+                info = tf.next()
+            except (tarfile.TarError, OSError, EOFError) as exc:
+                raise DeviceValidateError(f"REFUSED: malformed tar header in host bundle: {exc}", code="tar_unsafe") from exc
+            if info is None:
+                break
             member_count += 1
             if member_count > MAX_BUNDLE_MEMBERS:
                 raise DeviceValidateError(f"REFUSED: host bundle exceeds {MAX_BUNDLE_MEMBERS} members", code="tar_unsafe")
+            if info.pax_headers:
+                raise DeviceValidateError(f"REFUSED: PAX extended headers forbidden in host bundle ({info.name!r})", code="tar_unsafe")
             if info.type != tarfile.REGTYPE or info.linkname or (info.mode & 0o7000):
                 raise DeviceValidateError(f"REFUSED: forbidden entry {info.name!r} in host bundle", code="tar_unsafe")
             name = info.name
@@ -1192,7 +1739,7 @@ def _unpack_host_bundle_safely(bundle_bytes: bytes, *, host_id: str, dest_dir: P
 
 
 # ---------------------------------------------------------------------------
-# Active generation integrity check, rejection logging, & apply/verify/status
+# State helpers, cryptographic generation integrity verification, & apply/status
 # ---------------------------------------------------------------------------
 
 
@@ -1200,7 +1747,7 @@ def _record_rejection(state_dir: Path, *, err: DeviceValidateError, now: datetim
     """Persist a bounded sanitized rejection record under `<state_dir>/rejects/` without mutating active state."""
     rejects_dir = state_dir / "rejects"
     try:
-        _ensure_private_dir(rejects_dir, mode=0o700)
+        _ensure_owned_private_dir(rejects_dir, mode=0o700, label="rejects")
         ts_slug = now.strftime("%Y%m%dT%H%M%SZ")
         fname = f"reject-{ts_slug}-{secrets.token_hex(4)}.json"
         rec = {
@@ -1210,7 +1757,6 @@ def _record_rejection(state_dir: Path, *, err: DeviceValidateError, now: datetim
             "message": str(err)[:1024],
         }
         _atomic_write_file_strict(rejects_dir / fname, _TUF.jcs_bytes(rec), mode=0o600)
-        # Bound retained reject files so repeated bad pushes cannot exhaust inodes.
         existing = sorted(
             n for n in os.listdir(os.fspath(rejects_dir)) if n.startswith("reject-") and n.endswith(".json")
         )
@@ -1225,23 +1771,73 @@ def _record_rejection(state_dir: Path, *, err: DeviceValidateError, now: datetim
 
 
 def _load_device_config(state_dir: Path) -> DeviceConfig:
-    try:
-        raw = _TUF.read_file_in_dir_nofollow(state_dir, ("device-config.json",), max_bytes=65536, label="device-config.json")
-    except _TUF.TufReleaseError as exc:
-        raise DeviceValidateError(str(exc), code="integrity_error") from exc
+    raw = _read_owned_state_file(state_dir, ("device-config.json",), max_bytes=65536, label="device-config.json")
     return DeviceConfig.from_bytes(raw)
 
 
 def _load_trusted_root_bytes(state_dir: Path) -> bytes:
+    return _read_owned_state_file(
+        state_dir, ("trusted-root.json",), max_bytes=_TUF.MAX_METADATA_BYTES, label="trusted-root.json"
+    )
+
+
+def _load_effective_root_for_hwm(state_dir: Path, hwm: Any | None) -> Any:
+    """Load and signature-verify the local root matching `hwm.root_version` (handling crash between HWM and trusted-root swap)."""
+    trusted_bytes = _load_trusted_root_bytes(state_dir)
     try:
-        return _TUF.read_file_in_dir_nofollow(
-            state_dir,
-            ("trusted-root.json",),
-            max_bytes=_TUF.MAX_METADATA_BYTES,
+        r_signed, r_sigs, cur_root = _TUF._parse_root_structure(trusted_bytes, label="trusted-root.json")
+        _TUF.verify_role_signatures(
+            "root",
+            r_signed,
+            r_sigs,
+            keys=cur_root.keys,
+            role_spec=cur_root.roles["root"],
             label="trusted-root.json",
         )
     except _TUF.TufReleaseError as exc:
         raise DeviceValidateError(str(exc), code="integrity_error") from exc
+
+    if hwm is None or cur_root.version == hwm.root_version:
+        if hwm is not None and not hmac.compare_digest(cur_root.sha256, hwm.root_sha256):
+            raise DeviceValidateError(
+                "REFUSED: trusted-root.json digest mismatches durable hwm.json",
+                code="integrity_error",
+            )
+        return cur_root
+
+    if cur_root.version > hwm.root_version:
+        raise DeviceValidateError(
+            f"REFUSED: trusted-root.json v{cur_root.version} is ahead of durable hwm.json root v{hwm.root_version}",
+            code="integrity_error",
+        )
+
+    # Crash-recovery case: hwm.json advanced to root v(N+k) before trusted-root.json was swapped;
+    # walk verified roots/<N+1..N+k>.root.json from trusted-root.json (without failing on expiry for status/run).
+    roots_dir = state_dir / "roots"
+    current = cur_root
+    for ver in range(cur_root.version + 1, hwm.root_version + 1):
+        upd_bytes = _read_owned_state_file(
+            roots_dir, (f"{ver}.root.json",), max_bytes=_TUF.MAX_METADATA_BYTES, label=f"roots/{ver}.root.json"
+        )
+        try:
+            u_signed, u_sigs, nxt = _TUF._parse_root_structure(upd_bytes, label=f"roots/{ver}.root.json")
+            if nxt.version != current.version + 1:
+                raise _TUF.TufReleaseError(f"REFUSED: roots/{ver}.root.json version mismatch")
+            _TUF.verify_role_signatures(
+                "root", u_signed, u_sigs, keys=current.keys, role_spec=current.roles["root"], label=f"roots/{ver}.root.json (old)"
+            )
+            _TUF.verify_role_signatures(
+                "root", u_signed, u_sigs, keys=nxt.keys, role_spec=nxt.roles["root"], label=f"roots/{ver}.root.json (new)"
+            )
+        except _TUF.TufReleaseError as exc:
+            raise DeviceValidateError(str(exc), code="integrity_error") from exc
+        current = nxt
+    if not hmac.compare_digest(current.sha256, hwm.root_sha256):
+        raise DeviceValidateError(
+            f"REFUSED: roots/{hwm.root_version}.root.json digest mismatches durable hwm.json",
+            code="integrity_error",
+        )
+    return current
 
 
 def _resolve_current_gen_name(state_dir: Path) -> str | None:
@@ -1264,6 +1860,31 @@ def _resolve_current_gen_name(state_dir: Path) -> str | None:
     return m.group(1)
 
 
+def _has_any_committed_generation(state_dir: Path) -> bool:
+    gen_dir = state_dir / "gen"
+    if not gen_dir.exists():
+        return False
+    gfd = _open_owned_dir_fd(gen_dir, label="gen", require_private=True)
+    try:
+        names = os.listdir(gfd)
+    finally:
+        os.close(gfd)
+    for name in names:
+        if GEN_DIR_NAME_RE.match(name):
+            return True
+    return False
+
+
+def _cleanup_stale_tmp_generations(gen_root: Path) -> None:
+    """Remove leftover `.tmp-*` or `.old-*` staging directories inside `<state_dir>/gen/` while holding state lock."""
+    for name in list(os.listdir(os.fspath(gen_root))):
+        if name.startswith((".tmp-", ".old-")):
+            try:
+                shutil.rmtree(os.fspath(gen_root / name), ignore_errors=True)
+            except OSError:
+                pass
+
+
 def verify_current_generation(
     state_dir: Path,
     *,
@@ -1271,29 +1892,40 @@ def verify_current_generation(
     hwm: Any | None = None,
     require_hwm_match: bool = True,
 ) -> tuple[str, GenerationMeta, dict[str, Any], bytes, bytes] | None:
-    """Verify active `current` generation on disk (`goal.json`, `policy-tree.tar`, `policy/`, and projection).
+    """Cryptographically verify active `current` generation from `hwm.json -> targets.json -> goal & tar -> policy/`.
 
-    Returns `(gen_name, meta, goal_doc, goal_bytes, projection_bytes)` or `None` if no generation is active yet.
+    Enforces:
+      - Missing `hwm.json` while `current` (or any committed generation) exists -> FAIL CLOSED (Astra H3 / Fable M2).
+      - Persisted `targets.json` SHA-256 == `hwm.targets_sha256` AND valid TUF `targets` signature against verified root (Astra H4).
+      - `goal.json` and `policy-tree.tar` match signed `targets.json` length + SHA-256 entries AND `release-meta.json`.
+      - Full v9 goal-file validation + projection SHA-256 match + strict `verify_extracted_policy_tree` (dir modes, uid, `st_nlink==1`).
     """
-    cfg = config or _load_device_config(state_dir)
-    gen_name = _resolve_current_gen_name(state_dir)
+    abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    cfg = config or _load_device_config(abs_state)
+    gen_name = _resolve_current_gen_name(abs_state)
     if gen_name is None:
+        if hwm is None and _has_any_committed_generation(abs_state):
+            raise DeviceValidateError(
+                "REFUSED: committed generation exists under gen/ without durable hwm.json",
+                code="integrity_error",
+            )
         return None
-    gen_dir = state_dir / "gen" / gen_name
-    _assert_not_symlink_dir(state_dir / "gen", label="gen")
-    _assert_not_symlink_dir(gen_dir, label=f"generation {gen_name}")
-
-    try:
-        meta_raw = _TUF.read_file_in_dir_nofollow(gen_dir, ("release-meta.json",), max_bytes=262144, label="release-meta.json")
-        goal_bytes = _TUF.read_file_in_dir_nofollow(gen_dir, ("goal.json",), max_bytes=MAX_GOAL_FILE_BYTES, label="goal.json")
-        tar_bytes = _TUF.read_file_in_dir_nofollow(
-            gen_dir,
-            ("policy-tree.tar",),
-            max_bytes=MAX_POLICY_TAR_TOTAL_BYTES,
-            label="policy-tree.tar",
+    if hwm is None:
+        raise DeviceValidateError(
+            "REFUSED: active current generation exists without durable hwm.json (rollback protection intact)",
+            code="integrity_error",
         )
-    except _TUF.TufReleaseError as exc:
-        raise DeviceValidateError(str(exc), code="integrity_error") from exc
+
+    eff_root = _load_effective_root_for_hwm(abs_state, hwm)
+    gen_rel = ("gen", gen_name)
+    meta_raw = _read_owned_state_file(abs_state, (*gen_rel, "release-meta.json"), max_bytes=262144, label="release-meta.json")
+    targets_bytes = _read_owned_state_file(
+        abs_state, (*gen_rel, "targets.json"), max_bytes=_TUF.MAX_METADATA_BYTES, label="targets.json"
+    )
+    goal_bytes = _read_owned_state_file(abs_state, (*gen_rel, "goal.json"), max_bytes=MAX_GOAL_FILE_BYTES, label="goal.json")
+    tar_bytes = _read_owned_state_file(
+        abs_state, (*gen_rel, "policy-tree.tar"), max_bytes=MAX_POLICY_TAR_TOTAL_BYTES, label="policy-tree.tar"
+    )
 
     meta = GenerationMeta.from_bytes(meta_raw)
     expected_gen_name = f"{meta.release_version}-{meta.targets_sha256[:16]}"
@@ -1304,16 +1936,58 @@ def verify_current_generation(
         )
     if meta.host_id != cfg.host_id or not hmac.compare_digest(meta.host_key, cfg.host_key):
         raise DeviceValidateError("REFUSED: current generation host identity mismatches device-config.json", code="integrity_error")
-    if not hmac.compare_digest(_TUF.sha256_hex(goal_bytes), meta.goal_sha256):
-        raise DeviceValidateError("REFUSED: current generation goal.json SHA-256 drift", code="integrity_error")
-    if not hmac.compare_digest(_TUF.sha256_hex(tar_bytes), meta.policy_tar_sha256):
-        raise DeviceValidateError("REFUSED: current generation policy-tree.tar SHA-256 drift", code="integrity_error")
-    if require_hwm_match and hwm is not None:
-        if meta.release_version != hwm.targets_version or not hmac.compare_digest(meta.targets_sha256, hwm.targets_sha256):
+
+    # Authenticate persisted targets.json against HWM and TUF targets role key (Astra H4)!
+    actual_targets_sha = _TUF.sha256_hex(targets_bytes)
+    if not hmac.compare_digest(actual_targets_sha, meta.targets_sha256):
+        raise DeviceValidateError("REFUSED: current generation targets.json SHA-256 mismatches release-meta.json", code="integrity_error")
+    if require_hwm_match:
+        if meta.release_version != hwm.targets_version or not hmac.compare_digest(actual_targets_sha, hwm.targets_sha256):
             raise DeviceValidateError(
                 f"REFUSED: current generation v{meta.release_version} mismatches durable HWM v{hwm.targets_version}",
                 code="integrity_error",
             )
+    try:
+        tgt_doc = _TUF.parse_canonical_json_bytes(targets_bytes, label="generation targets.json")
+        tgt_signed, tgt_sigs = _TUF._validate_envelope(tgt_doc, expected_type="targets", label="generation targets.json")
+        _TUF.verify_role_signatures(
+            "targets",
+            tgt_signed,
+            tgt_sigs,
+            keys=eff_root.keys,
+            role_spec=eff_root.roles["targets"],
+            label="generation targets.json",
+        )
+    except _TUF.TufReleaseError as exc:
+        raise DeviceValidateError(str(exc), code="integrity_error") from exc
+
+    if tgt_signed.get("version") != meta.release_version:
+        raise DeviceValidateError("REFUSED: generation targets.json version mismatches release-meta.json", code="integrity_error")
+    signed_targets = tgt_signed.get("targets")
+    if not isinstance(signed_targets, dict):
+        raise DeviceValidateError("REFUSED: generation targets.json missing targets map", code="integrity_error")
+    pol_entry = signed_targets.get("targets/policy-tree.tar")
+    goal_entry = signed_targets.get(f"targets/{cfg.host_id}.goal.json")
+    if not isinstance(pol_entry, dict) or not isinstance(goal_entry, dict):
+        raise DeviceValidateError("REFUSED: generation targets.json missing policy-tree or host goal entry", code="integrity_error")
+    pol_exp_len = pol_entry.get("length")
+    pol_exp_sha = pol_entry.get("hashes", {}).get("sha256") if isinstance(pol_entry.get("hashes"), dict) else None
+    goal_exp_len = goal_entry.get("length")
+    goal_exp_sha = goal_entry.get("hashes", {}).get("sha256") if isinstance(goal_entry.get("hashes"), dict) else None
+    if (
+        len(tar_bytes) != pol_exp_len
+        or not isinstance(pol_exp_sha, str)
+        or not hmac.compare_digest(_TUF.sha256_hex(tar_bytes), pol_exp_sha)
+        or not hmac.compare_digest(_TUF.sha256_hex(tar_bytes), meta.policy_tar_sha256)
+    ):
+        raise DeviceValidateError("REFUSED: current generation policy-tree.tar mismatches signed targets.json", code="integrity_error")
+    if (
+        len(goal_bytes) != goal_exp_len
+        or not isinstance(goal_exp_sha, str)
+        or not hmac.compare_digest(_TUF.sha256_hex(goal_bytes), goal_exp_sha)
+        or not hmac.compare_digest(_TUF.sha256_hex(goal_bytes), meta.goal_sha256)
+    ):
+        raise DeviceValidateError("REFUSED: current generation goal.json mismatches signed targets.json", code="integrity_error")
 
     goal_doc, projection_bytes = validate_device_goal_file(
         goal_bytes,
@@ -1325,7 +1999,7 @@ def verify_current_generation(
     if not hmac.compare_digest(_TUF.sha256_hex(projection_bytes), meta.projection_sha256):
         raise DeviceValidateError("REFUSED: re-projected host_specific.json SHA-256 mismatches release-meta.json", code="integrity_error")
 
-    verify_extracted_policy_tree(gen_dir / "policy", tar_bytes)
+    verify_extracted_policy_tree(abs_state / "gen" / gen_name / "policy", tar_bytes)
     return gen_name, meta, goal_doc, goal_bytes, projection_bytes
 
 
@@ -1344,60 +2018,89 @@ def verify_and_apply_release(
 ) -> dict[str, Any]:
     """Verify a signed TUF release (directory or per-host bundle) and atomically apply it to `<state_dir>`."""
     current_time = now or datetime.datetime.now(datetime.timezone.utc)
-    _assert_not_symlink_dir(state_dir, label="state_dir")
+    abs_state = _resolve_state_dir(state_dir, must_exist=True)
 
-    with _acquire_state_lock(state_dir, nonblocking=False, timeout_seconds=lock_timeout):
-        try:
-            cfg = _load_device_config(state_dir)
-            trusted_root_bytes = _load_trusted_root_bytes(state_dir)
-            hwm_path = state_dir / "hwm.json"
+    # Fable L9: Parse/unpack unsigned outer bundle BEFORE taking the state lock so slow/hostile
+    # bundles never starve convergence `run`!
+    cfg_pre = _load_device_config(abs_state)
+    with tempfile.TemporaryDirectory(prefix="tendcf-apply-") as tmp_root:
+        tmp_dir = Path(tmp_root)
+        os.chmod(os.fspath(tmp_dir), 0o700)
+        unpacked_bundle_dir: Path | None = None
+        if is_bundle:
+            if isinstance(release_source, bytes):
+                bundle_bytes = release_source
+            else:
+                try:
+                    bundle_bytes = _TUF.read_regular_file_nofollow(
+                        release_source, max_bytes=MAX_BUNDLE_BYTES, label="host release bundle"
+                    )
+                except _TUF.TufReleaseError as exc:
+                    raise DeviceValidateError(str(exc), code="io_error") from exc
+            unpacked_bundle_dir = tmp_dir / "bundle"
+            _unpack_host_bundle_safely(bundle_bytes, host_id=cfg_pre.host_id, dest_dir=unpacked_bundle_dir)
+
+        with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
             try:
-                prev_hwm = _TUF.load_high_water_mark(hwm_path)
-            except _TUF.TufReleaseError as exc:
-                raise DeviceValidateError(str(exc), code="integrity_error") from exc
+                cfg = _load_device_config(abs_state)
+                if cfg.host_id != cfg_pre.host_id:
+                    raise DeviceValidateError("REFUSED: device-config host_id changed concurrently", code="integrity_error")
+                trusted_root_bytes = _load_trusted_root_bytes(abs_state)
+                hwm_path = abs_state / "hwm.json"
+                if os.path.lexists(os.fspath(hwm_path)):
+                    hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+                    try:
+                        prev_hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+                    except _TUF.TufReleaseError as exc:
+                        raise DeviceValidateError(str(exc), code="integrity_error") from exc
+                else:
+                    prev_hwm = None
 
-            # Check existing active generation (allow hwm ahead of current only for crash-recovery of exact same release).
-            current_state = verify_current_generation(
-                state_dir,
-                config=cfg,
-                hwm=prev_hwm,
-                require_hwm_match=False,
-            )
-            prior_meta = current_state[1] if current_state is not None else None
-            prior_goal_doc = current_state[2] if current_state is not None else None
+                # Astra H3 + Fable M2: refuse missing hwm.json whenever current or any committed generation exists!
+                if prev_hwm is None and (
+                    _resolve_current_gen_name(abs_state) is not None or _has_any_committed_generation(abs_state)
+                ):
+                    raise DeviceValidateError(
+                        "REFUSED: active or committed generation exists without durable hwm.json",
+                        code="integrity_error",
+                    )
 
-            # Parse persisted root version (without pre-rejecting an expired local root so TUF §5.3
-            # N->N+1 rotation via `<N>.root.json` can recover an expired local root; `verify_tuf_release`
-            # enforces full signatures on the entire chain and expiry on the final root!).
-            try:
-                _r_signed, _r_sigs, cur_root = _TUF._parse_root_structure(trusted_root_bytes, label="trusted-root.json")
-            except _TUF.TufReleaseError as exc:
-                raise DeviceValidateError(str(exc), code="tuf_error") from exc
+                # Fable L5: inspect current generation without blocking a valid signed repair `apply` if
+                # on-disk `current/policy` was damaged (still fail closed on HWM loss above!).
+                current_state = None
+                current_damaged = False
+                if prev_hwm is not None and _resolve_current_gen_name(abs_state) is not None:
+                    try:
+                        current_state = verify_current_generation(
+                            abs_state, config=cfg, hwm=prev_hwm, require_hwm_match=False
+                        )
+                    except DeviceValidateError:
+                        current_damaged = True
+                        current_state = None
+                prior_meta = current_state[1] if current_state is not None else None
+                prior_goal_doc = current_state[2] if current_state is not None else None
 
-            with tempfile.TemporaryDirectory(prefix="tendcf-apply-") as tmp_root:
-                tmp_dir = Path(tmp_root)
-                os.chmod(os.fspath(tmp_dir), 0o700)
+                # Parse persisted root version without pre-rejecting an expired local root so TUF §5.3 rotation works.
+                try:
+                    _r_signed, _r_sigs, cur_root = _TUF._parse_root_structure(trusted_root_bytes, label="trusted-root.json")
+                except _TUF.TufReleaseError as exc:
+                    raise DeviceValidateError(str(exc), code="tuf_error") from exc
+
                 if is_bundle:
-                    if isinstance(release_source, bytes):
-                        bundle_bytes = release_source
-                    else:
-                        try:
-                            bundle_bytes = _TUF.read_regular_file_nofollow(
-                                release_source,
-                                max_bytes=MAX_BUNDLE_BYTES,
-                                label="host release bundle",
-                            )
-                        except _TUF.TufReleaseError as exc:
-                            raise DeviceValidateError(str(exc), code="io_error") from exc
-                    release_dir = tmp_dir / "bundle"
-                    _unpack_host_bundle_safely(bundle_bytes, host_id=cfg.host_id, dest_dir=release_dir)
+                    assert unpacked_bundle_dir is not None
+                    release_dir = unpacked_bundle_dir
                 else:
                     if not isinstance(release_source, Path):
                         raise DeviceValidateError("REFUSED: directory release_source must be a Path", code="usage_error", exit_code=EXIT_USAGE)
                     release_dir = release_source
                     _assert_not_symlink_dir(release_dir, label="release_dir")
 
-                root_updates = _discover_root_updates(release_dir, current_root_version=cur_root.version)
+                roots_dir = abs_state / "roots"
+                root_updates = _discover_root_updates(
+                    release_dir,
+                    current_root_version=cur_root.version,
+                    saved_roots_dir=roots_dir if roots_dir.exists() else None,
+                )
                 try:
                     ts_bytes = _TUF.read_file_in_dir_nofollow(
                         release_dir, ("timestamp.json",), max_bytes=_TUF.MAX_METADATA_BYTES, label="timestamp.json"
@@ -1413,6 +2116,44 @@ def verify_and_apply_release(
 
                 policy_target_path = "targets/policy-tree.tar"
                 host_goal_target_path = f"targets/{cfg.host_id}.goal.json"
+
+                # Astra M5: Verify TUF metadata chain FIRST (release_dir=None) and enforce device target size
+                # caps BEFORE reading target bytes from release_dir!
+                try:
+                    meta_verified = _TUF.verify_tuf_release(
+                        trusted_root_bytes=trusted_root_bytes,
+                        timestamp_bytes=ts_bytes,
+                        snapshot_bytes=snap_bytes,
+                        targets_bytes=tgt_bytes,
+                        release_dir=None,
+                        root_updates=root_updates,
+                        high_water_mark=prev_hwm,
+                        revoked_versions=revoked_versions,
+                        require_advance=False,
+                        return_target_bytes=False,
+                        now=current_time,
+                    )
+                except _TUF.TufReleaseError as exc:
+                    raise DeviceValidateError(str(exc), code="tuf_error") from exc
+
+                pol_meta_entry = meta_verified.targets.targets.get(policy_target_path)
+                goal_meta_entry = meta_verified.targets.targets.get(host_goal_target_path)
+                if pol_meta_entry is None or goal_meta_entry is None:
+                    raise DeviceValidateError(
+                        f"REFUSED: targets.json missing required target for host {cfg.host_id!r}",
+                        code="tuf_error",
+                    )
+                if pol_meta_entry.length > MAX_POLICY_TAR_TOTAL_BYTES:
+                    raise DeviceValidateError(
+                        f"REFUSED: signed policy-tree.tar length {pol_meta_entry.length} exceeds device cap {MAX_POLICY_TAR_TOTAL_BYTES}",
+                        code="tar_unsafe",
+                    )
+                if goal_meta_entry.length > MAX_GOAL_FILE_BYTES:
+                    raise DeviceValidateError(
+                        f"REFUSED: signed goal file length {goal_meta_entry.length} exceeds device cap {MAX_GOAL_FILE_BYTES}",
+                        code="schema_invalid",
+                    )
+
                 try:
                     verified = _TUF.verify_tuf_release(
                         trusted_root_bytes=trusted_root_bytes,
@@ -1437,7 +2178,7 @@ def verify_and_apply_release(
                 # Validate policy-tree.tar structure BEFORE mutating anything (also runs on --dry-run!).
                 _parse_and_validate_policy_tar_bytes(policy_tar_bytes)
 
-                # Validate canonical goal file & compute N-series verified projection.
+                # Validate full v9 goal file & compute N-series verified projection.
                 goal_doc, projection_bytes = validate_device_goal_file(
                     goal_bytes,
                     expected_host_key=cfg.host_key,
@@ -1461,7 +2202,8 @@ def verify_and_apply_release(
                     and hmac.compare_digest(tgt_sha, prev_hwm.targets_sha256)
                 )
                 current_already_matches = (
-                    prior_meta is not None
+                    not current_damaged
+                    and prior_meta is not None
                     and prior_meta.release_version == rel_ver
                     and hmac.compare_digest(prior_meta.targets_sha256, tgt_sha)
                 )
@@ -1491,12 +2233,23 @@ def verify_and_apply_release(
                 }
 
                 if dry_run:
-                    return {**result_base, "status": "dry_run", "would_change": (not current_already_matches) or root_rotated}
+                    return {
+                        **result_base,
+                        "status": "dry_run",
+                        "would_change": (not current_already_matches) or root_rotated or current_damaged,
+                    }
 
-                # Idempotent re-push / timestamp-only refresh when active generation already matches.
-                if same_release_as_hwm and current_already_matches:
+                def _commit_root_and_hwm() -> bool:
+                    """Crash-safe root + HWM commit order (Astra H1 + Fable M1):
+                    1) Persist every newly verified root into `roots/<ver>.root.json`
+                    2) Advance `hwm.json` via CAS (trusted-root.json is still old root if interrupted here, so
+                       re-push or saved `roots/` recovers cleanly!)
+                    3) Atomically replace `trusted-root.json` with final verified root.
+                    """
                     if root_rotated:
-                        _atomic_write_file_strict(state_dir / "trusted-root.json", verified.root.raw_bytes, mode=0o600)
+                        _ensure_owned_private_dir(roots_dir, mode=0o700, label="roots")
+                        for idx_r, rbytes in enumerate(root_updates, start=cur_root.version + 1):
+                            _atomic_write_file_strict(roots_dir / f"{idx_r}.root.json", rbytes, mode=0o600)
                     hwm_changed = prev_hwm != verified.next_high_water_mark
                     if hwm_changed:
                         try:
@@ -1508,123 +2261,124 @@ def verify_and_apply_release(
                             )
                         except _TUF.TufReleaseError as exc:
                             raise DeviceValidateError(str(exc), code="tuf_error") from exc
+                    if root_rotated:
+                        _atomic_write_file_strict(abs_state / "trusted-root.json", verified.root.raw_bytes, mode=0o600)
+                    return hwm_changed
+
+                # Idempotent re-push / timestamp-only refresh ONLY when active generation is intact & matches.
+                if same_release_as_hwm and current_already_matches:
+                    hwm_changed = _commit_root_and_hwm()
                     if projection_out is not None:
-                        _atomic_write_file_strict(projection_out, projection_bytes, mode=0o600)
+                        _atomic_write_file_strict(projection_out, projection_bytes, mode=0o600, check_parent_owner=False)
                     if policy_symlink is not None:
-                        _atomic_replace_symlink(policy_symlink, str(state_dir / "current-policy"))
+                        _atomic_replace_symlink(
+                            policy_symlink,
+                            str(abs_state / "current" / "policy"),
+                            check_parent_owner=False,
+                        )
                     return {**result_base, "status": "refreshed" if (hwm_changed or root_rotated) else "unchanged"}
 
-                # Stage new immutable generation directory inside `<state_dir>/gen/`.
-                gen_root = state_dir / "gen"
-                _ensure_private_dir(gen_root, mode=0o700)
+                # Stage a fresh complete immutable generation directory inside `<state_dir>/gen/`.
+                # Astra M8 + Fable L5: always rebuild cleanly if an earlier uncommitted/damaged dir exists!
+                gen_root = abs_state / "gen"
+                _ensure_owned_private_dir(gen_root, mode=0o700, label="gen")
+                _cleanup_stale_tmp_generations(gen_root)
                 final_gen_dir = gen_root / gen_name
-                if not final_gen_dir.exists():
-                    stage_dir = gen_root / f".tmp-{gen_name}-{os.getpid()}-{secrets.token_hex(6)}"
-                    _ensure_private_dir(stage_dir, mode=0o700)
-                    try:
-                        _atomic_write_file_strict(stage_dir / "goal.json", goal_bytes, mode=0o600)
-                        _atomic_write_file_strict(stage_dir / "policy-tree.tar", policy_tar_bytes, mode=0o600)
-                        extract_verified_policy_tar_bytes(policy_tar_bytes, stage_dir / "policy")
-                        gen_meta = GenerationMeta(
-                            host_id=cfg.host_id,
-                            host_key=cfg.host_key,
-                            release_version=rel_ver,
-                            root_version=verified.root.version,
-                            timestamp_version=verified.timestamp_version,
-                            snapshot_version=verified.snapshot_version,
-                            targets_sha256=tgt_sha,
-                            goal_sha256=goal_sha,
-                            policy_tar_sha256=policy_sha,
-                            projection_sha256=proj_sha,
-                            schema_version=int(goal_doc["schema_version"]),
-                            applied_at=_TUF.format_utc_timestamp(current_time),
-                            custom=verified.targets.custom,
-                        )
-                        _atomic_write_file_strict(
-                            stage_dir / "release-meta.json",
-                            _TUF.jcs_bytes(gen_meta.to_dict()),
-                            mode=0o600,
-                        )
-                        _fsync_dir(stage_dir)
-                        os.replace(os.fspath(stage_dir), os.fspath(final_gen_dir))
-                        _fsync_dir(gen_root)
-                    except BaseException:
-                        shutil.rmtree(os.fspath(stage_dir), ignore_errors=True)
-                        raise
-                else:
-                    # Existing generation dir from an earlier interrupted promote: verify its bytes before reusing!
-                    verify_extracted_policy_tree(final_gen_dir / "policy", policy_tar_bytes)
-                    existing_goal = _TUF.read_file_in_dir_nofollow(
-                        final_gen_dir, ("goal.json",), max_bytes=MAX_GOAL_FILE_BYTES, label="staged goal.json"
+                stage_dir = gen_root / f".tmp-{gen_name}-{os.getpid()}-{secrets.token_hex(6)}"
+                _ensure_owned_private_dir(stage_dir, mode=0o700, label="stage dir")
+                old_aside_dir: Path | None = None
+                try:
+                    _atomic_write_file_strict(stage_dir / "targets.json", verified.targets.raw_bytes, mode=0o600)
+                    _atomic_write_file_strict(stage_dir / "goal.json", goal_bytes, mode=0o600)
+                    _atomic_write_file_strict(stage_dir / "policy-tree.tar", policy_tar_bytes, mode=0o600)
+                    extract_verified_policy_tar_bytes(policy_tar_bytes, stage_dir / "policy")
+                    gen_meta = GenerationMeta(
+                        host_id=cfg.host_id,
+                        host_key=cfg.host_key,
+                        release_version=rel_ver,
+                        root_version=verified.root.version,
+                        timestamp_version=verified.timestamp_version,
+                        snapshot_version=verified.snapshot_version,
+                        targets_sha256=tgt_sha,
+                        goal_sha256=goal_sha,
+                        policy_tar_sha256=policy_sha,
+                        projection_sha256=proj_sha,
+                        schema_version=int(goal_doc["schema_version"]),
+                        applied_at=_TUF.format_utc_timestamp(current_time),
+                        custom=verified.targets.custom,
                     )
-                    if not hmac.compare_digest(existing_goal, goal_bytes):
-                        raise DeviceValidateError(
-                            f"REFUSED: existing generation {gen_name} goal.json mismatches verified release",
-                            code="integrity_error",
-                        )
+                    _atomic_write_file_strict(
+                        stage_dir / "release-meta.json",
+                        _TUF.jcs_bytes(gen_meta.to_dict()),
+                        mode=0o600,
+                    )
+                    _fsync_dir_strict(stage_dir)
+                    if os.path.lexists(os.fspath(final_gen_dir)):
+                        old_aside_dir = gen_root / f".old-{gen_name}-{os.getpid()}-{secrets.token_hex(6)}"
+                        os.replace(os.fspath(final_gen_dir), os.fspath(old_aside_dir))
+                    os.replace(os.fspath(stage_dir), os.fspath(final_gen_dir))
+                    _fsync_dir_strict(gen_root)
+                except BaseException:
+                    shutil.rmtree(os.fspath(stage_dir), ignore_errors=True)
+                    if old_aside_dir is not None and not os.path.lexists(os.fspath(final_gen_dir)):
+                        try:
+                            os.replace(os.fspath(old_aside_dir), os.fspath(final_gen_dir))
+                        except OSError:
+                            pass
+                    raise
+                if old_aside_dir is not None:
+                    shutil.rmtree(os.fspath(old_aside_dir), ignore_errors=True)
 
                 # Crash-safe commit order:
-                #   1) rotated trusted-root.json (if root rotated)
-                #   2) durable hwm.json (monotonic rollback guard committed BEFORE exposing new current)
-                #   3) atomic current + current-policy symlink swaps
-                #   4) atomic host_specific.json + optional policy_symlink publication
-                if root_rotated:
-                    _atomic_write_file_strict(state_dir / "trusted-root.json", verified.root.raw_bytes, mode=0o600)
-                if prev_hwm != verified.next_high_water_mark:
-                    try:
-                        _TUF.save_high_water_mark(
-                            hwm_path,
-                            verified.next_high_water_mark,
-                            expected_previous=prev_hwm,
-                            require_expected_match=True,
-                        )
-                    except _TUF.TufReleaseError as exc:
-                        raise DeviceValidateError(str(exc), code="tuf_error") from exc
-                _atomic_replace_symlink(state_dir / "current", f"gen/{gen_name}")
-                _atomic_replace_symlink(state_dir / "current-policy", f"gen/{gen_name}/policy")
+                #   1) roots/<ver>.root.json -> hwm.json -> trusted-root.json (Astra H1 + Fable M1)
+                #   2) ONE single atomic generation symlink `<state_dir>/current` (Astra H2 + Fable H1)
+                #   3) atomic `host_specific.json` + optional external `--policy-symlink` -> `<abs_state>/current/policy`
+                _commit_root_and_hwm()
+                _atomic_replace_symlink(abs_state / "current", f"gen/{gen_name}")
                 if projection_out is not None:
-                    _atomic_write_file_strict(projection_out, projection_bytes, mode=0o600)
+                    _atomic_write_file_strict(projection_out, projection_bytes, mode=0o600, check_parent_owner=False)
                 if policy_symlink is not None:
-                    _atomic_replace_symlink(policy_symlink, str(state_dir / "current-policy"))
-                return {**result_base, "status": "applied"}
-        except DeviceValidateError as err:
-            if record_rejects and not dry_run and err.code not in ("lock_timeout", "usage_error"):
-                _record_rejection(state_dir, err=err, now=current_time)
-            raise
+                    _atomic_replace_symlink(
+                        policy_symlink,
+                        str(abs_state / "current" / "policy"),
+                        check_parent_owner=False,
+                    )
+                return {**result_base, "status": "repaired" if current_damaged else "applied"}
+            except DeviceValidateError as err:
+                if record_rejects and not dry_run and err.code not in ("lock_timeout", "usage_error"):
+                    _record_rejection(abs_state, err=err, now=current_time)
+                raise
+            except OSError as exc:
+                err = DeviceValidateError(f"REFUSED: filesystem error during apply: {exc}", code="io_error")
+                if record_rejects and not dry_run:
+                    _record_rejection(abs_state, err=err, now=current_time)
+                raise err from exc
 
 
 def get_device_status(state_dir: Path) -> dict[str, Any]:
-    """Read-only status report including full integrity check of the active `current` generation."""
-    _assert_not_symlink_dir(state_dir, label="state_dir")
-    cfg = _load_device_config(state_dir)
-    trusted_root_bytes = _load_trusted_root_bytes(state_dir)
-    try:
-        r_signed, r_sigs, root_ver = _TUF._parse_root_structure(trusted_root_bytes, label="trusted-root.json")
-        _TUF.verify_role_signatures(
-            "root",
-            r_signed,
-            r_sigs,
-            keys=root_ver.keys,
-            role_spec=root_ver.roles["root"],
-            label="trusted-root.json",
-        )
-    except _TUF.TufReleaseError as exc:
-        raise DeviceValidateError(str(exc), code="integrity_error") from exc
-    hwm_path = state_dir / "hwm.json"
-    try:
-        hwm = _TUF.load_high_water_mark(hwm_path)
-    except _TUF.TufReleaseError as exc:
-        raise DeviceValidateError(str(exc), code="integrity_error") from exc
-    current = verify_current_generation(state_dir, config=cfg, hwm=hwm, require_hwm_match=True)
+    """Read-only status report including full cryptographic integrity check of the active `current` generation."""
+    abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    cfg = _load_device_config(abs_state)
+    hwm_path = abs_state / "hwm.json"
+    if os.path.lexists(os.fspath(hwm_path)):
+        hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+        try:
+            hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+        except _TUF.TufReleaseError as exc:
+            raise DeviceValidateError(str(exc), code="integrity_error") from exc
+    else:
+        hwm = None
+    eff_root = _load_effective_root_for_hwm(abs_state, hwm)
+    current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
     return {
         "status": "ok",
-        "state_dir": str(state_dir),
+        "state_dir": str(abs_state),
         "host_id": cfg.host_id,
         "host_key": cfg.host_key,
         "max_schema_version": cfg.max_schema_version,
         "expected_supervisor": cfg.expected_supervisor,
-        "root_version": root_ver.version,
-        "root_sha256": root_ver.sha256,
+        "root_version": eff_root.version,
+        "root_sha256": eff_root.sha256,
         "high_water_mark": hwm.to_dict() if hwm is not None else None,
         "current_generation": current[0] if current is not None else None,
         "current_meta": current[1].to_dict() if current is not None else None,
@@ -1633,12 +2387,24 @@ def get_device_status(state_dir: Path) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Convergence wrapper (`run`) with non-blocking lock & process-group deadline
+# Convergence wrapper (`run`) with pre-launch signal mask & group cleanup
 # ---------------------------------------------------------------------------
 
 
+def _pgroup_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def _terminate_process_group(pgid: int, proc: subprocess.Popen[Any]) -> None:
-    """Signal child process group with SIGINT -> SIGTERM (1s) -> SIGKILL (5s) and reap."""
+    """Escalate SIGINT -> SIGTERM -> SIGKILL across the ENTIRE process group (tracking group liveness, not just leader!)."""
     for sig, wait_s in ((signal.SIGINT, 1.0), (signal.SIGTERM, 5.0), (signal.SIGKILL, 5.0)):
         try:
             os.killpg(pgid, sig)
@@ -1646,15 +2412,24 @@ def _terminate_process_group(pgid: int, proc: subprocess.Popen[Any]) -> None:
             break
         except OSError:
             pass
-        try:
-            proc.wait(timeout=wait_s)
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=min(0.05, max(0.005, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    pass
+            elif not _pgroup_alive(pgid):
+                return
+            else:
+                time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
+        if proc.poll() is not None and not _pgroup_alive(pgid):
             return
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
-            continue
-    try:
-        proc.wait(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        pass
+            pass
 
 
 def run_converge(
@@ -1665,64 +2440,110 @@ def run_converge(
     policy_symlink: Path | None = None,
     timeout_seconds: float = 300.0,
 ) -> tuple[int, dict[str, Any]]:
-    """Non-blocking `flock` convergence wrapper (`tendcf-validate-proposal-2026-11-03.md` §1).
-
-    Re-verifies active `current` generation (including `policy/` tree byte-for-byte),
-    re-projects `host_specific.json`, atomically publishes it (`0600`), and runs
-    `command` in its own process group with signal forwarding and bounded deadline.
-    """
+    """Non-blocking `flock` convergence wrapper (`tendcf-validate-proposal-2026-11-03.md` §1)."""
     if not command:
         raise DeviceValidateError("REFUSED: run requires a child command after '--'", code="usage_error", exit_code=EXIT_USAGE)
     if timeout_seconds <= 0:
         raise DeviceValidateError("REFUSED: --timeout must be > 0", code="usage_error", exit_code=EXIT_USAGE)
 
-    _assert_not_symlink_dir(state_dir, label="state_dir")
-    with _acquire_state_lock(state_dir, nonblocking=True) as locked:
+    abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    with _acquire_state_lock(abs_state, nonblocking=True) as locked:
         if not locked:
             return EXIT_OK, {"status": "locked_skip", "reason": "state lock held by another run or apply"}
-        cfg = _load_device_config(state_dir)
+        cfg = _load_device_config(abs_state)
+        hwm_path = abs_state / "hwm.json"
+        if not os.path.lexists(os.fspath(hwm_path)):
+            raise DeviceValidateError("REFUSED: missing durable hwm.json", code="integrity_error")
+        hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
         try:
-            hwm = _TUF.load_high_water_mark(state_dir / "hwm.json")
+            hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
         except _TUF.TufReleaseError as exc:
             raise DeviceValidateError(str(exc), code="integrity_error") from exc
-        current = verify_current_generation(state_dir, config=cfg, hwm=hwm, require_hwm_match=True)
+
+        current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
         if current is None:
             raise DeviceValidateError("REFUSED: no active verified generation in state_dir/current", code="integrity_error")
         gen_name, meta, _goal_doc, _goal_bytes, projection_bytes = current
-        _atomic_write_file_strict(projection_out, projection_bytes, mode=0o600)
+        _atomic_write_file_strict(projection_out, projection_bytes, mode=0o600, check_parent_owner=False)
         if policy_symlink is not None:
-            _atomic_replace_symlink(policy_symlink, str(state_dir / "current-policy"))
+            _atomic_replace_symlink(
+                policy_symlink,
+                str(abs_state / "current" / "policy"),
+                check_parent_owner=False,
+            )
 
-        proc = subprocess.Popen(
-            list(command),
-            start_new_session=True,
-            close_fds=True,
-        )
-        child_pgid = proc.pid
+        # Astra M2 + Fable L2: install forwarding handlers BEFORE Popen so no signal can terminate
+        # the wrapper and orphan the child in the launch window, WITHOUT masking signals via
+        # pthread_sigmask (which POSIX would inherit across execve into the child!). Any signal
+        # arriving before child_pgid_box[0] is published is queued in early_signals and forwarded
+        # immediately once proc.pid is known.
+        fwd_sigs = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
         received_signal: list[int] = []
+        early_signals: list[int] = []
+        child_pgid_box: list[int | None] = [None]
 
         def _forward_sig(signum: int, _frame: Any) -> None:
-            received_signal.append(signum)
-            try:
-                os.killpg(child_pgid, signum)
-            except OSError:
-                pass
+            pg = child_pgid_box[0]
+            if pg is not None:
+                received_signal.append(signum)
+                try:
+                    os.killpg(pg, signum)
+                except OSError:
+                    pass
+            else:
+                early_signals.append(signum)
 
-        prev_int = signal.getsignal(signal.SIGINT)
-        prev_term = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGINT, _forward_sig)
-        signal.signal(signal.SIGTERM, _forward_sig)
+        prev_handlers: dict[int, Any] = {}
+        proc: subprocess.Popen[Any] | None = None
         timed_out = False
         try:
+            for sig in fwd_sigs:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _forward_sig)
             try:
-                rc = proc.wait(timeout=timeout_seconds)
+                proc = subprocess.Popen(
+                    list(command),
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            except OSError as exc:
+                raise DeviceValidateError(f"REFUSED: failed to launch child command: {exc}", code="io_error") from exc
+            child_pgid_box[0] = proc.pid
+            while early_signals:
+                sig = early_signals.pop(0)
+                received_signal.append(sig)
+                try:
+                    os.killpg(proc.pid, sig)
+                except OSError:
+                    pass
+            try:
+                raw_rc = proc.wait(timeout=timeout_seconds)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                _terminate_process_group(child_pgid, proc)
-                rc = EXIT_TIMEOUT
+                _terminate_process_group(proc.pid, proc)
+                raw_rc = EXIT_TIMEOUT
+            else:
+                # If a signal was forwarded or background descendants linger after leader exit on signal, clean up.
+                if received_signal and _pgroup_alive(proc.pid):
+                    _terminate_process_group(proc.pid, proc)
+        except BaseException:
+            if proc is not None:
+                _terminate_process_group(proc.pid, proc)
+            raise
         finally:
-            signal.signal(signal.SIGINT, prev_int)
-            signal.signal(signal.SIGTERM, prev_term)
+            for sig, prev in prev_handlers.items():
+                try:
+                    signal.signal(sig, prev)
+                except OSError:
+                    pass
+
+        # Fable L2: map POSIX negative signal exit `-sig` to standard `128 + sig`.
+        if timed_out:
+            rc = EXIT_TIMEOUT
+        elif raw_rc < 0:
+            rc = 128 + (-raw_rc)
+        else:
+            rc = raw_rc
 
         report = {
             "status": "timeout" if timed_out else ("ok" if rc == 0 else "child_failed"),
@@ -1748,7 +2569,7 @@ def push_release_to_host(
     transport_cmd: Sequence[str],
     timeout_seconds: float = 120.0,
 ) -> tuple[int, str, str]:
-    """Bundle ONLY `host_id`'s release subset and stream it on stdin to `transport_cmd` (e.g. `ssh ... apply --bundle -`)."""
+    """Bundle ONLY `host_id`'s release subset and stream it on stdin to `transport_cmd`."""
     if not transport_cmd:
         raise DeviceValidateError("REFUSED: push requires a transport command after '--'", code="usage_error", exit_code=EXIT_USAGE)
     bundle_bytes = bundle_host_release(release_dir, host_id=host_id)
@@ -1766,6 +2587,8 @@ def push_release_to_host(
             code="timeout",
             exit_code=EXIT_TIMEOUT,
         ) from exc
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: push transport launch failed: {exc}", code="io_error") from exc
     return proc.returncode, proc.stdout.decode("utf-8", errors="replace"), proc.stderr.decode("utf-8", errors="replace")
 
 
@@ -1788,9 +2611,16 @@ def _parse_revoked_versions(raw: str | None) -> tuple[int, ...]:
     return tuple(out)
 
 
-def _parse_now(raw: str | None) -> datetime.datetime | None:
+def _parse_cli_now(raw: str | None) -> datetime.datetime | None:
+    """Gate CLI `--now` clock override behind explicit test-only opt-in `TENDCF_ALLOW_TEST_CLOCK=1` (Fable L3)."""
     if raw is None:
         return None
+    if os.environ.get("TENDCF_ALLOW_TEST_CLOCK") != "1":
+        raise DeviceValidateError(
+            "REFUSED: --now clock override is disabled in production CLI (requires TENDCF_ALLOW_TEST_CLOCK=1)",
+            code="usage_error",
+            exit_code=EXIT_USAGE,
+        )
     try:
         return _TUF.parse_utc_timestamp(raw, label="--now")
     except _TUF.TufReleaseError as exc:
@@ -1798,6 +2628,22 @@ def _parse_now(raw: str | None) -> datetime.datetime | None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # Fable L7: refuse non-isolated interpreter execution so PYTHONPATH / site-packages / third-party
+    # packages can never enter the device trust boundary.
+    if not (sys.flags.isolated and sys.flags.no_site):
+        print(
+            json.dumps(
+                {
+                    "status": "refused",
+                    "code": "isolation_required",
+                    "error": "REFUSED: tendcf_validate CLI must run under isolated Python (`python3 -I -S`)",
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+
     parser = argparse.ArgumentParser(
         prog="tendcf-validate",
         description="Pure-stdlib on-device TUF release validator and push-apply engine (Step 6f).",
@@ -1867,7 +2713,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 host_key=args.host_key,
                 max_schema_version=args.max_schema_version,
                 expected_supervisor=args.expected_supervisor,
-                now=_parse_now(args.now),
+                now=_parse_cli_now(args.now),
             )
             print(json.dumps(rep, sort_keys=True))
             return EXIT_OK
@@ -1896,7 +2742,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 revoked_versions=_parse_revoked_versions(args.revoked_versions),
                 lock_timeout=args.lock_timeout,
                 record_rejects=(args.cmd == "apply" and not is_dry),
-                now=_parse_now(args.now),
+                now=_parse_cli_now(args.now),
             )
             print(json.dumps(rep, sort_keys=True))
             return EXIT_OK
