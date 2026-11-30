@@ -2278,7 +2278,8 @@ def test_issue139_r2_supervision_edge_cases(
                 label="issue139-r2-m3-setup-fail",
             )
     assert len(m3_spawned) == 1 and m3_spawned[0].returncode is not None
-    sr_m3, sw_m3 = opened_pipes[-1]
+    # R3 L1: capture the supervisor's FIRST os.pipe() pair (created before Popen's internal pipes!).
+    sr_m3, sw_m3 = opened_pipes[0]
     for fd_m3 in (sr_m3, sw_m3):
         with pytest.raises(OSError) as fstat_err:
             os.fstat(fd_m3)
@@ -2309,6 +2310,306 @@ def test_issue139_r2_supervision_edge_cases(
                 timeout=5.0,
                 label="issue139-r2-m4-launch-fail",
             )
-    sr_m4, sw_m4 = m4_pipes[-1]
+    sr_m4, sw_m4 = m4_pipes[0]
     assert closed_fds.count(sr_m4) == 1, f"sentinel_r close count != 1: {closed_fds!r}"
     assert closed_fds.count(sw_m4) == 1, f"sentinel_w close count != 1: {closed_fds!r}"
+
+
+def test_issue139_r3_ownership_darwin_ps_kqueue_preexit_and_abort_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deterministic regressions for PR #145 R3 findings H1, M1, M2, M3, M4."""
+    import errno as errno_mod
+    import selectors as selectors_mod
+    import signal as signal_mod
+    import socket as socket_mod
+    import tendcf.lock_fetch as lf_mod
+    from tendcf.lockfile import LockedInput
+
+    real_popen = subprocess.Popen
+    real_killpg = os.killpg
+    real_waitpid = os.waitpid
+
+    # --- R3 H1a: custom Python SIGCHLD handler (not SIG_DFL) fails closed before spawning ---
+    spawned_h1a = False
+    with monkeypatch.context() as mp:
+        mp.setattr(signal_mod, "getsignal", lambda _sig: (lambda _s, _f: None))
+        mp.setattr(subprocess, "Popen", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not spawn")))
+        with pytest.raises(LockFetchError, match="SIG_DFL"):
+            _run_bounded_process(
+                [sys.executable, "-c", "pass"],
+                env={"PATH": os.environ.get("PATH", os.defpath)},
+                timeout=5.0,
+                label="issue139-r3-h1-custom-sigchld",
+            )
+    assert not spawned_h1a
+
+    # --- R3 H1b: competing reap between exit observation and signaling sends ZERO killpg ---
+    h1b_kills: list[int] = []
+    h1b_procs: list[subprocess.Popen[bytes]] = []
+    waitid_calls = [0]
+    real_waitid = getattr(os, "waitid", None)
+
+    def _track_popen_h1b(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        p = real_popen(*args, **kwargs)
+        h1b_procs.append(p)
+        return p
+
+    def _competing_waitid(idtype: int, pid: int, options: int) -> Any:
+        waitid_calls[0] += 1
+        if waitid_calls[0] == 1:
+            # First call observes exit (simulating leader exit); immediately afterwards a competing
+            # reaper collects the child before the pre-signal ownership re-check!
+            return object()
+        raise ChildProcessError(errno_mod.ECHILD, "No child processes")
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(subprocess, "Popen", _track_popen_h1b)
+            mp.setattr(lf_mod, "_select_supervision_backend", lambda _label: "waitid")
+            mp.setattr(os, "waitid", _competing_waitid, raising=False)
+            mp.setattr(os, "killpg", lambda pgid, _sig: h1b_kills.append(pgid))
+            with pytest.raises(LockFetchError, match="lost child process ownership before signaling") as h1b_err:
+                _run_bounded_process(
+                    [sys.executable, "-c", "pass"],
+                    env={"PATH": os.environ.get("PATH", os.defpath)},
+                    timeout=5.0,
+                    label="issue139-r3-h1-competing-reap",
+                )
+            assert h1b_err.value.teardown_unconfirmed is True
+            assert h1b_kills == [], f"must send ZERO killpg after competing reap, saw {h1b_kills!r}"
+    finally:
+        for p in h1b_procs:
+            try:
+                real_killpg(p.pid, signal_mod.SIGKILL)
+            except OSError:
+                pass
+            try:
+                real_waitpid(p.pid, 0)
+            except OSError:
+                pass
+        _ = real_waitid
+
+    # --- R3 M1: strict Darwin /bin/ps predicate rejects empty stdout, rc!=0, stderr, or live helper ---
+    with monkeypatch.context() as mp:
+        mp.setattr(lf_mod.sys, "platform", "darwin")
+
+        def _fake_ps(rc: int, out: str, err: str) -> Any:
+            return lambda *_a, **_kw: subprocess.CompletedProcess(["/bin/ps"], rc, out, err)
+
+        mp.setattr(subprocess, "run", _fake_ps(0, "12345 Z\n", ""))
+        assert lf_mod._darwin_pgid_has_only_zombie_leader(12345) is True
+
+        mp.setattr(subprocess, "run", _fake_ps(1, "", "ps: cannot read proc table\n"))
+        assert lf_mod._darwin_pgid_has_only_zombie_leader(12345) is False
+
+        mp.setattr(subprocess, "run", _fake_ps(0, "", ""))
+        assert lf_mod._darwin_pgid_has_only_zombie_leader(12345) is False
+
+        mp.setattr(subprocess, "run", _fake_ps(0, "12345 Z\n", "ps: warning\n"))
+        assert lf_mod._darwin_pgid_has_only_zombie_leader(12345) is False
+
+        mp.setattr(subprocess, "run", _fake_ps(0, "12345 Z\n12346 S\n", ""))
+        assert lf_mod._darwin_pgid_has_only_zombie_leader(12345) is False
+
+    # --- R3 M2: kqueue pre_exited with close_fds=True live helper fails closed with 0 killpg ---
+    sock_dir = Path("/tmp") / f"tcf139-r3m2-{os.getpid()}-{time.time_ns()}"
+    sock_dir.mkdir(mode=0o700)
+    sock_path = sock_dir / "live.sock"
+    helper_pid_file = tmp_path / "r3m2-helper.pid"
+    srv = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+    m2_kills: list[int] = []
+    try:
+        srv.bind(str(sock_path))
+        srv.listen(1)
+        srv.settimeout(5.0)
+        helper_code = (
+            "import os, pathlib, socket, time; "
+            f"pathlib.Path({str(helper_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+            f"s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
+            f"s.connect({str(sock_path)!r}); s.sendall(b'READY'); time.sleep(60)"
+        )
+        leader_code = (
+            "import subprocess, sys, time; "
+            f"subprocess.Popen([sys.executable, '-c', {helper_code!r}], "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True); "
+            "time.sleep(0.15); sys.exit(0)"
+        )
+
+        class _PreExitedWatcher:
+            def __init__(self, pid: int, backend: str) -> None:
+                self.pid = pid
+                self.backend = backend
+                self.pre_exited = True
+                # Let the leader actually exit so it becomes a zombie with live close_fds=True helper.
+                time.sleep(0.25)
+
+            def probe(self) -> bool:
+                return True
+
+            def close(self) -> None:
+                pass
+
+        with monkeypatch.context() as mp:
+            mp.setattr(lf_mod, "_select_supervision_backend", lambda _label: "kqueue")
+            mp.setattr(lf_mod, "_LeaderExitWatcher", _PreExitedWatcher)
+            mp.setattr(os, "killpg", lambda pgid, _sig: m2_kills.append(pgid))
+            with pytest.raises(LockFetchError, match="teardown unconfirmed") as m2_err:
+                _run_bounded_process(
+                    [sys.executable, "-c", leader_code],
+                    env={"PATH": os.environ.get("PATH", os.defpath)},
+                    timeout=5.0,
+                    label="issue139-r3-m2-preexited-helper",
+                )
+            assert m2_err.value.teardown_unconfirmed is True
+            assert m2_kills == [], f"pre_exited path must not signal uncertain PGID, saw {m2_kills!r}"
+        conn, _ = srv.accept()
+        try:
+            assert conn.recv(16) == b"READY"
+        finally:
+            conn.close()
+    finally:
+        srv.close()
+        if helper_pid_file.exists():
+            try:
+                os.kill(int(helper_pid_file.read_text(encoding="utf-8").strip()), signal_mod.SIGKILL)
+            except OSError:
+                pass
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+    # --- R3 M3: REAL _abort_process_group raising EBADF during KeyboardInterrupt preserves KeyboardInterrupt + retains td_path ---
+    m3_retained: list[Path] = []
+    m3_cleanup_called = False
+    m3_spawned: list[subprocess.Popen[bytes]] = []
+    orig_mkdtemp = lf_mod.tempfile.mkdtemp
+    orig_sel_cls = selectors_mod.DefaultSelector
+
+    class _KbIntThenEbadfSelector(orig_sel_cls):  # type: ignore[misc, valid-type]
+        def __init__(self) -> None:
+            super().__init__()
+            self._calls = 0
+
+        def select(self, timeout: float | None = None) -> list[Any]:
+            self._calls += 1
+            if self._calls == 1:
+                raise KeyboardInterrupt("operator interrupt during supervision")
+            raise OSError(errno_mod.EBADF, "Bad file descriptor")
+
+    def _track_mkdtemp_r3m3(*args: Any, **kwargs: Any) -> str:
+        d = orig_mkdtemp(*args, **kwargs)
+        m3_retained.append(Path(d))
+        return d
+
+    def _forbid_cleanup_r3m3(_p: Path) -> None:
+        nonlocal m3_cleanup_called
+        m3_cleanup_called = True
+
+    def _track_popen_r3m3(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        p = real_popen(*args, **kwargs)
+        m3_spawned.append(p)
+        return p
+
+    def _r3m3_fetch(bare_repo: Path, *_a: Any, **_kw: Any) -> None:
+        _run_bounded_process(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            env={"PATH": os.environ.get("PATH", os.defpath)},
+            timeout=5.0,
+            label="issue139-r3-m3-real-abort-ebadf",
+        )
+
+    dummy_locked = LockedInput(
+        name="tendcf",
+        type="git",
+        namespace=None,
+        url="https://github.com/frdminc/tendcf",
+        ref="master",
+        rev="a" * 40,
+        tree="b" * 40,
+    )
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(lf_mod.tempfile, "mkdtemp", _track_mkdtemp_r3m3)
+            mp.setattr(lf_mod, "_cleanup_ephemeral_dir", _forbid_cleanup_r3m3)
+            mp.setattr(lf_mod, "_init_ephemeral_bare_repo", lambda *_a, **_kw: None)
+            mp.setattr(lf_mod, "_run_https_fetch", _r3m3_fetch)
+            mp.setattr(subprocess, "Popen", _track_popen_r3m3)
+            mp.setattr(selectors_mod, "DefaultSelector", _KbIntThenEbadfSelector)
+            with pytest.raises(KeyboardInterrupt) as r3m3_kb:
+                fetch_locked_input_from_remote(dummy_locked, _make_private_dir(tmp_path / "r3m3-cache"))
+            assert not m3_cleanup_called
+            assert len(m3_retained) == 1 and m3_retained[0].exists()
+            notes = getattr(r3m3_kb.value, "__notes__", [])
+            assert any(str(m3_retained[0]) in n and "retained" in n for n in notes), notes
+    finally:
+        for p in m3_spawned:
+            try:
+                real_killpg(p.pid, signal_mod.SIGKILL)
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=5.0)
+            except Exception:
+                pass
+        for d in m3_retained:
+            if d.exists():
+                shutil.rmtree(d)
+
+    # --- R3 M4: partial registration (fails before sentinel_r) STILL checks sentinel_r independently ---
+    class _FailSecondRegisterSelector(orig_sel_cls):  # type: ignore[misc, valid-type]
+        def __init__(self) -> None:
+            super().__init__()
+            self._reg_count = 0
+
+        def register(self, fileobj: Any, events: int, data: Any = None) -> Any:
+            self._reg_count += 1
+            if self._reg_count == 2:
+                raise OSError(errno_mod.EMFILE, "simulated partial register failure")
+            return super().register(fileobj, events, data)
+
+    m4_state: dict[str, Any] = {"unconfirmed": False, "reason": None}
+    m4_spawned: list[subprocess.Popen[bytes]] = []
+
+    def _track_popen_r3m4(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        p = real_popen(*args, **kwargs)
+        m4_spawned.append(p)
+        return p
+
+    # Hold sentinel_w open by mocking killpg to fail with EPERM during partial-registration abort,
+    # proving abort checks sentinel_r even though sentinel_r was never registered on sel.
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(subprocess, "Popen", _track_popen_r3m4)
+            mp.setattr(selectors_mod, "DefaultSelector", _FailSecondRegisterSelector)
+            mp.setattr(os, "killpg", lambda _pgid, _sig: (_ for _ in ()).throw(PermissionError(errno_mod.EPERM, "Operation not permitted")))
+            with pytest.raises(OSError, match="simulated partial register failure"):
+                _run_bounded_process(
+                    [sys.executable, "-c", "import time; time.sleep(60)"],
+                    env={"PATH": os.environ.get("PATH", os.defpath)},
+                    timeout=5.0,
+                    label="issue139-r3-m4-partial-reg",
+                    teardown_state=m4_state,
+                )
+            assert m4_state["unconfirmed"] is True
+    finally:
+        for p in m4_spawned:
+            try:
+                real_killpg(p.pid, signal_mod.SIGKILL)
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=5.0)
+            except Exception:
+                pass
+
+    # Also verify _abort_process_group treats sentinel read OSError as unconfirmed (distinct from EOF).
+    r_err, w_err = os.pipe()
+    os.close(w_err)
+    os.close(r_err)
+    fake_proc = type("_FakeProc", (), {"pid": os.getpid(), "returncode": 0})()
+    with monkeypatch.context() as mp:
+        mp.setattr(lf_mod.select, "select", lambda r, w, x, t: (r, [], []))
+        unconf_err, reason_err = lf_mod._abort_process_group(
+            fake_proc, None, sentinel_r=r_err, sentinel_eof=False, label="r3-m4-read-err", teardown_timeout=0.5
+        )
+    assert unconf_err is True
+    assert reason_err is not None and "read error" in reason_err

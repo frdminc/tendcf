@@ -308,7 +308,9 @@ def _darwin_pgid_has_only_zombie_leader(pid: int) -> bool:
     Darwin returns EPERM when signaling a process group whose only remaining member
     is an unreaped zombie leader. Unlike pipe EOF, inspecting the process group via
     `/bin/ps` detects live helpers even if they closed all inherited descriptors
-    (`close_fds=True`). Any uncertainty or non-zombie member fails closed (False).
+    (`close_fds=True`). Requires rc == 0, empty stderr, and at least one row
+    authoritatively identifying `pid` as a zombie (`Z`); any error, diagnostic,
+    empty output, or non-zombie member fails closed (False).
     """
     if sys.platform != "darwin":
         return False
@@ -322,10 +324,10 @@ def _darwin_pgid_has_only_zombie_leader(pid: int) -> bool:
         )
     except (OSError, subprocess.SubprocessError):
         return False
+    if res.returncode != 0 or res.stderr:
+        return False
     lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-    if res.returncode == 1 and not lines:
-        return True
-    if res.returncode != 0:
+    if not lines:
         return False
     for line in lines:
         parts = line.split(None, 1)
@@ -388,14 +390,17 @@ def _abort_process_group(
     sel: selectors.BaseSelector | None,
     *,
     sentinel_r: int,
+    sentinel_eof: bool = False,
     label: str,
     teardown_timeout: float = 5.0,
 ) -> tuple[bool, str | None]:
     """Terminate an owned process group and wait for leader reap + sentinel EOF.
 
-    Works even if `sel` was never created (partial setup failure).
+    Works even if `sel` was never created or only partially registered (partial setup
+    failure). Always checks `sentinel_r` EOF independently of selector registration
+    and distinguishes read `OSError` from genuine EOF (`b""`).
     Returns `(unconfirmed, reason)` where `unconfirmed` is True whenever teardown
-    could not be verified (e.g. killpg failure, ECHILD, or helper still holding pipes).
+    could not be verified (e.g. killpg failure, ECHILD, read error, or helper still holding pipes).
     """
     unconfirmed = False
     reason: str | None = None
@@ -428,7 +433,7 @@ def _abort_process_group(
             time.sleep(min(sleep_s, remaining))
             sleep_s = min(sleep_s * 2.0, 0.02)
 
-    # Confirm all inherited pipes (or sentinel_r directly if sel was not initialized) hit EOF.
+    # Drain any descriptors that were registered on `sel` without treating OSError as clean EOF.
     if sel is not None:
         while sel.get_map():
             remaining = deadline - time.monotonic()
@@ -442,29 +447,37 @@ def _abort_process_group(
                     chunk = os.read(key.fd, 65536)
                 except BlockingIOError:
                     continue
-                except OSError:
+                except OSError as exc:
                     sel.unregister(key.fileobj)
+                    unconfirmed = True
+                    reason = reason or f"descriptor read error during teardown ({exc})"
                     continue
                 if not chunk:
+                    if key.data == "sentinel":
+                        sentinel_eof = True
                     sel.unregister(key.fileobj)
-    else:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                unconfirmed = True
-                reason = reason or "helper process(es) kept sentinel pipe open after SIGKILL"
-                break
-            ready, _, _ = select.select([sentinel_r], [], [], min(remaining, 0.05))
-            if not ready:
-                continue
-            try:
-                chunk = os.read(sentinel_r, 65536)
-            except BlockingIOError:
-                continue
-            except OSError:
-                break
-            if not chunk:
-                break
+
+    # Unconditionally confirm sentinel_r EOF independently of selector registration progress (R3 M4).
+    while not sentinel_eof:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            unconfirmed = True
+            reason = reason or "helper process(es) kept sentinel pipe open after SIGKILL"
+            break
+        ready, _, _ = select.select([sentinel_r], [], [], min(remaining, 0.05))
+        if not ready:
+            continue
+        try:
+            chunk = os.read(sentinel_r, 65536)
+        except BlockingIOError:
+            continue
+        except OSError as exc:
+            unconfirmed = True
+            reason = reason or f"sentinel read error during teardown ({exc})"
+            break
+        if not chunk:
+            sentinel_eof = True
+            break
 
     return unconfirmed, reason
 
@@ -482,10 +495,13 @@ def _run_bounded_process(
     teardown_state: dict[str, Any] | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Run subprocess in its own process group with bounded diagnostics, timeout, and pack storage."""
-    if hasattr(signal, "SIGCHLD") and signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
-        raise LockFetchError(
-            f"{label}: SIGCHLD is set to SIG_IGN; cannot guarantee child process ownership"
-        )
+    if hasattr(signal, "SIGCHLD"):
+        sigchld_handler = signal.getsignal(signal.SIGCHLD)
+        if sigchld_handler != signal.SIG_DFL:
+            raise LockFetchError(
+                f"{label}: SIGCHLD handler is not SIG_DFL ({sigchld_handler!r}); "
+                "cannot guarantee exclusive child process ownership"
+            )
     backend = _select_supervision_backend(label)
 
     deadline = time.monotonic() + timeout
@@ -516,16 +532,52 @@ def _run_bounded_process(
     watcher: _LeaderExitWatcher | None = None
     ownership_lost = False
     teardown_handled = False
+    sentinel_eof = False
+
+    def _active_teardown_state() -> dict[str, Any] | None:
+        return teardown_state if teardown_state is not None else _ACTIVE_TEARDOWN_STATE.get()
 
     def _mark_unconfirmed(reason: str) -> None:
-        active = teardown_state if teardown_state is not None else _ACTIVE_TEARDOWN_STATE.get()
+        active = _active_teardown_state()
         if active is not None:
             active["unconfirmed"] = True
             active["reason"] = active.get("reason") or reason
 
+    def _run_conservative_abort(default_reason: str) -> tuple[bool, str | None]:
+        """Mark retention conservatively BEFORE abort; clear only on confirmed completion (R3 M3)."""
+        active = _active_teardown_state()
+        previously_unconfirmed = bool(active.get("unconfirmed")) if active is not None else False
+        previous_reason = active.get("reason") if active is not None else None
+        if active is not None:
+            active["unconfirmed"] = True
+            active["reason"] = previous_reason or default_reason
+        try:
+            unconfirmed, reason = _abort_process_group(
+                proc,
+                sel,
+                sentinel_r=sentinel_r,
+                sentinel_eof=sentinel_eof,
+                label=label,
+            )
+        except Exception as abort_exc:
+            abort_reason = f"abort failed ({type(abort_exc).__name__}: {abort_exc})"
+            if active is not None:
+                active["unconfirmed"] = True
+                active["reason"] = previous_reason or abort_reason
+            return True, abort_reason
+        if unconfirmed:
+            if active is not None:
+                active["unconfirmed"] = True
+                active["reason"] = previous_reason or reason or default_reason
+            return True, reason or default_reason
+        if active is not None and not previously_unconfirmed:
+            active["unconfirmed"] = False
+            active["reason"] = None
+        return False, None
+
     def _drain_ready(events: list[tuple[selectors.SelectorKey, int]]) -> None:
         """Bounded single-read drain per ready FD so continuous writers cannot starve supervision."""
-        nonlocal out_bytes, err_bytes
+        nonlocal out_bytes, err_bytes, sentinel_eof
         assert sel is not None
         for key, _ in events:
             tag = key.data
@@ -534,6 +586,8 @@ def _run_bounded_process(
             except BlockingIOError:
                 continue
             if not chunk:
+                if tag == "sentinel":
+                    sentinel_eof = True
                 sel.unregister(key.fileobj)
                 continue
             if tag == "out":
@@ -563,11 +617,7 @@ def _run_bounded_process(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 teardown_handled = True
-                unconfirmed, reason = _abort_process_group(
-                    proc, sel, sentinel_r=sentinel_r, label=label
-                )
-                if unconfirmed:
-                    _mark_unconfirmed(reason or "unconfirmed teardown after timeout")
+                unconfirmed, _reason = _run_conservative_abort("unconfirmed teardown after timeout")
                 raise LockFetchError(
                     f"{label}: timed out after {timeout}s",
                     teardown_unconfirmed=unconfirmed,
@@ -576,11 +626,9 @@ def _run_bounded_process(
                 used = _dir_storage_bytes(watch_dir)
                 if used > max_watch_bytes:
                     teardown_handled = True
-                    unconfirmed, reason = _abort_process_group(
-                        proc, sel, sentinel_r=sentinel_r, label=label
+                    unconfirmed, _reason = _run_conservative_abort(
+                        "unconfirmed teardown after storage cap breach"
                     )
-                    if unconfirmed:
-                        _mark_unconfirmed(reason or "unconfirmed teardown after storage cap breach")
                     raise LockFetchError(
                         f"{label}: fetched pack/object storage ({used} bytes) exceeded "
                         f"limit ({max_watch_bytes} bytes)",
@@ -603,10 +651,27 @@ def _run_bounded_process(
                     teardown_unconfirmed=True,
                 ) from exc
 
-        # On kqueue pre_exited (leader already exited before EV_ADD), ownership of the PGID
-        # cannot be verified before signaling; never signal on that path.
+        # On kqueue pre_exited (leader exited before EV_ADD), PGID ownership cannot be
+        # verified for signaling; never signal. Only accept clean teardown if Darwin's
+        # OS process table authoritatively confirms ONLY our zombie leader remains (R3 M2).
         if watcher.pre_exited:
             teardown_handled = True
+            zombie_only = _darwin_pgid_has_only_zombie_leader(proc.pid)
+            if not zombie_only:
+                _mark_unconfirmed(
+                    f"pre-exited kqueue child pid {proc.pid} could not confirm process-group teardown"
+                )
+                try:
+                    waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
+                    if waited_pid == proc.pid:
+                        proc.returncode = os.waitstatus_to_exitcode(status)
+                except ChildProcessError:
+                    ownership_lost = True
+                raise LockFetchError(
+                    f"{label}: leader exited before kqueue attachment and process-group teardown "
+                    "could not be positively confirmed; teardown unconfirmed",
+                    teardown_unconfirmed=True,
+                )
             rc = _reap_owned_child(proc, label=label, nonblocking=True)
             teardown_deadline = time.monotonic() + min(max(deadline - time.monotonic(), 0.25), 2.0)
             while sel.get_map():
@@ -625,6 +690,34 @@ def _run_bounded_process(
             # One bounded read pass before signaling so normal fast output is collected without starving killpg.
             if sel.get_map():
                 _drain_ready(sel.select(timeout=0))
+
+            # Re-verify unreaped child ownership immediately before signaling on waitid (R3 H1).
+            if backend == "waitid":
+                try:
+                    pre_sig_si = os.waitid(
+                        os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG
+                    )
+                except ChildProcessError as exc:
+                    ownership_lost = True
+                    teardown_handled = True
+                    _mark_unconfirmed(
+                        f"lost child process ownership before signaling (ECHILD for pid {proc.pid})"
+                    )
+                    raise LockFetchError(
+                        f"{label}: lost child process ownership before signaling "
+                        f"(ECHILD for pid {proc.pid}); refusing to signal",
+                        teardown_unconfirmed=True,
+                    ) from exc
+                if pre_sig_si is None:
+                    teardown_handled = True
+                    _mark_unconfirmed(
+                        f"child pid {proc.pid} no longer reported exited before signaling"
+                    )
+                    raise LockFetchError(
+                        f"{label}: child pid {proc.pid} exit state vanished before signaling; "
+                        "teardown unconfirmed",
+                        teardown_unconfirmed=True,
+                    )
 
             try:
                 _signal_process_group(proc.pid, label=label)
@@ -680,11 +773,7 @@ def _run_bounded_process(
         return rc, b"".join(out_chunks), b"".join(err_chunks)
     except BaseException:
         if not ownership_lost and not teardown_handled and proc.returncode is None:
-            unconfirmed, reason = _abort_process_group(
-                proc, sel, sentinel_r=sentinel_r, label=label
-            )
-            if unconfirmed:
-                _mark_unconfirmed(reason or "unconfirmed teardown during abort")
+            _run_conservative_abort("unconfirmed teardown during abort")
         raise
     finally:
         if watcher is not None:
