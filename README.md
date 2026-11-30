@@ -9,10 +9,12 @@ still decide what should happen. A person whose computer is managed
 should be able to read a proposed change in ordinary language and refuse
 it — using **their** AI, not ours.
 
-**Start here:** [`docs/paper/tendcf-architecture-guide.md`](docs/paper/tendcf-architecture-guide.md)
-
-That guide is the vetted current-state description. Where any other
+Start with [the short introduction](docs/paper/tendcf-introduction.md) for a worked example. The [architecture guide](docs/paper/tendcf-architecture-guide.md) is the vetted current-state description. Where any other
 living document disagrees on the current design, **the guide wins**.
+
+Under `~/tendcf-ops/`, each site's inventory and lockfile live in
+`tendcf-private-<site>/`. Its optional `tendcf-public-<site>/` companion holds
+shared recipes and exports. See the [compiler workspace examples](compiler/README.md#multi-site-workspace-tendcf-workspace-and---site-name).
 
 | Path | What |
 | --- | --- |

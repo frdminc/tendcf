@@ -86,19 +86,13 @@ cannot start its own privileged helper”).
 ## 1. The architecture in one screen
 
 ```
-  tendcf                 engine: schemas/types, generic adapters,
-  (public)               default advisor prompt, and the compiler
-                         with its plugins (one repository, D46)
-
-  site-shared            reusable recipes (a Caddy role, an apt pattern).
-  (optional, public)     Not live inventory.
-
-  foreign site-shared    other people's recipes, listed as inputs.
-  (read-only)
-
-  site-private           THIS site's facts: inventory, allocations,
-  (never an input)       secret names, trust policy, extra advisor prompt.
-                         Holds the lockfile that pins everything else.
+  ~/tendcf-ops/                 local workspace (example site: lab)
+    tendcf/                     optional engine checkout for development
+    tendcf-private-lab/         primary site: inventory, allocations,
+                                secret names, trust policy and site.lock
+                                Private to lab; never another site’s input.
+    tendcf-public-lab/          optional recipes and explicit public exports
+    tendcf-public-alice/        optional local copy of another site's recipes
 
   tool forks (optional)  sudo-secretspec, Shizuku, … only if
                          patching them.
@@ -107,7 +101,7 @@ cannot start its own privileged helper”).
           ▼
   tendcf compile         compiler, in tendcf: frontend (YAML, or Nix
   (tool)                 via the nix2cf plugin) → merge → conflict
-                         check → infer ordering → per-host goal file.
+                         check → infer ordering (deferred) → per-host goal file.
                          Schemas stay in `schema/`; holds no facts.
 
           ▼
@@ -321,8 +315,9 @@ Facts and intent in data; behavior in generic code; adapters translate.
 **Fields that are schema, so they land at Step 0:**
 
 - **`provides` / `requires`** per type. A service named `caddy`
-  **auto-provides** `service:caddy` unless it opts out (D40). Explicit
-  `depends_on` remains available and wins. Origin-bearing edges
+  **auto-provides** `service:caddy` unless it opts out (D40). Under D16, an authored
+  `depends_on` would take precedence over an inferred edge. The goal file
+  carries no ordering edges today. Origin-bearing edges
   (authored with location, or inferred with the rule) are **preview-channel
   only** — compiler output the person and the advisor see, never the goal
   file (corrected from this section's earlier text, which said edges in
@@ -422,8 +417,8 @@ receive, without touching X” ([Bcfg2 `buildfile`](https://docs.bcfg2.org/)
 shape). Then conflict check, extra-entry reporting, then inference.
 Inference waits until real types exist on **two** platforms.
 
-Conflict errors name the resource, every writer and location, the
-values, and what a resolution looks like.
+A conflict diagnostic must name the resource, each writer and its source
+location, the conflicting claim keys, and a concrete remedy.
 
 Compile-to-native-format is an established pattern
 ([NixOS](https://nixos.org/) → systemd, [nix-darwin](https://github.com/nix-darwin/nix-darwin)
@@ -506,9 +501,10 @@ same mechanism, not a second system.
 
 ## 7. Ordering, interlocks, peer actions (D16, D37)
 
-Retry-until-stable (CFEngine) is the substrate. Explicit `depends_on`
-wins where present. Inference from `provides`/`requires` is the primary
-authoring mechanism.
+CFEngine retries unfinished work. Under the deferred D16 proposal, the
+compiler would infer ordering from `provides` and `requires`. An explicit
+`depends_on` would take precedence. The compiler currently emits no ordering
+edges in the goal file (§13).
 
 Do **not** compile everything into a Puppet-style catalog. Roles examined
 so far are largely independent. A site whose roles interleave into a
@@ -1556,6 +1552,13 @@ Nix-authored site, each refuses a release that fails the handshake and a
 diff its owner refused, and both devices' logs are in the Mac's archive,
 with stage 8 landed. Spike lane, tiered review and the docs freeze:
 `AGENTS.md` standing rule 3 (operator ruling, 2026-11-14, B10).
+
+**Paper review after state 1.** Collect authoring, release and owner-consent
+evidence during stages 3–8. Once the Mac/Android results are recorded,
+update the guide and academic paper against a dated revision, verify the
+rendered drafts, then send the revised academic PDF to CSPaper. The
+[manuscript follow-up](https://github.com/frdminc/tendcf/issues/137)
+tracks the experiments and review. Stage 9 can proceed independently.
 
 **The earlier numbered steps** below are the names of pieces of work, kept
 for their status notes and for the references to them elsewhere (this map,

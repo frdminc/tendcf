@@ -66,8 +66,8 @@ What the compile does, in order:
    unit-writer registry.
 2. **Conflict check** — over the merged per-host picture: two services with
    one launchd label, two providers of one token, an id outside every declared
-   writer prefix, a bundle in the wrong domain. A refusal names the resource,
-   every writer with its `file:line`, the values, and a resolution. Never
+   writer prefix, a bundle in the wrong domain. A conflict diagnostic should name the resource,
+   each writer and its `file:line`, the conflicting claim keys, and a concrete remedy. Never
    last-wins, and duplicate keys are refused at parse time.
 3. **Render** — JCS bytes, validated against `goal-file.schema.json`, NFC
    checked, and (in the tests) projected through tendcf's reference projector
@@ -123,8 +123,9 @@ uv run tendcf compile \
   `workspace`): on `tendcf workspace`, validates namespace/directory syntax,
   marks `WorkspaceResolution` tainted, and fails `--check-releasable` without
   reading `site.lock` or composing recipes; on `tendcf compile`, additionally
-  requires a validated canonical `site.lock` (`schema/site-lock.schema.json`,
-  `--site-lock` or `<site-private>/site.lock`), loads bounded non-symlink
+  requires a canonical lockfile validated against `schema/site-lock.schema.json`
+  (default: `site.lock` in the selected site root, for example
+  `~/tendcf-ops/tendcf-private-lab/site.lock`; override with `--site-lock`), loads bounded non-symlink
   foreign `services.yml` recipes into `compile_host` under `<ns>.<service>` /
   `<ns>--<bundle>` isolation (never loading foreign `roles.yml` or
   `launchd-writers.yml` and keeping private `domains` authoritative), warns

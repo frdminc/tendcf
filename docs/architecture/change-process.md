@@ -125,7 +125,7 @@ version is chosen. Everything else is content.
       "rev": "9c1f0e4d2b7a6c8e0f3a5b7d9e1c3a5b7d9e1c3a",
       "tree": "5e7a9c1b3d5f7a9c1b3d5f7a9c1b3d5f7a9c1b3d",
       "type": "git",
-      "url": "https://github.com/alice/site-shared"
+      "url": "https://github.com/alice/tendcf-public-alice"
     },
     "tendcf": {
       "ref": "master",
