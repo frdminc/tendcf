@@ -13,10 +13,18 @@ Implements Step 6c (`docs/architecture/change-process.md` §2 rules 2, 3, 6; §6
     `protocol.https.allow=always`, `http.followRedirects=false`,
     `transfer.fsckObjects=true`, `fetch.fsckObjects=true`,
     `core.hooksPath=/dev/null`, `core.symlinks=false`, `submodule.recurse=false`,
+    `maintenance.auto=false`, `maintenance.autoDetach=false`, `gc.auto=0`,
+    `gc.autoDetach=false`, `fetch.writeCommitGraph=false`,
     `GIT_TERMINAL_PROMPT=0`, `--no-tags`, `--no-replace-objects`, ambient `GIT_*`
-    stripped) into a private `0700` temporary bare repository inside a dedicated
-    process group (`start_new_session=True`), killing the entire process tree on
-    timeout or pack-storage budget breach (`MAX_FETCH_REPO_BYTES`).
+    stripped) into a private `0700` temporary bare repository supervised by a
+    dedicated single-threaded `python3 -I -S _fetch_supervisor.py` helper
+    (`SIGCHLD = SIG_DFL`, exclusive process-group ownership, zero host-process
+    `killpg` calls, issue #139: observed on Ubuntu 24.04 ARM run 46336960638 and
+    reproduced via Git 2.56.1 Trace2 on macOS ARM64 where default `git fetch`
+    spawned detached `git maintenance run --auto --detach`). Temporary-directory
+    cleanup retains storage if teardown is not explicitly confirmed and
+    preserves any primary fetch/verification exception while also reporting
+    cleanup failures.
   - **Gate 1 Rule 3 provenance + descent proof:** verifies offline inside the
     ephemeral bare repo that `locked.rev` exists, is an ancestor of the fetched
     `ref` tip (`git merge-base --is-ancestor`), has `rev^{tree} == locked.tree`,
@@ -29,16 +37,21 @@ Implements Step 6c (`docs/architecture/change-process.md` §2 rules 2, 3, 6; §6
 
 from __future__ import annotations
 
+import contextvars
 import hmac
+import json
 import math
 import os
+import select
 import selectors
-import signal
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .input_cache import (
     MAX_GIT_STDERR_BYTES,
@@ -77,8 +90,17 @@ _SAFE_FETCH_ENV_PASSTHROUGH = (
 )
 
 
+_ACTIVE_TEARDOWN_STATE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "_ACTIVE_TEARDOWN_STATE", default=None
+)
+
+
 class LockFetchError(LockfileError):
     """Online `site.lock` fetch or Gate 1 provenance verification failed closed."""
+
+    def __init__(self, message: str, *, teardown_unconfirmed: bool = False) -> None:
+        super().__init__(message)
+        self.teardown_unconfirmed = teardown_unconfirmed
 
 
 @dataclass(frozen=True)
@@ -122,9 +144,29 @@ def _online_https_git_env(bare_repo: Path) -> dict[str, str]:
     return env
 
 
+_NO_AUTO_MAINTENANCE_GIT_CONFIG = (
+    "maintenance.auto=false",
+    "maintenance.autoDetach=false",
+    "gc.auto=0",
+    "gc.autoDetach=false",
+    "fetch.writeCommitGraph=false",
+)
+
+_EPHEMERAL_REPO_CONFIG_FOOTER = (
+    "\n[maintenance]\n"
+    "\tauto = false\n"
+    "\tautoDetach = false\n"
+    "[gc]\n"
+    "\tauto = 0\n"
+    "\tautoDetach = false\n"
+    "[fetch]\n"
+    "\twriteCommitGraph = false\n"
+)
+
+
 def _online_https_git_cmd(bare_repo: Path, url: str, refspec: str) -> list[str]:
-    """Hardened HTTPS-only `git fetch` argv with no redirects, fsck, no hooks, no symlinks, no tags."""
-    return [
+    """Hardened HTTPS-only `git fetch` argv with no redirects, fsck, hooks, symlinks, tags, or auto-maintenance."""
+    cmd = [
         "git",
         "-C",
         str(bare_repo),
@@ -147,13 +189,20 @@ def _online_https_git_cmd(bare_repo: Path, url: str, refspec: str) -> list[str]:
         "core.symlinks=false",
         "-c",
         "submodule.recurse=false",
-        "fetch",
-        "--no-tags",
-        "--no-recurse-submodules",
-        "--",
-        url,
-        refspec,
     ]
+    for cfg in _NO_AUTO_MAINTENANCE_GIT_CONFIG:
+        cmd.extend(["-c", cfg])
+    cmd.extend(
+        [
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--",
+            url,
+            refspec,
+        ]
+    )
+    return cmd
 
 
 def _dir_storage_bytes(root: Path) -> int:
@@ -178,19 +227,8 @@ def _dir_storage_bytes(root: Path) -> int:
     return total
 
 
-def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
-    """Terminate the entire process group started with `start_new_session=True`."""
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except OSError:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-    try:
-        proc.wait(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        pass
+_SUPERVISOR_SCRIPT = Path(__file__).with_name("_fetch_supervisor.py")
+_MAX_SUPERVISOR_STATUS_BYTES = 64 * 1024
 
 
 def _run_bounded_process(
@@ -203,98 +241,342 @@ def _run_bounded_process(
     max_stderr_bytes: int = MAX_GIT_STDERR_BYTES,
     watch_dir: Path | None = None,
     max_watch_bytes: int | None = None,
+    teardown_state: dict[str, Any] | None = None,
 ) -> tuple[int, bytes, bytes]:
-    """Run subprocess in its own process group with bounded diagnostics, timeout, and pack storage."""
-    deadline = time.monotonic() + timeout
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            start_new_session=True,
-        )
-    except OSError as exc:
-        raise LockFetchError(f"{label}: failed to launch git: {exc}") from exc
+    """Run subprocess under a dedicated single-owner supervisor (`_fetch_supervisor.py`).
 
-    assert proc.stdout is not None and proc.stderr is not None
-    os.set_blocking(proc.stdout.fileno(), False)
-    os.set_blocking(proc.stderr.fileno(), False)
+    Because the Git child is parented exclusively by the fresh single-threaded
+    `SIGCHLD = SIG_DFL` supervisor process, no thread or signal handler in the
+    caller process can race `waitpid()` against process-group signaling. The
+    caller never invokes `os.killpg()` directly and defaults to unconfirmed
+    teardown unless the supervisor explicitly reports `teardown_confirmed: true`.
+    """
+    active = teardown_state if teardown_state is not None else _ACTIVE_TEARDOWN_STATE.get()
+    previously_unconfirmed = bool(active.get("unconfirmed")) if active is not None else False
+    previous_reason = active.get("reason") if active is not None else None
+
+    def _set_unconfirmed(reason: str) -> None:
+        if active is not None:
+            active["unconfirmed"] = True
+            active["reason"] = previous_reason or reason
+
+    def _clear_unconfirmed_if_safe() -> None:
+        if active is not None and not previously_unconfirmed:
+            active["unconfirmed"] = False
+            active["reason"] = None
+
+    # Conservative default: mark unconfirmed before spawning, clear only on explicit confirmation.
+    _set_unconfirmed("supervised child teardown not yet confirmed")
+
+    status_r_fd: int | None = None
+    status_w_fd: int | None = None
+    sup: subprocess.Popen[bytes] | None = None
+    sel: selectors.BaseSelector | None = None
 
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
+    status_chunks: list[bytes] = []
     out_bytes = 0
     err_bytes = 0
-    sel = selectors.DefaultSelector()
-    sel.register(proc.stdout, selectors.EVENT_READ, "out")
-    sel.register(proc.stderr, selectors.EVENT_READ, "err")
-    try:
-        while sel.get_map():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                _kill_process_tree(proc)
-                raise LockFetchError(f"{label}: timed out after {timeout}s")
-            if watch_dir is not None and max_watch_bytes is not None:
-                used = _dir_storage_bytes(watch_dir)
-                if used > max_watch_bytes:
-                    _kill_process_tree(proc)
-                    raise LockFetchError(
-                        f"{label}: fetched pack/object storage ({used} bytes) exceeded "
-                        f"limit ({max_watch_bytes} bytes)"
-                    )
-            events = sel.select(timeout=min(remaining, 0.25))
-            for key, _ in events:
-                stream = key.fileobj
-                tag = key.data
+    status_bytes = 0
+    status_eof = False
+    outer_deadline = time.monotonic() + timeout + 10.0
+
+    def _close_status_w() -> None:
+        nonlocal status_w_fd
+        if status_w_fd is not None:
+            fd = status_w_fd
+            status_w_fd = None
+            os.close(fd)
+
+    def _close_status_r() -> None:
+        nonlocal status_r_fd
+        if status_r_fd is not None:
+            fd = status_r_fd
+            status_r_fd = None
+            os.close(fd)
+
+    def _close_sup_stdin() -> None:
+        if sup is not None and sup.stdin is not None and not sup.stdin.closed:
+            try:
+                sup.stdin.close()
+            except OSError:
+                pass
+
+    def _close_sup_diag_pipes() -> None:
+        """Unregister and close supervisor stdout/stderr so backpressured pipes cannot stall cancel."""
+        if sup is None:
+            return
+        for pipe in (sup.stdout, sup.stderr):
+            if pipe is None:
+                continue
+            if sel is not None:
                 try:
-                    chunk = os.read(stream.fileno(), 65536)
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    sel.unregister(stream)
-                    continue
-                if tag == "out":
-                    if out_bytes < max_stdout_bytes:
-                        take = chunk[: max_stdout_bytes - out_bytes]
-                        out_chunks.append(take)
-                        out_bytes += len(take)
-                else:
-                    if err_bytes < max_stderr_bytes:
-                        take = chunk[: max_stderr_bytes - err_bytes]
-                        err_chunks.append(take)
-                        err_bytes += len(take)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            _kill_process_tree(proc)
-            raise LockFetchError(f"{label}: timed out after {timeout}s")
+                    sel.unregister(pipe)
+                except Exception:
+                    pass
+            if not pipe.closed:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    def _drain_status_on_cancel(wait_s: float = 5.0) -> dict[str, Any] | None:
+        """Close supervisor stdin and diagnostic pipes (identity-stable cancel), then wait for status."""
+        nonlocal status_bytes, status_eof
+        _close_sup_stdin()
+        _close_sup_diag_pipes()
+        if status_r_fd is None:
+            return None
+        cancel_deadline = time.monotonic() + wait_s
+        while not status_eof:
+            rem = cancel_deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                ready, _, _ = select.select([status_r_fd], [], [], min(rem, 0.05))
+            except Exception:
+                break
+            if not ready:
+                continue
+            try:
+                chunk = os.read(status_r_fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                status_eof = True
+                break
+            if status_bytes < _MAX_SUPERVISOR_STATUS_BYTES:
+                take = chunk[: _MAX_SUPERVISOR_STATUS_BYTES - status_bytes]
+                status_chunks.append(take)
+                status_bytes += len(take)
+        raw = b"".join(status_chunks).strip()
+        if not raw:
+            return None
         try:
-            rc = proc.wait(timeout=remaining)
-        except subprocess.TimeoutExpired as exc:
-            _kill_process_tree(proc)
-            raise LockFetchError(f"{label}: timed out after {timeout}s") from exc
-        if watch_dir is not None and max_watch_bytes is not None:
-            used = _dir_storage_bytes(watch_dir)
-            if used > max_watch_bytes:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def _drain_ready(events: list[tuple[selectors.SelectorKey, int]]) -> None:
+        nonlocal out_bytes, err_bytes, status_bytes, status_eof
+        assert sel is not None
+        for key, _ in events:
+            tag = key.data
+            try:
+                chunk = os.read(key.fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                if tag == "status":
+                    status_eof = True
+                sel.unregister(key.fileobj)
+                continue
+            if tag == "out":
+                if out_bytes < max_stdout_bytes:
+                    take = chunk[: max_stdout_bytes - out_bytes]
+                    out_chunks.append(take)
+                    out_bytes += len(take)
+            elif tag == "err":
+                if err_bytes < max_stderr_bytes:
+                    take = chunk[: max_stderr_bytes - err_bytes]
+                    err_chunks.append(take)
+                    err_bytes += len(take)
+            elif tag == "status":
+                if status_bytes < _MAX_SUPERVISOR_STATUS_BYTES:
+                    take = chunk[: _MAX_SUPERVISOR_STATUS_BYTES - status_bytes]
+                    status_chunks.append(take)
+                    status_bytes += len(take)
+
+    status_r_fd, status_w_fd = os.pipe()
+    try:
+        os.set_blocking(status_r_fd, False)
+        cfg = {
+            "cmd": list(cmd),
+            "env": dict(env),
+            "timeout": float(timeout),
+            "label": label,
+            "max_stdout_bytes": int(max_stdout_bytes),
+            "max_stderr_bytes": int(max_stderr_bytes),
+            "watch_dir": str(watch_dir) if watch_dir is not None else None,
+            "max_watch_bytes": int(max_watch_bytes) if max_watch_bytes is not None else None,
+            "status_fd": status_w_fd,
+        }
+        cfg_line = (json.dumps(cfg) + "\n").encode("utf-8")
+        sup_env = {"PATH": os.environ.get("PATH", os.defpath)}
+        try:
+            sup = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    str(_SUPERVISOR_SCRIPT),
+                    "--status-fd",
+                    str(status_w_fd),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=sup_env,
+                start_new_session=True,
+                pass_fds=(status_w_fd,),
+            )
+        except OSError as exc:
+            _clear_unconfirmed_if_safe()
+            raise LockFetchError(f"{label}: failed to launch fetch supervisor: {exc}") from exc
+        finally:
+            # Single closing site for parent's write end of status pipe.
+            _close_status_w()
+
+        assert sup.stdin is not None and sup.stdout is not None and sup.stderr is not None
+        sup.stdin.write(cfg_line)
+        sup.stdin.flush()
+
+        os.set_blocking(sup.stdout.fileno(), False)
+        os.set_blocking(sup.stderr.fileno(), False)
+        sel = selectors.DefaultSelector()
+        sel.register(sup.stdout, selectors.EVENT_READ, "out")
+        sel.register(sup.stderr, selectors.EVENT_READ, "err")
+        sel.register(status_r_fd, selectors.EVENT_READ, "status")
+
+        while sel.get_map():
+            rem = outer_deadline - time.monotonic()
+            if rem <= 0:
+                verdict = _drain_status_on_cancel(wait_s=3.0)
+                confirmed = bool(verdict and verdict.get("teardown_confirmed") is True)
+                if confirmed:
+                    _clear_unconfirmed_if_safe()
+                else:
+                    _set_unconfirmed(
+                        str(verdict.get("error"))
+                        if isinstance(verdict, dict) and verdict.get("error")
+                        else "supervisor did not confirm teardown before outer deadline"
+                    )
+                err_msg = f"{label}: timed out after {timeout}s"
+                if isinstance(verdict, dict) and verdict.get("error") and str(verdict["error"]) not in err_msg:
+                    err_msg = f"{err_msg}; teardown error: {verdict['error']}"
                 raise LockFetchError(
-                    f"{label}: fetched pack/object storage ({used} bytes) exceeded "
-                    f"limit ({max_watch_bytes} bytes)"
+                    err_msg,
+                    teardown_unconfirmed=not confirmed,
                 )
+            _drain_ready(sel.select(timeout=min(rem, 0.05)))
+
+        raw_status = b"".join(status_chunks).strip()
+        if not raw_status:
+            _set_unconfirmed("fetch supervisor exited without reporting teardown status")
+            raise LockFetchError(
+                f"{label}: fetch supervisor exited without status; teardown unconfirmed",
+                teardown_unconfirmed=True,
+            )
+        try:
+            verdict = json.loads(raw_status.decode("utf-8"))
+        except Exception as exc:
+            _set_unconfirmed(f"malformed supervisor status ({exc})")
+            raise LockFetchError(
+                f"{label}: malformed fetch supervisor status; teardown unconfirmed",
+                teardown_unconfirmed=True,
+            ) from exc
+
+        if not isinstance(verdict, dict):
+            _set_unconfirmed("supervisor status record is not a JSON object")
+            raise LockFetchError(
+                f"{label}: invalid fetch supervisor status; teardown unconfirmed",
+                teardown_unconfirmed=True,
+            )
+
+        confirmed = verdict.get("teardown_confirmed") is True
+        if confirmed:
+            _clear_unconfirmed_if_safe()
+        else:
+            err_msg = (
+                str(verdict.get("error"))
+                if verdict.get("error")
+                else "supervisor reported unconfirmed teardown"
+            )
+            _set_unconfirmed(err_msg)
+
+        if verdict.get("ok") is not True:
+            err_msg = (
+                str(verdict.get("error"))
+                if verdict.get("error")
+                else f"{label}: supervised process failed"
+            )
+            raise LockFetchError(err_msg, teardown_unconfirmed=not confirmed)
+
+        if not confirmed:
+            err_msg = (
+                str(verdict.get("error"))
+                if verdict.get("error")
+                else f"{label}: fetch supervisor reported ok without confirming teardown"
+            )
+            raise LockFetchError(err_msg, teardown_unconfirmed=True)
+
+        rc = verdict.get("rc")
+        if not isinstance(rc, int) or isinstance(rc, bool):
+            _set_unconfirmed("supervisor returned non-integer exit status")
+            raise LockFetchError(
+                f"{label}: invalid exit status from fetch supervisor",
+                teardown_unconfirmed=True,
+            )
         return rc, b"".join(out_chunks), b"".join(err_chunks)
-    except BaseException:
-        if proc.poll() is None:
-            _kill_process_tree(proc)
+    except LockFetchError:
+        raise
+    except BaseException as exc:
+        if sup is None:
+            _clear_unconfirmed_if_safe()
+            raise
+        # Cancel supervisor cleanly via stdin EOF + closing diagnostic pipes; never mask primary exc.
+        try:
+            verdict = _drain_status_on_cancel(wait_s=5.0)
+            if verdict is not None and verdict.get("teardown_confirmed") is True:
+                _clear_unconfirmed_if_safe()
+            else:
+                reason = (
+                    str(verdict.get("error"))
+                    if isinstance(verdict, dict) and verdict.get("error")
+                    else f"teardown not confirmed after {type(exc).__name__}"
+                )
+                _set_unconfirmed(reason)
+        except Exception as cancel_exc:
+            _set_unconfirmed(f"cancel check failed ({cancel_exc})")
         raise
     finally:
-        sel.close()
-        proc.stdout.close()
-        proc.stderr.close()
+        _close_sup_stdin()
+        _close_sup_diag_pipes()
+        if sel is not None:
+            try:
+                sel.close()
+            except Exception:
+                pass
+        try:
+            _close_status_w()
+        except OSError:
+            pass
+        try:
+            _close_status_r()
+        except OSError:
+            pass
+        if sup is not None:
+            # Never send any numeric-PID signal (SIGTERM/SIGKILL) from the host process:
+            # in a host with a competing child reaper, PID signaling races waitpid/PID reuse,
+            # and killing an unconfirmed supervisor would orphan the sessioned Git process.
+            try:
+                sup.wait(timeout=2.0)
+            except Exception:
+                pass
 
 
 def _init_ephemeral_bare_repo(bare_repo: Path, *, hash_len: int, timeout: float) -> None:
-    cmd = ["git", "init", "--bare", "--template=", str(bare_repo)]
+    cmd = ["git"]
+    for cfg in _NO_AUTO_MAINTENANCE_GIT_CONFIG:
+        cmd.extend(["-c", cfg])
+    cmd.extend(["init", "--bare", "--template="])
     if hash_len == 64:
-        cmd.insert(3, "--object-format=sha256")
+        cmd.append("--object-format=sha256")
+    cmd.append(str(bare_repo))
     env = {
         "PATH": os.environ.get("PATH", os.defpath),
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -307,6 +589,15 @@ def _init_ephemeral_bare_repo(bare_repo: Path, *, hash_len: int, timeout: float)
     if rc != 0:
         detail = (err or out).decode("utf-8", errors="replace").strip()
         raise LockFetchError(f"cannot initialize ephemeral bare git repo: {detail}")
+    # Also persist the no-auto-maintenance settings in the ephemeral bare repo's
+    # local config so no subsequent git subcommand can spawn detached maintenance.
+    with (bare_repo / "config").open("a", encoding="utf-8") as cfg_fp:
+        cfg_fp.write(_EPHEMERAL_REPO_CONFIG_FOOTER)
+
+
+def _cleanup_ephemeral_dir(path: Path) -> None:
+    """Remove the ephemeral fetch directory tree."""
+    shutil.rmtree(path)
 
 
 def _run_https_fetch(
@@ -364,9 +655,14 @@ def fetch_locked_input_from_remote(
         # Always contact the exact approved endpoint declared by the site trust root.
         fetch_url = trust_root.tendcf_url
 
-    with tempfile.TemporaryDirectory(prefix="tendcf-fetch-") as td:
-        os.chmod(td, 0o700)
-        bare_repo = Path(td) / "repo.git"
+    td_path = Path(tempfile.mkdtemp(prefix="tendcf-fetch-"))
+    primary_exc: BaseException | None = None
+    result: FetchedInputResult | None = None
+    teardown_state: dict[str, Any] = {"unconfirmed": False, "reason": None}
+    teardown_token = _ACTIVE_TEARDOWN_STATE.set(teardown_state)
+    try:
+        os.chmod(td_path, 0o700)
+        bare_repo = td_path / "repo.git"
         _init_ephemeral_bare_repo(bare_repo, hash_len=len(locked.rev), timeout=timeout)
 
         label = f"fetch pinned input {locked.name!r} ({fetch_url} ref {locked.ref!r})"
@@ -468,7 +764,7 @@ def fetch_locked_input_from_remote(
                 site_root_fd=site_root_fd,
             )
 
-        return FetchedInputResult(
+        result = FetchedInputResult(
             input_name=locked.name,
             namespace=locked.namespace,
             url=fetch_url,
@@ -479,3 +775,62 @@ def fetch_locked_input_from_remote(
             is_descendant_of_previous=is_descendant,
             verified_cache=verified_cache,
         )
+    except BaseException as exc:
+        primary_exc = exc
+        raise
+    finally:
+        _ACTIVE_TEARDOWN_STATE.reset(teardown_token)
+        unconfirmed = bool(teardown_state.get("unconfirmed")) or (
+            isinstance(primary_exc, LockFetchError) and primary_exc.teardown_unconfirmed
+        )
+        if unconfirmed:
+            # Do not delete temporary storage when child/helper teardown could not be confirmed.
+            reason = teardown_state.get("reason") or (
+                str(primary_exc) if primary_exc is not None else "unconfirmed child teardown"
+            )
+            if primary_exc is not None and not isinstance(primary_exc, Exception):
+                primary_exc.add_note(
+                    f"temporary fetch directory {td_path} was retained because child process "
+                    f"teardown could not be confirmed ({reason})"
+                )
+            else:
+                detail = str(primary_exc) if primary_exc is not None else str(reason)
+                extra = (
+                    f" ({reason})"
+                    if primary_exc is not None and reason and str(reason) not in detail
+                    else ""
+                )
+                raise LockFetchError(
+                    f"{detail}; temporary fetch directory {td_path} was retained "
+                    f"because child process teardown could not be confirmed{extra}",
+                    teardown_unconfirmed=True,
+                ) from primary_exc
+        else:
+            cleanup_exc: OSError | None = None
+            try:
+                _cleanup_ephemeral_dir(td_path)
+            except OSError as exc:
+                cleanup_exc = exc
+            if cleanup_exc is not None:
+                if primary_exc is None:
+                    raise LockFetchError(
+                        f"fetch and verification of {locked.name!r} succeeded, "
+                        f"but temporary fetch directory cleanup failed: {cleanup_exc}"
+                    ) from cleanup_exc
+                if isinstance(primary_exc, LockfileError):
+                    raise type(primary_exc)(
+                        f"{primary_exc}; additionally, temporary fetch directory "
+                        f"cleanup failed: {cleanup_exc}"
+                    ) from primary_exc
+                if isinstance(primary_exc, Exception):
+                    raise LockFetchError(
+                        f"fetch failed ({type(primary_exc).__name__}: {primary_exc}); "
+                        f"additionally, temporary fetch directory cleanup failed: {cleanup_exc}"
+                    ) from primary_exc
+                # Non-Exception BaseException (e.g. KeyboardInterrupt): keep cancellation semantics
+                # while attaching the cleanup diagnostic and retained temporary path.
+                primary_exc.add_note(
+                    f"additionally, temporary fetch directory {td_path} cleanup failed: {cleanup_exc}"
+                )
+    assert result is not None
+    return result
