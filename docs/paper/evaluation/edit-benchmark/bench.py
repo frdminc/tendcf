@@ -47,7 +47,18 @@ MAX_DEPTH = 40
 # A submission with one of these results has no verdict on its content.
 HARNESS_RESULTS = ("unscored", "scorer_error", "indeterminate")
 UNSCORED_REASONS = ("not_started", "in_progress", "unscored", "scorer_error", "indeterminate",
-                    "infrastructure", "pending_assessment")
+                    "abandoned", "infrastructure", "pending_assessment")
+CRASH_EXIT = 70
+# Runs the compiler so that an uncaught exception cannot look like a refusal.
+COMPILER_WRAPPER = f"""import runpy, sys, traceback
+try:
+    runpy.run_module("tendcf.cli", run_name="__main__", alter_sys=True)
+except SystemExit:
+    raise
+except BaseException:
+    traceback.print_exc()
+    sys.exit({CRASH_EXIT})
+"""
 PLIST_KEYS = {"Label", "UserName", "ProgramArguments", "WorkingDirectory",
               "EnvironmentVariables", "RunAtLoad", "KeepAlive"}
 PLIST_PATH = re.compile(r"^Library/(LaunchDaemons|LaunchAgents)/[A-Za-z0-9._-]+\.plist$")
@@ -207,7 +218,7 @@ class ScorerError(Exception):
 def _run_validator(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
     run = subprocess.run(argv, capture_output=True, text=True, errors="replace",
                          timeout=VALIDATOR_TIMEOUT, **kwargs)
-    if run.returncode < 0 or "Traceback (most recent call last)" in run.stderr:
+    if run.returncode < 0 or run.returncode == CRASH_EXIT:
         raise ScorerError(f"validator crashed (exit {run.returncode}): {run.stderr[-300:]}")
     return run
 
@@ -411,7 +422,7 @@ def validate_site_model(files: dict[str, str]) -> dict[str, Any]:
         env = {k: v for k, v in os.environ.items() if not k.startswith("TENDCF_")}
         env["PYTHONPATH"] = str(REPO / "compiler")
         run = _run_validator(
-            [sys.executable, "-P", "-m", "tendcf.cli", "compile", "--host", "mac",
+            [sys.executable, "-P", "-c", COMPILER_WRAPPER, "compile", "--host", "mac",
              "--platform", "macos", "--supervisor", "launchd", "--host-key", HOST_KEY,
              "--device-trust", str(HERE / "harness" / "device-trust.json"),
              "--site", str(site), "--tendcf", str(REPO)],
@@ -748,7 +759,13 @@ def verdict_state(cell_id: str, doc: dict[str, Any], orphans: int,
     """`scored`, or the one reason this cell has no verdict."""
     last = doc["attempts"][-1] if doc["attempts"] else {}
     if doc["status"] == "infrastructure":
-        return "infrastructure"
+        # Replaceable only if no reply was ever submitted; otherwise it keeps its real reason.
+        replies = [a for a in doc["attempts"] if a.get("reply")]
+        if replies and replies[-1]["result"] in HARNESS_RESULTS:
+            return replies[-1]["result"]
+        if orphans:
+            return "unscored"
+        return "abandoned" if replies else "infrastructure"
     if doc["status"] == "awaiting":
         if last.get("result") in HARNESS_RESULTS:
             return last["result"]
@@ -763,12 +780,13 @@ def verdict_state(cell_id: str, doc: dict[str, Any], orphans: int,
 
 def summarize(run_dir: Path, assessments: dict[str, bool] | None = None) -> dict[str, Any]:
     """Counts by model x task x format; every cell is scored or listed with a reason."""
-    groups: dict[tuple[str, str, str], list[tuple[str, dict[str, Any]]]] = {}
+    groups: dict[tuple[str, ...], list[tuple[str, dict[str, Any]]]] = {}
     for cell_id, doc in load_cells(run_dir):
         model = f"{doc['model']}@{doc['effort']}"
-        groups.setdefault((model, doc["task"], doc["format"]), []).append((cell_id, doc))
+        group = (doc["revision"], doc["validator"], model, doc["task"], doc["format"])
+        groups.setdefault(group, []).append((cell_id, doc))
     rows, unscored_cells = [], []
-    for (model, task, fmt), members in sorted(groups.items()):
+    for (revision, validator, model, task, fmt), members in sorted(groups.items()):
         unscored = {reason: 0 for reason in UNSCORED_REASONS}
         submissions = {r: 0 for r in ("pass", "content_failure", "reported_failure",
                                       *HARNESS_RESULTS)}
@@ -797,6 +815,7 @@ def summarize(run_dir: Path, assessments: dict[str, bool] | None = None) -> dict
             final += bool(out["final"] and adequate)
         total = lambda name: sum(int(o[name]) for o in judged)
         rows.append({
+            "revision": revision, "validator": validator,
             "model": model, "task": task, "format": fmt, "cells": len(members),
             "cells_submitted": submitted, "scored": scored, "unscored": unscored,
             "submissions": submissions,
@@ -947,13 +966,13 @@ def harness_controls(validator: str) -> list[str]:
             raise error
         return fail
 
-    def fake_run(stderr: str) -> Any:
+    def fake_run(stderr: str, code: int = 1) -> Any:
         def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(argv, 1, "", stderr)
+            return subprocess.CompletedProcess(argv, code, "", stderr)
         return run
 
     fake_subprocess = argparse.Namespace(
-        run=fake_run("Traceback (most recent call last):\n"),
+        run=fake_run("synthetic crash", CRASH_EXIT),
         TimeoutExpired=subprocess.TimeoutExpired, CompletedProcess=subprocess.CompletedProcess)
     faults = (
         ("timeout", "VALIDATOR_TIMEOUT", 0.001, "indeterminate"),
@@ -1010,18 +1029,39 @@ def harness_controls(validator: str) -> list[str]:
         given_up = new_cell()
         faulted(given_up, "validate", raiser(MemoryError()))
         record_reply(given_up, None, "infrastructure")
+        record_reply(new_cell(), None, "infrastructure")
+        abandoned = new_cell()
+        record_reply(abandoned, "SYNTHETIC reply with no action line")
+        record_reply(abandoned, None, "infrastructure")
         new_cell()
         row = summarize(run_dir)["rows"][0]
         want_unscored = {**{r: 0 for r in UNSCORED_REASONS},
-                         "scorer_error": 1, "infrastructure": 1, "not_started": 1}
-        want_submissions = {"pass": 6, "content_failure": 0, "reported_failure": 1,
+                         "scorer_error": 1, "indeterminate": 1, "abandoned": 1,
+                         "infrastructure": 1, "not_started": 1}
+        want_submissions = {"pass": 6, "content_failure": 1, "reported_failure": 3,
                             "unscored": 1, "scorer_error": 4, "indeterminate": 3}
         got = (row["cells"], row["cells_submitted"], row["scored"], row["unscored"],
                row["submissions"])
-        if got != (9, 8, 6, want_unscored, want_submissions):
+        if got != (11, 10, 6, want_unscored, want_submissions):
             problems.append(f"control summary: unexpected denominators {got}")
         if row["cells"] != row["scored"] + sum(row["unscored"].values()):
             problems.append("control summary: scored and unscored do not add up to cells")
+        other = new_cell()
+        write_json(other / "cell.json", {**read_json(other / "cell.json"), "revision": "control-2"})
+        if len(summarize(run_dir)["rows"]) != 2:
+            problems.append("control summary: two packet revisions were pooled")
+        crash = _run_validator
+        echoed = start_files("site-model")
+        echoed["services.yml"] = echoed["services.yml"].replace(
+            "platform: macos", 'platform: "Traceback (most recent call last)"')
+        if echoed == start_files("site-model") or validate("site-model", echoed, validator)["ok"]:
+            problems.append("control echo: the echoed-traceback reply was not refused")
+        try:
+            crash([sys.executable, "-P", "-c",
+                   COMPILER_WRAPPER.replace('"tendcf.cli"', '"tendcf_synthetic_missing"')], cwd=tmp)
+            problems.append("control wrapper: a real crash was not reported as one")
+        except ScorerError:
+            pass
     return problems
 
 
