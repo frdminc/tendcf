@@ -3,10 +3,11 @@
 Evidence class: compiler fixture, one machine. Nothing here applies a goal file
 or runs on a device.
 
-The expectations come from the specification and from files written before
-these tests, not from the compiler's own output:
+The expected goal-file bytes and source locations do not come from the
+compiler's output; the expected diagnostic and refusal wording necessarily
+matches `compile.py` and the launchd renderer. Sources:
 
-* guide §8 "Conflict check": two writers claiming one resource is a build
+* guide §4 "Conflict check": two writers claiming one resource is a build
   failure, "not last-wins. The error names the resource, every writer that
   declared it and where, the conflicting values, and what a resolution would
   look like" (docs/paper/tendcf-architecture-guide.md; same list in
@@ -213,6 +214,7 @@ def _fixture(
     writers: list[Block] | None = None,
     *,
     edge: list[Block] | None = None,
+    extra_bundle: Block | None = None,
     rev: bool = False,
 ) -> Fixture:
     services = _base_services(rev) if services is None else services
@@ -224,6 +226,8 @@ def _fixture(
     if edge:
         edge_bundle += ["    interlocks:\n", *edge]
     bundles = [*edge_bundle, *core_bundle] if rev else [*core_bundle, *edge_bundle]
+    if extra_bundle:
+        bundles.append(extra_bundle)
     services_text, services_lines = _assemble(
         "contract_version: 4\n"
         "domains:\n"
@@ -426,7 +430,8 @@ def test_example_site_record_and_key_order_match_the_committed_golden(schemas: S
 def test_control_argv_order_is_declared_order_and_changes_the_output(
     kind: str, schemas: Schemas
 ) -> None:
-    swapped = ("/usr/bin/target", "--second", "--first")
+    name = "charlie" if kind == "service" else "net-ready"
+    swapped = (f"/usr/bin/{name}", "--second", "--first")  # only the order differs
     services, core = _base_services(), _base_interlocks()
     if kind == "service":
         services[2] = _service(
@@ -750,7 +755,9 @@ def test_observed_ordering_fields_add_no_edge_and_do_not_reorder_output(
         record("bravo", "org.example.b.bravo", "alpha"),
         record("charlie", "org.example.exact.charlie", "alpha", bundle="edge"),
     ]
-    result = compile_host(_fixture(services).model, _host(SITE), schemas)
+    fx = _fixture(services)
+    assert validate_site_model(fx.model, schemas) == []
+    result = compile_host(fx.model, _host(SITE), schemas)
     assert result.canonical == _independent_bytes(_expected_goal_file())
     assert result.diagnostics == []
 
@@ -778,13 +785,14 @@ def test_observed_duplicate_interlock_id_names_only_the_later_declaration(
         frozenset({"net-ready"}),
         frozenset({"rival"}),
     }
-    assert all("Resolution:" not in finding for _, _, finding in observed)
+    for order, _, finding in observed:  # the whole message: one origin, no resolution
+        assert finding.endswith(": interlock id 'net-ready' is declared twice"), (order, finding)
 
 
 @pytest.mark.xfail(
     strict=True,
     raises=AssertionError,
-    reason="GAP: guide §8 requires every writer and where; duplicate interlock id names one",
+    reason="GAP: guide §4 requires every writer and where; duplicate interlock id names one",
 )
 def test_contract_duplicate_interlock_id_names_both_origins(schemas: Schemas) -> None:
     for _, named, finding in _duplicate_interlock_orders(schemas):
@@ -822,68 +830,75 @@ def test_observed_three_way_writer_overlap_report_depends_on_order(schemas: Sche
 @pytest.mark.xfail(
     strict=True,
     raises=AssertionError,
-    reason="GAP: guide §8 requires every writer; one overlapping writer is omitted in 4 of 6 orders",
+    reason="GAP: guide §4 requires every writer; one overlapping writer is omitted in 4 of 6 orders",
 )
 def test_contract_three_way_writer_overlap_names_every_writer(schemas: Schemas) -> None:
     for order, named in _overlap_orders(schemas):
         assert named == {HUB, *SPOKES}, order
 
 
-def _bundle_collision(tmp_path: Path, schemas: Schemas) -> tuple[str, str]:
+def _bundle_collision(tmp_path: Path, schemas: Schemas) -> tuple[str, Fixture, str]:
     lock = _two_input_lock(tmp_path, schemas)
-    model = _fixture().model
-    model.services.data["bundles"]["alice--core"] = {
-        "description": "private bundle with the namespaced name",
-        "domain": "supervision",
-    }
+    private = Block(
+        "private-bundle",
+        "  alice--core:\n    description: private\n    domain: supervision\n",
+    )
+    fx = _fixture(extra_bundle=private)
     overrides = {}
     for ns in ("alice", "bob"):
         overrides[ns] = tmp_path / ns
         _foreign_recipe(overrides[ns], _foreign_services(ns))
-    assert validate_site_model(model, schemas) == []
-    findings = _refusal(model, schemas, overrides=overrides, site_lock=lock)
+    assert validate_site_model(fx.model, schemas) == []
+    findings = _refusal(fx.model, schemas, overrides=overrides, site_lock=lock)
     matching = [f for f in findings if "'alice--core' collides with an existing bundle" in f]
     assert len(matching) == 1, findings
-    return matching[0], str((overrides["alice"] / "services.yml").resolve())
+    return matching[0], fx, str((overrides["alice"] / "services.yml").resolve())
 
 
 def test_observed_private_foreign_bundle_collision_names_only_the_foreign_file(
     tmp_path: Path, schemas: Schemas
 ) -> None:
-    finding, foreign_file = _bundle_collision(tmp_path, schemas)
-    assert foreign_file in finding
-    assert str(SERVICES_PATH) not in finding
-    assert not re.search(r"services\.yml:\d+", finding)  # no line on either side
-    assert "Resolution:" not in finding
+    finding, _, foreign_file = _bundle_collision(tmp_path, schemas)
+    # the whole message: no private file, no line on either side, no resolution
+    assert finding == (
+        f"override 'alice' ({foreign_file}): namespaced bundle "
+        "'alice--core' collides with an existing bundle"
+    )
 
 
 @pytest.mark.xfail(
     strict=True,
     raises=AssertionError,
-    reason="GAP: guide §8 requires every writer and where; the private origin is missing",
+    reason="GAP: guide §4 requires every writer and where; neither location is complete",
 )
-def test_contract_private_foreign_bundle_collision_names_both_files(
+def test_contract_private_foreign_bundle_collision_names_both_origins(
     tmp_path: Path, schemas: Schemas
 ) -> None:
-    finding, foreign_file = _bundle_collision(tmp_path, schemas)
-    assert foreign_file in finding and str(SERVICES_PATH) in finding, finding
+    finding, fx, foreign_file = _bundle_collision(tmp_path, schemas)
+    assert _names(finding, fx.origin("private-bundle")), finding
+    assert re.search(re.escape(foreign_file) + r":\d+", finding), finding
 
 
-def _class_collision_finding(schemas: Schemas) -> str:
+def _class_collision(schemas: Schemas) -> tuple[str, Fixture]:
     fx = next(_conflict_orders(CONFLICTS["interlock-class-one-bundle"]))
     matching = [f for f in _refusal(fx.model, schemas) if "collides with interlock" in f]
     assert len(matching) == 1
-    return matching[0]
+    return matching[0], fx
 
 
 def test_observed_interlock_class_collision_offers_no_resolution(schemas: Schemas) -> None:
-    assert "Resolution:" not in _class_collision_finding(schemas)
+    finding, fx = _class_collision(schemas)
+    # declaration order here is net-ready, disk-ready, rival
+    assert finding == (
+        f"{fx.origin('rival')}: interlock 'rival' defines_class 'net_ready' collides "
+        f"with interlock 'net-ready' ({fx.origin('net-ready')})"
+    )
 
 
 @pytest.mark.xfail(
     strict=True,
     raises=AssertionError,
-    reason="GAP: guide §8 requires what a resolution would look like",
+    reason="GAP: guide §4 requires what a resolution would look like",
 )
 def test_contract_interlock_class_collision_offers_a_resolution(schemas: Schemas) -> None:
-    assert "Resolution:" in _class_collision_finding(schemas)
+    assert "Resolution:" in _class_collision(schemas)[0]  # the compiler's own label
