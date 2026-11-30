@@ -266,7 +266,8 @@ def conflict_check(model: SiteModel, host: HostSpec, selected: list[Selected]) -
     diagnostics: list[str] = []
 
     seen_names: dict[str, str] = {}
-    for record in model.services.data.get("services", []):
+    all_services = model.services.data.get("services", [])
+    for record in all_services:
         name = record.get("name")
         where = model.services.where(record)
         if name in seen_names:
@@ -276,6 +277,72 @@ def conflict_check(model: SiteModel, host: HostSpec, selected: list[Selected]) -
             )
         else:
             seen_names[name] = where
+
+    # Validate `depends_on` targets and detect cycles across all declared services
+    # (issue #140 ruling: refuse unknown targets and cycles; D16 ordering inference
+    # stays deferred, so valid `depends_on` still emits no goal-file edge).
+    dep_edges: dict[str, set[str]] = {}
+    for record in all_services:
+        name = record.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        where = model.services.where(record)
+        deps = record.get("depends_on")
+        if deps is None:
+            continue
+        if not isinstance(deps, list):
+            errors.append(
+                f"{where}: service {name!r} `depends_on` must be a list of service names. "
+                "Resolution: declare `depends_on` as a list of declared service names"
+            )
+            continue
+        for dep in deps:
+            if not isinstance(dep, str) or not dep:
+                errors.append(
+                    f"{where}: service {name!r} has invalid `depends_on` target {dep!r}. "
+                    "Resolution: reference a declared service name"
+                )
+                continue
+            if dep not in seen_names:
+                errors.append(
+                    f"{where}: service {name!r} depends_on unknown service {dep!r}. "
+                    "Resolution: declare the target service or remove it from `depends_on`"
+                )
+                continue
+            dep_edges.setdefault(name, set()).add(dep)
+
+    if dep_edges:
+        visit_state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+        stack: list[str] = []
+        found_cycles: set[tuple[str, ...]] = set()
+
+        def _dfs_depends_on(node: str) -> None:
+            visit_state[node] = 1
+            stack.append(node)
+            for nxt in sorted(dep_edges.get(node, ())):
+                st = visit_state.get(nxt, 0)
+                if st == 1:
+                    idx = stack.index(nxt)
+                    raw_cycle = stack[idx:]
+                    min_idx = raw_cycle.index(min(raw_cycle))
+                    canon = tuple(raw_cycle[min_idx:] + raw_cycle[:min_idx])
+                    found_cycles.add(canon)
+                elif st == 0:
+                    _dfs_depends_on(nxt)
+            stack.pop()
+            visit_state[node] = 2
+
+        for start in sorted(dep_edges):
+            if visit_state.get(start, 0) == 0:
+                _dfs_depends_on(start)
+
+        for canon in sorted(found_cycles):
+            chain = " -> ".join([*canon, canon[0]])
+            locs = ", ".join(f"{n!r} ({seen_names[n]})" for n in canon)
+            errors.append(
+                f"service `depends_on` cycle detected: {chain} ({locs}). "
+                "Resolution: break the cycle by removing at least one `depends_on` edge"
+            )
 
     errors.extend(_reserved_service_errors(selected))
 
@@ -541,18 +608,55 @@ def render_goal_file(
         service_entries[entry_id] = entry
 
     interlock_entries: dict[str, Any] = {}
-    seen_interlock_classes: dict[str, tuple[str, str]] = {}
+    interlock_occurrences: dict[str, list[tuple[str, dict[str, Any], str]]] = {}
+    class_occurrences: dict[str, list[tuple[str, str]]] = {}
     for bundle_id in sorted(used_bundles):
         for interlock in bundles[bundle_id].get("interlocks") or []:
             iid = interlock["id"]
             where = model.services.where(interlock)
-            if iid in interlock_entries:
-                errors.append(f"{where}: interlock id {iid!r} is declared twice")
+            interlock_occurrences.setdefault(iid, []).append((where, interlock, bundle_id))
+            if "defines_class" in interlock:
+                class_occurrences.setdefault(interlock["defines_class"], []).append((iid, where))
+
+    duplicate_interlock_ids: set[str] = set()
+    for iid, occs in sorted(interlock_occurrences.items()):
+        if len(occs) > 1:
+            duplicate_interlock_ids.add(iid)
+            locs = sorted(w for w, _, _ in occs)
+            if len(locs) == 2:
+                errors.append(
+                    f"interlock id {iid!r} is declared twice: {locs[0]} and {locs[1]}. "
+                    "Resolution: keep one declaration or rename one interlock so every interlock id is unique"
+                )
+            else:
+                errors.append(
+                    f"interlock id {iid!r} is declared {len(locs)} times: {', '.join(locs)}. "
+                    "Resolution: keep one declaration or rename interlocks so every interlock id is unique"
+                )
+
+    colliding_interlock_classes: set[str] = set()
+    for defines_class, owners in sorted(class_occurrences.items()):
+        if len(owners) > 1:
+            colliding_interlock_classes.add(defines_class)
+            ordered = sorted(owners, key=lambda pair: (pair[0], pair[1]))
+            writers = ", ".join(f"interlock {oid!r} ({owhere})" for oid, owhere in ordered)
+            errors.append(
+                f"interlock defines_class {defines_class!r} collides across {len(ordered)} "
+                f"interlocks: {writers}. Resolution: give each interlock a distinct "
+                "`defines_class` or remove one of the colliding interlocks"
+            )
+
+    for bundle_id in sorted(used_bundles):
+        for interlock in bundles[bundle_id].get("interlocks") or []:
+            iid = interlock["id"]
+            where = model.services.where(interlock)
+            if iid in duplicate_interlock_ids:
                 continue
             if iid in service_entries:
                 errors.append(
                     f"{where}: interlock id {iid!r} collides with a service entry id; "
-                    "the projector keeps one id space across kinds (P-6.7)"
+                    "the projector keeps one id space across kinds (P-6.7). "
+                    "Resolution: rename the interlock id so it does not collide with any service entry id"
                 )
                 continue
             if "defines_class" not in interlock:
@@ -562,14 +666,8 @@ def render_goal_file(
                 )
                 continue
             defines_class = interlock["defines_class"]
-            if defines_class in seen_interlock_classes:
-                prior_id, prior_where = seen_interlock_classes[defines_class]
-                errors.append(
-                    f"{where}: interlock {iid!r} defines_class {defines_class!r} collides "
-                    f"with interlock {prior_id!r} ({prior_where})"
-                )
+            if defines_class in colliding_interlock_classes:
                 continue
-            seen_interlock_classes[defines_class] = (iid, where)
             pre = interlock["pre_action"]
             interlock_entries[iid] = {
                 "state": "present",
@@ -791,12 +889,14 @@ def _compose_foreign_inputs(
     private_data = model.services.data if isinstance(model.services.data, dict) else {}
     merged_domains: dict[str, Any] = copy.deepcopy(private_data.get("domains") or {})
     merged_bundles: dict[str, Any] = {}
+    bundle_origins: dict[str, str] = {}
     merged_services: list[dict[str, Any]] = []
     merged_sources: dict[int, tuple[Path, int | None]] = {}
     seen_interlock_ids: dict[str, str] = {}
     seen_defines_classes: dict[str, str] = {}
 
     for bname, bdef in (private_data.get("bundles") or {}).items():
+        bundle_origins[bname] = model.services.where(bdef)
         if not isinstance(bdef, dict):
             merged_bundles[bname] = copy.deepcopy(bdef)
             continue
@@ -921,10 +1021,13 @@ def _compose_foreign_inputs(
                 )
                 bundle_errors = True
                 continue
+            foreign_bwhere = foreign_doc.where(bdef)
             if ns_bundle in merged_bundles:
+                existing_where = bundle_origins.get(ns_bundle, str(model.services.path))
                 errors.append(
-                    f"{origin_tag} ({foreign_services_path}): namespaced bundle "
-                    f"{ns_bundle!r} collides with an existing bundle"
+                    f"{origin_tag} ({foreign_bwhere}): namespaced bundle "
+                    f"{ns_bundle!r} collides with an existing bundle ({existing_where}). "
+                    "Resolution: rename one of the colliding bundles or change the foreign input's namespace"
                 )
                 bundle_errors = True
                 continue
@@ -964,7 +1067,8 @@ def _compose_foreign_inputs(
                     if ns_iid in seen_interlock_ids:
                         errors.append(
                             f"{il_where}: {origin_tag} namespaced interlock id {ns_iid!r} "
-                            f"collides with {seen_interlock_ids[ns_iid]}"
+                            f"collides with {seen_interlock_ids[ns_iid]}. "
+                            "Resolution: rename one of the colliding interlock ids or change the foreign input's namespace"
                         )
                         bundle_errors = True
                         continue
@@ -988,7 +1092,8 @@ def _compose_foreign_inputs(
                         if ns_dc in seen_defines_classes:
                             errors.append(
                                 f"{il_where}: {origin_tag} namespaced defines_class {ns_dc!r} "
-                                f"collides with {seen_defines_classes[ns_dc]}"
+                                f"collides with {seen_defines_classes[ns_dc]}. "
+                                "Resolution: give each interlock a distinct `defines_class` or change the foreign input's namespace"
                             )
                             bundle_errors = True
                             continue
@@ -1000,6 +1105,7 @@ def _compose_foreign_inputs(
                 b_copy["interlocks"] = new_interlocks
 
             merged_bundles[ns_bundle] = b_copy
+            bundle_origins[ns_bundle] = foreign_bwhere
             foreign_bundle_map[bname] = ns_bundle
 
         if bundle_errors:

@@ -34,11 +34,9 @@ The compiler's interlock-id versus service-label check is not exercised: a
 launchd label needs a dot and an interlock id forbids one, so no schema-valid
 Site Model reaches it.
 
-Tests named `test_observed_*` pin what the compiler does today where that falls
-short of, or is silent against, the contract. Each strict `xfail` states the
-contract text the observation misses; when the compiler is fixed it XPASSes,
-which fails the run, and both tests then need updating. Nothing here redefines
-the contract.
+Issue #140 closed the four conflict-report gaps previously pinned here and
+added private `depends_on` validation (refusing unknown targets and cycles
+while keeping D16 ordering inference deferred, emitting no goal-file edge).
 """
 
 from __future__ import annotations
@@ -728,33 +726,28 @@ def test_cross_file_conflict_names_both_origins_in_every_order(
             assert _names(matching[0], origin), (origin, matching[0])
 
 
-# --- 5. D16 stays deferred -------------------------------------------------------
+# --- 5. D16 stays deferred; private depends_on validates targets and cycles ------
 
 
-@pytest.mark.parametrize(
-    "variant", ["no-ordering-fields", "depends-on-cycle", "depends-on-unknown-name"]
-)
-def test_observed_ordering_fields_add_no_edge_and_do_not_reorder_output(
+@pytest.mark.parametrize("variant", ["no-ordering-fields", "valid-depends-on"])
+def test_valid_ordering_fields_add_no_edge_and_do_not_reorder_output(
     variant: str, schemas: Schemas
 ) -> None:
-    """D16 inference is deferred. Also an OBSERVED GAP, recorded and not ruled on:
-    the authored `depends_on` the map keeps (§7 "wins where present") has no
-    effect on private records, and a cycle or a target naming no service draws
-    neither a refusal nor a note. Foreign recipes do refuse an unknown target
-    (test_site_lock_and_overrides.py), so the two paths differ. So does
-    tools/schema_lint.py's cross-file check, which `tendcf compile` does not run."""
-
-    def record(name: str, label: str, other: str, **kwargs: Any) -> Block:
-        if variant == "depends-on-cycle":
-            kwargs["depends_on"] = (other,)
-        elif variant == "depends-on-unknown-name":
-            kwargs["depends_on"] = ("no-such-service",)
-        return _service(name, label, **kwargs)
-
+    """D16 inference stays deferred: valid private `depends_on` adds no goal-file
+    edge and produces the exact same canonical output and diagnostics."""
     services = [
-        record("alpha", "org.example.a.alpha", "bravo"),
-        record("bravo", "org.example.b.bravo", "alpha"),
-        record("charlie", "org.example.exact.charlie", "alpha", bundle="edge"),
+        _service("alpha", "org.example.a.alpha"),
+        _service(
+            "bravo",
+            "org.example.b.bravo",
+            depends_on=("alpha",) if variant == "valid-depends-on" else (),
+        ),
+        _service(
+            "charlie",
+            "org.example.exact.charlie",
+            bundle="edge",
+            depends_on=("bravo",) if variant == "valid-depends-on" else (),
+        ),
     ]
     fx = _fixture(services)
     assert validate_site_model(fx.model, schemas) == []
@@ -763,7 +756,62 @@ def test_observed_ordering_fields_add_no_edge_and_do_not_reorder_output(
     assert result.diagnostics == []
 
 
-# --- 6. observed gaps against the conflict-report contract ------------------------
+def test_private_depends_on_unknown_target_refused_in_every_order(schemas: Schemas) -> None:
+    """Issue #140 ruling: unknown private `depends_on` target is refused by `tendcf compile`."""
+    base = [
+        _service("alpha", "org.example.a.alpha", depends_on=("no-such-service",)),
+        _service("bravo", "org.example.b.bravo"),
+        _service("charlie", "org.example.exact.charlie", bundle="edge"),
+    ]
+    for order in itertools.permutations(base):
+        fx = _fixture(list(order))
+        assert validate_site_model(fx.model, schemas) == []
+        findings = _refusal(fx.model, schemas)
+        matching = [f for f in findings if "depends_on unknown service 'no-such-service'" in f]
+        assert len(matching) == 1, findings
+        assert _names(matching[0], fx.origin("alpha")), matching[0]
+        assert "Resolution:" in matching[0]
+
+
+@pytest.mark.parametrize("cycle_kind", ["self-loop", "two-node", "three-node"])
+def test_private_depends_on_cycle_refused_in_every_order(
+    cycle_kind: str, schemas: Schemas
+) -> None:
+    """Issue #140 ruling: private `depends_on` cycles are refused in every declaration order."""
+    if cycle_kind == "self-loop":
+        base = [
+            _service("alpha", "org.example.a.alpha", depends_on=("alpha",)),
+            _service("bravo", "org.example.b.bravo"),
+            _service("charlie", "org.example.exact.charlie", bundle="edge"),
+        ]
+        participants = ("alpha",)
+    elif cycle_kind == "two-node":
+        base = [
+            _service("alpha", "org.example.a.alpha", depends_on=("bravo",)),
+            _service("bravo", "org.example.b.bravo", depends_on=("alpha",)),
+            _service("charlie", "org.example.exact.charlie", bundle="edge", depends_on=("alpha",)),
+        ]
+        participants = ("alpha", "bravo")
+    else:
+        base = [
+            _service("alpha", "org.example.a.alpha", depends_on=("bravo",)),
+            _service("bravo", "org.example.b.bravo", depends_on=("charlie",)),
+            _service("charlie", "org.example.exact.charlie", bundle="edge", depends_on=("alpha",)),
+        ]
+        participants = ("alpha", "bravo", "charlie")
+
+    for order in itertools.permutations(base):
+        fx = _fixture(list(order))
+        assert validate_site_model(fx.model, schemas) == []
+        findings = _refusal(fx.model, schemas)
+        matching = [f for f in findings if "depends_on` cycle detected" in f]
+        assert len(matching) == 1, findings
+        for tag in participants:
+            assert _names(matching[0], fx.origin(tag)), (tag, matching[0])
+        assert "Resolution:" in matching[0]
+
+
+# --- 6. conflict-report contract checks (closed in issue #140) -------------------
 
 
 def _duplicate_interlock_orders(schemas: Schemas):
@@ -777,27 +825,27 @@ def _duplicate_interlock_orders(schemas: Schemas):
         yield [t.tag for t in order], named, findings[0]
 
 
-def test_observed_duplicate_interlock_id_names_only_the_later_declaration(
+def test_contract_duplicate_interlock_id_names_both_origins_and_resolution(
     schemas: Schemas,
 ) -> None:
-    observed = list(_duplicate_interlock_orders(schemas))
-    assert [named for _, named, _ in observed] == [{order[1]} for order, _, _ in observed]
-    assert {frozenset(named) for _, named, _ in observed} == {
-        frozenset({"net-ready"}),
-        frozenset({"rival"}),
-    }
-    for order, _, finding in observed:  # the whole message: one origin, no resolution
-        assert finding.endswith(": interlock id 'net-ready' is declared twice"), (order, finding)
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="GAP: guide §4 requires every writer and where; duplicate interlock id names one",
-)
-def test_contract_duplicate_interlock_id_names_both_origins(schemas: Schemas) -> None:
     for _, named, finding in _duplicate_interlock_orders(schemas):
         assert named == {"net-ready", "rival"}, finding
+        assert "Resolution:" in finding
+
+    # Three-way duplicate interlock id also names all three origins in every order.
+    trio = [
+        _interlock("net-ready", "net_ready"),
+        _interlock("net-ready", "other_ready", tag="rival"),
+        _interlock("net-ready", "third_ready", tag="third"),
+    ]
+    for order in itertools.permutations(trio):
+        fx = _fixture(core=list(order))
+        assert validate_site_model(fx.model, schemas) == []
+        findings = _refusal(fx.model, schemas)
+        assert len(findings) == 1 and "interlock id 'net-ready' is declared 3 times" in findings[0]
+        for tag in ("net-ready", "rival", "third"):
+            assert _names(findings[0], fx.origin(tag)), (tag, findings[0])
+        assert "Resolution:" in findings[0]
 
 
 HUB = "org.hub.*"
@@ -817,24 +865,10 @@ def _overlap_orders(schemas: Schemas):
         yield tuple(w.tag for w in order), named
 
 
-def test_observed_three_way_writer_overlap_report_depends_on_order(schemas: Schemas) -> None:
-    observed = dict(_overlap_orders(schemas))  # every order is refused
+def test_contract_three_way_writer_overlap_names_every_writer(schemas: Schemas) -> None:
+    observed = dict(_overlap_orders(schemas))
     assert len(observed) == 6
     for order, named in observed.items():
-        if order[0] == HUB:  # both spokes are compared with the accepted hub
-            assert named == {HUB, *SPOKES}, order
-        else:  # the hub is rejected at its first overlap and never compared again
-            first_spoke = next(key for key in order if key != HUB)
-            assert named == {HUB, first_spoke}, order
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="GAP: guide §4 requires every writer; one overlapping writer is omitted in 4 of 6 orders",
-)
-def test_contract_three_way_writer_overlap_names_every_writer(schemas: Schemas) -> None:
-    for order, named in _overlap_orders(schemas):
         assert named == {HUB, *SPOKES}, order
 
 
@@ -860,27 +894,12 @@ def _bundle_collision(
     return matching[0], fx, foreign["alice"]
 
 
-def test_observed_private_foreign_bundle_collision_names_only_the_foreign_file(
-    tmp_path: Path, schemas: Schemas
-) -> None:
-    finding, _, (foreign_file, _) = _bundle_collision(tmp_path, schemas)
-    # the whole message: no private file, no line on either side, no resolution
-    assert finding == (
-        f"override 'alice' ({foreign_file}): namespaced bundle "
-        "'alice--core' collides with an existing bundle"
-    )
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="GAP: guide §4 requires every writer and where; neither location is complete",
-)
-def test_contract_private_foreign_bundle_collision_names_both_origins(
+def test_contract_private_foreign_bundle_collision_names_both_origins_and_resolution(
     tmp_path: Path, schemas: Schemas
 ) -> None:
     finding, fx, foreign = _bundle_collision(tmp_path, schemas)
     _assert_names_both_bundles(finding, (SERVICES_PATH, fx.lines["private-bundle"]), foreign)
+    assert "Resolution:" in finding
 
 
 def _assert_names_both_bundles(finding: str, *bundles: tuple[Path, int]) -> None:
@@ -890,65 +909,50 @@ def _assert_names_both_bundles(finding: str, *bundles: tuple[Path, int]) -> None
         assert any(_names(finding, f"{path}:{n}") for n in (key_line, key_line + 1)), finding
 
 
-def test_control_bundle_location_check_accepts_only_the_bundle_lines(
-    tmp_path: Path, schemas: Schemas
-) -> None:
-    observed, fx, (foreign_path, foreign_line) = _bundle_collision(tmp_path, schemas)
-    private = (SERVICES_PATH, fx.lines["private-bundle"])
-    foreign = (foreign_path, foreign_line)
-    # counted by hand from the recipe text in `_foreign_recipe`
-    assert foreign_path.read_text(encoding="utf-8").splitlines()[foreign_line - 1] == "  core:"
-    assert foreign_line == 8
+def test_control_bundle_location_check_accepts_only_the_bundle_lines() -> None:
+    """Control test built from a fixed neutral prefix (not live compiler output)."""
+    private = (Path("/fixture/services.yml"), 14)
+    foreign = (Path("/foreign/alice/services.yml"), 8)
+    neutral = "override 'alice': namespaced bundle 'alice--core' collides with an existing bundle"
 
     def message(private_line: int, other_line: int) -> str:
-        return f"{SERVICES_PATH}:{private_line}: {observed} (and {foreign_path}:{other_line})"
+        return f"{private[0]}:{private_line}: {neutral} (and {foreign[0]}:{other_line})"
 
     for p in (private[1], private[1] + 1):
-        for f in (foreign_line, foreign_line + 1):
+        for f in (foreign[1], foreign[1] + 1):
             _assert_names_both_bundles(message(p, f), private, foreign)
     wrong = [
-        message(private[1], line) for line in (1, foreign_line - 1, foreign_line + 2, 80, 999)
-    ] + [message(line, foreign_line) for line in (1, private[1] - 1, private[1] + 2, 999)]
-    for finding in [observed, *wrong]:
+        message(private[1], line) for line in (1, foreign[1] - 1, foreign[1] + 2, 80, 999)
+    ] + [message(line, foreign[1]) for line in (1, private[1] - 1, private[1] + 2, 999)]
+    for finding in [neutral, *wrong]:
         with pytest.raises(AssertionError):
             _assert_names_both_bundles(finding, private, foreign)
 
 
 def _class_collision(schemas: Schemas) -> tuple[str, Fixture]:
     fx = next(_conflict_orders(CONFLICTS["interlock-class-one-bundle"]))
-    matching = [f for f in _refusal(fx.model, schemas) if "collides with interlock" in f]
+    matching = [f for f in _refusal(fx.model, schemas) if "defines_class 'net_ready' collides" in f]
     assert len(matching) == 1
     return matching[0], fx
 
 
-def test_observed_interlock_class_collision_offers_no_resolution(schemas: Schemas) -> None:
-    finding, fx = _class_collision(schemas)
-    # declaration order here is net-ready, disk-ready, rival
-    assert finding == (
-        f"{fx.origin('rival')}: interlock 'rival' defines_class 'net_ready' collides "
-        f"with interlock 'net-ready' ({fx.origin('net-ready')})"
-    )
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="GAP: guide §4 requires what a resolution would look like",
-)
 def test_contract_interlock_class_collision_offers_a_resolution(schemas: Schemas) -> None:
-    finding = _class_collision(schemas)[0]
+    finding, fx = _class_collision(schemas)
+    for tag in ("net-ready", "rival"):
+        assert _names(finding, fx.origin(tag)), (tag, finding)
     assert _offers_class_remedy(finding), finding
 
 
 # An instruction at the start of a clause that would end a class collision. A
 # listed set of wordings, not a reading of English: extend it if the compiler
-# words its remedy another way (the observed test above fails on any rewording).
+# words its remedy another way.
 _CLASS = r"\b(?:defines_class|class(?:es)?)\b"
 _CLAUSE = r"(?:[^.;]|\.(?!\s))*?"  # a period inside a path does not end a clause
 _CLASS_REMEDY = re.compile(
     r"(?:[.;:,]\s+|\s—\s+|\bor\s+)(?:please\s+)?(?:"
-    # change the class itself (renaming an interlock would not end the collision)
-    rf"(?:rename|change)\b(?!\s+of\b){_CLAUSE}{_CLASS}"
+    # change/rename the class itself (renaming an interlock id does NOT end a class collision)
+    rf"(?:rename|change)\s+(?:(?:one|each|a|the|its|their)\s+)?(?:of\s+the\s+)?(?:interlock(?:'s)?\s+)?`?{_CLASS}`?"
+    rf"|(?:rename|change)\b(?!\s+of\b)(?:(?!\b(?:interlocks?|to\s+avoid|to\s+fix|to\s+resolve)\b)(?:[^.;]|\.(?!\s)))*?\bso\s+(?:its|their)\s+`?{_CLASS}`?\s+(?:differs|is\s+(?:distinct|unique|different))\b"
     # the compiler's other duplicate messages: "rename one; X must be unique"
     rf"|(?:rename|change)\s+one\s*;\s*`?{_CLASS}`?\s+must\s+be\s+unique"
     # or drop one of the two declarations
@@ -967,6 +971,12 @@ def _offers_class_remedy(finding: str) -> bool:
     return _CLASS_REMEDY.search(finding) is not None
 
 
+_NEUTRAL_CLASS_COLLISION = (
+    "/fixture/services.yml:10: interlock 'rival' defines_class 'net_ready' "
+    "collides with interlock 'net-ready' (/fixture/services.yml:4)"
+)
+
+
 @pytest.mark.parametrize(
     "suffix",
     [
@@ -983,10 +993,8 @@ def _offers_class_remedy(finding: str) -> bool:
         ". Change the entry in services.yml so its defines_class differs",
     ],
 )
-def test_control_class_remedy_check_accepts_equivalent_wording(
-    suffix: str, schemas: Schemas
-) -> None:
-    assert _offers_class_remedy(_class_collision(schemas)[0] + suffix)
+def test_control_class_remedy_check_accepts_equivalent_wording(suffix: str) -> None:
+    assert _offers_class_remedy(_NEUTRAL_CLASS_COLLISION + suffix)
 
 
 @pytest.mark.parametrize(
@@ -1000,6 +1008,7 @@ def test_control_class_remedy_check_accepts_equivalent_wording(
         "; the class is already in use by interlock 'net-ready'",
         ". Both interlocks set the same class",
         ". Rename one of the interlocks",
+        ". Rename one of the interlocks to avoid the class collision",
         ". Give the interlock a new id",
         ". Resolution: set defines_class 'net_ready'",  # no other value asked for
         ". Resolution: remove it",  # no object
@@ -1008,7 +1017,5 @@ def test_control_class_remedy_check_accepts_equivalent_wording(
         ". Change of defines_class is not allowed",
     ],
 )
-def test_control_class_remedy_check_rejects_labels_and_restatements(
-    suffix: str, schemas: Schemas
-) -> None:
-    assert not _offers_class_remedy(_class_collision(schemas)[0] + suffix)
+def test_control_class_remedy_check_rejects_labels_and_restatements(suffix: str) -> None:
+    assert not _offers_class_remedy(_NEUTRAL_CLASS_COLLISION + suffix)
