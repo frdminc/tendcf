@@ -20,6 +20,7 @@ import hmac
 import json
 import math
 import os
+import platform
 import plistlib
 import random
 import re
@@ -47,7 +48,7 @@ MAX_DEPTH = 40
 # A submission with one of these results has no verdict on its content.
 HARNESS_RESULTS = ("unscored", "scorer_error", "indeterminate")
 UNSCORED_REASONS = ("not_started", "in_progress", "unscored", "scorer_error", "indeterminate",
-                    "abandoned", "infrastructure", "pending_assessment")
+                    "abandoned", "infrastructure", "pending_assessment", "provenance_unknown", "other_scorer")
 CRASH_EXIT = 70
 # Runs the compiler so that an uncaught exception cannot look like a refusal.
 COMPILER_WRAPPER = f"""import runpy, sys, traceback
@@ -629,12 +630,15 @@ def init_cell(args: argparse.Namespace) -> Path:
     validator = args.validator
     if args.format == "launchd" and validator == "plutil" and not shutil.which("plutil"):
         raise SystemExit("plutil not found: the study validator for launchd needs macOS")
+    if not args.synthetic and not is_frozen():
+        raise SystemExit("the packet does not match FREEZE.sha256: only --synthetic cells allowed")
+    identity = fingerprint(validator)
     cell = Path(args.run_dir) / f"r{args.replicate:02d}-{args.task}-{args.format}-{secrets.token_hex(3)}"
     cell.mkdir(parents=True)
     doc = {"task": args.task, "format": args.format, "replicate": args.replicate,
            "model": args.model, "effort": args.effort, "validator": validator,
            "revision": args.revision, "status": "awaiting", "turn": 0, "attempt": 1,
-           "files": start_files(args.format), "attempts": [], "synthetic": args.synthetic}
+           "files": start_files(args.format), "attempts": [], "synthetic": args.synthetic, "fingerprint": identity}
     prompt = first_prompt(args.task, args.format)
     doc["prompt_chars"] = len(prompt)
     (cell / "prompt-01.txt").write_text(prompt, encoding="utf-8")
@@ -658,6 +662,13 @@ def record_reply(cell: Path, reply: str | None, failure: str | None = None,
     if doc["status"] != "awaiting":
         raise SystemExit(f"cell is already {doc['status']}; attempts are never overwritten")
     usage = usage or {}
+    if failure != "infrastructure":  # giving up scores nothing, so it is always allowed
+        if "fingerprint" not in doc:
+            raise SystemExit("provenance unknown: this cell has no scorer fingerprint; "
+                             "only --failure infrastructure is accepted")
+        if doc["fingerprint"] != fingerprint(doc["validator"]):
+            raise SystemExit("the scorer, materials or toolchain differ from this cell's: "
+                             "record from the original checkout")
     number = next_number(cell, doc)
     name = f"reply-{number:02d}.txt"
     sha = None if reply is None else hashlib.sha256(reply.encode()).hexdigest()
@@ -685,6 +696,10 @@ def record_reply(cell: Path, reply: str | None, failure: str | None = None,
     write_json(cell / "cell.json", doc)
     record, after = score_reply(doc["task"], doc["turn"], doc["format"], doc["files"], reply,
                                 doc["validator"])
+    if fingerprint(doc["validator"]) != doc["fingerprint"]:
+        record, after = {"result": "scorer_error", "deterministic_pass": False,
+                         "forbidden_written": record["forbidden_written"],
+                         "error": "the scorer or materials changed during scoring"}, None
     record.update(entry)
     doc["attempts"][-1] = record
     if record["result"] in HARNESS_RESULTS:  # no repair prompt: the model is not at fault
@@ -757,6 +772,10 @@ def orphan_replies(cell: Path, doc: dict[str, Any]) -> int:
 def verdict_state(cell_id: str, doc: dict[str, Any], orphans: int,
                   assessments: dict[str, bool] | None) -> str:
     """`scored`, or the one reason this cell has no verdict."""
+    if "fingerprint" not in doc:
+        return "provenance_unknown"
+    if doc["fingerprint"] != fingerprint(doc["validator"]):
+        return "other_scorer"  # summarize it from the checkout that scored it
     last = doc["attempts"][-1] if doc["attempts"] else {}
     if doc["status"] == "infrastructure":
         # Replaceable only if no reply was ever submitted; otherwise it keeps its real reason.
@@ -783,20 +802,21 @@ def summarize(run_dir: Path, assessments: dict[str, bool] | None = None) -> dict
     groups: dict[tuple[str, ...], list[tuple[str, dict[str, Any]]]] = {}
     for cell_id, doc in load_cells(run_dir):
         model = f"{doc['model']}@{doc['effort']}"
-        group = (doc["revision"], doc["validator"], model, doc["task"], doc["format"])
+        group = (doc.get("fingerprint", "unknown"), doc["revision"], doc["validator"], model,
+                 doc["task"], doc["format"])
         groups.setdefault(group, []).append((cell_id, doc))
     rows, unscored_cells = [], []
-    for (revision, validator, model, task, fmt), members in sorted(groups.items()):
+    for (identity, revision, validator, model, task, fmt), members in sorted(groups.items()):
         unscored = {reason: 0 for reason in UNSCORED_REASONS}
         submissions = {r: 0 for r in ("pass", "content_failure", "reported_failure",
-                                      *HARNESS_RESULTS)}
+                                      "provenance_unknown", *HARNESS_RESULTS)}
         judged: list[dict[str, Any]] = []
         first = final = scored = submitted = forbidden = 0
         for cell_id, doc in members:
             orphans = orphan_replies(run_dir / cell_id, doc)
             submissions["unscored"] += orphans
             for attempt in doc["attempts"]:
-                submissions[attempt["result"]] += 1
+                submissions[attempt["result"] if "fingerprint" in doc else "provenance_unknown"] += 1
             submitted += bool(doc["attempts"] or orphans)
             forbidden += any(a.get("forbidden_written") for a in doc["attempts"])
             state = verdict_state(cell_id, doc, orphans, assessments)
@@ -815,7 +835,7 @@ def summarize(run_dir: Path, assessments: dict[str, bool] | None = None) -> dict
             final += bool(out["final"] and adequate)
         total = lambda name: sum(int(o[name]) for o in judged)
         rows.append({
-            "revision": revision, "validator": validator,
+            "fingerprint": identity, "revision": revision, "validator": validator,
             "model": model, "task": task, "format": fmt, "cells": len(members),
             "cells_submitted": submitted, "scored": scored, "unscored": unscored,
             "submissions": submissions,
@@ -855,6 +875,8 @@ def blind(run_dir: Path, out_dir: Path, key_path: Path) -> int:
     packets: dict[str, dict[str, Any]] = {}
     for cell_id, doc in load_cells(run_dir):
         key = keys()[doc["task"]]
+        if doc.get("fingerprint") != fingerprint(doc["validator"]):
+            continue
         if "assessor_question" not in key or not outcome(doc)["final"]:
             continue
         packet = hmac.new(salt, cell_id.encode(), "sha256").hexdigest()[:12]
@@ -1038,7 +1060,7 @@ def harness_controls(validator: str) -> list[str]:
         want_unscored = {**{r: 0 for r in UNSCORED_REASONS},
                          "scorer_error": 1, "indeterminate": 1, "abandoned": 1,
                          "infrastructure": 1, "not_started": 1}
-        want_submissions = {"pass": 6, "content_failure": 1, "reported_failure": 3,
+        want_submissions = {"provenance_unknown": 0, "pass": 6, "content_failure": 1, "reported_failure": 3,
                             "unscored": 1, "scorer_error": 4, "indeterminate": 3}
         got = (row["cells"], row["cells_submitted"], row["scored"], row["unscored"],
                row["submissions"])
@@ -1063,6 +1085,114 @@ def harness_controls(validator: str) -> list[str]:
         except ScorerError:
             pass
     return problems
+
+
+def provenance_controls(validator: str) -> list[str]:
+    """Benign SYNTHETIC controls: same label with another scorer, unchanged scorer, old records."""
+    problems: list[str] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        copy_root = Path(tmp) / "packet"
+        shutil.copytree(HERE, copy_root, ignore=shutil.ignore_patterns("__pycache__"))
+        if packet_digest(copy_root) != packet_digest(HERE):
+            problems.append("control unchanged: an identical copy has another digest")
+        with (copy_root / "bench.py").open("a", encoding="utf-8") as handle:
+            handle.write("# SYNTHETIC benign change\n")
+        changed = packet_digest(copy_root)
+        if changed == packet_digest(HERE):
+            problems.append("control changed: a changed scorer has the same digest")
+        run_dir = Path(tmp) / "runs"
+        spec = read_json(HERE / "assessor" / "references.json")["solutions"]["T01"]["site-model"][0]
+        reply = reply_from_spec(spec, start_files("site-model"))
+        original = fingerprint
+
+        def other(_validator: str) -> str:
+            return changed
+
+        def new_cell() -> Path:
+            return init_cell(argparse.Namespace(
+                run_dir=run_dir, task="T01", format="site-model", replicate=1,
+                model="SYNTHETIC-CONTROL", effort="none", revision="same-label",
+                validator=validator, synthetic=True))
+
+        def refused(cell: Path) -> bool:
+            before = (cell / "cell.json").read_bytes()
+            try:
+                record_reply(cell, reply)
+            except SystemExit:
+                return (cell / "cell.json").read_bytes() == before
+            return False
+
+        unchanged, waiting, legacy = new_cell(), new_cell(), new_cell()
+        if record_reply(unchanged, reply)["status"] != "done":
+            problems.append("control unchanged: the same scorer could not score its cell")
+        old = read_json(legacy / "cell.json")
+        del old["fingerprint"]
+        write_json(legacy / "cell.json", old)
+        if not refused(legacy):
+            problems.append("control legacy: a cell without a fingerprint was scored")
+        try:
+            globals()["fingerprint"] = other
+            if not refused(waiting):
+                problems.append("control changed: another scorer scored a waiting cell")
+            record_reply(new_cell(), reply)
+            rows = summarize(run_dir)["rows"]
+        finally:
+            globals()["fingerprint"] = original
+        got = sorted((r["fingerprint"] == changed, r["scored"], r["unscored"]["other_scorer"],
+                      r["unscored"]["provenance_unknown"]) for r in rows)
+        want = sorted([(True, 1, 0, 0), (False, 0, 2, 0), (False, 0, 0, 1)])
+        if got != want:
+            problems.append(f"control same label: scorers were pooled or miscounted: {got}")
+        if record_reply(waiting, reply)["status"] != "done":
+            problems.append("control resume: the original scorer could not resume its cell")
+        during = new_cell()
+        answers = iter([original(validator), changed])
+        try:
+            globals()["fingerprint"] = lambda _validator: next(answers)
+            result = record_reply(during, reply)["attempts"][-1]["result"]
+        finally:
+            globals()["fingerprint"] = original
+        if result != "scorer_error":
+            problems.append(f"control mid-score change: result was {result}")
+    return problems
+
+
+def tree_digest(root: Path, paths: list[Path]) -> str:
+    lines = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(root).as_posix()}\n"
+                    for p in sorted(paths))
+    return hashlib.sha256(lines.encode()).hexdigest()
+
+
+def toolchain_paths() -> list[Path]:
+    """The compiler sources the Site Model validator runs."""
+    return [p for top in ("compiler", "plugins", "schema") for p in (REPO / top).rglob("*")
+            if p.is_file() and p.suffix in (".py", ".json", ".yml", ".yaml", ".toml", ".lock")
+            and not any(part.startswith(".") or part == "__pycache__"
+                        for part in p.relative_to(REPO).parts)]
+
+
+def packet_digest(root: Path) -> str:
+    return tree_digest(root, [p for p in root.rglob("*") if p.is_file()
+                              and p.name != "FREEZE.sha256" and "__pycache__" not in p.parts])
+
+
+# The scorer this process loaded; a later edit of the file does not change the running code.
+LOADED_SCORER = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+def fingerprint(validator: str) -> str:
+    """Identity of everything that decides a score, read from disk now."""
+    if hashlib.sha256((HERE / "bench.py").read_bytes()).hexdigest() != LOADED_SCORER:
+        raise SystemExit("bench.py changed while running: start the command again")
+    parts = {"packet": packet_digest(HERE), "toolchain": tree_digest(REPO, toolchain_paths()),
+             "python": sys.version.split()[0], "yaml": yaml.__version__,
+             "system": f"{platform.system()} {platform.release()}", "validator": validator}
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def is_frozen() -> bool:
+    freeze = HERE / "FREEZE.sha256"
+    return freeze.exists() and freeze.read_text(encoding="utf-8") == freeze_text()
 
 
 def frozen_paths() -> list[Path]:
@@ -1125,6 +1255,7 @@ def check(validator: str) -> list[str]:
     problems += [f"dry run {i}: expected {expected[i]['verdict']}, got {actual[i]['verdict']}"
                  for i in sorted(set(expected) & set(actual)) if expected[i] != actual[i]]
     problems += harness_controls(validator)
+    problems += provenance_controls(validator)
     frozen = read_json(HERE / "pilot" / "schedule.json")
     if frozen["rows"] != schedule(frozen["seed"], frozen["replicates"]):
         problems.append("pilot/schedule.json differs from the generator")

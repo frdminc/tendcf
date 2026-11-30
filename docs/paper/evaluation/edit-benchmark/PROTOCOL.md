@@ -113,6 +113,19 @@ reply if that has no verdict. The
 other three failures are the participant's and are scored as failures. Keep
 every cell directory.
 
+### Scorer identity
+
+`init` stores a fingerprint of the packet files (scorer included), the
+compiler, plugin and schema sources, the Python and YAML versions, the operating
+system release and the validator. Without `--synthetic` it refuses a packet that
+does not match `FREEZE.sha256`. `record` checks the fingerprint before and after
+scoring and refuses a cell with another one, except for `--failure
+infrastructure`. `summarize` and `blind` never interpret such a cell: it is
+listed as `other_scorer` (run them from the original checkout), and a cell with
+no fingerprint as `provenance_unknown`. The `--revision` text is only a label.
+Results with different fingerprints are never pooled. The fingerprint does not
+cover installed `plutil` or other packages beyond the operating system release.
+
 ### Results of a submission
 
 Every reply is saved and listed in `cell.json` before it is scored, and nothing
