@@ -3458,3 +3458,303 @@ def test_issue139_r6_probes(
                 os.close(fd)
             except OSError:
                 pass
+
+
+def test_issue139_r8_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8 regressions: M1 interrupt during post-denial reap never clears unconfirmed teardown,
+    and M2 post-reap final storage scan honors stdin EOF cancellation and deadline with teardown_confirmed=True.
+    """
+    import errno as errno_mod
+    import selectors as selectors_mod
+    import signal as signal_mod
+    import socket as socket_mod
+    import tendcf._fetch_supervisor as sup_mod
+    import tendcf.lock_fetch as lf_mod
+    from tendcf.lockfile import LockedInput
+
+    real_popen = subprocess.Popen
+    real_waitpid = os.waitpid
+    orig_sel_cls = selectors_mod.DefaultSelector
+    base_env = {"PATH": os.environ.get("PATH", os.defpath)}
+
+    # --- 1. R8 M1: SIGTERM during post-group-signal-denial reap preserves unconfirmed=True & denial cause ---
+    m1_sock_dir = Path("/tmp") / f"tcf139-r8m1-{os.getpid()}-{time.time_ns()}"
+    m1_sock_dir.mkdir(mode=0o700)
+    m1_sock = m1_sock_dir / "helper.sock"
+    m1_helper_pid_file = tmp_path / "r8m1-helper.pid"
+    m1_srv = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+    in_r1, in_w1 = os.pipe()
+    out_r1, out_w1 = os.pipe()
+    err_r1, err_w1 = os.pipe()
+    sigterm_injected = False
+    try:
+        m1_srv.bind(str(m1_sock))
+        m1_srv.listen(1)
+        m1_srv.settimeout(5.0)
+        helper_code = (
+            "import os, pathlib, socket, time; "
+            f"pathlib.Path({str(m1_helper_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+            f"s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
+            f"s.connect({str(m1_sock)!r}); s.sendall(b'ALIVE'); time.sleep(60)"
+        )
+        leader_code = (
+            "import subprocess, sys, time; "
+            f"subprocess.Popen([sys.executable, '-c', {helper_code!r}], "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True); "
+            "time.sleep(0.15); sys.exit(0)"
+        )
+
+        def _waitpid_sigterm_on_first_wnohang(pid: int, options: int) -> tuple[int, int]:
+            nonlocal sigterm_injected
+            if options == os.WNOHANG and not sigterm_injected:
+                sigterm_injected = True
+                sup_mod._on_term_signal(signal_mod.SIGTERM, None)
+            return real_waitpid(pid, options)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sup_mod, "_term_requested", False)
+            mp.setattr(sup_mod, "_defer_term", False)
+            mp.setattr(
+                sup_mod.os,
+                "killpg",
+                lambda _pgid, _sig: (_ for _ in ()).throw(
+                    PermissionError(errno_mod.EPERM, "simulated group denial")
+                ),
+            )
+            mp.setattr(sup_mod.os, "waitpid", _waitpid_sigterm_on_first_wnohang)
+            res_m1 = sup_mod.run_supervised(
+                {
+                    "cmd": [sys.executable, "-c", leader_code],
+                    "env": base_env,
+                    "timeout": 5.0,
+                    "label": "r8-m1-denial-plus-sigterm",
+                    "max_stdout_bytes": 4096,
+                    "max_stderr_bytes": 4096,
+                    "watch_dir": None,
+                    "max_watch_bytes": None,
+                },
+                stdin_fd=in_r1,
+                stdout_fd=out_w1,
+                stderr_fd=err_w1,
+            )
+        assert sigterm_injected is True
+        assert res_m1["ok"] is False
+        assert res_m1["teardown_confirmed"] is False, (
+            f"interrupt must never clear prior group-signal failure: {res_m1!r}"
+        )
+        assert "failed to terminate process group" in str(res_m1["error"])
+        assert "SIGTERM" in str(res_m1["error"])
+        conn, _ = m1_srv.accept()
+        try:
+            assert conn.recv(16) == b"ALIVE"
+        finally:
+            conn.close()
+    finally:
+        sup_mod._term_requested = False
+        sup_mod._defer_term = False
+        m1_srv.close()
+        if m1_helper_pid_file.exists():
+            try:
+                os.kill(int(m1_helper_pid_file.read_text(encoding="utf-8").strip()), signal_mod.SIGKILL)
+            except OSError:
+                pass
+        for fd in (in_r1, in_w1, out_r1, out_w1, err_r1, err_w1):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        shutil.rmtree(m1_sock_dir, ignore_errors=True)
+
+    # Also verify host retention on the exact combined denial+SIGTERM unconfirmed status.
+    fake_r8m1_sup = tmp_path / "fake_r8m1_sup.py"
+    fake_r8m1_sup.write_text(
+        "import json, os, sys\n"
+        "sfd = int(sys.argv[sys.argv.index('--status-fd') + 1])\n"
+        "sys.stdin.readline()\n"
+        f"os.write(sfd, ({json.dumps(res_m1)!r} + '\\n').encode('utf-8'))\n"
+        "os.close(sfd)\n",
+        encoding="utf-8",
+    )
+    r8m1_retained: list[Path] = []
+    orig_mkdtemp = lf_mod.tempfile.mkdtemp
+    dummy_locked_r8 = LockedInput(
+        name="tendcf",
+        type="git",
+        namespace=None,
+        url="https://github.com/frdminc/tendcf",
+        ref="master",
+        rev="a" * 40,
+        tree="b" * 40,
+    )
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(lf_mod, "_SUPERVISOR_SCRIPT", fake_r8m1_sup)
+            mp.setattr(
+                lf_mod.tempfile,
+                "mkdtemp",
+                lambda *a, **kw: (r8m1_retained.append(Path(d := orig_mkdtemp(*a, **kw))) or d),
+            )
+            mp.setattr(lf_mod, "_init_ephemeral_bare_repo", lambda *_a, **_kw: None)
+            with pytest.raises(LockFetchError) as ret_err:
+                fetch_locked_input_from_remote(
+                    dummy_locked_r8, _make_private_dir(tmp_path / "r8m1-cache"), timeout=5.0
+                )
+        assert ret_err.value.teardown_unconfirmed is True
+        assert "failed to terminate process group" in str(ret_err.value)
+        assert "SIGTERM" in str(ret_err.value)
+        assert len(r8m1_retained) == 1 and r8m1_retained[0].exists()
+    finally:
+        for d in r8m1_retained:
+            if d.exists():
+                shutil.rmtree(d)
+
+    # --- 2. R8 M2: cancellation at entry to post-reap final storage scan responds promptly with teardown_confirmed=True ---
+    m2_watch = tmp_path / "r8m2-watch"
+    m2_watch.mkdir()
+    for sub_i in range(6):
+        sub_d = m2_watch / f"s{sub_i}"
+        sub_d.mkdir()
+        for f_i in range(16):
+            (sub_d / f"f{f_i}").write_bytes(b"y")
+
+    m2_sock_dir = Path("/tmp") / f"tcf139-r8m2-{os.getpid()}-{time.time_ns()}"
+    m2_sock_dir.mkdir(mode=0o700)
+    m2_sock = m2_sock_dir / "final_scan.sock"
+    m2_srv = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+    final_scan_sup = tmp_path / "final_scan_sup.py"
+    final_scan_sup.write_text(
+        f"import sys; sys.path.insert(0, {str(Path(sup_mod.__file__).parent.parent)!r})\n"
+        "import os, socket, time, tendcf._fetch_supervisor as s\n"
+        "real_waitpid = os.waitpid\n"
+        "real_scandir = os.scandir\n"
+        "reaped = [False]\n"
+        "notified = [False]\n"
+        "def track_waitpid(pid, opts):\n"
+        "    res = real_waitpid(pid, opts)\n"
+        "    if opts == 0 and res[0] == pid:\n"
+        "        reaped[0] = True\n"
+        "    return res\n"
+        "def slow_post_reap_scandir(path):\n"
+        "    if reaped[0]:\n"
+        "        if not notified[0]:\n"
+        "            notified[0] = True\n"
+        f"            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); c.connect({str(m2_sock)!r})\n"
+        "            c.sendall(b'FINAL_SCAN'); c.close()\n"
+        "        time.sleep(0.08)\n"
+        "    return real_scandir(path)\n"
+        "s.os.waitpid = track_waitpid\n"
+        "s.os.scandir = slow_post_reap_scandir\n"
+        "raise SystemExit(s.main())\n",
+        encoding="utf-8",
+    )
+    m2_sup_procs: list[subprocess.Popen[bytes]] = []
+    try:
+        m2_srv.bind(str(m2_sock))
+        m2_srv.listen(1)
+        m2_srv.settimeout(5.0)
+
+        def _track_m2_sup(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+            p = real_popen(*args, **kwargs)
+            m2_sup_procs.append(p)
+            return p
+
+        class _CancelAtFinalScanSelector(orig_sel_cls):  # type: ignore[misc, valid-type]
+            def __init__(self) -> None:
+                super().__init__()
+                self._fired = False
+
+            def select(self, timeout: float | None = None) -> list[Any]:
+                if not self._fired:
+                    self._fired = True
+                    conn_f, _ = m2_srv.accept()
+                    try:
+                        assert conn_f.recv(16) == b"FINAL_SCAN"
+                    finally:
+                        conn_f.close()
+                    raise KeyboardInterrupt("cancel at post-reap final scan")
+                return super().select(timeout)
+
+        m2_state: dict[str, Any] = {"unconfirmed": False, "reason": None}
+        with monkeypatch.context() as mp:
+            mp.setattr(lf_mod, "_SUPERVISOR_SCRIPT", final_scan_sup)
+            mp.setattr(lf_mod.subprocess, "Popen", _track_m2_sup)
+            mp.setattr(selectors_mod, "DefaultSelector", _CancelAtFinalScanSelector)
+            t0_m2 = time.monotonic()
+            with pytest.raises(KeyboardInterrupt, match="cancel at post-reap final scan"):
+                _run_bounded_process(
+                    [sys.executable, "-c", "pass"],
+                    env=base_env,
+                    timeout=30.0,
+                    label="r8-m2-post-reap-scan-cancel",
+                    watch_dir=m2_watch,
+                    max_watch_bytes=10 * 1024 * 1024,
+                    teardown_state=m2_state,
+                )
+            elapsed_m2 = time.monotonic() - t0_m2
+        assert elapsed_m2 < 2.5, f"post-reap final scan stalled cancel for {elapsed_m2:.2f}s"
+        assert m2_state["unconfirmed"] is False
+        assert len(m2_sup_procs) == 1 and m2_sup_procs[0].returncode is not None
+    finally:
+        m2_srv.close()
+        for p in m2_sup_procs:
+            if p.poll() is None:
+                try:
+                    os.kill(p.pid, signal_mod.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=3.0)
+                except Exception:
+                    pass
+        shutil.rmtree(m2_sock_dir, ignore_errors=True)
+
+    # Also verify deadline expiry inside post-reap final storage scan yields teardown_confirmed=True.
+    in_r2t, in_w2t = os.pipe()
+    out_r2t, out_w2t = os.pipe()
+    err_r2t, err_w2t = os.pipe()
+    try:
+        orig_scan_fn = sup_mod._dir_storage_bytes
+        reaped_t = False
+
+        def _waitpid_mark_reaped(pid: int, opts: int) -> tuple[int, int]:
+            nonlocal reaped_t
+            r = real_waitpid(pid, opts)
+            if opts == 0 and r[0] == pid:
+                reaped_t = True
+            return r
+
+        def _timeout_on_final_scan(root: str, **kw: Any) -> int:
+            if reaped_t:
+                return orig_scan_fn(root, cancel_fd=kw.get("cancel_fd"), deadline=0.0)
+            return orig_scan_fn(root, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sup_mod.os, "waitpid", _waitpid_mark_reaped)
+            mp.setattr(sup_mod, "_dir_storage_bytes", _timeout_on_final_scan)
+            res_m2t = sup_mod.run_supervised(
+                {
+                    "cmd": [sys.executable, "-c", "pass"],
+                    "env": base_env,
+                    "timeout": 5.0,
+                    "label": "r8-m2-post-reap-scan-timeout",
+                    "max_stdout_bytes": 4096,
+                    "max_stderr_bytes": 4096,
+                    "watch_dir": str(m2_watch),
+                    "max_watch_bytes": 10 * 1024 * 1024,
+                },
+                stdin_fd=in_r2t,
+                stdout_fd=out_w2t,
+                stderr_fd=err_w2t,
+            )
+        assert res_m2t["ok"] is False
+        assert res_m2t["rc"] == 0
+        assert res_m2t["teardown_confirmed"] is True
+        assert "timed out" in str(res_m2t["error"])
+    finally:
+        for fd in (in_r2t, in_w2t, out_r2t, out_w2t, err_r2t, err_w2t):
+            try:
+                os.close(fd)
+            except OSError:
+                pass

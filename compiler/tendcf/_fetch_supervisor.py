@@ -445,6 +445,7 @@ def run_supervised(
     sentinel_eof = False
     teardown_done = False
     teardown_confirmed_already = False
+    teardown_failed_reason: str | None = None
     may_signal_pgid = True
 
     out_bytes = 0
@@ -790,6 +791,7 @@ def run_supervised(
         # Exclusive single-owner supervisor: child is guaranteed to be our unreaped zombie!
         sig_err = _signal_owned_group(proc.pid, label=label)
         if sig_err is not None:
+            teardown_failed_reason = sig_err
             may_signal_pgid = False
             try:
                 waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
@@ -813,6 +815,9 @@ def run_supervised(
                 break
             teardown_rem = teardown_deadline - time.monotonic()
             if teardown_rem <= 0:
+                teardown_failed_reason = (
+                    f"{label}: helper process(es) did not terminate after SIGKILL; teardown unconfirmed"
+                )
                 may_signal_pgid = False
                 try:
                     waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
@@ -825,7 +830,7 @@ def run_supervised(
                     "ok": False,
                     "rc": None,
                     "teardown_confirmed": False,
-                    "error": f"{label}: helper process(es) did not terminate after SIGKILL; teardown unconfirmed",
+                    "error": teardown_failed_reason,
                 }
             if child_keys:
                 cancelled, read_error = _drain_ready(
@@ -835,6 +840,7 @@ def run_supervised(
                     tag, read_exc = read_error
                     primary = f"{label}: failed reading {tag} stream ({read_exc})"
                     if tag == "sentinel":
+                        teardown_failed_reason = f"{primary}; teardown unconfirmed"
                         may_signal_pgid = False
                         try:
                             waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
@@ -847,7 +853,7 @@ def run_supervised(
                             "ok": False,
                             "rc": None,
                             "teardown_confirmed": False,
-                            "error": f"{primary}; teardown unconfirmed",
+                            "error": teardown_failed_reason,
                         }
                     unconfirmed, abort_reason = _safe_abort()
                     return {
@@ -876,6 +882,9 @@ def run_supervised(
                     except BlockingIOError:
                         continue
                     except OSError as exc:
+                        teardown_failed_reason = (
+                            f"{label}: sentinel read error ({exc}); teardown unconfirmed"
+                        )
                         may_signal_pgid = False
                         try:
                             waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
@@ -888,7 +897,7 @@ def run_supervised(
                             "ok": False,
                             "rc": None,
                             "teardown_confirmed": False,
-                            "error": f"{label}: sentinel read error ({exc}); teardown unconfirmed",
+                            "error": teardown_failed_reason,
                         }
                     if not chunk:
                         sentinel_eof = True
@@ -962,7 +971,23 @@ def run_supervised(
             }
 
         if watch_dir is not None and max_watch_bytes is not None:
-            used = _dir_storage_bytes(watch_dir)
+            try:
+                used = _dir_storage_bytes(
+                    watch_dir, cancel_fd=stdin_fd, deadline=deadline
+                )
+            except _ScanInterrupted as scan_int:
+                if scan_int.kind == "timeout":
+                    scan_err = f"{label}: timed out after {timeout}s"
+                elif scan_int.kind == "stdin_error":
+                    scan_err = f"{label}: failed reading stdin stream ({scan_int.exc})"
+                else:
+                    scan_err = f"{label}: cancelled by caller"
+                return {
+                    "ok": False,
+                    "rc": rc,
+                    "teardown_confirmed": True,
+                    "error": scan_err,
+                }
             if used > max_watch_bytes:
                 return {
                     "ok": False,
@@ -976,6 +1001,8 @@ def run_supervised(
         return {"ok": True, "rc": rc, "teardown_confirmed": True, "error": None}
     except BaseException as exc:
         primary = f"{label}: supervisor error ({type(exc).__name__}: {exc})"
+        if teardown_failed_reason is not None:
+            primary = _combine_errors(teardown_failed_reason, primary)
         if proc is None:
             return {
                 "ok": False,
@@ -983,10 +1010,11 @@ def run_supervised(
                 "teardown_confirmed": not popen_entered,
                 "error": primary,
             }
-        unconfirmed = not teardown_confirmed_already
+        unconfirmed = (teardown_failed_reason is not None) or (not teardown_confirmed_already)
         abort_reason: str | None = None
         if not teardown_done:
-            unconfirmed, abort_reason = _safe_abort()
+            abort_unconfirmed, abort_reason = _safe_abort()
+            unconfirmed = (teardown_failed_reason is not None) or abort_unconfirmed
             teardown_done = True
         return {
             "ok": False,
