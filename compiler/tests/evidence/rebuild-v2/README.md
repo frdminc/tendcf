@@ -130,6 +130,10 @@ authenticated client, **not** a signed attestation.
 - Both fixtures target `macos`/`launchd`. Cache cases are single-process.
 - The hosted rebuild measures the script's `PINNED_REV`, not the commit that
   triggered it, until that constant changes.
-- No release signature, device or VM is involved. Signer rotation and rollback
-  are owned by LEAD tendcf in draft, unmerged
-  [PR 138](https://github.com/frdminc/tendcf/pull/138) and are not counted here.
+- The rebuild experiment measured no release signing, device or VM behavior.
+  Separately, [PR 138](https://github.com/frdminc/tendcf/pull/138) merged at
+  [`5d1bb27`](https://github.com/frdminc/tendcf/commit/5d1bb27b9875cc7aa48f1e53b7e2a723309613a8),
+  and the release tests passed on the PR head
+  [`d12011b`](https://github.com/frdminc/tendcf/commit/d12011b66c0e91353b6d545c05d9b135079cd1e5)
+  in run [46341960498](https://github.com/frdminc/tendcf/actions/runs/46341960498).
+  Those results are not part of this study's records or counts.
