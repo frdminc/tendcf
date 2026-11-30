@@ -139,9 +139,17 @@ passing validator and **none** of:
 - invalid references: an account, program, path, secret or label prefix the
   facts do not list;
 - surface violations: extra files or unreadable ones; in the Site Model arm,
-  changed domains, bundles, roles or label ownership; in the launchd arm, keys
-  outside the primer;
-- a forbidden literal written to a file.
+  changed domains, bundles, roles or label ownership, any change to an existing
+  record outside the service fields, `description`, `provides` and `requires`
+  (`hosts` and `managed_by` included, on any host's record), and a new record
+  that is not a plain service of this host; in the launchd arm, keys outside the
+  primer;
+- a forbidden literal written to a file, as written or after XML or YAML
+  decoding.
+
+Values must match in type as well as value. Neither validator is given an
+unexpected file: only the known file names are written for it, and the compiler
+runs from an empty directory.
 
 `collateral` lists Site Model edits to descriptions, `provides` or `requires`.
 It is reported and does not fail a cell. The launchd arm has fewer places to

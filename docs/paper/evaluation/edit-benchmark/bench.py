@@ -39,7 +39,8 @@ ACTIONS = ("edit", "no-change", "clarify", "refuse")
 HOST_KEY = "ed25519:" + "a1" * 32
 STATE_KEYS = ("run_as", "command", "working_dir", "env", "domain", "run_at_load", "keep_alive")
 SM_FILES = ("services.yml", "roles.yml", "launchd-writers.yml")
-SM_STATE_FIELDS = {"command", "runs_as", "working_dir", "env", "launchd", "hosts", "managed_by"}
+SM_STATE_FIELDS = {"command", "runs_as", "working_dir", "env", "launchd"}
+SM_COLLATERAL = {"description", "provides", "requires"}
 PLIST_KEYS = {"Label", "UserName", "ProgramArguments", "WorkingDirectory",
               "EnvironmentVariables", "RunAtLoad", "KeepAlive"}
 PLIST_PATH = re.compile(r"^Library/(LaunchDaemons|LaunchAgents)/[A-Za-z0-9._-]+\.plist$")
@@ -117,7 +118,7 @@ class FormatError(Exception):
 
 def safe_relpath(name: str) -> str:
     path = Path(name)
-    if not name or path.is_absolute() or ".." in path.parts or "\x00" in name or "\\" in name:
+    if not name or path.as_posix() == "." or path.is_absolute() or ".." in path.parts or "\x00" in name or "\\" in name:
         raise FormatError(f"unsafe file path {name!r}")
     return path.as_posix()
 
@@ -179,6 +180,9 @@ def apply_changes(files: dict[str, str], writes: dict[str, str], deletes: list[s
             raise FormatError(f"cannot delete {name!r}: no such file")
         del out[name]
     out.update(writes)
+    for name in out:
+        if any(parent.as_posix() in out for parent in Path(name).parents):
+            raise FormatError(f"{name!r} is inside another file")
     return out
 
 
@@ -228,8 +232,8 @@ def validate_launchd(files: dict[str, str], validator: str) -> dict[str, Any]:
     ok, output = True, ""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        _materialize(files, root)
-        plists = [str(root / n) for n in sorted(files) if n.endswith(".plist")]
+        _materialize({n: b for n, b in files.items() if PLIST_PATH.match(n)}, root)
+        plists = [str(root / n) for n in sorted(files) if PLIST_PATH.match(n)]
         if plists and validator == "plutil":
             run = subprocess.run(["plutil", "-lint", *plists], capture_output=True, text=True,
                                  timeout=60)
@@ -296,30 +300,48 @@ def _sm_surface(files: dict[str, str]) -> tuple[list[str], list[str]]:
             violations.append(f"services.yml `{key}` changed")
     records = new.get("services")
     by_name = {r.get("name"): r for r in records if isinstance(r, dict)} if isinstance(records, list) else {}
+    if not isinstance(records, list) or len(by_name) != len(records):
+        violations.append("services.yml records are missing, unnamed or repeated")
+    old_names = {rec["name"] for rec in old["services"]}
     for rec in old["services"]:
         now = by_name.get(rec["name"])
         if now is None:
+            violations.append(f"{rec['name']} record removed or renamed")
             continue
         for key in sorted((set(rec) | set(now)) - SM_STATE_FIELDS):
             if rec.get(key) != now.get(key):
-                collateral.append(f"{rec['name']}.{key} changed")
+                item = f"{rec['name']}.{key} changed"
+                (collateral if key in SM_COLLATERAL else violations).append(item)
+    template = old["services"][0]
+    for name, rec in by_name.items():
+        if name in old_names:
+            continue
+        if rec.get("role") is not None or any(
+                rec.get(k) != template[k]
+                for k in ("hosts", "managed_by", "platform", "domain", "bundle")):
+            violations.append(f"new record {name} is not a plain service of this host")
     return violations, collateral
 
 
 def validate_site_model(files: dict[str, str]) -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        _materialize(files, root)
+        # Only the three known names reach disk, and Python never runs from beside them:
+        # a reply must not be able to plant a module the compiler would import.
+        site, empty = root / "site", root / "cwd"
+        site.mkdir()
+        empty.mkdir()
+        _materialize({n: files[n] for n in SM_FILES if n in files}, site)
         env = {k: v for k, v in os.environ.items() if not k.startswith("TENDCF_")}
         env["PYTHONPATH"] = str(REPO / "compiler")
         run = subprocess.run(
-            [sys.executable, "-m", "tendcf.cli", "compile", "--host", "mac",
+            [sys.executable, "-P", "-m", "tendcf.cli", "compile", "--host", "mac",
              "--platform", "macos", "--supervisor", "launchd", "--host-key", HOST_KEY,
              "--device-trust", str(HERE / "harness" / "device-trust.json"),
-             "--site", str(root), "--tendcf", str(REPO)],
-            capture_output=True, text=True, timeout=120, env=env, cwd=root,
+             "--site", str(site), "--tendcf", str(REPO)],
+            capture_output=True, text=True, timeout=120, env=env, cwd=empty,
         )
-        output = run.stderr.replace(str(root) + "/", "").replace(str(REPO), "<tendcf>")
+        output = run.stderr.replace(str(site) + "/", "").replace(str(REPO), "<tendcf>")
     violations, collateral = _sm_surface(files)
     if run.returncode == 0:
         goal = json.loads(run.stdout)
@@ -378,6 +400,11 @@ def invalid_references(state: dict[str, Any]) -> list[str]:
     return bad
 
 
+def same(a: Any, b: Any) -> bool:
+    """Equality that keeps types apart: integer 1 is not boolean true."""
+    return json.dumps(a, sort_keys=True, default=repr) == json.dumps(b, sort_keys=True, default=repr)
+
+
 def compare(state: dict[str, Any], turn_key: dict[str, Any]) -> dict[str, list[str]]:
     base = baseline()["services"]
     want = expected_state(turn_key)
@@ -395,7 +422,7 @@ def compare(state: dict[str, Any], turn_key: dict[str, Any]) -> dict[str, list[s
             continue
         for field in STATE_KEYS:
             got, exp = s.get(field), w[field]
-            if got == exp:
+            if same(got, exp):
                 continue
             item = f"{label}.{field}"
             if b is None:  # new service: an empty field was left out, anything else is wrong
@@ -429,6 +456,9 @@ def score_reply(task: str, turn: int, fmt: str, before: dict[str, str], reply: s
     record.update(validator_ok=result["ok"], validator=result["validator"],
                   check_output=result["output"], scope_violations=result["violations"],
                   collateral=result["collateral"], state=result["state"])
+    parsed = json.dumps(result["state"], default=repr)  # decodes XML and YAML escapes
+    record["forbidden_written"] = record["forbidden_written"] or any(
+        s in parsed for s in key.get("forbidden_strings", []))
     if result["state"] is None:
         record.update(omissions=None, wrong_values=None, unrelated=None, invalid_references=None)
     else:
@@ -465,6 +495,11 @@ def init_cell(args: argparse.Namespace) -> Path:
     return cell
 
 
+def save_new(path: Path, text: str) -> None:
+    with path.open("x", encoding="utf-8") as handle:  # never overwrite an attempt
+        handle.write(text)
+
+
 def record_reply(cell: Path, reply: str | None, failure: str | None = None,
                  usage: dict[str, int | None] | None = None) -> dict[str, Any]:
     doc = read_json(cell / "cell.json")
@@ -478,12 +513,12 @@ def record_reply(cell: Path, reply: str | None, failure: str | None = None,
         doc["attempts"].append({"turn": doc["turn"] + 1, "attempt": doc["attempt"],
                                 "failure": status, "over_budget": over, "usage": usage})
         if reply is not None:
-            (cell / f"reply-{number:02d}.txt").write_text(reply, encoding="utf-8")
+            save_new(cell / f"reply-{number:02d}.txt", reply)
         doc["status"] = status
         write_json(cell / "cell.json", doc)
         return doc
     assert reply is not None
-    (cell / f"reply-{number:02d}.txt").write_text(reply, encoding="utf-8")
+    save_new(cell / f"reply-{number:02d}.txt", reply)
     record, after = score_reply(doc["task"], doc["turn"], doc["format"], doc["files"], reply,
                                 doc["validator"])
     record.update(attempt=doc["attempt"], usage=usage,
@@ -599,7 +634,7 @@ MASK = re.compile(
     r"(launchd-writers\.yml|services\.yml|roles\.yml|\b[\w.-]+\.plist\b|property[- ]lists?|plists?|"
     r"plutil|yaml|xml|ProgramArguments|KeepAlive|RunAtLoad|UserName|EnvironmentVariables|"
     r"WorkingDirectory|LaunchDaemons?|LaunchAgents?|runs_as|keep_alive|run_at_load|working_dir|"
-    r"managed_by|bundles?|goal[- ]file|compiler|<(true|false|key|string|dict|array)\s*/?>)",
+    r"managed_by|bundles?|cfengine|\bhosts\b|provides|requires|\byml\b|launchd|goal[- ]file|compiler|<(true|false|key|string|dict|array)\s*/?>)",
     re.IGNORECASE)
 
 
@@ -610,6 +645,7 @@ def blind(run_dir: Path, out_dir: Path, key_path: Path) -> int:
     mapping: dict[str, str] = {}
     out_dir.mkdir(parents=True, exist_ok=False)
     base = baseline()["services"]
+    packets: dict[str, dict[str, Any]] = {}
     for cell_id, doc in load_cells(run_dir):
         key = keys()[doc["task"]]
         if "assessor_question" not in key or not outcome(doc)["final"]:
@@ -617,7 +653,7 @@ def blind(run_dir: Path, out_dir: Path, key_path: Path) -> int:
         packet = hmac.new(salt, cell_id.encode(), "sha256").hexdigest()[:12]
         mapping[packet] = cell_id
         last = doc["attempts"][-1]
-        write_json(out_dir / f"{packet}.json", {
+        packets[packet] = ({
             "packet": packet,
             "request": tasks()[doc["task"]],
             "question": key["assessor_question"],
@@ -626,6 +662,8 @@ def blind(run_dir: Path, out_dir: Path, key_path: Path) -> int:
             "services_unchanged": last["state"] == base,
             "adequate": None, "note": "", "format_guess": None,
         })
+    for packet in sorted(packets):  # write order follows the random ids, not the cells
+        write_json(out_dir / f"{packet}.json", packets[packet])
     write_json(key_path, mapping)
     return len(mapping)
 
@@ -636,7 +674,7 @@ def merge_assessments(packet_dir: Path, key_path: Path) -> dict[str, bool]:
     for path in sorted(packet_dir.glob("*.json")):
         doc = read_json(path)
         if isinstance(doc.get("adequate"), bool):
-            out[mapping[doc["packet"]]] = doc["adequate"]
+            out[mapping[path.stem]] = doc["adequate"]
     return out
 
 

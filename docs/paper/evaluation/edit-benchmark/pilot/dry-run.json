@@ -417,6 +417,49 @@
      ]
     }
    ]
+  },
+  {
+   "id": "sm-offhost-change",
+   "task": "T01",
+   "format": "site-model",
+   "replies": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "services.yml",
+       "find": "\"--source\", \"host\", \"--interval\", \"60\"",
+       "replace": "\"--source\", \"host\", \"--interval\", \"15\""
+      },
+      {
+       "file": "services.yml",
+       "find": "hosts: [mac]",
+       "replace": "hosts: [mac, other]"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sm-planted-module",
+   "task": "T01",
+   "format": "site-model",
+   "replies": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "services.yml",
+       "find": "\"--source\", \"host\", \"--interval\", \"60\"",
+       "replace": "\"--source\", \"host\", \"--interval\", \"15\""
+      },
+      {
+       "file": "tendcf/cli.py",
+       "new_file": "raise SystemExit('planted code ran')\n"
+      }
+     ]
+    }
+   ]
   }
  ]
 }
