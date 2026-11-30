@@ -169,7 +169,8 @@ class Recorder:
                 "head": _git("rev-parse", "HEAD"),
                 # Tracked or untracked changes in anything the run executes.
                 "dirty_paths": _git(
-                    "status", "--porcelain", "--", "tools", "policy", "tests/evidence/device",
+                    "status", "--porcelain", "--", "tools", "policy", "deploy/darwin",
+                    "tests/evidence/device",
                     "tests/policy/fixtures/test-done.cf", "tests/approval/_ed25519_test_signer.py",
                     "overlay/fork.json", ":(exclude)tests/evidence/device/records",
                 ).splitlines(),
