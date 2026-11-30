@@ -92,6 +92,8 @@ MAX_POLICY_TAR_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_POLICY_TAR_FILE_BYTES = 16 * 1024 * 1024
 MAX_POLICY_TAR_DEPTH = 32
 MAX_ROOT_ROTATION_STEPS = 64
+MAX_ROOT_CHAIN_BYTES = 8 * 1024 * 1024
+MAX_RETAINED_GENERATIONS = 2
 MAX_REJECT_FILES = 64
 
 HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
@@ -106,7 +108,8 @@ SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]{0,127}\Z")
 RUN_AS_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")
 ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*\Z")
 FORBIDDEN_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\ufffe\uffff]")
-ABS_PATH_RE = re.compile(r"^(?:/|(?!/.*\.\.(?:/|\Z))(?!/.*\.(?:/|\Z))(?:/[^/]+)+)\Z")
+# Exact parity with schema/goal-file.schema.json#/$defs/abs_path (rejects '.' and '..' components only, allows '/srv/cache.')
+ABS_PATH_RE = re.compile(r"^(?:/|(?!.*/\.\.?(?:/|\Z))(?:/[^/]+)+)\Z")
 SYSTEMD_CMD0_RE = re.compile(r'^/[^"\\$%\x00-\x1f\x7f\ufffe\uffff]*[^/"\\$%\x00-\x1f\x7f\ufffe\uffff]\Z')
 SYSTEMD_ARG_RE = re.compile(r'^[^"\\$%\x00-\x1f\x7f\ufffe\uffff]+\Z')
 SYSTEMD_WORKDIR_RE = re.compile(r"^(?:/|(?:(?:/[A-Za-z0-9._+@:-]+)+))\Z")
@@ -222,9 +225,10 @@ class GenerationMeta:
     projection_sha256: str
     schema_version: int
     applied_at: str
-    custom: Mapping[str, Any]
+    custom: Mapping[str, Any] = dataclasses.field(default_factory=dict)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_persisted_dict(self) -> dict[str, Any]:
+        """Bounded on-disk representation (omits unbounded `targets.custom`, which is derived from signed `targets.json`)."""
         return {
             "schema_version": 1,
             "host_id": self.host_id,
@@ -239,16 +243,20 @@ class GenerationMeta:
             "projection_sha256": self.projection_sha256,
             "goal_schema_version": self.schema_version,
             "applied_at": self.applied_at,
-            "custom": dict(self.custom),
         }
 
+    def to_dict(self) -> dict[str, Any]:
+        out = self.to_persisted_dict()
+        out["custom"] = dict(self.custom)
+        return out
+
     @classmethod
-    def from_bytes(cls, raw: bytes) -> "GenerationMeta":
+    def from_bytes(cls, raw: bytes, *, custom: Mapping[str, Any] | None = None) -> "GenerationMeta":
         try:
             doc = _TUF.parse_canonical_json_bytes(raw, label="release-meta.json")
         except _TUF.TufReleaseError as exc:
             raise DeviceValidateError(str(exc), code="integrity_error") from exc
-        expected_keys = {
+        base_keys = {
             "schema_version",
             "host_id",
             "host_key",
@@ -262,9 +270,9 @@ class GenerationMeta:
             "projection_sha256",
             "goal_schema_version",
             "applied_at",
-            "custom",
         }
-        if set(doc.keys()) != expected_keys or doc["schema_version"] != 1:
+        doc_keys = set(doc.keys())
+        if (doc_keys != base_keys and doc_keys != (base_keys | {"custom"})) or doc["schema_version"] != 1:
             raise DeviceValidateError("REFUSED: invalid release-meta.json shape", code="integrity_error")
         host_id = _validate_host_id(doc["host_id"])
         host_key = _validate_ed25519_key(doc["host_key"], label="release-meta.host_key")
@@ -280,8 +288,15 @@ class GenerationMeta:
             _TUF.parse_utc_timestamp(doc["applied_at"], label="release-meta.applied_at")
         except _TUF.TufReleaseError as exc:
             raise DeviceValidateError(str(exc), code="integrity_error") from exc
-        if not isinstance(doc["custom"], dict):
-            raise DeviceValidateError("REFUSED: release-meta.custom must be an object", code="integrity_error")
+        resolved_custom: Mapping[str, Any]
+        if custom is not None:
+            resolved_custom = dict(custom)
+        elif "custom" in doc:
+            if not isinstance(doc["custom"], dict):
+                raise DeviceValidateError("REFUSED: release-meta.custom must be an object", code="integrity_error")
+            resolved_custom = doc["custom"]
+        else:
+            resolved_custom = {}
         return cls(
             host_id=host_id,
             host_key=host_key,
@@ -295,7 +310,7 @@ class GenerationMeta:
             projection_sha256=doc["projection_sha256"],
             schema_version=doc["goal_schema_version"],
             applied_at=doc["applied_at"],
-            custom=doc["custom"],
+            custom=resolved_custom,
         )
 
 
@@ -350,73 +365,202 @@ def _fsync_dir_strict(path: Path) -> None:
         os.close(fd)
 
 
-def _open_owned_dir_fd(path: Path, *, label: str, require_private: bool = False) -> int:
-    """Open `path` with `O_DIRECTORY|O_NOFOLLOW` and verify owner == `geteuid()` (and no group/world write)."""
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    try:
-        fd = os.open(os.fspath(path), flags)
-    except OSError as exc:
-        raise DeviceValidateError(f"REFUSED: cannot safely open {label} {path}: {exc}", code="integrity_error") from exc
-    try:
+def _open_dir_walk_fd(
+    path: Path,
+    *,
+    label: str,
+    require_owned: bool = False,
+    require_private: bool = False,
+    check_privileged_ancestors: bool = True,
+    allow_final_symlink: bool = False,
+) -> int:
+    """Walk `path` component-by-component from `/` via pinned `O_DIRECTORY|O_NOFOLLOW` dir-fds (Astra H3).
+
+    Eliminates check-then-open TOCTOU on intermediate symlinks:
+      - When `euid == 0` and `check_privileged_ancestors=True`, EVERY directory along the walk is
+        verified via `fstat(fd)` to be root-owned (`st_uid == 0`) with no group/world write bits
+        (`st_mode & 0o022 == 0`) BEFORE descending or reading any symlink inside it.
+      - Symlinks are only traversed if `allow_final_symlink` (for the final component) or an
+        intermediate component, and when `euid == 0` ONLY if the symlink itself is root-owned
+        inside an already-verified trusted parent (bounded to 16 hops).
+      - Returns the exact pinned `dir_fd` of the verified directory for `openat`/`renameat`/`fsync`.
+    """
+    euid = os.geteuid()
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    abs_str = os.path.abspath(os.fspath(path))
+    parts = [p for p in abs_str.split("/") if p and p != "."]
+    err_code = "integrity_error" if require_owned else "io_error"
+
+    def _verify_trusted_dir(fd: int, desc: str) -> os.stat_result:
         st = os.fstat(fd)
         if not stat.S_ISDIR(st.st_mode):
+            raise DeviceValidateError(f"REFUSED: {desc} is not a directory", code="integrity_error")
+        if check_privileged_ancestors and euid == 0:
+            if st.st_uid != 0 or (st.st_mode & 0o022):
+                raise DeviceValidateError(
+                    f"REFUSED: privileged directory {desc} has untrusted uid/mode "
+                    f"(uid={st.st_uid}, mode=0o{stat.S_IMODE(st.st_mode):o})",
+                    code="integrity_error",
+                )
+        return st
+
+    try:
+        cur_fd = os.open("/", root_flags)
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot open root directory for {label}: {exc}", code=err_code) from exc
+
+    symlink_hops = 0
+    try:
+        _verify_trusted_dir(cur_fd, f"ancestor '/' of {label}")
+        while parts:
+            seg = parts.pop(0)
+            is_final = len(parts) == 0
+            if seg == "..":
+                try:
+                    nxt_fd = os.open("..", root_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise DeviceValidateError(f"REFUSED: cannot traverse '..' for {label}: {exc}", code=err_code) from exc
+                os.close(cur_fd)
+                cur_fd = nxt_fd
+                _verify_trusted_dir(cur_fd, f"ancestor '..' of {label}")
+                continue
+            try:
+                nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                sym_errnos = (errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", -1))
+                if exc.errno in sym_errnos:
+                    try:
+                        lst = os.lstat(seg, dir_fd=cur_fd)
+                    except OSError as lexc:
+                        raise DeviceValidateError(
+                            f"REFUSED: cannot inspect {seg!r} on path to {label}: {lexc}", code=err_code
+                        ) from lexc
+                    if stat.S_ISLNK(lst.st_mode):
+                        if is_final and not allow_final_symlink:
+                            raise DeviceValidateError(
+                                f"REFUSED: {label} {path} must be a real directory (not a symlink)",
+                                code="integrity_error",
+                            )
+                        if check_privileged_ancestors and euid == 0 and lst.st_uid != 0:
+                            raise DeviceValidateError(
+                                f"REFUSED: untrusted symlink {seg!r} (uid={lst.st_uid}) on path to {label}",
+                                code="integrity_error",
+                            )
+                        symlink_hops += 1
+                        if symlink_hops > 16:
+                            raise DeviceValidateError(
+                                f"REFUSED: too many symlink hops resolving {label} {path}",
+                                code="integrity_error",
+                            )
+                        try:
+                            target = os.readlink(seg, dir_fd=cur_fd)
+                        except OSError as rexc:
+                            raise DeviceValidateError(
+                                f"REFUSED: cannot readlink {seg!r} for {label}: {rexc}", code="integrity_error"
+                            ) from rexc
+                        tparts = [p for p in target.split("/") if p and p != "."]
+                        if target.startswith("/"):
+                            try:
+                                new_root = os.open("/", root_flags)
+                            except OSError as rexc:
+                                raise DeviceValidateError(f"REFUSED: cannot open '/': {rexc}", code=err_code) from rexc
+                            os.close(cur_fd)
+                            cur_fd = new_root
+                            _verify_trusted_dir(cur_fd, f"ancestor '/' of {label}")
+                        parts = tparts + parts
+                        continue
+                raise DeviceValidateError(
+                    f"REFUSED: cannot safely open {label} {path}: {exc}", code=err_code
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            _verify_trusted_dir(cur_fd, f"component {seg!r} of {label}")
+
+        fst = os.fstat(cur_fd)
+        if not stat.S_ISDIR(fst.st_mode):
             raise DeviceValidateError(f"REFUSED: {label} {path} is not a directory", code="integrity_error")
-        euid = os.geteuid()
-        if st.st_uid != euid:
-            raise DeviceValidateError(
-                f"REFUSED: {label} {path} owned by uid {st.st_uid} != expected uid {euid}",
-                code="integrity_error",
-            )
-        if st.st_mode & 0o022:
-            raise DeviceValidateError(
-                f"REFUSED: {label} {path} has unsafe group/world write bits (0o{stat.S_IMODE(st.st_mode):o})",
-                code="integrity_error",
-            )
-        if require_private and (st.st_mode & 0o077):
-            raise DeviceValidateError(
-                f"REFUSED: {label} {path} must not grant group/other permissions (0o{stat.S_IMODE(st.st_mode):o})",
-                code="integrity_error",
-            )
-        return fd
+        if require_owned:
+            if fst.st_uid != euid:
+                raise DeviceValidateError(
+                    f"REFUSED: {label} {path} owned by uid {fst.st_uid} != expected uid {euid}",
+                    code="integrity_error",
+                )
+            if fst.st_mode & 0o022:
+                raise DeviceValidateError(
+                    f"REFUSED: {label} {path} has unsafe group/world write bits (0o{stat.S_IMODE(fst.st_mode):o})",
+                    code="integrity_error",
+                )
+            if require_private and (fst.st_mode & 0o077):
+                raise DeviceValidateError(
+                    f"REFUSED: {label} {path} must not grant group/other permissions (0o{stat.S_IMODE(fst.st_mode):o})",
+                    code="integrity_error",
+                )
+        return cur_fd
     except BaseException:
-        os.close(fd)
+        os.close(cur_fd)
         raise
 
 
+def _open_owned_dir_fd(
+    path: Path,
+    *,
+    label: str,
+    require_private: bool = False,
+    check_privileged_ancestors: bool = True,
+) -> int:
+    """Open `path` via trusted component walk (`O_DIRECTORY|O_NOFOLLOW`) and verify owner == `geteuid()`."""
+    return _open_dir_walk_fd(
+        path,
+        label=label,
+        require_owned=True,
+        require_private=require_private,
+        check_privileged_ancestors=check_privileged_ancestors,
+        allow_final_symlink=False,
+    )
+
+
 def _check_privileged_ancestors(path: Path, *, label: str) -> None:
-    """When running as root (euid==0), verify every ancestor is root-owned and non-group/world-writable."""
+    """When running as root (euid==0), walk `path` from `/` verifying every ancestor is root-owned and non-writable."""
     if os.geteuid() != 0:
         return
-    resolved = path.resolve()
-    for anc in (resolved, *resolved.parents):
-        try:
-            st = os.lstat(os.fspath(anc))
-        except OSError as exc:
-            raise DeviceValidateError(f"REFUSED: cannot stat ancestor {anc} of {label}: {exc}", code="integrity_error") from exc
-        if st.st_uid != 0 or (st.st_mode & 0o022):
-            raise DeviceValidateError(
-                f"REFUSED: privileged ancestor {anc} of {label} has untrusted uid/mode (uid={st.st_uid}, mode=0o{stat.S_IMODE(st.st_mode):o})",
-                code="integrity_error",
-            )
+    fd = _open_dir_walk_fd(
+        path,
+        label=label,
+        require_owned=False,
+        check_privileged_ancestors=True,
+        allow_final_symlink=True,
+    )
+    os.close(fd)
 
 
 def _resolve_state_dir(state_dir: Path, *, must_exist: bool = True) -> Path:
-    """Validate `state_dir` itself is not a symlink and return an absolute normalized path anchored at parent's realpath."""
+    """Validate `state_dir` itself is not a symlink (walking ancestors when existing) and return normalized absolute path."""
     try:
         st = os.lstat(os.fspath(state_dir))
     except FileNotFoundError:
         if must_exist:
             raise DeviceValidateError(f"REFUSED: state_dir does not exist: {state_dir}", code="integrity_error")
         parent = state_dir.parent
-        abs_parent = Path(os.path.realpath(os.fspath(parent))) if parent.exists() else parent.resolve()
+        if parent.exists():
+            _check_privileged_ancestors(parent, label="parent of state_dir")
+            abs_parent = Path(os.path.realpath(os.fspath(parent)))
+        else:
+            abs_parent = parent.resolve()
         return abs_parent / state_dir.name
     except OSError as exc:
         raise DeviceValidateError(f"REFUSED: cannot inspect state_dir {state_dir}: {exc}", code="integrity_error") from exc
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise DeviceValidateError(f"REFUSED: state_dir {state_dir} must be a real directory (not a symlink)", code="integrity_error")
-    abs_path = Path(os.path.realpath(os.fspath(state_dir)))
-    _check_privileged_ancestors(abs_path, label="state_dir")
-    return abs_path
+    fd = _open_dir_walk_fd(
+        state_dir,
+        label="state_dir",
+        require_owned=False,
+        check_privileged_ancestors=True,
+        allow_final_symlink=False,
+    )
+    os.close(fd)
+    return Path(os.path.realpath(os.fspath(state_dir)))
 
 
 def _ensure_owned_private_dir(path: Path, *, mode: int = 0o700, label: str = "directory") -> None:
@@ -470,21 +614,26 @@ def _assert_not_symlink_dir(path: Path, *, label: str) -> None:
         raise DeviceValidateError(f"REFUSED: {label} {path} must be a real directory (not a symlink)", code="integrity_error")
 
 
-def _atomic_write_file_strict(path: Path, data: bytes, *, mode: int = 0o600, check_parent_owner: bool = True) -> None:
-    """Atomically write bytes via a pinned parent dir-fd with `O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync`, `rename`, and parent `fsync`."""
+def _atomic_write_file_strict(
+    path: Path,
+    data: bytes,
+    *,
+    mode: int = 0o600,
+    check_parent_owner: bool = True,
+    check_privileged_ancestors: bool = True,
+) -> None:
+    """Atomically write bytes via a walked, pinned parent dir-fd (`O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync`, `rename`, parent `fsync`)."""
     parent = path.parent
     fname = path.name
     if not fname or fname in (".", "..") or "/" in fname or "\x00" in fname:
         raise DeviceValidateError(f"REFUSED: invalid output filename {fname!r}", code="usage_error", exit_code=EXIT_USAGE)
-    _check_privileged_ancestors(parent, label=f"parent of {fname}")
-    if check_parent_owner:
-        pfd = _open_owned_dir_fd(parent, label=f"parent of {fname}")
-    else:
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        try:
-            pfd = os.open(os.fspath(parent), flags)
-        except OSError as exc:
-            raise DeviceValidateError(f"REFUSED: cannot safely open parent {parent}: {exc}", code="io_error") from exc
+    pfd = _open_dir_walk_fd(
+        parent,
+        label=f"parent of {fname}",
+        require_owned=check_parent_owner,
+        check_privileged_ancestors=check_privileged_ancestors,
+        allow_final_symlink=False,
+    )
 
     tmp_name = f".{fname}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
     wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -528,20 +677,18 @@ def _atomic_write_file_strict(path: Path, data: bytes, *, mode: int = 0o600, che
 
 
 def _atomic_replace_symlink(link_path: Path, target_str: str, *, check_parent_owner: bool = True) -> None:
-    """Atomically replace a symlink via a pinned parent dir-fd + temp symlink + `os.replace` + parent `fsync`."""
+    """Atomically replace a symlink via a walked, pinned parent dir-fd + temp symlink + `os.replace` + parent `fsync`."""
     parent = link_path.parent
     lname = link_path.name
     if not lname or lname in (".", "..") or "/" in lname or "\x00" in lname:
         raise DeviceValidateError(f"REFUSED: invalid symlink name {lname!r}", code="usage_error", exit_code=EXIT_USAGE)
-    _check_privileged_ancestors(parent, label=f"parent of symlink {lname}")
-    if check_parent_owner:
-        pfd = _open_owned_dir_fd(parent, label=f"parent of symlink {lname}")
-    else:
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        try:
-            pfd = os.open(os.fspath(parent), flags)
-        except OSError as exc:
-            raise DeviceValidateError(f"REFUSED: cannot safely open parent {parent}: {exc}", code="io_error") from exc
+    pfd = _open_dir_walk_fd(
+        parent,
+        label=f"parent of symlink {lname}",
+        require_owned=check_parent_owner,
+        check_privileged_ancestors=True,
+        allow_final_symlink=False,
+    )
 
     tmp_name = f".{lname}.lnk-{os.getpid()}-{secrets.token_hex(8)}"
     try:
@@ -697,13 +844,102 @@ def _acquire_state_lock(
 # ---------------------------------------------------------------------------
 
 
+def _prescan_raw_ustar_headers(
+    raw_bytes: bytes,
+    *,
+    max_headers: int,
+    max_total_payload: int,
+    allow_dirs: bool,
+    label: str,
+) -> None:
+    """Walk raw 512-byte POSIX tar header blocks BEFORE `tarfile` sees them (Astra M1).
+
+    Rejects GNU longname/longlink/sparse (`L`/`K`/`S`), PAX (`x`/`g`), symlinks (`2`),
+    hardlinks (`1`), device/fifo (`3`/`4`/`6`), binary base-256 sizes, bad checksums,
+    truncated archives, or header counts > `max_headers` before `tarfile.TarInfo._proc_*`
+    can recursively process extension headers.
+    """
+    n = len(raw_bytes)
+    if n < 512 or (n % 512) != 0:
+        raise DeviceValidateError(
+            f"REFUSED: {label} size {n} is not a non-empty multiple of 512-byte tar blocks",
+            code="tar_unsafe",
+        )
+    allowed_types = (b"0", b"\x00", b"5") if allow_dirs else (b"0", b"\x00")
+    zero_block = b"\x00" * 512
+    off = 0
+    headers = 0
+    total_payload = 0
+    saw_eof = False
+    while off < n:
+        blk = raw_bytes[off : off + 512]
+        if blk == zero_block:
+            # Remaining trailing blocks up to end-of-archive must all be zero blocks.
+            rem = off + 512
+            while rem < n:
+                if raw_bytes[rem : rem + 512] != zero_block:
+                    raise DeviceValidateError(
+                        f"REFUSED: {label} contains non-zero trailing data after EOF marker",
+                        code="tar_unsafe",
+                    )
+                rem += 512
+            saw_eof = True
+            break
+        headers += 1
+        if headers > max_headers:
+            raise DeviceValidateError(
+                f"REFUSED: {label} exceeds raw header budget ({max_headers})",
+                code="tar_unsafe",
+            )
+        # Validate standard POSIX unsigned header checksum (bytes 148..156 treated as spaces).
+        raw_chksum = blk[148:156].rstrip(b"\x00 ").lstrip(b" ")
+        if not raw_chksum or any(b < ord("0") or b > ord("7") for b in raw_chksum):
+            raise DeviceValidateError(f"REFUSED: {label} has invalid tar header checksum field", code="tar_unsafe")
+        expected_chksum = int(raw_chksum.decode("ascii"), 8)
+        actual_chksum = sum(blk[:148]) + (8 * 32) + sum(blk[156:])
+        if actual_chksum != expected_chksum:
+            raise DeviceValidateError(f"REFUSED: {label} tar header checksum mismatch", code="tar_unsafe")
+
+        typeflag = blk[156:157]
+        if typeflag not in allowed_types:
+            raise DeviceValidateError(
+                f"REFUSED: {label} contains forbidden raw tar typeflag {typeflag!r} (extension/special headers disallowed)",
+                code="tar_unsafe",
+            )
+        # Strict octal size only (reject GNU base-256 0x80 high-bit encoding).
+        size_field = blk[124:136]
+        if size_field[0] & 0x80:
+            raise DeviceValidateError(f"REFUSED: {label} uses forbidden base-256 tar size encoding", code="tar_unsafe")
+        raw_size = size_field.rstrip(b"\x00 ").lstrip(b" ")
+        if not raw_size:
+            entry_size = 0
+        else:
+            if any(b < ord("0") or b > ord("7") for b in raw_size):
+                raise DeviceValidateError(f"REFUSED: {label} has invalid octal tar size", code="tar_unsafe")
+            entry_size = int(raw_size.decode("ascii"), 8)
+        if typeflag == b"5" and entry_size != 0:
+            raise DeviceValidateError(f"REFUSED: {label} directory entry has non-zero size", code="tar_unsafe")
+        total_payload += entry_size
+        if total_payload > max_total_payload:
+            raise DeviceValidateError(
+                f"REFUSED: {label} raw payload total exceeds cap ({max_total_payload})",
+                code="tar_unsafe",
+            )
+        padded = ((entry_size + 511) // 512) * 512
+        off += 512 + padded
+        if off > n:
+            raise DeviceValidateError(f"REFUSED: {label} is truncated inside member payload", code="tar_unsafe")
+    if headers == 0 or not saw_eof:
+        raise DeviceValidateError(f"REFUSED: {label} missing valid tar entries or EOF block", code="tar_unsafe")
+
+
 def _parse_and_validate_policy_tar_bytes(tar_bytes: bytes) -> dict[str, tuple[bool, int, bytes | None]]:
     """Stream-parse verified in-memory `policy-tree.tar` into `{rel_posix: (is_dir, mode, bytes_or_none)}`.
 
-    Enforces raw archive cap (`<= MAX_POLICY_TAR_TOTAL_BYTES`), streaming `tf.next()` member cap
-    (never calling `getmembers()`), zero PAX/GNU extended headers, only `REGTYPE`/`DIRTYPE`,
-    strict `policy/` confinement, zero special mode bits (`0o7000`), no duplicates/collisions,
-    and at least one regular file.
+    Enforces raw 512-byte ustar pre-scan (before `tarfile` sees any bytes), raw archive cap
+    (`<= MAX_POLICY_TAR_TOTAL_BYTES`), streaming `tf.next()` member cap (never `getmembers()`),
+    zero PAX/GNU extended headers, only `REGTYPE`/`DIRTYPE`, strict `policy/` confinement,
+    zero special mode bits (`0o7000`), no duplicates/collisions, and at least one regular file.
     """
     if not tar_bytes:
         raise DeviceValidateError("REFUSED: policy-tree.tar is empty", code="tar_unsafe")
@@ -712,6 +948,13 @@ def _parse_and_validate_policy_tar_bytes(tar_bytes: bytes) -> dict[str, tuple[bo
             f"REFUSED: policy-tree.tar raw size {len(tar_bytes)} exceeds {MAX_POLICY_TAR_TOTAL_BYTES}",
             code="tar_unsafe",
         )
+    _prescan_raw_ustar_headers(
+        tar_bytes,
+        max_headers=MAX_POLICY_TAR_MEMBERS,
+        max_total_payload=MAX_POLICY_TAR_TOTAL_BYTES,
+        allow_dirs=True,
+        label="policy-tree.tar",
+    )
     entries: dict[str, tuple[bool, int, bytes | None]] = {}
     dir_paths: set[str] = set()
     file_paths: set[str] = set()
@@ -1160,6 +1403,7 @@ def _validate_state_domains_v9(domains: Mapping[str, Any], *, supervisor: str) -
                 if supervisor == "launchd":
                     if (
                         set(uval.keys()) != {"domain", "run_at_load", "keep_alive"}
+                        or not isinstance(uval["domain"], str)
                         or uval["domain"] not in ALLOWED_LAUNCHD_DOMAINS
                         or not isinstance(uval["run_at_load"], bool)
                         or not isinstance(uval["keep_alive"], bool)
@@ -1169,6 +1413,7 @@ def _validate_state_domains_v9(domains: Mapping[str, Any], *, supervisor: str) -
                     if (
                         set(uval.keys()) != {"enabled", "restart", "wanted_by"}
                         or not isinstance(uval["enabled"], bool)
+                        or not isinstance(uval["restart"], str)
                         or uval["restart"] not in ALLOWED_SYSTEMD_RESTARTS
                         or not isinstance(uval["wanted_by"], str)
                         or len(uval["wanted_by"]) > 64
@@ -1230,7 +1475,13 @@ def _validate_state_domains_v9(domains: Mapping[str, Any], *, supervisor: str) -
             for uk, uo in uw_map.items():
                 if not isinstance(uk, str) or "\n" in uk:
                     raise DeviceValidateError(f"REFUSED: invalid unit-writer key {uk!r}", code="schema_invalid")
-                if not isinstance(uo, dict) or set(uo.keys()) != {"state", "writer"} or uo["state"] != "present" or uo["writer"] not in ALLOWED_WRITERS:
+                if (
+                    not isinstance(uo, dict)
+                    or set(uo.keys()) != {"state", "writer"}
+                    or uo["state"] != "present"
+                    or not isinstance(uo["writer"], str)
+                    or uo["writer"] not in ALLOWED_WRITERS
+                ):
                     raise DeviceValidateError(f"REFUSED: invalid unit-writer entry {uk!r}", code="schema_invalid")
                 writer = uo["writer"]
                 if supervisor == "launchd":
@@ -1268,6 +1519,7 @@ def validate_device_goal_file(
     max_schema_version: int = SUPPORTED_GOAL_SCHEMA_VERSION,
     expected_supervisor: str | None = None,
     prior_goal_doc: Mapping[str, Any] | None = None,
+    enforce_push_only_consent: bool = True,
 ) -> tuple[dict[str, Any], bytes]:
     """Validate canonical per-host goal file against full v9 schema + device trust invariants and project `host_specific.json`."""
     if len(goal_bytes) > MAX_GOAL_FILE_BYTES:
@@ -1379,7 +1631,9 @@ def validate_device_goal_file(
             if (
                 not isinstance(ak_val, dict)
                 or set(ak_val.keys()) != {"state", "role"}
+                or not isinstance(ak_val["state"], str)
                 or ak_val["state"] not in ("present", "absent")
+                or not isinstance(ak_val["role"], str)
                 or ak_val["role"] not in ("owner", "covered-signer")
             ):
                 raise DeviceValidateError(f"REFUSED: invalid advisor-key entry {kid!r}", code="schema_invalid")
@@ -1416,7 +1670,9 @@ def validate_device_goal_file(
             )
     _validate_state_domains_v9(domains, supervisor=sup_name)
 
-    # 8. Step 6 operator-tier push-only consent gate.
+    # 8. Step 6 operator-tier push-only consent gate (Astra H4: baseline authentication sets
+    # enforce_push_only_consent=False so an existing signed consented baseline is authenticated
+    # and passed as prior_goal_doc rather than being misclassified as disk damage).
     tp_map = dt_entries["trust-policy"]
     if not isinstance(tp_map, dict) or set(tp_map.keys()) != {"consent"}:
         raise DeviceValidateError("REFUSED: device-trust.trust-policy must contain exact singleton 'consent'", code="schema_invalid")
@@ -1425,11 +1681,12 @@ def validate_device_goal_file(
         not isinstance(tp_entry, dict)
         or set(tp_entry.keys()) != {"state", "tier", "local_yes_required"}
         or tp_entry["state"] != "present"
+        or not isinstance(tp_entry["tier"], str)
         or tp_entry["tier"] not in ALLOWED_TIERS
         or not isinstance(tp_entry["local_yes_required"], bool)
     ):
         raise DeviceValidateError("REFUSED: device-trust.trust-policy.consent invalid", code="schema_invalid")
-    if tp_entry["tier"] == "consented" or tp_entry["local_yes_required"]:
+    if enforce_push_only_consent and (tp_entry["tier"] == "consented" or tp_entry["local_yes_required"]):
         raise DeviceValidateError(
             "REFUSED: Step 6 push-only validator only applies operator/managed goals with local_yes_required=false "
             "(consented/local_yes_required=true requires Step 9 local approval)",
@@ -1530,6 +1787,7 @@ def init_device_state(
         _ensure_owned_private_dir(abs_state / "gen", mode=0o700, label="gen")
         _ensure_owned_private_dir(abs_state / "roots", mode=0o700, label="roots")
         _ensure_owned_private_dir(abs_state / "rejects", mode=0o700, label="rejects")
+        _ensure_owned_private_dir(abs_state / "staging", mode=0o700, label="staging")
         cfg = DeviceConfig(
             host_id=host_id,
             host_key=host_key,
@@ -1556,65 +1814,99 @@ def _discover_root_updates(
     release_dir: Path,
     *,
     current_root_version: int,
+    committed_root_version: int | None = None,
     saved_roots_dir: Path | None = None,
 ) -> tuple[bytes, ...]:
-    """Read consecutive `<N>.root.json` rotation files (`N = current_root_version + 1, ...`) from saved roots + release_dir."""
-    _assert_not_symlink_dir(release_dir, label="release_dir")
-    by_ver: dict[int, bytes] = {}
+    """Read consecutive `<N>.root.json` rotation files (`N = current_root_version + 1, ...`) from saved roots + release_dir.
 
+    Enforces filename-level count & consecutiveness checks BEFORE reading any file bodies (Astra M2),
+    bounds aggregate bytes (`MAX_ROOT_CHAIN_BYTES`), and treats saved `roots/<N>.root.json` as
+    authoritative ONLY for `N <= committed_root_version` so an uncommitted saved root never blocks a
+    re-cut rotation (Fable N2).
+    """
+    _assert_not_symlink_dir(release_dir, label="release_dir")
+    hwm_root_ver = current_root_version if committed_root_version is None else max(current_root_version, committed_root_version)
+
+    # 1. Scan filenames ONLY first to enforce step count and consecutiveness before touching file bytes!
+    saved_names_by_ver: dict[int, str] = {}
     if saved_roots_dir is not None and saved_roots_dir.exists():
         rfd = _open_owned_dir_fd(saved_roots_dir, label="roots", require_private=True)
         try:
-            saved_names = sorted(os.listdir(rfd))
+            saved_list = sorted(os.listdir(rfd))
         finally:
             os.close(rfd)
-        for name in saved_names:
+        for name in saved_list:
             m = ROOT_UPDATE_NAME_RE.match(name)
             if not m:
                 continue
             ver = int(m.group(1))
-            if ver > current_root_version:
-                raw = _read_owned_state_file(
-                    saved_roots_dir, (name,), max_bytes=_TUF.MAX_METADATA_BYTES, label=f"roots/{name}"
-                )
-                by_ver[ver] = raw
+            # Only saved roots pinned by durable HWM are authoritative for recovery (Fable N2).
+            if current_root_version < ver <= hwm_root_ver:
+                saved_names_by_ver[ver] = name
 
+    rel_names_by_ver: dict[int, str] = {}
     for name in sorted(os.listdir(os.fspath(release_dir))):
         m = ROOT_UPDATE_NAME_RE.match(name)
         if not m:
             continue
         ver = int(m.group(1))
         if ver > current_root_version:
-            try:
-                raw = _TUF.read_file_in_dir_nofollow(
-                    release_dir, (name,), max_bytes=_TUF.MAX_METADATA_BYTES, label=name
-                )
-            except _TUF.TufReleaseError as exc:
-                raise DeviceValidateError(str(exc), code="tuf_error") from exc
-            if ver in by_ver and not hmac.compare_digest(by_ver[ver], raw):
-                raise DeviceValidateError(
-                    f"REFUSED: conflicting root rotation {name} vs locally saved roots/{name}",
-                    code="tuf_error",
-                )
-            by_ver[ver] = raw
+            rel_names_by_ver[ver] = name
 
-    if not by_ver:
+    all_vers = sorted(set(saved_names_by_ver.keys()) | set(rel_names_by_ver.keys()))
+    if not all_vers:
         return ()
-    if len(by_ver) > MAX_ROOT_ROTATION_STEPS:
+    if len(all_vers) > MAX_ROOT_ROTATION_STEPS:
         raise DeviceValidateError(
-            f"REFUSED: too many root rotation files ({len(by_ver)} > {MAX_ROOT_ROTATION_STEPS})",
+            f"REFUSED: too many root rotation files ({len(all_vers)} > {MAX_ROOT_ROTATION_STEPS})",
             code="tuf_error",
         )
     expected_ver = current_root_version + 1
-    updates: list[bytes] = []
-    for ver in sorted(by_ver.keys()):
+    for ver in all_vers:
         if ver != expected_ver:
             raise DeviceValidateError(
                 f"REFUSED: non-consecutive root rotation chain (expected {expected_ver}.root.json, found {ver}.root.json)",
                 code="tuf_error",
             )
-        updates.append(by_ver[ver])
         expected_ver += 1
+
+    # 2. Now read bounded bytes in consecutive order, verifying aggregate chain cap.
+    updates: list[bytes] = []
+    total_chain_bytes = 0
+    for ver in all_vers:
+        saved_raw: bytes | None = None
+        if ver in saved_names_by_ver:
+            assert saved_roots_dir is not None
+            sname = saved_names_by_ver[ver]
+            saved_raw = _read_owned_state_file(
+                saved_roots_dir, (sname,), max_bytes=_TUF.MAX_METADATA_BYTES, label=f"roots/{sname}"
+            )
+        rel_raw: bytes | None = None
+        if ver in rel_names_by_ver:
+            rname = rel_names_by_ver[ver]
+            try:
+                rel_raw = _TUF.read_file_in_dir_nofollow(
+                    release_dir, (rname,), max_bytes=_TUF.MAX_METADATA_BYTES, label=rname
+                )
+            except _TUF.TufReleaseError as exc:
+                raise DeviceValidateError(str(exc), code="tuf_error") from exc
+        if saved_raw is not None and rel_raw is not None:
+            if not hmac.compare_digest(saved_raw, rel_raw):
+                raise DeviceValidateError(
+                    f"REFUSED: conflicting root rotation {ver}.root.json vs committed roots/{ver}.root.json",
+                    code="tuf_error",
+                )
+            chosen = saved_raw
+        else:
+            chosen = saved_raw if saved_raw is not None else rel_raw
+        assert chosen is not None
+        total_chain_bytes += len(chosen)
+        if total_chain_bytes > MAX_ROOT_CHAIN_BYTES:
+            raise DeviceValidateError(
+                f"REFUSED: aggregate root rotation chain exceeds {MAX_ROOT_CHAIN_BYTES} bytes",
+                code="tuf_error",
+            )
+        updates.append(chosen)
     return tuple(updates)
 
 
@@ -1673,13 +1965,26 @@ def bundle_host_release(release_dir: Path, *, host_id: str, out_bundle_path: Pat
     return bundle_bytes
 
 
-def _unpack_host_bundle_safely(bundle_bytes: bytes, *, host_id: str, dest_dir: Path) -> None:
-    """Stream-unpack a per-host release bundle into fresh `dest_dir`, rejecting PAX/GNU headers and unexpected paths."""
+def _unpack_host_bundle_safely(
+    bundle_bytes: bytes,
+    *,
+    host_id: str,
+    dest_dir: Path,
+    check_privileged_ancestors: bool = True,
+) -> None:
+    """Pre-scan raw 512-byte ustar blocks (Astra M1) and stream-unpack a per-host bundle into private `dest_dir`."""
     if not bundle_bytes or len(bundle_bytes) > MAX_BUNDLE_BYTES:
         raise DeviceValidateError(
             f"REFUSED: host bundle size invalid ({len(bundle_bytes)} bytes)",
             code="tar_unsafe",
         )
+    _prescan_raw_ustar_headers(
+        bundle_bytes,
+        max_headers=MAX_BUNDLE_MEMBERS,
+        max_total_payload=MAX_BUNDLE_BYTES,
+        allow_dirs=False,
+        label="host bundle",
+    )
     allowed_exact = {
         "root.json",
         "timestamp.json",
@@ -1735,7 +2040,13 @@ def _unpack_host_bundle_safely(bundle_bytes: bytes, *, host_id: str, dest_dir: P
             if len(data) != info.size:
                 raise DeviceValidateError(f"REFUSED: truncated entry {name!r} in host bundle", code="tar_unsafe")
             out_path = dest_dir / Path(*name.split("/"))
-            _atomic_write_file_strict(out_path, data, mode=0o600)
+            _atomic_write_file_strict(
+                out_path,
+                data,
+                mode=0o600,
+                check_parent_owner=True,
+                check_privileged_ancestors=check_privileged_ancestors,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1885,6 +2196,22 @@ def _cleanup_stale_tmp_generations(gen_root: Path) -> None:
                 pass
 
 
+def _prune_old_generations(gen_root: Path, *, keep_active: str, max_retained: int = MAX_RETAINED_GENERATIONS) -> None:
+    """Prune superseded committed generations under `<state_dir>/gen/`, keeping `keep_active` + newest predecessors (Fable L9)."""
+    committed: list[tuple[int, str]] = []
+    for name in os.listdir(os.fspath(gen_root)):
+        if name == keep_active or not GEN_DIR_NAME_RE.match(name):
+            continue
+        ver = int(name.split("-", 1)[0])
+        committed.append((ver, name))
+    committed.sort(reverse=True)
+    for _ver, old_name in committed[max(0, max_retained - 1) :]:
+        try:
+            shutil.rmtree(os.fspath(gen_root / old_name), ignore_errors=True)
+        except OSError:
+            pass
+
+
 def verify_current_generation(
     state_dir: Path,
     *,
@@ -1896,9 +2223,12 @@ def verify_current_generation(
 
     Enforces:
       - Missing `hwm.json` while `current` (or any committed generation) exists -> FAIL CLOSED (Astra H3 / Fable M2).
+      - Durable `hwm.json` without `current` symlink (incomplete promotion) -> FAIL CLOSED when `require_hwm_match` (Astra L1).
       - Persisted `targets.json` SHA-256 == `hwm.targets_sha256` AND valid TUF `targets` signature against verified root (Astra H4).
       - `goal.json` and `policy-tree.tar` match signed `targets.json` length + SHA-256 entries AND `release-meta.json`.
-      - Full v9 goal-file validation + projection SHA-256 match + strict `verify_extracted_policy_tree` (dir modes, uid, `st_nlink==1`).
+      - Derives `meta.custom` from authenticated `targets.json` (so `release-meta.json` stays bounded; Astra M3).
+      - Full v9 goal-file validation (with `enforce_push_only_consent=False` so an existing signed consented baseline
+        authenticates cleanly for the downgrade check; Astra H4) + projection SHA-256 + strict `verify_extracted_policy_tree`.
     """
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
     cfg = config or _load_device_config(abs_state)
@@ -1907,6 +2237,11 @@ def verify_current_generation(
         if hwm is None and _has_any_committed_generation(abs_state):
             raise DeviceValidateError(
                 "REFUSED: committed generation exists under gen/ without durable hwm.json",
+                code="integrity_error",
+            )
+        if hwm is not None and require_hwm_match:
+            raise DeviceValidateError(
+                f"REFUSED: durable hwm.json (v{hwm.targets_version}) exists without active current generation (incomplete promotion)",
                 code="integrity_error",
             )
         return None
@@ -1927,26 +2262,6 @@ def verify_current_generation(
         abs_state, (*gen_rel, "policy-tree.tar"), max_bytes=MAX_POLICY_TAR_TOTAL_BYTES, label="policy-tree.tar"
     )
 
-    meta = GenerationMeta.from_bytes(meta_raw)
-    expected_gen_name = f"{meta.release_version}-{meta.targets_sha256[:16]}"
-    if gen_name != expected_gen_name:
-        raise DeviceValidateError(
-            f"REFUSED: current generation name {gen_name!r} != release-meta identity {expected_gen_name!r}",
-            code="integrity_error",
-        )
-    if meta.host_id != cfg.host_id or not hmac.compare_digest(meta.host_key, cfg.host_key):
-        raise DeviceValidateError("REFUSED: current generation host identity mismatches device-config.json", code="integrity_error")
-
-    # Authenticate persisted targets.json against HWM and TUF targets role key (Astra H4)!
-    actual_targets_sha = _TUF.sha256_hex(targets_bytes)
-    if not hmac.compare_digest(actual_targets_sha, meta.targets_sha256):
-        raise DeviceValidateError("REFUSED: current generation targets.json SHA-256 mismatches release-meta.json", code="integrity_error")
-    if require_hwm_match:
-        if meta.release_version != hwm.targets_version or not hmac.compare_digest(actual_targets_sha, hwm.targets_sha256):
-            raise DeviceValidateError(
-                f"REFUSED: current generation v{meta.release_version} mismatches durable HWM v{hwm.targets_version}",
-                code="integrity_error",
-            )
     try:
         tgt_doc = _TUF.parse_canonical_json_bytes(targets_bytes, label="generation targets.json")
         tgt_signed, tgt_sigs = _TUF._validate_envelope(tgt_doc, expected_type="targets", label="generation targets.json")
@@ -1960,6 +2275,30 @@ def verify_current_generation(
         )
     except _TUF.TufReleaseError as exc:
         raise DeviceValidateError(str(exc), code="integrity_error") from exc
+
+    tgt_custom = tgt_signed.get("custom")
+    if not isinstance(tgt_custom, dict):
+        raise DeviceValidateError("REFUSED: generation targets.json missing custom object", code="integrity_error")
+    meta = GenerationMeta.from_bytes(meta_raw, custom=tgt_custom)
+    expected_gen_name = f"{meta.release_version}-{meta.targets_sha256[:16]}"
+    if gen_name != expected_gen_name:
+        raise DeviceValidateError(
+            f"REFUSED: current generation name {gen_name!r} != release-meta identity {expected_gen_name!r}",
+            code="integrity_error",
+        )
+    if meta.host_id != cfg.host_id or not hmac.compare_digest(meta.host_key, cfg.host_key):
+        raise DeviceValidateError("REFUSED: current generation host identity mismatches device-config.json", code="integrity_error")
+
+    # Authenticate persisted targets.json against HWM and release-meta.json (Astra H4)!
+    actual_targets_sha = _TUF.sha256_hex(targets_bytes)
+    if not hmac.compare_digest(actual_targets_sha, meta.targets_sha256):
+        raise DeviceValidateError("REFUSED: current generation targets.json SHA-256 mismatches release-meta.json", code="integrity_error")
+    if require_hwm_match:
+        if meta.release_version != hwm.targets_version or not hmac.compare_digest(actual_targets_sha, hwm.targets_sha256):
+            raise DeviceValidateError(
+                f"REFUSED: current generation v{meta.release_version} mismatches durable HWM v{hwm.targets_version}",
+                code="integrity_error",
+            )
 
     if tgt_signed.get("version") != meta.release_version:
         raise DeviceValidateError("REFUSED: generation targets.json version mismatches release-meta.json", code="integrity_error")
@@ -1995,6 +2334,7 @@ def verify_current_generation(
         policy_tar_bytes=tar_bytes,
         max_schema_version=cfg.max_schema_version,
         expected_supervisor=cfg.expected_supervisor,
+        enforce_push_only_consent=False,
     )
     if not hmac.compare_digest(_TUF.sha256_hex(projection_bytes), meta.projection_sha256):
         raise DeviceValidateError("REFUSED: re-projected host_specific.json SHA-256 mismatches release-meta.json", code="integrity_error")
@@ -2020,10 +2360,19 @@ def verify_and_apply_release(
     current_time = now or datetime.datetime.now(datetime.timezone.utc)
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
 
-    # Fable L9: Parse/unpack unsigned outer bundle BEFORE taking the state lock so slow/hostile
-    # bundles never starve convergence `run`!
+    # Fable L9 + Astra H2: Parse/unpack unsigned outer bundle BEFORE taking the state lock so slow/hostile
+    # bundles never starve convergence `run`. On non-dry-run `apply`, stage inside `<state_dir>/staging/`
+    # (whose ancestors are already root-owned non-writable); on read-only `verify`/`--dry-run`, use a
+    # private `0o700` temp dir without rejecting `/tmp`'s sticky `01777` parent.
     cfg_pre = _load_device_config(abs_state)
-    with tempfile.TemporaryDirectory(prefix="tendcf-apply-") as tmp_root:
+    staging_parent: str | None = None
+    bundle_check_ancestors = False
+    if is_bundle and not dry_run:
+        staging_root = abs_state / "staging"
+        _ensure_owned_private_dir(staging_root, mode=0o700, label="staging")
+        staging_parent = os.fspath(staging_root)
+        bundle_check_ancestors = True
+    with tempfile.TemporaryDirectory(prefix="tendcf-apply-", dir=staging_parent) as tmp_root:
         tmp_dir = Path(tmp_root)
         os.chmod(os.fspath(tmp_dir), 0o700)
         unpacked_bundle_dir: Path | None = None
@@ -2038,7 +2387,12 @@ def verify_and_apply_release(
                 except _TUF.TufReleaseError as exc:
                     raise DeviceValidateError(str(exc), code="io_error") from exc
             unpacked_bundle_dir = tmp_dir / "bundle"
-            _unpack_host_bundle_safely(bundle_bytes, host_id=cfg_pre.host_id, dest_dir=unpacked_bundle_dir)
+            _unpack_host_bundle_safely(
+                bundle_bytes,
+                host_id=cfg_pre.host_id,
+                dest_dir=unpacked_bundle_dir,
+                check_privileged_ancestors=bundle_check_ancestors,
+            )
 
         with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
             try:
@@ -2099,6 +2453,7 @@ def verify_and_apply_release(
                 root_updates = _discover_root_updates(
                     release_dir,
                     current_root_version=cur_root.version,
+                    committed_root_version=prev_hwm.root_version if prev_hwm is not None else cur_root.version,
                     saved_roots_dir=roots_dir if roots_dir.exists() else None,
                 )
                 try:
@@ -2175,6 +2530,22 @@ def verify_and_apply_release(
                 policy_tar_bytes = verified.target_bytes[policy_target_path]
                 goal_bytes = verified.target_bytes[host_goal_target_path]
 
+                # Astra H4 + Fable N3: When prior baseline consent is unknowable (active generation is damaged
+                # OR durable HWM exists without an active `current` generation), allow ONLY exact authenticated
+                # repair of the HWM-pinned release before permitting any advance to a newer release!
+                same_release_as_hwm = (
+                    prev_hwm is not None
+                    and verified.targets.version == prev_hwm.targets_version
+                    and hmac.compare_digest(verified.targets.sha256, prev_hwm.targets_sha256)
+                )
+                prior_consent_unknowable = prev_hwm is not None and prior_goal_doc is None
+                if prior_consent_unknowable and not same_release_as_hwm:
+                    raise DeviceValidateError(
+                        f"REFUSED: cannot advance from v{prev_hwm.targets_version} to v{verified.targets.version} "
+                        "while active generation is damaged or incomplete; re-apply the exact pinned release to repair first",
+                        code="integrity_error",
+                    )
+
                 # Validate policy-tree.tar structure BEFORE mutating anything (also runs on --dry-run!).
                 _parse_and_validate_policy_tar_bytes(policy_tar_bytes)
 
@@ -2186,6 +2557,7 @@ def verify_and_apply_release(
                     max_schema_version=cfg.max_schema_version,
                     expected_supervisor=cfg.expected_supervisor,
                     prior_goal_doc=prior_goal_doc,
+                    enforce_push_only_consent=True,
                 )
 
                 goal_sha = _TUF.sha256_hex(goal_bytes)
@@ -2196,11 +2568,6 @@ def verify_and_apply_release(
                 gen_name = f"{rel_ver}-{tgt_sha[:16]}"
                 root_rotated = verified.root.version > cur_root.version
 
-                same_release_as_hwm = (
-                    prev_hwm is not None
-                    and rel_ver == prev_hwm.targets_version
-                    and hmac.compare_digest(tgt_sha, prev_hwm.targets_sha256)
-                )
                 current_already_matches = (
                     not current_damaged
                     and prior_meta is not None
@@ -2309,10 +2676,18 @@ def verify_and_apply_release(
                     )
                     _atomic_write_file_strict(
                         stage_dir / "release-meta.json",
-                        _TUF.jcs_bytes(gen_meta.to_dict()),
+                        _TUF.jcs_bytes(gen_meta.to_persisted_dict()),
                         mode=0o600,
                     )
                     _fsync_dir_strict(stage_dir)
+
+                    # Crash-safe commit order (Astra H1 + Fable N1 + Astra H2 + Fable H1):
+                    #   1) Commit roots/<ver>.root.json -> hwm.json (CAS) -> trusted-root.json BEFORE
+                    #      renaming stage_dir into gen/<gen_name> so a first-apply failure in HWM commit
+                    #      leaves ONLY `.tmp-*` (never a committed generation dir without hwm.json!).
+                    #   2) Rename stage_dir -> gen/<gen_name> and fsync gen/.
+                    #   3) Atomically swap ONE generation symlink `<state_dir>/current` -> `gen/<gen_name>`.
+                    _commit_root_and_hwm()
                     if os.path.lexists(os.fspath(final_gen_dir)):
                         old_aside_dir = gen_root / f".old-{gen_name}-{os.getpid()}-{secrets.token_hex(6)}"
                         os.replace(os.fspath(final_gen_dir), os.fspath(old_aside_dir))
@@ -2329,11 +2704,6 @@ def verify_and_apply_release(
                 if old_aside_dir is not None:
                     shutil.rmtree(os.fspath(old_aside_dir), ignore_errors=True)
 
-                # Crash-safe commit order:
-                #   1) roots/<ver>.root.json -> hwm.json -> trusted-root.json (Astra H1 + Fable M1)
-                #   2) ONE single atomic generation symlink `<state_dir>/current` (Astra H2 + Fable H1)
-                #   3) atomic `host_specific.json` + optional external `--policy-symlink` -> `<abs_state>/current/policy`
-                _commit_root_and_hwm()
                 _atomic_replace_symlink(abs_state / "current", f"gen/{gen_name}")
                 if projection_out is not None:
                     _atomic_write_file_strict(projection_out, projection_bytes, mode=0o600, check_parent_owner=False)
@@ -2343,6 +2713,7 @@ def verify_and_apply_release(
                         str(abs_state / "current" / "policy"),
                         check_parent_owner=False,
                     )
+                _prune_old_generations(gen_root, keep_active=gen_name)
                 return {**result_base, "status": "repaired" if current_damaged else "applied"}
             except DeviceValidateError as err:
                 if record_rejects and not dry_run and err.code not in ("lock_timeout", "usage_error"):
@@ -2523,8 +2894,9 @@ def run_converge(
                 _terminate_process_group(proc.pid, proc)
                 raw_rc = EXIT_TIMEOUT
             else:
-                # If a signal was forwarded or background descendants linger after leader exit on signal, clean up.
-                if received_signal and _pgroup_alive(proc.pid):
+                # Astra M4: clean up surviving process-group members whenever a signal was forwarded OR
+                # the child leader died directly from a signal (raw_rc < 0)!
+                if (received_signal or raw_rc < 0) and _pgroup_alive(proc.pid):
                     _terminate_process_group(proc.pid, proc)
         except BaseException:
             if proc is not None:
@@ -2547,7 +2919,7 @@ def run_converge(
 
         report = {
             "status": "timeout" if timed_out else ("ok" if rc == 0 else "child_failed"),
-            "complete": (not timed_out) and (not received_signal),
+            "complete": (not timed_out) and (not received_signal) and (raw_rc >= 0),
             "exit_code": rc,
             "generation": gen_name,
             "release_version": meta.release_version,
