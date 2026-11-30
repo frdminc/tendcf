@@ -811,3 +811,15 @@ moved on since.
   map D46.)
 - **The latency numbers in §7 are a proposal.** They become the requirement
   when the operator confirms them on #2.
+
+**Errata (2026-11-29, Steps 6e & 6f landed).** The Step 6 release pipeline and
+on-device push-apply validator are now implemented as pure-stdlib (`python3 -I -S`)
+tools isolated from `compiler/`/`plugins/` (enforced by
+`tools/device_boundary_lint.py`): `tools/tuf_release.py` (TUF-subset signing,
+verification, root rotation, and durable HWM), `tools/release_pipeline.py`
+(plugin-free Job B′/Job B release gates, paired with `compiler/tendcf/release_job_a.py`
+and `deploy/ci/site-private-{job-a,release}.yml`), and `tools/tendcf_validate.py`
+(on-device TUF + goal-file + `policy-tree.tar` verification, per-host `bundle-host`/`push`,
+atomic generation/`host_specific.json` publication, and non-blocking `run` convergence
+wrapper for Step 6 operator hosts). Step 8 pull transport, Step 9 consented-tier
+local approval handoff, and live site-private deployment remain later stages.
