@@ -13,10 +13,17 @@ Implements Step 6c (`docs/architecture/change-process.md` §2 rules 2, 3, 6; §6
     `protocol.https.allow=always`, `http.followRedirects=false`,
     `transfer.fsckObjects=true`, `fetch.fsckObjects=true`,
     `core.hooksPath=/dev/null`, `core.symlinks=false`, `submodule.recurse=false`,
+    `maintenance.auto=false`, `maintenance.autoDetach=false`, `gc.auto=0`,
+    `gc.autoDetach=false`, `fetch.writeCommitGraph=false`,
     `GIT_TERMINAL_PROMPT=0`, `--no-tags`, `--no-replace-objects`, ambient `GIT_*`
     stripped) into a private `0700` temporary bare repository inside a dedicated
-    process group (`start_new_session=True`), killing the entire process tree on
-    timeout or pack-storage budget breach (`MAX_FETCH_REPO_BYTES`).
+    process group (`start_new_session=True`), terminating any lingering same-pgid
+    children before reaping the leader (issue #139: observed on Ubuntu 24.04 ARM
+    run 46336960638 and reproduced via Git 2.56.1 Trace2 on macOS ARM64 where
+    default `git fetch` spawned detached `git maintenance run --auto --detach`)
+    and killing the entire process tree on timeout or pack-storage budget breach
+    (`MAX_FETCH_REPO_BYTES`). Temporary-directory cleanup preserves any primary
+    fetch/verification exception while also reporting cleanup failures.
   - **Gate 1 Rule 3 provenance + descent proof:** verifies offline inside the
     ephemeral bare repo that `locked.rev` exists, is an ancestor of the fetched
     `ref` tip (`git merge-base --is-ancestor`), has `rev^{tree} == locked.tree`,
@@ -33,6 +40,7 @@ import hmac
 import math
 import os
 import selectors
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -122,9 +130,29 @@ def _online_https_git_env(bare_repo: Path) -> dict[str, str]:
     return env
 
 
+_NO_AUTO_MAINTENANCE_GIT_CONFIG = (
+    "maintenance.auto=false",
+    "maintenance.autoDetach=false",
+    "gc.auto=0",
+    "gc.autoDetach=false",
+    "fetch.writeCommitGraph=false",
+)
+
+_EPHEMERAL_REPO_CONFIG_FOOTER = (
+    "\n[maintenance]\n"
+    "\tauto = false\n"
+    "\tautoDetach = false\n"
+    "[gc]\n"
+    "\tauto = 0\n"
+    "\tautoDetach = false\n"
+    "[fetch]\n"
+    "\twriteCommitGraph = false\n"
+)
+
+
 def _online_https_git_cmd(bare_repo: Path, url: str, refspec: str) -> list[str]:
-    """Hardened HTTPS-only `git fetch` argv with no redirects, fsck, no hooks, no symlinks, no tags."""
-    return [
+    """Hardened HTTPS-only `git fetch` argv with no redirects, fsck, hooks, symlinks, tags, or auto-maintenance."""
+    cmd = [
         "git",
         "-C",
         str(bare_repo),
@@ -147,13 +175,20 @@ def _online_https_git_cmd(bare_repo: Path, url: str, refspec: str) -> list[str]:
         "core.symlinks=false",
         "-c",
         "submodule.recurse=false",
-        "fetch",
-        "--no-tags",
-        "--no-recurse-submodules",
-        "--",
-        url,
-        refspec,
     ]
+    for cfg in _NO_AUTO_MAINTENANCE_GIT_CONFIG:
+        cmd.extend(["-c", cfg])
+    cmd.extend(
+        [
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--",
+            url,
+            refspec,
+        ]
+    )
+    return cmd
 
 
 def _dir_storage_bytes(root: Path) -> int:
@@ -191,6 +226,60 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=5.0)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _wait_and_clean_process_group(
+    proc: subprocess.Popen[bytes],
+    *,
+    deadline: float,
+    timeout: float,
+    label: str,
+    watch_dir: Path | None = None,
+    max_watch_bytes: int | None = None,
+) -> int:
+    """Wait for `proc` to exit and terminate any lingering same-pgid children before reaping `proc`.
+
+    Using `waitid(..., WEXITED | WNOWAIT | WNOHANG)` keeps `proc` as an unreaped zombie
+    while we signal its process group, pinning `proc.pid` against OS PID recycling.
+    """
+    if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+        sleep_s = 0.002
+        while True:
+            if watch_dir is not None and max_watch_bytes is not None:
+                used = _dir_storage_bytes(watch_dir)
+                if used > max_watch_bytes:
+                    _kill_process_tree(proc)
+                    raise LockFetchError(
+                        f"{label}: fetched pack/object storage ({used} bytes) exceeded "
+                        f"limit ({max_watch_bytes} bytes)"
+                    )
+            try:
+                si = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+            except ChildProcessError:
+                break
+            if si is not None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_process_tree(proc)
+                raise LockFetchError(f"{label}: timed out after {timeout}s")
+            time.sleep(min(sleep_s, remaining))
+            sleep_s = min(sleep_s * 2.0, 0.02)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        return proc.wait(timeout=5.0)
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        _kill_process_tree(proc)
+        raise LockFetchError(f"{label}: timed out after {timeout}s")
+    try:
+        return proc.wait(timeout=remaining)
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_tree(proc)
+        raise LockFetchError(f"{label}: timed out after {timeout}s") from exc
 
 
 def _run_bounded_process(
@@ -264,15 +353,14 @@ def _run_bounded_process(
                         take = chunk[: max_stderr_bytes - err_bytes]
                         err_chunks.append(take)
                         err_bytes += len(take)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            _kill_process_tree(proc)
-            raise LockFetchError(f"{label}: timed out after {timeout}s")
-        try:
-            rc = proc.wait(timeout=remaining)
-        except subprocess.TimeoutExpired as exc:
-            _kill_process_tree(proc)
-            raise LockFetchError(f"{label}: timed out after {timeout}s") from exc
+        rc = _wait_and_clean_process_group(
+            proc,
+            deadline=deadline,
+            timeout=timeout,
+            label=label,
+            watch_dir=watch_dir,
+            max_watch_bytes=max_watch_bytes,
+        )
         if watch_dir is not None and max_watch_bytes is not None:
             used = _dir_storage_bytes(watch_dir)
             if used > max_watch_bytes:
@@ -282,7 +370,7 @@ def _run_bounded_process(
                 )
         return rc, b"".join(out_chunks), b"".join(err_chunks)
     except BaseException:
-        if proc.poll() is None:
+        if proc.returncode is None:
             _kill_process_tree(proc)
         raise
     finally:
@@ -292,9 +380,13 @@ def _run_bounded_process(
 
 
 def _init_ephemeral_bare_repo(bare_repo: Path, *, hash_len: int, timeout: float) -> None:
-    cmd = ["git", "init", "--bare", "--template=", str(bare_repo)]
+    cmd = ["git"]
+    for cfg in _NO_AUTO_MAINTENANCE_GIT_CONFIG:
+        cmd.extend(["-c", cfg])
+    cmd.extend(["init", "--bare", "--template="])
     if hash_len == 64:
-        cmd.insert(3, "--object-format=sha256")
+        cmd.append("--object-format=sha256")
+    cmd.append(str(bare_repo))
     env = {
         "PATH": os.environ.get("PATH", os.defpath),
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -307,6 +399,15 @@ def _init_ephemeral_bare_repo(bare_repo: Path, *, hash_len: int, timeout: float)
     if rc != 0:
         detail = (err or out).decode("utf-8", errors="replace").strip()
         raise LockFetchError(f"cannot initialize ephemeral bare git repo: {detail}")
+    # Also persist the no-auto-maintenance settings in the ephemeral bare repo's
+    # local config so no subsequent git subcommand can spawn detached maintenance.
+    with (bare_repo / "config").open("a", encoding="utf-8") as cfg_fp:
+        cfg_fp.write(_EPHEMERAL_REPO_CONFIG_FOOTER)
+
+
+def _cleanup_ephemeral_dir(path: Path) -> None:
+    """Remove the ephemeral fetch directory tree."""
+    shutil.rmtree(path)
 
 
 def _run_https_fetch(
@@ -364,9 +465,12 @@ def fetch_locked_input_from_remote(
         # Always contact the exact approved endpoint declared by the site trust root.
         fetch_url = trust_root.tendcf_url
 
-    with tempfile.TemporaryDirectory(prefix="tendcf-fetch-") as td:
-        os.chmod(td, 0o700)
-        bare_repo = Path(td) / "repo.git"
+    td_path = Path(tempfile.mkdtemp(prefix="tendcf-fetch-"))
+    primary_exc: BaseException | None = None
+    result: FetchedInputResult | None = None
+    try:
+        os.chmod(td_path, 0o700)
+        bare_repo = td_path / "repo.git"
         _init_ephemeral_bare_repo(bare_repo, hash_len=len(locked.rev), timeout=timeout)
 
         label = f"fetch pinned input {locked.name!r} ({fetch_url} ref {locked.ref!r})"
@@ -468,7 +572,7 @@ def fetch_locked_input_from_remote(
                 site_root_fd=site_root_fd,
             )
 
-        return FetchedInputResult(
+        result = FetchedInputResult(
             input_name=locked.name,
             namespace=locked.namespace,
             url=fetch_url,
@@ -479,3 +583,30 @@ def fetch_locked_input_from_remote(
             is_descendant_of_previous=is_descendant,
             verified_cache=verified_cache,
         )
+    except BaseException as exc:
+        primary_exc = exc
+        raise
+    finally:
+        cleanup_exc: OSError | None = None
+        try:
+            _cleanup_ephemeral_dir(td_path)
+        except OSError as exc:
+            cleanup_exc = exc
+        if cleanup_exc is not None:
+            if primary_exc is None:
+                raise LockFetchError(
+                    f"fetch and verification of {locked.name!r} succeeded, "
+                    f"but temporary fetch directory cleanup failed: {cleanup_exc}"
+                ) from cleanup_exc
+            if isinstance(primary_exc, LockfileError):
+                raise type(primary_exc)(
+                    f"{primary_exc}; additionally, temporary fetch directory "
+                    f"cleanup failed: {cleanup_exc}"
+                ) from primary_exc
+            if isinstance(primary_exc, Exception):
+                raise LockFetchError(
+                    f"fetch failed ({type(primary_exc).__name__}: {primary_exc}); "
+                    f"additionally, temporary fetch directory cleanup failed: {cleanup_exc}"
+                ) from primary_exc
+    assert result is not None
+    return result

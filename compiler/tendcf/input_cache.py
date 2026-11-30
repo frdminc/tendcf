@@ -673,6 +673,14 @@ def _offline_git_base_cmd(resolved_repo: Path) -> list[str]:
         "core.hooksPath=/dev/null",
         "-c",
         "core.fsmonitor=false",
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "maintenance.autoDetach=false",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "gc.autoDetach=false",
     ]
 
 

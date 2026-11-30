@@ -1477,3 +1477,297 @@ def test_round3_regressions_a1_a3_a4_a5_a6(tmp_path: Path) -> None:
         '{ u = "myhttps://example.com/x"; }',
     ):
         assert scan_nix_source(benign_str, "a5-ok.nix") == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Issue #139: ephemeral fetch Git lifecycle, pgid reaping & cleanup error preservation
+# ---------------------------------------------------------------------------
+
+
+def test_issue139_fetch_disables_auto_maintenance_and_trace2_spawns_none(tmp_path: Path) -> None:
+    from tendcf.input_cache import _offline_git_base_cmd
+    from tendcf.lock_fetch import _NO_AUTO_MAINTENANCE_GIT_CONFIG, _init_ephemeral_bare_repo
+
+    upstream = tmp_path / "upstream"
+    rev, tree = _init_git_repo(upstream, {"README.md": (b"hello\n", 0o644)}, branch="master")
+
+    bare = tmp_path / "ephemeral" / "repo.git"
+    bare.parent.mkdir(parents=True)
+    _init_ephemeral_bare_repo(bare, hash_len=len(rev), timeout=30.0)
+
+    # 1. Online fetch argv, offline verification argv, and bare repo config all disable auto-maintenance/gc.
+    online_cmd = _online_https_git_cmd(
+        bare,
+        "https://github.com/frdminc/tendcf",
+        "+refs/heads/master:refs/remotes/tendcf/pinned-ref",
+    )
+    for cfg in _NO_AUTO_MAINTENANCE_GIT_CONFIG:
+        assert cfg in online_cmd
+
+    offline_cmd = _offline_git_base_cmd(bare)
+    for cfg in ("maintenance.auto=false", "maintenance.autoDetach=false", "gc.auto=0", "gc.autoDetach=false"):
+        assert cfg in offline_cmd
+
+    cfg_env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CEILING_DIRECTORIES": str(bare.parent),
+    }
+    for key, expected in (
+        ("maintenance.auto", "false"),
+        ("maintenance.autoDetach", "false"),
+        ("gc.auto", "0"),
+        ("gc.autoDetach", "false"),
+        ("fetch.writeCommitGraph", "false"),
+    ):
+        val = subprocess.check_output(
+            ["git", "-C", str(bare), "config", "--local", "--get", key],
+            text=True,
+            env=cfg_env,
+        ).strip()
+        assert val == expected
+
+    # 2. Deterministic Git Trace2 check: real local fetch using the hardened bare repo + config flags
+    # must never spawn `git maintenance` or `git gc` child processes, while still fetching commit+tree.
+    trace_path = tmp_path / "trace2.jsonl"
+    fetch_env = {
+        **_online_https_git_env(bare),
+        "GIT_ALLOW_PROTOCOL": "file",
+        "GIT_TRACE2_EVENT": str(trace_path),
+    }
+    local_cmd = [
+        ("protocol.file.allow=always" if tok == "protocol.https.allow=always" else tok)
+        for tok in online_cmd[:-2]
+    ] + [str(upstream), "+refs/heads/master:refs/remotes/tendcf/pinned-ref"]
+    rc, _out, err = _run_bounded_process(local_cmd, env=fetch_env, timeout=30.0, label="issue139-trace2-fetch")
+    assert rc == 0, err.decode("utf-8", errors="replace")
+
+    spawned_argvs = [
+        json.loads(line).get("argv") or []
+        for line in trace_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("event") == "child_start"
+    ]
+    for argv in spawned_argvs:
+        joined = " ".join(str(a) for a in argv)
+        assert "maintenance" not in joined, f"unexpected maintenance child spawned: {argv!r}"
+        assert " gc" not in f" {joined}", f"unexpected gc child spawned: {argv!r}"
+
+    # Expected commit and tree still resolve cleanly in the bare repo.
+    got_rev = subprocess.check_output(
+        ["git", "-C", str(bare), "rev-parse", "--verify", f"{rev}^{{commit}}"],
+        text=True,
+        env=cfg_env,
+    ).strip()
+    got_tree = subprocess.check_output(
+        ["git", "-C", str(bare), "rev-parse", "--verify", f"{rev}^{{tree}}"],
+        text=True,
+        env=cfg_env,
+    ).strip()
+    assert got_rev == rev
+    assert got_tree == tree
+
+
+def test_issue139_bounded_process_reaps_lingering_same_pgid_child_on_exit(tmp_path: Path) -> None:
+    import signal as signal_mod
+
+    pid_file = tmp_path / "grandchild.pid"
+    leader_script = (
+        "import pathlib, subprocess, sys; "
+        "c = subprocess.Popen("
+        "[sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(c.pid), encoding='utf-8'); "
+        "sys.exit(0)"
+    )
+    rc, _out, _err = _run_bounded_process(
+        [sys.executable, "-c", leader_script],
+        env={"PATH": os.environ.get("PATH", os.defpath)},
+        timeout=10.0,
+        label="issue139-pgid-normal-exit",
+    )
+    assert rc == 0
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 2.0
+    dead = False
+    while time.monotonic() < deadline:
+        try:
+            os.kill(grandchild_pid, 0)
+        except ProcessLookupError:
+            dead = True
+            break
+        time.sleep(0.01)
+    assert dead, f"same-pgid grandchild {grandchild_pid} survived _run_bounded_process return"
+
+    # Signal-terminated leader preserves its negative signal return code.
+    rc_sig, _out_s, _err_s = _run_bounded_process(
+        [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"],
+        env={"PATH": os.environ.get("PATH", os.defpath)},
+        timeout=10.0,
+        label="issue139-signal-rc",
+    )
+    assert rc_sig == -signal_mod.SIGTERM
+
+
+def test_issue139_cleanup_failure_preserves_primary_error_and_distinguishes_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import errno as errno_mod
+    import tendcf.lock_fetch as lf_mod
+    from tendcf.input_cache import InputCacheError
+    from tendcf.lockfile import LockedInput
+
+    upstream = tmp_path / "upstream-cleanup"
+    rev, tree = _init_git_repo(upstream, {"README.md": (b"v1\n", 0o644)}, branch="master")
+    git_env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+
+    def _local_transport(
+        bare_repo: Path,
+        _url: str,
+        refspec: str,
+        *,
+        timeout: float,
+        label: str,
+        max_repo_bytes: int = 0,
+    ) -> None:
+        r = subprocess.run(
+            ["git", "-C", str(bare_repo), "fetch", "--no-tags", str(upstream), refspec],
+            capture_output=True,
+            text=True,
+            env=git_env,
+        )
+        if r.returncode != 0:
+            raise LockFetchError(f"{label}: git fetch failed (exit {r.returncode}): {r.stderr.strip()}")
+
+    monkeypatch.setattr(lf_mod, "_run_https_fetch", _local_transport)
+    cache_dir = _make_private_dir(tmp_path / "cache")
+
+    good_locked = LockedInput(
+        name="tendcf",
+        type="git",
+        namespace=None,
+        url="https://github.com/frdminc/tendcf",
+        ref="master",
+        rev=rev,
+        tree=tree,
+    )
+    wrong_tree = ("0" if tree[0] != "0" else "1") + tree[1:]
+    bad_tree_locked = LockedInput(
+        name="tendcf",
+        type="git",
+        namespace=None,
+        url="https://github.com/frdminc/tendcf",
+        ref="master",
+        rev=rev,
+        tree=wrong_tree,
+    )
+
+    # (a) Normal path succeeds, verifies commit+tree, and cleans up the temp dir.
+    seen_dirs: list[Path] = []
+    real_cleanup = lf_mod._cleanup_ephemeral_dir
+
+    def _tracking_cleanup(path: Path) -> None:
+        seen_dirs.append(path)
+        real_cleanup(path)
+
+    monkeypatch.setattr(lf_mod, "_cleanup_ephemeral_dir", _tracking_cleanup)
+    ok_res = fetch_locked_input_from_remote(good_locked, cache_dir)
+    assert ok_res.rev == rev
+    assert ok_res.tree == tree
+    assert ok_res.verified_cache is None
+    assert len(seen_dirs) == 1 and not seen_dirs[0].exists()
+
+    # Helper to inject ENOTEMPTY on cleanup while still cleaning up on test teardown.
+    leaked_dirs: list[Path] = []
+
+    def _failing_cleanup(path: Path) -> None:
+        leaked_dirs.append(path)
+        raise OSError(errno_mod.ENOTEMPTY, "Directory not empty", "objects")
+
+    monkeypatch.setattr(lf_mod, "_cleanup_ephemeral_dir", _failing_cleanup)
+    try:
+        # (b) Primary Gate 1 failure + cleanup failure -> reports BOTH primary error AND cleanup error.
+        with pytest.raises(LockFetchError) as exc_info:
+            fetch_locked_input_from_remote(bad_tree_locked, cache_dir)
+        msg = str(exc_info.value)
+        assert "Gate 1 REFUSED" in msg
+        assert wrong_tree in msg
+        assert "Directory not empty" in msg
+        assert "objects" in msg
+        assert isinstance(exc_info.value.__cause__, LockFetchError)
+        assert "Gate 1 REFUSED" in str(exc_info.value.__cause__)
+
+        # CLI `tendcf lock fetch` also surfaces BOTH errors on stderr with exit 2.
+        lock_p = _write_jcs(
+            tmp_path / "site" / "site.lock",
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {
+                        "type": "git",
+                        "url": "https://github.com/frdminc/tendcf",
+                        "ref": "master",
+                        "rev": rev,
+                        "tree": wrong_tree,
+                    }
+                },
+            },
+        )
+        rc_cli = cli_main(["lock", "fetch", "--site-lock", str(lock_p), "--input-cache", str(cache_dir)])
+        assert rc_cli == 2
+        cli_err = capsys.readouterr().err
+        assert "Gate 1 REFUSED" in cli_err
+        assert "Directory not empty" in cli_err
+
+        # (c) Real fetch failure + cleanup failure -> retains real fetch error AND cleanup error.
+        def _failing_transport(*_a: Any, **_kw: Any) -> None:
+            raise LockFetchError("fetch pinned input 'tendcf': git fetch failed (exit 128): fatal: remote hung up")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(lf_mod, "_run_https_fetch", _failing_transport)
+            with pytest.raises(LockFetchError) as fetch_err:
+                fetch_locked_input_from_remote(good_locked, cache_dir)
+            fmsg = str(fetch_err.value)
+            assert "git fetch failed (exit 128)" in fmsg
+            assert "Directory not empty" in fmsg
+
+        # (d) Primary InputCacheError + cleanup failure -> preserves InputCacheError type and both details.
+        foreign_locked = LockedInput(
+            name="alice",
+            type="git",
+            namespace="alice",
+            url="https://github.com/example/alice",
+            ref="master",
+            rev=rev,
+            tree=tree,
+        )
+
+        def _failing_cache(*_a: Any, **_kw: Any) -> Any:
+            raise InputCacheError("simulated cache promotion failure")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(lf_mod, "cache_input_from_local_git_repo", _failing_cache)
+            with pytest.raises(InputCacheError) as cache_err:
+                fetch_locked_input_from_remote(foreign_locked, cache_dir)
+            cmsg = str(cache_err.value)
+            assert "simulated cache promotion failure" in cmsg
+            assert "Directory not empty" in cmsg
+
+        # (e) Fetch & verification succeed + cleanup failure -> explicitly distinguishes success vs cleanup error.
+        with pytest.raises(LockFetchError) as ok_cleanup_err:
+            fetch_locked_input_from_remote(good_locked, cache_dir)
+        omsg = str(ok_cleanup_err.value)
+        assert "succeeded" in omsg
+        assert "temporary fetch directory cleanup failed" in omsg
+        assert "Directory not empty" in omsg
+        assert isinstance(ok_cleanup_err.value.__cause__, OSError)
+    finally:
+        for d in leaked_dirs:
+            if d.exists():
+                shutil.rmtree(d)
