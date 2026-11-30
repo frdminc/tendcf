@@ -1,0 +1,25 @@
+# SYNTHETIC OBSERVATIONS. Hand-written to the report-row schema. No device ran,
+# and no tendcf component writes these rows yet.
+- row_type: promise_outcome
+  device: mac
+  recorded_at: "2026-11-29T15:07:00Z"
+  release: example-release-2
+  domain: supervision
+  bundle: shared--web
+  entry: com.shared.web.proxy
+  mode: enforce
+  outcome: repaired
+  message: "SYNTHETIC: the agent reported that it loaded the job"
+
+- row_type: domain_coverage
+  device: mac
+  recorded_at: "2026-11-29T15:07:00Z"
+  release: example-release-2
+  domain: supervision
+  managed: 1
+  not_yet_migrated: 0
+  deliberately_unmanaged: 0
+  extra_scan: complete
+  extra_entries: 1
+  two_writers: 0
+  unmet_absence: 0

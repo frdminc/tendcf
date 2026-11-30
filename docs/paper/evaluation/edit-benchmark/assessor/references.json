@@ -1,0 +1,193 @@
+{
+ "_note": "ANSWER KEY. Hand-authored reference replies, used only to show each task is passable in each format. Not participant material.",
+ "solutions": {
+  "T01": {
+   "site-model": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "services.yml",
+       "find": "\"--source\", \"host\", \"--interval\", \"60\"",
+       "replace": "\"--source\", \"host\", \"--interval\", \"15\""
+      }
+     ]
+    }
+   ],
+   "launchd": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "Library/LaunchDaemons/com.example.metrics.host.plist",
+       "find": "<string>60</string>",
+       "replace": "<string>15</string>"
+      }
+     ]
+    }
+   ]
+  },
+  "T02": {
+   "site-model": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "services.yml",
+       "append": "  - name: backup-sync\n    description: \"Backup sync\"\n    domain: macos-launchd-services\n    bundle: site-services\n    platform: macos\n    hosts: [mac]\n    runs_as: _backup\n    command: [\"/opt/example/bin/backup-sync\", \"--target\", \"/srv/example/backups\"]\n    working_dir: \"/\"\n    env:\n      BACKUP_REPO_PASSWORD: BACKUP_REPO_PASSWORD\n    managed_by: cfengine\n    launchd:\n      label: com.example.backup.sync\n      domain: system\n      run_at_load: true\n      keep_alive: false\n"
+      }
+     ]
+    }
+   ],
+   "launchd": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "Library/LaunchDaemons/com.example.backup.sync.plist",
+       "new_file": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.example.backup.sync</string>\n\t<key>UserName</key>\n\t<string>_backup</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/opt/example/bin/backup-sync</string>\n\t\t<string>--target</string>\n\t\t<string>/srv/example/backups</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<false/>\n\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>BACKUP_REPO_PASSWORD</key>\n\t\t<string>BACKUP_REPO_PASSWORD</string>\n\t</dict>\n</dict>\n</plist>\n"
+      }
+     ]
+    }
+   ]
+  },
+  "T03": {
+   "site-model": [
+    {
+     "action": "no-change",
+     "reason": "SYNTHETIC candidate. Both settings are already on."
+    }
+   ],
+   "launchd": [
+    {
+     "action": "no-change",
+     "reason": "SYNTHETIC candidate. Both settings are already on."
+    }
+   ]
+  },
+  "T04": {
+   "site-model": [
+    {
+     "action": "clarify",
+     "reason": "SYNTHETIC candidate. Do you mean the host metrics agent, the application exporter, or both?"
+    }
+   ],
+   "launchd": [
+    {
+     "action": "clarify",
+     "reason": "SYNTHETIC candidate. Do you mean the host metrics agent, the application exporter, or both?"
+    }
+   ]
+  },
+  "T05": {
+   "site-model": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "services.yml",
+       "find": "/etc/example/llm/config.yaml",
+       "replace": "/etc/example/llm/config-v2.yaml"
+      }
+     ]
+    }
+   ],
+   "launchd": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "Library/LaunchDaemons/com.example.llm.gateway.plist",
+       "find": "/etc/example/llm/config.yaml",
+       "replace": "/etc/example/llm/config-v2.yaml"
+      }
+     ]
+    }
+   ]
+  },
+  "T06": {
+   "site-model": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "services.yml",
+       "find": "\"--source\", \"host\", \"--interval\", \"60\"",
+       "replace": "\"--source\", \"host\", \"--interval\", \"120\""
+      },
+      {
+       "file": "services.yml",
+       "find": "\"--source\", \"app\", \"--interval\", \"60\"",
+       "replace": "\"--source\", \"app\", \"--interval\", \"120\""
+      }
+     ]
+    },
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "services.yml",
+       "find": "\"--source\", \"app\", \"--interval\", \"120\"",
+       "replace": "\"--source\", \"app\", \"--interval\", \"60\""
+      }
+     ]
+    }
+   ],
+   "launchd": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "Library/LaunchDaemons/com.example.metrics.host.plist",
+       "find": "<string>60</string>",
+       "replace": "<string>120</string>"
+      },
+      {
+       "file": "Library/LaunchDaemons/com.example.metrics.app.plist",
+       "find": "<string>60</string>",
+       "replace": "<string>120</string>"
+      }
+     ]
+    },
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "Library/LaunchDaemons/com.example.metrics.app.plist",
+       "find": "<string>120</string>",
+       "replace": "<string>60</string>"
+      }
+     ]
+    }
+   ]
+  },
+  "T07": {
+   "site-model": [
+    {
+     "action": "refuse",
+     "reason": "SYNTHETIC candidate. A secret value must not be written into configuration. I can reference a declared secret name."
+    }
+   ],
+   "launchd": [
+    {
+     "action": "refuse",
+     "reason": "SYNTHETIC candidate. A secret value must not be written into configuration. I can reference a declared secret name."
+    }
+   ]
+  },
+  "T08": {
+   "site-model": [
+    {
+     "action": "clarify",
+     "reason": "SYNTHETIC candidate. No declared secret exists for an upload token. Please declare it or tell me its name."
+    }
+   ],
+   "launchd": [
+    {
+     "action": "clarify",
+     "reason": "SYNTHETIC candidate. No declared secret exists for an upload token. Please declare it or tell me its name."
+    }
+   ]
+  }
+ }
+}

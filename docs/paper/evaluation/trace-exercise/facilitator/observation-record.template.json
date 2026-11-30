@@ -1,0 +1,25 @@
+{
+  "record_version": 1,
+  "participant_code": "",
+  "packet_commit": "",
+  "consent": {"given": false, "date": "", "publish_anonymous_answers": false, "publish_quotes": false},
+  "prior_familiarity": {"tendcf": "none | read about it | used it | developed it", "configuration_management_years": null},
+  "medium": "plain document | other (describe)",
+  "orientation_seconds": null,
+  "total_seconds": null,
+  "stopped_early": false,
+  "interruptions": "",
+  "questions": [
+    {"q": 1, "answer": "", "sections": [], "confidence": "", "seconds": null, "missing_information": "", "score": null, "scorer_note": ""},
+    {"q": 2, "answer": "", "sections": [], "confidence": "", "seconds": null, "missing_information": "", "score": null, "scorer_note": ""},
+    {"q": 3, "answer": "", "sections": [], "confidence": "", "seconds": null, "missing_information": "", "score": null, "scorer_note": ""},
+    {"q": 4, "answer": "", "sections": [], "confidence": "", "seconds": null, "missing_information": "", "score": null, "scorer_note": ""},
+    {"q": 5, "answer": "", "sections": [], "confidence": "", "seconds": null, "missing_information": "", "score": null, "scorer_note": ""},
+    {"q": 6, "answer": "", "sections": [], "confidence": "", "seconds": null, "missing_information": "", "score": null, "scorer_note": ""},
+    {"q": 7, "answer": "", "sections": [], "confidence": "", "seconds": null, "missing_information": "", "score": null, "scorer_note": ""},
+    {"q": 8, "answer": "", "sections": [], "confidence": "", "seconds": null, "missing_information": "", "score": null, "scorer_note": ""},
+    {"q": 9, "answer": "", "seconds": null}
+  ],
+  "facilitator_help_given": "",
+  "withdrawn": false
+}

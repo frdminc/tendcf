@@ -1,0 +1,2 @@
+tendcf: note: verified pinned foreign input(s) [shared@0a87fde5322b] from offline input cache against site.lock sha256:781cd9211d334751b724415cdc5f32855ac3684c2a4383004ade9fbe0eebe21e
+tendcf: note: site/services.yml:12: service 'web-proxy' has neither `hosts` nor `role`; it is declared on no host and is not rendered

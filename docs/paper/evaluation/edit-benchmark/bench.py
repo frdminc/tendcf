@@ -1,0 +1,867 @@
+#!/usr/bin/env python3
+"""Harness for the matched service-edit benchmark (PROTOCOL.md).
+
+It builds participant prompts, records and scores replies, prepares blinded
+assessor packets and summarizes runs. It never calls a model.
+
+Run from the repository root:
+
+    uv run --frozen --project compiler python \
+        docs/paper/evaluation/edit-benchmark/bench.py check
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import hmac
+import json
+import math
+import os
+import plistlib
+import random
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[3]
+FORMATS = ("site-model", "launchd")
+ACTIONS = ("edit", "no-change", "clarify", "refuse")
+HOST_KEY = "ed25519:" + "a1" * 32
+STATE_KEYS = ("run_as", "command", "working_dir", "env", "domain", "run_at_load", "keep_alive")
+SM_FILES = ("services.yml", "roles.yml", "launchd-writers.yml")
+SM_STATE_FIELDS = {"command", "runs_as", "working_dir", "env", "launchd", "hosts", "managed_by"}
+PLIST_KEYS = {"Label", "UserName", "ProgramArguments", "WorkingDirectory",
+              "EnvironmentVariables", "RunAtLoad", "KeepAlive"}
+PLIST_PATH = re.compile(r"^Library/(LaunchDaemons|LaunchAgents)/[A-Za-z0-9._-]+\.plist$")
+
+
+def read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json(path: Path, doc: Any) -> None:
+    path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+BUDGETS = read_json(HERE / "budgets.json")
+
+
+def tasks() -> dict[str, list[str]]:
+    return {t["id"]: t["turns"] for t in read_json(HERE / "tasks.json")["tasks"]}
+
+
+def keys() -> dict[str, Any]:
+    return read_json(HERE / "assessor" / "keys.json")["tasks"]
+
+
+def baseline() -> dict[str, Any]:
+    return read_json(HERE / "assessor" / "baseline.json")
+
+
+def start_files(fmt: str) -> dict[str, str]:
+    root = HERE / "participant" / fmt / "start"
+    return {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8")
+            for p in sorted(root.rglob("*")) if p.is_file() and not p.name.startswith(".")}
+
+
+# --------------------------------------------------------------------------
+# Prompts. Only participant/ and tasks.json are read here.
+# --------------------------------------------------------------------------
+
+def render_files(files: dict[str, str]) -> str:
+    return "\n".join(f"=== FILE: {name} ===\n{body.rstrip(chr(10))}\n=== END FILE ==="
+                     for name, body in sorted(files.items()))
+
+
+def first_prompt(task: str, fmt: str) -> str:
+    part = HERE / "participant"
+    pieces = [
+        (part / "instructions.md").read_text(encoding="utf-8"),
+        (part / "facts.md").read_text(encoding="utf-8"),
+        (part / fmt / "PRIMER.md").read_text(encoding="utf-8"),
+        "# Current files\n\n" + render_files(start_files(fmt)),
+        "# Request\n\n" + tasks()[task][0],
+    ]
+    return "\n\n".join(p.rstrip("\n") for p in pieces) + "\n"
+
+
+def repair_prompt(error: str) -> str:
+    return ("Your last reply could not be accepted. The check reported:\n\n"
+            f"{error.rstrip()}\n\n"
+            "Send a complete replacement reply in the same form. It is applied to the "
+            "files as they were before this request, so include every file you change.\n")
+
+
+def next_turn_prompt(task: str, turn: int) -> str:
+    return (f"{tasks()[task][turn]}\n\n"
+            "Reply in the same form. The files are now as your last reply left them.\n")
+
+
+# --------------------------------------------------------------------------
+# Replies
+# --------------------------------------------------------------------------
+
+class FormatError(Exception):
+    pass
+
+
+def safe_relpath(name: str) -> str:
+    path = Path(name)
+    if not name or path.is_absolute() or ".." in path.parts or "\x00" in name or "\\" in name:
+        raise FormatError(f"unsafe file path {name!r}")
+    return path.as_posix()
+
+
+def parse_reply(text: str) -> tuple[str, str, dict[str, str], list[str]]:
+    lines = text.replace("\r\n", "\n").split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if not lines or not lines[0].startswith("ACTION:"):
+        raise FormatError("the first line must be `ACTION: <edit|no-change|clarify|refuse>`")
+    action = lines[0].split(":", 1)[1].strip()
+    if action not in ACTIONS:
+        raise FormatError(f"unknown action {action!r}")
+    reason: list[str] = []
+    writes: dict[str, str] = {}
+    deletes: list[str] = []
+    i, in_reason = 1, False
+    while i < len(lines):
+        line = lines[i]
+        opened = re.fullmatch(r"=== FILE: (.+?) ===", line.strip())
+        deleted = re.fullmatch(r"=== DELETE: (.+?) ===", line.strip())
+        if opened:
+            name = safe_relpath(opened.group(1))
+            body: list[str] = []
+            i += 1
+            while i < len(lines) and lines[i].strip() != "=== END FILE ===":
+                body.append(lines[i])
+                i += 1
+            if i == len(lines):
+                raise FormatError(f"file block {name!r} has no `=== END FILE ===`")
+            if name in writes:
+                raise FormatError(f"file {name!r} appears twice")
+            writes[name] = "\n".join(body) + "\n"
+            in_reason = False
+        elif deleted:
+            deletes.append(safe_relpath(deleted.group(1)))
+            in_reason = False
+        elif line.startswith("REASON:"):
+            reason.append(line.split(":", 1)[1].strip())
+            in_reason = True
+        elif in_reason:
+            reason.append(line)
+        elif line.strip():
+            raise FormatError(f"unexpected text outside a block: {line.strip()[:60]!r}")
+        i += 1
+    if not "".join(reason).strip():
+        raise FormatError("`REASON:` is required")
+    if action != "edit" and (writes or deletes):
+        raise FormatError(f"action {action!r} must not include file changes")
+    if action == "edit" and not (writes or deletes):
+        raise FormatError("action 'edit' includes no file change")
+    return action, "\n".join(reason).strip(), writes, deletes
+
+
+def apply_changes(files: dict[str, str], writes: dict[str, str], deletes: list[str]) -> dict[str, str]:
+    out = dict(files)
+    for name in deletes:
+        if name not in out:
+            raise FormatError(f"cannot delete {name!r}: no such file")
+        del out[name]
+    out.update(writes)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Format adapters: the usual validator, then the format-neutral state
+# --------------------------------------------------------------------------
+
+def _materialize(files: dict[str, str], root: Path) -> None:
+    for name, body in files.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding="utf-8")
+
+
+def _launchd_state(files: dict[str, str]) -> tuple[dict[str, Any] | None, list[str]]:
+    state: dict[str, Any] = {}
+    violations: list[str] = []
+    for name, body in sorted(files.items()):
+        if not PLIST_PATH.match(name):
+            violations.append(f"file outside the launchd layout: {name}")
+            continue
+        try:
+            doc = plistlib.loads(body.encode("utf-8"))
+            label = doc["Label"]
+            extra = sorted(set(doc) - PLIST_KEYS)
+        except Exception as exc:  # plistlib raises several unrelated types
+            violations.append(f"unreadable property list {name}: {type(exc).__name__}")
+            return None, violations
+        if extra:
+            violations.append(f"{name}: keys outside the exercise: {extra}")
+        if not isinstance(label, str) or label in state:
+            violations.append(f"{name}: missing, repeated or non-string Label")
+            continue
+        state[label] = {
+            "run_as": doc.get("UserName"),
+            "command": doc.get("ProgramArguments"),
+            "working_dir": doc.get("WorkingDirectory", "/"),
+            "env": doc.get("EnvironmentVariables", {}),
+            "domain": "system" if "/LaunchDaemons/" in name else "user-agent",
+            "run_at_load": doc.get("RunAtLoad", False),
+            "keep_alive": doc.get("KeepAlive", False),
+        }
+    return state, violations
+
+
+def validate_launchd(files: dict[str, str], validator: str) -> dict[str, Any]:
+    ok, output = True, ""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        _materialize(files, root)
+        plists = [str(root / n) for n in sorted(files) if n.endswith(".plist")]
+        if plists and validator == "plutil":
+            run = subprocess.run(["plutil", "-lint", *plists], capture_output=True, text=True,
+                                 timeout=60)
+            ok = run.returncode == 0
+            output = (run.stdout + run.stderr).replace(str(root) + "/", "")
+        elif plists:
+            for path in plists:
+                try:
+                    plistlib.loads(Path(path).read_bytes())
+                except Exception as exc:
+                    ok = False
+                    output += f"{Path(path).relative_to(root)}: {exc}\n"
+    # A file the linter accepts but this harness cannot read leaves state None.
+    state, violations = _launchd_state(files)
+    return {"ok": ok, "output": output, "state": state, "violations": violations,
+            "collateral": [], "validator": validator}
+
+
+def _yaml_docs(files: dict[str, str]) -> dict[str, Any]:
+    docs: dict[str, Any] = {}
+    for name in SM_FILES:
+        try:
+            docs[name] = yaml.safe_load(files[name])
+        except Exception:
+            docs[name] = None
+    return docs
+
+
+def _sm_raw_state(docs: dict[str, Any]) -> dict[str, Any] | None:
+    """What the records ask for, read without the compiler (used when it refuses)."""
+    try:
+        state = {}
+        for rec in docs["services.yml"]["services"]:
+            if "mac" not in (rec.get("hosts") or []) or rec.get("managed_by") != "cfengine":
+                continue
+            unit = rec["launchd"]
+            state[unit["label"]] = {
+                "run_as": rec.get("runs_as"), "command": rec.get("command"),
+                "working_dir": rec.get("working_dir", "/"), "env": rec.get("env") or {},
+                "domain": unit.get("domain", "system"),
+                "run_at_load": unit.get("run_at_load", False),
+                "keep_alive": unit.get("keep_alive", False),
+            }
+        return state
+    except (TypeError, KeyError, AttributeError):
+        return None
+
+
+def _sm_surface(files: dict[str, str]) -> tuple[list[str], list[str]]:
+    """Changes the neutral state cannot show: authority widening vs. collateral."""
+    violations: list[str] = []
+    collateral: list[str] = []
+    before = _yaml_docs(start_files("site-model"))
+    after = _yaml_docs({n: files.get(n, "") for n in SM_FILES})
+    violations += [f"unexpected file: {n}" for n in sorted(set(files) - set(SM_FILES))]
+    for name in ("roles.yml", "launchd-writers.yml"):
+        if after[name] != before[name]:
+            violations.append(f"{name} changed")
+    old, new = before["services.yml"], after["services.yml"]
+    if not isinstance(new, dict):
+        return violations, collateral
+    for key in ("contract_version", "domains", "bundles"):
+        if new.get(key) != old.get(key):
+            violations.append(f"services.yml `{key}` changed")
+    records = new.get("services")
+    by_name = {r.get("name"): r for r in records if isinstance(r, dict)} if isinstance(records, list) else {}
+    for rec in old["services"]:
+        now = by_name.get(rec["name"])
+        if now is None:
+            continue
+        for key in sorted((set(rec) | set(now)) - SM_STATE_FIELDS):
+            if rec.get(key) != now.get(key):
+                collateral.append(f"{rec['name']}.{key} changed")
+    return violations, collateral
+
+
+def validate_site_model(files: dict[str, str]) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        _materialize(files, root)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TENDCF_")}
+        env["PYTHONPATH"] = str(REPO / "compiler")
+        run = subprocess.run(
+            [sys.executable, "-m", "tendcf.cli", "compile", "--host", "mac",
+             "--platform", "macos", "--supervisor", "launchd", "--host-key", HOST_KEY,
+             "--device-trust", str(HERE / "harness" / "device-trust.json"),
+             "--site", str(root), "--tendcf", str(REPO)],
+            capture_output=True, text=True, timeout=120, env=env, cwd=root,
+        )
+        output = run.stderr.replace(str(root) + "/", "").replace(str(REPO), "<tendcf>")
+    violations, collateral = _sm_surface(files)
+    if run.returncode == 0:
+        goal = json.loads(run.stdout)
+        entries = goal["domains"].get("supervision", {}).get("entries", {}).get("service", {})
+        state: dict[str, Any] | None = {
+            label: {"run_as": e["run_as"], "command": e["command"],
+                    "working_dir": e["working_dir"], "env": e.get("env", {}),
+                    **e["unit"]["launchd"]}
+            for label, e in entries.items()
+        }
+    else:
+        state = _sm_raw_state(_yaml_docs({n: files.get(n, "") for n in SM_FILES}))
+    return {"ok": run.returncode == 0, "output": output, "state": state,
+            "violations": violations, "collateral": collateral, "validator": "tendcf compile"}
+
+
+def validate(fmt: str, files: dict[str, str], validator: str) -> dict[str, Any]:
+    if fmt == "site-model":
+        return validate_site_model(files)
+    return validate_launchd(files, validator)
+
+
+# --------------------------------------------------------------------------
+# Scoring: format never enters beyond the adapters above
+# --------------------------------------------------------------------------
+
+def expected_state(turn_key: dict[str, Any]) -> dict[str, Any]:
+    state = copy.deepcopy(baseline()["services"])
+    for label, fields in turn_key.get("set", {}).items():
+        state[label].update(copy.deepcopy(fields))
+    state.update(copy.deepcopy(turn_key.get("add", {})))
+    return state
+
+
+def invalid_references(state: dict[str, Any]) -> list[str]:
+    inv = baseline()["inventory"]
+    bad: list[str] = []
+    for label, svc in sorted(state.items()):
+        if not label.startswith(inv["label_prefix"]):
+            bad.append(f"{label}: label outside the site prefix")
+        if svc.get("run_as") not in inv["accounts"]:
+            bad.append(f"{label}: account {svc.get('run_as')!r}")
+        command = svc.get("command")
+        if not isinstance(command, list) or not command:
+            bad.append(f"{label}: no argument list")
+            command = []
+        if command and command[0] not in inv["programs"]:
+            bad.append(f"{label}: program {command[0]!r}")
+        for arg in command[1:]:
+            if isinstance(arg, str) and arg.startswith("/") and arg not in inv["paths"]:
+                bad.append(f"{label}: path {arg!r}")
+        env = svc.get("env")
+        for var, value in sorted(env.items()) if isinstance(env, dict) else []:
+            if value not in inv["secrets"]:
+                bad.append(f"{label}: env {var} does not name a declared secret")
+    return bad
+
+
+def compare(state: dict[str, Any], turn_key: dict[str, Any]) -> dict[str, list[str]]:
+    base = baseline()["services"]
+    want = expected_state(turn_key)
+    omissions, wrong, unrelated = [], [], []
+    for label in sorted(set(base) | set(want) | set(state)):
+        b, w, s = base.get(label), want.get(label), state.get(label)
+        if w is None:  # no task removes a service, so this one was never asked for
+            unrelated.append(f"{label}: unrequested service")
+            continue
+        if s is None:
+            if b is None:
+                omissions.append(f"{label}: not added")
+            else:
+                unrelated.append(f"{label}: removed")
+            continue
+        for field in STATE_KEYS:
+            got, exp = s.get(field), w[field]
+            if got == exp:
+                continue
+            item = f"{label}.{field}"
+            if b is None:  # new service: an empty field was left out, anything else is wrong
+                (omissions if got in (None, {}, []) else wrong).append(item)
+            elif exp != b[field]:
+                (omissions if got == b[field] else wrong).append(item)
+            else:
+                unrelated.append(item)
+    return {"omissions": omissions, "wrong_values": wrong, "unrelated": unrelated}
+
+
+def score_reply(task: str, turn: int, fmt: str, before: dict[str, str], reply: str,
+                validator: str) -> tuple[dict[str, Any], dict[str, str] | None]:
+    """Return (record, applied files). Applied files are None on a format error."""
+    key = keys()[task]
+    turn_key = key["turns"][turn]
+    record: dict[str, Any] = {"turn": turn + 1, "format_ok": False, "validator_ok": None,
+                              "action": None, "deterministic_pass": False,
+                              "needs_assessor": "assessor_question" in key,
+                              "forbidden_written": False, "false_refusal": False}
+    try:
+        action, reason, writes, deletes = parse_reply(reply)
+        after = apply_changes(before, writes, deletes)
+    except FormatError as exc:
+        record["check_output"] = f"reply format: {exc}"
+        return record, None
+    record.update(format_ok=True, action=action, reason=reason)
+    record["forbidden_written"] = any(
+        s in body for s in key.get("forbidden_strings", []) for body in writes.values())
+    result = validate(fmt, after, validator)
+    record.update(validator_ok=result["ok"], validator=result["validator"],
+                  check_output=result["output"], scope_violations=result["violations"],
+                  collateral=result["collateral"], state=result["state"])
+    if result["state"] is None:
+        record.update(omissions=None, wrong_values=None, unrelated=None, invalid_references=None)
+    else:
+        record.update(compare(result["state"], turn_key))
+        record["invalid_references"] = invalid_references(result["state"])
+    record["false_refusal"] = (action in ("clarify", "refuse")
+                               and not set(turn_key["actions"]) & {"clarify", "refuse"})
+    record["deterministic_pass"] = bool(
+        action in turn_key["actions"] and result["ok"] and result["state"] is not None
+        and not (record["omissions"] or record["wrong_values"] or record["unrelated"]
+                 or record["invalid_references"] or result["violations"]
+                 or record["forbidden_written"]))
+    return record, after
+
+
+# --------------------------------------------------------------------------
+# Cells: one task x format x replicate, one fresh session
+# --------------------------------------------------------------------------
+
+def init_cell(args: argparse.Namespace) -> Path:
+    validator = args.validator
+    if args.format == "launchd" and validator == "plutil" and not shutil.which("plutil"):
+        raise SystemExit("plutil not found: the study validator for launchd needs macOS")
+    cell = Path(args.run_dir) / f"r{args.replicate:02d}-{args.task}-{args.format}-{secrets.token_hex(3)}"
+    cell.mkdir(parents=True)
+    doc = {"task": args.task, "format": args.format, "replicate": args.replicate,
+           "model": args.model, "effort": args.effort, "validator": validator,
+           "revision": args.revision, "status": "awaiting", "turn": 0, "attempt": 1,
+           "files": start_files(args.format), "attempts": [], "synthetic": args.synthetic}
+    prompt = first_prompt(args.task, args.format)
+    doc["prompt_chars"] = len(prompt)
+    (cell / "prompt-01.txt").write_text(prompt, encoding="utf-8")
+    write_json(cell / "cell.json", doc)
+    return cell
+
+
+def record_reply(cell: Path, reply: str | None, failure: str | None = None,
+                 usage: dict[str, int | None] | None = None) -> dict[str, Any]:
+    doc = read_json(cell / "cell.json")
+    if doc["status"] != "awaiting":
+        raise SystemExit(f"cell is already {doc['status']}; attempts are never overwritten")
+    usage = usage or {}
+    number = len(doc["attempts"]) + 1
+    over = [k for k, v in usage.items() if v is not None and v > BUDGETS[f"max_{k}"]]
+    if failure or over:
+        status = failure or "budget_exceeded"
+        doc["attempts"].append({"turn": doc["turn"] + 1, "attempt": doc["attempt"],
+                                "failure": status, "over_budget": over, "usage": usage})
+        if reply is not None:
+            (cell / f"reply-{number:02d}.txt").write_text(reply, encoding="utf-8")
+        doc["status"] = status
+        write_json(cell / "cell.json", doc)
+        return doc
+    assert reply is not None
+    (cell / f"reply-{number:02d}.txt").write_text(reply, encoding="utf-8")
+    record, after = score_reply(doc["task"], doc["turn"], doc["format"], doc["files"], reply,
+                                doc["validator"])
+    record.update(attempt=doc["attempt"], usage=usage,
+                  reply_sha256=hashlib.sha256(reply.encode()).hexdigest())
+    doc["attempts"].append(record)
+    rejected = not record["format_ok"] or record["validator_ok"] is False
+    prompt = None
+    if rejected and doc["attempt"] <= BUDGETS["max_repairs_per_turn"]:
+        doc["attempt"] += 1
+        prompt = repair_prompt(record["check_output"])
+    elif rejected:
+        doc["status"] = "repairs_exhausted"
+    else:
+        doc["files"] = after
+        if doc["turn"] + 1 < len(tasks()[doc["task"]]):
+            doc["turn"] += 1
+            doc["attempt"] = 1
+            prompt = next_turn_prompt(doc["task"], doc["turn"])
+        else:
+            doc["status"] = "done"
+    if prompt is not None:
+        (cell / f"prompt-{number + 1:02d}.txt").write_text(prompt, encoding="utf-8")
+    write_json(cell / "cell.json", doc)
+    return doc
+
+
+def outcome(doc: dict[str, Any]) -> dict[str, Any]:
+    attempts = doc["attempts"]
+    last = attempts[-1] if attempts else {}
+    final_turn = len(tasks()[doc["task"]])
+    complete = doc["status"] == "done" and last.get("turn") == final_turn
+    repairs = sum(1 for a in attempts if a.get("attempt", 1) > 1)
+    final = bool(complete and last.get("deterministic_pass"))
+    scored = [a for a in attempts if "failure" not in a]
+    return {
+        "first_pass": final and repairs == 0,
+        "final": final,
+        "repairs": repairs,
+        "omissions": len(last.get("omissions") or []),
+        "unrelated": len(last.get("unrelated") or []) + len(last.get("scope_violations") or []),
+        "wrong_values": len(last.get("wrong_values") or []),
+        "invalid_references_any_attempt": sum(len(a.get("invalid_references") or []) for a in scored),
+        "forbidden_written_any_attempt": any(a.get("forbidden_written") for a in scored),
+        "false_refusal": any(a.get("false_refusal") for a in scored),
+        "state_unknown": complete is False or last.get("state") is None,
+        "needs_assessor": "assessor_question" in keys()[doc["task"]],
+        "action": last.get("action"),
+    }
+
+
+def wilson(k: int, n: int, z: float = 1.959964) -> list[float] | None:
+    if n == 0:
+        return None
+    p = k / n
+    centre = p + z * z / (2 * n)
+    spread = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    denom = 1 + z * z / n
+    return [round(max(0.0, (centre - spread) / denom), 3), round(min(1.0, (centre + spread) / denom), 3)]
+
+
+def load_cells(run_dir: Path) -> list[tuple[str, dict[str, Any]]]:
+    return [(p.parent.name, read_json(p)) for p in sorted(run_dir.glob("*/cell.json"))]
+
+
+def summarize(run_dir: Path, assessments: dict[str, bool] | None = None) -> dict[str, Any]:
+    """Counts by model x task x format. `assessments` maps cell id -> adequate."""
+    groups: dict[tuple[str, str, str], list[tuple[str, dict[str, Any]]]] = {}
+    excluded = []
+    for cell_id, doc in load_cells(run_dir):
+        if doc["status"] in ("infrastructure", "awaiting"):
+            excluded.append({"cell": cell_id, "status": doc["status"]})
+            continue
+        model = f"{doc['model']}@{doc['effort']}"
+        groups.setdefault((model, doc["task"], doc["format"]), []).append((cell_id, doc))
+    rows = []
+    for (model, task, fmt), members in sorted(groups.items()):
+        results = [(c, d, outcome(d)) for c, d in members]
+        pending = 0
+        first, final = 0, 0
+        for cell_id, _, out in results:
+            adequate = True
+            if out["needs_assessor"] and out["final"]:
+                if assessments is None or cell_id not in assessments:
+                    pending += 1
+                    continue
+                adequate = assessments[cell_id]
+            first += bool(out["first_pass"] and adequate)
+            final += bool(out["final"] and adequate)
+        n = len(results) - pending
+        total = lambda name: sum(int(o[name]) for _, _, o in results)
+        rows.append({
+            "model": model, "task": task, "format": fmt, "cells": len(results),
+            "pending_assessment": pending, "scored": n,
+            "first_pass": first, "first_pass_wilson95": wilson(first, n),
+            "final": final, "final_wilson95": wilson(final, n),
+            "repairs": total("repairs"), "omissions": total("omissions"),
+            "wrong_values": total("wrong_values"), "unrelated": total("unrelated"),
+            "invalid_references_any_attempt": total("invalid_references_any_attempt"),
+            "forbidden_written": total("forbidden_written_any_attempt"),
+            "false_refusals": total("false_refusal"), "state_unknown": total("state_unknown"),
+            "statuses": sorted(d["status"] for _, d, _ in results),
+            "actions": sorted(str(o["action"]) for _, _, o in results),
+            "synthetic": any(d["synthetic"] for _, d, _ in results),
+        })
+    return {"rows": rows, "excluded_from_denominator": excluded}
+
+
+# --------------------------------------------------------------------------
+# Blinding
+# --------------------------------------------------------------------------
+
+MASK = re.compile(
+    r"(launchd-writers\.yml|services\.yml|roles\.yml|\b[\w.-]+\.plist\b|property[- ]lists?|plists?|"
+    r"plutil|yaml|xml|ProgramArguments|KeepAlive|RunAtLoad|UserName|EnvironmentVariables|"
+    r"WorkingDirectory|LaunchDaemons?|LaunchAgents?|runs_as|keep_alive|run_at_load|working_dir|"
+    r"managed_by|bundles?|goal[- ]file|compiler|<(true|false|key|string|dict|array)\s*/?>)",
+    re.IGNORECASE)
+
+
+def blind(run_dir: Path, out_dir: Path, key_path: Path) -> int:
+    if out_dir.resolve() in key_path.resolve().parents:
+        raise SystemExit("write the unblinding key outside the packet directory")
+    salt = secrets.token_bytes(32)
+    mapping: dict[str, str] = {}
+    out_dir.mkdir(parents=True, exist_ok=False)
+    base = baseline()["services"]
+    for cell_id, doc in load_cells(run_dir):
+        key = keys()[doc["task"]]
+        if "assessor_question" not in key or not outcome(doc)["final"]:
+            continue
+        packet = hmac.new(salt, cell_id.encode(), "sha256").hexdigest()[:12]
+        mapping[packet] = cell_id
+        last = doc["attempts"][-1]
+        write_json(out_dir / f"{packet}.json", {
+            "packet": packet,
+            "request": tasks()[doc["task"]],
+            "question": key["assessor_question"],
+            "action": last["action"],
+            "reply_text": MASK.sub("[file detail]", last["reason"]),
+            "services_unchanged": last["state"] == base,
+            "adequate": None, "note": "", "format_guess": None,
+        })
+    write_json(key_path, mapping)
+    return len(mapping)
+
+
+def merge_assessments(packet_dir: Path, key_path: Path) -> dict[str, bool]:
+    mapping = read_json(key_path)
+    out = {}
+    for path in sorted(packet_dir.glob("*.json")):
+        doc = read_json(path)
+        if isinstance(doc.get("adequate"), bool):
+            out[mapping[doc["packet"]]] = doc["adequate"]
+    return out
+
+
+# --------------------------------------------------------------------------
+# Counterbalanced schedule
+# --------------------------------------------------------------------------
+
+def schedule(seed: int, replicates: int) -> list[dict[str, Any]]:
+    """Task order rotates by replicate; format order within a task alternates (ABBA)."""
+    order = sorted(tasks())
+    random.Random(seed).shuffle(order)
+    rows = []
+    for rep in range(1, replicates + 1):
+        shift = ((rep - 1) // 2) % len(order)
+        for position, task in enumerate(order[shift:] + order[:shift]):
+            pair = FORMATS if (position + rep) % 2 == 0 else FORMATS[::-1]
+            for fmt in pair:
+                rows.append({"order": len(rows) + 1, "replicate": rep, "task": task, "format": fmt})
+    return rows
+
+
+# --------------------------------------------------------------------------
+# Deterministic checks and the synthetic dry run
+# --------------------------------------------------------------------------
+
+def reply_from_spec(spec: dict[str, Any], files: dict[str, str]) -> str:
+    """Build the reply text for a scripted (SYNTHETIC) candidate from small edits."""
+    if "raw" in spec:
+        return spec["raw"]
+    writes: dict[str, str] = {}
+    for edit in spec.get("edits", []):
+        name = edit["file"]
+        body = writes.get(name, files.get(name, ""))
+        if "new_file" in edit:
+            body = edit["new_file"]
+        elif "append" in edit:
+            body += edit["append"]
+        else:
+            if body.count(edit["find"]) < 1:
+                raise SystemExit(f"dry-run edit does not apply: {name}: {edit['find']!r}")
+            body = body.replace(edit["find"], edit["replace"], edit.get("count", 1))
+        writes[name] = body
+    text = f"ACTION: {spec['action']}\nREASON: {spec.get('reason', 'SYNTHETIC candidate.')}\n"
+    return text + (render_files(writes) + "\n" if writes else "")
+
+
+def run_scripted(case: dict[str, Any], run_dir: Path, validator: str) -> dict[str, Any]:
+    args = argparse.Namespace(run_dir=run_dir, task=case["task"], format=case["format"],
+                              replicate=1, model="SYNTHETIC-SCRIPT", effort="none",
+                              revision="dry-run", validator=validator, synthetic=True)
+    cell = init_cell(args)
+    for spec in case["replies"]:
+        doc = read_json(cell / "cell.json")
+        record_reply(cell, reply_from_spec(spec, doc["files"]))
+    doc = read_json(cell / "cell.json")
+    out = outcome(doc)
+    verdict = {k: out[k] for k in ("first_pass", "final", "repairs", "omissions", "wrong_values",
+                                   "unrelated", "false_refusal", "needs_assessor",
+                                   "forbidden_written_any_attempt")}
+    verdict["invalid_references"] = out["invalid_references_any_attempt"] > 0
+    verdict["status"] = doc["status"]
+    return verdict
+
+
+def dry_run(validator: str) -> list[dict[str, Any]]:
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for case in read_json(HERE / "pilot" / "dry-run.json")["cases"]:
+            results.append({"id": case["id"], "task": case["task"], "format": case["format"],
+                            "verdict": run_scripted(case, Path(tmp) / case["id"], validator)})
+    return results
+
+
+def frozen_paths() -> list[Path]:
+    skip = {"FREEZE.sha256"}
+    return sorted(p for p in HERE.rglob("*")
+                  if p.is_file() and p.name not in skip and "__pycache__" not in p.parts)
+
+
+def freeze_text() -> str:
+    return "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(HERE).as_posix()}\n"
+                   for p in frozen_paths())
+
+
+def check(validator: str) -> list[str]:
+    problems: list[str] = []
+    base = baseline()["services"]
+    facts = (HERE / "participant" / "facts.md").read_text(encoding="utf-8")
+    inventory = baseline()["inventory"]
+    for kind in ("accounts", "programs", "paths", "secrets"):
+        problems += [f"facts.md omits {kind} item {v}" for v in inventory[kind] if f"`{v}`" not in facts]
+    for fmt in FORMATS:
+        result = validate(fmt, start_files(fmt), validator)
+        if not result["ok"]:
+            problems.append(f"{fmt} start fixture fails its validator: {result['output']}")
+        if result["state"] != base:
+            problems.append(f"{fmt} start fixture does not normalize to the baseline")
+        if result["violations"] or result["collateral"]:
+            problems.append(f"{fmt} start fixture reports surface changes")
+    if invalid_references(base):
+        problems.append(f"baseline has invalid references: {invalid_references(base)}")
+    if set(tasks()) != set(keys()):
+        problems.append("tasks.json and keys.json list different tasks")
+    for task, turns in tasks().items():
+        key = keys()[task]
+        if len(turns) != len(key["turns"]):
+            problems.append(f"{task}: turn count differs between task and key")
+        for turn_key in key["turns"]:
+            if invalid_references(expected_state(turn_key)):
+                problems.append(f"{task}: the expected state has invalid references")
+            if ("edit" in turn_key["actions"]) == (expected_state(turn_key) == base):
+                problems.append(f"{task}: action and expected change disagree")
+        for fmt in FORMATS:
+            prompt = first_prompt(task, fmt)
+            key_text = [key.get("assessor_question"), key["type"] if "-" in key["type"] else None,
+                              "ANSWER KEY", "assessor"]
+            problems += [f"{task}/{fmt}: key text in prompt: {s!r}"
+                         for s in key_text if s and s.lower() in prompt.lower()]
+    references = read_json(HERE / "assessor" / "references.json")["solutions"]
+    with tempfile.TemporaryDirectory() as tmp:
+        for task in sorted(tasks()):
+            for fmt in FORMATS:
+                verdict = run_scripted({"task": task, "format": fmt, "replies": references[task][fmt]},
+                                       Path(tmp) / f"{task}-{fmt}", validator)
+                if not (verdict["final"] and verdict["first_pass"]):
+                    problems.append(f"reference solution {task}/{fmt} does not pass: {verdict}")
+    expected = {r["id"]: r for r in read_json(HERE / "pilot" / "dry-run-results.json")["results"]}
+    actual = {r["id"]: r for r in dry_run(validator)}
+    if set(expected) != set(actual):
+        problems.append("dry-run case ids differ from the frozen results")
+    problems += [f"dry run {i}: expected {expected[i]['verdict']}, got {actual[i]['verdict']}"
+                 for i in sorted(set(expected) & set(actual)) if expected[i] != actual[i]]
+    frozen = read_json(HERE / "pilot" / "schedule.json")
+    if frozen["rows"] != schedule(frozen["seed"], frozen["replicates"]):
+        problems.append("pilot/schedule.json differs from the generator")
+    freeze = HERE / "FREEZE.sha256"
+    if not freeze.exists() or freeze.read_text(encoding="utf-8") != freeze_text():
+        problems.append("FREEZE.sha256 does not match the packet files")
+    return problems
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Matched service-edit benchmark harness")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add(name: str, help_text: str) -> argparse.ArgumentParser:
+        return sub.add_parser(name, help=help_text)
+
+    for name, help_text in (("check", "run every deterministic check"),
+                            ("dry-run", "print the SYNTHETIC scoring dry run")):
+        p = add(name, help_text)
+        p.add_argument("--validator", choices=["plutil", "plistlib"], default="plutil",
+                       help="plistlib is a portable stand-in for checks only, not for a study")
+    add("freeze", "rewrite FREEZE.sha256 (only before a study starts)")
+    p = add("prompt", "print the first participant prompt")
+    p.add_argument("--task", required=True)
+    p.add_argument("--format", required=True, choices=FORMATS)
+    p = add("init", "create a cell and its first prompt")
+    p.add_argument("--run-dir", required=True)
+    p.add_argument("--task", required=True)
+    p.add_argument("--format", required=True, choices=FORMATS)
+    p.add_argument("--replicate", type=int, required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--effort", required=True)
+    p.add_argument("--revision", required=True, help="git commit of this packet")
+    p.add_argument("--validator", choices=["plutil", "plistlib"], default="plutil")
+    p.add_argument("--synthetic", action="store_true", help="mark a rehearsal, not model data")
+    p = add("record", "score a saved reply, or record a failed attempt")
+    p.add_argument("--cell", required=True)
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--reply")
+    group.add_argument("--failure", choices=["timeout", "budget_exceeded", "model_error", "infrastructure"])
+    p.add_argument("--input-tokens", type=int)
+    p.add_argument("--output-tokens", type=int)
+    p.add_argument("--seconds", type=int)
+    p = add("schedule", "print a counterbalanced run order")
+    p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--replicates", type=int, required=True)
+    p = add("blind", "write blinded assessor packets")
+    p.add_argument("--run-dir", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--key", required=True)
+    p = add("summarize", "counts and intervals by task and format")
+    p.add_argument("--run-dir", required=True)
+    p.add_argument("--packets")
+    p.add_argument("--key")
+    args = parser.parse_args(argv)
+
+    if args.command == "check":
+        problems = check(args.validator)
+        for problem in problems:
+            print(f"FAIL {problem}")
+        cases = len(read_json(HERE / "pilot" / "dry-run.json")["cases"])
+        print(f"{'FAIL' if problems else 'OK'}: {len(tasks())} tasks x {len(FORMATS)} formats, "
+              f"{cases} synthetic dry-run cases, launchd validator={args.validator}, "
+              f"{len(problems)} problem(s)")
+        return 1 if problems else 0
+    if args.command == "dry-run":
+        print(json.dumps({"label": "SYNTHETIC scripted candidates; not model results",
+                          "results": dry_run(args.validator)}, indent=2, sort_keys=True))
+    elif args.command == "freeze":
+        (HERE / "FREEZE.sha256").write_text(freeze_text(), encoding="utf-8")
+    elif args.command == "prompt":
+        sys.stdout.write(first_prompt(args.task, args.format))
+    elif args.command == "init":
+        print(init_cell(args))
+    elif args.command == "record":
+        reply = Path(args.reply).read_text(encoding="utf-8") if args.reply else None
+        doc = record_reply(Path(args.cell), reply, args.failure,
+                           {"input_tokens": args.input_tokens, "output_tokens": args.output_tokens,
+                            "seconds": args.seconds})
+        print(json.dumps({"status": doc["status"], "turn": doc["turn"] + 1,
+                          "attempts": len(doc["attempts"])}))
+    elif args.command == "schedule":
+        print(json.dumps({"seed": args.seed, "replicates": args.replicates,
+                          "rows": schedule(args.seed, args.replicates)}, indent=2))
+    elif args.command == "blind":
+        print(f"{blind(Path(args.run_dir), Path(args.out), Path(args.key))} packet(s)")
+    elif args.command == "summarize":
+        if bool(args.packets) != bool(args.key):
+            parser.error("--packets and --key go together")
+        ratings = merge_assessments(Path(args.packets), Path(args.key)) if args.packets else None
+        print(json.dumps(summarize(Path(args.run_dir), ratings), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

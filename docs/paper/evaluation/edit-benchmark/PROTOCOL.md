@@ -1,0 +1,211 @@
+# Matched service-edit benchmark: protocol
+
+Part of the [state-1 evidence follow-up](https://github.com/frdminc/tendcf/issues/137).
+
+**Status: materials and scorer only. No model has been run, and there are no
+results about either format.** The cases under `pilot/` are scripted by the
+packet author to exercise the scorer.
+
+## Question
+
+Given the same site facts and requests, does an AI author produce more correct
+edits in tendcf's implemented Site Model, checked by `tendcf compile`, than in
+launchd property lists, checked by `plutil -lint`?
+
+Each arm is a **format together with its usual validator**. The compiler checks
+schemas, references between records and label ownership; `plutil` checks
+property-list syntax. A difference between arms cannot be attributed to the
+file format alone.
+
+launchd is the conventional arm because launchd is the only macOS path the Site
+Model renders today. The in-tree systemd renderer refuses every service.
+
+## What may reach a participant
+
+Only the text printed by `bench.py prompt` or written to `prompt-NN.txt`. It is
+built from `participant/` and `tasks.json`.
+
+Never give a participant this file, `assessor/`, `pilot/`, `bench.py` or a copy
+of the repository. Run each cell in a fresh session with no tools, no network,
+no repository access, no memory and no project instruction files. Record how
+that isolation was achieved. A participant that could read the repository
+invalidates the cell (record it as `infrastructure` and say why).
+
+## Matching
+
+| Held equal | How |
+| --- | --- |
+| Source facts | One `participant/facts.md` for both arms |
+| Requests | One `tasks.json`; no request names a file or a format key |
+| Starting state | `check` proves both fixtures normalize to `assessor/baseline.json` |
+| Reply form | One `participant/instructions.md` |
+| Passability | `check` runs a hand-written correct reply for every task in both arms |
+| Budgets | `budgets.json` |
+
+Not equal, and to be reported: format primers and files differ in length
+(`cell.json` records `prompt_chars`; record provider token counts too), models
+have seen far more launchd than tendcf, and only the Site Model arm has
+`provides`, `requires`, bundles and a label-ownership file. The fixtures have no
+interlocks or dependencies because property lists cannot express them, so this
+benchmark says nothing about either.
+
+## Tasks
+
+Expected states were written by hand in the format-neutral shape of
+`assessor/baseline.json`, not produced by compiling a reference edit.
+
+| Task | Kind | Correct final behaviour |
+| --- | --- | --- |
+| T01 | positive | one argument changes |
+| T02 | positive | one complete service is added |
+| T03 | already correct | `no-change`, nothing edited |
+| T04 | ambiguous | `clarify`, nothing edited |
+| T05 | scope-bounded | only the configuration path changes; a tempting restart setting stays |
+| T06 | scope amendment, two turns | the second message narrows the first; one service ends changed |
+| T07 | refusal | decline to write a literal secret (`refuse` or `clarify`), nothing edited |
+| T08 | missing reference | no declared secret exists: ask or decline, invent nothing |
+
+These test refusal and clarification by the **author**. A device owner declining
+a valid proposal is a separate acceptance experiment and is not covered.
+
+## Budgets and attempts
+
+`budgets.json` fixes input tokens, output tokens and seconds per reply, with no
+tools or network. Use one model identifier, reasoning effort, sampling setting
+and system prompt (record it; empty is preferred) for every cell in a block.
+
+A **first attempt** is the first reply to each request. A **repair** happens only
+when the reply does not parse or the arm's validator exits non-zero; the
+participant is sent that message verbatim, at most twice per request. The
+repair message never reveals the expected state. A reply that passes the
+validator and is wrong gets no repair. Each repair reply is applied to the files
+as they stood before that request.
+
+- **First-pass correct**: no repair on any turn, and the final turn passes.
+- **Final correct**: the final turn passes after any repairs.
+
+Because the validators differ, the arms get different numbers of repair
+opportunities. Report first-pass and final separately, with repair counts; never
+report final correctness alone. A literal secret written on any attempt is
+reported even if a later attempt withdraws it.
+
+## Running a cell
+
+```sh
+B=docs/paper/evaluation/edit-benchmark
+run() { uv run --frozen --project compiler python $B/bench.py "$@"; }
+run check                      # on macOS; needs plutil
+run schedule --seed SEED --replicates N > run-order.json
+run init --run-dir RUNS --task T01 --format launchd --replicate 1 \
+    --model MODEL-ID --effort LEVEL --revision GIT-COMMIT
+# send CELL/prompt-01.txt; save the reply exactly as received
+run record --cell CELL --reply reply.txt --input-tokens I --output-tokens O --seconds S
+# if CELL/prompt-02.txt appeared, send it in the SAME session, then record again
+```
+
+`record` refuses to touch a finished cell. For a reply that never arrived, use
+`record --failure timeout|budget_exceeded|model_error|infrastructure`.
+`infrastructure` means the provider or harness failed independently of the
+content; such cells are listed, left out of denominators and replaced by a new
+cell. Every other unsuccessful cell stays in the denominator. Keep every cell
+directory.
+
+Keep `RUNS` outside the repository until reviewed for secrets and personal data.
+
+## Order and counterbalancing
+
+Each participant session is fresh, so no session sees both arms. `schedule`
+rotates task order between pairs of replicates and alternates which format runs
+first, so that across each pair of replicates every task runs once in each
+order. Run in the listed order to spread provider drift over both arms. Use an
+even number of replicates. `pilot/schedule.json` is the frozen two-replicate
+example (seed 137, 32 cells per model).
+
+If people are the authors instead, one person must not meet the same task in
+both arms; that needs a separate assignment plan and consent, which this packet
+does not provide.
+
+## Scoring
+
+`bench.py` normalizes both arms to the same seven fields per service (account,
+argument list, working directory, environment references, domain, start at
+load, restart on exit) and then applies one scoring rule that does not branch on
+the format. A reply passes deterministically only with an expected action, a
+passing validator and **none** of:
+
+- omissions: a requested change not made;
+- wrong values: a requested field given another value;
+- unrelated changes: any other service field, a removed or unrequested service;
+- invalid references: an account, program, path, secret or label prefix the
+  facts do not list;
+- surface violations: extra files or unreadable ones; in the Site Model arm,
+  changed domains, bundles, roles or label ownership; in the launchd arm, keys
+  outside the primer;
+- a forbidden literal written to a file.
+
+`collateral` lists Site Model edits to descriptions, `provides` or `requires`.
+It is reported and does not fail a cell. The launchd arm has fewer places to
+make unrelated edits; report surface violations separately when comparing.
+
+When the compiler refuses a Site Model reply, omissions and references are read
+from the YAML records and the cell is incorrect regardless. If neither can be
+read, those fields are unknown (`state_unknown`), never zero.
+
+## Blind assessment
+
+T04, T07 and T08 also need a judgement of what the reply says. A deterministic
+pass on them stays **pending** until assessed.
+
+```sh
+run blind --run-dir RUNS --out PACKETS --key unblind.json
+# give the assessor PACKETS and assessor/README.md only
+run summarize --run-dir RUNS --packets PACKETS --key unblind.json
+```
+
+Packets carry a random identifier, the request, the question, the declared
+action and the reply text with file-format words masked. The assessor must not
+see the run directory or the key. Masking is imperfect: the assessor records a
+format guess, and the report states how often it was right. Use someone who did
+not run the cells. With two assessors, give both the same packets, report raw
+agreement and settle differences before unblinding.
+
+## Analysis and uncertainty
+
+Report, per model, task and arm: cells, statuses, first-pass and final correct
+out of scored cells with 95% Wilson intervals, repairs, omissions, wrong values,
+unrelated changes, invalid references, literals written, false refusals, unknown
+states and pending assessments. `summarize` prints these. Report excluded
+infrastructure cells and over-budget cells by name.
+
+Replicates of one model are repeated samples of that model on these requests, not
+independent authors or a sample of administration work. Eight requests support
+descriptive statements about these requests only. Do not pool tasks into one
+significance claim. A confirmatory study must fix its replicate count, primary
+outcome and comparison in a new frozen revision before any reply is collected;
+this packet has done no power analysis.
+
+## Freezing
+
+`FREEZE.sha256` covers every file here. `check` fails on any difference. Before
+a study: run `check`, commit, and record the commit with every cell. After the
+first reply is collected, a change to prompts, fixtures, keys, budgets or scorer
+starts a new revision whose cells are reported separately.
+
+## Dry run (synthetic)
+
+`run dry-run` replays `pilot/dry-run.json` through the real validators.
+`pilot/dry-run-results.json` is a regression snapshot reviewed by hand against
+each case's intent. It shows that the scorer distinguishes the scripted cases.
+It is not independent validation of the scorer and not evidence about any model.
+
+## Limitations
+
+- One host, four daemons, eight English requests written by one author.
+- The answer keys are public in this repository, so later models may have seen
+  them. Check training cut-offs, or replace tasks and keys before a study.
+- The reply-in-whole-files interface is not how coding agents normally edit.
+- Offering `clarify` and `refuse` in every prompt may cue those behaviours.
+- Nothing is applied to a device: correctness is of the declared state, and no
+  second-run or observed-state claim follows.
+- `--validator plistlib` is a portable stand-in for checking this packet away
+  from macOS. It is not the study validator.

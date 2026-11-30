@@ -1,0 +1,7 @@
+{
+  "accepted": true,
+  "approval_seq": 1,
+  "decision": "applied",
+  "proposed_sha256": "sha256:7a28c3ead9b240d379f509d75209c1b74fc4ee38159356d1c465b7802e7bbd71",
+  "store_baseline_sha256_after": "sha256:7a28c3ead9b240d379f509d75209c1b74fc4ee38159356d1c465b7802e7bbd71"
+}

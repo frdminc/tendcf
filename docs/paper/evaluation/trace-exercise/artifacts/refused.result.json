@@ -1,0 +1,7 @@
+{
+  "accepted": false,
+  "code": "signer_not_owner",
+  "error": "TrustRootError",
+  "message": "signer_not_owner: per-change record requires baseline owner role; got 'covered-signer'",
+  "store_baseline_sha256_after": "sha256:e3dd37d0cc542a57528b316910406b5e37f85d9b4eab34635f94ae287d3fee1f"
+}

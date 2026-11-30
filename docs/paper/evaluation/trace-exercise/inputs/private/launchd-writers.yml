@@ -1,0 +1,11 @@
+# SYNTHETIC.
+contract_version: 2
+domain:
+  description: "launchd label ownership on the example host"
+writers:
+  - prefix: com.example.*
+    writer: cfengine
+    repo: site-private
+  - prefix: com.shared.*
+    writer: cfengine
+    repo: site-shared

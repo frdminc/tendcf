@@ -1,0 +1,27 @@
+# SYNTHETIC. A published recipe the site imports.
+contract_version: 4
+domains:
+  supervision:
+    description: "Recipe daemons"
+    comprehensive: true
+bundles:
+  web:
+    description: "Web edge"
+    domain: supervision
+services:
+  - name: web-proxy
+    description: "Recipe web proxy"
+    domain: supervision
+    bundle: web
+    platform: macos
+    hosts: [mac]
+    runs_as: _www
+    command: [/opt/example/shared/bin/caddy, run, --config, /etc/example/shared/Caddyfile]
+    working_dir: /var/lib/example-proxy
+    managed_by: cfengine
+    launchd:
+      label: com.shared.web.proxy
+      domain: system
+      run_at_load: true
+      keep_alive: true
+    provides: ["port:443"]

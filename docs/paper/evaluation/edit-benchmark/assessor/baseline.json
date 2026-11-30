@@ -1,0 +1,58 @@
+{
+  "_note": "Hand-written format-neutral starting state. `bench.py check` proves both participant starting fixtures normalize to exactly this.",
+  "services": {
+    "com.example.web.proxy": {
+      "run_as": "_www",
+      "command": ["/opt/example/bin/caddy", "run", "--config", "/etc/example/web/Caddyfile"],
+      "working_dir": "/",
+      "env": {},
+      "domain": "system",
+      "run_at_load": true,
+      "keep_alive": true
+    },
+    "com.example.llm.gateway": {
+      "run_as": "_llm",
+      "command": ["/opt/example/bin/litellm", "--config", "/etc/example/llm/config.yaml", "--port", "4000"],
+      "working_dir": "/",
+      "env": {"LITELLM_MASTER_KEY": "LITELLM_MASTER_KEY"},
+      "domain": "system",
+      "run_at_load": true,
+      "keep_alive": false
+    },
+    "com.example.metrics.host": {
+      "run_as": "_metrics",
+      "command": ["/opt/example/bin/metrics-agent", "--source", "host", "--interval", "60"],
+      "working_dir": "/",
+      "env": {},
+      "domain": "system",
+      "run_at_load": true,
+      "keep_alive": true
+    },
+    "com.example.metrics.app": {
+      "run_as": "_metrics",
+      "command": ["/opt/example/bin/metrics-agent", "--source", "app", "--interval", "60"],
+      "working_dir": "/",
+      "env": {},
+      "domain": "system",
+      "run_at_load": true,
+      "keep_alive": true
+    }
+  },
+  "inventory": {
+    "label_prefix": "com.example.",
+    "accounts": ["_www", "_llm", "_metrics", "_backup"],
+    "programs": [
+      "/opt/example/bin/caddy",
+      "/opt/example/bin/litellm",
+      "/opt/example/bin/metrics-agent",
+      "/opt/example/bin/backup-sync"
+    ],
+    "paths": [
+      "/etc/example/web/Caddyfile",
+      "/etc/example/llm/config.yaml",
+      "/etc/example/llm/config-v2.yaml",
+      "/srv/example/backups"
+    ],
+    "secrets": ["LITELLM_MASTER_KEY", "OPENAI_API_KEY", "BACKUP_REPO_PASSWORD"]
+  }
+}

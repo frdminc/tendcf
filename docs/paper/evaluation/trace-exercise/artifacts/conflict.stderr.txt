@@ -1,0 +1,2 @@
+tendcf: REFUSED: token 'port:443' on host 'mac' is provided by 2 services: 'web-proxy' (site/services.yml:12), 'shared.web-proxy' (cache/0a87fde5322b1488c636305632fb7222bce9d05f/site/services.yml:12). Resolution: only one may provide it — remove the duplicate `provides` entry, or rename/move one service
+tendcf: 1 finding(s); no goal file written
