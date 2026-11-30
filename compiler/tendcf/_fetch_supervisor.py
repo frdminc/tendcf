@@ -63,15 +63,68 @@ def _combine_errors(primary: str, abort_reason: str | None) -> str:
     return primary
 
 
-def _dir_storage_bytes(root: str) -> int:
-    """Measure regular-file byte usage under `root` without following symlinks."""
+class _ScanInterrupted(Exception):
+    """Internal control-flow signal when a watch-dir scan detects cancel or deadline."""
+
+    def __init__(self, kind: str, exc: OSError | None = None) -> None:
+        super().__init__(kind)
+        self.kind = kind
+        self.exc = exc
+
+
+def _poll_cancel_pipe(fd: int) -> tuple[bool, OSError | None]:
+    """Non-blocking probe of the identity-stable stdin EOF cancellation pipe."""
+    try:
+        ready, _, _ = select.select([fd], [], [], 0)
+    except OSError as exc:
+        return False, exc
+    if not ready:
+        return False, None
+    try:
+        chunk = os.read(fd, 65536)
+    except BlockingIOError:
+        return False, None
+    except OSError as exc:
+        return False, exc
+    return (not chunk), None
+
+
+def _dir_storage_bytes(
+    root: str,
+    *,
+    cancel_fd: int | None = None,
+    deadline: float | None = None,
+    check_every: int = 32,
+) -> int:
+    """Measure regular-file byte usage under `root` without following symlinks.
+
+    When `cancel_fd` or `deadline` is provided, cooperatively checks both across
+    directories and every `check_every` entries so long scans cannot stall
+    cancellation or deadline enforcement without needing numeric-PID signals.
+    """
     total = 0
+    seen = 0
     stack = [root]
+
+    def _check_interrupt() -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _ScanInterrupted("timeout")
+        if cancel_fd is not None:
+            eof, err = _poll_cancel_pipe(cancel_fd)
+            if err is not None:
+                raise _ScanInterrupted("stdin_error", err)
+            if eof:
+                raise _ScanInterrupted("cancelled")
+
     while stack:
+        _check_interrupt()
         cur = stack.pop()
         try:
             with os.scandir(cur) as it:
                 for entry in it:
+                    seen += 1
+                    if seen % check_every == 0:
+                        _check_interrupt()
                     try:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
@@ -512,15 +565,15 @@ def run_supervised(
     def _safe_abort() -> tuple[bool, str | None]:
         """Run `_abort_process_group` while shielding teardown from SIGTERM/exception masking."""
         global _defer_term
-        nonlocal may_signal_pgid
+        nonlocal may_signal_pgid, teardown_done
         assert proc is not None and sentinel_r_fd is not None
-        _close_sentinel_w()
-        allow_sig = may_signal_pgid
-        may_signal_pgid = False
         prev_defer = _defer_term
         _defer_term = True
         try:
-            return _abort_process_group(
+            _close_sentinel_w()
+            allow_sig = may_signal_pgid
+            may_signal_pgid = False
+            result = _abort_process_group(
                 proc,
                 sel,
                 sentinel_r=sentinel_r_fd,
@@ -528,7 +581,10 @@ def run_supervised(
                 label=label,
                 allow_signal=allow_sig,
             )
+            teardown_done = True
+            return result
         except BaseException as abort_exc:
+            teardown_done = True
             return True, f"abort failed ({type(abort_exc).__name__}: {abort_exc})"
         finally:
             _defer_term = prev_defer
@@ -636,7 +692,6 @@ def run_supervised(
         while not leader_exited:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                teardown_done = True
                 unconfirmed, abort_reason = _safe_abort()
                 return {
                     "ok": False,
@@ -647,9 +702,25 @@ def run_supervised(
                     ),
                 }
             if watch_dir is not None and max_watch_bytes is not None:
-                used = _dir_storage_bytes(watch_dir)
+                try:
+                    used = _dir_storage_bytes(
+                        watch_dir, cancel_fd=stdin_fd, deadline=deadline
+                    )
+                except _ScanInterrupted as scan_int:
+                    unconfirmed, abort_reason = _safe_abort()
+                    if scan_int.kind == "timeout":
+                        scan_primary = f"{label}: timed out after {timeout}s"
+                    elif scan_int.kind == "stdin_error":
+                        scan_primary = f"{label}: failed reading stdin stream ({scan_int.exc})"
+                    else:
+                        scan_primary = f"{label}: cancelled by caller"
+                    return {
+                        "ok": False,
+                        "rc": None,
+                        "teardown_confirmed": not unconfirmed,
+                        "error": _combine_errors(scan_primary, abort_reason),
+                    }
                 if used > max_watch_bytes:
-                    teardown_done = True
                     unconfirmed, abort_reason = _safe_abort()
                     return {
                         "ok": False,
@@ -666,7 +737,6 @@ def run_supervised(
                 cancelled, read_error = _drain_ready(events)
                 if read_error is not None:
                     tag, read_exc = read_error
-                    teardown_done = True
                     unconfirmed, abort_reason = _safe_abort()
                     return {
                         "ok": False,
@@ -678,7 +748,6 @@ def run_supervised(
                         ),
                     }
                 if cancelled:
-                    teardown_done = True
                     unconfirmed, abort_reason = _safe_abort()
                     return {
                         "ok": False,
@@ -697,7 +766,6 @@ def run_supervised(
             cancelled, read_error = _drain_ready(sel.select(timeout=0))
             if read_error is not None:
                 tag, read_exc = read_error
-                teardown_done = True
                 unconfirmed, abort_reason = _safe_abort()
                 return {
                     "ok": False,
@@ -709,7 +777,6 @@ def run_supervised(
                     ),
                 }
             if cancelled:
-                teardown_done = True
                 unconfirmed, abort_reason = _safe_abort()
                 return {
                     "ok": False,
@@ -724,13 +791,13 @@ def run_supervised(
         sig_err = _signal_owned_group(proc.pid, label=label)
         if sig_err is not None:
             may_signal_pgid = False
-            teardown_done = True
             try:
                 waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
                 if waited_pid == proc.pid:
                     proc.returncode = os.waitstatus_to_exitcode(status)
             except ChildProcessError:
                 pass
+            teardown_done = True
             return {
                 "ok": False,
                 "rc": None,
@@ -747,13 +814,13 @@ def run_supervised(
             teardown_rem = teardown_deadline - time.monotonic()
             if teardown_rem <= 0:
                 may_signal_pgid = False
-                teardown_done = True
                 try:
                     waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
                     if waited_pid == proc.pid:
                         proc.returncode = os.waitstatus_to_exitcode(status)
                 except ChildProcessError:
                     pass
+                teardown_done = True
                 return {
                     "ok": False,
                     "rc": None,
@@ -767,7 +834,6 @@ def run_supervised(
                 if read_error is not None:
                     tag, read_exc = read_error
                     primary = f"{label}: failed reading {tag} stream ({read_exc})"
-                    teardown_done = True
                     if tag == "sentinel":
                         may_signal_pgid = False
                         try:
@@ -776,6 +842,7 @@ def run_supervised(
                                 proc.returncode = os.waitstatus_to_exitcode(status)
                         except ChildProcessError:
                             pass
+                        teardown_done = True
                         return {
                             "ok": False,
                             "rc": None,
@@ -790,7 +857,6 @@ def run_supervised(
                         "error": _combine_errors(primary, abort_reason),
                     }
                 if cancelled:
-                    teardown_done = True
                     unconfirmed, abort_reason = _safe_abort()
                     return {
                         "ok": False,
@@ -811,13 +877,13 @@ def run_supervised(
                         continue
                     except OSError as exc:
                         may_signal_pgid = False
-                        teardown_done = True
                         try:
                             waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
                             if waited_pid == proc.pid:
                                 proc.returncode = os.waitstatus_to_exitcode(status)
                         except ChildProcessError:
                             pass
+                        teardown_done = True
                         return {
                             "ok": False,
                             "rc": None,

@@ -280,7 +280,6 @@ def _run_bounded_process(
     err_bytes = 0
     status_bytes = 0
     status_eof = False
-    sup_teardown_confirmed = False
     outer_deadline = time.monotonic() + timeout + 10.0
 
     def _close_status_w() -> None:
@@ -323,27 +322,17 @@ def _run_bounded_process(
                     pass
 
     def _drain_status_on_cancel(wait_s: float = 5.0) -> dict[str, Any] | None:
-        """Close supervisor stdin and diagnostic pipes, escalate via SIGTERM if delayed, and read status."""
+        """Close supervisor stdin and diagnostic pipes (identity-stable cancel), then wait for status."""
         nonlocal status_bytes, status_eof
         _close_sup_stdin()
         _close_sup_diag_pipes()
         if status_r_fd is None:
             return None
-        now = time.monotonic()
-        cancel_deadline = now + wait_s
-        term_at = now + min(wait_s / 3.0, 1.0)
-        term_sent = False
+        cancel_deadline = time.monotonic() + wait_s
         while not status_eof:
-            now = time.monotonic()
-            rem = cancel_deadline - now
+            rem = cancel_deadline - time.monotonic()
             if rem <= 0:
                 break
-            if not term_sent and now >= term_at and sup is not None and sup.poll() is None:
-                term_sent = True
-                try:
-                    sup.terminate()
-                except OSError:
-                    pass
             try:
                 ready, _, _ = select.select([status_r_fd], [], [], min(rem, 0.05))
             except Exception:
@@ -458,7 +447,6 @@ def _run_bounded_process(
             if rem <= 0:
                 verdict = _drain_status_on_cancel(wait_s=3.0)
                 confirmed = bool(verdict and verdict.get("teardown_confirmed") is True)
-                sup_teardown_confirmed = confirmed
                 if confirmed:
                     _clear_unconfirmed_if_safe()
                 else:
@@ -500,7 +488,6 @@ def _run_bounded_process(
             )
 
         confirmed = verdict.get("teardown_confirmed") is True
-        sup_teardown_confirmed = confirmed
         if confirmed:
             _clear_unconfirmed_if_safe()
         else:
@@ -545,7 +532,6 @@ def _run_bounded_process(
         try:
             verdict = _drain_status_on_cancel(wait_s=5.0)
             if verdict is not None and verdict.get("teardown_confirmed") is True:
-                sup_teardown_confirmed = True
                 _clear_unconfirmed_if_safe()
             else:
                 reason = (
@@ -574,29 +560,11 @@ def _run_bounded_process(
         except OSError:
             pass
         if sup is not None:
+            # Never send any numeric-PID signal (SIGTERM/SIGKILL) from the host process:
+            # in a host with a competing child reaper, PID signaling races waitpid/PID reuse,
+            # and killing an unconfirmed supervisor would orphan the sessioned Git process.
             try:
                 sup.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                # Never SIGKILL a supervisor while child teardown is unconfirmed: the supervisor
-                # is the sole owner of the sessioned Git process group, its deadline, and byte cap.
-                try:
-                    sup.terminate()
-                except OSError:
-                    pass
-                try:
-                    sup.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    if sup_teardown_confirmed:
-                        try:
-                            sup.kill()
-                        except OSError:
-                            pass
-                        try:
-                            sup.wait(timeout=1.0)
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
             except Exception:
                 pass
 

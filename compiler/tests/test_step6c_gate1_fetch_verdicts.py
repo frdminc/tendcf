@@ -2887,8 +2887,8 @@ def test_issue139_r6_probes(
             return p
 
         def _record_killpg(pgid: int, sig: int) -> None:
+            # Recording-only sink: never delivers a signal if a regression targets a reaped PGID.
             killpg_calls.append((pgid, sig))
-            real_killpg(pgid, sig)
 
         def _waitpid_sigterm_after_reap(pid: int, options: int) -> tuple[int, int]:
             waited_pid, status = real_waitpid(pid, options)
@@ -3062,30 +3062,32 @@ def test_issue139_r6_probes(
     assert rc_2c == 0
     assert sup_popen_kwargs and sup_popen_kwargs[0].get("start_new_session") is True
 
-    # --- 3. R6 M2: delayed supervisor cancel escalates via SIGTERM and NEVER SIGKILLs while unconfirmed ---
-    # 3a: Supervisor delayed before processing stdin EOF (simulating slow watch_dir scan) is woken
-    # by host SIGTERM escalation, aborts its child cleanly, and confirms teardown.
-    m2a_sock_dir = Path("/tmp") / f"tcf139-r6m2a-{os.getpid()}-{time.time_ns()}"
+    # --- 3. R6 M2 + R7 H1/L1: identity-stable cancel mid-scan & zero numeric-PID signals from host ---
+    # 3a: Long watch_dir scan checks stdin EOF cooperatively mid-scan without any host SIGTERM/SIGKILL.
+    m2a_watch = tmp_path / "m2a-watch"
+    m2a_watch.mkdir()
+    for sub_i in range(4):
+        sub_d = m2a_watch / f"d{sub_i}"
+        sub_d.mkdir()
+        for f_i in range(20):
+            (sub_d / f"f{f_i}").write_bytes(b"x")
+    m2a_sock_dir = Path("/tmp") / f"tcf139-r7h1a-{os.getpid()}-{time.time_ns()}"
     m2a_sock_dir.mkdir(mode=0o700)
     m2a_sock = m2a_sock_dir / "child.sock"
     m2a_srv = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
-    delayed_sup = tmp_path / "delayed_scan_sup.py"
-    delayed_sup.write_text(
+    slow_scan_sup = tmp_path / "slow_scan_sup.py"
+    slow_scan_sup.write_text(
         f"import sys; sys.path.insert(0, {str(Path(sup_mod.__file__).parent.parent)!r})\n"
-        "import time, tendcf._fetch_supervisor as s\n"
-        "orig_scan = s._dir_storage_bytes\n"
-        "calls = [0]\n"
-        "def slow_scan(root):\n"
-        "    calls[0] += 1\n"
-        "    if calls[0] >= 2:\n"
-        "        time.sleep(10.0)\n"
-        "    return orig_scan(root)\n"
-        "s._dir_storage_bytes = slow_scan\n"
+        "import os, time, tendcf._fetch_supervisor as s\n"
+        "real_scandir = os.scandir\n"
+        "def slow_scandir(path):\n"
+        "    time.sleep(0.05)\n"
+        "    return real_scandir(path)\n"
+        "s.os.scandir = slow_scandir\n"
         "raise SystemExit(s.main())\n",
         encoding="utf-8",
     )
-    m2a_watch = tmp_path / "m2a-watch"
-    m2a_watch.mkdir()
+    m2a_term_or_kill = False
     try:
         m2a_srv.bind(str(m2a_sock))
         m2a_srv.listen(1)
@@ -3095,6 +3097,21 @@ def test_issue139_r6_probes(
             f"c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); c.connect({str(m2a_sock)!r}); "
             "c.sendall(b'UP'); time.sleep(60)"
         )
+
+        def _spy_no_pid_signals(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+            p = real_popen(*args, **kwargs)
+            orig_t, orig_k, orig_ss = p.terminate, p.kill, p.send_signal
+
+            def _bad_sig(*_a: Any, **_kw: Any) -> None:
+                nonlocal m2a_term_or_kill
+                m2a_term_or_kill = True
+                raise AssertionError("host must never signal supervisor by numeric PID")
+
+            p.terminate = _bad_sig  # type: ignore[method-assign]
+            p.kill = _bad_sig  # type: ignore[method-assign]
+            p.send_signal = _bad_sig  # type: ignore[method-assign]
+            _ = (orig_t, orig_k, orig_ss)
+            return p
 
         class _CancelOnceChildReadySelector(orig_sel_cls):  # type: ignore[misc, valid-type]
             def __init__(self) -> None:
@@ -3107,84 +3124,92 @@ def test_issue139_r6_probes(
                     conn_a, _ = m2a_srv.accept()
                     try:
                         assert conn_a.recv(16) == b"UP"
-                        time.sleep(0.15)  # allow supervisor to enter slow_scan
+                        time.sleep(0.08)
                     finally:
                         conn_a.close()
-                    raise KeyboardInterrupt("cancel while supervisor delayed in scan")
+                    raise KeyboardInterrupt("cancel mid-scan via stdin EOF")
                 return super().select(timeout)
 
         m2a_state: dict[str, Any] = {"unconfirmed": False, "reason": None}
         with monkeypatch.context() as mp:
-            mp.setattr(lf_mod, "_SUPERVISOR_SCRIPT", delayed_sup)
+            mp.setattr(lf_mod, "_SUPERVISOR_SCRIPT", slow_scan_sup)
+            mp.setattr(lf_mod.subprocess, "Popen", _spy_no_pid_signals)
             mp.setattr(selectors_mod, "DefaultSelector", _CancelOnceChildReadySelector)
             t0_2a = time.monotonic()
-            with pytest.raises(KeyboardInterrupt, match="cancel while supervisor delayed in scan"):
+            with pytest.raises(KeyboardInterrupt, match="cancel mid-scan via stdin EOF"):
                 _run_bounded_process(
                     [sys.executable, "-c", child_2a],
                     env=base_env,
                     timeout=30.0,
-                    label="r6-m2a-delayed-scan",
+                    label="r7-h1a-mid-scan-eof",
                     watch_dir=m2a_watch,
                     max_watch_bytes=1024 * 1024,
                     teardown_state=m2a_state,
                 )
             elapsed_2a = time.monotonic() - t0_2a
-        assert elapsed_2a < 4.0, f"SIGTERM escalation took too long: {elapsed_2a:.2f}s"
+        assert elapsed_2a < 3.0, f"mid-scan EOF cancel took too long: {elapsed_2a:.2f}s"
+        assert m2a_term_or_kill is False
         assert m2a_state["unconfirmed"] is False
     finally:
         m2a_srv.close()
         shutil.rmtree(m2a_sock_dir, ignore_errors=True)
 
-    # 3b: When supervisor delays past cancel + SIGTERM without confirming teardown, host MUST NOT
-    # call sup.kill() (SIGKILL) so the supervisor remains alive as the child's sole owner.
+    # 3b: Delayed/unresponsive supervisor with deterministic readiness handshake AFTER installing
+    # SIG_IGN (R7 L1) — host sends ZERO numeric-PID signals (no terminate, no kill, no os.kill)
+    # and keeps the supervisor alive as owner with teardown_state['unconfirmed'] = True.
+    m2b_sock_dir = Path("/tmp") / f"tcf139-r7h1b-{os.getpid()}-{time.time_ns()}"
+    m2b_sock_dir.mkdir(mode=0o700)
+    m2b_sock = m2b_sock_dir / "ready.sock"
+    m2b_srv = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
     unresponsive_sup = tmp_path / "unresponsive_sup.py"
     unresponsive_sup.write_text(
-        "import signal, sys, time\n"
+        "import signal, socket, sys, time\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "sys.stdin.readline()\n"
+        f"c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); c.connect({str(m2b_sock)!r})\n"
+        "c.sendall(b'READY'); c.close()\n"
         "time.sleep(30)\n",
         encoding="utf-8",
     )
     m2b_procs: list[subprocess.Popen[bytes]] = []
-    kill_called = False
-    terminate_called = False
+    pid_signal_called = False
 
     def _wrap_unresponsive_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
         p = real_popen(*args, **kwargs)
         m2b_procs.append(p)
         orig_wait = p.wait
-        orig_kill = p.kill
-        orig_term = p.terminate
 
         def _short_wait(timeout: float | None = None) -> int:
             return orig_wait(timeout=min(timeout, 0.1) if timeout is not None else 0.1)
 
-        def _rec_kill() -> None:
-            nonlocal kill_called
-            kill_called = True
-            orig_kill()
-
-        def _rec_term() -> None:
-            nonlocal terminate_called
-            terminate_called = True
-            orig_term()
+        def _forbid_pid_sig(*_a: Any, **_kw: Any) -> None:
+            nonlocal pid_signal_called
+            pid_signal_called = True
 
         p.wait = _short_wait  # type: ignore[method-assign]
-        p.kill = _rec_kill  # type: ignore[method-assign]
-        p.terminate = _rec_term  # type: ignore[method-assign]
+        p.kill = _forbid_pid_sig  # type: ignore[method-assign]
+        p.terminate = _forbid_pid_sig  # type: ignore[method-assign]
+        p.send_signal = _forbid_pid_sig  # type: ignore[method-assign]
         return p
 
-    class _ImmediateCancelSelector(orig_sel_cls):  # type: ignore[misc, valid-type]
+    class _CancelAfterReadySelector(orig_sel_cls):  # type: ignore[misc, valid-type]
         def select(self, timeout: float | None = None) -> list[Any]:
-            raise KeyboardInterrupt("cancel against delayed supervisor")
+            conn_b, _ = m2b_srv.accept()
+            try:
+                assert conn_b.recv(16) == b"READY"
+            finally:
+                conn_b.close()
+            raise KeyboardInterrupt("cancel against delayed supervisor after READY")
 
     m2b_state: dict[str, Any] = {"unconfirmed": False, "reason": None}
     try:
+        m2b_srv.bind(str(m2b_sock))
+        m2b_srv.listen(1)
+        m2b_srv.settimeout(5.0)
         with monkeypatch.context() as mp:
             mp.setattr(lf_mod, "_SUPERVISOR_SCRIPT", unresponsive_sup)
             mp.setattr(lf_mod.subprocess, "Popen", _wrap_unresponsive_popen)
-            mp.setattr(selectors_mod, "DefaultSelector", _ImmediateCancelSelector)
-            # Shorten _drain_status_on_cancel wait by advancing select timeout cleanly via monotonic step.
+            mp.setattr(selectors_mod, "DefaultSelector", _CancelAfterReadySelector)
             orig_mono = lf_mod.time.monotonic
             mono_t = [orig_mono()]
 
@@ -3193,19 +3218,19 @@ def test_issue139_r6_probes(
                 return mono_t[0]
 
             mp.setattr(lf_mod.time, "monotonic", _fast_mono)
-            with pytest.raises(KeyboardInterrupt, match="cancel against delayed supervisor"):
+            with pytest.raises(KeyboardInterrupt, match="cancel against delayed supervisor after READY"):
                 _run_bounded_process(
                     [sys.executable, "-c", "pass"],
                     env=base_env,
                     timeout=5.0,
-                    label="r6-m2b-no-sigkill-owner",
+                    label="r7-h1b-no-pid-signals",
                     teardown_state=m2b_state,
                 )
-        assert terminate_called is True
-        assert kill_called is False, "host must NOT SIGKILL supervisor while teardown is unconfirmed"
+        assert pid_signal_called is False, "host must never send numeric-PID signals to supervisor"
         assert m2b_state["unconfirmed"] is True
         assert len(m2b_procs) == 1 and m2b_procs[0].poll() is None
     finally:
+        m2b_srv.close()
         for p in m2b_procs:
             if p.poll() is None:
                 try:
@@ -3216,6 +3241,89 @@ def test_issue139_r6_probes(
                     subprocess.Popen.wait(p, timeout=3.0)
                 except Exception:
                     pass
+        shutil.rmtree(m2b_sock_dir, ignore_errors=True)
+
+    # --- 3c. R7 M1: SIGTERM during entry to `_safe_abort` (cancel & timeout branches) STILL aborts Git ---
+    for branch_mode in ("cancel", "timeout"):
+        m1_r7_children: list[subprocess.Popen[bytes]] = []
+        in_r7, in_w7 = os.pipe()
+        out_r7, out_w7 = os.pipe()
+        err_r7, err_w7 = os.pipe()
+        injected = False
+        orig_abort = sup_mod._abort_process_group
+        try:
+            def _track_r7m1(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+                p = real_popen(*args, **kwargs)
+                if kwargs.get("start_new_session"):
+                    m1_r7_children.append(p)
+                return p
+
+            def _trace_sigterm_before_safe_abort(frame: Any, event: str, _arg: Any) -> Any:
+                nonlocal injected
+                if (
+                    not injected
+                    and event == "call"
+                    and frame.f_code.co_name == "_safe_abort"
+                ):
+                    injected = True
+                    # Deliver SIGTERM right on entry to `_safe_abort`, BEFORE `_defer_term = True`!
+                    # Because `teardown_done` is NOT set before abort runs, outer handler MUST still
+                    # enter `_safe_abort` and terminate + reap the sessioned child.
+                    sup_mod._on_term_signal(signal_mod.SIGTERM, None)
+                return _trace_sigterm_before_safe_abort
+
+            if branch_mode == "cancel":
+                os.close(in_w7)
+                in_w7 = -1
+
+            with monkeypatch.context() as mp:
+                mp.setattr(sup_mod, "_term_requested", False)
+                mp.setattr(sup_mod, "_defer_term", False)
+                mp.setattr(sup_mod.subprocess, "Popen", _track_r7m1)
+                mp.setattr(sup_mod, "_abort_process_group", orig_abort)
+                prev_trace = sys.gettrace()
+                sys.settrace(_trace_sigterm_before_safe_abort)
+                try:
+                    res_r7m1 = sup_mod.run_supervised(
+                        {
+                            "cmd": [sys.executable, "-c", "import time; time.sleep(60)"],
+                            "env": base_env,
+                            "timeout": 0.05 if branch_mode == "timeout" else 5.0,
+                            "label": f"r7-m1-sigterm-entry-{branch_mode}",
+                            "max_stdout_bytes": 4096,
+                            "max_stderr_bytes": 4096,
+                            "watch_dir": None,
+                            "max_watch_bytes": None,
+                        },
+                        stdin_fd=in_r7,
+                        stdout_fd=out_w7,
+                        stderr_fd=err_w7,
+                    )
+                finally:
+                    sys.settrace(prev_trace)
+            assert injected is True, f"trace hook did not fire for {branch_mode}"
+            assert res_r7m1["ok"] is False
+            assert res_r7m1["teardown_confirmed"] is True
+            assert len(m1_r7_children) == 1 and m1_r7_children[0].returncode is not None
+        finally:
+            sup_mod._term_requested = False
+            sup_mod._defer_term = False
+            for p in m1_r7_children:
+                if p.returncode is None:
+                    try:
+                        real_killpg(p.pid, signal_mod.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        p.wait(timeout=3.0)
+                    except Exception:
+                        pass
+            for fd in (in_r7, in_w7, out_r7, out_w7, err_r7, err_w7):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
     # --- 4. R6 M3: output-side write/registration errors + set_blocking failure ---
     # 4a: Astra's exact probe — real child writes diagnostic to stderr and exits 7; EIO on
