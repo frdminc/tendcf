@@ -56,6 +56,7 @@ without administrative experience can run their own site.
     tendcf/                     optional engine checkout for development
     tendcf-private-lab/         primary site: inventory, allocations,
                                 secret names, trust policy and site.lock
+                                Private to lab; never another site’s input.
     tendcf-public-lab/          optional recipes and explicit public exports
     tendcf-public-alice/        optional local copy of another site's recipes
 
@@ -765,7 +766,7 @@ Setting always-on VPN lockdown on a device whose VPN is unauthenticated
 severs every management path to that device. That is not “start B after
 A.” It is “do not do B unless this probe still succeeds.”
 
-[Bcfg2 Actions](https://www.usenix.org/legacy/events/lisa06/tech/full_papers/desai/desai.pdf)
+[Bcfg2 Actions](https://www.usenix.org/legacy/event/lisa06/tech/full_papers/desai/desai.pdf)
 are the shipped precedent: unless exit status is ignored, a failing
 pre-action prevents modification of entries in the enclosing bundle. That
 is a guard with a defined blast radius — not an edge in a graph, and not

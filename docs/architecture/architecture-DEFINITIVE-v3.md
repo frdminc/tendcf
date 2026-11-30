@@ -90,6 +90,7 @@ cannot start its own privileged helper”).
     tendcf/                     optional engine checkout for development
     tendcf-private-lab/         primary site: inventory, allocations,
                                 secret names, trust policy and site.lock
+                                Private to lab; never another site’s input.
     tendcf-public-lab/          optional recipes and explicit public exports
     tendcf-public-alice/        optional local copy of another site's recipes
 
@@ -100,7 +101,7 @@ cannot start its own privileged helper”).
           ▼
   tendcf compile         compiler, in tendcf: frontend (YAML, or Nix
   (tool)                 via the nix2cf plugin) → merge → conflict
-                         check → infer ordering → per-host goal file.
+                         check → infer ordering (deferred) → per-host goal file.
                          Schemas stay in `schema/`; holds no facts.
 
           ▼
@@ -314,8 +315,9 @@ Facts and intent in data; behavior in generic code; adapters translate.
 **Fields that are schema, so they land at Step 0:**
 
 - **`provides` / `requires`** per type. A service named `caddy`
-  **auto-provides** `service:caddy` unless it opts out (D40). Explicit
-  D16 would give explicit `depends_on` precedence; the current goal carries no edge. Origin-bearing edges
+  **auto-provides** `service:caddy` unless it opts out (D40). Under D16, an authored
+  `depends_on` would take precedence over an inferred edge. The goal file
+  carries no ordering edges today. Origin-bearing edges
   (authored with location, or inferred with the rule) are **preview-channel
   only** — compiler output the person and the advisor see, never the goal
   file (corrected from this section's earlier text, which said edges in
@@ -499,9 +501,10 @@ same mechanism, not a second system.
 
 ## 7. Ordering, interlocks, peer actions (D16, D37)
 
-Retry-until-stable (CFEngine) is the substrate. Explicit `depends_on`
-wins where present. Inference from `provides`/`requires` is the primary
-authoring mechanism.
+CFEngine retries unfinished work. Under the deferred D16 proposal, the
+compiler would infer ordering from `provides` and `requires`. An explicit
+`depends_on` would take precedence. The compiler currently emits no ordering
+edges in the goal file (§13).
 
 Do **not** compile everything into a Puppet-style catalog. Roles examined
 so far are largely independent. A site whose roles interleave into a
