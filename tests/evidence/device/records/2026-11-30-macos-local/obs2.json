@@ -1,0 +1,2727 @@
+{
+  "observation": "interrupted-acceptance-and-refusal",
+  "started_utc": "2026-11-30T01:48:40Z",
+  "source": {
+    "head": "88bc2ddbc5081606ca80b24f213a69d7e49fd3c5",
+    "dirty_paths": [],
+    "component_sha256": {
+      "tools/approval_enforce.py": "b48cdb3f8624cd8812b7bb2640f98708df9188c9a592fe8182c05db472200994",
+      "tools/projector.py": "b40de6201e12f63d74c48c750372d06b5c30ee3b8c38728da750384dfe90b403",
+      "tests/approval/_ed25519_test_signer.py": "77251aebbb121f1ff105ffc1a469b288a0e37e525907ac4d795642daa7468258",
+      "tests/evidence/device/lib.py": "a0f64e6fb09d81d51e777580d567365178e2ba5154b301dfa299653756c79239",
+      "tests/evidence/device/observe.py": "e67fdb6578c9f44b34e457c5a9dff5908f11a3c79474b52e5367bb4e61859dba",
+      "tests/evidence/device/approval_actor.py": "7e7138de0639a71bfaf400f9fc518ac89e6a5d92b7dbcaf0bc36b232c0377090",
+      "tests/evidence/device/obs2_interrupt.py": "953f6f7cecc6f273250b83062847099f25168cea5ce2f1cc4994b05c9323f12c"
+    }
+  },
+  "platform": {
+    "system": "Darwin",
+    "release": "27.2.0",
+    "machine": "arm64",
+    "python": "3.15.2",
+    "euid_is_root": false
+  },
+  "environment_class": "same-machine fixture (not a VM, not a device)",
+  "real_components": [
+    "tools/approval_enforce.py",
+    "tools/projector.py"
+  ],
+  "simulated": [
+    "actuator and reload (approval_actor.actuate, counter shim)",
+    "owner ceremony and signing (public test seeds)",
+    "rollback anchor is an ordinary file, not protected storage",
+    "interruption is SIGKILL of one process, not power loss or reboot",
+    "who decides applied_on_device: this driver, from the observer"
+  ],
+  "scenarios": [
+    {
+      "name": "accept-control",
+      "boundary": "none",
+      "steps": [
+        {
+          "step": "provision",
+          "agent_report": {
+            "provisioned": true,
+            "baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "accepted starting state",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458188,
+                "mode": "0o600",
+                "mtime_ns": 1796003320673044712,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 0,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v0.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "owner asks for a nonce (first)",
+          "agent_report": {
+            "nonce": "<device nonce>"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "deliver acceptance",
+          "agent_report": {
+            "decision": "applied",
+            "approval_seq": 1
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "after acceptance",
+          "observation": {
+            "reload_counter": {
+              "count": 1,
+              "entries": [
+                {
+                  "pid": 50141,
+                  "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                  "utc": "2026-11-30T01:48:40.915330+00:00"
+                }
+              ]
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458240,
+                "mode": "0o600",
+                "mtime_ns": 1796003320884649516,
+                "regular": true,
+                "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 3,
+              "applied_baseline_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v3.json"
+              ],
+              "voided": false
+            }
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "acceptance: decision",
+          "expected": "applied",
+          "observed": "applied",
+          "ok": true
+        },
+        {
+          "check": "applied once",
+          "expected": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "accept-kill-before-decision-rename",
+      "boundary": "before-decision-rename",
+      "steps": [
+        {
+          "step": "provision",
+          "agent_report": {
+            "provisioned": true,
+            "baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "accepted starting state",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458318,
+                "mode": "0o600",
+                "mtime_ns": 1796003321053907817,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 0,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v0.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "owner asks for a nonce (first)",
+          "agent_report": {
+            "nonce": "<device nonce>"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "SIGKILL at before-decision-rename",
+          "boundary_reached": true,
+          "exit_status": -9,
+          "agent_stdout": "",
+          "stderr_tail": ""
+        },
+        {
+          "step": "after kill",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458318,
+                "mode": "0o600",
+                "mtime_ns": 1796003321053907817,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 1,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 1,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v1.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "redeliver the same record",
+          "agent_report": {
+            "decision": "applied",
+            "approval_seq": 1
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "after redelivery",
+          "observation": {
+            "reload_counter": {
+              "count": 1,
+              "entries": [
+                {
+                  "pid": 50251,
+                  "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                  "utc": "2026-11-30T01:48:41.604667+00:00"
+                }
+              ]
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458362,
+                "mode": "0o600",
+                "mtime_ns": 1796003321570420399,
+                "regular": true,
+                "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 3,
+              "applied_baseline_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v3.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "recovery interval",
+          "seconds_from_kill_to_observed_final_state": 0.487,
+          "note": "harness-driven same-machine timing; not a device recovery time"
+        }
+      ],
+      "checks": [
+        {
+          "check": "boundary reached before the kill",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "actor died of SIGKILL",
+          "expected": -9,
+          "observed": -9,
+          "ok": true
+        },
+        {
+          "check": "no agent report was emitted",
+          "expected": "",
+          "observed": "",
+          "ok": true
+        },
+        {
+          "check": "nothing recorded or applied",
+          "expected": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": -1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": -1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        },
+        {
+          "check": "redelivery: decision",
+          "expected": "applied",
+          "observed": "applied",
+          "ok": true
+        },
+        {
+          "check": "applied exactly once",
+          "expected": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "accept-kill-before-anchor",
+      "boundary": "before-anchor",
+      "steps": [
+        {
+          "step": "provision",
+          "agent_report": {
+            "provisioned": true,
+            "baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "accepted starting state",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458380,
+                "mode": "0o600",
+                "mtime_ns": 1796003321949030991,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 0,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v0.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "owner asks for a nonce (first)",
+          "agent_report": {
+            "nonce": "<device nonce>"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "SIGKILL at before-anchor",
+          "boundary_reached": true,
+          "exit_status": -9,
+          "agent_stdout": "",
+          "stderr_tail": ""
+        },
+        {
+          "step": "after kill",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458380,
+                "mode": "0o600",
+                "mtime_ns": 1796003321949030991,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 1,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 1,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v1.json",
+                "replay-store.v2.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "redeliver the same record",
+          "agent_report": {
+            "decision": "applied",
+            "approval_seq": 1
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "after redelivery",
+          "observation": {
+            "reload_counter": {
+              "count": 1,
+              "entries": [
+                {
+                  "pid": 50404,
+                  "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                  "utc": "2026-11-30T01:48:42.886710+00:00"
+                }
+              ]
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458428,
+                "mode": "0o600",
+                "mtime_ns": 1796003322850086867,
+                "regular": true,
+                "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 3,
+              "applied_baseline_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v3.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "recovery interval",
+          "seconds_from_kill_to_observed_final_state": 0.513,
+          "note": "harness-driven same-machine timing; not a device recovery time"
+        }
+      ],
+      "checks": [
+        {
+          "check": "boundary reached before the kill",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "actor died of SIGKILL",
+          "expected": -9,
+          "observed": -9,
+          "ok": true
+        },
+        {
+          "check": "no agent report was emitted",
+          "expected": "",
+          "observed": "",
+          "ok": true
+        },
+        {
+          "check": "nothing recorded or applied",
+          "expected": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": -1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": -1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        },
+        {
+          "check": "redelivery: decision",
+          "expected": "applied",
+          "observed": "applied",
+          "ok": true
+        },
+        {
+          "check": "applied exactly once",
+          "expected": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "accept-kill-before-apply",
+      "boundary": "before-apply",
+      "steps": [
+        {
+          "step": "provision",
+          "agent_report": {
+            "provisioned": true,
+            "baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "accepted starting state",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458471,
+                "mode": "0o600",
+                "mtime_ns": 1796003323229588131,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 0,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v0.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "owner asks for a nonce (first)",
+          "agent_report": {
+            "nonce": "<device nonce>"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "SIGKILL at before-apply",
+          "boundary_reached": true,
+          "exit_status": -9,
+          "agent_stdout": "",
+          "stderr_tail": ""
+        },
+        {
+          "step": "after kill",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458471,
+                "mode": "0o600",
+                "mtime_ns": 1796003323229588131,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 2,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": {
+                "actuation_id": "3e5d92dac60810248db5a1312fc61325",
+                "proposed_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
+              },
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v2.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "redeliver while pending",
+          "agent_report": {
+            "refused": {
+              "type": "ReplayError",
+              "code": "pending_actuation_unreconciled",
+              "message": "pending_actuation_unreconciled: unreconciled pending actuation exists; call reconcile_pending_actuation() first"
+            }
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "after refused redelivery",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458471,
+                "mode": "0o600",
+                "mtime_ns": 1796003323229588131,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 2,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": {
+                "actuation_id": "3e5d92dac60810248db5a1312fc61325",
+                "proposed_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
+              },
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v2.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "reconcile: not applied",
+          "agent_report": {
+            "reconcile": {
+              "status": "aborted",
+              "actuation_id": "3e5d92dac60810248db5a1312fc61325",
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
+            }
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "redeliver after abort",
+          "agent_report": {
+            "refused": {
+              "type": "NonceError",
+              "code": "unknown_or_consumed_nonce",
+              "message": "unknown_or_consumed_nonce: per-change nonce is not an outstanding device-issued nonce"
+            }
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "after abort",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458471,
+                "mode": "0o600",
+                "mtime_ns": 1796003323229588131,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 3,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v3.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "owner asks for a nonce (second)",
+          "agent_report": {
+            "nonce": "<device nonce>"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "deliver a new acceptance",
+          "agent_report": {
+            "decision": "applied",
+            "approval_seq": 2
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "after second ceremony",
+          "observation": {
+            "reload_counter": {
+              "count": 1,
+              "entries": [
+                {
+                  "pid": 50771,
+                  "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                  "utc": "2026-11-30T01:48:45.163859+00:00"
+                }
+              ]
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458516,
+                "mode": "0o600",
+                "mtime_ns": 1796003325085825123,
+                "regular": true,
+                "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 6,
+              "applied_baseline_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde",
+              "approval_seq": 2,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v6.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "recovery interval",
+          "seconds_from_kill_to_observed_final_state": 1.632,
+          "note": "harness-driven same-machine timing; not a device recovery time"
+        }
+      ],
+      "checks": [
+        {
+          "check": "boundary reached before the kill",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "actor died of SIGKILL",
+          "expected": -9,
+          "observed": -9,
+          "ok": true
+        },
+        {
+          "check": "no agent report was emitted",
+          "expected": "",
+          "observed": "",
+          "ok": true
+        },
+        {
+          "check": "decision recorded, nothing applied",
+          "expected": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": true,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": true,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        },
+        {
+          "check": "redelivery while pending: refusal code",
+          "expected": "pending_actuation_unreconciled",
+          "observed": "pending_actuation_unreconciled",
+          "ok": true
+        },
+        {
+          "check": "redelivery changed nothing",
+          "expected": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": true,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": true,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        },
+        {
+          "check": "reconcile status",
+          "expected": "aborted",
+          "observed": "aborted",
+          "ok": true
+        },
+        {
+          "check": "redelivery after abort: refusal code",
+          "expected": "unknown_or_consumed_nonce",
+          "observed": "unknown_or_consumed_nonce",
+          "ok": true
+        },
+        {
+          "check": "accepted change is dropped, not retried",
+          "expected": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        },
+        {
+          "check": "second ceremony: decision",
+          "expected": "applied",
+          "observed": "applied",
+          "ok": true
+        },
+        {
+          "check": "applied once, after a second owner record",
+          "expected": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 2,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 2,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "accept-kill-mid-actuation-abort",
+      "boundary": "between-write-and-reload",
+      "steps": [
+        {
+          "step": "provision",
+          "agent_report": {
+            "provisioned": true,
+            "baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "accepted starting state",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458546,
+                "mode": "0o600",
+                "mtime_ns": 1796003325555189507,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 0,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v0.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "owner asks for a nonce (first)",
+          "agent_report": {
+            "nonce": "<device nonce>"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "SIGKILL at between-write-and-reload",
+          "boundary_reached": true,
+          "exit_status": -9,
+          "agent_stdout": "",
+          "stderr_tail": ""
+        },
+        {
+          "step": "after kill",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458561,
+                "mode": "0o600",
+                "mtime_ns": 1796003325967681093,
+                "regular": true,
+                "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 2,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": {
+                "actuation_id": "ff6091db9ab481ec2bdfda38812431a1",
+                "proposed_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
+              },
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v2.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "reconcile: not applied",
+          "agent_report": {
+            "reconcile": {
+              "status": "aborted",
+              "actuation_id": "ff6091db9ab481ec2bdfda38812431a1",
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
+            }
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "after abort",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458561,
+                "mode": "0o600",
+                "mtime_ns": 1796003325967681093,
+                "regular": true,
+                "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 3,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v3.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "recovery interval",
+          "seconds_from_kill_to_observed_final_state": 0.418,
+          "note": "harness-driven same-machine timing; not a device recovery time"
+        }
+      ],
+      "checks": [
+        {
+          "check": "boundary reached before the kill",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "actor died of SIGKILL",
+          "expected": -9,
+          "observed": -9,
+          "ok": true
+        },
+        {
+          "check": "no agent report was emitted",
+          "expected": "",
+          "observed": "",
+          "ok": true
+        },
+        {
+          "check": "partial: file written, not reloaded",
+          "expected": {
+            "resource": "new",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": true,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "new",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": true,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        },
+        {
+          "check": "reconcile status",
+          "expected": "aborted",
+          "observed": "aborted",
+          "ok": true
+        },
+        {
+          "check": "store accepts 'not applied' although the device file changed",
+          "expected": {
+            "resource": "new",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "new",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "accept-kill-mid-actuation-repair",
+      "boundary": "between-write-and-reload",
+      "steps": [
+        {
+          "step": "provision",
+          "agent_report": {
+            "provisioned": true,
+            "baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "accepted starting state",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458584,
+                "mode": "0o600",
+                "mtime_ns": 1796003326587772876,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 0,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v0.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "owner asks for a nonce (first)",
+          "agent_report": {
+            "nonce": "<device nonce>"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "SIGKILL at between-write-and-reload",
+          "boundary_reached": true,
+          "exit_status": -9,
+          "agent_stdout": "",
+          "stderr_tail": ""
+        },
+        {
+          "step": "after kill",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458599,
+                "mode": "0o600",
+                "mtime_ns": 1796003327007477463,
+                "regular": true,
+                "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 2,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": {
+                "actuation_id": "5b437fb024977bb0be1d18d8f4a822d8",
+                "proposed_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
+              },
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v2.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "HARNESS ACTION (not tendcf): run the missing reload"
+        },
+        {
+          "step": "reconcile: applied",
+          "agent_report": {
+            "reconcile": {
+              "status": "promoted",
+              "actuation_id": "5b437fb024977bb0be1d18d8f4a822d8",
+              "applied_baseline_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
+            }
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "after repair and promote",
+          "observation": {
+            "reload_counter": {
+              "count": 1,
+              "entries": [
+                {
+                  "pid": 50982,
+                  "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                  "utc": "2026-11-30T01:48:47.370522+00:00"
+                }
+              ]
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458599,
+                "mode": "0o600",
+                "mtime_ns": 1796003327007477463,
+                "regular": true,
+                "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 3,
+              "applied_baseline_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v3.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "recovery interval",
+          "seconds_from_kill_to_observed_final_state": 0.547,
+          "note": "harness-driven same-machine timing; not a device recovery time"
+        }
+      ],
+      "checks": [
+        {
+          "check": "boundary reached before the kill",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "actor died of SIGKILL",
+          "expected": -9,
+          "observed": -9,
+          "ok": true
+        },
+        {
+          "check": "no agent report was emitted",
+          "expected": "",
+          "observed": "",
+          "ok": true
+        },
+        {
+          "check": "partial: file written, not reloaded",
+          "expected": {
+            "resource": "new",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": true,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "new",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": true,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        },
+        {
+          "check": "reconcile status",
+          "expected": "promoted",
+          "observed": "promoted",
+          "ok": true
+        },
+        {
+          "check": "repaired by the harness",
+          "expected": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "accept-kill-before-publish",
+      "boundary": "before-publish",
+      "steps": [
+        {
+          "step": "provision",
+          "agent_report": {
+            "provisioned": true,
+            "baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "accepted starting state",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458656,
+                "mode": "0o600",
+                "mtime_ns": 1796003327697024911,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 0,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v0.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "owner asks for a nonce (first)",
+          "agent_report": {
+            "nonce": "<device nonce>"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "SIGKILL at before-publish",
+          "boundary_reached": true,
+          "exit_status": -9,
+          "agent_stdout": "",
+          "stderr_tail": ""
+        },
+        {
+          "step": "after kill",
+          "observation": {
+            "reload_counter": {
+              "count": 1,
+              "entries": [
+                {
+                  "pid": 51378,
+                  "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                  "utc": "2026-11-30T01:48:48.325154+00:00"
+                }
+              ]
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458696,
+                "mode": "0o600",
+                "mtime_ns": 1796003328293208426,
+                "regular": true,
+                "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 2,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": {
+                "actuation_id": "b6c6d34f4322f52cd51e5addffd15e57",
+                "proposed_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
+              },
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v2.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "reconcile: applied",
+          "agent_report": {
+            "reconcile": {
+              "status": "promoted",
+              "actuation_id": "b6c6d34f4322f52cd51e5addffd15e57",
+              "applied_baseline_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
+            }
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "redeliver after promote",
+          "agent_report": {
+            "refused": {
+              "type": "ReplayError",
+              "code": "baseline_sha256_mismatch",
+              "message": "baseline_sha256_mismatch: per-change baseline_sha256 does not match applied baseline"
+            }
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "final",
+          "observation": {
+            "reload_counter": {
+              "count": 1,
+              "entries": [
+                {
+                  "pid": 51378,
+                  "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                  "utc": "2026-11-30T01:48:48.325154+00:00"
+                }
+              ]
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458696,
+                "mode": "0o600",
+                "mtime_ns": 1796003328293208426,
+                "regular": true,
+                "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 3,
+              "applied_baseline_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v3.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "recovery interval",
+          "seconds_from_kill_to_observed_final_state": 0.637,
+          "note": "harness-driven same-machine timing; not a device recovery time"
+        }
+      ],
+      "checks": [
+        {
+          "check": "boundary reached before the kill",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "actor died of SIGKILL",
+          "expected": -9,
+          "observed": -9,
+          "ok": true
+        },
+        {
+          "check": "no agent report was emitted",
+          "expected": "",
+          "observed": "",
+          "ok": true
+        },
+        {
+          "check": "applied, baseline not published",
+          "expected": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "old",
+            "pending": true,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "old",
+            "pending": true,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        },
+        {
+          "check": "reconcile status",
+          "expected": "promoted",
+          "observed": "promoted",
+          "ok": true
+        },
+        {
+          "check": "redelivery after promote: refusal code",
+          "expected": "baseline_sha256_mismatch",
+          "observed": "baseline_sha256_mismatch",
+          "ok": true
+        },
+        {
+          "check": "promoted without a second reload",
+          "expected": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "accept-kill-after-return",
+      "boundary": "after-return",
+      "steps": [
+        {
+          "step": "provision",
+          "agent_report": {
+            "provisioned": true,
+            "baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "accepted starting state",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458750,
+                "mode": "0o600",
+                "mtime_ns": 1796003329263774633,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 0,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v0.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "owner asks for a nonce (first)",
+          "agent_report": {
+            "nonce": "<device nonce>"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "SIGKILL at after-return",
+          "boundary_reached": true,
+          "exit_status": -9,
+          "agent_stdout": "",
+          "stderr_tail": ""
+        },
+        {
+          "step": "after kill",
+          "observation": {
+            "reload_counter": {
+              "count": 1,
+              "entries": [
+                {
+                  "pid": 51545,
+                  "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                  "utc": "2026-11-30T01:48:49.774341+00:00"
+                }
+              ]
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458773,
+                "mode": "0o600",
+                "mtime_ns": 1796003329738702467,
+                "regular": true,
+                "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 3,
+              "applied_baseline_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v3.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "redeliver after lost response",
+          "agent_report": {
+            "refused": {
+              "type": "ReplayError",
+              "code": "baseline_sha256_mismatch",
+              "message": "baseline_sha256_mismatch: per-change baseline_sha256 does not match applied baseline"
+            }
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "final",
+          "observation": {
+            "reload_counter": {
+              "count": 1,
+              "entries": [
+                {
+                  "pid": 51545,
+                  "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                  "utc": "2026-11-30T01:48:49.774341+00:00"
+                }
+              ]
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458773,
+                "mode": "0o600",
+                "mtime_ns": 1796003329738702467,
+                "regular": true,
+                "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 3,
+              "applied_baseline_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v3.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "recovery interval",
+          "seconds_from_kill_to_observed_final_state": 0.448,
+          "note": "harness-driven same-machine timing; not a device recovery time"
+        }
+      ],
+      "checks": [
+        {
+          "check": "boundary reached before the kill",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "actor died of SIGKILL",
+          "expected": -9,
+          "observed": -9,
+          "ok": true
+        },
+        {
+          "check": "no agent report was emitted",
+          "expected": "",
+          "observed": "",
+          "ok": true
+        },
+        {
+          "check": "complete although never reported",
+          "expected": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        },
+        {
+          "check": "redelivery: refusal code",
+          "expected": "baseline_sha256_mismatch",
+          "observed": "baseline_sha256_mismatch",
+          "ok": true
+        },
+        {
+          "check": "no second application",
+          "expected": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "new",
+            "reloads": 1,
+            "baseline": "new",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "refuse-control",
+      "boundary": "none",
+      "steps": [
+        {
+          "step": "provision",
+          "agent_report": {
+            "provisioned": true,
+            "baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "accepted starting state",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458797,
+                "mode": "0o600",
+                "mtime_ns": 1796003330391109068,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 0,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v0.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "owner asks for a nonce (first)",
+          "agent_report": {
+            "nonce": "<device nonce>"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "deliver refusal",
+          "agent_report": {
+            "decision": "rejected",
+            "approval_seq": 1
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "after refusal",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458797,
+                "mode": "0o600",
+                "mtime_ns": 1796003330391109068,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 2,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [
+                "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
+              ],
+              "version_files": [
+                "replay-store.v2.json"
+              ],
+              "voided": false
+            }
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "refusal: decision",
+          "expected": "rejected",
+          "observed": "rejected",
+          "ok": true
+        },
+        {
+          "check": "refused, no side effect",
+          "expected": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": true,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": true,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "refuse-kill-before-decision-rename",
+      "boundary": "before-decision-rename",
+      "steps": [
+        {
+          "step": "provision",
+          "agent_report": {
+            "provisioned": true,
+            "baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "accepted starting state",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458822,
+                "mode": "0o600",
+                "mtime_ns": 1796003331130981732,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 0,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v0.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "owner asks for a nonce (first)",
+          "agent_report": {
+            "nonce": "<device nonce>"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "SIGKILL at before-decision-rename",
+          "boundary_reached": true,
+          "exit_status": -9,
+          "agent_stdout": "",
+          "stderr_tail": ""
+        },
+        {
+          "step": "after kill",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458822,
+                "mode": "0o600",
+                "mtime_ns": 1796003331130981732,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 1,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 1,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v1.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "redeliver the refusal",
+          "agent_report": {
+            "decision": "rejected",
+            "approval_seq": 1
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "after redelivery",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458822,
+                "mode": "0o600",
+                "mtime_ns": 1796003331130981732,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 2,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [
+                "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
+              ],
+              "version_files": [
+                "replay-store.v2.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "recovery interval",
+          "seconds_from_kill_to_observed_final_state": 0.376,
+          "note": "harness-driven same-machine timing; not a device recovery time"
+        }
+      ],
+      "checks": [
+        {
+          "check": "boundary reached before the kill",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "actor died of SIGKILL",
+          "expected": -9,
+          "observed": -9,
+          "ok": true
+        },
+        {
+          "check": "no agent report was emitted",
+          "expected": "",
+          "observed": "",
+          "ok": true
+        },
+        {
+          "check": "refusal not recorded",
+          "expected": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": -1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": -1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        },
+        {
+          "check": "redelivery: decision",
+          "expected": "rejected",
+          "observed": "rejected",
+          "ok": true
+        },
+        {
+          "check": "refusal recorded, no side effect",
+          "expected": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": true,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": true,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "refuse-kill-before-anchor",
+      "boundary": "before-anchor",
+      "steps": [
+        {
+          "step": "provision",
+          "agent_report": {
+            "provisioned": true,
+            "baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "accepted starting state",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458854,
+                "mode": "0o600",
+                "mtime_ns": 1796003332042777089,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 0,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v0.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "owner asks for a nonce (first)",
+          "agent_report": {
+            "nonce": "<device nonce>"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "SIGKILL at before-anchor",
+          "boundary_reached": true,
+          "exit_status": -9,
+          "agent_stdout": "",
+          "stderr_tail": ""
+        },
+        {
+          "step": "after kill",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458854,
+                "mode": "0o600",
+                "mtime_ns": 1796003332042777089,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 1,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 1,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v1.json",
+                "replay-store.v2.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "redeliver the refusal",
+          "agent_report": {
+            "decision": "rejected",
+            "approval_seq": 1
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "after redelivery",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458854,
+                "mode": "0o600",
+                "mtime_ns": 1796003332042777089,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 2,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [
+                "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
+              ],
+              "version_files": [
+                "replay-store.v2.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "recovery interval",
+          "seconds_from_kill_to_observed_final_state": 0.538,
+          "note": "harness-driven same-machine timing; not a device recovery time"
+        }
+      ],
+      "checks": [
+        {
+          "check": "boundary reached before the kill",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "actor died of SIGKILL",
+          "expected": -9,
+          "observed": -9,
+          "ok": true
+        },
+        {
+          "check": "no agent report was emitted",
+          "expected": "",
+          "observed": "",
+          "ok": true
+        },
+        {
+          "check": "refusal not recorded",
+          "expected": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": -1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": -1,
+            "reject_persisted": false,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        },
+        {
+          "check": "redelivery: decision",
+          "expected": "rejected",
+          "observed": "rejected",
+          "ok": true
+        },
+        {
+          "check": "refusal recorded, no side effect",
+          "expected": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": true,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": true,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "refuse-kill-after-return",
+      "boundary": "after-return",
+      "steps": [
+        {
+          "step": "provision",
+          "agent_report": {
+            "provisioned": true,
+            "baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "accepted starting state",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458936,
+                "mode": "0o600",
+                "mtime_ns": 1796003333263055369,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 0,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": -1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [],
+              "version_files": [
+                "replay-store.v0.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "owner asks for a nonce (first)",
+          "agent_report": {
+            "nonce": "<device nonce>"
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "SIGKILL at after-return",
+          "boundary_reached": true,
+          "exit_status": -9,
+          "agent_stdout": "",
+          "stderr_tail": ""
+        },
+        {
+          "step": "after kill",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458936,
+                "mode": "0o600",
+                "mtime_ns": 1796003333263055369,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 2,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [
+                "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
+              ],
+              "version_files": [
+                "replay-store.v2.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "redeliver the refusal",
+          "agent_report": {
+            "refused": {
+              "type": "NonceError",
+              "code": "unknown_or_consumed_nonce",
+              "message": "unknown_or_consumed_nonce: per-change nonce is not an outstanding device-issued nonce"
+            }
+          },
+          "exit_status": 0
+        },
+        {
+          "step": "final",
+          "observation": {
+            "reload_counter": {
+              "count": 0,
+              "entries": []
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "inode": 81458936,
+                "mode": "0o600",
+                "mtime_ns": 1796003333263055369,
+                "regular": true,
+                "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
+                "size": 251
+              }
+            },
+            "store": {
+              "anchor_digest_matches": true,
+              "anchor_generation": 2,
+              "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00",
+              "approval_seq": 1,
+              "outstanding_nonces": 0,
+              "pending_actuation": null,
+              "persisted_rejects": [
+                "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
+              ],
+              "version_files": [
+                "replay-store.v2.json"
+              ],
+              "voided": false
+            }
+          }
+        },
+        {
+          "step": "recovery interval",
+          "seconds_from_kill_to_observed_final_state": 0.366,
+          "note": "harness-driven same-machine timing; not a device recovery time"
+        }
+      ],
+      "checks": [
+        {
+          "check": "boundary reached before the kill",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "actor died of SIGKILL",
+          "expected": -9,
+          "observed": -9,
+          "ok": true
+        },
+        {
+          "check": "no agent report was emitted",
+          "expected": "",
+          "observed": "",
+          "ok": true
+        },
+        {
+          "check": "refusal recorded although never reported",
+          "expected": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": true,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": true,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        },
+        {
+          "check": "redelivery: refusal code",
+          "expected": "unknown_or_consumed_nonce",
+          "observed": "unknown_or_consumed_nonce",
+          "ok": true
+        },
+        {
+          "check": "still refused, no side effect",
+          "expected": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": true,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "observed": {
+            "resource": "old",
+            "reloads": 0,
+            "baseline": "old",
+            "pending": false,
+            "approval_seq": 1,
+            "reject_persisted": true,
+            "anchor_digest_matches": true,
+            "voided": false
+          },
+          "ok": true
+        }
+      ]
+    }
+  ],
+  "finished_utc": "2026-11-30T01:48:54Z",
+  "summary": {
+    "scenarios": 12,
+    "checks": 70,
+    "failed": 0
+  },
+  "cleanup": "removed"
+}
