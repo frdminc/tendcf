@@ -797,10 +797,19 @@ def verdict_state(cell_id: str, doc: dict[str, Any], orphans: int,
     return "scored"
 
 
-def summarize(run_dir: Path, assessments: dict[str, bool] | None = None) -> dict[str, Any]:
+def select_cells(run_dir: Path, rehearsal: bool) -> tuple[list[tuple[str, dict[str, Any]]], int]:
+    """Study cells or rehearsal (synthetic) cells, never both; also the number left out."""
+    cells = load_cells(run_dir)
+    chosen = [(c, d) for c, d in cells if bool(d.get("synthetic")) == rehearsal]
+    return chosen, len(cells) - len(chosen)
+
+
+def summarize(run_dir: Path, assessments: dict[str, bool] | None = None,
+              rehearsal: bool = False) -> dict[str, Any]:
     """Counts by model x task x format; every cell is scored or listed with a reason."""
     groups: dict[tuple[str, ...], list[tuple[str, dict[str, Any]]]] = {}
-    for cell_id, doc in load_cells(run_dir):
+    cells, left_out = select_cells(run_dir, rehearsal)
+    for cell_id, doc in cells:
         model = f"{doc['model']}@{doc['effort']}"
         group = (doc.get("fingerprint", "unknown"), doc["revision"], doc["validator"], model,
                  doc["task"], doc["format"])
@@ -850,7 +859,8 @@ def summarize(run_dir: Path, assessments: dict[str, bool] | None = None) -> dict
             "actions": sorted(str(o["action"]) for o in judged),
             "synthetic": any(d["synthetic"] for _, d in members),
         })
-    return {"rows": rows, "unscored_cells": unscored_cells}
+    return {"rows": rows, "unscored_cells": unscored_cells,
+            "population": "rehearsal" if rehearsal else "study", "cells_of_other_population": left_out}
 
 
 # --------------------------------------------------------------------------
@@ -865,7 +875,7 @@ MASK = re.compile(
     re.IGNORECASE)
 
 
-def blind(run_dir: Path, out_dir: Path, key_path: Path) -> int:
+def blind(run_dir: Path, out_dir: Path, key_path: Path, rehearsal: bool = False) -> int:
     if out_dir.resolve() in key_path.resolve().parents:
         raise SystemExit("write the unblinding key outside the packet directory")
     salt = secrets.token_bytes(32)
@@ -873,7 +883,7 @@ def blind(run_dir: Path, out_dir: Path, key_path: Path) -> int:
     out_dir.mkdir(parents=True, exist_ok=False)
     base = baseline()["services"]
     packets: dict[str, dict[str, Any]] = {}
-    for cell_id, doc in load_cells(run_dir):
+    for cell_id, doc in select_cells(run_dir, rehearsal)[0]:
         key = keys()[doc["task"]]
         if doc.get("fingerprint") != fingerprint(doc["validator"]):
             continue
@@ -1056,7 +1066,7 @@ def harness_controls(validator: str) -> list[str]:
         record_reply(abandoned, "SYNTHETIC reply with no action line")
         record_reply(abandoned, None, "infrastructure")
         new_cell()
-        row = summarize(run_dir)["rows"][0]
+        row = summarize(run_dir, rehearsal=True)["rows"][0]
         want_unscored = {**{r: 0 for r in UNSCORED_REASONS},
                          "scorer_error": 1, "indeterminate": 1, "abandoned": 1,
                          "infrastructure": 1, "not_started": 1}
@@ -1070,7 +1080,7 @@ def harness_controls(validator: str) -> list[str]:
             problems.append("control summary: scored and unscored do not add up to cells")
         other = new_cell()
         write_json(other / "cell.json", {**read_json(other / "cell.json"), "revision": "control-2"})
-        if len(summarize(run_dir)["rows"]) != 2:
+        if len(summarize(run_dir, rehearsal=True)["rows"]) != 2:
             problems.append("control summary: two packet revisions were pooled")
         crash = _run_validator
         echoed = start_files("site-model")
@@ -1135,7 +1145,7 @@ def provenance_controls(validator: str) -> list[str]:
             if not refused(waiting):
                 problems.append("control changed: another scorer scored a waiting cell")
             record_reply(new_cell(), reply)
-            rows = summarize(run_dir)["rows"]
+            rows = summarize(run_dir, rehearsal=True)["rows"]
         finally:
             globals()["fingerprint"] = original
         got = sorted((r["fingerprint"] == changed, r["scored"], r["unscored"]["other_scorer"],
@@ -1154,6 +1164,38 @@ def provenance_controls(validator: str) -> list[str]:
             globals()["fingerprint"] = original
         if result != "scorer_error":
             problems.append(f"control mid-score change: result was {result}")
+    return problems
+
+
+def mixed_controls(validator: str) -> list[str]:
+    """Benign fixture: study-flagged and rehearsal cells sharing directory, label and fingerprint."""
+    problems: list[str] = []
+    spec = read_json(HERE / "assessor" / "references.json")["solutions"]["T07"]["site-model"][0]
+    reply = reply_from_spec(spec, start_files("site-model"))
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, real, fake in (("mixed", 1, 2), ("real-only", 1, 0), ("rehearsal-only", 0, 2)):
+            run_dir = Path(tmp) / name
+            for synthetic, count in ((False, real), (True, fake)):
+                for _ in range(count):
+                    cell = init_cell(argparse.Namespace(
+                        run_dir=run_dir, task="T07", format="site-model", replicate=1,
+                        model="FIXTURE-NOT-A-MODEL", effort="none", revision="same-label",
+                        validator=validator, synthetic=True))
+                    record_reply(cell, reply)
+                    # Only the flag differs; the study flag here is a fixture, not study data.
+                    write_json(cell / "cell.json",
+                               {**read_json(cell / "cell.json"), "synthetic": synthetic})
+            for rehearsal, want in ((False, real), (True, fake)):
+                report = summarize(run_dir, rehearsal=rehearsal)
+                got = (sum(r["cells"] for r in report["rows"]), report["cells_of_other_population"])
+                packets = run_dir.parent / f"{name}-{rehearsal}"
+                exported = blind(run_dir, packets, packets.with_suffix(".key"), rehearsal)
+                if got != (want, real + fake - want) or exported != want:
+                    problems.append(f"control {name} rehearsal={rehearsal}: {got}, {exported} packet(s)")
+            if blind(run_dir, Path(tmp) / f"{name}-default", Path(tmp) / f"{name}.key") != real:
+                problems.append(f"control {name}: the default export is not study-only")
+            if sum(r["cells"] for r in summarize(run_dir)["rows"]) != real:
+                problems.append(f"control {name}: the default summary is not study-only")
     return problems
 
 
@@ -1256,6 +1298,7 @@ def check(validator: str) -> list[str]:
                  for i in sorted(set(expected) & set(actual)) if expected[i] != actual[i]]
     problems += harness_controls(validator)
     problems += provenance_controls(validator)
+    problems += mixed_controls(validator)
     frozen = read_json(HERE / "pilot" / "schedule.json")
     if frozen["rows"] != schedule(frozen["seed"], frozen["replicates"]):
         problems.append("pilot/schedule.json differs from the generator")
@@ -1303,10 +1346,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--replicates", type=int, required=True)
     p = add("blind", "write blinded assessor packets")
+    p.add_argument("--rehearsal", action="store_true", help="export synthetic cells only")
     p.add_argument("--run-dir", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--key", required=True)
     p = add("summarize", "counts and intervals by task and format")
+    p.add_argument("--rehearsal", action="store_true", help="report synthetic cells only")
     p.add_argument("--run-dir", required=True)
     p.add_argument("--packets")
     p.add_argument("--key")
@@ -1344,12 +1389,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"seed": args.seed, "replicates": args.replicates,
                           "rows": schedule(args.seed, args.replicates)}, indent=2))
     elif args.command == "blind":
-        print(f"{blind(Path(args.run_dir), Path(args.out), Path(args.key))} packet(s)")
+        print(f"{blind(Path(args.run_dir), Path(args.out), Path(args.key), args.rehearsal)} packet(s)")
     elif args.command == "summarize":
         if bool(args.packets) != bool(args.key):
             parser.error("--packets and --key go together")
         ratings = merge_assessments(Path(args.packets), Path(args.key)) if args.packets else None
-        print(json.dumps(summarize(Path(args.run_dir), ratings), indent=2))
+        print(json.dumps(summarize(Path(args.run_dir), ratings, args.rehearsal), indent=2))
     return 0
 
 

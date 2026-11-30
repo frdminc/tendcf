@@ -113,6 +113,14 @@ reply if that has no verdict. The
 other three failures are the participant's and are scored as failures. Keep
 every cell directory.
 
+### Rehearsals
+
+Cells made with `init --synthetic` are rehearsals. `summarize` and `blind` leave
+them out by default and only count them in `cells_of_other_population`;
+`--rehearsal` reports or exports rehearsal cells alone. The two are never mixed,
+even in one run directory with one label and fingerprint. A `.DS_Store` file in
+the packet directory changes the fingerprint and must be deleted.
+
 ### Scorer identity
 
 `init` stores a fingerprint of the packet files (scorer included), the
