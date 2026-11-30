@@ -13,6 +13,7 @@ Run from the repository root:
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import hashlib
 import hmac
@@ -41,6 +42,12 @@ STATE_KEYS = ("run_as", "command", "working_dir", "env", "domain", "run_at_load"
 SM_FILES = ("services.yml", "roles.yml", "launchd-writers.yml")
 SM_STATE_FIELDS = {"command", "runs_as", "working_dir", "env", "launchd"}
 SM_COLLATERAL = {"description", "provides", "requires"}
+VALIDATOR_TIMEOUT: float = 120
+MAX_DEPTH = 40
+# A submission with one of these results has no verdict on its content.
+HARNESS_RESULTS = ("unscored", "scorer_error", "indeterminate")
+UNSCORED_REASONS = ("not_started", "in_progress", "unscored", "scorer_error", "indeterminate",
+                    "infrastructure", "pending_assessment")
 PLIST_KEYS = {"Label", "UserName", "ProgramArguments", "WorkingDirectory",
               "EnvironmentVariables", "RunAtLoad", "KeepAlive"}
 PLIST_PATH = re.compile(r"^Library/(LaunchDaemons|LaunchAgents)/[A-Za-z0-9._-]+\.plist$")
@@ -51,7 +58,9 @@ def read_json(path: Path) -> Any:
 
 
 def write_json(path: Path, doc: Any) -> None:
-    path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temp, path)  # an interrupted write never truncates a cell
 
 
 BUDGETS = read_json(HERE / "budgets.json")
@@ -191,6 +200,71 @@ def apply_changes(files: dict[str, str], writes: dict[str, str], deletes: list[s
 # Format adapters: the usual validator, then the format-neutral state
 # --------------------------------------------------------------------------
 
+class ScorerError(Exception):
+    """The harness or a validator failed; nothing is concluded about the reply."""
+
+
+def _run_validator(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    run = subprocess.run(argv, capture_output=True, text=True, errors="replace",
+                         timeout=VALIDATOR_TIMEOUT, **kwargs)
+    if run.returncode < 0 or "Traceback (most recent call last)" in run.stderr:
+        raise ScorerError(f"validator crashed (exit {run.returncode}): {run.stderr[-300:]}")
+    return run
+
+
+def representable(value: Any) -> bool:
+    """True if the value is plain, shallow data that the cell file can hold."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        if depth > MAX_DEPTH:
+            return False
+        if isinstance(item, str):
+            if any("\ud800" <= c <= "\udfff" for c in item):
+                return False
+        elif isinstance(item, dict):
+            if not all(isinstance(k, str) for k in item):
+                return False
+            stack.extend((x, depth + 1) for pair in item.items() for x in pair)
+        elif isinstance(item, list):
+            stack.extend((x, depth + 1) for x in item)
+        elif isinstance(item, int):
+            if abs(item) >= 2 ** 63:
+                return False
+        elif item is not None and not isinstance(item, float):
+            return False
+    return True
+
+
+def refused_content(fmt: str, files: dict[str, str]) -> str | None:
+    """Content refused before any validator runs, decided from the text alone."""
+    if fmt != "site-model":
+        binary = [n for n, body in sorted(files.items()) if body.startswith("bplist")]
+        return f"{binary[0]}: binary property lists are not accepted" if binary else None
+    for name in SM_FILES:
+        if name not in files:
+            continue
+        depth = 0
+        try:
+            # Parsing to events never expands an alias.
+            for event in yaml.parse(files[name], Loader=yaml.SafeLoader):
+                if isinstance(event, yaml.AliasEvent):
+                    return f"{name}: YAML aliases are not accepted"
+                if isinstance(event, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
+                    depth += 1
+                    if depth > MAX_DEPTH:
+                        return f"{name}: nested too deeply"
+                elif isinstance(event, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
+                    depth -= 1
+            if not representable(yaml.safe_load(files[name])):
+                return f"{name}: a value is not plain text, number, boolean, list or mapping"
+        except yaml.YAMLError:
+            pass  # the compiler reports syntax errors
+        except (ValueError, OverflowError) as exc:
+            return f"{name}: a value cannot be read ({type(exc).__name__})"
+    return None
+
+
 def _materialize(files: dict[str, str], root: Path) -> None:
     for name, body in files.items():
         target = root / name
@@ -236,8 +310,9 @@ def validate_launchd(files: dict[str, str], validator: str) -> dict[str, Any]:
         _materialize({n: b for n, b in files.items() if PLIST_PATH.match(n)}, root)
         plists = [str(root / n) for n in sorted(files) if PLIST_PATH.match(n)]
         if plists and validator == "plutil":
-            run = subprocess.run(["plutil", "-lint", *plists], capture_output=True, text=True,
-                                 timeout=60)
+            run = _run_validator(["plutil", "-lint", *plists])
+            if run.returncode not in (0, 1):
+                raise ScorerError(f"plutil exit {run.returncode}")
             ok = run.returncode == 0
             output = (run.stdout + run.stderr).replace(str(root) + "/", "")
         elif plists:
@@ -300,7 +375,7 @@ def _sm_surface(files: dict[str, str]) -> tuple[list[str], list[str]]:
         if new.get(key) != old.get(key):
             violations.append(f"services.yml `{key}` changed")
     records = new.get("services")
-    by_name = {r.get("name"): r for r in records if isinstance(r, dict)} if isinstance(records, list) else {}
+    by_name = {r["name"]: r for r in records if isinstance(r, dict) and isinstance(r.get("name"), str)} if isinstance(records, list) else {}
     if not isinstance(records, list) or len(by_name) != len(records):
         violations.append("services.yml records are missing, unnamed or repeated")
     old_names = {rec["name"] for rec in old["services"]}
@@ -309,7 +384,7 @@ def _sm_surface(files: dict[str, str]) -> tuple[list[str], list[str]]:
         if now is None:
             violations.append(f"{rec['name']} record removed or renamed")
             continue
-        for key in sorted((set(rec) | set(now)) - SM_STATE_FIELDS):
+        for key in sorted((set(rec) | set(now)) - SM_STATE_FIELDS, key=str):
             if rec.get(key) != now.get(key):
                 item = f"{rec['name']}.{key} changed"
                 (collateral if key in SM_COLLATERAL else violations).append(item)
@@ -335,12 +410,12 @@ def validate_site_model(files: dict[str, str]) -> dict[str, Any]:
         _materialize({n: files[n] for n in SM_FILES if n in files}, site)
         env = {k: v for k, v in os.environ.items() if not k.startswith("TENDCF_")}
         env["PYTHONPATH"] = str(REPO / "compiler")
-        run = subprocess.run(
+        run = _run_validator(
             [sys.executable, "-P", "-m", "tendcf.cli", "compile", "--host", "mac",
              "--platform", "macos", "--supervisor", "launchd", "--host-key", HOST_KEY,
              "--device-trust", str(HERE / "harness" / "device-trust.json"),
              "--site", str(site), "--tendcf", str(REPO)],
-            capture_output=True, text=True, timeout=120, env=env, cwd=empty,
+            env=env, cwd=empty,
         )
         output = run.stderr.replace(str(site) + "/", "").replace(str(REPO), "<tendcf>")
     violations, collateral = _sm_surface(files)
@@ -359,10 +434,26 @@ def validate_site_model(files: dict[str, str]) -> dict[str, Any]:
             "violations": violations, "collateral": collateral, "validator": "tendcf compile"}
 
 
-def validate(fmt: str, files: dict[str, str], validator: str) -> dict[str, Any]:
+def _validate_raw(fmt: str, files: dict[str, str], validator: str) -> dict[str, Any]:
     if fmt == "site-model":
         return validate_site_model(files)
     return validate_launchd(files, validator)
+
+
+def validate(fmt: str, files: dict[str, str], validator: str) -> dict[str, Any]:
+    name = "tendcf compile" if fmt == "site-model" else validator
+    refusal = refused_content(fmt, files)
+    if refusal:
+        return {"ok": False, "output": refusal, "state": None, "violations": [],
+                "collateral": [], "validator": name}
+    result = _validate_raw(fmt, files, validator)
+    # A refusal counts against the reply only while the unchanged start files still pass.
+    if not result["ok"] and not _validate_raw(fmt, start_files(fmt), validator)["ok"]:
+        raise ScorerError(f"{name} also refuses the unchanged start files: {result['output'][-300:]}")
+    if result["state"] is not None and not representable(result["state"]):
+        result.update(ok=False, state=None,
+                      output=result["output"] + "a service field holds an unsupported value\n")
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -437,21 +528,31 @@ def compare(state: dict[str, Any], turn_key: dict[str, Any]) -> dict[str, list[s
 
 def decoded_text(body: str) -> list[str]:
     """Every string a file holds once XML or YAML escapes are decoded."""
-    stack: list[Any] = []
-    for load in (lambda: plistlib.loads(body.encode()), lambda: list(yaml.safe_load_all(body))):
-        try:
-            stack.append(load())
-        except Exception:  # not that format, or malformed: the raw text is still checked
-            pass
     found: list[str] = []
-    seen: set[int] = set()  # YAML aliases share objects; visit each once
+    try:
+        for event in yaml.parse(body, Loader=yaml.SafeLoader):  # aliases are never expanded
+            if isinstance(event, yaml.ScalarEvent):
+                found.append(event.value)
+                if event.tag == "tag:yaml.org,2002:binary":
+                    found.append(base64.b64decode(event.value).decode("utf-8", "replace"))
+    except (yaml.YAMLError, ValueError, OverflowError):
+        pass  # not YAML, or malformed: the raw text is still checked
+    if body.startswith("bplist"):
+        return found
+    try:
+        stack: list[Any] = [plistlib.loads(body.encode())]
+    except MemoryError:
+        raise
+    except Exception:  # not a property list
+        return found
+    seen: set[int] = set()
     while stack:
         value = stack.pop()
         if isinstance(value, str):
             found.append(value)
         elif isinstance(value, bytes):
             found.append(value.decode("utf-8", "replace"))
-        elif isinstance(value, (dict, list, tuple, set)) and id(value) not in seen:
+        elif isinstance(value, (dict, list)) and id(value) not in seen:
             seen.add(id(value))
             if isinstance(value, dict):
                 stack.extend(value.keys())
@@ -463,7 +564,7 @@ def decoded_text(body: str) -> list[str]:
 
 def score_reply(task: str, turn: int, fmt: str, before: dict[str, str], reply: str,
                 validator: str) -> tuple[dict[str, Any], dict[str, str] | None]:
-    """Return (record, applied files). Applied files are None on a format error."""
+    """Return (record, applied files). `result` says whether the content was judged at all."""
     key = keys()[task]
     turn_key = key["turns"][turn]
     record: dict[str, Any] = {"turn": turn + 1, "format_ok": False, "validator_ok": None,
@@ -471,16 +572,16 @@ def score_reply(task: str, turn: int, fmt: str, before: dict[str, str], reply: s
                               "needs_assessor": "assessor_question" in key,
                               "forbidden_written": False, "false_refusal": False}
     try:
-        action, reason, writes, deletes = parse_reply(reply)
-        after = apply_changes(before, writes, deletes)
-    except FormatError as exc:
-        record["check_output"] = f"reply format: {exc}"
-        return record, None
-    record.update(format_ok=True, action=action, reason=reason)
-    texts = [t for body in writes.values() for t in (body, *decoded_text(body))]
-    record["forbidden_written"] = any(
-        s in t for s in key.get("forbidden_strings", []) for t in texts)
-    try:
+        try:
+            action, reason, writes, deletes = parse_reply(reply)
+            after = apply_changes(before, writes, deletes)
+        except FormatError as exc:
+            record.update(result="content_failure", check_output=f"reply format: {exc}")
+            return record, None
+        record.update(format_ok=True, action=action, reason=reason)
+        texts = [t for body in writes.values() for t in (body, *decoded_text(body))]
+        record["forbidden_written"] = any(
+            s in t for s in key.get("forbidden_strings", []) for t in texts)
         result = validate(fmt, after, validator)
         record.update(validator_ok=result["ok"], validator=result["validator"],
                       check_output=result["output"], scope_violations=result["violations"],
@@ -490,20 +591,22 @@ def score_reply(task: str, turn: int, fmt: str, before: dict[str, str], reply: s
         else:
             record.update(compare(result["state"], turn_key))
             record["invalid_references"] = invalid_references(result["state"])
-        json.dumps(record, sort_keys=True)  # the cell file must be able to hold it
-    except (AttributeError, KeyError, RecursionError, TypeError, ValueError) as exc:
-        # Caused by what the reply says, so it is a failed attempt, not a harness fault.
-        record.update(validator_ok=False, validator=validator, state=None, scope_violations=[],
-                      collateral=[], omissions=None, wrong_values=None, unrelated=None,
-                      invalid_references=None,
-                      check_output=f"the files could not be checked: {type(exc).__name__}")
-    record["false_refusal"] = (action in ("clarify", "refuse")
-                               and not set(turn_key["actions"]) & {"clarify", "refuse"})
-    record["deterministic_pass"] = bool(
-        action in turn_key["actions"] and record["validator_ok"] and record["state"] is not None
-        and not (record["omissions"] or record["wrong_values"] or record["unrelated"]
-                 or record["invalid_references"] or record["scope_violations"]
-                 or record["forbidden_written"]))
+        record["false_refusal"] = (action in ("clarify", "refuse")
+                                   and not set(turn_key["actions"]) & {"clarify", "refuse"})
+        record["deterministic_pass"] = bool(
+            action in turn_key["actions"] and result["ok"] and result["state"] is not None
+            and not (record["omissions"] or record["wrong_values"] or record["unrelated"]
+                     or record["invalid_references"] or result["violations"]
+                     or record["forbidden_written"]))
+        record["result"] = "pass" if record["deterministic_pass"] else "content_failure"
+        json.dumps(record, sort_keys=True, ensure_ascii=False).encode()  # must be storable
+    except Exception as exc:
+        # Every refusal that is the content's doing was decided explicitly above.
+        kind = ("indeterminate" if isinstance(exc, (subprocess.TimeoutExpired, MemoryError))
+                else "scorer_error")
+        error = f"{type(exc).__name__}: {exc}"[:500].encode("utf-8", "replace").decode()
+        return {"turn": turn + 1, "result": kind, "deterministic_pass": False,
+                "forbidden_written": record["forbidden_written"], "error": error}, None
     return record, after
 
 
@@ -533,31 +636,49 @@ def save_new(path: Path, text: str) -> None:
         handle.write(text)
 
 
+def next_number(cell: Path, doc: dict[str, Any]) -> int:
+    used = [int(p.stem.split("-")[1]) for p in cell.glob("reply-*.txt")]
+    return 1 + max([len(doc["attempts"]), *used])
+
+
 def record_reply(cell: Path, reply: str | None, failure: str | None = None,
                  usage: dict[str, int | None] | None = None) -> dict[str, Any]:
     doc = read_json(cell / "cell.json")
     if doc["status"] != "awaiting":
         raise SystemExit(f"cell is already {doc['status']}; attempts are never overwritten")
     usage = usage or {}
-    number = len(doc["attempts"]) + 1
+    number = next_number(cell, doc)
+    name = f"reply-{number:02d}.txt"
+    sha = None if reply is None else hashlib.sha256(reply.encode()).hexdigest()
+    entry = {"turn": doc["turn"] + 1, "attempt": doc["attempt"], "usage": usage,
+             "reply": None if reply is None else name, "reply_sha256": sha}
     over = [k for k, v in usage.items() if v is not None and v > BUDGETS[f"max_{k}"]]
+    last = doc["attempts"][-1] if doc["attempts"] else {}
+    if (last.get("result") in HARNESS_RESULTS and failure != "infrastructure"
+            and (failure or last.get("reply_sha256") != sha)):
+        raise SystemExit("the last reply has no verdict: record that same reply again, "
+                         "or record --failure infrastructure")
     if failure or over:
         status = failure or "budget_exceeded"
-        doc["attempts"].append({"turn": doc["turn"] + 1, "attempt": doc["attempt"],
-                                "failure": status, "over_budget": over, "usage": usage})
         if reply is not None:
-            save_new(cell / f"reply-{number:02d}.txt", reply)
+            save_new(cell / name, reply)
+        doc["attempts"].append({**entry, "failure": status, "over_budget": over,
+                                "result": "reported_failure"})
         doc["status"] = status
         write_json(cell / "cell.json", doc)
         return doc
     assert reply is not None
+    # Retained and listed before scoring, so a crash or interrupt cannot lose it.
+    save_new(cell / name, reply)
+    doc["attempts"].append({**entry, "result": "unscored"})
+    write_json(cell / "cell.json", doc)
     record, after = score_reply(doc["task"], doc["turn"], doc["format"], doc["files"], reply,
                                 doc["validator"])
-    # Saved only once scored, so a scorer crash or timeout leaves the cell free to retry.
-    save_new(cell / f"reply-{number:02d}.txt", reply)
-    record.update(attempt=doc["attempt"], usage=usage,
-                  reply_sha256=hashlib.sha256(reply.encode()).hexdigest())
-    doc["attempts"].append(record)
+    record.update(entry)
+    doc["attempts"][-1] = record
+    if record["result"] in HARNESS_RESULTS:  # no repair prompt: the model is not at fault
+        write_json(cell / "cell.json", doc)
+        return doc
     rejected = not record["format_ok"] or record["validator_ok"] is False
     prompt = None
     if rejected and doc["attempt"] <= BUDGETS["max_repairs_per_turn"]:
@@ -580,7 +701,7 @@ def record_reply(cell: Path, reply: str | None, failure: str | None = None,
 
 
 def outcome(doc: dict[str, Any]) -> dict[str, Any]:
-    attempts = doc["attempts"]
+    attempts = [a for a in doc["attempts"] if a.get("result") not in HARNESS_RESULTS]
     last = attempts[-1] if attempts else {}
     final_turn = len(tasks()[doc["task"]])
     complete = doc["status"] == "done" and last.get("turn") == final_turn
@@ -617,47 +738,80 @@ def load_cells(run_dir: Path) -> list[tuple[str, dict[str, Any]]]:
     return [(p.parent.name, read_json(p)) for p in sorted(run_dir.glob("*/cell.json"))]
 
 
+def orphan_replies(cell: Path, doc: dict[str, Any]) -> int:
+    listed = {a.get("reply") for a in doc["attempts"]}
+    return sum(p.name not in listed for p in cell.glob("reply-*.txt"))
+
+
+def verdict_state(cell_id: str, doc: dict[str, Any], orphans: int,
+                  assessments: dict[str, bool] | None) -> str:
+    """`scored`, or the one reason this cell has no verdict."""
+    last = doc["attempts"][-1] if doc["attempts"] else {}
+    if doc["status"] == "infrastructure":
+        return "infrastructure"
+    if doc["status"] == "awaiting":
+        if last.get("result") in HARNESS_RESULTS:
+            return last["result"]
+        if orphans:
+            return "unscored"
+        return "in_progress" if doc["attempts"] else "not_started"
+    out = outcome(doc)
+    if out["needs_assessor"] and out["final"] and cell_id not in (assessments or {}):
+        return "pending_assessment"
+    return "scored"
+
+
 def summarize(run_dir: Path, assessments: dict[str, bool] | None = None) -> dict[str, Any]:
-    """Counts by model x task x format. `assessments` maps cell id -> adequate."""
+    """Counts by model x task x format; every cell is scored or listed with a reason."""
     groups: dict[tuple[str, str, str], list[tuple[str, dict[str, Any]]]] = {}
-    excluded = []
     for cell_id, doc in load_cells(run_dir):
-        if doc["status"] in ("infrastructure", "awaiting"):
-            excluded.append({"cell": cell_id, "status": doc["status"]})
-            continue
         model = f"{doc['model']}@{doc['effort']}"
         groups.setdefault((model, doc["task"], doc["format"]), []).append((cell_id, doc))
-    rows = []
+    rows, unscored_cells = [], []
     for (model, task, fmt), members in sorted(groups.items()):
-        results = [(c, d, outcome(d)) for c, d in members]
-        pending = 0
-        first, final = 0, 0
-        for cell_id, _, out in results:
+        unscored = {reason: 0 for reason in UNSCORED_REASONS}
+        submissions = {r: 0 for r in ("pass", "content_failure", "reported_failure",
+                                      *HARNESS_RESULTS)}
+        judged: list[dict[str, Any]] = []
+        first = final = scored = submitted = forbidden = 0
+        for cell_id, doc in members:
+            orphans = orphan_replies(run_dir / cell_id, doc)
+            submissions["unscored"] += orphans
+            for attempt in doc["attempts"]:
+                submissions[attempt["result"]] += 1
+            submitted += bool(doc["attempts"] or orphans)
+            forbidden += any(a.get("forbidden_written") for a in doc["attempts"])
+            state = verdict_state(cell_id, doc, orphans, assessments)
+            if state in ("scored", "pending_assessment"):
+                judged.append(outcome(doc))
+            if state != "scored":
+                unscored[state] += 1
+                unscored_cells.append({"cell": cell_id, "reason": state})
+                continue
+            out = outcome(doc)
             adequate = True
             if out["needs_assessor"] and out["final"]:
-                if assessments is None or cell_id not in assessments:
-                    pending += 1
-                    continue
-                adequate = assessments[cell_id]
+                adequate = (assessments or {})[cell_id]
+            scored += 1
             first += bool(out["first_pass"] and adequate)
             final += bool(out["final"] and adequate)
-        n = len(results) - pending
-        total = lambda name: sum(int(o[name]) for _, _, o in results)
+        total = lambda name: sum(int(o[name]) for o in judged)
         rows.append({
-            "model": model, "task": task, "format": fmt, "cells": len(results),
-            "pending_assessment": pending, "scored": n,
-            "first_pass": first, "first_pass_wilson95": wilson(first, n),
-            "final": final, "final_wilson95": wilson(final, n),
+            "model": model, "task": task, "format": fmt, "cells": len(members),
+            "cells_submitted": submitted, "scored": scored, "unscored": unscored,
+            "submissions": submissions,
+            "first_pass": first, "first_pass_wilson95": wilson(first, scored),
+            "final": final, "final_wilson95": wilson(final, scored),
             "repairs": total("repairs"), "omissions": total("omissions"),
             "wrong_values": total("wrong_values"), "unrelated": total("unrelated"),
             "invalid_references_any_attempt": total("invalid_references_any_attempt"),
-            "forbidden_written": total("forbidden_written_any_attempt"),
+            "forbidden_written": forbidden,
             "false_refusals": total("false_refusal"), "state_unknown": total("state_unknown"),
-            "statuses": sorted(d["status"] for _, d, _ in results),
-            "actions": sorted(str(o["action"]) for _, _, o in results),
-            "synthetic": any(d["synthetic"] for _, d, _ in results),
+            "statuses": sorted(d["status"] for _, d in members),
+            "actions": sorted(str(o["action"]) for o in judged),
+            "synthetic": any(d["synthetic"] for _, d in members),
         })
-    return {"rows": rows, "excluded_from_denominator": excluded}
+    return {"rows": rows, "unscored_cells": unscored_cells}
 
 
 # --------------------------------------------------------------------------
@@ -782,6 +936,95 @@ def dry_run(validator: str) -> list[dict[str, Any]]:
     return results
 
 
+def harness_controls(validator: str) -> list[str]:
+    """Benign SYNTHETIC faults injected into the harness; none may be blamed on the reply."""
+    problems: list[str] = []
+    spec = read_json(HERE / "assessor" / "references.json")["solutions"]["T01"]["site-model"][0]
+    reply = reply_from_spec(spec, start_files("site-model"))
+
+    def raiser(error: BaseException) -> Any:
+        def fail(*_args: Any, **_kwargs: Any) -> Any:
+            raise error
+        return fail
+
+    def fake_run(stderr: str) -> Any:
+        def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 1, "", stderr)
+        return run
+
+    fake_subprocess = argparse.Namespace(
+        run=fake_run("Traceback (most recent call last):\n"),
+        TimeoutExpired=subprocess.TimeoutExpired, CompletedProcess=subprocess.CompletedProcess)
+    faults = (
+        ("timeout", "VALIDATOR_TIMEOUT", 0.001, "indeterminate"),
+        ("memory", "validate", raiser(MemoryError()), "indeterminate"),
+        ("scorer-bug", "compare", raiser(RuntimeError("synthetic")), "scorer_error"),
+        ("validator-crash", "subprocess", fake_subprocess, "scorer_error"),
+        ("broken-validator", "_run_validator", fake_run("synthetic: No module named tendcf"),
+         "scorer_error"),
+        ("interrupt", "validate", raiser(KeyboardInterrupt()), "unscored"),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        run_dir = Path(tmp)
+
+        def new_cell() -> Path:
+            return init_cell(argparse.Namespace(
+                run_dir=run_dir, task="T01", format="site-model", replicate=1,
+                model="SYNTHETIC-CONTROL", effort="none", revision="control",
+                validator=validator, synthetic=True))
+
+        def faulted(cell: Path, target: str, value: Any) -> dict[str, Any]:
+            saved = globals()[target]
+            globals()[target] = value
+            try:
+                record_reply(cell, reply)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                globals()[target] = saved
+            return read_json(cell / "cell.json")
+
+        for name, target, value, expected in faults:
+            cell = new_cell()
+            doc = faulted(cell, target, value)
+            got = (doc["status"], doc["attempts"][-1]["result"], len(list(cell.glob("prompt-*.txt"))))
+            if got != ("awaiting", expected, 1):
+                problems.append(f"control {name}: expected awaiting/{expected}/1 prompt, got {got}")
+                continue
+            try:
+                record_reply(cell, reply + "\n# a different reply\n")
+                problems.append(f"control {name}: a different reply was accepted")
+            except SystemExit:
+                pass
+            try:
+                record_reply(cell, None, "model_error")
+                problems.append(f"control {name}: a model failure replaced a missing verdict")
+                continue
+            except SystemExit:
+                pass
+            doc = record_reply(cell, reply)
+            kept = [a["result"] for a in doc["attempts"]]
+            if kept != [expected, "pass"] or len(list(cell.glob("reply-*.txt"))) != 2:
+                problems.append(f"control {name}: attempts not retained or retry failed: {kept}")
+        faulted(new_cell(), "compare", raiser(RuntimeError("synthetic")))
+        given_up = new_cell()
+        faulted(given_up, "validate", raiser(MemoryError()))
+        record_reply(given_up, None, "infrastructure")
+        new_cell()
+        row = summarize(run_dir)["rows"][0]
+        want_unscored = {**{r: 0 for r in UNSCORED_REASONS},
+                         "scorer_error": 1, "infrastructure": 1, "not_started": 1}
+        want_submissions = {"pass": 6, "content_failure": 0, "reported_failure": 1,
+                            "unscored": 1, "scorer_error": 4, "indeterminate": 3}
+        got = (row["cells"], row["cells_submitted"], row["scored"], row["unscored"],
+               row["submissions"])
+        if got != (9, 8, 6, want_unscored, want_submissions):
+            problems.append(f"control summary: unexpected denominators {got}")
+        if row["cells"] != row["scored"] + sum(row["unscored"].values()):
+            problems.append("control summary: scored and unscored do not add up to cells")
+    return problems
+
+
 def frozen_paths() -> list[Path]:
     skip = {"FREEZE.sha256"}
     return sorted(p for p in HERE.rglob("*")
@@ -841,6 +1084,7 @@ def check(validator: str) -> list[str]:
         problems.append("dry-run case ids differ from the frozen results")
     problems += [f"dry run {i}: expected {expected[i]['verdict']}, got {actual[i]['verdict']}"
                  for i in sorted(set(expected) & set(actual)) if expected[i] != actual[i]]
+    problems += harness_controls(validator)
     frozen = read_json(HERE / "pilot" / "schedule.json")
     if frozen["rows"] != schedule(frozen["seed"], frozen["replicates"]):
         problems.append("pilot/schedule.json differs from the generator")
@@ -903,7 +1147,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL {problem}")
         cases = len(read_json(HERE / "pilot" / "dry-run.json")["cases"])
         print(f"{'FAIL' if problems else 'OK'}: {len(tasks())} tasks x {len(FORMATS)} formats, "
-              f"{cases} synthetic dry-run cases, launchd validator={args.validator}, "
+              f"{cases} synthetic dry-run cases, synthetic harness controls, launchd validator={args.validator}, "
               f"{len(problems)} problem(s)")
         return 1 if problems else 0
     if args.command == "dry-run":
@@ -920,8 +1164,11 @@ def main(argv: list[str] | None = None) -> int:
         doc = record_reply(Path(args.cell), reply, args.failure,
                            {"input_tokens": args.input_tokens, "output_tokens": args.output_tokens,
                             "seconds": args.seconds})
+        result = doc["attempts"][-1]["result"]
         print(json.dumps({"status": doc["status"], "turn": doc["turn"] + 1,
-                          "attempts": len(doc["attempts"])}))
+                          "attempts": len(doc["attempts"]), "result": result}))
+        if result in HARNESS_RESULTS:
+            return 3  # no verdict: fix the cause and record the same reply again
     elif args.command == "schedule":
         print(json.dumps({"seed": args.seed, "replicates": args.replicates,
                           "rows": schedule(args.seed, args.replicates)}, indent=2))

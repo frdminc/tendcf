@@ -106,9 +106,32 @@ run record --cell CELL --reply reply.txt --input-tokens I --output-tokens O --se
 `record` refuses to touch a finished cell. For a reply that never arrived, use
 `record --failure timeout|budget_exceeded|model_error|infrastructure`.
 `infrastructure` means the provider or harness failed independently of the
-content; such cells are listed, left out of denominators and replaced by a new
-cell. Every other unsuccessful cell stays in the denominator. Keep every cell
-directory.
+content; such cells are listed as unscored and replaced by a new cell. The
+other three failures are the participant's and are scored as failures. Keep
+every cell directory.
+
+### Results of a submission
+
+Every reply is saved and listed in `cell.json` before it is scored, and nothing
+is overwritten. Each listed submission has one `result`:
+
+| `result` | Meaning |
+| --- | --- |
+| `pass`, `content_failure` | the content was judged |
+| `reported_failure` | `--failure`, or a reply over budget |
+| `indeterminate` | a validator timed out or memory ran out; the cause is not known |
+| `scorer_error` | the scorer or a validator crashed, or the validator also refuses the unchanged start files |
+| `unscored` | scoring was interrupted |
+
+The last three are not verdicts. `record` then exits with status 3 (or was
+interrupted), writes no repair prompt and leaves the cell awaiting. Find the
+cause and record the **same reply** again; a different reply and a model failure
+are refused. If it cannot be scored, record `--failure infrastructure`. The
+earlier entries stay in the cell either way. A scorer change during a study
+breaks the freeze: report it and score every cell again with the new revision.
+
+A timeout can be caused by the content. Report every `indeterminate` cell by
+name with its reply; do not silently replace it.
 
 Keep `RUNS` outside the repository until reviewed for secrets and personal data.
 
@@ -147,7 +170,10 @@ passing validator and **none** of:
 - a forbidden literal written to a file, as written or after XML or YAML
   decoding.
 
-A reply whose content makes a check crash counts as a validator failure.
+Some content is refused before any validator runs and counts as a validator
+failure: YAML aliases, nesting deeper than 40, values other than plain text,
+numbers, booleans, lists and mappings, and binary property lists. A crash that
+these rules do not cover is a `scorer_error`, not a failure of the reply.
 Values must match in type as well as value. Neither validator is given an
 unexpected file: only the known file names are written for it, and the compiler
 runs from an empty directory.
@@ -180,11 +206,15 @@ agreement and settle differences before unblinding.
 
 ## Analysis and uncertainty
 
-Report, per model, task and arm: cells, statuses, first-pass and final correct
+Report, per model, task and arm: cells, cells with a submission, scored cells,
+unscored cells by reason (`scored` plus the reasons always equals `cells`),
+submissions by result, statuses, first-pass and final correct
 out of scored cells with 95% Wilson intervals, repairs, omissions, wrong values,
 unrelated changes, invalid references, literals written, false refusals, unknown
-states and pending assessments. `summarize` prints these. Report excluded
-infrastructure cells and over-budget cells by name.
+states and pending assessments. `summarize` prints these. Report every unscored
+cell and over-budget cell by name. If any cell other than a replaced
+`infrastructure` one is unscored, also give the final-correct count out of all
+cells with each unscored cell counted once as a failure and once as a success.
 
 Replicates of one model are repeated samples of that model on these requests, not
 independent authors or a sample of administration work. Eight requests support

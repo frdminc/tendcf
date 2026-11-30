@@ -510,6 +510,44 @@
      ]
     }
    ]
+  },
+  {
+   "id": "sm-yaml-alias",
+   "task": "T01",
+   "format": "site-model",
+   "replies": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "services.yml",
+       "find": "- name: web-proxy",
+       "replace": "- name: web-proxy\n    description: &d synthetic"
+      },
+      {
+       "file": "services.yml",
+       "find": "- name: metrics-app",
+       "replace": "- name: metrics-app\n    description: *d"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ld-binary-plist",
+   "task": "T01",
+   "format": "launchd",
+   "replies": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "Library/LaunchDaemons/com.example.extra.note.plist",
+       "new_file": "bplist00 synthetic\n"
+      }
+     ]
+    }
+   ]
   }
  ]
 }

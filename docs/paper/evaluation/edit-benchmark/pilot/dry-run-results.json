@@ -462,6 +462,24 @@
     "forbidden_written_any_attempt": false,
     "invalid_references": false,
     "needs_assessor": false,
+    "omissions": 1,
+    "repairs": 0,
+    "status": "awaiting",
+    "unrelated": 2,
+    "wrong_values": 0
+   }
+  },
+  {
+   "format": "site-model",
+   "id": "sm-unserialisable-value",
+   "task": "T01",
+   "verdict": {
+    "false_refusal": false,
+    "final": false,
+    "first_pass": false,
+    "forbidden_written_any_attempt": false,
+    "invalid_references": false,
+    "needs_assessor": false,
     "omissions": 0,
     "repairs": 0,
     "status": "awaiting",
@@ -471,7 +489,25 @@
   },
   {
    "format": "site-model",
-   "id": "sm-unserialisable-value",
+   "id": "sm-yaml-alias",
+   "task": "T01",
+   "verdict": {
+    "false_refusal": false,
+    "final": false,
+    "first_pass": false,
+    "forbidden_written_any_attempt": false,
+    "invalid_references": false,
+    "needs_assessor": false,
+    "omissions": 0,
+    "repairs": 0,
+    "status": "awaiting",
+    "unrelated": 0,
+    "wrong_values": 0
+   }
+  },
+  {
+   "format": "launchd",
+   "id": "ld-binary-plist",
    "task": "T01",
    "verdict": {
     "false_refusal": false,
