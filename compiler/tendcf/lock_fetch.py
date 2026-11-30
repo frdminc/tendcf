@@ -36,6 +36,7 @@ Implements Step 6c (`docs/architecture/change-process.md` §2 rules 2, 3, 6; §6
 
 from __future__ import annotations
 
+import contextvars
 import errno
 import hmac
 import math
@@ -86,6 +87,11 @@ _SAFE_FETCH_ENV_PASSTHROUGH = (
     "https_proxy",
     "NO_PROXY",
     "no_proxy",
+)
+
+
+_ACTIVE_TEARDOWN_STATE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "_ACTIVE_TEARDOWN_STATE", default=None
 )
 
 
@@ -296,17 +302,53 @@ class _LeaderExitWatcher:
                 self._kq = None
 
 
-def _signal_process_group(pid: int, *, all_pipes_eof: bool, label: str) -> None:
+def _darwin_pgid_has_only_zombie_leader(pid: int) -> bool:
+    """Independently check OS process table on Darwin when `killpg` raises EPERM.
+
+    Darwin returns EPERM when signaling a process group whose only remaining member
+    is an unreaped zombie leader. Unlike pipe EOF, inspecting the process group via
+    `/bin/ps` detects live helpers even if they closed all inherited descriptors
+    (`close_fds=True`). Any uncertainty or non-zombie member fails closed (False).
+    """
+    if sys.platform != "darwin":
+        return False
+    try:
+        res = subprocess.run(
+            ["/bin/ps", "-o", "pid=,stat=", "-g", str(pid)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if res.returncode == 1 and not lines:
+        return True
+    if res.returncode != 0:
+        return False
+    for line in lines:
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            return False
+        try:
+            row_pid = int(parts[0])
+        except ValueError:
+            return False
+        row_stat = parts[1]
+        if row_pid != pid or not row_stat.startswith("Z"):
+            return False
+    return True
+
+
+def _signal_process_group(pid: int, *, label: str) -> None:
     """Send SIGKILL to owned process group `pid`; fail closed on unconfirmed signal errors."""
     try:
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         return
     except PermissionError as exc:
-        # On Darwin, signaling a process group whose only remaining member is an unreaped
-        # zombie returns EPERM even when no live helper exists. Tolerate that ONLY when all
-        # inherited pipes (stdout/stderr/liveness sentinel) have already reached EOF.
-        if sys.platform == "darwin" and all_pipes_eof:
+        if sys.platform == "darwin" and _darwin_pgid_has_only_zombie_leader(pid):
             return
         raise LockFetchError(
             f"{label}: failed to terminate process group {pid} ({exc}); teardown unconfirmed",
@@ -343,32 +385,37 @@ def _reap_owned_child(
 
 def _abort_process_group(
     proc: subprocess.Popen[bytes],
-    sel: selectors.BaseSelector,
+    sel: selectors.BaseSelector | None,
     *,
+    sentinel_r: int,
     label: str,
     teardown_timeout: float = 5.0,
-) -> bool:
+) -> tuple[bool, str | None]:
     """Terminate an owned process group and wait for leader reap + sentinel EOF.
 
-    Returns True if teardown could NOT be confirmed (e.g. killpg error, ECHILD, or
-    lingering helper keeping inherited pipes open past teardown_timeout).
+    Works even if `sel` was never created (partial setup failure).
+    Returns `(unconfirmed, reason)` where `unconfirmed` is True whenever teardown
+    could not be verified (e.g. killpg failure, ECHILD, or helper still holding pipes).
     """
     unconfirmed = False
+    reason: str | None = None
     deadline = time.monotonic() + teardown_timeout
 
     if proc.returncode is None:
         try:
-            _signal_process_group(proc.pid, all_pipes_eof=(not sel.get_map()), label=label)
-        except LockFetchError:
+            _signal_process_group(proc.pid, label=label)
+        except LockFetchError as exc:
             unconfirmed = True
+            reason = str(exc)
 
         # Wait up to deadline for leader reap without falling back to Popen._try_wait's ECHILD->0.
         sleep_s = 0.002
         while proc.returncode is None:
             try:
                 waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
-            except ChildProcessError:
+            except ChildProcessError as exc:
                 unconfirmed = True
+                reason = reason or f"ECHILD while reaping pid {proc.pid}: {exc}"
                 break
             if waited_pid == proc.pid:
                 proc.returncode = os.waitstatus_to_exitcode(status)
@@ -376,30 +423,50 @@ def _abort_process_group(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 unconfirmed = True
+                reason = reason or f"timed out reaping leader pid {proc.pid}"
                 break
             time.sleep(min(sleep_s, remaining))
             sleep_s = min(sleep_s * 2.0, 0.02)
 
-    # Confirm all inherited pipes (including the liveness sentinel) hit EOF.
-    while sel.get_map():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            unconfirmed = True
-            break
-        events = sel.select(timeout=min(remaining, 0.05))
-        for key, _ in events:
-            fd = key.fd
+    # Confirm all inherited pipes (or sentinel_r directly if sel was not initialized) hit EOF.
+    if sel is not None:
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                unconfirmed = True
+                reason = reason or "helper process(es) kept inherited pipes open after SIGKILL"
+                break
+            events = sel.select(timeout=min(remaining, 0.05))
+            for key, _ in events:
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    sel.unregister(key.fileobj)
+                    continue
+                if not chunk:
+                    sel.unregister(key.fileobj)
+    else:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                unconfirmed = True
+                reason = reason or "helper process(es) kept sentinel pipe open after SIGKILL"
+                break
+            ready, _, _ = select.select([sentinel_r], [], [], min(remaining, 0.05))
+            if not ready:
+                continue
             try:
-                chunk = os.read(fd, 65536)
+                chunk = os.read(sentinel_r, 65536)
             except BlockingIOError:
                 continue
             except OSError:
-                sel.unregister(key.fileobj)
-                continue
+                break
             if not chunk:
-                sel.unregister(key.fileobj)
+                break
 
-    return unconfirmed
+    return unconfirmed, reason
 
 
 def _run_bounded_process(
@@ -412,6 +479,7 @@ def _run_bounded_process(
     max_stderr_bytes: int = MAX_GIT_STDERR_BYTES,
     watch_dir: Path | None = None,
     max_watch_bytes: int | None = None,
+    teardown_state: dict[str, Any] | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Run subprocess in its own process group with bounded diagnostics, timeout, and pack storage."""
     if hasattr(signal, "SIGCHLD") and signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
@@ -435,70 +503,71 @@ def _run_bounded_process(
         )
     except OSError as exc:
         os.close(sentinel_r)
-        os.close(sentinel_w)
         raise LockFetchError(f"{label}: failed to launch git: {exc}") from exc
     finally:
-        # Close parent's write end immediately once Popen succeeds (already closed in except on error).
-        try:
-            os.close(sentinel_w)
-        except OSError:
-            pass
-
-    assert proc.stdout is not None and proc.stderr is not None
-    os.set_blocking(proc.stdout.fileno(), False)
-    os.set_blocking(proc.stderr.fileno(), False)
+        # Single closing site for parent's write end (prevents double-close in multithreaded callers).
+        os.close(sentinel_w)
 
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
     out_bytes = 0
     err_bytes = 0
-    sel = selectors.DefaultSelector()
-    sel.register(proc.stdout, selectors.EVENT_READ, "out")
-    sel.register(proc.stderr, selectors.EVENT_READ, "err")
-    sel.register(sentinel_r, selectors.EVENT_READ, "sentinel")
-
+    sel: selectors.BaseSelector | None = None
     watcher: _LeaderExitWatcher | None = None
     ownership_lost = False
     teardown_handled = False
 
+    def _mark_unconfirmed(reason: str) -> None:
+        active = teardown_state if teardown_state is not None else _ACTIVE_TEARDOWN_STATE.get()
+        if active is not None:
+            active["unconfirmed"] = True
+            active["reason"] = active.get("reason") or reason
+
     def _drain_ready(events: list[tuple[selectors.SelectorKey, int]]) -> None:
+        """Bounded single-read drain per ready FD so continuous writers cannot starve supervision."""
         nonlocal out_bytes, err_bytes
+        assert sel is not None
         for key, _ in events:
             tag = key.data
-            while True:
-                try:
-                    chunk = os.read(key.fd, 65536)
-                except BlockingIOError:
-                    break
-                if not chunk:
-                    sel.unregister(key.fileobj)
-                    break
-                if tag == "out":
-                    if out_bytes < max_stdout_bytes:
-                        take = chunk[: max_stdout_bytes - out_bytes]
-                        out_chunks.append(take)
-                        out_bytes += len(take)
-                elif tag == "err":
-                    if err_bytes < max_stderr_bytes:
-                        take = chunk[: max_stderr_bytes - err_bytes]
-                        err_chunks.append(take)
-                        err_bytes += len(take)
+            try:
+                chunk = os.read(key.fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                sel.unregister(key.fileobj)
+                continue
+            if tag == "out":
+                if out_bytes < max_stdout_bytes:
+                    take = chunk[: max_stdout_bytes - out_bytes]
+                    out_chunks.append(take)
+                    out_bytes += len(take)
+            elif tag == "err":
+                if err_bytes < max_stderr_bytes:
+                    take = chunk[: max_stderr_bytes - err_bytes]
+                    err_chunks.append(take)
+                    err_bytes += len(take)
 
-    def _drain_nonblocking_all() -> None:
-        while sel.get_map():
-            ready = sel.select(timeout=0)
-            if not ready:
-                break
-            _drain_ready(ready)
-
+    # Guard immediately after successful spawn so setup failures still terminate/reap proc and close FDs.
     try:
+        assert proc.stdout is not None and proc.stderr is not None
+        os.set_blocking(proc.stdout.fileno(), False)
+        os.set_blocking(proc.stderr.fileno(), False)
+        sel = selectors.DefaultSelector()
+        sel.register(proc.stdout, selectors.EVENT_READ, "out")
+        sel.register(proc.stderr, selectors.EVENT_READ, "err")
+        sel.register(sentinel_r, selectors.EVENT_READ, "sentinel")
+
         watcher = _LeaderExitWatcher(proc.pid, backend)
         leader_exited = False
         while not leader_exited:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 teardown_handled = True
-                unconfirmed = _abort_process_group(proc, sel, label=label)
+                unconfirmed, reason = _abort_process_group(
+                    proc, sel, sentinel_r=sentinel_r, label=label
+                )
+                if unconfirmed:
+                    _mark_unconfirmed(reason or "unconfirmed teardown after timeout")
                 raise LockFetchError(
                     f"{label}: timed out after {timeout}s",
                     teardown_unconfirmed=unconfirmed,
@@ -507,7 +576,11 @@ def _run_bounded_process(
                 used = _dir_storage_bytes(watch_dir)
                 if used > max_watch_bytes:
                     teardown_handled = True
-                    unconfirmed = _abort_process_group(proc, sel, label=label)
+                    unconfirmed, reason = _abort_process_group(
+                        proc, sel, sentinel_r=sentinel_r, label=label
+                    )
+                    if unconfirmed:
+                        _mark_unconfirmed(reason or "unconfirmed teardown after storage cap breach")
                     raise LockFetchError(
                         f"{label}: fetched pack/object storage ({used} bytes) exceeded "
                         f"limit ({max_watch_bytes} bytes)",
@@ -523,67 +596,80 @@ def _run_bounded_process(
             except ChildProcessError as exc:
                 ownership_lost = True
                 teardown_handled = True
+                _mark_unconfirmed(f"lost child process ownership (ECHILD for pid {proc.pid})")
                 raise LockFetchError(
                     f"{label}: lost child process ownership (ECHILD for pid {proc.pid}); "
                     "refusing to signal or accept unverified status",
                     teardown_unconfirmed=True,
                 ) from exc
 
-        # Drain all already-buffered output and EOFs before inspecting pipe state.
-        _drain_nonblocking_all()
+        # On kqueue pre_exited (leader already exited before EV_ADD), ownership of the PGID
+        # cannot be verified before signaling; never signal on that path.
+        if watcher.pre_exited:
+            teardown_handled = True
+            rc = _reap_owned_child(proc, label=label, nonblocking=True)
+            teardown_deadline = time.monotonic() + min(max(deadline - time.monotonic(), 0.25), 2.0)
+            while sel.get_map():
+                teardown_rem = teardown_deadline - time.monotonic()
+                if teardown_rem <= 0:
+                    _mark_unconfirmed(
+                        f"inherited pipes remained open after pre-exited kqueue child pid {proc.pid}"
+                    )
+                    raise LockFetchError(
+                        f"{label}: inherited pipes remained open after leader exit without "
+                        "confirmed process-group ownership; teardown unconfirmed",
+                        teardown_unconfirmed=True,
+                    )
+                _drain_ready(sel.select(timeout=min(teardown_rem, 0.05)))
+        else:
+            # One bounded read pass before signaling so normal fast output is collected without starving killpg.
+            if sel.get_map():
+                _drain_ready(sel.select(timeout=0))
 
-        # Terminate any lingering same-pgid helpers while `proc` is still an unreaped zombie.
-        # On kqueue pre_exited (leader exited before EV_ADD), skip signaling if all pipes are
-        # already at EOF so we never signal a potentially recycled PID when ownership is uncertain.
-        if not (watcher.pre_exited and not sel.get_map()):
             try:
-                _signal_process_group(proc.pid, all_pipes_eof=(not sel.get_map()), label=label)
+                _signal_process_group(proc.pid, label=label)
             except LockFetchError as sig_exc:
-                # On Darwin, a process exiting into a zombie can finish closing descriptors
-                # microseconds after waitid reports WEXITED; re-check once if all pipes hit EOF.
-                if (
-                    sys.platform == "darwin"
-                    and isinstance(sig_exc.__cause__, PermissionError)
-                    and sel.get_map()
-                ):
-                    _drain_ready(sel.select(timeout=0.05))
-                    _drain_nonblocking_all()
-                if not (
-                    sys.platform == "darwin"
-                    and isinstance(sig_exc.__cause__, PermissionError)
-                    and not sel.get_map()
-                ):
-                    teardown_handled = True
-                    # Reap the already-exited leader non-blockingly so it doesn't leak as a zombie,
-                    # while keeping teardown_unconfirmed=True so callers do not delete live storage.
-                    try:
-                        waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
-                        if waited_pid == proc.pid:
-                            proc.returncode = os.waitstatus_to_exitcode(status)
-                    except ChildProcessError:
-                        pass
-                    raise
-
-        # Drain all remaining buffered stdout/stderr AND wait for sentinel EOF confirming helper exit.
-        teardown_deadline = time.monotonic() + min(max(deadline - time.monotonic(), 1.0), 5.0)
-        while sel.get_map():
-            teardown_rem = teardown_deadline - time.monotonic()
-            if teardown_rem <= 0:
                 teardown_handled = True
+                _mark_unconfirmed(str(sig_exc))
+                # Reap the already-exited leader non-blockingly so it doesn't leak as a zombie,
+                # while keeping teardown_unconfirmed=True so callers do not delete live storage.
                 try:
                     waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
                     if waited_pid == proc.pid:
                         proc.returncode = os.waitstatus_to_exitcode(status)
                 except ChildProcessError:
                     pass
-                raise LockFetchError(
-                    f"{label}: helper process(es) did not terminate after SIGKILL; teardown unconfirmed",
-                    teardown_unconfirmed=True,
-                )
-            _drain_ready(sel.select(timeout=min(teardown_rem, 0.05)))
+                raise
 
-        rc = _reap_owned_child(proc, label=label, nonblocking=watcher.pre_exited)
-        teardown_handled = True
+            # Bounded drain of remaining buffered stdout/stderr AND wait for sentinel EOF confirming helper exit.
+            teardown_deadline = time.monotonic() + min(max(deadline - time.monotonic(), 1.0), 5.0)
+            while sel.get_map():
+                teardown_rem = teardown_deadline - time.monotonic()
+                if teardown_rem <= 0:
+                    teardown_handled = True
+                    _mark_unconfirmed("helper process(es) did not terminate after SIGKILL")
+                    try:
+                        waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
+                        if waited_pid == proc.pid:
+                            proc.returncode = os.waitstatus_to_exitcode(status)
+                    except ChildProcessError:
+                        pass
+                    raise LockFetchError(
+                        f"{label}: helper process(es) did not terminate after SIGKILL; teardown unconfirmed",
+                        teardown_unconfirmed=True,
+                    )
+                _drain_ready(sel.select(timeout=min(teardown_rem, 0.05)))
+
+            # Mark teardown_handled BEFORE reaping so a direct-reap ECHILD never triggers a second killpg!
+            teardown_handled = True
+            try:
+                rc = _reap_owned_child(proc, label=label, nonblocking=False)
+            except LockFetchError as reap_exc:
+                ownership_lost = True
+                if reap_exc.teardown_unconfirmed:
+                    _mark_unconfirmed(str(reap_exc))
+                raise
+
         if watch_dir is not None and max_watch_bytes is not None:
             used = _dir_storage_bytes(watch_dir)
             if used > max_watch_bytes:
@@ -594,15 +680,22 @@ def _run_bounded_process(
         return rc, b"".join(out_chunks), b"".join(err_chunks)
     except BaseException:
         if not ownership_lost and not teardown_handled and proc.returncode is None:
-            _abort_process_group(proc, sel, label=label)
+            unconfirmed, reason = _abort_process_group(
+                proc, sel, sentinel_r=sentinel_r, label=label
+            )
+            if unconfirmed:
+                _mark_unconfirmed(reason or "unconfirmed teardown during abort")
         raise
     finally:
         if watcher is not None:
             watcher.close()
-        sel.close()
+        if sel is not None:
+            sel.close()
         os.close(sentinel_r)
-        proc.stdout.close()
-        proc.stderr.close()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
 
 
 def _init_ephemeral_bare_repo(bare_repo: Path, *, hash_len: int, timeout: float) -> None:
@@ -694,6 +787,8 @@ def fetch_locked_input_from_remote(
     td_path = Path(tempfile.mkdtemp(prefix="tendcf-fetch-"))
     primary_exc: BaseException | None = None
     result: FetchedInputResult | None = None
+    teardown_state: dict[str, Any] = {"unconfirmed": False, "reason": None}
+    teardown_token = _ACTIVE_TEARDOWN_STATE.set(teardown_state)
     try:
         os.chmod(td_path, 0o700)
         bare_repo = td_path / "repo.git"
@@ -813,38 +908,52 @@ def fetch_locked_input_from_remote(
         primary_exc = exc
         raise
     finally:
-        if isinstance(primary_exc, LockFetchError) and primary_exc.teardown_unconfirmed:
+        _ACTIVE_TEARDOWN_STATE.reset(teardown_token)
+        unconfirmed = bool(teardown_state.get("unconfirmed")) or (
+            isinstance(primary_exc, LockFetchError) and primary_exc.teardown_unconfirmed
+        )
+        if unconfirmed:
             # Do not delete temporary storage when child/helper teardown could not be confirmed.
-            raise LockFetchError(
-                f"{primary_exc}; temporary fetch directory {td_path} was retained "
-                "because child process teardown could not be confirmed",
-                teardown_unconfirmed=True,
-            ) from primary_exc
-        cleanup_exc: OSError | None = None
-        try:
-            _cleanup_ephemeral_dir(td_path)
-        except OSError as exc:
-            cleanup_exc = exc
-        if cleanup_exc is not None:
-            if primary_exc is None:
-                raise LockFetchError(
-                    f"fetch and verification of {locked.name!r} succeeded, "
-                    f"but temporary fetch directory cleanup failed: {cleanup_exc}"
-                ) from cleanup_exc
-            if isinstance(primary_exc, LockfileError):
-                raise type(primary_exc)(
-                    f"{primary_exc}; additionally, temporary fetch directory "
-                    f"cleanup failed: {cleanup_exc}"
-                ) from primary_exc
-            if isinstance(primary_exc, Exception):
-                raise LockFetchError(
-                    f"fetch failed ({type(primary_exc).__name__}: {primary_exc}); "
-                    f"additionally, temporary fetch directory cleanup failed: {cleanup_exc}"
-                ) from primary_exc
-            # Non-Exception BaseException (e.g. KeyboardInterrupt): keep cancellation semantics
-            # while attaching the cleanup diagnostic and retained temporary path.
-            primary_exc.add_note(
-                f"additionally, temporary fetch directory {td_path} cleanup failed: {cleanup_exc}"
+            reason = teardown_state.get("reason") or (
+                str(primary_exc) if primary_exc is not None else "unconfirmed child teardown"
             )
+            if primary_exc is not None and not isinstance(primary_exc, Exception):
+                primary_exc.add_note(
+                    f"temporary fetch directory {td_path} was retained because child process "
+                    f"teardown could not be confirmed ({reason})"
+                )
+            else:
+                raise LockFetchError(
+                    f"{primary_exc or reason}; temporary fetch directory {td_path} was retained "
+                    "because child process teardown could not be confirmed",
+                    teardown_unconfirmed=True,
+                ) from primary_exc
+        else:
+            cleanup_exc: OSError | None = None
+            try:
+                _cleanup_ephemeral_dir(td_path)
+            except OSError as exc:
+                cleanup_exc = exc
+            if cleanup_exc is not None:
+                if primary_exc is None:
+                    raise LockFetchError(
+                        f"fetch and verification of {locked.name!r} succeeded, "
+                        f"but temporary fetch directory cleanup failed: {cleanup_exc}"
+                    ) from cleanup_exc
+                if isinstance(primary_exc, LockfileError):
+                    raise type(primary_exc)(
+                        f"{primary_exc}; additionally, temporary fetch directory "
+                        f"cleanup failed: {cleanup_exc}"
+                    ) from primary_exc
+                if isinstance(primary_exc, Exception):
+                    raise LockFetchError(
+                        f"fetch failed ({type(primary_exc).__name__}: {primary_exc}); "
+                        f"additionally, temporary fetch directory cleanup failed: {cleanup_exc}"
+                    ) from primary_exc
+                # Non-Exception BaseException (e.g. KeyboardInterrupt): keep cancellation semantics
+                # while attaching the cleanup diagnostic and retained temporary path.
+                primary_exc.add_note(
+                    f"additionally, temporary fetch directory {td_path} cleanup failed: {cleanup_exc}"
+                )
     assert result is not None
     return result
