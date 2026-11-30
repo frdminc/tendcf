@@ -71,7 +71,7 @@ the runner.
 | Situation | `lock verify` / `compile` | `cache-input` |
 |---|---|---|
 | cold cache, origin path absent | refused | refused |
-| warm cache, origin then removed | accepted, same goal digest | re-import refused, cache unchanged |
+| warm cache, origin then removed | `compile` accepted, same goal digest (`lock verify` not run here) | re-import refused, cache unchanged |
 | flipped byte, substituted tree, extra file, missing file, mode change | refused, no output | absent or wrong origin: refused, cache unchanged. Good origin: **repaired** (old entry renamed `.corrupt-*`), then same goal digest |
 | cache entry replaced by a symlink to correct content | refused | refused with the good origin too: **not repaired** |
 | lock names a wrong tree | compile refused | refused |

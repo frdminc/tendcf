@@ -586,7 +586,8 @@ class Attempt:
             fetched = []
         # The compiler caches foreign inputs only; the tendcf pin is verified.
         self.check("network.public-pin-verified",
-                   fetched == [("tendcf", head, head_tree, None)],
+                   fetched == [("tendcf", head, head_tree, None)]
+                   and pin["cache_changed"] is False,
                    f"fetch reports tendcf rev {head} tree {head_tree}, nothing cached")
         # A refused fetch of an absent origin looks like a network outage. It says
         # something about the origin only if another fetch worked alongside it.
@@ -721,6 +722,101 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if all(a["outcome"] == "pass" for a in attempts) else 1
 
 
+CORRUPTION_NAMES = ("flipped-byte", "substituted-tree", "extra-file", "missing-file",
+                    "mode-change", "symlinked-entry")
+DIGEST_KEYS = ("example_goal", "example_projection", "foreign_rev", "foreign_tree",
+               "pinned_goal", "pinned_projection", "site_lock")
+
+
+def case_inventory(network: bool) -> dict[str, str]:
+    """Every case a complete attempt holds, with the outcome it must expect."""
+    out: dict[str, str] = {}
+
+    def add(expected: str, prefix: str, names: str) -> None:
+        out.update({f"{prefix}.{name}": expected for name in names.split()})
+
+    add("accepted", "example", "compile project")
+    add("true", "example", "goal-equals-committed-golden goal-is-canonical")
+    add("true", "input", "foreign-matches-pin substitute-tree-differs")
+    for state, check in (("cold", "cache-never-created"), ("empty", "cache-still-empty")):
+        add("refused", state, "verify compile import-missing-origin")
+        add("true", state, check)
+    add("accepted", "baseline", "import verify compile project")
+    add("true", "baseline", "goal-is-canonical goal-omits-input-rev")
+    add("accepted", "origin-gone", "compile")
+    add("true", "origin-gone", "same-goal-digest")
+    add("refused", "origin-gone", "reimport")
+    for name in CORRUPTION_NAMES:
+        kept = name == "symlinked-entry"
+        add("accepted", name, "seed")
+        add("refused", name, "verify compile import-missing-origin import-wrong-origin")
+        add("refused" if kept else "repaired", name, "import-good-origin")
+        add("refused" if kept else "accepted", name, "compile-after")
+        if not kept:
+            add("true", name, "same-goal-digest")
+    add("refused", "lock-wrong-tree", "compile import")
+    add("accepted", "renamed-entry", "seed")
+    add("refused", "renamed-entry", "compile")
+    add("refused", "lock-wrong-rev", "import")
+    add("accepted", "lock-wrong-rev", "verify compile")
+    add("true", "lock-wrong-rev", "same-goal-digest")
+    add("true", "source", "unmodified-after-run")
+    if network:
+        add("refused", "network", "fetch-missing-origin")
+        add("accepted", "network", "fetch-public-tendcf-pin")
+        add("true", "network", "public-pin-verified missing-origin-interpretable")
+    return out
+
+
+def attempt_defects(attempt: dict, network: bool) -> list[str]:
+    """Omissions, repeats, and raw fields that contradict a row's classification."""
+    cases = attempt.get("cases", [])
+    inventory = case_inventory(network)
+    ids = [c.get("id") for c in cases]
+    out = [f"missing case {i}" for i in inventory if i not in ids]
+    out += [f"unknown case {i}" for i in ids if i not in inventory]
+    out += [f"repeated case {i}" for i in sorted({str(i) for i in ids if ids.count(i) > 1})]
+    digests = attempt.get("digests") or {}
+    out += [f"missing digest {k}" for k in DIGEST_KEYS if not digests.get(k)]
+    for c in cases:
+        name = str(c.get("id"))
+        if name in inventory and c.get("expected") != inventory[name]:
+            out.append(f"{name}: expected {c.get('expected')}, study expects {inventory[name]}")
+        if inventory.get(name) == "true":
+            if c.get("command") != "check":
+                out.append(f"{name}: not recorded as a check")
+            continue
+        seen, code, changed = c.get("observed"), c.get("exit"), c.get("cache_changed")
+        output = c.get("output_sha256")
+        compiles = name.endswith((".compile", ".project", ".compile-after"))
+        if type(code) is not int or type(changed) is not bool:
+            out.append(f"{name}: raw exit or cache_changed absent")
+            continue
+        read_only = compiles or name.endswith(".verify")
+        wrong = (
+            (seen in ("accepted", "repaired") and code != 0)
+            or (seen == "refused" and (code == 0 or changed or output is not None))
+            or (seen == "repaired" and not changed)
+            or (seen == "accepted" and read_only and changed)
+            or (seen == "accepted" and compiles and not output)
+        )
+        if wrong:
+            out.append(f"{name}: raw fields contradict {seen}")
+        if seen == "accepted" and compiles:
+            if name.startswith("example."):
+                key = "example_goal" if name == "example.compile" else "example_projection"
+            else:
+                key = "pinned_projection" if name == "baseline.project" else "pinned_goal"
+            if output != digests.get(key):
+                out.append(f"{name}: output differs from the attempt's {key}")
+    by_id = {c.get("id"): c for c in cases}
+    pin = by_id.get("network.fetch-public-tendcf-pin", {})
+    verified = by_id.get("network.public-pin-verified", {})
+    if verified.get("observed") == "true" and pin.get("cache_changed") is not False:
+        out.append("network.public-pin-verified is true but the fetch changed the cache")
+    return out
+
+
 def failure_kind(case: dict) -> str:
     """What the record shows went wrong. It does not name a cause."""
     if case.get("command") == "check":
@@ -733,7 +829,8 @@ def failure_kind(case: dict) -> str:
 
 
 def compare(records: list[dict], expect: tuple[str, ...] = (),
-            unreadable: tuple[str, ...] = ()) -> dict:
+            unreadable: tuple[str, ...] = (), attempts: int = 2,
+            network_study: bool = True) -> dict:
     """Agreement across builder records. One record alone is never agreement.
 
     Failures are recomputed from each case's recorded facts; a record whose own
@@ -772,12 +869,18 @@ def compare(records: list[dict], expect: tuple[str, ...] = (),
         same("runner_sha256", rec.get("runner_sha256"), label)
         if not rec.get("attempts"):
             structural.append(f"{label}: no attempts")
+        numbers = [a.get("attempt") for a in rec.get("attempts", [])]
+        if numbers and (len(numbers) < attempts or numbers != list(range(1, len(numbers) + 1))):
+            structural.append(f"{label}: attempts {numbers}, need 1 to at least {attempts}")
+        if rec.get("network_probes") is not network_study:
+            structural.append(f"{label}: network_probes is not {network_study}")
         for a in rec.get("attempts", []):
             where = f"{label}#{a.get('attempt')}"
             cases = a.get("cases", [])
             bad = [c for c in cases if case_failed(c)]
             passed = bool(cases) and not bad and "error" not in a
             outcome = "pass" if passed else "fail"
+            structural.extend(f"{where}: {d}" for d in attempt_defects(a, network_study))
             claimed = (a.get("outcome"), sorted(a.get("failed_cases", [])))
             if claimed != (outcome, sorted(c["id"] for c in bad)):
                 structural.append(f"{where}: summary disagrees with its case facts "
@@ -865,7 +968,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
             unreadable.append(Path(name).name)
             continue
         records.append(record)
-    result = compare(records, tuple(args.expect), tuple(unreadable))
+    result = compare(records, tuple(args.expect), tuple(unreadable), args.attempts,
+                     not args.no_network)
     print(json.dumps(result, indent=1, sort_keys=True))
     return 0 if result["agreement"] else 1
 
@@ -886,6 +990,9 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("records", nargs="*")
     c.add_argument("--expect", action="append", default=[], metavar="LABEL",
                    help="a builder label that must have a record (repeatable)")
+    c.add_argument("--attempts", type=int, default=2, help="attempts each record must hold")
+    c.add_argument("--no-network", action="store_true",
+                   help="the study ran without the HTTPS probes")
     c.set_defaults(func=cmd_compare)
     args = ap.parse_args(argv)
     if args.cmd == "run" and args.attempts < 1:

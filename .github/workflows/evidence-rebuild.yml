@@ -24,11 +24,11 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: false
 
@@ -47,7 +47,7 @@ jobs:
         if: always()
         run: sha256sum record-*.json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: rebuild-record-${{ matrix.runner }}
@@ -61,11 +61,11 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: rebuild-record-*
           path: records
@@ -77,5 +77,5 @@ jobs:
         run: |
           shopt -s nullglob  # no records is reported by name, not as a missing file
           python3 -I compiler/scripts/rebuild_evidence.py compare \
-            --expect github-ubuntu-24.04 --expect github-ubuntu-24.04-arm \
+            --attempts 2 --expect github-ubuntu-24.04 --expect github-ubuntu-24.04-arm \
             records/record-*.json

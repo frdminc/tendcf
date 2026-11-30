@@ -281,7 +281,7 @@ def test_a_reason_naming_another_path_does_not_match(tmp_path: Path) -> None:
     assert row["reason_matched"] is False and att.failures() == ["other-path"]
 
 
-@pytest.mark.parametrize("pin_error", [None, "wrong-report",
+@pytest.mark.parametrize("pin_error", [None, "wrong-report", "wrote-cache",
                                        "ERROR: [Errno 39] Directory not empty: 'objects'",
                                        "ERROR: git fetch failed (exit 128): offline"])
 def test_missing_origin_probe_needs_the_public_pin_in_the_same_attempt(
@@ -297,10 +297,12 @@ def test_missing_origin_probe_needs_the_public_pin_in_the_same_attempt(
         if "--namespace" in argv:
             return 2, (f"fetch pinned input '{ev.NAMESPACE}' ({ev.MISSING_ORIGIN} ref 'main'): "
                        "git fetch failed (exit 128)")
-        if pin_error and pin_error != "wrong-report":
+        if pin_error == "wrote-cache":
+            (Path(argv[argv.index("--input-cache") + 1]) / "stray").mkdir(parents=True)
+        elif pin_error and pin_error != "wrong-report":
             return 2, pin_error
         row = {"input_name": "tendcf", "rev": head, "tree": head_tree, "cached_dir": None}
-        if pin_error:
+        if pin_error == "wrong-report":
             row["rev"] = "0" * 40
         return 0, "", json.dumps({"ok": True, "fetched": [row]})
 
@@ -311,6 +313,7 @@ def test_missing_origin_probe_needs_the_public_pin_in_the_same_attempt(
     expected = {
         None: [],
         "wrong-report": ["network.public-pin-verified"],
+        "wrote-cache": ["network.public-pin-verified"],
     }.get(pin_error, ["network.fetch-public-tendcf-pin", "network.public-pin-verified",
                       "network.missing-origin-interpretable"])
     assert att.failures() == expected
@@ -325,6 +328,69 @@ def test_workflow_checkouts_persist_no_credentials() -> None:
     assert all("persist-credentials: false" in step for step in checkouts)
 
 
+def test_workflow_actions_are_pinned_to_commits() -> None:
+    """R1 M1."""
+    text = (COMPILER.parent / ".github/workflows/evidence-rebuild.yml").read_text()
+    uses = re.findall(r"uses: (\S+)", text)
+    assert len(uses) == 5 and all(re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", u) for u in uses)
+
+
+ARCHIVE = COMPILER / "tests" / "evidence" / "rebuild-v2"
+
+
+def _archived() -> list:
+    names = ("record-local-macos.json", "hosted/record-ubuntu-24.04.json",
+             "hosted/record-ubuntu-24.04-arm.json")
+    return [json.loads((ARCHIVE / n).read_text()) for n in names]
+
+
+def test_archived_records_pass_the_stricter_comparison() -> None:
+    result = ev.compare(_archived())
+    assert result["agreement"] is True, result["problems"]
+
+
+def _drop_network(attempt: dict) -> None:
+    attempt["cases"] = [c for c in attempt["cases"] if not c["id"].startswith("network.")]
+
+
+def _set(case_id: str, **fields):
+    return lambda attempt: next(c for c in attempt["cases"] if c["id"] == case_id).update(fields)
+
+
+@pytest.mark.parametrize("damage", [
+    _drop_network,
+    lambda a: a["cases"].append(a["cases"][0]),
+    lambda a: a["digests"].pop("site_lock"),
+    _set("baseline.compile", exit=1),
+    _set("baseline.compile", output_sha256="0" * 64),
+    _set("baseline.verify", cache_changed=True),
+    _set("cold.compile", exit=0),
+    _set("network.fetch-public-tendcf-pin", cache_changed=True),
+    _set("cold.verify", expected="accepted", observed="accepted", exit=0),
+], ids=["no-network-rows", "repeated-case", "no-digest", "exit", "output", "read-only-write",
+        "refused-exit-0", "pin-wrote", "expectation"])
+def test_compare_rejects_incomplete_or_contradictory_records(damage) -> None:
+    """R1 M2, M3, M4: every attempt damaged alike, so only the record checks can object."""
+    records = _archived()
+    for record in records:
+        for attempt in record["attempts"]:
+            damage(attempt)
+    assert ev.compare(records)["agreement"] is False
+
+
+@pytest.mark.parametrize("damage", [
+    lambda r: r["attempts"].pop(),
+    lambda r: r["attempts"][1].update(attempt=1),
+    lambda r: r.update(network_probes=False),
+], ids=["one-attempt", "repeated-attempt", "profile"])
+def test_compare_rejects_incomplete_or_contradictory_studies(damage) -> None:
+    """R1 M2."""
+    records = _archived()
+    for record in records:
+        damage(record)
+    assert ev.compare(records)["agreement"] is False
+
+
 def test_workflow_expects_a_record_from_every_matrix_builder() -> None:
     """D1."""
     text = (COMPILER.parent / ".github/workflows/evidence-rebuild.yml").read_text()
@@ -336,19 +402,38 @@ def test_workflow_expects_a_record_from_every_matrix_builder() -> None:
     assert "shopt -s nullglob" in text
 
 
+def _row(case_id: str, expected: str) -> dict:
+    if expected == "true":
+        return {"id": case_id, "command": "check", "expected": "true", "observed": "true"}
+    compiles = case_id.endswith((".compile", ".project", ".compile-after"))
+    output = None
+    if compiles and expected == "accepted":
+        output = {"example.compile": "eg", "example.project": "ep",
+                  "baseline.project": "pp"}.get(case_id, "g")
+    row = {"id": case_id, "command": "compile" if compiles else "lock", "expected": expected,
+           "observed": expected, "exit": 2 if expected == "refused" else 0,
+           "cache_changed": expected == "repaired", "output_sha256": output}
+    if expected == "refused":
+        row["reason_matched"] = True
+    return row
+
+
 def _record(label: str, machine: str) -> dict:
+    digests = {"example_goal": "eg", "example_projection": "ep", "foreign_rev": "r",
+               "foreign_tree": "t", "pinned_goal": "g", "pinned_projection": "pp",
+               "site_lock": "l"}
+    cases = [_row(i, e) for i, e in ev.case_inventory(True).items()]
     return {
         "schema": ev.RECORD_SCHEMA,
         "runner_sha256": "r",
         "pinned_rev": ev.PINNED_REV,
+        "network_probes": True,
         "builder": {"label": label, "provider": "local", "system": "Linux", "machine": machine},
-        "attempts": [{
-            "attempt": 1, "outcome": "pass", "inputs": {"tree": "t"},
-            "digests": {"pinned_goal": "g"},
-            "failed_cases": [],
-            "cases": [{"id": "baseline.compile", "command": "compile",
-                       "expected": "accepted", "observed": "accepted"}],
-        }],
+        "attempts": [
+            {"attempt": n, "outcome": "pass", "inputs": {"tree": "t"}, "digests": dict(digests),
+             "failed_cases": [], "cases": copy.deepcopy(cases)}
+            for n in (1, 2)
+        ],
     }
 
 
@@ -394,11 +479,9 @@ def _fail(record: dict, case_id: str, message: str, observed: str = "refused",
     att = changed["attempts"][0]
     att.update(outcome="fail", failed_cases=[case_id])
     row = {"id": case_id, "command": "lock fetch", "expected": expected,
-           "observed": observed, "message": message}
-    if case_id.startswith("network."):
-        att["cases"].append(row)
-    else:
-        att["cases"][0].update(row)
+           "observed": observed, "message": message, "cache_changed": False,
+           "exit": 0 if observed == "accepted" else 2, "output_sha256": None}
+    next(c for c in att["cases"] if c["id"] == case_id).update(row)
     return changed
 
 
@@ -436,7 +519,7 @@ def test_matching_outputs_do_not_hide_a_wrongly_accepted_fetch() -> None:
     assert result["outputs_agree"] is True
     assert result["agreement"] is False and result["commands_as_expected"] is False
     assert (result["network_failures"], result["other_failures"]) == (1, 0)
-    assert result["network_outcomes"]["b#1"] == {probe: "accepted"}
+    assert result["network_outcomes"]["b#1"][probe] == "accepted"
     assert "not a pass" in result["note"]
     good = ev.compare([a, b])
     assert good["commands_as_expected"] is True and good["failures"] == []

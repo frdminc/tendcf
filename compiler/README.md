@@ -235,7 +235,12 @@ python3 -I compiler/scripts/rebuild_evidence.py compare \
 ```
 
 `compare` recomputes failures from each case's recorded facts and names every
-expected builder that has no record. `agreement` is the pass or fail result.
+expected builder that has no record. Each record must hold at least `--attempts`
+attempts (default 2) and, in each, every case and digest of the study, with raw
+exit, cache and output fields that fit the recorded outcome; `--no-network`
+declares a study run without `--network`. This checks that records are complete
+and consistent with themselves, not that they are truthful. `agreement` is the
+pass or fail result.
 `outputs_agree` compares inputs, digests and offline outcomes only: it ignores
 network cases, so it says nothing about fetch or refusal behaviour and is never
 a pass. `commands_as_expected`, `failures` and `network_outcomes` report those.

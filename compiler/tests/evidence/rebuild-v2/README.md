@@ -54,7 +54,7 @@ the runner.
 |---|---|---|
 | **cold**: cache directory does not exist, origin path absent | refused; directory still absent | refused |
 | **empty**: cache directory exists with no entry, origin path absent | refused; still no entry | refused |
-| warm cache, origin then removed | accepted, same goal digest | re-import refused, cache unchanged |
+| warm cache, origin then removed | `compile` accepted, same goal digest (`lock verify` not run here) | re-import refused, cache unchanged |
 | flipped byte, substituted tree, extra file, deleted file, mode change | refused, no output | absent or wrong origin: refused, cache unchanged. Good origin: **repaired**, old entry kept identical (names, permission bits, bytes) as `.corrupt-*`, then same goal digest |
 | entry replaced by a symlink to correct content | refused; link and its target unchanged | refused with the good origin too: **not repaired** |
 | lock names a wrong tree | compile refused | refused |
