@@ -1,0 +1,64 @@
+name: Evidence rebuild
+
+# Issue #137: compile the pinned public inputs on two hosted runners, each in
+# fresh work directories with its own caches, then compare their records.
+# Two runners of one provider are separate machines, not independent operators.
+on:
+  push:
+    branches: ['research/evidence-rebuild']
+  pull_request:
+    paths:
+      - compiler/scripts/rebuild_evidence.py
+      - compiler/tests/test_evidence_rebuild.py
+      - .github/workflows/evidence-rebuild.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rebuild:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+
+      - name: Rebuild in two clean directories
+        run: |
+          python3 -I compiler/scripts/rebuild_evidence.py run \
+            --work-root "$RUNNER_TEMP/rebuild" --attempts 2 --network \
+            --builder-label "github-${{ matrix.runner }}" \
+            --out "record-${{ matrix.runner }}.json"
+
+      - name: Record digest
+        if: always()
+        run: sha256sum record-*.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rebuild-record-${{ matrix.runner }}
+          path: record-${{ matrix.runner }}.json
+          if-no-files-found: error
+
+  compare:
+    needs: rebuild
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rebuild-record-*
+          path: records
+          merge-multiple: true
+
+      - name: Compare builder records
+        run: python3 -I compiler/scripts/rebuild_evidence.py compare records/record-*.json

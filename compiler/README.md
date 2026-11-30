@@ -215,4 +215,25 @@ Goldens under `tests/golden/` are the compiler's own regression test; update
 them deliberately with `TENDCF_UPDATE_GOLDEN=1` and read the diff first.
 CI runs the same command from the `compiler` job of the root `.github/workflows/check.yml`.
 
+## Rebuild evidence
+
+`scripts/rebuild_evidence.py` (issue #137) compiles a pinned revision's public
+inputs in new work directories, each with its own HOME, caches, uv environment
+and source checkout, and writes a JSON record: revision, toolchain, input and
+output digests, and what happened when the offline input cache was cold, had no
+origin, or held content that did not match the locked digest.
+
+```sh
+# From the repository root. --network adds two HTTPS `lock fetch` probes.
+python3 -I compiler/scripts/rebuild_evidence.py run \
+    --work-root /path/to/new/dir --attempts 2 --network \
+    --builder-label my-machine --out record.json
+python3 -I compiler/scripts/rebuild_evidence.py compare record-a.json record-b.json
+```
+
+Attempts on one machine show isolation between directories only. `compare`
+refuses to report agreement for fewer than two distinct machines, and the
+record's builder fields are self-reported. The `Evidence rebuild` workflow runs
+two hosted Linux runners; recorded runs are under `tests/evidence/`.
+
 License: [GPL-3.0-or-later](../LICENSE) (the repository's license).
