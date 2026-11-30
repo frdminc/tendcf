@@ -2215,19 +2215,41 @@ def _cleanup_stale_tmp_generations(gen_root: Path) -> None:
                 pass
 
 
-def _cleanup_abandoned_staging(staging_root: Path, *, exclude_name: str | None = None) -> None:
-    """Reclaim abandoned `tendcf-apply-*` bundle staging dirs while preserving live concurrent unpackers (Astra M3 / Fable L4)."""
-    if not staging_root.exists():
-        return
+@contextlib.contextmanager
+def _acquire_staging_coord_lock(staging_root: Path) -> Iterator[None]:
+    """Short coordination lock serializing staging dir registration and reclamation without holding state lock (Astra M1/M2)."""
+    pfd = _open_owned_dir_fd(staging_root, label="staging", require_private=True)
+    lflags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        sfd = _open_owned_dir_fd(staging_root, label="staging", require_private=True)
-    except DeviceValidateError:
-        return
+        cfd = os.open(".coord.lock", lflags, 0o600, dir_fd=pfd)
+    except OSError as exc:
+        os.close(pfd)
+        raise DeviceValidateError(f"REFUSED: cannot open staging coordination lock: {exc}", code="io_error") from exc
+    os.close(pfd)
+    try:
+        st = os.fstat(cfd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            raise DeviceValidateError("REFUSED: invalid staging coordination lock file", code="integrity_error")
+        os.fchmod(cfd, 0o600)
+        fcntl.flock(cfd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(cfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(cfd)
+
+
+def _reclaim_abandoned_staging_locked(staging_root: Path, *, exclude_name: str | None = None) -> None:
+    """Reclaim abandoned `tendcf-apply-*` dirs while holding `_acquire_staging_coord_lock` (zero registration race)."""
+    sfd = _open_owned_dir_fd(staging_root, label="staging", require_private=True)
     try:
         names = list(os.listdir(sfd))
     finally:
         os.close(sfd)
-    now_ts = time.time()
     lflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     for name in names:
         if not name.startswith("tendcf-apply-") or name == exclude_name:
@@ -2251,42 +2273,60 @@ def _cleanup_abandoned_staging(staging_root: Path, *, exclude_name: str | None =
                     except OSError:
                         pass
                     os.close(lfd)
-            shutil.rmtree(os.fspath(entry), ignore_errors=True)
-        else:
-            # No `.active.lock` yet: avoid racing a freshly created TemporaryDirectory (< 5s old).
-            try:
-                st = os.lstat(os.fspath(entry))
-            except OSError:
-                continue
-            if now_ts - st.st_mtime >= 5.0:
-                shutil.rmtree(os.fspath(entry), ignore_errors=True)
+        # Under .coord.lock, no producer can be mid-registration: either unlocked or crashed before locking!
+        shutil.rmtree(os.fspath(entry), ignore_errors=True)
+
+
+def _cleanup_abandoned_staging(staging_root: Path, *, exclude_name: str | None = None) -> None:
+    """Safely reclaim abandoned `tendcf-apply-*` staging dirs serialized by `.coord.lock` (Astra M1/M2, Fable L4)."""
+    if not staging_root.exists():
+        return
+    try:
+        with _acquire_staging_coord_lock(staging_root):
+            _reclaim_abandoned_staging_locked(staging_root, exclude_name=exclude_name)
+    except DeviceValidateError:
+        return
 
 
 @contextlib.contextmanager
 def _locked_staging_dir(staging_parent: str | None) -> Iterator[Path]:
-    """Create a private `0o700` staging directory, holding an exclusive `.active.lock` flock when inside `<state_dir>/staging/`."""
-    with tempfile.TemporaryDirectory(prefix="tendcf-apply-", dir=staging_parent) as tmp_root:
-        tmp_dir = Path(tmp_root)
-        os.chmod(os.fspath(tmp_dir), 0o700)
-        lock_fd: int | None = None
-        if staging_parent is not None:
-            lflags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-            try:
-                lock_fd = os.open(os.fspath(tmp_dir / ".active.lock"), lflags, 0o600)
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                if lock_fd is not None:
-                    os.close(lock_fd)
-                raise DeviceValidateError(f"REFUSED: cannot lock staging dir {tmp_dir}: {exc}", code="io_error") from exc
-        try:
+    """Reclaim abandoned staging dirs FIRST, then register a locked private `0o700` staging dir (Astra M1/M2)."""
+    if staging_parent is None:
+        with tempfile.TemporaryDirectory(prefix="tendcf-apply-") as tmp_root:
+            tmp_dir = Path(tmp_root)
+            os.chmod(os.fspath(tmp_dir), 0o700)
             yield tmp_dir
-        finally:
+        return
+
+    staging_root = Path(staging_parent)
+    lock_fd: int | None = None
+    tmp_dir: Path | None = None
+    with _acquire_staging_coord_lock(staging_root):
+        # Astra M2: reclaim abandoned bundles BEFORE allocating or writing the incoming bundle!
+        _reclaim_abandoned_staging_locked(staging_root)
+        try:
+            tmp_dir = Path(tempfile.mkdtemp(prefix="tendcf-apply-", dir=staging_parent))
+            os.chmod(os.fspath(tmp_dir), 0o700)
+            lflags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            lock_fd = os.open(os.fspath(tmp_dir / ".active.lock"), lflags, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
             if lock_fd is not None:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
                 os.close(lock_fd)
+            if tmp_dir is not None:
+                shutil.rmtree(os.fspath(tmp_dir), ignore_errors=True)
+            raise DeviceValidateError(f"REFUSED: cannot create/lock staging dir: {exc}", code="io_error") from exc
+    try:
+        yield tmp_dir
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
+        if tmp_dir is not None:
+            shutil.rmtree(os.fspath(tmp_dir), ignore_errors=True)
 
 
 def _prune_old_generations(gen_root: Path, *, keep_active: str, max_retained: int = MAX_RETAINED_GENERATIONS) -> None:
@@ -2824,10 +2864,52 @@ def verify_and_apply_release(
                 raise err from exc
 
 
+@contextlib.contextmanager
+def _acquire_state_lock_readonly(state_dir: Path) -> Iterator[bool]:
+    """Non-mutating shared read lock for `status` (Astra L1): never creates or chmods `<state_dir>/lock`."""
+    pfd = _open_owned_dir_fd(state_dir, label="state_dir", require_private=True)
+    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        try:
+            fd = os.open("lock", rflags, dir_fd=pfd)
+        except FileNotFoundError:
+            # No lock file exists yet (e.g. read-only mount or untouched init); do not create it!
+            yield True
+            return
+        except OSError as exc:
+            raise DeviceValidateError(f"REFUSED: cannot inspect state lock in {state_dir}: {exc}", code="integrity_error") from exc
+    finally:
+        os.close(pfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise DeviceValidateError(f"REFUSED: {state_dir}/lock is not a regular file", code="integrity_error")
+        euid = os.geteuid()
+        if st.st_uid != euid:
+            raise DeviceValidateError(
+                f"REFUSED: {state_dir}/lock owned by uid {st.st_uid} != expected uid {euid}",
+                code="integrity_error",
+            )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
 def get_device_status(state_dir: Path) -> dict[str, Any]:
     """Read-only status report including full cryptographic integrity check of the active `current` generation."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
-    with _acquire_state_lock(abs_state, nonblocking=True) as locked:
+    with _acquire_state_lock_readonly(abs_state) as locked:
         if not locked:
             return {
                 "status": "busy",

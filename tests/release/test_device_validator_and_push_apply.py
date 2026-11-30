@@ -1790,7 +1790,8 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
             self.assertTrue((d / "real" / "host_specific.json").is_file())
             self.assertFalse((d / "host_specific.json").exists())
 
-            # 4. Astra M3 + Fable L4: abandoned staging reclaimed while live flocked staging dir is preserved!
+            # 4. Astra M1/M2/M3 + Fable L4: bundle apply reclaims abandoned staging BEFORE mkdtemp/unpack while preserving
+            #    live flocked staging dirs AND serializing registration with `.coord.lock`!
             st_stg = d / "state-stg"
             _DV.init_device_state(
                 st_stg, bootstrap_root_bytes=kr["root_v1"], host_id="host-a", host_key=HOST_A_KEY, now=NOW
@@ -1802,14 +1803,62 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
             live = st_stg / "staging" / "tendcf-apply-live"
             live.mkdir(mode=0o700)
             live_lock_fd = os.open(os.fspath(live / ".active.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            bundle1 = _DV.bundle_host_release(rel1, host_id="host-a")
+            saw_reclaimed_before_mkdtemp = []
+            orig_mkdtemp = tempfile.mkdtemp
+
+            def _spy_mkdtemp(*args, **kwargs):
+                # Astra M2: abandoned dir MUST already be freed BEFORE allocating the new staging dir!
+                saw_reclaimed_before_mkdtemp.append(not abandoned.exists())
+                return orig_mkdtemp(*args, **kwargs)
+
             try:
                 fcntl.flock(live_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                _DV.verify_and_apply_release(st_stg, release_source=rel1, now=NOW)
+                with unittest.mock.patch("tempfile.mkdtemp", side_effect=_spy_mkdtemp):
+                    _DV.verify_and_apply_release(st_stg, release_source=bundle1, is_bundle=True, now=NOW)
+                self.assertEqual(saw_reclaimed_before_mkdtemp, [True], "abandoned staging must be reclaimed before mkdtemp")
                 self.assertFalse(abandoned.exists(), "abandoned staging dir must be reclaimed")
                 self.assertTrue(live.exists(), "actively locked staging dir must be preserved")
             finally:
                 fcntl.flock(live_lock_fd, fcntl.LOCK_UN)
                 os.close(live_lock_fd)
+
+            # Astra M1: verify `.coord.lock` serializes concurrent reclamation during registration (never deletes mid-register!)
+            import threading
+
+            coord_started = threading.Event()
+            release_coord = threading.Event()
+            cleaner_finished = threading.Event()
+            unregistered = st_stg / "staging" / "tendcf-apply-mid-register"
+
+            def _run_cleaner():
+                coord_started.wait(timeout=5.0)
+                _DV._cleanup_abandoned_staging(st_stg / "staging")
+                cleaner_finished.set()
+
+            t_clean = threading.Thread(target=_run_cleaner, daemon=True)
+            t_clean.start()
+            mid_lock_fd = None
+            try:
+                with _DV._acquire_staging_coord_lock(st_stg / "staging"):
+                    unregistered.mkdir(mode=0o700)
+                    coord_started.set()
+                    time.sleep(0.15)
+                    # Cleaner MUST still be blocked waiting on `.coord.lock` while producer finishes locking!
+                    self.assertFalse(cleaner_finished.is_set(), "cleaner bypassed .coord.lock during registration")
+                    mid_lock_fd = os.open(os.fspath(unregistered / ".active.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+                    fcntl.flock(mid_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                t_clean.join(timeout=5.0)
+                self.assertTrue(cleaner_finished.is_set())
+                self.assertTrue(unregistered.exists(), "newly registered locked staging dir must survive cleaner")
+            finally:
+                if mid_lock_fd is not None:
+                    fcntl.flock(mid_lock_fd, fcntl.LOCK_UN)
+                    os.close(mid_lock_fd)
+                if unregistered.exists():
+                    import shutil
+
+                    shutil.rmtree(unregistered, ignore_errors=True)
 
             # 5. Fable L1: hostile unsigned JSON payloads in timestamp.json return structured tuf_error (no RecursionError/ValueError!)
             hostile_payloads = (
@@ -1852,7 +1901,8 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
                 enforce_push_only_consent=False,
             )
 
-            # 7. Fable L5: get_device_status returns status='busy' cleanly when state lock is held
+            # 7. Fable L5 + Astra L1: get_device_status uses non-mutating shared read lock (returns busy when locked;
+            #    does NOT create `<state_dir>/lock` when absent!)
             st_lfd = os.open(os.fspath(st_stg / "lock"), os.O_RDWR)
             try:
                 fcntl.flock(st_lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1862,6 +1912,11 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
             finally:
                 fcntl.flock(st_lfd, fcntl.LOCK_UN)
                 os.close(st_lfd)
+            (st_stg / "lock").unlink()
+            ro_rep = _DV.get_device_status(st_stg)
+            self.assertEqual(ro_rep["status"], "ok")
+            self.assertTrue(ro_rep["integrity_verified"])
+            self.assertFalse((st_stg / "lock").exists(), "read-only status must not create missing lock file")
 
     def test_tuf_hwm_four_rollback_guards_and_no_hwm_control(self) -> None:
         """Independently verify all 4 TUF HWM rollback guards (root, timestamp, snapshot, targets < hwm) + no-HWM control."""
@@ -1946,11 +2001,12 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
             trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_222, snapshot_bytes=snap_222, targets_bytes=tgt_222,
             high_water_mark=None, now=NOW,
         )  # No-HWM control MUST pass!
-        with self.assertRaises(_TUF.TufReleaseError):
+        with self.assertRaises(_TUF.TufReleaseError) as cm_r:
             _TUF.verify_tuf_release(
                 trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_222, snapshot_bytes=snap_222, targets_bytes=tgt_222,
                 high_water_mark=hwm_v2, now=NOW,
             )
+        self.assertIn("root rollback detected", str(cm_r.exception))
 
         # 2. Timestamp rollback guard: ts v1 < hwm.timestamp_version=2 (root=1, snap=2, targets=2)
         ts_1, snap_2, tgt_2 = _make_signed_meta(kr["root_v1"], tgt_v=2, snap_v=2, ts_v=1)
@@ -1958,35 +2014,40 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
             trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_1, snapshot_bytes=snap_2, targets_bytes=tgt_2,
             high_water_mark=None, now=NOW,
         )  # No-HWM control MUST pass!
-        with self.assertRaises(_TUF.TufReleaseError):
+        with self.assertRaises(_TUF.TufReleaseError) as cm_ts:
             _TUF.verify_tuf_release(
                 trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_1, snapshot_bytes=snap_2, targets_bytes=tgt_2,
                 high_water_mark=hwm_root1_v2, now=NOW,
             )
+        self.assertIn("timestamp rollback detected", str(cm_ts.exception))
 
-        # 3. Snapshot rollback guard: snap v1 < hwm.snapshot_version=2 (root=1, ts=2, targets=2)
-        ts_2s1, snap_1, tgt_2s1 = _make_signed_meta(kr["root_v1"], tgt_v=2, snap_v=1, ts_v=2)
+        # 3. Snapshot rollback guard (Astra M3): advance enclosing timestamp to v3 (> hwm.ts=2) so
+        #    verification passes timestamp checks and hits the exact snapshot rollback guard (snap v1 < hwm.snap=2)!
+        ts_3s1, snap_1, tgt_2s1 = _make_signed_meta(kr["root_v1"], tgt_v=2, snap_v=1, ts_v=3)
         _TUF.verify_tuf_release(
-            trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_2s1, snapshot_bytes=snap_1, targets_bytes=tgt_2s1,
+            trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_3s1, snapshot_bytes=snap_1, targets_bytes=tgt_2s1,
             high_water_mark=None, now=NOW,
         )  # No-HWM control MUST pass!
-        with self.assertRaises(_TUF.TufReleaseError):
+        with self.assertRaises(_TUF.TufReleaseError) as cm_sn:
             _TUF.verify_tuf_release(
-                trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_2s1, snapshot_bytes=snap_1, targets_bytes=tgt_2s1,
+                trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_3s1, snapshot_bytes=snap_1, targets_bytes=tgt_2s1,
                 high_water_mark=hwm_root1_v2, now=NOW,
             )
+        self.assertIn("snapshot rollback detected", str(cm_sn.exception))
 
-        # 4. Targets rollback guard: targets v1 < hwm.targets_version=2 (root=1, ts=2, snap=2)
-        ts_2t1, snap_2t1, tgt_1 = _make_signed_meta(kr["root_v1"], tgt_v=1, snap_v=2, ts_v=2)
+        # 4. Targets rollback guard (Astra M3): advance BOTH enclosing timestamp (v3) and snapshot (v3)
+        #    above hwm=2 so verification hits the exact targets rollback guard (targets v1 < hwm.targets=2)!
+        ts_3t1, snap_3t1, tgt_1 = _make_signed_meta(kr["root_v1"], tgt_v=1, snap_v=3, ts_v=3)
         _TUF.verify_tuf_release(
-            trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_2t1, snapshot_bytes=snap_2t1, targets_bytes=tgt_1,
+            trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_3t1, snapshot_bytes=snap_3t1, targets_bytes=tgt_1,
             high_water_mark=None, now=NOW,
         )  # No-HWM control MUST pass!
-        with self.assertRaises(_TUF.TufReleaseError):
+        with self.assertRaises(_TUF.TufReleaseError) as cm_tg:
             _TUF.verify_tuf_release(
-                trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_2t1, snapshot_bytes=snap_2t1, targets_bytes=tgt_1,
+                trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_3t1, snapshot_bytes=snap_3t1, targets_bytes=tgt_1,
                 high_water_mark=hwm_root1_v2, now=NOW,
             )
+        self.assertIn("release rollback detected", str(cm_tg.exception))
 
 
 if __name__ == "__main__":
