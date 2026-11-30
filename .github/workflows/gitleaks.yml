@@ -13,9 +13,10 @@ on:
 # and zero secrets or elevated scopes. Commit-range scanning (with
 # `--diff-merges=first-parent` so merge conflict resolutions are scanned too)
 # avoids false-positive breakage from synthetic test fixtures in existing
-# history, pins scanner config/ignore policy to a trusted ref outside the
-# candidate checkout, and fails closed if expected range endpoints cannot be
-# validated or resolved.
+# history, scans an isolated bare mirror from an isolated policy directory with
+# config/ignore pinned to a trusted ref (preventing candidate `.gitleaks.toml`
+# or `.gitleaksignore` files from weakening the scan), and fails closed if
+# expected range endpoints or trusted policy blobs cannot be validated/read.
 permissions:
   contents: read
 
@@ -68,25 +69,33 @@ jobs:
             fi
           }
 
-          extract_trusted_blob() {
+          # Called as a plain statement (never inside `if`/`||`/`&&`) so `git ls-tree`
+          # and `git show` I/O errors abort immediately under `set -euo pipefail`.
+          write_trusted_policy_file() {
             local ref="$1"
             local path="$2"
             local dest="$3"
-            if [ -n "$ref" ]; then
-              local entry mode
-              entry="$(git ls-tree "$ref" -- "$path" || true)"
-              if [ -n "$entry" ]; then
-                mode="${entry%% *}"
-                if [ "$mode" = "100644" ] || [ "$mode" = "100755" ]; then
-                  git show "${ref}:${path}" > "$dest"
-                  return 0
-                fi
-              fi
+            local fallback="$4"
+            if [ -z "$ref" ]; then
+              printf '%s' "$fallback" > "$dest"
+              return 0
             fi
-            return 1
+            local entry
+            entry="$(git ls-tree "$ref" -- "$path")"
+            if [ -z "$entry" ]; then
+              printf '%s' "$fallback" > "$dest"
+              return 0
+            fi
+            local mode="${entry%% *}"
+            if [ "$mode" != "100644" ] && [ "$mode" != "100755" ]; then
+              echo "::error::Refusing non-regular trusted policy entry '${path}' (mode=${mode}) at ${ref}; failing closed." >&2
+              exit 1
+            fi
+            git show "${ref}:${path}" > "$dest"
           }
 
           trusted_ref=""
+          required_shas=()
           case "$EVENT_NAME" in
             pull_request)
               if ! is_sha40 "$PR_BASE" || ! is_sha40 "$PR_HEAD" \
@@ -96,6 +105,7 @@ jobs:
                 exit 1
               fi
               trusted_ref="$PR_BASE"
+              required_shas=("$PR_BASE" "$PR_HEAD")
               log_opts="--diff-merges=first-parent ${PR_BASE}..${PR_HEAD}"
               ;;
             push)
@@ -107,12 +117,14 @@ jobs:
                 # Explicit GitHub ref-creation sentinel: scan full ancestry reachable from PUSH_AFTER
                 # with built-in scanner policy (never trust an unreviewed initial push's config/ignore).
                 trusted_ref=""
+                required_shas=("$PUSH_AFTER")
                 log_opts="--diff-merges=first-parent ${PUSH_AFTER}"
               elif ! is_sha40 "$PUSH_BEFORE" || ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
                 echo "::error::Cannot validate/resolve push before commit for Gitleaks scan (before=${PUSH_BEFORE:-empty}); failing closed." >&2
                 exit 1
               else
                 trusted_ref="$PUSH_BEFORE"
+                required_shas=("$PUSH_BEFORE" "$PUSH_AFTER")
                 log_opts="--diff-merges=first-parent ${PUSH_BEFORE}..${PUSH_AFTER}"
               fi
               ;;
@@ -124,6 +136,7 @@ jobs:
               if [ "$EVENT_REF" = "refs/heads/master" ]; then
                 trusted_ref="$PUSH_AFTER"
               fi
+              required_shas=("$PUSH_AFTER")
               log_opts="$(tip_log_opts "$PUSH_AFTER")"
               ;;
             *)
@@ -135,20 +148,47 @@ jobs:
           tmpdir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/gitleaks.XXXXXX")"
           trap 'rm -rf "$tmpdir"' EXIT
 
-          cfg_file="$tmpdir/gitleaks.toml"
-          ign_file="$tmpdir/.gitleaksignore"
-          if ! extract_trusted_blob "$trusted_ref" ".gitleaks.toml" "$cfg_file"; then
-            printf '[extend]\nuseDefault = true\n' > "$cfg_file"
-          fi
-          if ! extract_trusted_blob "$trusted_ref" ".gitleaksignore" "$ign_file"; then
-            : > "$ign_file"
-          fi
+          policy_dir="$tmpdir/policy"
+          mkdir -p "$policy_dir"
+          cfg_file="$policy_dir/gitleaks.toml"
+          ign_file="$policy_dir/.gitleaksignore"
+          write_trusted_policy_file "$trusted_ref" ".gitleaks.toml" "$cfg_file" $'[extend]\nuseDefault = true\n'
+          write_trusted_policy_file "$trusted_ref" ".gitleaksignore" "$ign_file" ""
+
+          # Reject invalid TOML or external `extend.path` references so a future config
+          # cannot resolve relative paths against arbitrary files.
+          python3 - "$cfg_file" <<'PY'
+          import sys, tomllib
+          with open(sys.argv[1], "rb") as fh:
+              cfg = tomllib.load(fh)
+          for k, v in cfg.items():
+              if k.lower() == "extend" and isinstance(v, dict):
+                  for ek, ev in v.items():
+                      if ek.lower() == "path" and ev:
+                          sys.exit("::error::Trusted .gitleaks.toml uses unsupported extend.path; failing closed.")
+          PY
+
+          # Clone an isolated bare mirror (zero working-tree files) so candidate
+          # `.gitleaksignore` or `.gitleaks.toml` files in the checkout can never be
+          # auto-loaded from the scan source directory.
+          scan_repo="$tmpdir/scan.git"
+          git clone --mirror -q . "$scan_repo"
+          git -C "$scan_repo" fetch --no-tags -q "$PWD" HEAD
+          for req_sha in "${required_shas[@]}"; do
+            if ! git -C "$scan_repo" cat-file -e "${req_sha}^{commit}" 2>/dev/null; then
+              echo "::error::Isolated bare repo is missing required commit ${req_sha}; failing closed." >&2
+              exit 1
+            fi
+          done
 
           url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tmpdir/gitleaks.tgz" "$url"
           printf '%s  %s\n' "$GITLEAKS_SHA256" "$tmpdir/gitleaks.tgz" | sha256sum -c -
           tar -xzf "$tmpdir/gitleaks.tgz" -C "$tmpdir" gitleaks
-          "$tmpdir/gitleaks" git --no-banner --redact \
-            --config "$cfg_file" \
-            --gitleaks-ignore-path "$ign_file" \
-            --log-opts="$log_opts" .
+          (
+            cd "$policy_dir"
+            "$tmpdir/gitleaks" git --no-banner --redact \
+              --config "$cfg_file" \
+              --gitleaks-ignore-path "$ign_file" \
+              --log-opts="$log_opts" "$scan_repo"
+          )
