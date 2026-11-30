@@ -349,12 +349,14 @@ class TestVmObs1ApplyDrift(unittest.TestCase):
             self.assertEqual(cm.exception.code, 2)
             self.assertIn("unexpected launchctl print", err_buf.getvalue())
 
-    def test_refuses_golden_in_check_namespace_or_missing_artifact_with_zero_mutations(self) -> None:
+    def test_refuses_golden_in_check_namespace_or_invalid_artifact_args_with_zero_mutations(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             state_dir = Path(td) / "state"
             state_dir.mkdir()
+            valid_image = json.loads((VMDIR / "image.json").read_text(encoding="utf-8"))
+            valid_image["golden_name"] = "state1-check-golden"
             bad_image = Path(td) / "image.json"
-            bad_image.write_text(json.dumps({"golden_name": "state1-check-golden"}), encoding="utf-8")
+            bad_image.write_text(json.dumps(valid_image), encoding="utf-8")
             ctx = drv.Ctx(state_dir=state_dir)
 
             with (
@@ -362,7 +364,7 @@ class TestVmObs1ApplyDrift(unittest.TestCase):
                 mock.patch.object(drv, "clone_vm") as m_clone,
                 mock.patch.object(drv, "remove_vm") as m_remove,
             ):
-                with self.assertRaises(drv.Refusal):
+                with self.assertRaises(drv.Refusal) as cm_ns:
                     obs1_vm.run_vm_observation(
                         ctx=ctx,
                         image_path=bad_image,
@@ -371,7 +373,9 @@ class TestVmObs1ApplyDrift(unittest.TestCase):
                         artifact_run="46329395667",
                         out_path=None,
                     )
-                with self.assertRaises(drv.Refusal):
+                self.assertIn("must not live under the disposable", str(cm_ns.exception))
+
+                with self.assertRaises(drv.Refusal) as cm_missing:
                     obs1_vm.run_vm_observation(
                         ctx=ctx,
                         image_path=VMDIR / "image.json",
@@ -380,6 +384,19 @@ class TestVmObs1ApplyDrift(unittest.TestCase):
                         artifact_run=None,
                         out_path=None,
                     )
+                self.assertIn("--artifact-run", str(cm_missing.exception))
+
+                with self.assertRaises(drv.Refusal) as cm_sha:
+                    obs1_vm.run_vm_observation(
+                        ctx=ctx,
+                        image_path=VMDIR / "image.json",
+                        tarball=None,
+                        sha256_path=Path(td) / "custom.sha256",
+                        artifact_run="46329395667",
+                        out_path=None,
+                    )
+                self.assertIn("--sha256 requires --tarball", str(cm_sha.exception))
+
                 m_sweep.assert_not_called()
                 m_clone.assert_not_called()
                 m_remove.assert_not_called()
@@ -533,6 +550,76 @@ class TestVmObs1ApplyDrift(unittest.TestCase):
             self.assertTrue(doc2["cf_agent_is_pinned_build"])
             self.assertEqual(doc2["artifact_provenance"], "local-tarball-sha256-only")
             self.assertFalse(any("macos-fork-build.yml" in s for s in doc2["real_components"]))
+
+    def test_interruption_before_cleanup_guard_runs_finally_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            state_dir = td / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            ctx = drv.Ctx(state_dir=state_dir)
+            golden_bytes = drv.CANARY_GOLDEN.read_bytes()
+            good_inv = (drv.DARWIN_CANARY_DIR / "host_specific.json").read_bytes()
+            guest = FakeGuest(golden_bytes, good_inv)
+
+            def fake_rssh(c: object, t: object, argv: list[str], *, input_bytes: bytes | None = None, **kw: object) -> drv.Result:
+                cmd = argv[2:] if argv[:2] == ["sudo", "-n"] else argv
+                if len(cmd) >= 2 and cmd[0].endswith("tendcf-install.sh") and cmd[1] == "install":
+                    return drv.Result(0, "installed\n", "")
+                if len(cmd) >= 2 and cmd[0].endswith("tendcf-install.sh") and cmd[1] == "workdir":
+                    return drv.Result(0, "/opt/tendcf/var/libntech\n", "")
+                if cmd == [f"{drv.TENDCF_PREFIX}/bin/cf-agent", "--version"]:
+                    return drv.Result(0, "CFEngine Core 3.30.0a.b1d8b3652\n", "")
+                if cmd == ["/usr/bin/sw_vers"]:
+                    return drv.Result(0, "ProductName:\tmacOS\nProductVersion:\t27.2\nBuildVersion:\t26B123\n", "")
+                return guest.handle_rssh(c, t, argv, input_bytes=input_bytes, **kw)
+
+            fake_vm = mock.MagicMock()
+            fake_vm.proc = None
+            fake_vm.ip.return_value = "192.0.2.20"
+            fake_tarball = td / "fake.tar.gz"
+            fake_sha = td / "fake.tar.gz.sha256"
+            fake_tarball.write_bytes(b"tarball")
+            fake_sha.write_text("0" * 64 + "  fake.tar.gz\n", encoding="utf-8")
+
+            calls = {"sig_ign": 0}
+
+            @contextlib.contextmanager
+            def interrupt_first_guard():
+                calls["sig_ign"] += 1
+                if calls["sig_ign"] == 1:
+                    raise drv.Interrupted("simulated SIGTERM before entering first signals_ignored guard")
+                yield
+
+            with (
+                mock.patch.object(drv, "driver_lock", return_value=contextlib.nullcontext()),
+                mock.patch.object(drv, "signals_to_exception", return_value=contextlib.nullcontext()),
+                mock.patch.object(drv, "signals_ignored", side_effect=interrupt_first_guard),
+                mock.patch.object(drv, "tart_version", return_value="2.42.0"),
+                mock.patch.object(drv, "local_vms", return_value={"state1-golden": {"Running": False}}),
+                mock.patch.object(drv, "check_owner_refusal", return_value=(None, "ours")),
+                mock.patch.object(drv, "golden_usable", return_value="/dev/null"),
+                mock.patch.object(drv, "sweep"),
+                mock.patch.object(drv, "assert_vm_cap"),
+                mock.patch.object(drv, "download_artifact_run", return_value=(fake_tarball, fake_sha, "a" * 64)),
+                mock.patch.object(drv, "clone_vm", return_value=drv.Result(0, "", "")),
+                mock.patch.object(drv, "Vm", return_value=fake_vm),
+                mock.patch.object(drv, "wait_for_ssh"),
+                mock.patch.object(drv, "stage_renderer_bundle", return_value="/var/tmp/tendcf-stage.unit"),
+                mock.patch.object(drv, "rssh", side_effect=fake_rssh),
+                mock.patch.object(drv, "check_execd_running", return_value=(True, "org.tendcf.execd running")),
+                mock.patch.object(drv, "remove_vm") as m_remove,
+            ):
+                with self.assertRaises(drv.Interrupted):
+                    obs1_vm.run_vm_observation(
+                        ctx=ctx,
+                        image_path=VMDIR / "image.json",
+                        tarball=None,
+                        sha256_path=None,
+                        artifact_run="46329395667",
+                        out_path=td / "obs1.json",
+                        ifelapsed_wait_s=0.0,
+                    )
+            m_remove.assert_called_once()
 
 
 if __name__ == "__main__":

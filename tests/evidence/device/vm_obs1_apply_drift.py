@@ -298,7 +298,8 @@ class VmHost:
         started_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         t0 = time.monotonic()
         r = drv.rssh(self.ctx, self.t, argv, timeout=timeout)
-        elapsed_s = round(time.monotonic() - t0, 3)
+        finished_mono = time.monotonic()
+        elapsed_s = round(finished_mono - t0, 3)
         finished_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         output = (r.stdout + r.stderr).splitlines()
         report = {
@@ -339,7 +340,7 @@ class VmHost:
             "failures_reported": any(SERVICE_PROBLEM.search(line) for line in output),
             "output": output,
             "rc": r.rc,
-            "finished_mono": time.monotonic(),
+            "finished_mono": finished_mono,
         }
 
     def apply(self, label: str, *, wait_running_s: float = 5.0) -> dict[str, Any]:
@@ -673,7 +674,8 @@ def scenarios(rec: lib.Recorder, host: VmHost) -> None:
             seconds_since_first_execd=gap_before_ex2,
             note=(
                 "observed behavior consistent with CFEngine 1-minute ifelapsed lock suppression "
-                "(cf-execd --once emitted no lock diagnostic line; waited past 1m to confirm subsequent repair)"
+                f"(cf-execd --once emitted no lock diagnostic line; waited {host.ifelapsed_wait_s:.0f}s "
+                "before re-running to confirm subsequent repair)"
             ),
         )
         rec.check("second cf-execd --once left drifted plist untouched inside ifelapsed window", ex2_bad_sha, ex2_imm["plist"].get("sha256"))
@@ -735,6 +737,8 @@ def run_vm_observation(
         raise drv.Refusal("pass only one of --artifact-run or --tarball")
     if artifact_run is None and tarball is None:
         raise drv.Refusal("pass either --artifact-run RUN_ID or --tarball FILE")
+    if sha256_path is not None and tarball is None:
+        raise drv.Refusal("--sha256 requires --tarball")
     if artifact_run is not None and not drv.RUN_ID_RE.fullmatch(artifact_run):
         raise drv.Refusal(f"--artifact-run must be numeric, got {artifact_run!r}")
 
@@ -907,10 +911,10 @@ def run_vm_observation(
 
                 # Stop, delete, and verify removal of the disposable VM clone BEFORE finalizing the
                 # evidence record so cleanup failures cannot exit 0 or write a green record.
-                teardown_attempted = True
                 vm_removed = False
                 vm_cleanup_error: str | None = None
                 with drv.signals_ignored():
+                    teardown_attempted = True
                     try:
                         drv.remove_vm(ctx, clone, vm.proc)
                         remaining = drv.local_vms(ctx)

@@ -162,11 +162,13 @@ Observation 1 (disposable macOS 27.2 state-1 VM, `vm_obs1_apply_drift.py`,
 - **Scheduled `cf-execd --once` and `ifelapsed` (issue 127):**
   - First `cf-execd --once` (after `-K` `run-once`, which writes no locks)
     repaired a drifted plist and reloaded `launchd`.
-  - Second `cf-execd --once` ran 0.26 s after the first following a fresh drift
-    and exited `0` while leaving the drifted plist and `launchd` PID untouched
-    (`reloaded: false`). Because `cf-execd --once` itself emits no lock
-    diagnostic lines, this is recorded as **observed behavior consistent with
-    CFEngine's default 1-minute `ifelapsed` lock suppression**.
+  - Second `cf-execd --once` ran 0.26 s after the post-first-run observation
+    (`19:36:44Z` -> `19:36:45Z`, ~1 s after the first command finished)
+    following a fresh drift and exited `0` while leaving the drifted plist and
+    `launchd` PID untouched (`reloaded: false`). Because `cf-execd --once`
+    itself emits no lock diagnostic lines, this is recorded as **observed
+    behavior consistent with CFEngine's default 1-minute `ifelapsed` lock
+    suppression**.
   - Third `cf-execd --once` after a 65-second wait repaired the drifted plist
     and reloaded `launchd`.
   - `tendcf-install.sh enable` booted `org.tendcf.execd` running as `root`
