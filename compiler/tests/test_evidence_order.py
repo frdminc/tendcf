@@ -589,10 +589,11 @@ def _foreign_recipe(directory: Path, services: list[Block]) -> tuple[Path, dict[
         "    description: a foreign opt-out that must not win\n"
         "    comprehensive: false\n"
         "    opt_out_reason: deliberately-unmanaged\n"
-        "bundles:\n"
-        "  core:\n"
-        "    description: foreign core\n"
-        "    domain: supervision\n"
+        "bundles:\n",
+        Block(
+            "foreign-core-bundle",
+            "  core:\n    description: foreign core\n    domain: supervision\n",
+        ),
         "services:\n",
         *services,
     )
@@ -837,28 +838,32 @@ def test_contract_three_way_writer_overlap_names_every_writer(schemas: Schemas) 
         assert named == {HUB, *SPOKES}, order
 
 
-def _bundle_collision(tmp_path: Path, schemas: Schemas) -> tuple[str, Fixture, str]:
+def _bundle_collision(
+    tmp_path: Path, schemas: Schemas
+) -> tuple[str, Fixture, tuple[Path, int]]:
+    """The refusal, the private fixture, and the foreign `core` bundle (file, key line)."""
     lock = _two_input_lock(tmp_path, schemas)
     private = Block(
         "private-bundle",
         "  alice--core:\n    description: private\n    domain: supervision\n",
     )
     fx = _fixture(extra_bundle=private)
-    overrides = {}
+    overrides, foreign = {}, {}
     for ns in ("alice", "bob"):
         overrides[ns] = tmp_path / ns
-        _foreign_recipe(overrides[ns], _foreign_services(ns))
+        path, lines = _foreign_recipe(overrides[ns], _foreign_services(ns))
+        foreign[ns] = (path, lines["foreign-core-bundle"])
     assert validate_site_model(fx.model, schemas) == []
     findings = _refusal(fx.model, schemas, overrides=overrides, site_lock=lock)
     matching = [f for f in findings if "'alice--core' collides with an existing bundle" in f]
     assert len(matching) == 1, findings
-    return matching[0], fx, str((overrides["alice"] / "services.yml").resolve())
+    return matching[0], fx, foreign["alice"]
 
 
 def test_observed_private_foreign_bundle_collision_names_only_the_foreign_file(
     tmp_path: Path, schemas: Schemas
 ) -> None:
-    finding, _, foreign_file = _bundle_collision(tmp_path, schemas)
+    finding, _, (foreign_file, _) = _bundle_collision(tmp_path, schemas)
     # the whole message: no private file, no line on either side, no resolution
     assert finding == (
         f"override 'alice' ({foreign_file}): namespaced bundle "
@@ -874,12 +879,39 @@ def test_observed_private_foreign_bundle_collision_names_only_the_foreign_file(
 def test_contract_private_foreign_bundle_collision_names_both_origins(
     tmp_path: Path, schemas: Schemas
 ) -> None:
-    finding, fx, foreign_file = _bundle_collision(tmp_path, schemas)
-    # either the bundle's key line or the first line of its mapping (what
-    # `Document.where` records) counts as its location
-    key_line = fx.lines["private-bundle"]
-    assert any(_names(finding, f"{SERVICES_PATH}:{n}") for n in (key_line, key_line + 1)), finding
-    assert re.search(re.escape(foreign_file) + r":\d+", finding), finding
+    finding, fx, foreign = _bundle_collision(tmp_path, schemas)
+    _assert_names_both_bundles(finding, (SERVICES_PATH, fx.lines["private-bundle"]), foreign)
+
+
+def _assert_names_both_bundles(finding: str, *bundles: tuple[Path, int]) -> None:
+    """Each bundle is located by its key line or the first line of its mapping
+    (what `Document.where` records); no other line of that file counts."""
+    for path, key_line in bundles:
+        assert any(_names(finding, f"{path}:{n}") for n in (key_line, key_line + 1)), finding
+
+
+def test_control_bundle_location_check_accepts_only_the_bundle_lines(
+    tmp_path: Path, schemas: Schemas
+) -> None:
+    observed, fx, (foreign_path, foreign_line) = _bundle_collision(tmp_path, schemas)
+    private = (SERVICES_PATH, fx.lines["private-bundle"])
+    foreign = (foreign_path, foreign_line)
+    # counted by hand from the recipe text in `_foreign_recipe`
+    assert foreign_path.read_text(encoding="utf-8").splitlines()[foreign_line - 1] == "  core:"
+    assert foreign_line == 8
+
+    def message(private_line: int, other_line: int) -> str:
+        return f"{SERVICES_PATH}:{private_line}: {observed} (and {foreign_path}:{other_line})"
+
+    for p in (private[1], private[1] + 1):
+        for f in (foreign_line, foreign_line + 1):
+            _assert_names_both_bundles(message(p, f), private, foreign)
+    wrong = [
+        message(private[1], line) for line in (1, foreign_line - 1, foreign_line + 2, 80, 999)
+    ] + [message(line, foreign_line) for line in (1, private[1] - 1, private[1] + 2, 999)]
+    for finding in [observed, *wrong]:
+        with pytest.raises(AssertionError):
+            _assert_names_both_bundles(finding, private, foreign)
 
 
 def _class_collision(schemas: Schemas) -> tuple[str, Fixture]:
@@ -904,4 +936,65 @@ def test_observed_interlock_class_collision_offers_no_resolution(schemas: Schema
     reason="GAP: guide §4 requires what a resolution would look like",
 )
 def test_contract_interlock_class_collision_offers_a_resolution(schemas: Schemas) -> None:
-    assert "Resolution:" in _class_collision(schemas)[0]  # the compiler's own label
+    finding = _class_collision(schemas)[0]
+    assert _offers_class_remedy(finding), finding
+
+
+# An instruction at the start of a clause that would end a class collision. A
+# listed set of wordings, not a reading of English: extend it if the compiler
+# words its remedy another way (the observed test above fails on any rewording).
+_CLASS = r"\b(?:defines_class|class(?:es)?)\b"
+_CLASS_REMEDY = re.compile(
+    r"(?:[.;:,]\s+|\bor\s+)(?:please\s+)?(?:"
+    # change the class itself (renaming an interlock would not end the collision)
+    rf"(?:rename|change)\b[^.;]*?{_CLASS}"
+    # or drop one of the two declarations
+    r"|(?:remove|delete|keep)\b[^.;]*?\b(?:one|interlocks?|declarations?)\b"
+    # or ask for another value, naming the class in the same clause
+    r"|(?:give|choose|pick|use|assign|set|make)\b"
+    r"(?=[^.;]*?\b(?:another|different|distinct|unique|new)\b)"
+    rf"(?=[^.;]*?{_CLASS})"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _offers_class_remedy(finding: str) -> bool:
+    return _CLASS_REMEDY.search(finding) is not None
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        ". Resolution: rename one defines_class",
+        ". Rename one `defines_class`",
+        "; give each interlock a distinct class",
+        ". To fix, choose a different defines_class",
+        ". Resolution: keep one declaration per class",
+        ". Remove one of the two interlocks, or make their classes unique",
+    ],
+)
+def test_control_class_remedy_check_accepts_equivalent_wording(
+    suffix: str, schemas: Schemas
+) -> None:
+    assert _offers_class_remedy(_class_collision(schemas)[0] + suffix)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "",
+        ". Resolution:",
+        ". Resolution: ",
+        ". Resolution: see the guide",
+        ". Rename",
+        "; the class is already in use by interlock 'net-ready'",
+        ". Both interlocks set the same class",
+        ". Rename one of the interlocks",
+        ". Give the interlock a new id",
+    ],
+)
+def test_control_class_remedy_check_rejects_labels_and_restatements(
+    suffix: str, schemas: Schemas
+) -> None:
+    assert not _offers_class_remedy(_class_collision(schemas)[0] + suffix)
