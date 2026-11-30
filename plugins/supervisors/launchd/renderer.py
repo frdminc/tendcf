@@ -169,8 +169,8 @@ def render_unit_writers(
     """Validate and render `launchd-writers.yml` into goal-file `unit-writer` entries."""
     errors: list[str] = []
     writer_entries: dict[str, Any] = {}
-    seen_writers: list[tuple[str, str]] = []  # (key, source location)
     valid_writers: list[dict[str, Any]] = []
+    by_key: dict[str, list[tuple[str, dict[str, Any]]]] = {}
 
     for w in writers:
         where = where_fn(w)
@@ -216,26 +216,46 @@ def render_unit_writers(
                 )
                 continue
         valid_writers.append(w)
-        conflict = False
-        for prior_key, prior_where in seen_writers:
-            if key == prior_key:
+        by_key.setdefault(key, []).append((where, w))
+
+    conflicting_keys: set[str] = set()
+    sorted_keys = sorted(by_key)
+    for key in sorted_keys:
+        items = by_key[key]
+        if len(items) > 1:
+            conflicting_keys.add(key)
+            locs = sorted(w for w, _ in items)
+            if len(locs) == 2:
                 errors.append(
-                    f"launchd unit-writer {key!r} is declared twice: {prior_where} and "
-                    f"{where}. Resolution: keep one declaration per unit-writer key"
+                    f"launchd unit-writer {key!r} is declared twice: {locs[0]} and "
+                    f"{locs[1]}. Resolution: keep one declaration per unit-writer key"
                 )
-                conflict = True
-                break
-            if keys_overlap(key, prior_key):
+            else:
                 errors.append(
-                    f"launchd unit-writer {key!r} ({where}) overlaps {prior_key!r} "
-                    f"({prior_where}). Resolution: make prefixes and exact labels disjoint"
+                    f"launchd unit-writer {key!r} is declared {len(locs)} times: "
+                    f"{', '.join(locs)}. Resolution: keep one declaration per unit-writer key"
                 )
-                conflict = True
-                break
-        if conflict:
-            continue
-        seen_writers.append((key, where))
-        writer_entries[key] = {"state": "present", "writer": w["writer"]}
+
+    for i, key_a in enumerate(sorted_keys):
+        for key_b in sorted_keys[i + 1 :]:
+            if keys_overlap(key_a, key_b):
+                # Canonical order: narrower key first when one covers the other (order-independent).
+                if unit_key_covers(key_a, key_b) and not unit_key_covers(key_b, key_a):
+                    first_key, second_key = key_b, key_a
+                else:
+                    first_key, second_key = key_a, key_b
+                loc_first = ", ".join(sorted(w for w, _ in by_key[first_key]))
+                loc_second = ", ".join(sorted(w for w, _ in by_key[second_key]))
+                errors.append(
+                    f"launchd unit-writer {first_key!r} ({loc_first}) overlaps {second_key!r} "
+                    f"({loc_second}). Resolution: make prefixes and exact labels disjoint"
+                )
+                conflicting_keys.add(key_a)
+                conflicting_keys.add(key_b)
+
+    for key in sorted_keys:
+        if key not in conflicting_keys:
+            writer_entries[key] = {"state": "present", "writer": by_key[key][0][1]["writer"]}
 
     for entry_id in service_entries:
         owners = [w for w in valid_writers if writer_matches(w, entry_id)]

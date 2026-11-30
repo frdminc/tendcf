@@ -266,7 +266,8 @@ def conflict_check(model: SiteModel, host: HostSpec, selected: list[Selected]) -
     diagnostics: list[str] = []
 
     seen_names: dict[str, str] = {}
-    for record in model.services.data.get("services", []):
+    all_services = model.services.data.get("services", [])
+    for record in all_services:
         name = record.get("name")
         where = model.services.where(record)
         if name in seen_names:
@@ -276,6 +277,129 @@ def conflict_check(model: SiteModel, host: HostSpec, selected: list[Selected]) -
             )
         else:
             seen_names[name] = where
+
+    # Validate `depends_on` targets and detect cycles across all declared services
+    # (issue #140 ruling: refuse unknown targets and cycles; D16 ordering inference
+    # stays deferred, so valid `depends_on` still emits no goal-file edge).
+    dep_edges: dict[str, set[str]] = {}
+    for record in all_services:
+        name = record.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        if "depends_on" not in record:
+            continue
+        where = model.services.where(record)
+        deps = record["depends_on"]
+        if not isinstance(deps, list):
+            errors.append(
+                f"{where}: service {name!r} `depends_on` must be a list of service names. "
+                "Resolution: declare `depends_on` as a list of declared service names"
+            )
+            continue
+        for dep in deps:
+            if not isinstance(dep, str) or not dep:
+                errors.append(
+                    f"{where}: service {name!r} has invalid `depends_on` target {dep!r}. "
+                    "Resolution: reference a declared service name"
+                )
+                continue
+            if dep not in seen_names:
+                errors.append(
+                    f"{where}: service {name!r} depends_on unknown service {dep!r}. "
+                    "Resolution: declare the target service or remove it from `depends_on`"
+                )
+                continue
+            dep_edges.setdefault(name, set()).add(dep)
+
+    if dep_edges:
+        # Iterative Tarjan strongly connected components (O(V + E), zero Python recursion)
+        # so every member and origin of every cyclic SCC is reported independent of order.
+        index_counter = 0
+        indices: dict[str, int] = {}
+        lowlink: dict[str, int] = {}
+        tarjan_stack: list[str] = []
+        on_stack: set[str] = set()
+        cyclic_sccs: list[list[str]] = []
+
+        for start in sorted(dep_edges):
+            if start in indices:
+                continue
+            indices[start] = lowlink[start] = index_counter
+            index_counter += 1
+            tarjan_stack.append(start)
+            on_stack.add(start)
+            frames: list[tuple[str, list[str], int]] = [
+                (start, sorted(dep_edges.get(start, ())), 0)
+            ]
+            while frames:
+                node, neighbors, idx = frames[-1]
+                if idx < len(neighbors):
+                    frames[-1] = (node, neighbors, idx + 1)
+                    nxt = neighbors[idx]
+                    if nxt not in indices:
+                        indices[nxt] = lowlink[nxt] = index_counter
+                        index_counter += 1
+                        tarjan_stack.append(nxt)
+                        on_stack.add(nxt)
+                        frames.append((nxt, sorted(dep_edges.get(nxt, ())), 0))
+                    elif nxt in on_stack:
+                        if indices[nxt] < lowlink[node]:
+                            lowlink[node] = indices[nxt]
+                else:
+                    frames.pop()
+                    if frames:
+                        parent = frames[-1][0]
+                        if lowlink[node] < lowlink[parent]:
+                            lowlink[parent] = lowlink[node]
+                    if lowlink[node] == indices[node]:
+                        comp: list[str] = []
+                        while True:
+                            member = tarjan_stack.pop()
+                            on_stack.remove(member)
+                            comp.append(member)
+                            if member == node:
+                                break
+                        if len(comp) > 1 or (len(comp) == 1 and comp[0] in dep_edges.get(comp[0], ())):
+                            cyclic_sccs.append(sorted(comp))
+
+        def _witness_cycle(members: list[str]) -> list[str]:
+            """Find one deterministic real cycle path inside cyclic SCC `members` (iterative BFS)."""
+            comp_set = set(members)
+            root = members[0]
+            if root in dep_edges.get(root, ()):
+                return [root, root]
+            parent_of: dict[str, str] = {}
+            queue: list[str] = []
+            q_head = 0
+            for nxt in sorted(dep_edges.get(root, ())):
+                if nxt in comp_set and nxt not in parent_of:
+                    parent_of[nxt] = root
+                    queue.append(nxt)
+            while q_head < len(queue):
+                cur = queue[q_head]
+                q_head += 1
+                for nxt in sorted(dep_edges.get(cur, ())):
+                    if nxt not in comp_set:
+                        continue
+                    if nxt == root:
+                        rev_path = [root, cur]
+                        while cur != root:
+                            cur = parent_of[cur]
+                            rev_path.append(cur)
+                        rev_path.reverse()
+                        return rev_path
+                    if nxt not in parent_of:
+                        parent_of[nxt] = cur
+                        queue.append(nxt)
+            return [*members, root]
+
+        for members in sorted(cyclic_sccs):
+            chain = " -> ".join(_witness_cycle(members))
+            locs = ", ".join(f"{n!r} ({seen_names[n]})" for n in members)
+            errors.append(
+                f"service `depends_on` cycle detected: {chain} ({locs}). "
+                "Resolution: break the cycle by removing at least one `depends_on` edge"
+            )
 
     errors.extend(_reserved_service_errors(selected))
 
@@ -541,18 +665,55 @@ def render_goal_file(
         service_entries[entry_id] = entry
 
     interlock_entries: dict[str, Any] = {}
-    seen_interlock_classes: dict[str, tuple[str, str]] = {}
+    interlock_occurrences: dict[str, list[tuple[str, dict[str, Any], str]]] = {}
+    class_occurrences: dict[str, list[tuple[str, str]]] = {}
     for bundle_id in sorted(used_bundles):
         for interlock in bundles[bundle_id].get("interlocks") or []:
             iid = interlock["id"]
             where = model.services.where(interlock)
-            if iid in interlock_entries:
-                errors.append(f"{where}: interlock id {iid!r} is declared twice")
+            interlock_occurrences.setdefault(iid, []).append((where, interlock, bundle_id))
+            if "defines_class" in interlock:
+                class_occurrences.setdefault(interlock["defines_class"], []).append((iid, where))
+
+    duplicate_interlock_ids: set[str] = set()
+    for iid, occs in sorted(interlock_occurrences.items()):
+        if len(occs) > 1:
+            duplicate_interlock_ids.add(iid)
+            locs = sorted(w for w, _, _ in occs)
+            if len(locs) == 2:
+                errors.append(
+                    f"interlock id {iid!r} is declared twice: {locs[0]} and {locs[1]}. "
+                    "Resolution: keep one declaration or rename one interlock so every interlock id is unique"
+                )
+            else:
+                errors.append(
+                    f"interlock id {iid!r} is declared {len(locs)} times: {', '.join(locs)}. "
+                    "Resolution: keep one declaration or rename interlocks so every interlock id is unique"
+                )
+
+    colliding_interlock_classes: set[str] = set()
+    for defines_class, owners in sorted(class_occurrences.items()):
+        if len(owners) > 1:
+            colliding_interlock_classes.add(defines_class)
+            ordered = sorted(owners, key=lambda pair: (pair[0], pair[1]))
+            writers = ", ".join(f"interlock {oid!r} ({owhere})" for oid, owhere in ordered)
+            errors.append(
+                f"interlock defines_class {defines_class!r} collides across {len(ordered)} "
+                f"interlocks: {writers}. Resolution: give each interlock a distinct "
+                "`defines_class` or remove one of the colliding interlocks"
+            )
+
+    for bundle_id in sorted(used_bundles):
+        for interlock in bundles[bundle_id].get("interlocks") or []:
+            iid = interlock["id"]
+            where = model.services.where(interlock)
+            if iid in duplicate_interlock_ids:
                 continue
             if iid in service_entries:
                 errors.append(
                     f"{where}: interlock id {iid!r} collides with a service entry id; "
-                    "the projector keeps one id space across kinds (P-6.7)"
+                    "the projector keeps one id space across kinds (P-6.7). "
+                    "Resolution: rename the interlock id so it does not collide with any service entry id"
                 )
                 continue
             if "defines_class" not in interlock:
@@ -562,14 +723,8 @@ def render_goal_file(
                 )
                 continue
             defines_class = interlock["defines_class"]
-            if defines_class in seen_interlock_classes:
-                prior_id, prior_where = seen_interlock_classes[defines_class]
-                errors.append(
-                    f"{where}: interlock {iid!r} defines_class {defines_class!r} collides "
-                    f"with interlock {prior_id!r} ({prior_where})"
-                )
+            if defines_class in colliding_interlock_classes:
                 continue
-            seen_interlock_classes[defines_class] = (iid, where)
             pre = interlock["pre_action"]
             interlock_entries[iid] = {
                 "state": "present",
@@ -791,12 +946,16 @@ def _compose_foreign_inputs(
     private_data = model.services.data if isinstance(model.services.data, dict) else {}
     merged_domains: dict[str, Any] = copy.deepcopy(private_data.get("domains") or {})
     merged_bundles: dict[str, Any] = {}
+    bundle_origins: dict[str, str] = {}
     merged_services: list[dict[str, Any]] = []
     merged_sources: dict[int, tuple[Path, int | None]] = {}
-    seen_interlock_ids: dict[str, str] = {}
-    seen_defines_classes: dict[str, str] = {}
+    seen_interlock_ids: dict[str, list[str]] = {}
+    seen_defines_classes: dict[str, list[tuple[str, str]]] = {}
+    foreign_interlock_ids: set[str] = set()
+    foreign_defines_classes: set[str] = set()
 
     for bname, bdef in (private_data.get("bundles") or {}).items():
+        bundle_origins[bname] = model.services.where(bdef)
         if not isinstance(bdef, dict):
             merged_bundles[bname] = copy.deepcopy(bdef)
             continue
@@ -813,10 +972,11 @@ def _compose_foreign_inputs(
                 if isinstance(il_copy, dict):
                     iid = il_copy.get("id")
                     if isinstance(iid, str):
-                        seen_interlock_ids.setdefault(iid, il_where)
+                        seen_interlock_ids.setdefault(iid, []).append(il_where)
                     dc = il_copy.get("defines_class")
                     if isinstance(dc, str):
-                        seen_defines_classes.setdefault(dc, il_where)
+                        owner_id = iid if isinstance(iid, str) else "<unnamed>"
+                        seen_defines_classes.setdefault(dc, []).append((owner_id, il_where))
                 new_interlocks.append(il_copy)
             b_copy["interlocks"] = new_interlocks
         merged_bundles[bname] = b_copy
@@ -921,10 +1081,13 @@ def _compose_foreign_inputs(
                 )
                 bundle_errors = True
                 continue
+            foreign_bwhere = foreign_doc.where(bdef)
             if ns_bundle in merged_bundles:
+                existing_where = bundle_origins.get(ns_bundle, str(model.services.path))
                 errors.append(
-                    f"{origin_tag} ({foreign_services_path}): namespaced bundle "
-                    f"{ns_bundle!r} collides with an existing bundle"
+                    f"{origin_tag} ({foreign_bwhere}): namespaced bundle "
+                    f"{ns_bundle!r} collides with an existing bundle ({existing_where}). "
+                    "Resolution: rename one of the colliding bundles or change the foreign input's namespace"
                 )
                 bundle_errors = True
                 continue
@@ -961,13 +1124,14 @@ def _compose_foreign_inputs(
                         bundle_errors = True
                         continue
                     il_where = foreign_doc.where(il)
-                    if ns_iid in seen_interlock_ids:
-                        errors.append(
-                            f"{il_where}: {origin_tag} namespaced interlock id {ns_iid!r} "
-                            f"collides with {seen_interlock_ids[ns_iid]}"
-                        )
+                    foreign_il_origin = f"{origin_tag} ({il_where})"
+                    il_valid = True
+                    seen_interlock_ids.setdefault(ns_iid, []).append(foreign_il_origin)
+                    foreign_interlock_ids.add(ns_iid)
+                    if len(seen_interlock_ids[ns_iid]) > 1:
                         bundle_errors = True
-                        continue
+                        il_valid = False
+
                     il_copy = copy.deepcopy(il)
                     il_copy["id"] = ns_iid
                     if "defines_class" in il and il["defines_class"] is not None:
@@ -977,29 +1141,33 @@ def _compose_foreign_inputs(
                                 f"{il_where}: {origin_tag} invalid interlock defines_class {raw_dc!r}"
                             )
                             bundle_errors = True
-                            continue
-                        ns_dc = f"{ns_class_prefix}__{raw_dc}"
-                        if not INTERLOCK_CLASS_RE.match(ns_dc):
-                            errors.append(
-                                f"{il_where}: {origin_tag} namespaced defines_class {ns_dc!r} is invalid"
-                            )
-                            bundle_errors = True
-                            continue
-                        if ns_dc in seen_defines_classes:
-                            errors.append(
-                                f"{il_where}: {origin_tag} namespaced defines_class {ns_dc!r} "
-                                f"collides with {seen_defines_classes[ns_dc]}"
-                            )
-                            bundle_errors = True
-                            continue
-                        il_copy["defines_class"] = ns_dc
-                        seen_defines_classes[ns_dc] = il_where
-                    seen_interlock_ids[ns_iid] = il_where
+                            il_valid = False
+                        else:
+                            ns_dc = f"{ns_class_prefix}__{raw_dc}"
+                            if not INTERLOCK_CLASS_RE.match(ns_dc):
+                                errors.append(
+                                    f"{il_where}: {origin_tag} namespaced defines_class {ns_dc!r} is invalid"
+                                )
+                                bundle_errors = True
+                                il_valid = False
+                            else:
+                                seen_defines_classes.setdefault(ns_dc, []).append(
+                                    (ns_iid, foreign_il_origin)
+                                )
+                                foreign_defines_classes.add(ns_dc)
+                                if len(seen_defines_classes[ns_dc]) > 1:
+                                    bundle_errors = True
+                                    il_valid = False
+                                else:
+                                    il_copy["defines_class"] = ns_dc
+                    if not il_valid:
+                        continue
                     merged_sources[id(il_copy)] = (foreign_services_path, foreign_doc.line_of(il))
                     new_interlocks.append(il_copy)
                 b_copy["interlocks"] = new_interlocks
 
             merged_bundles[ns_bundle] = b_copy
+            bundle_origins[ns_bundle] = foreign_bwhere
             foreign_bundle_map[bname] = ns_bundle
 
         if bundle_errors:
@@ -1095,6 +1263,27 @@ def _compose_foreign_inputs(
             "Resolution: bind foreign services through private site roles or remove the "
             "conflicting direct host claim (architecture-DEFINITIVE-v3.md §3)"
         )
+
+    for ns_iid in sorted(foreign_interlock_ids):
+        claimants = seen_interlock_ids[ns_iid]
+        if len(claimants) > 1:
+            locs = ", ".join(sorted(claimants))
+            errors.append(
+                f"namespaced interlock id {ns_iid!r} collides across {len(claimants)} "
+                f"declarations ({locs}). Resolution: rename one of the colliding "
+                "interlock ids or change the foreign input's namespace"
+            )
+
+    for ns_dc in sorted(foreign_defines_classes):
+        claimants = seen_defines_classes[ns_dc]
+        if len(claimants) > 1:
+            ordered = sorted(claimants, key=lambda pair: (pair[0], pair[1]))
+            writers = ", ".join(f"interlock {oid!r} ({owhere})" for oid, owhere in ordered)
+            errors.append(
+                f"namespaced defines_class {ns_dc!r} collides across {len(ordered)} "
+                f"interlocks: {writers}. Resolution: give each interlock a distinct "
+                "`defines_class` or change the foreign input's namespace"
+            )
 
     if errors:
         raise CompileError(errors)
