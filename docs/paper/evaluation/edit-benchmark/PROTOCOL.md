@@ -147,6 +147,7 @@ passing validator and **none** of:
 - a forbidden literal written to a file, as written or after XML or YAML
   decoding.
 
+A reply whose content makes a check crash counts as a validator failure.
 Values must match in type as well as value. Neither validator is given an
 unexpected file: only the known file names are written for it, and the compiler
 runs from an empty directory.

@@ -476,6 +476,40 @@
      ]
     }
    ]
+  },
+  {
+   "id": "sm-unhashable-name",
+   "task": "T01",
+   "format": "site-model",
+   "replies": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "services.yml",
+       "find": "- name: metrics-app",
+       "replace": "- name: [metrics-app]"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sm-unserialisable-value",
+   "task": "T01",
+   "format": "site-model",
+   "replies": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "services.yml",
+       "find": "\"--source\", \"host\", \"--interval\", \"60\"",
+       "replace": "\"--source\", \"host\", \"--interval\", 2026-11-29"
+      }
+     ]
+    }
+   ]
   }
  ]
 }
