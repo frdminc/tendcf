@@ -388,8 +388,10 @@ def _open_dir_walk_fd(
     euid = os.geteuid()
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-    abs_str = os.path.abspath(os.fspath(path))
-    parts = [p for p in abs_str.split("/") if p and p != "."]
+    # Astra M2: preserve exact POSIX path semantics (do NOT lexically collapse `symlink/..` via os.path.abspath!).
+    raw_str = os.fspath(path)
+    full_str = raw_str if raw_str.startswith("/") else os.getcwd() + "/" + raw_str
+    parts = [p for p in full_str.split("/") if p and p != "."]
     err_code = "integrity_error" if require_owned else "io_error"
 
     def _verify_trusted_dir(fd: int, desc: str) -> os.stat_result:
@@ -865,7 +867,9 @@ def _prescan_raw_ustar_headers(
             f"REFUSED: {label} size {n} is not a non-empty multiple of 512-byte tar blocks",
             code="tar_unsafe",
         )
-    allowed_types = (b"0", b"\x00", b"5") if allow_dirs else (b"0", b"\x00")
+    # Astra M1 + Fable L2: reject legacy NUL typeflag outright (canonical USTAR emits only '0' and '5') so
+    # raw header boundaries and CPython TarInfo.frombuf never disagree on slash-terminated names!
+    allowed_types = (b"0", b"5") if allow_dirs else (b"0",)
     zero_block = b"\x00" * 512
     off = 0
     headers = 0
@@ -1003,6 +1007,8 @@ def _parse_and_validate_policy_tar_bytes(tar_bytes: bytes) -> dict[str, tuple[bo
             raw_name = info.name
             if not raw_name or "\x00" in raw_name or raw_name.startswith("/") or "\\" in raw_name:
                 raise DeviceValidateError(f"REFUSED: unsafe tar member name {raw_name!r}", code="tar_unsafe")
+            if info.type == tarfile.DIRTYPE and info.size != 0:
+                raise DeviceValidateError(f"REFUSED: directory {raw_name!r} has non-zero size", code="tar_unsafe")
             cleaned = raw_name.rstrip("/") if info.type == tarfile.DIRTYPE else raw_name
             if cleaned == "policy" and info.type == tarfile.DIRTYPE:
                 continue
@@ -1686,6 +1692,19 @@ def validate_device_goal_file(
         or not isinstance(tp_entry["local_yes_required"], bool)
     ):
         raise DeviceValidateError("REFUSED: device-trust.trust-policy.consent invalid", code="schema_invalid")
+    # Fable L3: exact v9 schema parity ($defs/trust_domain/properties/entries if/then):
+    # local_yes_required=true requires advisor-key with at least one present owner key.
+    if tp_entry["local_yes_required"]:
+        ak_map_req = dt_entries.get("advisor-key")
+        has_present_owner = isinstance(ak_map_req, dict) and any(
+            isinstance(v, dict) and v.get("state") == "present" and v.get("role") == "owner"
+            for v in ak_map_req.values()
+        )
+        if not has_present_owner:
+            raise DeviceValidateError(
+                "REFUSED: local_yes_required=true requires at least one present owner entry in device-trust.advisor-key",
+                code="schema_invalid",
+            )
     if enforce_push_only_consent and (tp_entry["tier"] == "consented" or tp_entry["local_yes_required"]):
         raise DeviceValidateError(
             "REFUSED: Step 6 push-only validator only applies operator/managed goals with local_yes_required=false "
@@ -2196,6 +2215,80 @@ def _cleanup_stale_tmp_generations(gen_root: Path) -> None:
                 pass
 
 
+def _cleanup_abandoned_staging(staging_root: Path, *, exclude_name: str | None = None) -> None:
+    """Reclaim abandoned `tendcf-apply-*` bundle staging dirs while preserving live concurrent unpackers (Astra M3 / Fable L4)."""
+    if not staging_root.exists():
+        return
+    try:
+        sfd = _open_owned_dir_fd(staging_root, label="staging", require_private=True)
+    except DeviceValidateError:
+        return
+    try:
+        names = list(os.listdir(sfd))
+    finally:
+        os.close(sfd)
+    now_ts = time.time()
+    lflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    for name in names:
+        if not name.startswith("tendcf-apply-") or name == exclude_name:
+            continue
+        entry = staging_root / name
+        lock_file = entry / ".active.lock"
+        if os.path.lexists(os.fspath(lock_file)):
+            lfd: int | None = None
+            try:
+                lfd = os.open(os.fspath(lock_file), lflags)
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # Live concurrent pre-lock unpacker holds this staging dir; preserve it!
+                continue
+            except OSError:
+                continue
+            finally:
+                if lfd is not None:
+                    try:
+                        fcntl.flock(lfd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    os.close(lfd)
+            shutil.rmtree(os.fspath(entry), ignore_errors=True)
+        else:
+            # No `.active.lock` yet: avoid racing a freshly created TemporaryDirectory (< 5s old).
+            try:
+                st = os.lstat(os.fspath(entry))
+            except OSError:
+                continue
+            if now_ts - st.st_mtime >= 5.0:
+                shutil.rmtree(os.fspath(entry), ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _locked_staging_dir(staging_parent: str | None) -> Iterator[Path]:
+    """Create a private `0o700` staging directory, holding an exclusive `.active.lock` flock when inside `<state_dir>/staging/`."""
+    with tempfile.TemporaryDirectory(prefix="tendcf-apply-", dir=staging_parent) as tmp_root:
+        tmp_dir = Path(tmp_root)
+        os.chmod(os.fspath(tmp_dir), 0o700)
+        lock_fd: int | None = None
+        if staging_parent is not None:
+            lflags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            try:
+                lock_fd = os.open(os.fspath(tmp_dir / ".active.lock"), lflags, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if lock_fd is not None:
+                    os.close(lock_fd)
+                raise DeviceValidateError(f"REFUSED: cannot lock staging dir {tmp_dir}: {exc}", code="io_error") from exc
+        try:
+            yield tmp_dir
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(lock_fd)
+
+
 def _prune_old_generations(gen_root: Path, *, keep_active: str, max_retained: int = MAX_RETAINED_GENERATIONS) -> None:
     """Prune superseded committed generations under `<state_dir>/gen/`, keeping `keep_active` + newest predecessors (Fable L9)."""
     committed: list[tuple[int, str]] = []
@@ -2372,9 +2465,7 @@ def verify_and_apply_release(
         _ensure_owned_private_dir(staging_root, mode=0o700, label="staging")
         staging_parent = os.fspath(staging_root)
         bundle_check_ancestors = True
-    with tempfile.TemporaryDirectory(prefix="tendcf-apply-", dir=staging_parent) as tmp_root:
-        tmp_dir = Path(tmp_root)
-        os.chmod(os.fspath(tmp_dir), 0o700)
+    with _locked_staging_dir(staging_parent) as tmp_dir:
         unpacked_bundle_dir: Path | None = None
         if is_bundle:
             if isinstance(release_source, bytes):
@@ -2395,6 +2486,11 @@ def verify_and_apply_release(
             )
 
         with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+            if not dry_run:
+                _cleanup_abandoned_staging(
+                    abs_state / "staging",
+                    exclude_name=tmp_dir.name if staging_parent is not None else None,
+                )
             try:
                 cfg = _load_device_config(abs_state)
                 if cfg.host_id != cfg_pre.host_id:
@@ -2419,14 +2515,16 @@ def verify_and_apply_release(
                         code="integrity_error",
                     )
 
-                # Fable L5: inspect current generation without blocking a valid signed repair `apply` if
-                # on-disk `current/policy` was damaged (still fail closed on HWM loss above!).
+                # Astra H1 + Fable L5: require exact HWM match (`require_hwm_match=True`) when authenticating
+                # the existing baseline so a mismatched older generation can NEVER authorize advancing past
+                # an HWM-pinned consented release; any mismatch or damage marks `current_damaged=True`,
+                # restricting recovery to exact redelivery of the HWM-pinned release!
                 current_state = None
                 current_damaged = False
                 if prev_hwm is not None and _resolve_current_gen_name(abs_state) is not None:
                     try:
                         current_state = verify_current_generation(
-                            abs_state, config=cfg, hwm=prev_hwm, require_hwm_match=False
+                            abs_state, config=cfg, hwm=prev_hwm, require_hwm_match=True
                         )
                     except DeviceValidateError:
                         current_damaged = True
@@ -2705,6 +2803,7 @@ def verify_and_apply_release(
                     shutil.rmtree(os.fspath(old_aside_dir), ignore_errors=True)
 
                 _atomic_replace_symlink(abs_state / "current", f"gen/{gen_name}")
+                _prune_old_generations(gen_root, keep_active=gen_name)
                 if projection_out is not None:
                     _atomic_write_file_strict(projection_out, projection_bytes, mode=0o600, check_parent_owner=False)
                 if policy_symlink is not None:
@@ -2713,7 +2812,6 @@ def verify_and_apply_release(
                         str(abs_state / "current" / "policy"),
                         check_parent_owner=False,
                     )
-                _prune_old_generations(gen_root, keep_active=gen_name)
                 return {**result_base, "status": "repaired" if current_damaged else "applied"}
             except DeviceValidateError as err:
                 if record_rejects and not dry_run and err.code not in ("lock_timeout", "usage_error"):
@@ -2729,32 +2827,40 @@ def verify_and_apply_release(
 def get_device_status(state_dir: Path) -> dict[str, Any]:
     """Read-only status report including full cryptographic integrity check of the active `current` generation."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
-    cfg = _load_device_config(abs_state)
-    hwm_path = abs_state / "hwm.json"
-    if os.path.lexists(os.fspath(hwm_path)):
-        hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
-        try:
-            hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
-        except _TUF.TufReleaseError as exc:
-            raise DeviceValidateError(str(exc), code="integrity_error") from exc
-    else:
-        hwm = None
-    eff_root = _load_effective_root_for_hwm(abs_state, hwm)
-    current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
-    return {
-        "status": "ok",
-        "state_dir": str(abs_state),
-        "host_id": cfg.host_id,
-        "host_key": cfg.host_key,
-        "max_schema_version": cfg.max_schema_version,
-        "expected_supervisor": cfg.expected_supervisor,
-        "root_version": eff_root.version,
-        "root_sha256": eff_root.sha256,
-        "high_water_mark": hwm.to_dict() if hwm is not None else None,
-        "current_generation": current[0] if current is not None else None,
-        "current_meta": current[1].to_dict() if current is not None else None,
-        "integrity_verified": True,
-    }
+    with _acquire_state_lock(abs_state, nonblocking=True) as locked:
+        if not locked:
+            return {
+                "status": "busy",
+                "state_dir": str(abs_state),
+                "integrity_verified": False,
+                "reason": "state lock held by active apply or run",
+            }
+        cfg = _load_device_config(abs_state)
+        hwm_path = abs_state / "hwm.json"
+        if os.path.lexists(os.fspath(hwm_path)):
+            hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+            try:
+                hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+            except _TUF.TufReleaseError as exc:
+                raise DeviceValidateError(str(exc), code="integrity_error") from exc
+        else:
+            hwm = None
+        eff_root = _load_effective_root_for_hwm(abs_state, hwm)
+        current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
+        return {
+            "status": "ok",
+            "state_dir": str(abs_state),
+            "host_id": cfg.host_id,
+            "host_key": cfg.host_key,
+            "max_schema_version": cfg.max_schema_version,
+            "expected_supervisor": cfg.expected_supervisor,
+            "root_version": eff_root.version,
+            "root_sha256": eff_root.sha256,
+            "high_water_mark": hwm.to_dict() if hwm is not None else None,
+            "current_generation": current[0] if current is not None else None,
+            "current_meta": current[1].to_dict() if current is not None else None,
+            "integrity_verified": True,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -3174,6 +3280,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     except DeviceValidateError as exc:
         print(json.dumps({"status": "refused", "code": exc.code, "error": str(exc)}, sort_keys=True), file=sys.stderr)
         return exc.exit_code
+    except Exception as exc:
+        print(
+            json.dumps(
+                {"status": "refused", "code": "internal_error", "error": f"REFUSED: unexpected error: {exc}"},
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return EXIT_REFUSED
 
 
 if __name__ == "__main__":

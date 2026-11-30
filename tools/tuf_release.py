@@ -190,13 +190,16 @@ def parse_canonical_json_bytes(raw: bytes, *, label: str) -> dict[str, Any]:
         )
     except TufReleaseError:
         raise
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise TufReleaseError(f"REFUSED: {label} is not valid JSON: {exc}") from exc
 
     if not isinstance(doc, dict):
         raise TufReleaseError(f"REFUSED: {label} top-level value must be a JSON object")
 
-    canonical = jcs_bytes(doc)
+    try:
+        canonical = jcs_bytes(doc)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise TufReleaseError(f"REFUSED: {label} cannot be canonicalized as RFC 8785 JCS: {exc}") from exc
     if bytes(raw) != canonical:
         raise TufReleaseError(
             f"REFUSED: {label} is not canonical RFC 8785 JCS bytes"

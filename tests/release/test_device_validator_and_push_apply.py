@@ -513,6 +513,7 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
             self.assertEqual(cm.exception.code, "policy_digest_mismatch")
 
             # D. Consent gate: tier="consented" or local_yes_required=True refused on Step 6 push-only
+            owner_ak = {"ed25519:" + "9" * 64: {"role": "owner", "state": "present"}}
             for slug, tier, lyr in (("consented", "consented", False), ("local_yes", "operator", True)):
                 rel_c = d / f"rel-{slug}"
                 _cut_release(
@@ -527,6 +528,7 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
                             policy_tar_bytes=pol,
                             tier=tier,
                             local_yes_required=lyr,
+                            advisor_keys=owner_ak if lyr else None,
                         )
                     },
                     now=NOW,
@@ -1478,6 +1480,7 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
                 policy_tar_bytes=pol,
                 tier="consented",
                 local_yes_required=True,
+                advisor_keys={"ed25519:" + "9" * 64: {"role": "owner", "state": "present"}},
             )
             rel_c1 = d / "rel-c1"
             vc1 = _cut_release(
@@ -1703,6 +1706,287 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
                         allow_final_symlink=True,
                     )
                 self.assertEqual(cm_walk.exception.code, "integrity_error")
+
+    def test_r3_mismatched_predecessor_tar_nul_posix_dotdot_staging_and_fable_lows(self) -> None:
+        """Astra R3 (H1, M1, M2, M3) + Fable R3 (L1, L2, L3, L4, L5) regression suite."""
+        kr = _make_tuf_keyring()
+        pol = _build_policy_tar_bytes({"promises.cf": (0o644, b"# ok\n")})
+        owner_ak = {"ed25519:" + "9" * 64: {"role": "owner", "state": "present"}}
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # 1. Astra H1: intact operator v1 in `current` while HWM pins consented v2 -> advancing to operator v3 MUST fail closed!
+            st_h1 = d / "state-h1"
+            _DV.init_device_state(
+                st_h1, bootstrap_root_bytes=kr["root_v1"], host_id="host-a", host_key=HOST_A_KEY, now=NOW
+            )
+            op_v1 = _make_goal_bytes(host_key=HOST_A_KEY, policy_tar_bytes=pol, tier="operator", local_yes_required=False)
+            rel1 = d / "rel-h1-1"
+            v1 = _cut_release(
+                rel1, kr=kr, trusted_root_bytes=kr["root_v1"], release_version=1,
+                policy_tar_bytes=pol, host_goals={"host-a": op_v1}, now=NOW,
+            )
+            _DV.verify_and_apply_release(st_h1, release_source=rel1, now=NOW)
+            # Simulate HWM advancing to consented v2 while `current` still points to intact operator v1
+            con_v2 = _make_goal_bytes(
+                host_key=HOST_A_KEY, policy_tar_bytes=pol, tier="consented", local_yes_required=True, advisor_keys=owner_ak
+            )
+            rel2 = d / "rel-h1-2"
+            v2 = _cut_release(
+                rel2, kr=kr, trusted_root_bytes=kr["root_v1"], release_version=2,
+                policy_tar_bytes=pol, host_goals={"host-a": con_v2},
+                previous_hwm=v1.next_high_water_mark, now=NOW + datetime.timedelta(hours=1),
+            )
+            _TUF.save_high_water_mark(st_h1 / "hwm.json", v2.next_high_water_mark)
+            op_v3 = _make_goal_bytes(host_key=HOST_A_KEY, policy_tar_bytes=pol, tier="operator", local_yes_required=False)
+            rel3 = d / "rel-h1-3"
+            _cut_release(
+                rel3, kr=kr, trusted_root_bytes=kr["root_v1"], release_version=3,
+                policy_tar_bytes=pol, host_goals={"host-a": op_v3},
+                previous_hwm=v2.next_high_water_mark, now=NOW + datetime.timedelta(hours=2),
+            )
+            with self.assertRaises(_DV.DeviceValidateError) as cm_h1:
+                _DV.verify_and_apply_release(st_h1, release_source=rel3, now=NOW + datetime.timedelta(hours=2))
+            self.assertEqual(cm_h1.exception.code, "integrity_error")
+
+            # 2. Astra M1 + Fable L2: legacy NUL typeflag `policy/` smuggling GNU 'L' header rejected BEFORE tarfile.open!
+            gnu_inner = io.BytesIO()
+            with tarfile.open(fileobj=gnu_inner, mode="w", format=tarfile.GNU_FORMAT) as tf:
+                ti = tarfile.TarInfo(name="policy/" + ("x" * 150) + ".cf")
+                ti.type = tarfile.REGTYPE
+                ti.mode = 0o644
+                ti.size = 3
+                tf.addfile(ti, io.BytesIO(b"#z\n"))
+            smuggled_payload = gnu_inner.getvalue()
+            # Build a raw 512-byte POSIX header with name="policy/", typeflag=NUL (0x00), size=len(smuggled_payload)
+            hdr = bytearray(512)
+            hdr[0:7] = b"policy/"
+            hdr[100:108] = b"0000755\x00"
+            hdr[108:116] = b"0000000\x00"
+            hdr[116:124] = b"0000000\x00"
+            hdr[124:136] = f"{len(smuggled_payload):011o}\x00".encode("ascii")
+            hdr[136:148] = b"00000000000\x00"
+            hdr[148:156] = b"        "
+            hdr[156:157] = b"\x00"  # legacy AREGTYPE NUL!
+            chk = sum(hdr)
+            hdr[148:156] = f"{chk:06o}\x00 ".encode("ascii")
+            pad_len = ((len(smuggled_payload) + 511) // 512) * 512 - len(smuggled_payload)
+            nul_smuggle_tar = bytes(hdr) + smuggled_payload + (b"\x00" * pad_len) + (b"\x00" * 1024)
+            with unittest.mock.patch("tarfile.open", side_effect=AssertionError("tarfile.open must not see NUL typeflag")):
+                with self.assertRaises(_DV.DeviceValidateError) as cm_m1:
+                    _DV._parse_and_validate_policy_tar_bytes(nul_smuggle_tar)
+                self.assertEqual(cm_m1.exception.code, "tar_unsafe")
+
+            # 3. Astra M2: POSIX `symlink/..` semantics preserved during dir-fd walk publication!
+            real_sub = d / "real" / "sub"
+            real_sub.mkdir(parents=True)
+            alias_link = d / "alias"
+            os.symlink(real_sub, alias_link)
+            pub_path = alias_link / ".." / "host_specific.json"
+            _DV._atomic_write_file_strict(pub_path, b'{"ok":true}', mode=0o600, check_parent_owner=False)
+            # Consumer opening via the same POSIX path MUST see the published bytes (in d/real/host_specific.json, NOT d/host_specific.json!)
+            self.assertEqual(pub_path.read_bytes(), b'{"ok":true}')
+            self.assertTrue((d / "real" / "host_specific.json").is_file())
+            self.assertFalse((d / "host_specific.json").exists())
+
+            # 4. Astra M3 + Fable L4: abandoned staging reclaimed while live flocked staging dir is preserved!
+            st_stg = d / "state-stg"
+            _DV.init_device_state(
+                st_stg, bootstrap_root_bytes=kr["root_v1"], host_id="host-a", host_key=HOST_A_KEY, now=NOW
+            )
+            abandoned = st_stg / "staging" / "tendcf-apply-abandoned"
+            abandoned.mkdir(mode=0o700)
+            (abandoned / ".active.lock").write_bytes(b"")
+            (abandoned / "junk.bin").write_bytes(b"stale")
+            live = st_stg / "staging" / "tendcf-apply-live"
+            live.mkdir(mode=0o700)
+            live_lock_fd = os.open(os.fspath(live / ".active.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(live_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _DV.verify_and_apply_release(st_stg, release_source=rel1, now=NOW)
+                self.assertFalse(abandoned.exists(), "abandoned staging dir must be reclaimed")
+                self.assertTrue(live.exists(), "actively locked staging dir must be preserved")
+            finally:
+                fcntl.flock(live_lock_fd, fcntl.LOCK_UN)
+                os.close(live_lock_fd)
+
+            # 5. Fable L1: hostile unsigned JSON payloads in timestamp.json return structured tuf_error (no RecursionError/ValueError!)
+            hostile_payloads = (
+                b'{"a":' * 5000 + b"1" + b"}" * 5000,
+                b'{"n":' + (b"9" * 5000) + b"}",
+                b'{"n":1e999}',
+                b'{"s":"\\ud800"}',
+            )
+            for idx, payload in enumerate(hostile_payloads):
+                r_bad = d / f"rel-hostile-{idx}"
+                r_bad.mkdir()
+                (r_bad / "timestamp.json").write_bytes(payload)
+                (r_bad / "snapshot.json").write_bytes(b"{}")
+                (r_bad / "targets.json").write_bytes(b"{}")
+                with self.assertRaises(_DV.DeviceValidateError, msg=f"hostile JSON #{idx}") as cm_l1:
+                    _DV.verify_and_apply_release(st_stg, release_source=r_bad, now=NOW)
+                self.assertEqual(cm_l1.exception.code, "tuf_error")
+
+            # 6. Fable L3: local_yes_required=True without present owner advisor-key fails v9 schema even with enforce_push_only_consent=False
+            lyr_no_owner = _make_goal_bytes(
+                host_key=HOST_A_KEY, policy_tar_bytes=pol, tier="operator", local_yes_required=True, advisor_keys=None
+            )
+            with self.assertRaises(_DV.DeviceValidateError) as cm_l3:
+                _DV.validate_device_goal_file(
+                    lyr_no_owner,
+                    expected_host_key=HOST_A_KEY,
+                    policy_tar_bytes=pol,
+                    max_schema_version=9,
+                    enforce_push_only_consent=False,
+                )
+            self.assertEqual(cm_l3.exception.code, "schema_invalid")
+            lyr_with_owner = _make_goal_bytes(
+                host_key=HOST_A_KEY, policy_tar_bytes=pol, tier="operator", local_yes_required=True, advisor_keys=owner_ak
+            )
+            _DV.validate_device_goal_file(
+                lyr_with_owner,
+                expected_host_key=HOST_A_KEY,
+                policy_tar_bytes=pol,
+                max_schema_version=9,
+                enforce_push_only_consent=False,
+            )
+
+            # 7. Fable L5: get_device_status returns status='busy' cleanly when state lock is held
+            st_lfd = os.open(os.fspath(st_stg / "lock"), os.O_RDWR)
+            try:
+                fcntl.flock(st_lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                busy_rep = _DV.get_device_status(st_stg)
+                self.assertEqual(busy_rep["status"], "busy")
+                self.assertFalse(busy_rep["integrity_verified"])
+            finally:
+                fcntl.flock(st_lfd, fcntl.LOCK_UN)
+                os.close(st_lfd)
+
+    def test_tuf_hwm_four_rollback_guards_and_no_hwm_control(self) -> None:
+        """Independently verify all 4 TUF HWM rollback guards (root, timestamp, snapshot, targets < hwm) + no-HWM control."""
+        kr = _make_tuf_keyring()
+        pol = _build_policy_tar_bytes({"promises.cf": (0o644, b"# ok\n")})
+        goal = _make_goal_bytes(host_key=HOST_A_KEY, policy_tar_bytes=pol)
+
+        def _make_signed_meta(root_bytes: bytes, *, tgt_v: int, snap_v: int, ts_v: int) -> tuple[bytes, bytes, bytes]:
+            tgt = _TUF.sign_tuf_metadata(
+                "targets",
+                {
+                    "_type": "targets",
+                    "spec_version": _TUF.TUF_SPEC_VERSION,
+                    "version": tgt_v,
+                    "expires": _TUF.format_utc_timestamp(NOW + datetime.timedelta(days=30)),
+                    "custom": _base_custom(tgt_v),
+                    "targets": {
+                        "targets/policy-tree.tar": {"length": len(pol), "hashes": {"sha256": _TUF.sha256_hex(pol)}},
+                        "targets/host-a.goal.json": {"length": len(goal), "hashes": {"sha256": _TUF.sha256_hex(goal)}},
+                    },
+                },
+                (kr["tg"],),
+            )
+            snap = _TUF.sign_tuf_metadata(
+                "snapshot",
+                {
+                    "_type": "snapshot",
+                    "spec_version": _TUF.TUF_SPEC_VERSION,
+                    "version": snap_v,
+                    "expires": _TUF.format_utc_timestamp(NOW + datetime.timedelta(days=7)),
+                    "meta": {
+                        "targets.json": {"version": tgt_v, "length": len(tgt), "hashes": {"sha256": _TUF.sha256_hex(tgt)}}
+                    },
+                },
+                (kr["sn"],),
+            )
+            ts = _TUF.sign_tuf_metadata(
+                "timestamp",
+                {
+                    "_type": "timestamp",
+                    "spec_version": _TUF.TUF_SPEC_VERSION,
+                    "version": ts_v,
+                    "expires": _TUF.format_utc_timestamp(NOW + datetime.timedelta(hours=6)),
+                    "snapshot_meta": {"version": snap_v, "length": len(snap), "hashes": {"sha256": _TUF.sha256_hex(snap)}},
+                },
+                (kr["ts"],),
+            )
+            return ts, snap, tgt
+
+        # Build a valid v2 root so we can test root_version rollback (v1 < hwm.root_version=2) cleanly
+        r1, r2, _r3 = kr["root_signers"]
+        root_v2 = _TUF.build_root_metadata(
+            version=2,
+            expires=NOW + datetime.timedelta(days=365),
+            roles=kr["roles"],
+            signers=(r1, r2),
+        )
+        ts_222, snap_222, tgt_222 = _make_signed_meta(root_v2, tgt_v=2, snap_v=2, ts_v=2)
+        hwm_v2 = _TUF.HighWaterMarkState(
+            root_version=2,
+            root_sha256=_TUF.sha256_hex(root_v2),
+            timestamp_version=2,
+            timestamp_sha256=_TUF.sha256_hex(ts_222),
+            snapshot_version=2,
+            snapshot_sha256=_TUF.sha256_hex(snap_222),
+            targets_version=2,
+            targets_sha256=_TUF.sha256_hex(tgt_222),
+        )
+        hwm_root1_v2 = _TUF.HighWaterMarkState(
+            root_version=1,
+            root_sha256=_TUF.sha256_hex(kr["root_v1"]),
+            timestamp_version=2,
+            timestamp_sha256=_TUF.sha256_hex(ts_222),
+            snapshot_version=2,
+            snapshot_sha256=_TUF.sha256_hex(snap_222),
+            targets_version=2,
+            targets_sha256=_TUF.sha256_hex(tgt_222),
+        )
+
+        # 1. Root rollback guard: root v1 < hwm.root_version=2 (other 3 at v2)
+        _TUF.verify_tuf_release(
+            trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_222, snapshot_bytes=snap_222, targets_bytes=tgt_222,
+            high_water_mark=None, now=NOW,
+        )  # No-HWM control MUST pass!
+        with self.assertRaises(_TUF.TufReleaseError):
+            _TUF.verify_tuf_release(
+                trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_222, snapshot_bytes=snap_222, targets_bytes=tgt_222,
+                high_water_mark=hwm_v2, now=NOW,
+            )
+
+        # 2. Timestamp rollback guard: ts v1 < hwm.timestamp_version=2 (root=1, snap=2, targets=2)
+        ts_1, snap_2, tgt_2 = _make_signed_meta(kr["root_v1"], tgt_v=2, snap_v=2, ts_v=1)
+        _TUF.verify_tuf_release(
+            trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_1, snapshot_bytes=snap_2, targets_bytes=tgt_2,
+            high_water_mark=None, now=NOW,
+        )  # No-HWM control MUST pass!
+        with self.assertRaises(_TUF.TufReleaseError):
+            _TUF.verify_tuf_release(
+                trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_1, snapshot_bytes=snap_2, targets_bytes=tgt_2,
+                high_water_mark=hwm_root1_v2, now=NOW,
+            )
+
+        # 3. Snapshot rollback guard: snap v1 < hwm.snapshot_version=2 (root=1, ts=2, targets=2)
+        ts_2s1, snap_1, tgt_2s1 = _make_signed_meta(kr["root_v1"], tgt_v=2, snap_v=1, ts_v=2)
+        _TUF.verify_tuf_release(
+            trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_2s1, snapshot_bytes=snap_1, targets_bytes=tgt_2s1,
+            high_water_mark=None, now=NOW,
+        )  # No-HWM control MUST pass!
+        with self.assertRaises(_TUF.TufReleaseError):
+            _TUF.verify_tuf_release(
+                trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_2s1, snapshot_bytes=snap_1, targets_bytes=tgt_2s1,
+                high_water_mark=hwm_root1_v2, now=NOW,
+            )
+
+        # 4. Targets rollback guard: targets v1 < hwm.targets_version=2 (root=1, ts=2, snap=2)
+        ts_2t1, snap_2t1, tgt_1 = _make_signed_meta(kr["root_v1"], tgt_v=1, snap_v=2, ts_v=2)
+        _TUF.verify_tuf_release(
+            trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_2t1, snapshot_bytes=snap_2t1, targets_bytes=tgt_1,
+            high_water_mark=None, now=NOW,
+        )  # No-HWM control MUST pass!
+        with self.assertRaises(_TUF.TufReleaseError):
+            _TUF.verify_tuf_release(
+                trusted_root_bytes=kr["root_v1"], timestamp_bytes=ts_2t1, snapshot_bytes=snap_2t1, targets_bytes=tgt_1,
+                high_water_mark=hwm_root1_v2, now=NOW,
+            )
 
 
 if __name__ == "__main__":
