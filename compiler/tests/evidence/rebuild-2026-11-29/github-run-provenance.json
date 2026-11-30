@@ -1,0 +1,96 @@
+{
+ "artifacts": [
+  {
+   "created_at": "2026-11-30T01:42:07Z",
+   "digest": "sha256:6a34737dfe95292a09e5f6bc68298f9e6bdec4ddee11d630a06bf3f598d9a470",
+   "id": 15340470420,
+   "name": "rebuild-record-ubuntu-24.04",
+   "size_in_bytes": 6928
+  },
+  {
+   "created_at": "2026-11-30T01:42:19Z",
+   "digest": "sha256:4f8baad2f684da331322db654ac2624507cf60b342cbe94954ed67c323928790",
+   "id": 15339684563,
+   "name": "rebuild-record-ubuntu-24.04-arm",
+   "size_in_bytes": 6950
+  }
+ ],
+ "digest_printed_in_job_log": {
+  "record-ubuntu-24.04-arm.json": "1d48688b7df4de85e5811cbf1f6ac30a313b3ca0ccdd6a77b9edefc67ad1025b",
+  "record-ubuntu-24.04.json": "48c546e557e3435d831f86cc7e6510abfa1d59b74433dbd5506b6042e6e3db35"
+ },
+ "fetched_via": "authenticated GitHub REST API (platform-reported, not a signed attestation)",
+ "jobs": [
+  {
+   "completed_at": "2026-11-30T01:42:09Z",
+   "conclusion": "success",
+   "head_sha": "f5d82cb4cd4d1025790b285707c8973f43050d5c",
+   "html_url": "https://github.com/frdminc/tendcf/actions/runs/46336342548/job/141577439422",
+   "id": 141577439422,
+   "labels": [
+    "ubuntu-24.04"
+   ],
+   "name": "rebuild (ubuntu-24.04)",
+   "runner_group_name": "GitHub Actions",
+   "runner_name": "GitHub Actions 1000009901",
+   "started_at": "2026-11-30T01:41:14Z"
+  },
+  {
+   "completed_at": "2026-11-30T01:42:21Z",
+   "conclusion": "success",
+   "head_sha": "f5d82cb4cd4d1025790b285707c8973f43050d5c",
+   "html_url": "https://github.com/frdminc/tendcf/actions/runs/46336342548/job/141577439733",
+   "id": 141577439733,
+   "labels": [
+    "ubuntu-24.04-arm"
+   ],
+   "name": "rebuild (ubuntu-24.04-arm)",
+   "runner_group_name": "GitHub Actions",
+   "runner_name": "GitHub Actions 1000009902",
+   "started_at": "2026-11-30T01:41:16Z"
+  },
+  {
+   "completed_at": "2026-11-30T01:42:32Z",
+   "conclusion": "success",
+   "head_sha": "f5d82cb4cd4d1025790b285707c8973f43050d5c",
+   "html_url": "https://github.com/frdminc/tendcf/actions/runs/46336342548/job/141577801736",
+   "id": 141577801736,
+   "labels": [
+    "ubuntu-latest"
+   ],
+   "name": "compare",
+   "runner_group_name": "GitHub Actions",
+   "runner_name": "GitHub Actions 1000009903",
+   "started_at": "2026-11-30T01:42:24Z"
+  }
+ ],
+ "record_sha256": {
+  "record-local-macos.json": "9bf22d82b5d40eb12ec9fceb5232e32ad5fec9d40d4f14950f5fd0445eb430a9",
+  "record-ubuntu-24.04-arm.json": "1d48688b7df4de85e5811cbf1f6ac30a313b3ca0ccdd6a77b9edefc67ad1025b",
+  "record-ubuntu-24.04.json": "48c546e557e3435d831f86cc7e6510abfa1d59b74433dbd5506b6042e6e3db35"
+ },
+ "run": {
+  "conclusion": "success",
+  "created_at": "2026-11-30T01:41:11Z",
+  "event": "push",
+  "head_branch": "research/evidence-rebuild",
+  "head_sha": "f5d82cb4cd4d1025790b285707c8973f43050d5c",
+  "html_url": "https://github.com/frdminc/tendcf/actions/runs/46336342548",
+  "id": 46336342548,
+  "path": ".github/workflows/evidence-rebuild.yml",
+  "run_attempt": 1,
+  "updated_at": "2026-11-30T01:42:32Z"
+ },
+ "verification": {
+  "record-ubuntu-24.04-arm.json": {
+   "job_log_digest_matches": true,
+   "zip_member_matches_committed_record": true,
+   "zip_sha256_matches_api_digest": true
+  },
+  "record-ubuntu-24.04.json": {
+   "job_log_digest_matches": true,
+   "zip_member_matches_committed_record": true,
+   "zip_sha256_matches_api_digest": true
+  }
+ }
+}

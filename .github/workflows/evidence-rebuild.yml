@@ -1,0 +1,81 @@
+name: Evidence rebuild
+
+# Issue #137: compile the pinned public inputs on two hosted runners, each in
+# fresh work directories with its own caches, then compare their records.
+# Two runners of one provider are separate machines, not independent operators.
+on:
+  push:
+    branches: ['research/evidence-rebuild']
+  pull_request:
+    paths:
+      - compiler/scripts/rebuild_evidence.py
+      - compiler/tests/test_evidence_rebuild.py
+      - .github/workflows/evidence-rebuild.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rebuild:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: false
+
+      - name: Rebuild evidence tests
+        working-directory: compiler
+        run: uv run --locked pytest tests/test_evidence_rebuild.py
+
+      - name: Rebuild in two clean directories
+        run: |
+          python3 -I compiler/scripts/rebuild_evidence.py run \
+            --work-root "$RUNNER_TEMP/rebuild" --attempts 2 --network \
+            --builder-label "github-${{ matrix.runner }}" \
+            --out "record-${{ matrix.runner }}.json"
+
+      - name: Record digest
+        if: always()
+        run: sha256sum record-*.json
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: rebuild-record-${{ matrix.runner }}
+          path: record-${{ matrix.runner }}.json
+          if-no-files-found: error
+
+  compare:
+    needs: rebuild
+    # Runs after a failed rebuild job too, so the comparison is never hidden;
+    # it still fails, naming each failed case and each builder with no record.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: rebuild-record-*
+          path: records
+          merge-multiple: true
+
+      - name: Compare builder records
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          shopt -s nullglob  # no records is reported by name, not as a missing file
+          python3 -I compiler/scripts/rebuild_evidence.py compare \
+            --attempts 2 --expect github-ubuntu-24.04 --expect github-ubuntu-24.04-arm \
+            records/record-*.json

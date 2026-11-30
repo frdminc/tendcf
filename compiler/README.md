@@ -215,4 +215,47 @@ Goldens under `tests/golden/` are the compiler's own regression test; update
 them deliberately with `TENDCF_UPDATE_GOLDEN=1` and read the diff first.
 CI runs the same command from the `compiler` job of the root `.github/workflows/check.yml`.
 
+## Rebuild evidence
+
+`scripts/rebuild_evidence.py` (issue #137) compiles a pinned revision's public
+inputs in new work directories, each with its own HOME, caches, uv environment
+and source checkout, and writes a JSON record: revision, toolchain, input and
+output digests, and what happened when the offline input cache was missing or
+empty, had no origin, or held content that did not match the locked digest. The
+compiler binds its output to each input's tree digest; the commit id in a lock
+is checked when an input is imported, not by an offline compile.
+
+```sh
+# From the repository root. --network adds two HTTPS `lock fetch` probes.
+python3 -I compiler/scripts/rebuild_evidence.py run \
+    --work-root /path/to/new/dir --attempts 2 --network \
+    --builder-label my-machine --out record.json
+python3 -I compiler/scripts/rebuild_evidence.py compare \
+    --expect machine-a --expect machine-b record-a.json record-b.json
+```
+
+`compare` recomputes failures from each case's recorded facts and names every
+expected builder that has no record. Each record must hold at least `--attempts`
+attempts (default 2) and, in each, every case and digest of the study, with raw
+exit, cache and output fields that fit the recorded outcome; `--no-network`
+declares a study run without `--network`. A record must also state its builder,
+runner hash and pinned revision, and each attempt its source, inputs and
+toolchain; the observed revision must equal the record's own pin (which `--rev`
+may select). Each case must be recorded as the study's kind of command, with an
+output field, and a refusal with its matched reason. This checks that records are complete
+and consistent with themselves, not that they are truthful. `agreement` is the
+pass or fail result.
+`outputs_agree` compares inputs, digests and offline outcomes only: it ignores
+network cases, so it says nothing about fetch or refusal behaviour and is never
+a pass. `commands_as_expected`, `failures` and `network_outcomes` report those.
+
+Attempts on one machine show isolation between directories only. `compare`
+refuses to report agreement for fewer than two distinct reported platforms. The
+builder fields are what each record says about itself: one machine run natively
+and emulated counts twice, and a local record has no provenance beyond its
+author. The `Evidence rebuild` workflow runs two hosted Linux runners. It always
+rebuilds the revision named by `PINNED_REV` in the script, not the commit that
+triggered it, until that constant is changed. Recorded runs are under
+`tests/evidence/`.
+
 License: [GPL-3.0-or-later](../LICENSE) (the repository's license).
