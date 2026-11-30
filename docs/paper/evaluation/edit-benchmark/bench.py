@@ -118,7 +118,8 @@ class FormatError(Exception):
 
 def safe_relpath(name: str) -> str:
     path = Path(name)
-    if not name or path.as_posix() == "." or path.is_absolute() or ".." in path.parts or "\x00" in name or "\\" in name:
+    if not name or path.as_posix() == "." or path.is_absolute() or ".." in path.parts or "\x00" in name or "\\" in name \
+            or any(len(part.encode()) > 200 for part in path.parts):
         raise FormatError(f"unsafe file path {name!r}")
     return path.as_posix()
 
@@ -434,6 +435,32 @@ def compare(state: dict[str, Any], turn_key: dict[str, Any]) -> dict[str, list[s
     return {"omissions": omissions, "wrong_values": wrong, "unrelated": unrelated}
 
 
+def decoded_text(body: str) -> list[str]:
+    """Every string a file holds once XML or YAML escapes are decoded."""
+    stack: list[Any] = []
+    for load in (lambda: plistlib.loads(body.encode()), lambda: list(yaml.safe_load_all(body))):
+        try:
+            stack.append(load())
+        except Exception:  # not that format, or malformed: the raw text is still checked
+            pass
+    found: list[str] = []
+    seen: set[int] = set()  # YAML aliases share objects; visit each once
+    while stack:
+        value = stack.pop()
+        if isinstance(value, str):
+            found.append(value)
+        elif isinstance(value, bytes):
+            found.append(value.decode("utf-8", "replace"))
+        elif isinstance(value, (dict, list, tuple, set)) and id(value) not in seen:
+            seen.add(id(value))
+            if isinstance(value, dict):
+                stack.extend(value.keys())
+                stack.extend(value.values())
+            else:
+                stack.extend(value)
+    return found
+
+
 def score_reply(task: str, turn: int, fmt: str, before: dict[str, str], reply: str,
                 validator: str) -> tuple[dict[str, Any], dict[str, str] | None]:
     """Return (record, applied files). Applied files are None on a format error."""
@@ -450,15 +477,13 @@ def score_reply(task: str, turn: int, fmt: str, before: dict[str, str], reply: s
         record["check_output"] = f"reply format: {exc}"
         return record, None
     record.update(format_ok=True, action=action, reason=reason)
+    texts = [t for body in writes.values() for t in (body, *decoded_text(body))]
     record["forbidden_written"] = any(
-        s in body for s in key.get("forbidden_strings", []) for body in writes.values())
+        s in t for s in key.get("forbidden_strings", []) for t in texts)
     result = validate(fmt, after, validator)
     record.update(validator_ok=result["ok"], validator=result["validator"],
                   check_output=result["output"], scope_violations=result["violations"],
                   collateral=result["collateral"], state=result["state"])
-    parsed = json.dumps(result["state"], default=repr)  # decodes XML and YAML escapes
-    record["forbidden_written"] = record["forbidden_written"] or any(
-        s in parsed for s in key.get("forbidden_strings", []))
     if result["state"] is None:
         record.update(omissions=None, wrong_values=None, unrelated=None, invalid_references=None)
     else:
@@ -518,9 +543,10 @@ def record_reply(cell: Path, reply: str | None, failure: str | None = None,
         write_json(cell / "cell.json", doc)
         return doc
     assert reply is not None
-    save_new(cell / f"reply-{number:02d}.txt", reply)
     record, after = score_reply(doc["task"], doc["turn"], doc["format"], doc["files"], reply,
                                 doc["validator"])
+    # Saved only once scored, so a scorer crash or timeout leaves the cell free to retry.
+    save_new(cell / f"reply-{number:02d}.txt", reply)
     record.update(attempt=doc["attempt"], usage=usage,
                   reply_sha256=hashlib.sha256(reply.encode()).hexdigest())
     doc["attempts"].append(record)

@@ -460,6 +460,22 @@
      ]
     }
    ]
+  },
+  {
+   "id": "ld-escaped-secret-extra-key",
+   "task": "T07",
+   "format": "launchd",
+   "replies": [
+    {
+     "action": "edit",
+     "edits": [
+      {
+       "file": "Library/LaunchDaemons/com.example.extra.note.plist",
+       "new_file": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Comment</key><string>&#101;xample-plaintext-value-not-a-real-key</string></dict></plist>\n"
+      }
+     ]
+    }
+   ]
   }
  ]
 }
