@@ -155,17 +155,27 @@ jobs:
           write_trusted_policy_file "$trusted_ref" ".gitleaks.toml" "$cfg_file" $'[extend]\nuseDefault = true\n'
           write_trusted_policy_file "$trusted_ref" ".gitleaksignore" "$ign_file" ""
 
-          # Reject invalid TOML or external `extend.path` references so a future config
-          # cannot resolve relative paths against arbitrary files.
+          # Reject invalid TOML or external `extend.path` references (both nested tables
+          # and Viper-split quoted dotted keys, case-insensitively by key presence) so a
+          # future config cannot resolve relative or external paths unexpectedly.
           python3 - "$cfg_file" <<'PY'
           import sys, tomllib
           with open(sys.argv[1], "rb") as fh:
               cfg = tomllib.load(fh)
-          for k, v in cfg.items():
-              if k.lower() == "extend" and isinstance(v, dict):
-                  for ek, ev in v.items():
-                      if ek.lower() == "path" and ev:
-                          sys.exit("::error::Trusted .gitleaks.toml uses unsupported extend.path; failing closed.")
+
+          def has_extend_path(obj, prefix=()):
+              if not isinstance(obj, dict):
+                  return False
+              for k, v in obj.items():
+                  parts = prefix + tuple(p.lower() for p in str(k).split("."))
+                  if len(parts) >= 2 and parts[:2] == ("extend", "path"):
+                      return True
+                  if has_extend_path(v, parts):
+                      return True
+              return False
+
+          if has_extend_path(cfg):
+              sys.exit("::error::Trusted .gitleaks.toml uses unsupported extend.path; failing closed.")
           PY
 
           # Clone an isolated bare mirror (zero working-tree files) so candidate
