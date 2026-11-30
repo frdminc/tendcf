@@ -1,17 +1,17 @@
 {
   "observation": "interrupted-acceptance-and-refusal",
-  "started_utc": "2026-11-30T03:20:45Z",
+  "started_utc": "2026-11-30T01:48:40Z",
   "source": {
-    "head": "a4d305489b87c3fc78f5f7c6b2a214b801adaf91",
+    "head": "88bc2ddbc5081606ca80b24f213a69d7e49fd3c5",
     "dirty_paths": [],
     "component_sha256": {
       "tools/approval_enforce.py": "b48cdb3f8624cd8812b7bb2640f98708df9188c9a592fe8182c05db472200994",
       "tools/projector.py": "b40de6201e12f63d74c48c750372d06b5c30ee3b8c38728da750384dfe90b403",
       "tests/approval/_ed25519_test_signer.py": "77251aebbb121f1ff105ffc1a469b288a0e37e525907ac4d795642daa7468258",
-      "tests/evidence/device/lib.py": "18e3dbc106f153b3aecfe8603c4c532479f77384e7d21dadb884a334380ef8aa",
-      "tests/evidence/device/observe.py": "a9d2687bd94ad5f1fd4c2fd220f85365f8dfa2c9820a1eb3d56fe31ef6c62942",
-      "tests/evidence/device/approval_actor.py": "799e412d394c021eddf6af6e4c86070ccf11fc3a6cc0b9bd46c3594ca1340261",
-      "tests/evidence/device/obs2_interrupt.py": "424519b6bbe02ae9582bb83aec30b4088d75b072d36605f3840904751c47f8f7"
+      "tests/evidence/device/lib.py": "a0f64e6fb09d81d51e777580d567365178e2ba5154b301dfa299653756c79239",
+      "tests/evidence/device/observe.py": "e67fdb6578c9f44b34e457c5a9dff5908f11a3c79474b52e5367bb4e61859dba",
+      "tests/evidence/device/approval_actor.py": "7e7138de0639a71bfaf400f9fc518ac89e6a5d92b7dbcaf0bc36b232c0377090",
+      "tests/evidence/device/obs2_interrupt.py": "953f6f7cecc6f273250b83062847099f25168cea5ce2f1cc4994b05c9323f12c"
     }
   },
   "platform": {
@@ -56,9 +56,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950060,
+                "inode": 81458188,
                 "mode": "0o600",
-                "mtime_ns": 1796008846017066630,
+                "mtime_ns": 1796003320673044712,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -101,18 +101,18 @@
               "count": 1,
               "entries": [
                 {
-                  "pid": 55736,
+                  "pid": 50141,
                   "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
-                  "utc": "2026-11-30T03:20:46.265515+00:00"
+                  "utc": "2026-11-30T01:48:40.915330+00:00"
                 }
               ]
             },
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950070,
+                "inode": 81458240,
                 "mode": "0o600",
-                "mtime_ns": 1796008846234912826,
+                "mtime_ns": 1796003320884649516,
                 "regular": true,
                 "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
                 "size": 251
@@ -189,9 +189,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950104,
+                "inode": 81458318,
                 "mode": "0o600",
-                "mtime_ns": 1796008846407382188,
+                "mtime_ns": 1796003321053907817,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -236,9 +236,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950104,
+                "inode": 81458318,
                 "mode": "0o600",
-                "mtime_ns": 1796008846407382188,
+                "mtime_ns": 1796003321053907817,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -274,18 +274,18 @@
               "count": 1,
               "entries": [
                 {
-                  "pid": 55786,
+                  "pid": 50251,
                   "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
-                  "utc": "2026-11-30T03:20:46.797949+00:00"
+                  "utc": "2026-11-30T01:48:41.604667+00:00"
                 }
               ]
             },
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950125,
+                "inode": 81458362,
                 "mode": "0o600",
-                "mtime_ns": 1796008846760536548,
+                "mtime_ns": 1796003321570420399,
                 "regular": true,
                 "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
                 "size": 251
@@ -308,7 +308,7 @@
         },
         {
           "step": "recovery interval",
-          "seconds_from_kill_to_observed_final_state": 0.234,
+          "seconds_from_kill_to_observed_final_state": 0.487,
           "note": "harness-driven same-machine timing; not a device recovery time"
         }
       ],
@@ -332,7 +332,7 @@
           "ok": true
         },
         {
-          "check": "decision not in the anchored state, nothing applied",
+          "check": "nothing recorded or applied",
           "expected": {
             "resource": "old",
             "reloads": 0,
@@ -352,22 +352,6 @@
             "reject_persisted": false,
             "anchor_digest_matches": true,
             "voided": false
-          },
-          "ok": true
-        },
-        {
-          "check": "store generations on disk and in the anchor",
-          "expected": {
-            "files": [
-              "replay-store.v1.json"
-            ],
-            "anchor": 1
-          },
-          "observed": {
-            "files": [
-              "replay-store.v1.json"
-            ],
-            "anchor": 1
           },
           "ok": true
         },
@@ -425,9 +409,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950144,
+                "inode": 81458380,
                 "mode": "0o600",
-                "mtime_ns": 1796008846948929971,
+                "mtime_ns": 1796003321949030991,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -472,9 +456,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950144,
+                "inode": 81458380,
                 "mode": "0o600",
-                "mtime_ns": 1796008846948929971,
+                "mtime_ns": 1796003321949030991,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -511,18 +495,18 @@
               "count": 1,
               "entries": [
                 {
-                  "pid": 55864,
+                  "pid": 50404,
                   "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
-                  "utc": "2026-11-30T03:20:47.381697+00:00"
+                  "utc": "2026-11-30T01:48:42.886710+00:00"
                 }
               ]
             },
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950190,
+                "inode": 81458428,
                 "mode": "0o600",
-                "mtime_ns": 1796008847349113135,
+                "mtime_ns": 1796003322850086867,
                 "regular": true,
                 "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
                 "size": 251
@@ -545,7 +529,7 @@
         },
         {
           "step": "recovery interval",
-          "seconds_from_kill_to_observed_final_state": 0.242,
+          "seconds_from_kill_to_observed_final_state": 0.513,
           "note": "harness-driven same-machine timing; not a device recovery time"
         }
       ],
@@ -569,7 +553,7 @@
           "ok": true
         },
         {
-          "check": "decision not in the anchored state, nothing applied",
+          "check": "nothing recorded or applied",
           "expected": {
             "resource": "old",
             "reloads": 0,
@@ -589,24 +573,6 @@
             "reject_persisted": false,
             "anchor_digest_matches": true,
             "voided": false
-          },
-          "ok": true
-        },
-        {
-          "check": "store generations on disk and in the anchor",
-          "expected": {
-            "files": [
-              "replay-store.v1.json",
-              "replay-store.v2.json"
-            ],
-            "anchor": 1
-          },
-          "observed": {
-            "files": [
-              "replay-store.v1.json",
-              "replay-store.v2.json"
-            ],
-            "anchor": 1
           },
           "ok": true
         },
@@ -664,9 +630,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950233,
+                "inode": 81458471,
                 "mode": "0o600",
-                "mtime_ns": 1796008847526013442,
+                "mtime_ns": 1796003323229588131,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -711,9 +677,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950233,
+                "inode": 81458471,
                 "mode": "0o600",
-                "mtime_ns": 1796008847526013442,
+                "mtime_ns": 1796003323229588131,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -726,7 +692,7 @@
               "approval_seq": 1,
               "outstanding_nonces": 0,
               "pending_actuation": {
-                "actuation_id": "4975fbce4af30bdde5f4d72de60c0b51",
+                "actuation_id": "3e5d92dac60810248db5a1312fc61325",
                 "proposed_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
               },
               "persisted_rejects": [],
@@ -758,9 +724,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950233,
+                "inode": 81458471,
                 "mode": "0o600",
-                "mtime_ns": 1796008847526013442,
+                "mtime_ns": 1796003323229588131,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -773,7 +739,7 @@
               "approval_seq": 1,
               "outstanding_nonces": 0,
               "pending_actuation": {
-                "actuation_id": "4975fbce4af30bdde5f4d72de60c0b51",
+                "actuation_id": "3e5d92dac60810248db5a1312fc61325",
                 "proposed_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
               },
               "persisted_rejects": [],
@@ -789,7 +755,7 @@
           "agent_report": {
             "reconcile": {
               "status": "aborted",
-              "actuation_id": "4975fbce4af30bdde5f4d72de60c0b51",
+              "actuation_id": "3e5d92dac60810248db5a1312fc61325",
               "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
             }
           },
@@ -816,9 +782,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950233,
+                "inode": 81458471,
                 "mode": "0o600",
-                "mtime_ns": 1796008847526013442,
+                "mtime_ns": 1796003323229588131,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -861,18 +827,18 @@
               "count": 1,
               "entries": [
                 {
-                  "pid": 56050,
+                  "pid": 50771,
                   "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
-                  "utc": "2026-11-30T03:20:48.516951+00:00"
+                  "utc": "2026-11-30T01:48:45.163859+00:00"
                 }
               ]
             },
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950376,
+                "inode": 81458516,
                 "mode": "0o600",
-                "mtime_ns": 1796008848484049827,
+                "mtime_ns": 1796003325085825123,
                 "regular": true,
                 "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
                 "size": 251
@@ -895,7 +861,7 @@
         },
         {
           "step": "recovery interval",
-          "seconds_from_kill_to_observed_final_state": 0.734,
+          "seconds_from_kill_to_observed_final_state": 1.632,
           "note": "harness-driven same-machine timing; not a device recovery time"
         }
       ],
@@ -1062,9 +1028,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950401,
+                "inode": 81458546,
                 "mode": "0o600",
-                "mtime_ns": 1796008848674139053,
+                "mtime_ns": 1796003325555189507,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -1109,9 +1075,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950454,
+                "inode": 81458561,
                 "mode": "0o600",
-                "mtime_ns": 1796008848943499414,
+                "mtime_ns": 1796003325967681093,
                 "regular": true,
                 "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
                 "size": 251
@@ -1124,7 +1090,7 @@
               "approval_seq": 1,
               "outstanding_nonces": 0,
               "pending_actuation": {
-                "actuation_id": "c2ac552ae891d53e208076d7018529c4",
+                "actuation_id": "ff6091db9ab481ec2bdfda38812431a1",
                 "proposed_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
               },
               "persisted_rejects": [],
@@ -1140,7 +1106,7 @@
           "agent_report": {
             "reconcile": {
               "status": "aborted",
-              "actuation_id": "c2ac552ae891d53e208076d7018529c4",
+              "actuation_id": "ff6091db9ab481ec2bdfda38812431a1",
               "applied_baseline_sha256": "sha256:b5b0e544d8210d196ba4efeee3d58daecc119ed9cd9a469e1ec3718868027f00"
             }
           },
@@ -1156,9 +1122,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950454,
+                "inode": 81458561,
                 "mode": "0o600",
-                "mtime_ns": 1796008848943499414,
+                "mtime_ns": 1796003325967681093,
                 "regular": true,
                 "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
                 "size": 251
@@ -1181,7 +1147,7 @@
         },
         {
           "step": "recovery interval",
-          "seconds_from_kill_to_observed_final_state": 0.184,
+          "seconds_from_kill_to_observed_final_state": 0.418,
           "note": "harness-driven same-machine timing; not a device recovery time"
         }
       ],
@@ -1282,9 +1248,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950495,
+                "inode": 81458584,
                 "mode": "0o600",
-                "mtime_ns": 1796008849254576004,
+                "mtime_ns": 1796003326587772876,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -1329,9 +1295,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950524,
+                "inode": 81458599,
                 "mode": "0o600",
-                "mtime_ns": 1796008849471632903,
+                "mtime_ns": 1796003327007477463,
                 "regular": true,
                 "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
                 "size": 251
@@ -1344,7 +1310,7 @@
               "approval_seq": 1,
               "outstanding_nonces": 0,
               "pending_actuation": {
-                "actuation_id": "7e282df54212803aa53aba1ddea0b492",
+                "actuation_id": "5b437fb024977bb0be1d18d8f4a822d8",
                 "proposed_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
               },
               "persisted_rejects": [],
@@ -1363,7 +1329,7 @@
           "agent_report": {
             "reconcile": {
               "status": "promoted",
-              "actuation_id": "7e282df54212803aa53aba1ddea0b492",
+              "actuation_id": "5b437fb024977bb0be1d18d8f4a822d8",
               "applied_baseline_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
             }
           },
@@ -1376,18 +1342,18 @@
               "count": 1,
               "entries": [
                 {
-                  "pid": 56292,
+                  "pid": 50982,
                   "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
-                  "utc": "2026-11-30T03:20:49.579230+00:00"
+                  "utc": "2026-11-30T01:48:47.370522+00:00"
                 }
               ]
             },
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950524,
+                "inode": 81458599,
                 "mode": "0o600",
-                "mtime_ns": 1796008849471632903,
+                "mtime_ns": 1796003327007477463,
                 "regular": true,
                 "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
                 "size": 251
@@ -1410,7 +1376,7 @@
         },
         {
           "step": "recovery interval",
-          "seconds_from_kill_to_observed_final_state": 0.264,
+          "seconds_from_kill_to_observed_final_state": 0.547,
           "note": "harness-driven same-machine timing; not a device recovery time"
         }
       ],
@@ -1511,9 +1477,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950600,
+                "inode": 81458656,
                 "mode": "0o600",
-                "mtime_ns": 1796008849829580753,
+                "mtime_ns": 1796003327697024911,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -1555,18 +1521,18 @@
               "count": 1,
               "entries": [
                 {
-                  "pid": 56357,
+                  "pid": 51378,
                   "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
-                  "utc": "2026-11-30T03:20:50.080725+00:00"
+                  "utc": "2026-11-30T01:48:48.325154+00:00"
                 }
               ]
             },
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950620,
+                "inode": 81458696,
                 "mode": "0o600",
-                "mtime_ns": 1796008850049809339,
+                "mtime_ns": 1796003328293208426,
                 "regular": true,
                 "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
                 "size": 251
@@ -1579,7 +1545,7 @@
               "approval_seq": 1,
               "outstanding_nonces": 0,
               "pending_actuation": {
-                "actuation_id": "63fc06d7d19feb29b23785cdd8cc3f59",
+                "actuation_id": "b6c6d34f4322f52cd51e5addffd15e57",
                 "proposed_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
               },
               "persisted_rejects": [],
@@ -1595,7 +1561,7 @@
           "agent_report": {
             "reconcile": {
               "status": "promoted",
-              "actuation_id": "63fc06d7d19feb29b23785cdd8cc3f59",
+              "actuation_id": "b6c6d34f4322f52cd51e5addffd15e57",
               "applied_baseline_sha256": "sha256:22b66606a3c7f9bacc934cdedc025ce1dccaad281428318a44bd92609fc79cde"
             }
           },
@@ -1619,18 +1585,18 @@
               "count": 1,
               "entries": [
                 {
-                  "pid": 56357,
+                  "pid": 51378,
                   "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
-                  "utc": "2026-11-30T03:20:50.080725+00:00"
+                  "utc": "2026-11-30T01:48:48.325154+00:00"
                 }
               ]
             },
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950620,
+                "inode": 81458696,
                 "mode": "0o600",
-                "mtime_ns": 1796008850049809339,
+                "mtime_ns": 1796003328293208426,
                 "regular": true,
                 "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
                 "size": 251
@@ -1653,7 +1619,7 @@
         },
         {
           "step": "recovery interval",
-          "seconds_from_kill_to_observed_final_state": 0.263,
+          "seconds_from_kill_to_observed_final_state": 0.637,
           "note": "harness-driven same-machine timing; not a device recovery time"
         }
       ],
@@ -1760,9 +1726,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950690,
+                "inode": 81458750,
                 "mode": "0o600",
-                "mtime_ns": 1796008850428063236,
+                "mtime_ns": 1796003329263774633,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -1804,18 +1770,18 @@
               "count": 1,
               "entries": [
                 {
-                  "pid": 56387,
+                  "pid": 51545,
                   "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
-                  "utc": "2026-11-30T03:20:50.683968+00:00"
+                  "utc": "2026-11-30T01:48:49.774341+00:00"
                 }
               ]
             },
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950700,
+                "inode": 81458773,
                 "mode": "0o600",
-                "mtime_ns": 1796008850653304897,
+                "mtime_ns": 1796003329738702467,
                 "regular": true,
                 "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
                 "size": 251
@@ -1854,18 +1820,18 @@
               "count": 1,
               "entries": [
                 {
-                  "pid": 56387,
+                  "pid": 51545,
                   "resource_sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
-                  "utc": "2026-11-30T03:20:50.683968+00:00"
+                  "utc": "2026-11-30T01:48:49.774341+00:00"
                 }
               ]
             },
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950700,
+                "inode": 81458773,
                 "mode": "0o600",
-                "mtime_ns": 1796008850653304897,
+                "mtime_ns": 1796003329738702467,
                 "regular": true,
                 "sha256": "7d295bfd5d7a2cd64457cebb4007cd79fcc854d5c6502a886dfd233b3367c1a8",
                 "size": 251
@@ -1888,7 +1854,7 @@
         },
         {
           "step": "recovery interval",
-          "seconds_from_kill_to_observed_final_state": 0.182,
+          "seconds_from_kill_to_observed_final_state": 0.448,
           "note": "harness-driven same-machine timing; not a device recovery time"
         }
       ],
@@ -1989,9 +1955,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950749,
+                "inode": 81458797,
                 "mode": "0o600",
-                "mtime_ns": 1796008850975979601,
+                "mtime_ns": 1796003330391109068,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -2037,9 +2003,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950749,
+                "inode": 81458797,
                 "mode": "0o600",
-                "mtime_ns": 1796008850975979601,
+                "mtime_ns": 1796003330391109068,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -2118,9 +2084,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950806,
+                "inode": 81458822,
                 "mode": "0o600",
-                "mtime_ns": 1796008851327836745,
+                "mtime_ns": 1796003331130981732,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -2165,9 +2131,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950806,
+                "inode": 81458822,
                 "mode": "0o600",
-                "mtime_ns": 1796008851327836745,
+                "mtime_ns": 1796003331130981732,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -2206,9 +2172,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950806,
+                "inode": 81458822,
                 "mode": "0o600",
-                "mtime_ns": 1796008851327836745,
+                "mtime_ns": 1796003331130981732,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -2233,7 +2199,7 @@
         },
         {
           "step": "recovery interval",
-          "seconds_from_kill_to_observed_final_state": 0.196,
+          "seconds_from_kill_to_observed_final_state": 0.376,
           "note": "harness-driven same-machine timing; not a device recovery time"
         }
       ],
@@ -2257,7 +2223,7 @@
           "ok": true
         },
         {
-          "check": "refusal not in the anchored state",
+          "check": "refusal not recorded",
           "expected": {
             "resource": "old",
             "reloads": 0,
@@ -2277,22 +2243,6 @@
             "reject_persisted": false,
             "anchor_digest_matches": true,
             "voided": false
-          },
-          "ok": true
-        },
-        {
-          "check": "store generations on disk and in the anchor",
-          "expected": {
-            "files": [
-              "replay-store.v1.json"
-            ],
-            "anchor": 1
-          },
-          "observed": {
-            "files": [
-              "replay-store.v1.json"
-            ],
-            "anchor": 1
           },
           "ok": true
         },
@@ -2350,9 +2300,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950861,
+                "inode": 81458854,
                 "mode": "0o600",
-                "mtime_ns": 1796008851826213125,
+                "mtime_ns": 1796003332042777089,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -2397,9 +2347,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950861,
+                "inode": 81458854,
                 "mode": "0o600",
-                "mtime_ns": 1796008851826213125,
+                "mtime_ns": 1796003332042777089,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -2439,9 +2389,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950861,
+                "inode": 81458854,
                 "mode": "0o600",
-                "mtime_ns": 1796008851826213125,
+                "mtime_ns": 1796003332042777089,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -2466,7 +2416,7 @@
         },
         {
           "step": "recovery interval",
-          "seconds_from_kill_to_observed_final_state": 0.189,
+          "seconds_from_kill_to_observed_final_state": 0.538,
           "note": "harness-driven same-machine timing; not a device recovery time"
         }
       ],
@@ -2490,7 +2440,7 @@
           "ok": true
         },
         {
-          "check": "refusal not in the anchored state",
+          "check": "refusal not recorded",
           "expected": {
             "resource": "old",
             "reloads": 0,
@@ -2510,24 +2460,6 @@
             "reject_persisted": false,
             "anchor_digest_matches": true,
             "voided": false
-          },
-          "ok": true
-        },
-        {
-          "check": "store generations on disk and in the anchor",
-          "expected": {
-            "files": [
-              "replay-store.v1.json",
-              "replay-store.v2.json"
-            ],
-            "anchor": 1
-          },
-          "observed": {
-            "files": [
-              "replay-store.v1.json",
-              "replay-store.v2.json"
-            ],
-            "anchor": 1
           },
           "ok": true
         },
@@ -2585,9 +2517,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950949,
+                "inode": 81458936,
                 "mode": "0o600",
-                "mtime_ns": 1796008852329928414,
+                "mtime_ns": 1796003333263055369,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -2632,9 +2564,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950949,
+                "inode": 81458936,
                 "mode": "0o600",
-                "mtime_ns": 1796008852329928414,
+                "mtime_ns": 1796003333263055369,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -2678,9 +2610,9 @@
             "resources": {
               "host_specific.json": {
                 "exists": true,
-                "inode": 81950949,
+                "inode": 81458936,
                 "mode": "0o600",
-                "mtime_ns": 1796008852329928414,
+                "mtime_ns": 1796003333263055369,
                 "regular": true,
                 "sha256": "5dc2adfaf3a54afd7182ede75971e9d23d8470a2ee7cca8a9bf6cdfacf7fe04e",
                 "size": 251
@@ -2705,7 +2637,7 @@
         },
         {
           "step": "recovery interval",
-          "seconds_from_kill_to_observed_final_state": 0.186,
+          "seconds_from_kill_to_observed_final_state": 0.366,
           "note": "harness-driven same-machine timing; not a device recovery time"
         }
       ],
@@ -2785,10 +2717,10 @@
       ]
     }
   ],
-  "finished_utc": "2026-11-30T03:20:52Z",
+  "finished_utc": "2026-11-30T01:48:54Z",
   "summary": {
     "scenarios": 12,
-    "checks": 74,
+    "checks": 70,
     "failed": 0
   },
   "cleanup": "removed"

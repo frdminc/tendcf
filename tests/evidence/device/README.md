@@ -70,6 +70,13 @@ alone. This is not a guarantee: a name in any other form stays, the run prints
 a note when it finds one as a word, and a record should be read before it is
 published.
 
+Both sets are same-machine fixture results:
+
+| Directory under `records/` | Fixture source | Checks (observation 1, 2) | Status |
+| --- | --- | --- | --- |
+| `2026-11-30-macos-local` | `88bc2dd`, committed at `fb3d1f5` | 22, 70 | original, before the Astra R1 fixes; kept unchanged |
+| `2026-11-30-macos-local-after-r1` | `a4d3054` | 29, 74 | new run with the fixed fixtures |
+
 ## Results and limits
 
 Observation 1, with a `cf-agent` that is **not** the pinned fork build:
