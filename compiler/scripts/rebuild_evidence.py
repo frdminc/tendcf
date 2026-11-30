@@ -16,13 +16,17 @@ isolation on ONE machine; only records from different machines can be compared
 as separate builders, and `compare` reports how far apart they are.
 
 Case results are classified from observed facts (exit status, output file,
-cache bytes before and after). A refusal must in addition name its expected
-reason, so that a command failing for an unrelated reason cannot pass:
+and a snapshot of the cache before and after: names, permission bits, bytes, and
+the target of any symlink in it). A refusal must in addition show every part of
+its expected reason, including the path or object id it is about:
 
-  accepted   exit 0
-  refused    non-zero exit, no output file, cache bytes unchanged
-  repaired   exit 0, cache entry changed, old bytes kept in `.corrupt-*`
-  anything else is reported as `unexpected:<facts>` and fails the attempt.
+  accepted   exit 0; a requested output file is present and non-empty; for
+             `lock verify` and `compile` the cache is unchanged; an existing
+             cache entry is unchanged
+  refused    non-zero exit, no output file, cache unchanged
+  repaired   exit 0, an existing entry replaced, and a new `.corrupt-*` entry
+             identical to the old one
+  anything else is reported as `unexpected:<why>:<facts>` and fails the attempt.
 
 Standard library only: it runs before any project environment exists.
 """
@@ -42,7 +46,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-RECORD_SCHEMA = "tendcf-rebuild-evidence/1"
+RECORD_SCHEMA = "tendcf-rebuild-evidence/2"
 # The compiler under test (base of the evidence branch, tendcf master).
 PINNED_REV = "f3a2dc3dca5f2b5154379ab5333b148f5e0d24eb"
 DEFAULT_SOURCE = "https://github.com/frdminc/tendcf"
@@ -57,14 +61,14 @@ EXPECTED_FOREIGN_REV = "f2f2f1fcb7fca218d22a74114c9ebdc5a5526868"
 EXPECTED_FOREIGN_TREE = "79a7d6a7ae2308734e50d58d4039a78add3d3c06"
 SUBTREES = ("compiler", "schema", "plugins", "tools")
 CLI = "from tendcf.cli import main; raise SystemExit(main())"
-# Substrings of the compiler's own messages that identify why it refused.
+# Fragments of the compiler's own messages that identify why it refused. Cases
+# combine them with the cache path, tree or commit id the message must name.
 UNAVAILABLE = "Populate"
 NO_REPO = "cannot resolve local git repository"
 NO_COMMIT = "verify commit"
 MISMATCH = "cached tree hash mismatch"
 SYMLINK_READ = "is a symlink (refused"
 SYMLINK_WRITE = "refusing symlinked cache entry"
-FETCH_FAILED = "fetch pinned input"
 
 
 def _service(name: str, label: str, command: str, *, requires: str = "") -> str:
@@ -141,44 +145,75 @@ def sha256(data: bytes) -> str:
 
 
 def snapshot(root: Path) -> dict[str, str]:
-    """Map every entry under `root` (symlinks not followed) to mode and content digest."""
+    """Map `root` (as ".") and everything under it to permission bits and digests.
+
+    A missing root is the empty map, so creating it counts as a change. A symlink
+    is recorded by its target text, and what it points to, inside `root` or not,
+    is recorded under "<entry> -> target", so a write through the link shows.
+    The compiler's `.cache.lock` file is ignored.
+    """
     out: dict[str, str] = {}
-    if not root.exists():
-        return out
-    for dirpath, dirnames, filenames in os.walk(root):
-        for name in sorted(dirnames + filenames):
-            if name == ".cache.lock":
-                continue
-            p = Path(dirpath) / name
-            st = os.lstat(p)
-            rel = p.relative_to(root).as_posix()
-            if stat.S_ISLNK(st.st_mode):
-                out[rel] = f"link:{sha256(os.readlink(p).encode())}"
-            elif stat.S_ISDIR(st.st_mode):
-                out[rel] = "dir"
-            else:
-                out[rel] = f"{'x' if st.st_mode & stat.S_IXUSR else '-'}:{sha256(p.read_bytes())}"
+
+    def add(path: Path, key: str, follow: bool) -> None:
+        st = os.lstat(path)
+        mode = f"{stat.S_IMODE(st.st_mode):o}"
+        if stat.S_ISLNK(st.st_mode):
+            out[key] = f"link:{sha256(os.readlink(path).encode())}"
+            if follow and os.path.exists(path):
+                add(Path(os.path.realpath(path)), f"{key} -> target", False)
+        elif stat.S_ISDIR(st.st_mode):
+            out[key] = f"dir:{mode}"
+            for name in sorted(os.listdir(path)):
+                if name != ".cache.lock":
+                    add(path / name, name if key == "." else f"{key}/{name}", follow)
+        else:
+            out[key] = f"{mode}:{sha256(path.read_bytes())}"
+
+    if os.path.lexists(root):
+        add(root, ".", True)
     return out
 
 
-def classify(rc: int, output_exists: bool, before: dict, after: dict, tree: str) -> str:
+def _subtree(snap: dict[str, str], key: str) -> dict[str, str]:
+    """The entry `key` and everything under it, with names relative to it."""
+    return {k[len(key):]: v for k, v in snap.items() if k == key or k.startswith(key + "/")}
+
+
+def classify(rc: int, output: str | None, before: dict, after: dict, tree: str, *,
+             read_only: bool) -> str:
+    """Name what happened from facts alone.
+
+    `output` is None for a command given no output path, else "present",
+    "empty" or "missing". `read_only` marks commands that must not write a cache.
+    """
     changed = before != after
-    if rc == 0:
-        entry = lambda snap: {k: v for k, v in snap.items() if k == tree or k.startswith(tree + "/")}
-        quarantined = any(k.startswith(f".corrupt-{tree[:12]}-") for k in after if k not in before)
-        if entry(before) and entry(before) != entry(after) and quarantined:
+
+    def unexpected(why: str) -> str:
+        return f"unexpected:{why}:rc={rc},output={output},cache_changed={changed}"
+
+    if rc != 0:
+        if output in (None, "missing") and not changed:
+            return "refused"
+        return unexpected("failed-but-left-effects")
+    if output not in (None, "present"):
+        return unexpected("no-output")
+    if read_only:
+        return unexpected("read-only-command-changed-cache") if changed else "accepted"
+    old = _subtree(before, tree)
+    if old and _subtree(after, tree) != old:
+        prefix = f".corrupt-{tree[:12]}-"
+        added = [k for k in after if k not in before and "/" not in k and k.startswith(prefix)]
+        if any(_subtree(after, k) == old for k in added):
             return "repaired"
-        return "accepted"
-    if not output_exists and not changed:
-        return "refused"
-    return f"unexpected:rc={rc},output={output_exists},cache_changed={changed}"
+        return unexpected("old-entry-not-preserved")
+    return "accepted"
 
 
 class Attempt:
     """One attempt: a work directory, an isolated environment and a compiler command."""
 
     def __init__(self, work: Path, checkout: Path, python: list[str], env: dict[str, str]):
-        self.work = work
+        self.work = work.resolve()  # the compiler prints resolved paths
         self.checkout = checkout
         self.python = python
         self.env = env
@@ -216,7 +251,7 @@ class Attempt:
         cache: Path,
         tree: str,
         output: Path | None = None,
-        reason: str | None = None,
+        reason: str | tuple[str, ...] | None = None,
     ) -> dict:
         if (expect == "refused") != (reason is not None):
             raise ValueError(f"case {case_id}: a reason goes with 'refused' and only with it")
@@ -225,7 +260,11 @@ class Attempt:
         r = self.run([*self.python, "-c", CLI, *argv], cwd=self.checkout / "compiler")
         after = snapshot(cache)
         exists = output is not None and output.exists()
-        observed = classify(r.returncode, exists, before, after, tree)
+        state = None
+        if output is not None:
+            state = "missing" if not exists else ("present" if output.stat().st_size else "empty")
+        read_only = args[0] == "compile" or args[:2] == ["lock", "verify"]
+        observed = classify(r.returncode, state, before, after, tree, read_only=read_only)
         row = {
             "id": case_id,
             "command": " ".join(args[:2] if args[0] == "lock" else args[:1]),
@@ -237,8 +276,9 @@ class Attempt:
             "message": self.scrub(r.stderr.strip())[-600:],
         }
         if reason is not None:
-            row["reason_expected"] = reason
-            row["reason_matched"] = reason in r.stderr
+            parts = (reason,) if isinstance(reason, str) else reason
+            row["reason_expected"] = [self.scrub(part) for part in parts]
+            row["reason_matched"] = all(part in r.stderr for part in parts)
         self.cases.append(row)
         return row
 
@@ -248,6 +288,11 @@ class Attempt:
             {"id": case_id, "command": "check", "expected": "true",
              "observed": "true" if ok else "false", "detail": detail}
         )
+
+    def check_same(self, case_id: str, first: str | None, second: str | None,
+                   detail: str) -> None:
+        """Two digests are equal and both exist."""
+        self.check(case_id, first is not None and first == second, detail)
 
     # -- fixtures ---------------------------------------------------------
 
@@ -348,21 +393,47 @@ class Attempt:
                     "--verify-ref", *flags(cache, ops_root)]
 
         def run(case_id: str, expect: str, args: list[str], cache: Path,
-                output: bool = False, reason: str | None = None) -> dict:
+                output: bool = False, reason: tuple[str, ...] | None = None) -> dict:
             out = self.work / "out" / f"{case_id}.json" if output else None
             if out is not None:
                 out.parent.mkdir(exist_ok=True)
             return self.case(case_id, expect, args, cache=cache, tree=tree, output=out,
                              reason=reason)
 
-        # 1. Nothing cached and no origin.
+        def no_repo(repo: Path) -> tuple[str, ...]:
+            return (f"{NO_REPO} {repo}",)
+
+        def no_commit(commit: str) -> tuple[str, ...]:
+            return (f"git {NO_COMMIT} {commit} failed",)
+
+        def mismatch(cache: Path, entry: str) -> tuple[str, ...]:
+            return (f"{MISMATCH} at {cache / entry}", f"expected {entry}")
+
+        def not_cached(cache: Path, entry: str) -> tuple[str, ...]:
+            return (f"not cached at {cache / entry}", "No such file or directory", UNAVAILABLE)
+
+        # 1a. Cold: the cache directory does not exist, and neither does the origin.
         cold = self.work / "cache-cold"
-        run("cold.verify", "refused", ["lock", "verify", *flags(cold)], cold,
-            reason=UNAVAILABLE)
-        run("cold.compile", "refused", compile_args(cold), cold, output=True,
-            reason=UNAVAILABLE)
+        no_dir = (f"tree {tree}", f"cannot open offline input cache directory {cold}",
+                  UNAVAILABLE)
+        run("cold.verify", "refused", ["lock", "verify", *flags(cold)], cold, reason=no_dir)
+        run("cold.compile", "refused", compile_args(cold), cold, output=True, reason=no_dir)
         run("cold.import-missing-origin", "refused", import_args(cold, absent), cold,
-            reason=NO_REPO)
+            reason=no_repo(absent))
+        self.check("cold.cache-never-created", not os.path.lexists(cold), "no directory")
+
+        # 1b. Empty: the cache directory exists but holds no entry.
+        empty = self.work / "cache-empty"
+        empty.mkdir()
+        os.chmod(empty, 0o700)
+        run("empty.verify", "refused", ["lock", "verify", *flags(empty)], empty,
+            reason=not_cached(empty, tree))
+        run("empty.compile", "refused", compile_args(empty), empty, output=True,
+            reason=not_cached(empty, tree))
+        run("empty.import-missing-origin", "refused", import_args(empty, absent), empty,
+            reason=no_repo(absent))
+        left = sorted(os.listdir(empty)) if empty.is_dir() else None
+        self.check("empty.cache-still-empty", left in ([], [".cache.lock"]), f"holds {left}")
 
         # 2. Baseline import and compile, then the origin disappears.
         warm = self.work / "cache-baseline"
@@ -371,15 +442,21 @@ class Attempt:
         goal = run("baseline.compile", "accepted", compile_args(warm), warm, output=True)
         proj = run("baseline.project", "accepted", compile_args(warm, project=True), warm,
                    output=True)
-        self._canonical("baseline.goal-is-canonical", self.work / "out" / "baseline.compile.json")
+        goal_path = self.work / "out" / "baseline.compile.json"
+        self._canonical("baseline.goal-is-canonical", goal_path)
+        # The output binds the input tree, not the commit that was named for it.
+        self.check("baseline.goal-omits-input-rev",
+                   goal_path.is_file() and rev.encode() not in goal_path.read_bytes(),
+                   "the locked commit id does not appear in the goal file")
         self.digests["pinned_goal"] = goal["output_sha256"]
         self.digests["pinned_projection"] = proj["output_sha256"]
         hidden = self.work / "foreign-origin.moved"
         origin.rename(hidden)
         again = run("origin-gone.compile", "accepted", compile_args(warm), warm, output=True)
-        self.check("origin-gone.same-goal-digest",
-                   again["output_sha256"] == goal["output_sha256"], "warm cache, no origin")
-        run("origin-gone.reimport", "refused", import_args(warm, origin), warm, reason=NO_REPO)
+        self.check_same("origin-gone.same-goal-digest", again["output_sha256"],
+                        goal["output_sha256"], "warm cache, no origin")
+        run("origin-gone.reimport", "refused", import_args(warm, origin), warm,
+            reason=no_repo(origin))
         hidden.rename(origin)
 
         # 3. Cache content that does not match the locked digest.
@@ -408,49 +485,50 @@ class Attempt:
             entry.symlink_to(moved)
 
         corruptions = (
-            ("flipped-byte", flip, "repaired", MISMATCH),
-            ("substituted-tree", substitute, "repaired", MISMATCH),
-            ("extra-file", extra, "repaired", MISMATCH),
-            ("missing-file", missing_file, "repaired", MISMATCH),
-            ("mode-change", mode, "repaired", MISMATCH),
+            ("flipped-byte", flip, "repaired"),
+            ("substituted-tree", substitute, "repaired"),
+            ("extra-file", extra, "repaired"),
+            ("missing-file", missing_file, "repaired"),
+            ("mode-change", mode, "repaired"),
             # Content is correct, but the entry is a symlink: not repaired.
-            ("symlinked-entry", symlink, "refused", SYMLINK_READ),
+            ("symlinked-entry", symlink, "refused"),
         )
-        for name, damage, repair, why in corruptions:
+        for name, damage, repair in corruptions:
             cache = self.work / f"cache-{name}"
             run(f"{name}.seed", "accepted", import_args(cache, origin), cache)
             damage(cache / tree)
+            kept = repair == "refused"
+            why = ((f"{cache / tree} {SYMLINK_READ}",) if kept else mismatch(cache, tree))
             run(f"{name}.verify", "refused", ["lock", "verify", *flags(cache)], cache,
                 reason=why)
             run(f"{name}.compile", "refused", compile_args(cache), cache, output=True,
                 reason=why)
             run(f"{name}.import-missing-origin", "refused", import_args(cache, absent), cache,
-                reason=NO_REPO)
+                reason=no_repo(absent))
             run(f"{name}.import-wrong-origin", "refused", import_args(cache, other), cache,
-                reason=NO_COMMIT)
-            kept = repair == "refused"
+                reason=no_commit(rev))
             run(f"{name}.import-good-origin", repair, import_args(cache, origin), cache,
-                reason=SYMLINK_WRITE if kept else None)
+                reason=(f"{SYMLINK_WRITE} at {cache / tree}",) if kept else None)
             row = run(f"{name}.compile-after", "refused" if kept else "accepted",
                       compile_args(cache), cache, output=True, reason=why if kept else None)
-            if repair == "repaired":
-                self.check(f"{name}.same-goal-digest",
-                           row["output_sha256"] == goal["output_sha256"], "after repair")
+            if not kept:
+                self.check_same(f"{name}.same-goal-digest", row["output_sha256"],
+                                goal["output_sha256"], "after repair")
 
         # 4. The lock names a digest that nothing satisfies.
         wrong_tree = tree[:-1] + ("0" if tree[-1] != "0" else "1")
         ops_t = self.work / "ops-wrong-tree"
         self.make_site(ops_t, lock_entry(rev, wrong_tree))
         run("lock-wrong-tree.compile", "refused", compile_args(warm, ops_t), warm, output=True,
-            reason=UNAVAILABLE)
+            reason=not_cached(warm, wrong_tree))
         run("lock-wrong-tree.import", "refused", import_args(warm, origin, ops_t), warm,
-            reason="has tree")
+            reason=(f"has tree {tree}, expected {wrong_tree}",))
         # A correct tree filed under the wrong digest must not satisfy the lock.
         renamed = self.work / "cache-renamed"
         run("renamed-entry.seed", "accepted", import_args(renamed, origin), renamed)
         (renamed / tree).rename(renamed / wrong_tree)
         run("renamed-entry.compile", "refused", compile_args(renamed, ops_t), renamed,
-            output=True, reason=MISMATCH)
+            output=True, reason=mismatch(renamed, wrong_tree))
 
         # 5. Right tree, wrong commit id. Offline compile reads the cache by tree
         #    only, so it accepts; the commit id is checked at import time.
@@ -458,13 +536,13 @@ class Attempt:
         ops_r = self.work / "ops-wrong-rev"
         self.make_site(ops_r, lock_entry(wrong_rev, tree))
         run("lock-wrong-rev.import", "refused", import_args(warm, origin, ops_r), warm,
-            reason=NO_COMMIT)
+            reason=no_commit(wrong_rev))
         run("lock-wrong-rev.verify", "accepted", ["lock", "verify", *flags(warm, ops_r)], warm)
         row = run("lock-wrong-rev.compile", "accepted", compile_args(warm, ops_r), warm,
                   output=True)
-        self.check("lock-wrong-rev.same-goal-digest",
-                   row["output_sha256"] == goal["output_sha256"],
-                   "compile output does not depend on the locked commit id")
+        self.check_same("lock-wrong-rev.same-goal-digest", row["output_sha256"],
+                        goal["output_sha256"],
+                        "compile output does not depend on the locked commit id")
         self.check("input.substitute-tree-differs", other_tree != tree, f"other tree={other_tree}")
 
     def network_cases(self) -> None:
@@ -477,12 +555,23 @@ class Attempt:
         cache = self.work / "cache-network"
         flags = ["--ops-root", str(ops), "--site-name", SITE_NAME, "--input-cache", str(cache),
                  "--default-trust-root", "--timeout", "180"]
-        self.case("network.fetch-missing-origin", "refused",
-                  ["lock", "fetch", "--namespace", NAMESPACE, *flags], cache=cache,
-                  tree=EXPECTED_FOREIGN_TREE, reason=FETCH_FAILED)
-        self.case("network.fetch-public-tendcf-pin", "accepted",
-                  ["lock", "fetch", "--input", "tendcf", *flags], cache=cache,
-                  tree=EXPECTED_FOREIGN_TREE)
+        self.case(
+            "network.fetch-missing-origin", "refused",
+            ["lock", "fetch", "--namespace", NAMESPACE, *flags], cache=cache,
+            tree=EXPECTED_FOREIGN_TREE,
+            reason=(f"fetch pinned input '{NAMESPACE}' ({MISSING_ORIGIN} ref 'main')",
+                    "git fetch failed"),
+        )
+        head_tree = self.git(self.checkout, "rev-parse", "HEAD^{tree}")
+        pin = self.case("network.fetch-public-tendcf-pin", "accepted",
+                        ["lock", "fetch", "--input", "tendcf", *flags], cache=cache,
+                        tree=head_tree)
+        self.check("network.public-pin-cached", (cache / head_tree).is_dir(),
+                   f"cache entry for tree {head_tree}")
+        # A refused fetch of an absent origin looks like a network outage. It says
+        # something about the origin only if another fetch worked alongside it.
+        self.check("network.missing-origin-interpretable", pin["observed"] == "accepted",
+                   "public pin fetched in the same attempt")
 
     def failures(self) -> list[str]:
         return [c["id"] for c in self.cases
@@ -623,11 +712,11 @@ def failure_kind(case: dict) -> str:
 
 
 def compare(records: list[dict]) -> dict:
-    """Agreement across builder records. One builder alone is never agreement.
+    """Agreement across builder records. One record alone is never agreement.
 
     `agreement` needs every attempt to pass. `outputs_agree` answers the narrower
-    question (equal inputs, digests and offline outcomes on two machines), so a
-    failed network probe is visible without being read as differing output.
+    question (equal inputs, digests and offline outcomes on two reported
+    platforms), so a failed network probe is visible without being read as differing output.
     """
     problems: list[str] = []
     differences: list[str] = []
@@ -673,14 +762,14 @@ def compare(records: list[dict]) -> dict:
                   if not c["id"].startswith("network.")], where)
     if len(set(labels)) != len(labels):
         problems.append("duplicate builder labels")
-    machines = {
+    platforms = {
         (r["builder"].get("provider"), r["builder"].get("system"), r["builder"].get("machine"),
          (r["builder"].get("ci") or {}).get("RUNNER_NAME"))
         for r in records if "builder" in r
     }
-    if len(records) < 2 or len(machines) < 2:
-        differences.append("fewer than two distinct builders reported")
-    providers = sorted({m[0] for m in machines})
+    if len(records) < 2 or len(platforms) < 2:
+        differences.append("fewer than two distinct reported platforms")
+    providers = sorted({str(m[0]) for m in platforms})
     # Anything that undermines the output comparison itself, plus failed offline cases.
     offline_failed = [f for f in failures if not str(f["case"]).startswith("network.")]
     outputs_agree = not differences and not offline_failed and not any(
@@ -691,13 +780,19 @@ def compare(records: list[dict]) -> dict:
         "outputs_agree": outputs_agree,
         "failures": failures,
         "builders": labels,
-        "distinct_machines": len(machines),
-        "providers": providers,
-        "more_than_one_provider": len(providers) > 1,
+        "distinct_reported_platforms": len(platforms),
+        "reported_providers": providers,
+        "more_than_one_reported_provider": len(providers) > 1,
+        "local_builders_without_provenance": [
+            r["builder"].get("label", "?") for r in records
+            if r.get("builder", {}).get("provider") == "local"
+        ],
         "digests": seen.get("digests", (None, None))[1],
         "problems": problems,
-        "note": "provider and platform are self-reported by each record; verify hosted "
-                "runs against the CI service's API",
+        "note": "provider, system, machine and runner name are what each record says "
+                "about itself and are not verified here: one machine reporting two "
+                "architectures (native and emulated) counts twice. Check hosted runs "
+                "against the CI service's API.",
     }
 
 

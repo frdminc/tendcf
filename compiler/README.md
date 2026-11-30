@@ -220,8 +220,10 @@ CI runs the same command from the `compiler` job of the root `.github/workflows/
 `scripts/rebuild_evidence.py` (issue #137) compiles a pinned revision's public
 inputs in new work directories, each with its own HOME, caches, uv environment
 and source checkout, and writes a JSON record: revision, toolchain, input and
-output digests, and what happened when the offline input cache was cold, had no
-origin, or held content that did not match the locked digest.
+output digests, and what happened when the offline input cache was missing or
+empty, had no origin, or held content that did not match the locked digest. The
+compiler binds its output to each input's tree digest; the commit id in a lock
+is checked when an input is imported, not by an offline compile.
 
 ```sh
 # From the repository root. --network adds two HTTPS `lock fetch` probes.
@@ -232,8 +234,12 @@ python3 -I compiler/scripts/rebuild_evidence.py compare record-a.json record-b.j
 ```
 
 Attempts on one machine show isolation between directories only. `compare`
-refuses to report agreement for fewer than two distinct machines, and the
-record's builder fields are self-reported. The `Evidence rebuild` workflow runs
-two hosted Linux runners; recorded runs are under `tests/evidence/`.
+refuses to report agreement for fewer than two distinct reported platforms. The
+builder fields are what each record says about itself: one machine run natively
+and emulated counts twice, and a local record has no provenance beyond its
+author. The `Evidence rebuild` workflow runs two hosted Linux runners. It always
+rebuilds the revision named by `PINNED_REV` in the script, not the commit that
+triggered it, until that constant is changed. Recorded runs are under
+`tests/evidence/`.
 
 License: [GPL-3.0-or-later](../LICENSE) (the repository's license).
