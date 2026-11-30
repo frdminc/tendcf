@@ -1,18 +1,22 @@
 """Dedicated single-owner POSIX subprocess supervisor for `tendcf.lock_fetch`.
 
-Invoked as `python3 -I -S _fetch_supervisor.py` so the Git child process is
-exclusively parented by a fresh single-threaded process with `SIGCHLD = SIG_DFL`.
-No thread or signal handler in the caller's process can race `waitpid()` against
-this supervisor's non-reaping exit observation and `os.killpg()` teardown.
+Invoked as `python3 -I -S _fetch_supervisor.py --status-fd N` so the Git child
+process is exclusively parented by a fresh single-threaded process with
+`SIGCHLD = SIG_DFL`. No thread or signal handler in the caller's process can
+race `waitpid()` against this supervisor's non-reaping exit observation and
+`os.killpg()` teardown.
 
 Protocol:
   - Parent sends one newline-terminated JSON config line on stdin, then keeps
     stdin open as a cancellation / parent-death EOF channel.
-  - Supervisor forwards bounded child stdout/stderr to its own stdout/stderr.
-  - Supervisor writes one JSON status line to `status_fd` (passed via `pass_fds`)
-    reporting `{"ok": bool, "rc": int | null, "teardown_confirmed": bool, "error": str | null}`.
+  - Supervisor forwards bounded child stdout/stderr to its own stdout/stderr
+    using non-blocking writes decoupled from the deadline, storage-cap, and
+    cancellation loop.
+  - Supervisor writes one JSON status line to `status_fd` (passed via
+    `pass_fds` and `--status-fd`) reporting:
+    `{"ok": bool, "rc": int | null, "teardown_confirmed": bool, "error": str | null}`.
     Parent defaults to `teardown_confirmed=False` unless it explicitly reads
-    `teardown_confirmed: true`.
+    literal `teardown_confirmed: true`.
 """
 
 from __future__ import annotations
@@ -27,6 +31,27 @@ import subprocess
 import sys
 import time
 from typing import Any
+
+_CHILD_READ_TAGS = frozenset({"out", "err", "sentinel"})
+_STARTUP_CONFIG_TIMEOUT = 10.0
+_MAX_CONFIG_BYTES = 4 * 1024 * 1024
+
+_term_requested = False
+_defer_term = False
+
+
+def _on_sigterm(_signum: int, _frame: Any) -> None:
+    global _term_requested
+    _term_requested = True
+    if not _defer_term:
+        raise KeyboardInterrupt("supervisor received SIGTERM")
+
+
+def _combine_errors(primary: str, abort_reason: str | None) -> str:
+    """Preserve both a primary failure cause and any secondary teardown failure."""
+    if abort_reason and abort_reason not in primary:
+        return f"{primary}; teardown error: {abort_reason}"
+    return primary
 
 
 def _dir_storage_bytes(root: str) -> int:
@@ -174,14 +199,26 @@ def _signal_owned_group(pid: int, *, label: str) -> str | None:
         return f"{label}: failed to terminate process group {pid} ({exc}); teardown unconfirmed"
 
 
-def _write_all(fd: int, data: bytes) -> None:
+def _write_all(fd: int, data: bytes, *, timeout: float = 5.0) -> None:
+    """Bounded write for tiny final status payload on `status_fd`."""
+    try:
+        os.set_blocking(fd, False)
+    except OSError:
+        pass
     view = memoryview(data)
     written = 0
+    deadline = time.monotonic() + timeout
     while written < len(view):
         try:
             n = os.write(fd, view[written:])
         except BlockingIOError:
-            select.select([], [fd], [], 0.05)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                select.select([], [fd], [], min(rem, 0.05))
+            except OSError:
+                break
             continue
         except OSError:
             break
@@ -230,9 +267,16 @@ def _abort_process_group(
             sleep_s = min(sleep_s * 2.0, 0.02)
 
     if sel is not None:
+        # Unregister non-child FDs (stdin / host write queues) before draining child pipes.
+        for key in list(sel.get_map().values()):
+            if key.data not in _CHILD_READ_TAGS:
+                try:
+                    sel.unregister(key.fileobj)
+                except Exception:
+                    pass
         while True:
-            non_stdin = [k for k in sel.get_map().values() if k.data != "stdin"]
-            if not non_stdin:
+            child_keys = [k for k in sel.get_map().values() if k.data in _CHILD_READ_TAGS]
+            if not child_keys:
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -241,8 +285,11 @@ def _abort_process_group(
                 break
             events = sel.select(timeout=min(remaining, 0.05))
             for key, _ in events:
-                if key.data == "stdin":
-                    sel.unregister(key.fileobj)
+                if key.data not in _CHILD_READ_TAGS:
+                    try:
+                        sel.unregister(key.fileobj)
+                    except Exception:
+                        pass
                     continue
                 try:
                     chunk = os.read(key.fd, 65536)
@@ -282,8 +329,11 @@ def _abort_process_group(
     return unconfirmed, reason
 
 
-def run_supervised(cfg: dict[str, Any], *, stdin_fd: int, stdout_fd: int, stderr_fd: int) -> dict[str, Any]:
+def run_supervised(
+    cfg: dict[str, Any], *, stdin_fd: int, stdout_fd: int, stderr_fd: int
+) -> dict[str, Any]:
     """Run one child process with exclusive single-owner POSIX supervision."""
+    global _defer_term
     if hasattr(signal, "SIGCHLD"):
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
@@ -296,86 +346,243 @@ def run_supervised(cfg: dict[str, Any], *, stdin_fd: int, stdout_fd: int, stderr
     watch_dir: str | None = cfg.get("watch_dir")
     max_watch_bytes: int | None = cfg.get("max_watch_bytes")
 
+    if _term_requested:
+        return {
+            "ok": False,
+            "rc": None,
+            "teardown_confirmed": True,
+            "error": f"{label}: supervisor received SIGTERM before launch",
+        }
+
     try:
         backend = _select_supervision_backend(label)
     except RuntimeError as exc:
         return {"ok": False, "rc": None, "teardown_confirmed": True, "error": str(exc)}
 
     deadline = time.monotonic() + timeout
-    sentinel_r, sentinel_w = os.pipe()
-    try:
-        os.set_blocking(sentinel_r, False)
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            start_new_session=True,
-            pass_fds=(sentinel_w,),
-        )
-    except OSError as exc:
-        os.close(sentinel_r)
-        return {
-            "ok": False,
-            "rc": None,
-            "teardown_confirmed": True,
-            "error": f"{label}: failed to launch git: {exc}",
-        }
-    finally:
-        # Single closing site for parent's write end of sentinel pipe.
-        os.close(sentinel_w)
 
-    out_bytes = 0
-    err_bytes = 0
+    proc: subprocess.Popen[bytes] | None = None
+    sentinel_r_fd: int | None = None
+    sentinel_w_fd: int | None = None
     sel: selectors.BaseSelector | None = None
     watcher: _LeaderExitWatcher | None = None
     sentinel_eof = False
     teardown_done = False
+    teardown_confirmed_already = False
 
-    def _drain_ready(events: list[tuple[selectors.SelectorKey, int]]) -> bool:
-        """Bounded single-read drain per ready FD. Returns True if parent cancelled via stdin EOF."""
+    out_bytes = 0
+    err_bytes = 0
+    out_pending = bytearray()
+    err_pending = bytearray()
+    out_write_open = True
+    err_write_open = True
+    out_write_registered = False
+    err_write_registered = False
+
+    def _close_sentinel_w() -> None:
+        nonlocal sentinel_w_fd
+        if sentinel_w_fd is not None:
+            fd = sentinel_w_fd
+            sentinel_w_fd = None
+            os.close(fd)
+
+    def _close_sentinel_r() -> None:
+        nonlocal sentinel_r_fd
+        if sentinel_r_fd is not None:
+            fd = sentinel_r_fd
+            sentinel_r_fd = None
+            os.close(fd)
+
+    def _sync_write_watchers() -> None:
+        nonlocal out_write_registered, err_write_registered
+        if sel is None:
+            return
+        want_out = bool(out_pending) and out_write_open
+        if want_out and not out_write_registered:
+            try:
+                sel.register(stdout_fd, selectors.EVENT_WRITE, "write_out")
+                out_write_registered = True
+            except (KeyError, ValueError, OSError):
+                out_pending.clear()
+        elif not want_out and out_write_registered:
+            try:
+                sel.unregister(stdout_fd)
+            except (KeyError, ValueError, OSError):
+                pass
+            out_write_registered = False
+
+        want_err = bool(err_pending) and err_write_open
+        if want_err and not err_write_registered:
+            try:
+                sel.register(stderr_fd, selectors.EVENT_WRITE, "write_err")
+                err_write_registered = True
+            except (KeyError, ValueError, OSError):
+                err_pending.clear()
+        elif not want_err and err_write_registered:
+            try:
+                sel.unregister(stderr_fd)
+            except (KeyError, ValueError, OSError):
+                pass
+            err_write_registered = False
+
+    def _try_flush_stream(stream: str) -> None:
+        """Perform a single non-blocking write attempt without ever stalling the loop."""
+        nonlocal out_write_open, err_write_open
+        if stream == "out":
+            fd = stdout_fd
+            buf = out_pending
+            is_open = out_write_open
+        else:
+            fd = stderr_fd
+            buf = err_pending
+            is_open = err_write_open
+        if not is_open or not buf:
+            _sync_write_watchers()
+            return
+        try:
+            n = os.write(fd, buf[:65536])
+        except BlockingIOError:
+            _sync_write_watchers()
+            return
+        except OSError:
+            buf.clear()
+            if stream == "out":
+                out_write_open = False
+            else:
+                err_write_open = False
+            _sync_write_watchers()
+            return
+        if n <= 0:
+            buf.clear()
+            if stream == "out":
+                out_write_open = False
+            else:
+                err_write_open = False
+        else:
+            del buf[:n]
+        _sync_write_watchers()
+
+    def _safe_abort() -> tuple[bool, str | None]:
+        """Run `_abort_process_group` while shielding teardown from SIGTERM/exception masking."""
+        global _defer_term
+        assert proc is not None and sentinel_r_fd is not None
+        _close_sentinel_w()
+        prev_defer = _defer_term
+        _defer_term = True
+        try:
+            return _abort_process_group(
+                proc,
+                sel,
+                sentinel_r=sentinel_r_fd,
+                sentinel_eof=sentinel_eof,
+                label=label,
+            )
+        except BaseException as abort_exc:
+            return True, f"abort failed ({type(abort_exc).__name__}: {abort_exc})"
+        finally:
+            _defer_term = prev_defer
+
+    def _drain_ready(
+        events: list[tuple[selectors.SelectorKey, int]],
+    ) -> tuple[bool, tuple[str, OSError] | None]:
+        """Bounded single-read/write pass per ready FD.
+
+        Returns `(cancelled, read_error)` where `read_error` is `(stream_tag, exc)`
+        on any non-would-block read `OSError`.
+        """
         nonlocal out_bytes, err_bytes, sentinel_eof
         assert sel is not None
         cancelled = False
-        for key, _ in events:
+        read_error: tuple[str, OSError] | None = None
+        for key, _mask in events:
             tag = key.data
+            if tag == "write_out":
+                _try_flush_stream("out")
+                continue
+            if tag == "write_err":
+                _try_flush_stream("err")
+                continue
             try:
                 chunk = os.read(key.fd, 65536)
             except BlockingIOError:
                 continue
-            except OSError:
-                sel.unregister(key.fileobj)
-                continue
+            except OSError as exc:
+                try:
+                    sel.unregister(key.fileobj)
+                except Exception:
+                    pass
+                read_error = (str(tag), exc)
+                break
             if not chunk:
                 if tag == "sentinel":
                     sentinel_eof = True
                 elif tag == "stdin":
                     cancelled = True
-                sel.unregister(key.fileobj)
+                try:
+                    sel.unregister(key.fileobj)
+                except Exception:
+                    pass
                 continue
             if tag == "out":
                 if out_bytes < max_stdout_bytes:
                     take = chunk[: max_stdout_bytes - out_bytes]
-                    _write_all(stdout_fd, take)
                     out_bytes += len(take)
+                    if out_write_open:
+                        out_pending.extend(take)
+                        _try_flush_stream("out")
             elif tag == "err":
                 if err_bytes < max_stderr_bytes:
                     take = chunk[: max_stderr_bytes - err_bytes]
-                    _write_all(stderr_fd, take)
                     err_bytes += len(take)
-        return cancelled
+                    if err_write_open:
+                        err_pending.extend(take)
+                        _try_flush_stream("err")
+        return cancelled, read_error
 
     try:
+        sentinel_r_fd, sentinel_w_fd = os.pipe()
+        os.set_blocking(sentinel_r_fd, False)
+
+        # Defer SIGTERM delivery across Popen + closing parent sentinel_w so an
+        # asynchronous signal cannot escape after spawn before `proc` is guarded.
+        _defer_term = True
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                start_new_session=True,
+                pass_fds=(sentinel_w_fd,),
+            )
+        except OSError as exc:
+            return {
+                "ok": False,
+                "rc": None,
+                "teardown_confirmed": True,
+                "error": f"{label}: failed to launch git: {exc}",
+            }
+        finally:
+            _close_sentinel_w()
+            _defer_term = False
+
+        if _term_requested:
+            raise KeyboardInterrupt("supervisor received SIGTERM")
+
         assert proc.stdout is not None and proc.stderr is not None
-        os.set_blocking(stdin_fd, False)
+        for fd in (stdin_fd, stdout_fd, stderr_fd):
+            try:
+                os.set_blocking(fd, False)
+            except OSError:
+                pass
         os.set_blocking(proc.stdout.fileno(), False)
         os.set_blocking(proc.stderr.fileno(), False)
         sel = selectors.DefaultSelector()
         sel.register(stdin_fd, selectors.EVENT_READ, "stdin")
         sel.register(proc.stdout, selectors.EVENT_READ, "out")
         sel.register(proc.stderr, selectors.EVENT_READ, "err")
-        sel.register(sentinel_r, selectors.EVENT_READ, "sentinel")
+        sel.register(sentinel_r_fd, selectors.EVENT_READ, "sentinel")
 
         watcher = _LeaderExitWatcher(proc.pid, backend)
         leader_exited = False
@@ -383,51 +590,88 @@ def run_supervised(cfg: dict[str, Any], *, stdin_fd: int, stdout_fd: int, stderr
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 teardown_done = True
-                unconfirmed, _reason = _abort_process_group(
-                    proc, sel, sentinel_r=sentinel_r, sentinel_eof=sentinel_eof, label=label
-                )
+                unconfirmed, abort_reason = _safe_abort()
                 return {
                     "ok": False,
                     "rc": None,
                     "teardown_confirmed": not unconfirmed,
-                    "error": f"{label}: timed out after {timeout}s",
+                    "error": _combine_errors(
+                        f"{label}: timed out after {timeout}s", abort_reason
+                    ),
                 }
             if watch_dir is not None and max_watch_bytes is not None:
                 used = _dir_storage_bytes(watch_dir)
                 if used > max_watch_bytes:
                     teardown_done = True
-                    unconfirmed, _reason = _abort_process_group(
-                        proc, sel, sentinel_r=sentinel_r, sentinel_eof=sentinel_eof, label=label
-                    )
+                    unconfirmed, abort_reason = _safe_abort()
                     return {
                         "ok": False,
                         "rc": None,
                         "teardown_confirmed": not unconfirmed,
-                        "error": (
+                        "error": _combine_errors(
                             f"{label}: fetched pack/object storage ({used} bytes) exceeded "
-                            f"limit ({max_watch_bytes} bytes)"
+                            f"limit ({max_watch_bytes} bytes)",
+                            abort_reason,
                         ),
                     }
             if sel.get_map():
                 events = sel.select(timeout=min(remaining, 0.05))
-                if _drain_ready(events):
+                cancelled, read_error = _drain_ready(events)
+                if read_error is not None:
+                    tag, read_exc = read_error
                     teardown_done = True
-                    unconfirmed, reason = _abort_process_group(
-                        proc, sel, sentinel_r=sentinel_r, sentinel_eof=sentinel_eof, label=label
-                    )
+                    unconfirmed, abort_reason = _safe_abort()
                     return {
                         "ok": False,
                         "rc": None,
                         "teardown_confirmed": not unconfirmed,
-                        "error": reason or f"{label}: cancelled by caller",
+                        "error": _combine_errors(
+                            f"{label}: failed reading {tag} stream ({read_exc})",
+                            abort_reason,
+                        ),
+                    }
+                if cancelled:
+                    teardown_done = True
+                    unconfirmed, abort_reason = _safe_abort()
+                    return {
+                        "ok": False,
+                        "rc": None,
+                        "teardown_confirmed": not unconfirmed,
+                        "error": _combine_errors(
+                            f"{label}: cancelled by caller", abort_reason
+                        ),
                     }
             else:
                 time.sleep(min(remaining, 0.01))
             leader_exited = watcher.probe()
 
-        # One bounded read pass before signaling so normal fast output is forwarded without starving killpg.
+        # One bounded read pass before signaling so normal fast output is queued without starving killpg.
         if sel.get_map():
-            _drain_ready(sel.select(timeout=0))
+            cancelled, read_error = _drain_ready(sel.select(timeout=0))
+            if read_error is not None:
+                tag, read_exc = read_error
+                teardown_done = True
+                unconfirmed, abort_reason = _safe_abort()
+                return {
+                    "ok": False,
+                    "rc": None,
+                    "teardown_confirmed": not unconfirmed,
+                    "error": _combine_errors(
+                        f"{label}: failed reading {tag} stream ({read_exc})",
+                        abort_reason,
+                    ),
+                }
+            if cancelled:
+                teardown_done = True
+                unconfirmed, abort_reason = _safe_abort()
+                return {
+                    "ok": False,
+                    "rc": None,
+                    "teardown_confirmed": not unconfirmed,
+                    "error": _combine_errors(
+                        f"{label}: cancelled by caller", abort_reason
+                    ),
+                }
 
         # Exclusive single-owner supervisor: child is guaranteed to be our unreaped zombie!
         sig_err = _signal_owned_group(proc.pid, label=label)
@@ -446,11 +690,11 @@ def run_supervised(cfg: dict[str, Any], *, stdin_fd: int, stdout_fd: int, stderr
                 "error": sig_err,
             }
 
-        # Drain remaining buffered stdout/stderr and confirm sentinel EOF.
+        # Drain remaining child stdout/stderr and confirm sentinel EOF.
         teardown_deadline = time.monotonic() + min(max(deadline - time.monotonic(), 1.0), 5.0)
         while True:
-            non_stdin = [k for k in sel.get_map().values() if k.data != "stdin"]
-            if not non_stdin and sentinel_eof:
+            child_keys = [k for k in sel.get_map().values() if k.data in _CHILD_READ_TAGS]
+            if not child_keys and sentinel_eof:
                 break
             teardown_rem = teardown_deadline - time.monotonic()
             if teardown_rem <= 0:
@@ -467,17 +711,62 @@ def run_supervised(cfg: dict[str, Any], *, stdin_fd: int, stdout_fd: int, stderr
                     "teardown_confirmed": False,
                     "error": f"{label}: helper process(es) did not terminate after SIGKILL; teardown unconfirmed",
                 }
-            if non_stdin:
-                _drain_ready(sel.select(timeout=min(teardown_rem, 0.05)))
+            if child_keys:
+                cancelled, read_error = _drain_ready(
+                    sel.select(timeout=min(teardown_rem, 0.05))
+                )
+                if read_error is not None:
+                    tag, read_exc = read_error
+                    primary = f"{label}: failed reading {tag} stream ({read_exc})"
+                    teardown_done = True
+                    if tag == "sentinel":
+                        try:
+                            waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
+                            if waited_pid == proc.pid:
+                                proc.returncode = os.waitstatus_to_exitcode(status)
+                        except ChildProcessError:
+                            pass
+                        return {
+                            "ok": False,
+                            "rc": None,
+                            "teardown_confirmed": False,
+                            "error": f"{primary}; teardown unconfirmed",
+                        }
+                    unconfirmed, abort_reason = _safe_abort()
+                    return {
+                        "ok": False,
+                        "rc": None,
+                        "teardown_confirmed": not unconfirmed,
+                        "error": _combine_errors(primary, abort_reason),
+                    }
+                if cancelled:
+                    teardown_done = True
+                    unconfirmed, abort_reason = _safe_abort()
+                    return {
+                        "ok": False,
+                        "rc": None,
+                        "teardown_confirmed": not unconfirmed,
+                        "error": _combine_errors(
+                            f"{label}: cancelled by caller", abort_reason
+                        ),
+                    }
             else:
-                ready, _, _ = select.select([sentinel_r], [], [], min(teardown_rem, 0.05))
+                ready, _, _ = select.select(
+                    [sentinel_r_fd], [], [], min(teardown_rem, 0.05)
+                )
                 if ready:
                     try:
-                        chunk = os.read(sentinel_r, 65536)
+                        chunk = os.read(sentinel_r_fd, 65536)
                     except BlockingIOError:
                         continue
                     except OSError as exc:
                         teardown_done = True
+                        try:
+                            waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
+                            if waited_pid == proc.pid:
+                                proc.returncode = os.waitstatus_to_exitcode(status)
+                        except ChildProcessError:
+                            pass
                         return {
                             "ok": False,
                             "rc": None,
@@ -487,9 +776,9 @@ def run_supervised(cfg: dict[str, Any], *, stdin_fd: int, stdout_fd: int, stderr
                     if not chunk:
                         sentinel_eof = True
 
-        teardown_done = True
         waited_pid, status = os.waitpid(proc.pid, 0)
         if waited_pid != proc.pid:
+            teardown_done = True
             return {
                 "ok": False,
                 "rc": None,
@@ -498,6 +787,42 @@ def run_supervised(cfg: dict[str, Any], *, stdin_fd: int, stdout_fd: int, stderr
             }
         rc = os.waitstatus_to_exitcode(status)
         proc.returncode = rc
+        teardown_done = True
+        teardown_confirmed_already = True
+
+        # Flush any remaining buffered diagnostics to the host (child teardown is already confirmed).
+        _sync_write_watchers()
+        flush_deadline = time.monotonic() + min(max(deadline - time.monotonic(), 1.0), 5.0)
+        while (out_pending and out_write_open) or (err_pending and err_write_open):
+            flush_rem = flush_deadline - time.monotonic()
+            if flush_rem <= 0:
+                return {
+                    "ok": False,
+                    "rc": None,
+                    "teardown_confirmed": True,
+                    "error": f"{label}: timed out flushing diagnostics to caller",
+                }
+            if not sel.get_map():
+                break
+            cancelled, read_error = _drain_ready(
+                sel.select(timeout=min(flush_rem, 0.05))
+            )
+            if read_error is not None:
+                tag, read_exc = read_error
+                return {
+                    "ok": False,
+                    "rc": None,
+                    "teardown_confirmed": True,
+                    "error": f"{label}: failed reading {tag} stream ({read_exc})",
+                }
+            if cancelled:
+                return {
+                    "ok": False,
+                    "rc": None,
+                    "teardown_confirmed": True,
+                    "error": f"{label}: cancelled by caller",
+                }
+
         if watch_dir is not None and max_watch_bytes is not None:
             used = _dir_storage_bytes(watch_dir)
             if used > max_watch_bytes:
@@ -512,70 +837,131 @@ def run_supervised(cfg: dict[str, Any], *, stdin_fd: int, stdout_fd: int, stderr
                 }
         return {"ok": True, "rc": rc, "teardown_confirmed": True, "error": None}
     except BaseException as exc:
-        unconfirmed = True
+        primary = f"{label}: supervisor error ({type(exc).__name__}: {exc})"
+        if proc is None:
+            return {
+                "ok": False,
+                "rc": None,
+                "teardown_confirmed": True,
+                "error": primary,
+            }
+        unconfirmed = not teardown_confirmed_already
         abort_reason: str | None = None
-        if not teardown_done and proc.returncode is None:
-            try:
-                unconfirmed, abort_reason = _abort_process_group(
-                    proc, sel, sentinel_r=sentinel_r, sentinel_eof=sentinel_eof, label=label
-                )
-            except Exception as abort_exc:
-                unconfirmed = True
-                abort_reason = f"abort failed: {abort_exc}"
+        if not teardown_done:
+            unconfirmed, abort_reason = _safe_abort()
+            teardown_done = True
         return {
             "ok": False,
             "rc": None,
             "teardown_confirmed": not unconfirmed,
-            "error": abort_reason or f"{label}: supervisor error ({type(exc).__name__}: {exc})",
+            "error": _combine_errors(primary, abort_reason),
         }
     finally:
         if watcher is not None:
             watcher.close()
         if sel is not None:
             sel.close()
-        os.close(sentinel_r)
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if proc.stderr is not None:
-            proc.stderr.close()
+        _close_sentinel_w()
+        _close_sentinel_r()
+        if proc is not None:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
 
 
-def main() -> int:
+def _parse_status_fd_arg(argv: list[str]) -> int | None:
+    for idx, arg in enumerate(argv):
+        if arg == "--status-fd" and idx + 1 < len(argv):
+            return int(argv[idx + 1])
+    return None
+
+
+def _read_config_line(stdin_fd: int, *, timeout: float = _STARTUP_CONFIG_TIMEOUT) -> bytes:
+    """Read one newline-terminated JSON config line with a bounded startup deadline."""
+    try:
+        os.set_blocking(stdin_fd, False)
+    except OSError:
+        pass
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"timed out waiting for supervisor config after {timeout}s")
+        ready, _, _ = select.select([stdin_fd], [], [], min(rem, 0.05))
+        if not ready:
+            continue
+        while len(buf) < _MAX_CONFIG_BYTES:
+            try:
+                ch = os.read(stdin_fd, 1)
+            except BlockingIOError:
+                break
+            if not ch:
+                return bytes(buf)
+            if ch == b"\n":
+                return bytes(buf)
+            buf.extend(ch)
+        if len(buf) >= _MAX_CONFIG_BYTES:
+            raise ValueError("supervisor config line exceeded maximum allowed size")
+
+
+def main(argv: list[str] | None = None) -> int:
+    global _term_requested, _defer_term
+    _term_requested = False
+    _defer_term = False
+
     if hasattr(signal, "SIGCHLD"):
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-    # Ignore SIGINT/SIGTERM only? No: handle SIGTERM cleanly via KeyboardInterrupt so abort runs!
-    def _on_sigterm(_signum: int, _frame: Any) -> None:
-        raise KeyboardInterrupt("supervisor received SIGTERM")
-
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _on_sigterm)
+
+    args = sys.argv[1:] if argv is None else argv
+    status_fd: int | None = _parse_status_fd_arg(args)
 
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()
     stderr_fd = sys.stderr.fileno()
 
-    buf = bytearray()
-    while True:
-        ch = os.read(stdin_fd, 1)
-        if not ch or ch == b"\n":
-            break
-        buf.extend(ch)
-    cfg = json.loads(buf.decode("utf-8"))
-    status_fd = int(cfg["status_fd"])
+    entered_run = False
     try:
-        result = run_supervised(cfg, stdin_fd=stdin_fd, stdout_fd=stdout_fd, stderr_fd=stderr_fd)
+        raw_cfg = _read_config_line(stdin_fd)
+        if not raw_cfg:
+            result: dict[str, Any] = {
+                "ok": False,
+                "rc": None,
+                "teardown_confirmed": True,
+                "error": "supervisor cancelled before config",
+            }
+        else:
+            cfg = json.loads(raw_cfg.decode("utf-8"))
+            if status_fd is None:
+                status_fd = int(cfg["status_fd"])
+            entered_run = True
+            result = run_supervised(
+                cfg, stdin_fd=stdin_fd, stdout_fd=stdout_fd, stderr_fd=stderr_fd
+            )
     except BaseException as exc:
         result = {
             "ok": False,
             "rc": None,
-            "teardown_confirmed": False,
+            "teardown_confirmed": not entered_run,
             "error": f"supervisor fatal ({type(exc).__name__}: {exc})",
         }
-    try:
-        _write_all(status_fd, (json.dumps(result) + "\n").encode("utf-8"))
-    finally:
-        os.close(status_fd)
-    return 0 if result.get("ok") else 1
+
+    if status_fd is not None:
+        _defer_term = True
+        try:
+            _write_all(status_fd, (json.dumps(result) + "\n").encode("utf-8"))
+        finally:
+            try:
+                os.close(status_fd)
+            except OSError:
+                pass
+            _defer_term = False
+    return 0 if result.get("ok") is True else 1
 
 
 if __name__ == "__main__":

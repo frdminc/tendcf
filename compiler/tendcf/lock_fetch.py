@@ -268,38 +268,10 @@ def _run_bounded_process(
     # Conservative default: mark unconfirmed before spawning, clear only on explicit confirmation.
     _set_unconfirmed("supervised child teardown not yet confirmed")
 
-    status_r, status_w = os.pipe()
-    sup_env = {"PATH": os.environ.get("PATH", os.defpath)}
-    try:
-        os.set_blocking(status_r, False)
-        sup = subprocess.Popen(
-            [sys.executable, "-I", "-S", str(_SUPERVISOR_SCRIPT)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=sup_env,
-            pass_fds=(status_w,),
-        )
-    except OSError as exc:
-        os.close(status_r)
-        _clear_unconfirmed_if_safe()
-        raise LockFetchError(f"{label}: failed to launch fetch supervisor: {exc}") from exc
-    finally:
-        # Single closing site for parent's write end of status pipe.
-        os.close(status_w)
-
-    cfg = {
-        "cmd": list(cmd),
-        "env": dict(env),
-        "timeout": float(timeout),
-        "label": label,
-        "max_stdout_bytes": int(max_stdout_bytes),
-        "max_stderr_bytes": int(max_stderr_bytes),
-        "watch_dir": str(watch_dir) if watch_dir is not None else None,
-        "max_watch_bytes": int(max_watch_bytes) if max_watch_bytes is not None else None,
-        "status_fd": status_w,
-    }
-    cfg_line = (json.dumps(cfg) + "\n").encode("utf-8")
+    status_r_fd: int | None = None
+    status_w_fd: int | None = None
+    sup: subprocess.Popen[bytes] | None = None
+    sel: selectors.BaseSelector | None = None
 
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
@@ -308,33 +280,67 @@ def _run_bounded_process(
     err_bytes = 0
     status_bytes = 0
     status_eof = False
-    sel: selectors.BaseSelector | None = None
     outer_deadline = time.monotonic() + timeout + 10.0
 
+    def _close_status_w() -> None:
+        nonlocal status_w_fd
+        if status_w_fd is not None:
+            fd = status_w_fd
+            status_w_fd = None
+            os.close(fd)
+
+    def _close_status_r() -> None:
+        nonlocal status_r_fd
+        if status_r_fd is not None:
+            fd = status_r_fd
+            status_r_fd = None
+            os.close(fd)
+
     def _close_sup_stdin() -> None:
-        if sup.stdin is not None and not sup.stdin.closed:
+        if sup is not None and sup.stdin is not None and not sup.stdin.closed:
             try:
                 sup.stdin.close()
             except OSError:
                 pass
 
+    def _close_sup_diag_pipes() -> None:
+        """Unregister and close supervisor stdout/stderr so backpressured pipes cannot stall cancel."""
+        if sup is None:
+            return
+        for pipe in (sup.stdout, sup.stderr):
+            if pipe is None:
+                continue
+            if sel is not None:
+                try:
+                    sel.unregister(pipe)
+                except Exception:
+                    pass
+            if not pipe.closed:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
     def _drain_status_on_cancel(wait_s: float = 5.0) -> dict[str, Any] | None:
-        """Close supervisor stdin (requesting cancel) and wait boundedly for teardown status."""
+        """Close supervisor stdin and diagnostic pipes, then wait boundedly for teardown status."""
         nonlocal status_bytes, status_eof
         _close_sup_stdin()
+        _close_sup_diag_pipes()
+        if status_r_fd is None:
+            return None
         cancel_deadline = time.monotonic() + wait_s
         while not status_eof:
             rem = cancel_deadline - time.monotonic()
             if rem <= 0:
                 break
             try:
-                ready, _, _ = select.select([status_r], [], [], min(rem, 0.05))
+                ready, _, _ = select.select([status_r_fd], [], [], min(rem, 0.05))
             except Exception:
                 break
             if not ready:
                 continue
             try:
-                chunk = os.read(status_r, 65536)
+                chunk = os.read(status_r_fd, 65536)
             except BlockingIOError:
                 continue
             except OSError:
@@ -385,7 +391,45 @@ def _run_bounded_process(
                     status_chunks.append(take)
                     status_bytes += len(take)
 
+    status_r_fd, status_w_fd = os.pipe()
     try:
+        os.set_blocking(status_r_fd, False)
+        cfg = {
+            "cmd": list(cmd),
+            "env": dict(env),
+            "timeout": float(timeout),
+            "label": label,
+            "max_stdout_bytes": int(max_stdout_bytes),
+            "max_stderr_bytes": int(max_stderr_bytes),
+            "watch_dir": str(watch_dir) if watch_dir is not None else None,
+            "max_watch_bytes": int(max_watch_bytes) if max_watch_bytes is not None else None,
+            "status_fd": status_w_fd,
+        }
+        cfg_line = (json.dumps(cfg) + "\n").encode("utf-8")
+        sup_env = {"PATH": os.environ.get("PATH", os.defpath)}
+        try:
+            sup = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    str(_SUPERVISOR_SCRIPT),
+                    "--status-fd",
+                    str(status_w_fd),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=sup_env,
+                pass_fds=(status_w_fd,),
+            )
+        except OSError as exc:
+            _clear_unconfirmed_if_safe()
+            raise LockFetchError(f"{label}: failed to launch fetch supervisor: {exc}") from exc
+        finally:
+            # Single closing site for parent's write end of status pipe.
+            _close_status_w()
+
         assert sup.stdin is not None and sup.stdout is not None and sup.stderr is not None
         sup.stdin.write(cfg_line)
         sup.stdin.flush()
@@ -395,7 +439,7 @@ def _run_bounded_process(
         sel = selectors.DefaultSelector()
         sel.register(sup.stdout, selectors.EVENT_READ, "out")
         sel.register(sup.stderr, selectors.EVENT_READ, "err")
-        sel.register(status_r, selectors.EVENT_READ, "status")
+        sel.register(status_r_fd, selectors.EVENT_READ, "status")
 
         while sel.get_map():
             rem = outer_deadline - time.monotonic()
@@ -405,9 +449,16 @@ def _run_bounded_process(
                 if confirmed:
                     _clear_unconfirmed_if_safe()
                 else:
-                    _set_unconfirmed("supervisor did not confirm teardown before outer deadline")
+                    _set_unconfirmed(
+                        str(verdict.get("error"))
+                        if isinstance(verdict, dict) and verdict.get("error")
+                        else "supervisor did not confirm teardown before outer deadline"
+                    )
+                err_msg = f"{label}: timed out after {timeout}s"
+                if isinstance(verdict, dict) and verdict.get("error") and str(verdict["error"]) not in err_msg:
+                    err_msg = f"{err_msg}; teardown error: {verdict['error']}"
                 raise LockFetchError(
-                    f"{label}: timed out after {timeout}s",
+                    err_msg,
                     teardown_unconfirmed=not confirmed,
                 )
             _drain_ready(sel.select(timeout=min(rem, 0.05)))
@@ -428,27 +479,42 @@ def _run_bounded_process(
                 teardown_unconfirmed=True,
             ) from exc
 
-        confirmed = isinstance(verdict, dict) and verdict.get("teardown_confirmed") is True
+        if not isinstance(verdict, dict):
+            _set_unconfirmed("supervisor status record is not a JSON object")
+            raise LockFetchError(
+                f"{label}: invalid fetch supervisor status; teardown unconfirmed",
+                teardown_unconfirmed=True,
+            )
+
+        confirmed = verdict.get("teardown_confirmed") is True
         if confirmed:
             _clear_unconfirmed_if_safe()
         else:
             err_msg = (
                 str(verdict.get("error"))
-                if isinstance(verdict, dict) and verdict.get("error")
+                if verdict.get("error")
                 else "supervisor reported unconfirmed teardown"
             )
             _set_unconfirmed(err_msg)
 
-        if not isinstance(verdict, dict) or not verdict.get("ok"):
+        if verdict.get("ok") is not True:
             err_msg = (
                 str(verdict.get("error"))
-                if isinstance(verdict, dict) and verdict.get("error")
+                if verdict.get("error")
                 else f"{label}: supervised process failed"
             )
             raise LockFetchError(err_msg, teardown_unconfirmed=not confirmed)
 
+        if not confirmed:
+            err_msg = (
+                str(verdict.get("error"))
+                if verdict.get("error")
+                else f"{label}: fetch supervisor reported ok without confirming teardown"
+            )
+            raise LockFetchError(err_msg, teardown_unconfirmed=True)
+
         rc = verdict.get("rc")
-        if not isinstance(rc, int):
+        if not isinstance(rc, int) or isinstance(rc, bool):
             _set_unconfirmed("supervisor returned non-integer exit status")
             raise LockFetchError(
                 f"{label}: invalid exit status from fetch supervisor",
@@ -458,7 +524,10 @@ def _run_bounded_process(
     except LockFetchError:
         raise
     except BaseException as exc:
-        # Cancel supervisor cleanly via stdin EOF; never let cancel errors replace primary exception.
+        if sup is None:
+            _clear_unconfirmed_if_safe()
+            raise
+        # Cancel supervisor cleanly via stdin EOF + closing diagnostic pipes; never mask primary exc.
         try:
             verdict = _drain_status_on_cancel(wait_s=5.0)
             if verdict is not None and verdict.get("teardown_confirmed") is True:
@@ -475,29 +544,34 @@ def _run_bounded_process(
         raise
     finally:
         _close_sup_stdin()
+        _close_sup_diag_pipes()
         if sel is not None:
             try:
                 sel.close()
             except Exception:
                 pass
         try:
-            os.close(status_r)
+            _close_status_w()
         except OSError:
             pass
-        if sup.stdout is not None:
-            try:
-                sup.stdout.close()
-            except OSError:
-                pass
-        if sup.stderr is not None:
-            try:
-                sup.stderr.close()
-            except OSError:
-                pass
         try:
-            sup.wait(timeout=2.0)
-        except Exception:
+            _close_status_r()
+        except OSError:
             pass
+        if sup is not None:
+            try:
+                sup.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    sup.kill()
+                except OSError:
+                    pass
+                try:
+                    sup.wait(timeout=2.0)
+                except Exception:
+                    pass
+            except Exception:
+                pass
 
 
 def _init_ephemeral_bare_repo(bare_repo: Path, *, hash_len: int, timeout: float) -> None:
@@ -725,9 +799,15 @@ def fetch_locked_input_from_remote(
                     f"teardown could not be confirmed ({reason})"
                 )
             else:
+                detail = str(primary_exc) if primary_exc is not None else str(reason)
+                extra = (
+                    f" ({reason})"
+                    if primary_exc is not None and reason and str(reason) not in detail
+                    else ""
+                )
                 raise LockFetchError(
-                    f"{primary_exc or reason}; temporary fetch directory {td_path} was retained "
-                    "because child process teardown could not be confirmed",
+                    f"{detail}; temporary fetch directory {td_path} was retained "
+                    f"because child process teardown could not be confirmed{extra}",
                     teardown_unconfirmed=True,
                 ) from primary_exc
         else:

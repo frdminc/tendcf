@@ -2267,3 +2267,585 @@ def test_issue139_supervisor_unit_hardening(
     sr_m4, sw_m4 = m4_pipes[0]
     assert closed_fds.count(sr_m4) == 1, f"status_r close count != 1: {closed_fds!r}"
     assert closed_fds.count(sw_m4) == 1, f"status_w close count != 1: {closed_fds!r}"
+
+
+def test_issue139_r5_boundary_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5 regressions: M1 full-pipe cancel, M2 startup/spawn interrupts, M3 dual-error preservation,
+    M4 stderr read-error teardown (distinct from EAGAIN), and L1 strict status validation.
+    """
+    import errno as errno_mod
+    import json as json_mod
+    import selectors as selectors_mod
+    import signal as signal_mod
+    import socket as socket_mod
+    import tendcf._fetch_supervisor as sup_mod
+    import tendcf.lock_fetch as lf_mod
+    from tendcf.lockfile import LockedInput
+
+    real_pipe = os.pipe
+    real_close = os.close
+    real_popen = subprocess.Popen
+    real_read = os.read
+    real_killpg = os.killpg
+    base_env = {"PATH": os.environ.get("PATH", os.defpath)}
+
+    # --- 1. R5 M1: filled diagnostic stdout pipe does NOT stall cancellation or teardown confirmation ---
+    # Launch the real `_fetch_supervisor.py` subprocess; child floods >256 KiB to stdout while
+    # consumer intentionally NEVER reads stdout, then consumer closes stdin+stdout and asserts
+    # prompt (<2s) `teardown_confirmed: true` on status_r and immediate death of child helper.
+    m1_sock_dir = Path("/tmp") / f"tcf139-r5m1-{os.getpid()}-{time.time_ns()}"
+    m1_sock_dir.mkdir(mode=0o700)
+    m1_sock = m1_sock_dir / "flood.sock"
+    m1_srv = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+    m1_sup: subprocess.Popen[bytes] | None = None
+    m1_sr, m1_sw = os.pipe()
+    try:
+        m1_srv.bind(str(m1_sock))
+        m1_srv.listen(1)
+        m1_srv.settimeout(5.0)
+        flood_code = (
+            "import socket, sys, time\n"
+            f"s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect({str(m1_sock)!r})\n"
+            "s.sendall(b'FLOOD')\n"
+            "chunk = b'A' * 65536\n"
+            "for _ in range(8):\n"
+            "    try:\n"
+            "        sys.stdout.buffer.write(chunk); sys.stdout.buffer.flush()\n"
+            "    except BrokenPipeError:\n"
+            "        break\n"
+            "time.sleep(60)\n"
+        )
+        m1_sup = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                str(lf_mod._SUPERVISOR_SCRIPT),
+                "--status-fd",
+                str(m1_sw),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=base_env,
+            pass_fds=(m1_sw,),
+        )
+        os.close(m1_sw)
+        m1_sw = -1
+        assert m1_sup.stdin is not None and m1_sup.stdout is not None and m1_sup.stderr is not None
+        m1_cfg = {
+            "cmd": [sys.executable, "-c", flood_code],
+            "env": base_env,
+            "timeout": 30.0,
+            "label": "r5-m1-full-pipe",
+            "max_stdout_bytes": 512 * 1024,
+            "max_stderr_bytes": 65536,
+            "watch_dir": None,
+            "max_watch_bytes": None,
+            "status_fd": m1_sw,
+        }
+        m1_sup.stdin.write((json_mod.dumps(m1_cfg) + "\n").encode("utf-8"))
+        m1_sup.stdin.flush()
+        conn, _ = m1_srv.accept()
+        try:
+            assert conn.recv(16) == b"FLOOD"
+            # Let the child fill the kernel stdout pipe completely (consumer is NOT reading stdout!).
+            time.sleep(0.2)
+            t0 = time.monotonic()
+            # Request cancel via stdin EOF ONLY (without even draining stdout first) to prove
+            # supervisor loop is decoupled from host stdout backpressure!
+            m1_sup.stdin.close()
+            raw_status = b""
+            while True:
+                part = os.read(m1_sr, 65536)
+                if not part:
+                    break
+                raw_status += part
+            elapsed = time.monotonic() - t0
+            verdict_m1 = json_mod.loads(raw_status.decode("utf-8"))
+            assert elapsed < 2.5, f"full stdout pipe stalled cancel for {elapsed:.2f}s"
+            assert verdict_m1["ok"] is False
+            assert verdict_m1["teardown_confirmed"] is True
+            assert "cancelled by caller" in str(verdict_m1["error"])
+            conn.settimeout(2.0)
+            assert conn.recv(16) == b""
+        finally:
+            conn.close()
+        assert m1_sup.wait(timeout=3.0) == 1
+    finally:
+        m1_srv.close()
+        if m1_sup is not None:
+            for p_stream in (m1_sup.stdin, m1_sup.stdout, m1_sup.stderr):
+                if p_stream is not None and not p_stream.closed:
+                    try:
+                        p_stream.close()
+                    except OSError:
+                        pass
+            if m1_sup.returncode is None:
+                m1_sup.kill()
+                m1_sup.wait(timeout=3.0)
+        for fd in (m1_sr, m1_sw):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        shutil.rmtree(m1_sock_dir, ignore_errors=True)
+
+    # Also test host-side `_run_bounded_process` cancel under a filled stdout pipe:
+    # host cancels via KeyboardInterrupt while child floods stdout -> prompt confirmed teardown!
+    m1_host_state: dict[str, Any] = {"unconfirmed": False, "reason": None}
+    orig_sel_cls = selectors_mod.DefaultSelector
+
+    class _CancelAfterBytesSelector(orig_sel_cls):  # type: ignore[misc, valid-type]
+        def __init__(self) -> None:
+            super().__init__()
+            self._calls = 0
+
+        def select(self, timeout: float | None = None) -> list[Any]:
+            self._calls += 1
+            if self._calls == 1:
+                time.sleep(0.15)
+                raise KeyboardInterrupt("host cancel while stdout pipe filled")
+            return super().select(timeout)
+
+    flood_host_code = (
+        "import sys, time\n"
+        "chunk = b'B' * 65536\n"
+        "for _ in range(8):\n"
+        "    try:\n"
+        "        sys.stdout.buffer.write(chunk); sys.stdout.buffer.flush()\n"
+        "    except BrokenPipeError:\n"
+        "        break\n"
+        "time.sleep(60)\n"
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(selectors_mod, "DefaultSelector", _CancelAfterBytesSelector)
+        t0_h = time.monotonic()
+        with pytest.raises(KeyboardInterrupt, match="host cancel while stdout pipe filled"):
+            _run_bounded_process(
+                [sys.executable, "-c", flood_host_code],
+                env=base_env,
+                timeout=30.0,
+                label="r5-m1-host-cancel",
+                max_stdout_bytes=512 * 1024,
+                teardown_state=m1_host_state,
+            )
+        elapsed_h = time.monotonic() - t0_h
+    assert elapsed_h < 2.5, f"host cancel stalled for {elapsed_h:.2f}s"
+    assert m1_host_state["unconfirmed"] is False
+
+    # --- 2. R5 M2a: interruption in json.dumps AND interruption right after Popen release all FDs & child ---
+    m2a_pipes: list[tuple[int, int]] = []
+    m2a_closed: list[int] = []
+    m2a_spawned: list[subprocess.Popen[bytes]] = []
+
+    def _rec_pipe_m2a() -> tuple[int, int]:
+        pair = real_pipe()
+        m2a_pipes.append(pair)
+        return pair
+
+    def _rec_close_m2a(fd: int) -> None:
+        m2a_closed.append(fd)
+        real_close(fd)
+
+    def _rec_popen_m2a(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        p = real_popen(*args, **kwargs)
+        m2a_spawned.append(p)
+        return p
+
+    # 2a-i: KeyboardInterrupt inside json.dumps releases both status pipe ends and spawns no child.
+    m2a_state_i: dict[str, Any] = {"unconfirmed": False, "reason": None}
+    with monkeypatch.context() as mp:
+        mp.setattr(lf_mod.os, "pipe", _rec_pipe_m2a)
+        mp.setattr(lf_mod.os, "close", _rec_close_m2a)
+        mp.setattr(lf_mod.subprocess, "Popen", _rec_popen_m2a)
+        mp.setattr(
+            lf_mod.json,
+            "dumps",
+            lambda *_a, **_kw: (_ for _ in ()).throw(KeyboardInterrupt("interrupt in json.dumps")),
+        )
+        with pytest.raises(KeyboardInterrupt, match="interrupt in json.dumps"):
+            _run_bounded_process(
+                [sys.executable, "-c", "pass"],
+                env=base_env,
+                timeout=5.0,
+                label="r5-m2-json-kbint",
+                teardown_state=m2a_state_i,
+            )
+    sr_i, sw_i = m2a_pipes[0]
+    assert m2a_closed.count(sr_i) == 1 and m2a_closed.count(sw_i) == 1
+    assert not m2a_spawned
+    assert m2a_state_i["unconfirmed"] is False
+    for fd_chk in (sr_i, sw_i):
+        with pytest.raises(OSError) as fstat_e:
+            os.fstat(fd_chk)
+        assert fstat_e.value.errno == errno_mod.EBADF
+
+    # 2a-ii: KeyboardInterrupt right after Popen returns (before config line is written) cancels
+    # supervisor cleanly via stdin EOF, reaps child, and closes all descriptors.
+    m2a_pipes.clear()
+    m2a_closed.clear()
+    m2a_spawned.clear()
+    m2a_state_ii: dict[str, Any] = {"unconfirmed": False, "reason": None}
+
+    def _popen_fail_stdin_write(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        p = real_popen(*args, **kwargs)
+        m2a_spawned.append(p)
+        orig_stdin = p.stdin
+
+        class _InterruptStdin:
+            @property
+            def closed(self) -> bool:
+                return orig_stdin.closed if orig_stdin is not None else True
+
+            def write(self, _data: bytes) -> int:
+                raise KeyboardInterrupt("interrupt right after Popen")
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                if orig_stdin is not None and not orig_stdin.closed:
+                    orig_stdin.close()
+
+        p.stdin = _InterruptStdin()  # type: ignore[assignment]
+        return p
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lf_mod.os, "pipe", _rec_pipe_m2a)
+        mp.setattr(lf_mod.os, "close", _rec_close_m2a)
+        mp.setattr(lf_mod.subprocess, "Popen", _popen_fail_stdin_write)
+        with pytest.raises(KeyboardInterrupt, match="interrupt right after Popen"):
+            _run_bounded_process(
+                [sys.executable, "-c", "pass"],
+                env=base_env,
+                timeout=5.0,
+                label="r5-m2-post-popen-kbint",
+                teardown_state=m2a_state_ii,
+            )
+    assert len(m2a_spawned) == 1
+    assert m2a_spawned[0].returncode is not None
+    sr_ii, sw_ii = m2a_pipes[0]
+    assert m2a_closed.count(sr_ii) == 1 and m2a_closed.count(sw_ii) == 1
+    assert m2a_state_ii["unconfirmed"] is False
+
+    # --- 3. R5 M2b: SIGTERM delivered during supervisor's Popen handoff aborts the sessioned Git child ---
+    m2b_children: list[subprocess.Popen[bytes]] = []
+    in_r_b, in_w_b = os.pipe()
+    out_r_b, out_w_b = os.pipe()
+    err_r_b, err_w_b = os.pipe()
+    try:
+        def _popen_triggers_sigterm(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+            p = real_popen(*args, **kwargs)
+            m2b_children.append(p)
+            # Simulate asynchronous SIGTERM arriving immediately after child spawn while `_defer_term` is active.
+            sup_mod._on_sigterm(signal_mod.SIGTERM, None)
+            return p
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sup_mod, "_term_requested", False)
+            mp.setattr(sup_mod, "_defer_term", False)
+            mp.setattr(sup_mod.subprocess, "Popen", _popen_triggers_sigterm)
+            res_m2b = sup_mod.run_supervised(
+                {
+                    "cmd": [sys.executable, "-c", "import time; time.sleep(60)"],
+                    "env": base_env,
+                    "timeout": 5.0,
+                    "label": "r5-m2b-sigterm-spawn",
+                    "max_stdout_bytes": 4096,
+                    "max_stderr_bytes": 4096,
+                    "watch_dir": None,
+                    "max_watch_bytes": None,
+                },
+                stdin_fd=in_r_b,
+                stdout_fd=out_w_b,
+                stderr_fd=err_w_b,
+            )
+        assert res_m2b["ok"] is False
+        assert res_m2b["teardown_confirmed"] is True
+        assert "SIGTERM" in str(res_m2b["error"])
+        assert len(m2b_children) == 1 and m2b_children[0].returncode is not None
+    finally:
+        sup_mod._term_requested = False
+        sup_mod._defer_term = False
+        for p in m2b_children:
+            if p.returncode is None:
+                try:
+                    real_killpg(p.pid, signal_mod.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=3.0)
+                except Exception:
+                    pass
+        for fd in (in_r_b, in_w_b, out_r_b, out_w_b, err_r_b, err_w_b):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    # --- 4. R5 M3: preserve BOTH primary cause and secondary abort failure (selector error + timeout) ---
+    # 4a: selector error followed by abort exception preserves both reasons.
+    m3a_children: list[subprocess.Popen[bytes]] = []
+    in_r_3a, in_w_3a = os.pipe()
+    out_r_3a, out_w_3a = os.pipe()
+    err_r_3a, err_w_3a = os.pipe()
+    try:
+        class _BoomSelector(orig_sel_cls):  # type: ignore[misc, valid-type]
+            def select(self, timeout: float | None = None) -> list[Any]:
+                raise RuntimeError("primary selector boom")
+
+        def _track_m3a(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+            p = real_popen(*args, **kwargs)
+            m3a_children.append(p)
+            return p
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sup_mod.subprocess, "Popen", _track_m3a)
+            mp.setattr(sup_mod.selectors, "DefaultSelector", _BoomSelector)
+            mp.setattr(
+                sup_mod,
+                "_abort_process_group",
+                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("secondary abort boom")),
+            )
+            res_m3a = sup_mod.run_supervised(
+                {
+                    "cmd": [sys.executable, "-c", "import time; time.sleep(60)"],
+                    "env": base_env,
+                    "timeout": 5.0,
+                    "label": "r5-m3-sel-and-abort",
+                    "max_stdout_bytes": 4096,
+                    "max_stderr_bytes": 4096,
+                    "watch_dir": None,
+                    "max_watch_bytes": None,
+                },
+                stdin_fd=in_r_3a,
+                stdout_fd=out_w_3a,
+                stderr_fd=err_w_3a,
+            )
+        assert res_m3a["ok"] is False and res_m3a["teardown_confirmed"] is False
+        assert "primary selector boom" in str(res_m3a["error"])
+        assert "secondary abort boom" in str(res_m3a["error"])
+    finally:
+        for p in m3a_children:
+            if p.returncode is None:
+                try:
+                    real_killpg(p.pid, signal_mod.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=3.0)
+                except Exception:
+                    pass
+        for fd in (in_r_3a, in_w_3a, out_r_3a, out_w_3a, err_r_3a, err_w_3a):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    # 4b: timeout followed by failed teardown preserves BOTH timeout and teardown failure
+    # in the supervisor status record AND in the fetch_locked_input_from_remote diagnostic.
+    m3b_children: list[subprocess.Popen[bytes]] = []
+    in_r_3b, in_w_3b = os.pipe()
+    out_r_3b, out_w_3b = os.pipe()
+    err_r_3b, err_w_3b = os.pipe()
+    try:
+        def _track_m3b(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+            p = real_popen(*args, **kwargs)
+            m3b_children.append(p)
+            return p
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sup_mod.subprocess, "Popen", _track_m3b)
+            mp.setattr(
+                sup_mod,
+                "_abort_process_group",
+                lambda *_a, **_kw: (True, "killpg EPERM on live helper"),
+            )
+            res_m3b = sup_mod.run_supervised(
+                {
+                    "cmd": [sys.executable, "-c", "import time; time.sleep(60)"],
+                    "env": base_env,
+                    "timeout": 0.1,
+                    "label": "r5-m3-timeout-abort",
+                    "max_stdout_bytes": 4096,
+                    "max_stderr_bytes": 4096,
+                    "watch_dir": None,
+                    "max_watch_bytes": None,
+                },
+                stdin_fd=in_r_3b,
+                stdout_fd=out_w_3b,
+                stderr_fd=err_w_3b,
+            )
+        assert res_m3b["ok"] is False and res_m3b["teardown_confirmed"] is False
+        assert "timed out after 0.1s" in str(res_m3b["error"])
+        assert "killpg EPERM on live helper" in str(res_m3b["error"])
+    finally:
+        for p in m3b_children:
+            if p.returncode is None:
+                try:
+                    real_killpg(p.pid, signal_mod.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=3.0)
+                except Exception:
+                    pass
+        for fd in (in_r_3b, in_w_3b, out_r_3b, out_w_3b, err_r_3b, err_w_3b):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    # Verify CLI-level LockFetchError preserves BOTH primary timeout and teardown error + retained dir.
+    fake_m3_sup = tmp_path / "fake_m3_timeout_teardown_sup.py"
+    fake_m3_sup.write_text(
+        "import json, os, sys\n"
+        "sfd = int(sys.argv[sys.argv.index('--status-fd') + 1])\n"
+        "sys.stdin.readline()\n"
+        "payload = {'ok': False, 'rc': None, 'teardown_confirmed': False, "
+        "'error': 'r5-m3-cli: timed out after 0.1s; teardown error: killpg EPERM on live helper'}\n"
+        "os.write(sfd, (json.dumps(payload) + '\\n').encode('utf-8'))\n"
+        "os.close(sfd)\n",
+        encoding="utf-8",
+    )
+    m3_retained: list[Path] = []
+    orig_mkdtemp_m3 = lf_mod.tempfile.mkdtemp
+    dummy_locked_r5 = LockedInput(
+        name="tendcf",
+        type="git",
+        namespace=None,
+        url="https://github.com/frdminc/tendcf",
+        ref="master",
+        rev="a" * 40,
+        tree="b" * 40,
+    )
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(lf_mod, "_SUPERVISOR_SCRIPT", fake_m3_sup)
+            mp.setattr(
+                lf_mod.tempfile,
+                "mkdtemp",
+                lambda *a, **kw: (m3_retained.append(Path(d := orig_mkdtemp_m3(*a, **kw))) or d),
+            )
+            mp.setattr(lf_mod, "_init_ephemeral_bare_repo", lambda *_a, **_kw: None)
+            with pytest.raises(LockFetchError) as cli_m3_err:
+                fetch_locked_input_from_remote(
+                    dummy_locked_r5, _make_private_dir(tmp_path / "r5m3-cache"), timeout=5.0
+                )
+        msg_m3 = str(cli_m3_err.value)
+        assert "timed out after 0.1s" in msg_m3
+        assert "killpg EPERM on live helper" in msg_m3
+        assert len(m3_retained) == 1 and str(m3_retained[0]) in msg_m3 and m3_retained[0].exists()
+    finally:
+        for d in m3_retained:
+            if d.exists():
+                shutil.rmtree(d)
+
+    # --- 5. R5 M4: stderr read OSError triggers controlled teardown & fails (distinct from BlockingIOError) ---
+    m4_err_fd: list[int] = []
+    m4_err_reads = 0
+    m4_eagain_seen = False
+    m4_children: list[subprocess.Popen[bytes]] = []
+    in_r_4, in_w_4 = os.pipe()
+    out_r_4, out_w_4 = os.pipe()
+    err_r_4, err_w_4 = os.pipe()
+    try:
+        def _track_m4(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+            p = real_popen(*args, **kwargs)
+            m4_children.append(p)
+            assert p.stderr is not None
+            m4_err_fd.append(p.stderr.fileno())
+            return p
+
+        def _faulty_stderr_read(fd: int, n: int) -> bytes:
+            nonlocal m4_err_reads, m4_eagain_seen
+            if m4_err_fd and fd == m4_err_fd[0]:
+                m4_err_reads += 1
+                if m4_err_reads == 1:
+                    m4_eagain_seen = True
+                    raise BlockingIOError(errno_mod.EAGAIN, "would block")
+                if m4_err_reads == 2:
+                    raise OSError(errno_mod.EIO, "simulated stderr transport I/O error")
+            return real_read(fd, n)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sup_mod.subprocess, "Popen", _track_m4)
+            mp.setattr(sup_mod.os, "read", _faulty_stderr_read)
+            res_m4 = sup_mod.run_supervised(
+                {
+                    "cmd": [
+                        sys.executable,
+                        "-c",
+                        "import sys, time; sys.stderr.write('important git error\\n'); "
+                        "sys.stderr.flush(); time.sleep(60)",
+                    ],
+                    "env": base_env,
+                    "timeout": 5.0,
+                    "label": "r5-m4-stderr-read-err",
+                    "max_stdout_bytes": 4096,
+                    "max_stderr_bytes": 4096,
+                    "watch_dir": None,
+                    "max_watch_bytes": None,
+                },
+                stdin_fd=in_r_4,
+                stdout_fd=out_w_4,
+                stderr_fd=err_w_4,
+            )
+        assert m4_eagain_seen, "would-block path was not exercised before EIO"
+        assert res_m4["ok"] is False
+        assert res_m4["teardown_confirmed"] is True
+        assert "failed reading err stream" in str(res_m4["error"])
+        assert "simulated stderr transport I/O error" in str(res_m4["error"])
+        assert len(m4_children) == 1 and m4_children[0].returncode is not None
+    finally:
+        for p in m4_children:
+            if p.returncode is None:
+                try:
+                    real_killpg(p.pid, signal_mod.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=3.0)
+                except Exception:
+                    pass
+        for fd in (in_r_4, in_w_4, out_r_4, out_w_4, err_r_4, err_w_4):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    # --- 6. R5 L1: host rejects contradictory / non-literal success status records ---
+    bad_records = [
+        {"ok": True, "rc": 0, "teardown_confirmed": False, "error": None},
+        {"ok": 1, "rc": 0, "teardown_confirmed": True, "error": None},
+        {"ok": True, "rc": True, "teardown_confirmed": True, "error": None},
+        {"ok": True, "rc": 0, "teardown_confirmed": 1, "error": None},
+    ]
+    for idx, bad_payload in enumerate(bad_records):
+        fake_l1_sup = tmp_path / f"fake_l1_sup_{idx}.py"
+        fake_l1_sup.write_text(
+            "import json, os, sys\n"
+            "sfd = int(sys.argv[sys.argv.index('--status-fd') + 1])\n"
+            "sys.stdin.readline()\n"
+            f"os.write(sfd, ({json_mod.dumps(bad_payload)!r} + '\\n').encode('utf-8'))\n"
+            "os.close(sfd)\n",
+            encoding="utf-8",
+        )
+        l1_state: dict[str, Any] = {"unconfirmed": False, "reason": None}
+        with monkeypatch.context() as mp:
+            mp.setattr(lf_mod, "_SUPERVISOR_SCRIPT", fake_l1_sup)
+            with pytest.raises(LockFetchError) as l1_err:
+                _run_bounded_process(
+                    [sys.executable, "-c", "pass"],
+                    env=base_env,
+                    timeout=5.0,
+                    label=f"r5-l1-bad-{idx}",
+                    teardown_state=l1_state,
+                )
+        if bad_payload["teardown_confirmed"] is not True or isinstance(bad_payload["rc"], bool):
+            assert l1_err.value.teardown_unconfirmed is True
+            assert l1_state["unconfirmed"] is True
