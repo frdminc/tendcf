@@ -1484,11 +1484,34 @@ def test_round3_regressions_a1_a3_a4_a5_a6(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _git_subcommand_from_argv(argv: list[str]) -> tuple[str, str | None]:
+    """Return (executable_basename, git_subcommand_or_none) for a Trace2 child_start argv."""
+    if not argv:
+        return "", None
+    # Local git-upload-pack can appear as a single shell-like token ("git-upload-pack '/path'").
+    head = argv[0].split()[0]
+    exe = os.path.basename(head)
+    if exe != "git":
+        return exe, None
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"):
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return exe, tok
+    return exe, None
+
+
 def test_issue139_fetch_disables_auto_maintenance_and_trace2_spawns_none(tmp_path: Path) -> None:
     from tendcf.input_cache import _offline_git_base_cmd
     from tendcf.lock_fetch import _NO_AUTO_MAINTENANCE_GIT_CONFIG, _init_ephemeral_bare_repo
 
-    upstream = tmp_path / "upstream"
+    # Deliberately name the upstream path with "maintenance" to verify L2 (no false positive on paths).
+    upstream = tmp_path / "maintenance-fixture"
     rev, tree = _init_git_repo(upstream, {"README.md": (b"hello\n", 0o644)}, branch="master")
 
     bare = tmp_path / "ephemeral" / "repo.git"
@@ -1529,7 +1552,7 @@ def test_issue139_fetch_disables_auto_maintenance_and_trace2_spawns_none(tmp_pat
         assert val == expected
 
     # 2. Deterministic Git Trace2 check: real local fetch using the hardened bare repo + config flags
-    # must never spawn `git maintenance` or `git gc` child processes, while still fetching commit+tree.
+    # must record actual transport/unpack children (positive control) and ZERO maintenance/gc subcommands.
     trace_path = tmp_path / "trace2.jsonl"
     fetch_env = {
         **_online_https_git_env(bare),
@@ -1548,10 +1571,14 @@ def test_issue139_fetch_disables_auto_maintenance_and_trace2_spawns_none(tmp_pat
         for line in trace_path.read_text(encoding="utf-8").splitlines()
         if line.strip() and json.loads(line).get("event") == "child_start"
     ]
-    for argv in spawned_argvs:
-        joined = " ".join(str(a) for a in argv)
-        assert "maintenance" not in joined, f"unexpected maintenance child spawned: {argv!r}"
-        assert " gc" not in f" {joined}", f"unexpected gc child spawned: {argv!r}"
+    assert spawned_argvs, "Trace2 recorded zero child_start events"
+    parsed = [_git_subcommand_from_argv([str(a) for a in argv]) for argv in spawned_argvs]
+    observed_cmds = {sub or exe for exe, sub in parsed}
+    expected_transport_cmds = {"git-upload-pack", "pack-objects", "index-pack", "unpack-objects", "rev-list"}
+    assert observed_cmds & expected_transport_cmds, f"expected transport child in Trace2, got {parsed!r}"
+    for exe, sub in parsed:
+        assert sub not in ("maintenance", "gc"), f"unexpected maintenance/gc subcommand: {(exe, sub)!r}"
+        assert exe not in ("git-maintenance", "git-gc"), f"unexpected maintenance/gc executable: {(exe, sub)!r}"
 
     # Expected commit and tree still resolve cleanly in the bare repo.
     got_rev = subprocess.check_output(
@@ -1568,36 +1595,93 @@ def test_issue139_fetch_disables_auto_maintenance_and_trace2_spawns_none(tmp_pat
     assert got_tree == tree
 
 
-def test_issue139_bounded_process_reaps_lingering_same_pgid_child_on_exit(tmp_path: Path) -> None:
-    import signal as signal_mod
+def _run_helper_lifetime_scenario(
+    tmp_path: Path,
+    *,
+    inherit_stdio: bool,
+    leader_exit_code: int,
+    stderr_banner: bytes = b"",
+) -> tuple[int, bytes, bytes]:
+    """Run leader + lingering helper holding an AF_UNIX liveness socket; assert immediate EOF on return."""
+    import socket
 
-    pid_file = tmp_path / "grandchild.pid"
-    leader_script = (
-        "import pathlib, subprocess, sys; "
-        "c = subprocess.Popen("
-        "[sys.executable, '-c', 'import time; time.sleep(60)'], "
-        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(c.pid), encoding='utf-8'); "
-        "sys.exit(0)"
-    )
-    rc, _out, _err = _run_bounded_process(
-        [sys.executable, "-c", leader_script],
-        env={"PATH": os.environ.get("PATH", os.defpath)},
-        timeout=10.0,
-        label="issue139-pgid-normal-exit",
-    )
-    assert rc == 0
-    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    deadline = time.monotonic() + 2.0
-    dead = False
-    while time.monotonic() < deadline:
+    # Keep AF_UNIX path short (<104 bytes on macOS).
+    sock_dir = Path("/tmp") / f"tcf139-{os.getpid()}-{time.time_ns()}"
+    sock_dir.mkdir(mode=0o700)
+    sock_path = sock_dir / "live.sock"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(str(sock_path))
+        srv.listen(1)
+        srv.settimeout(5.0)
+
+        helper_code = (
+            "import os, socket, sys, time; "
+            f"s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
+            f"s.connect({str(sock_path)!r}); "
+            "s.sendall(b'READY'); "
+            "os.write(int(sys.argv[1]), b'R'); "
+            "time.sleep(60)"
+        )
+        stdio_args = "" if inherit_stdio else "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        leader_code = (
+            "import os, subprocess, sys; "
+            "r, w = os.pipe(); "
+            "os.set_inheritable(w, True); "
+            f"subprocess.Popen([sys.executable, '-c', {helper_code!r}, str(w)], {stdio_args}close_fds=False); "
+            "os.close(w); "
+            "assert os.read(r, 1) == b'R'; "
+            "os.close(r); "
+            + (f"sys.stderr.buffer.write({stderr_banner!r}); sys.stderr.buffer.flush(); " if stderr_banner else "")
+            + f"sys.exit({leader_exit_code})"
+        )
+
+        rc, out, err = _run_bounded_process(
+            [sys.executable, "-c", leader_code],
+            env={"PATH": os.environ.get("PATH", os.defpath)},
+            timeout=5.0,
+            label=f"issue139-helper-stdio-{inherit_stdio}",
+        )
+        # Immediate EOF check at the exact return boundary (zero grace window, no PID oracle).
+        conn, _ = srv.accept()
         try:
-            os.kill(grandchild_pid, 0)
-        except ProcessLookupError:
-            dead = True
-            break
-        time.sleep(0.01)
-    assert dead, f"same-pgid grandchild {grandchild_pid} survived _run_bounded_process return"
+            conn.settimeout(0.0)
+            handshake = conn.recv(16)
+            assert handshake == b"READY", f"unexpected handshake: {handshake!r}"
+            eof = conn.recv(1)
+            assert eof == b"", f"helper liveness socket still open at return: {eof!r}"
+        finally:
+            conn.close()
+        return rc, out, err
+    finally:
+        srv.close()
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+def test_issue139_bounded_process_reaps_helpers_across_stdio_modes_and_backends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import select as select_mod
+    import signal as signal_mod
+    import tendcf.lock_fetch as lf_mod
+
+    # M3: closed-stdio helper terminated before return, verified via immediate socket EOF.
+    rc_closed, _out_c, _err_c = _run_helper_lifetime_scenario(
+        tmp_path, inherit_stdio=False, leader_exit_code=0
+    )
+    assert rc_closed == 0
+
+    # M2: helper inheriting stdout/stderr must NOT hide leader exit or turn status 42 into a timeout.
+    t0 = time.monotonic()
+    rc_inherited, _out_i, err_i = _run_helper_lifetime_scenario(
+        tmp_path,
+        inherit_stdio=True,
+        leader_exit_code=42,
+        stderr_banner=b"leader-status-42\n",
+    )
+    assert rc_inherited == 42
+    assert b"leader-status-42\n" in err_i
+    assert time.monotonic() - t0 < 4.0
 
     # Signal-terminated leader preserves its negative signal return code.
     rc_sig, _out_s, _err_s = _run_bounded_process(
@@ -1607,6 +1691,180 @@ def test_issue139_bounded_process_reaps_lingering_same_pgid_child_on_exit(tmp_pa
         label="issue139-signal-rc",
     )
     assert rc_sig == -signal_mod.SIGTERM
+
+    # H2 (Darwin Python 3.11 compatibility): exercise kqueue backend directly when waitid is absent.
+    if hasattr(select_mod, "kqueue") and hasattr(select_mod, "KQ_FILTER_PROC"):
+        with monkeypatch.context() as mp:
+            mp.delattr(os, "waitid", raising=False)
+            assert lf_mod._select_supervision_backend("kqueue-check") == "kqueue"
+            rc_kq, _out_k, err_k = _run_helper_lifetime_scenario(
+                tmp_path,
+                inherit_stdio=True,
+                leader_exit_code=17,
+                stderr_banner=b"kqueue-leader-17\n",
+            )
+            assert rc_kq == 17
+            assert b"kqueue-leader-17\n" in err_k
+
+    # H2: when neither waitid nor kqueue is available, fail closed BEFORE spawning any process.
+    spawned = False
+
+    def _forbid_popen(*_a: Any, **_kw: Any) -> Any:
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("Popen must not be called when supervision is unavailable")
+
+    with monkeypatch.context() as mp:
+        mp.delattr(os, "waitid", raising=False)
+        mp.delattr(select_mod, "kqueue", raising=False)
+        mp.setattr(subprocess, "Popen", _forbid_popen)
+        with pytest.raises(LockFetchError, match="no non-reaping process supervision primitive"):
+            _run_bounded_process(
+                [sys.executable, "-c", "pass"],
+                env={"PATH": os.environ.get("PATH", os.defpath)},
+                timeout=5.0,
+                label="issue139-no-backend",
+            )
+    assert not spawned
+
+
+def test_issue139_echild_sigchld_ign_and_killpg_failure_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno as errno_mod
+    import signal as signal_mod
+    import tendcf.lock_fetch as lf_mod
+    from tendcf.lockfile import LockedInput
+
+    # H1a: SIGCHLD == SIG_IGN fails closed BEFORE spawning.
+    with monkeypatch.context() as mp:
+        mp.setattr(signal_mod, "getsignal", lambda _sig: signal_mod.SIG_IGN)
+        with pytest.raises(LockFetchError, match="SIGCHLD"):
+            _run_bounded_process(
+                [sys.executable, "-c", "pass"],
+                env={"PATH": os.environ.get("PATH", os.defpath)},
+                timeout=5.0,
+                label="issue139-sigchld-ign",
+            )
+
+    # H1b: ECHILD during supervision fails closed with ZERO signals sent to the lost PID/PGID.
+    real_popen = subprocess.Popen
+    spawned_procs: list[subprocess.Popen[bytes]] = []
+    sent_signals: list[tuple[str, int]] = []
+
+    def _recording_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        p = real_popen(*args, **kwargs)
+        spawned_procs.append(p)
+        return p
+
+    def _recording_killpg(pgid: int, sig: int) -> None:
+        sent_signals.append(("killpg", pgid))
+
+    def _raise_echild(*_args: Any, **_kwargs: Any) -> Any:
+        raise ChildProcessError(errno_mod.ECHILD, "No child processes")
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(subprocess, "Popen", _recording_popen)
+            mp.setattr(os, "killpg", _recording_killpg)
+            mp.setattr(lf_mod, "_select_supervision_backend", lambda _label: "waitid")
+            mp.setattr(os, "waitid", _raise_echild, raising=False)
+            with pytest.raises(LockFetchError, match="lost child process ownership") as echild_err:
+                _run_bounded_process(
+                    [sys.executable, "-c", "import time; time.sleep(10)"],
+                    env={"PATH": os.environ.get("PATH", os.defpath)},
+                    timeout=5.0,
+                    label="issue139-echild",
+                )
+            assert echild_err.value.teardown_unconfirmed is True
+            assert sent_signals == [], f"must not signal lost PID/PGID, saw {sent_signals!r}"
+    finally:
+        for p in spawned_procs:
+            try:
+                os.killpg(p.pid, signal_mod.SIGKILL)
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=5.0)
+            except Exception:
+                pass
+
+    # M1: os.killpg PermissionError while a live helper holds the sentinel pipe surfaces
+    # unconfirmed teardown AND causes fetch_locked_input_from_remote to skip deleting td_path.
+    helper_pid_file = tmp_path / "m1-helper.pid"
+    m1_script = (
+        "import os, pathlib, subprocess, sys; "
+        "r, w = os.pipe(); os.set_inheritable(w, True); "
+        "c = subprocess.Popen([sys.executable, '-c', "
+        "'import os, sys, time; os.write(int(sys.argv[1]), b\"R\"); time.sleep(60)', str(w)], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=False); "
+        "os.close(w); assert os.read(r, 1) == b'R'; os.close(r); "
+        f"pathlib.Path({str(helper_pid_file)!r}).write_text(str(c.pid), encoding='utf-8'); "
+        "sys.exit(0)"
+    )
+
+    def _raise_eperm(_pgid: int, _sig: int) -> None:
+        raise PermissionError(errno_mod.EPERM, "Operation not permitted")
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "killpg", _raise_eperm)
+            with pytest.raises(LockFetchError, match="failed to terminate process group") as perm_err:
+                _run_bounded_process(
+                    [sys.executable, "-c", m1_script],
+                    env={"PATH": os.environ.get("PATH", os.defpath)},
+                    timeout=5.0,
+                    label="issue139-killpg-eperm",
+                )
+            assert perm_err.value.teardown_unconfirmed is True
+    finally:
+        if helper_pid_file.exists():
+            hpid = int(helper_pid_file.read_text(encoding="utf-8").strip())
+            try:
+                os.kill(hpid, signal_mod.SIGKILL)
+            except OSError:
+                pass
+
+    # Verify fetch_locked_input_from_remote retains td_path when teardown_unconfirmed=True.
+    cleanup_called = False
+    retained_dirs: list[Path] = []
+    orig_mkdtemp = lf_mod.tempfile.mkdtemp
+
+    def _track_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        d = orig_mkdtemp(*args, **kwargs)
+        retained_dirs.append(Path(d))
+        return d
+
+    def _forbid_cleanup(_path: Path) -> None:
+        nonlocal cleanup_called
+        cleanup_called = True
+
+    def _unconfirmed_fetch(*_a: Any, **_kw: Any) -> None:
+        raise LockFetchError("simulated unconfirmed teardown", teardown_unconfirmed=True)
+
+    dummy_locked = LockedInput(
+        name="tendcf",
+        type="git",
+        namespace=None,
+        url="https://github.com/frdminc/tendcf",
+        ref="master",
+        rev="a" * 40,
+        tree="b" * 40,
+    )
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(lf_mod.tempfile, "mkdtemp", _track_mkdtemp)
+            mp.setattr(lf_mod, "_cleanup_ephemeral_dir", _forbid_cleanup)
+            mp.setattr(lf_mod, "_run_https_fetch", _unconfirmed_fetch)
+            with pytest.raises(LockFetchError, match="retained because child process teardown") as ret_err:
+                fetch_locked_input_from_remote(dummy_locked, _make_private_dir(tmp_path / "m1-cache"))
+            assert ret_err.value.teardown_unconfirmed is True
+            assert not cleanup_called
+            assert len(retained_dirs) == 1 and retained_dirs[0].exists()
+    finally:
+        for d in retained_dirs:
+            if d.exists():
+                shutil.rmtree(d)
 
 
 def test_issue139_cleanup_failure_preserves_primary_error_and_distinguishes_success(
@@ -1621,31 +1879,20 @@ def test_issue139_cleanup_failure_preserves_primary_error_and_distinguishes_succ
 
     upstream = tmp_path / "upstream-cleanup"
     rev, tree = _init_git_repo(upstream, {"README.md": (b"v1\n", 0o644)}, branch="master")
-    git_env = {
-        "PATH": os.environ.get("PATH", os.defpath),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-    }
 
-    def _local_transport(
-        bare_repo: Path,
-        _url: str,
-        refspec: str,
-        *,
-        timeout: float,
-        label: str,
-        max_repo_bytes: int = 0,
-    ) -> None:
-        r = subprocess.run(
-            ["git", "-C", str(bare_repo), "fetch", "--no-tags", str(upstream), refspec],
-            capture_output=True,
-            text=True,
-            env=git_env,
-        )
-        if r.returncode != 0:
-            raise LockFetchError(f"{label}: git fetch failed (exit {r.returncode}): {r.stderr.strip()}")
+    # Substitute ONLY the remote endpoint/protocol so production _run_https_fetch + git fetch run end-to-end (M4).
+    real_online_cmd = lf_mod._online_https_git_cmd
+    real_online_env = lf_mod._online_https_git_env
 
-    monkeypatch.setattr(lf_mod, "_run_https_fetch", _local_transport)
+    def _local_online_cmd(bare_repo: Path, _url: str, refspec: str) -> list[str]:
+        cmd = real_online_cmd(bare_repo, str(upstream), refspec)
+        return [("protocol.file.allow=always" if tok == "protocol.https.allow=always" else tok) for tok in cmd]
+
+    def _local_online_env(bare_repo: Path) -> dict[str, str]:
+        return {**real_online_env(bare_repo), "GIT_ALLOW_PROTOCOL": "file"}
+
+    monkeypatch.setattr(lf_mod, "_online_https_git_cmd", _local_online_cmd)
+    monkeypatch.setattr(lf_mod, "_online_https_git_env", _local_online_env)
     cache_dir = _make_private_dir(tmp_path / "cache")
 
     good_locked = LockedInput(
@@ -1668,7 +1915,7 @@ def test_issue139_cleanup_failure_preserves_primary_error_and_distinguishes_succ
         tree=wrong_tree,
     )
 
-    # (a) Normal path succeeds, verifies commit+tree, and cleans up the temp dir.
+    # (a) Normal path succeeds via production _run_https_fetch, verifies commit+tree, and cleans up.
     seen_dirs: list[Path] = []
     real_cleanup = lf_mod._cleanup_ephemeral_dir
 
@@ -1703,9 +1950,10 @@ def test_issue139_cleanup_failure_preserves_primary_error_and_distinguishes_succ
         assert isinstance(exc_info.value.__cause__, LockFetchError)
         assert "Gate 1 REFUSED" in str(exc_info.value.__cause__)
 
-        # CLI `tendcf lock fetch` also surfaces BOTH errors on stderr with exit 2.
-        lock_p = _write_jcs(
-            tmp_path / "site" / "site.lock",
+        # (c) M4: Real Git nonzero fetch failure (missing remote ref) through production _run_https_fetch +
+        # CLI `tendcf lock fetch` + cleanup ENOTEMPTY -> exit 2 with BOTH real Git error and cleanup error.
+        missing_ref_lock = _write_jcs(
+            tmp_path / "site-missing-ref" / "site.lock",
             {
                 "schema_version": 1,
                 "inputs": {
@@ -1714,28 +1962,36 @@ def test_issue139_cleanup_failure_preserves_primary_error_and_distinguishes_succ
                         "url": "https://github.com/frdminc/tendcf",
                         "ref": "master",
                         "rev": rev,
-                        "tree": wrong_tree,
-                    }
+                        "tree": tree,
+                    },
+                    "alice": {
+                        "type": "git",
+                        "namespace": "alice",
+                        "url": "https://github.com/example/alice",
+                        "ref": "no-such-branch",
+                        "rev": rev,
+                        "tree": tree,
+                    },
                 },
             },
         )
-        rc_cli = cli_main(["lock", "fetch", "--site-lock", str(lock_p), "--input-cache", str(cache_dir)])
-        assert rc_cli == 2
-        cli_err = capsys.readouterr().err
-        assert "Gate 1 REFUSED" in cli_err
-        assert "Directory not empty" in cli_err
-
-        # (c) Real fetch failure + cleanup failure -> retains real fetch error AND cleanup error.
-        def _failing_transport(*_a: Any, **_kw: Any) -> None:
-            raise LockFetchError("fetch pinned input 'tendcf': git fetch failed (exit 128): fatal: remote hung up")
-
-        with monkeypatch.context() as mp:
-            mp.setattr(lf_mod, "_run_https_fetch", _failing_transport)
-            with pytest.raises(LockFetchError) as fetch_err:
-                fetch_locked_input_from_remote(good_locked, cache_dir)
-            fmsg = str(fetch_err.value)
-            assert "git fetch failed (exit 128)" in fmsg
-            assert "Directory not empty" in fmsg
+        rc_real_fetch = cli_main(
+            [
+                "lock",
+                "fetch",
+                "--site-lock",
+                str(missing_ref_lock),
+                "--input",
+                "alice",
+                "--input-cache",
+                str(cache_dir),
+            ]
+        )
+        assert rc_real_fetch == 2
+        real_fetch_err = capsys.readouterr().err
+        assert "git fetch failed (exit 128)" in real_fetch_err
+        assert "no-such-branch" in real_fetch_err
+        assert "Directory not empty" in real_fetch_err
 
         # (d) Primary InputCacheError + cleanup failure -> preserves InputCacheError type and both details.
         foreign_locked = LockedInput(
@@ -1759,7 +2015,7 @@ def test_issue139_cleanup_failure_preserves_primary_error_and_distinguishes_succ
             assert "simulated cache promotion failure" in cmsg
             assert "Directory not empty" in cmsg
 
-        # (e) Fetch & verification succeed + cleanup failure -> explicitly distinguishes success vs cleanup error.
+        # (e) Successful fetch & verification + cleanup failure -> explicitly distinguishes success vs cleanup.
         with pytest.raises(LockFetchError) as ok_cleanup_err:
             fetch_locked_input_from_remote(good_locked, cache_dir)
         omsg = str(ok_cleanup_err.value)
@@ -1767,6 +2023,19 @@ def test_issue139_cleanup_failure_preserves_primary_error_and_distinguishes_succ
         assert "temporary fetch directory cleanup failed" in omsg
         assert "Directory not empty" in omsg
         assert isinstance(ok_cleanup_err.value.__cause__, OSError)
+
+        # (f) L1: KeyboardInterrupt + cleanup failure keeps KeyboardInterrupt semantics and attaches note.
+        def _raise_kb_int(*_a: Any, **_kw: Any) -> None:
+            raise KeyboardInterrupt("operator cancel")
+
+        before_kb = len(leaked_dirs)
+        with monkeypatch.context() as mp:
+            mp.setattr(lf_mod, "_run_https_fetch", _raise_kb_int)
+            with pytest.raises(KeyboardInterrupt) as kb_err:
+                fetch_locked_input_from_remote(good_locked, cache_dir)
+        notes = getattr(kb_err.value, "__notes__", [])
+        assert len(leaked_dirs) == before_kb + 1
+        assert any("Directory not empty" in n and str(leaked_dirs[-1]) in n for n in notes), notes
     finally:
         for d in leaked_dirs:
             if d.exists():
