@@ -329,7 +329,7 @@ required control node.
 [Jobber](https://dshearer.github.io/jobber/), OpenRC / s6 / dinit when a
 real host needs one. Packages on Linux come from CFEngine’s package
 modules. File and service idioms are taken from
-[ncf / Rudder generic methods](https://github.com/Normation/ncf) as a
+[Rudder’s ncf generic methods](https://github.com/Normation/rudder/tree/master/policies/lib) as a
 vendored, stripped reference — not as a runtime.
 
 ---
