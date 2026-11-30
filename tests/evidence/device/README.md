@@ -50,8 +50,9 @@ durability across a crash. Recovery intervals are driver timing only.
 
 ## Records
 
-`records/` holds the dated JSON from clean-tree runs: source commit, component
-hashes, `cf-agent` version, each step and each check.
+`records/` holds dated JSON from runs on a clean tree: source commit, component
+hashes, platform, each step and each check (and, for observation 1, the
+`cf-agent` version).
 
 ## Results and limits
 
@@ -62,9 +63,10 @@ Observation 1, with a `cf-agent` that is **not** the pinned fork build:
 - With the inventory unreadable (mode 000) or unparseable, the policy reported a
   refusal, made no supervisor call and left the drifted file. `cf-agent` still
   exited 0. For mode 000 `readjson` says `No such file or directory`.
-- With the inventory **missing**, the drifted file stayed and the agent printed
-  only the test harness's completion line, the same output as a converged run.
-  The agent's report alone cannot tell these two states apart.
+- With the inventory **missing**, the drifted file stayed and the output of
+  `cf-agent -K -I` matched the converged second run line for line (only the test
+  harness's completion line). That output alone cannot tell these two states
+  apart.
 - `-K` ignores CFEngine locks. Scheduled `cf-execd` runs, where `ifelapsed` may
   skip promises (issue 127), are not covered.
 - Existing coverage: `tests/policy/run.sh` already checks unchanged re-runs,
@@ -87,7 +89,10 @@ Observation 2:
 - `approval_enforce.py` does not itself inspect the device. Whoever reconciles
   must find out what happened.
 - A refusal never changed the file or the counter. If its response was lost, the
-  refusal still held and the redelivered record was rejected as already used.
+  refusal still held and the redelivered record was rejected
+  (`unknown_or_consumed_nonce`).
+- A redelivered acceptance that had already been promoted or published was
+  rejected as `baseline_sha256_mismatch`.
 - The stand-in apply step does not model the policy's persisted reload-pending
   marker, so it says nothing about how the real policy recovers mid-actuation.
 - Unit tests already cover these crash points with in-process exceptions

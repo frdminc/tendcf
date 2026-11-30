@@ -273,8 +273,9 @@ class Scenario:
         self.rec.check("no agent report was emitted", "", out)
         return killed_at
 
-    def refused(self, label: str, report: dict[str, Any]) -> None:
-        self.rec.check(f"{label}: refused", True, "refused" in report)
+    def refused(self, label: str, report: dict[str, Any], code: str) -> None:
+        got = (report.get("refused") or {}).get("code")
+        self.rec.check(f"{label}: refusal code", code, got)
 
     def decision(self, label: str, report: dict[str, Any], decision: str) -> None:
         self.rec.check(f"{label}: decision", decision, report.get("decision"))
@@ -314,13 +315,15 @@ def accept_before_apply(s: Scenario) -> None:
     killed = s.interrupt(record, "before-apply")
     s.expect(s.observe("after kill"), "decision recorded, nothing applied",
              resource="old", reloads=0, baseline="old", pending=True, seq=1)  # fmt: skip
-    s.refused("redelivery while pending", s.deliver("redeliver while pending", record))
+    s.refused("redelivery while pending", s.deliver("redeliver while pending", record),
+              "pending_actuation_unreconciled")
     s.expect(s.observe("after refused redelivery"), "redelivery changed nothing",
              resource="old", reloads=0, baseline="old", pending=True, seq=1)  # fmt: skip
     # The observer showed the old file and no reload, so the driver says "not applied".
     report = s.agent("reconcile: not applied", "reconcile", "--applied", "false")
     s.rec.check("reconcile status", "aborted", (report.get("reconcile") or {}).get("status"))
-    s.refused("redelivery after abort", s.deliver("redeliver after abort", record))
+    s.refused("redelivery after abort", s.deliver("redeliver after abort", record),
+              "unknown_or_consumed_nonce")
     s.expect(s.observe("after abort"), "accepted change is dropped, not retried",
              resource="old", reloads=0, baseline="old", pending=False, seq=1)  # fmt: skip
     again = s.deliver("deliver a new acceptance", s.record("accept", 2, "second"))
@@ -366,7 +369,8 @@ def accept_before_publish(s: Scenario) -> None:
              resource="new", reloads=1, baseline="old", pending=True, seq=1)  # fmt: skip
     report = s.agent("reconcile: applied", "reconcile", "--applied", "true")
     s.rec.check("reconcile status", "promoted", (report.get("reconcile") or {}).get("status"))
-    s.refused("redelivery after promote", s.deliver("redeliver after promote", record))
+    s.refused("redelivery after promote", s.deliver("redeliver after promote", record),
+              "baseline_sha256_mismatch")
     s.expect(s.observe("final"), "promoted without a second reload",
              resource="new", reloads=1, baseline="new", pending=False, seq=1)  # fmt: skip
     s.recovered(killed)
@@ -377,7 +381,8 @@ def accept_response_lost(s: Scenario) -> None:
     killed = s.interrupt(record, "after-return")
     s.expect(s.observe("after kill"), "complete although never reported",
              resource="new", reloads=1, baseline="new", pending=False, seq=1)  # fmt: skip
-    s.refused("redelivery", s.deliver("redeliver after lost response", record))
+    s.refused("redelivery", s.deliver("redeliver after lost response", record),
+              "baseline_sha256_mismatch")
     s.expect(s.observe("final"), "no second application",
              resource="new", reloads=1, baseline="new", pending=False, seq=1)  # fmt: skip
     s.recovered(killed)
@@ -412,7 +417,8 @@ def refuse_response_lost(s: Scenario) -> None:
     s.expect(s.observe("after kill"), "refusal recorded although never reported",
              resource="old", reloads=0, baseline="old", pending=False, seq=1,
              rejected=True)  # fmt: skip
-    s.refused("redelivery", s.deliver("redeliver the refusal", record))
+    s.refused("redelivery", s.deliver("redeliver the refusal", record),
+              "unknown_or_consumed_nonce")
     s.expect(s.observe("final"), "still refused, no side effect",
              resource="old", reloads=0, baseline="old", pending=False, seq=1,
              rejected=True)  # fmt: skip

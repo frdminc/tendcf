@@ -8,11 +8,14 @@ remove any directory that does not carry this harness's sentinel.
 from __future__ import annotations
 
 import datetime
+import getpass
+import grp
 import hashlib
 import importlib.util
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -120,7 +123,9 @@ class Recorder:
                 "head": _git("rev-parse", "HEAD"),
                 # Tracked or untracked changes in anything the run executes.
                 "dirty_paths": _git(
-                    "status", "--porcelain", "--", "tools", "policy", "tests/evidence/device"
+                    "status", "--porcelain", "--", "tools", "policy", "tests/evidence/device",
+                    "tests/policy/fixtures/test-done.cf", "tests/approval/_ed25519_test_signer.py",
+                    "overlay/fork.json", ":(exclude)tests/evidence/device/records",
                 ).splitlines(),
                 "component_sha256": {
                     str(p.relative_to(REPO)): sha256_file(p) for p in components
@@ -164,7 +169,7 @@ class Recorder:
             "failed": len(failed),
         }
         self.doc["cleanup"] = workspace.cleanup()
-        text = json.dumps(self.doc, indent=2, sort_keys=False) + "\n"
+        text = json.dumps(self.doc, indent=2, ensure_ascii=False) + "\n"
         # Records are published: replace host-specific paths with placeholders.
         for needle, label in (
             (str(workspace.root), "$WS"),
@@ -172,6 +177,11 @@ class Recorder:
             (str(Path.home()), "$HOME"),
         ):
             text = text.replace(needle, label)
+        for name, label in (
+            (getpass.getuser(), "$USER"),
+            (grp.getgrgid(os.getgid()).gr_name, "$GROUP"),
+        ):
+            text = re.sub(rf"\b{re.escape(name)}\b", lambda _: label, text)
         if out is not None:
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(text, encoding="utf-8")

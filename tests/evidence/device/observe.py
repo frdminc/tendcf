@@ -97,6 +97,7 @@ def main() -> int:
     parser.add_argument("--resource", action="append", default=[], type=Path)
     parser.add_argument("--counter", required=True, type=Path)
     parser.add_argument("--calls", type=Path, help="log of every supervisor call")
+    parser.add_argument("--loaded-dir", type=Path, help="stub's loaded-service markers")
     parser.add_argument("--store-dir", type=Path)
     parser.add_argument("--anchor", type=Path)
     args = parser.parse_args()
@@ -106,6 +107,8 @@ def main() -> int:
     }
     if args.calls:
         report["supervisor_calls"] = observe_counter(args.calls)
+    if args.loaded_dir:
+        report["loaded_markers"] = sorted(p.name for p in args.loaded_dir.iterdir())
     if args.store_dir and args.anchor:
         report["store"] = observe_store(args.store_dir, args.anchor)
     json.dump(report, sys.stdout, sort_keys=True)

@@ -24,6 +24,7 @@ import grp
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -40,6 +41,9 @@ POLICY = lib.REPO / "policy" / "tendcf_services.cf"
 DONE_CF = lib.REPO / "tests" / "policy" / "fixtures" / "test-done.cf"
 DONE_MARK = "tendcf-test-done:"
 REFUSAL = "CMDB cross-check failed: refusing to actuate anything"
+SERVICE_PROBLEM = re.compile(
+    r"tendcf: service .*(failed|refused|skipped|deferred)|service actuation refused"
+)
 
 # `print` answers 113 for an unloaded service, as run.sh's stub does.
 STUB = """\
@@ -164,11 +168,11 @@ bundle agent tendcf_evidence_harness
                 "--resource", str(self.inventory),
                 "--counter", str(self.stubdir / "reload.log"),
                 "--calls", str(self.stubdir / "calls.log"),
+                "--loaded-dir", str(self.stubdir / "loaded"),
             ],  # fmt: skip
             capture_output=True, text=True, timeout=60, check=True,
         )
         seen = json.loads(done.stdout)
-        seen["loaded_markers"] = sorted(p.name for p in (self.stubdir / "loaded").iterdir())
         self.rec.step(label, observation=seen)
         return seen
 
@@ -196,7 +200,8 @@ bundle agent tendcf_evidence_harness
             "reloads": new_reloads,
             "evaluated": any(DONE_MARK in line for line in output),
             "refusal_reported": any(REFUSAL in line for line in output),
-            "failures_reported": any("tendcf: service" in l and "failed" in l for l in output),
+            "failures_reported": any(SERVICE_PROBLEM.search(line) for line in output),
+            "output": output,
             "rc": done.returncode,
         }
 
@@ -206,9 +211,9 @@ bundle agent tendcf_evidence_harness
     ) -> None:  # fmt: skip
         self.rec.check(
             what,
-            {"evaluated_to_end": True, "plist_sha256": sha, "reloads": reloads,
+            {"exit_status": 0, "evaluated_to_end": True, "plist_sha256": sha, "reloads": reloads,
              "refusal_reported": refusal, "service_failures": False},
-            {"evaluated_to_end": run["evaluated"], "plist_sha256": run["plist"].get("sha256"),
+            {"exit_status": run["rc"], "evaluated_to_end": run["evaluated"], "plist_sha256": run["plist"].get("sha256"),
              "reloads": run["reloads"], "refusal_reported": run["refusal_reported"],
              "service_failures": run["failures_reported"]},
         )  # fmt: skip
@@ -232,7 +237,7 @@ def scenarios(rec: lib.Recorder, host: Host) -> None:
         [first["plist"].get("inode"), first["plist"].get("mtime_ns")],
         [second["plist"].get("inode"), second["plist"].get("mtime_ns")],
     )
-    rec.check("only state probes", ["print"], sorted(set(second["calls"])))
+    rec.check("exactly one state probe", ["print"], second["calls"])
 
     def corrupt() -> str:
         text = host.plist.read_bytes()
@@ -263,7 +268,7 @@ def scenarios(rec: lib.Recorder, host: Host) -> None:
     reload = host.apply("apply after unload")
     host.check_run(reload, "loaded again without rewrite", sha=good, reloads=["bootstrap"])
 
-    def blind(name: str, break_it, restore, *, refusal: bool) -> None:
+    def blind(name: str, break_it, restore, *, refusal: bool, silent: bool = False) -> None:
         rec.scenario(name, "none")
         bad = corrupt()
         break_it()
@@ -272,6 +277,8 @@ def scenarios(rec: lib.Recorder, host: Host) -> None:
         run = host.apply("apply while blind")
         host.check_run(run, "drift left in place, nothing reloaded", sha=bad, reloads=[], refusal=refusal)
         rec.check("no supervisor call at all", [], run["calls"])
+        if silent:
+            rec.check("agent output equals the converged second run", second["output"], run["output"])
         restore()
         host.observe("HARNESS ACTION: restore the inventory")
         back = host.apply("apply with inventory restored")
@@ -295,6 +302,7 @@ def scenarios(rec: lib.Recorder, host: Host) -> None:
         host.inventory.unlink,
         lambda: lib.atomic_write(host.inventory, host.projection),
         refusal=False,
+        silent=True,
     )
 
 
