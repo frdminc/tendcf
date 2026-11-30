@@ -1,0 +1,81 @@
+{
+ "artifacts": [
+  {
+   "created_at": "2026-11-30T02:13:43Z",
+   "digest": "sha256:993cd4cf11af8613ed1a2c01f64c6d23b7413d6c9bb7a6737f3331323ec7cd5a",
+   "id": 15341845189,
+   "name": "rebuild-record-ubuntu-24.04",
+   "size_in_bytes": 7663
+  },
+  {
+   "created_at": "2026-11-30T02:14:00Z",
+   "digest": "sha256:cf62325fbc42900cb3bcfd6603c4a04df0b5cd2b2ddd65a6920d9cf1fd028c55",
+   "id": 15341715833,
+   "name": "rebuild-record-ubuntu-24.04-arm",
+   "size_in_bytes": 7683
+  }
+ ],
+ "checked": "artifact zip sha256 equals the API digest; the record's sha256 equals the one its job printed",
+ "digest_printed_in_job_log": {
+  "record-ubuntu-24.04-arm.json": "d46f91d1e64acb6687910bc9c564c71ba6271cfcffe45afcd16c402ae1a2a3a4",
+  "record-ubuntu-24.04.json": "c3b22ac93741b52ce346d3b53855fe8e9617de5eafc5dff57b140735ef21f55b"
+ },
+ "fetched_via": "authenticated GitHub REST API (platform-reported, not a signed attestation)",
+ "jobs": [
+  {
+   "completed_at": "2026-11-30T02:14:09Z",
+   "conclusion": "success",
+   "head_sha": "dbcbc864689b5685053c5dba4a5a42cb88278856",
+   "html_url": "https://github.com/frdminc/tendcf/actions/runs/46339386807/job/141587829864",
+   "id": 141587829864,
+   "labels": [
+    "ubuntu-latest"
+   ],
+   "name": "compare",
+   "runner_group_name": "GitHub Actions",
+   "runner_name": "GitHub Actions 1000009962",
+   "started_at": "2026-11-30T02:14:03Z"
+  },
+  {
+   "completed_at": "2026-11-30T02:13:44Z",
+   "conclusion": "success",
+   "head_sha": "dbcbc864689b5685053c5dba4a5a42cb88278856",
+   "html_url": "https://github.com/frdminc/tendcf/actions/runs/46339386807/job/141587166842",
+   "id": 141587166842,
+   "labels": [
+    "ubuntu-24.04"
+   ],
+   "name": "rebuild (ubuntu-24.04)",
+   "runner_group_name": "GitHub Actions",
+   "runner_name": "GitHub Actions 1000009952",
+   "started_at": "2026-11-30T02:12:03Z"
+  },
+  {
+   "completed_at": "2026-11-30T02:14:01Z",
+   "conclusion": "success",
+   "head_sha": "dbcbc864689b5685053c5dba4a5a42cb88278856",
+   "html_url": "https://github.com/frdminc/tendcf/actions/runs/46339386807/job/141587167097",
+   "id": 141587167097,
+   "labels": [
+    "ubuntu-24.04-arm"
+   ],
+   "name": "rebuild (ubuntu-24.04-arm)",
+   "runner_group_name": "GitHub Actions",
+   "runner_name": "GitHub Actions 1000009953",
+   "started_at": "2026-11-30T02:12:06Z"
+  }
+ ],
+ "record_sha256": {
+  "record-ubuntu-24.04-arm.json": "d46f91d1e64acb6687910bc9c564c71ba6271cfcffe45afcd16c402ae1a2a3a4",
+  "record-ubuntu-24.04.json": "c3b22ac93741b52ce346d3b53855fe8e9617de5eafc5dff57b140735ef21f55b"
+ },
+ "run": {
+  "conclusion": "success",
+  "created_at": "2026-11-30T02:12:01Z",
+  "event": "push",
+  "head_sha": "dbcbc864689b5685053c5dba4a5a42cb88278856",
+  "html_url": "https://github.com/frdminc/tendcf/actions/runs/46339386807",
+  "id": 46339386807,
+  "run_attempt": 1
+ }
+}
