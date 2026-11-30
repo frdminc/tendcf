@@ -313,28 +313,38 @@ def conflict_check(model: SiteModel, host: HostSpec, selected: list[Selected]) -
 
     if dep_edges:
         visit_state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
-        stack: list[str] = []
         found_cycles: set[tuple[str, ...]] = set()
 
-        def _dfs_depends_on(node: str) -> None:
-            visit_state[node] = 1
-            stack.append(node)
-            for nxt in sorted(dep_edges.get(node, ())):
-                st = visit_state.get(nxt, 0)
-                if st == 1:
-                    idx = stack.index(nxt)
-                    raw_cycle = stack[idx:]
-                    min_idx = raw_cycle.index(min(raw_cycle))
-                    canon = tuple(raw_cycle[min_idx:] + raw_cycle[:min_idx])
-                    found_cycles.add(canon)
-                elif st == 0:
-                    _dfs_depends_on(nxt)
-            stack.pop()
-            visit_state[node] = 2
-
         for start in sorted(dep_edges):
-            if visit_state.get(start, 0) == 0:
-                _dfs_depends_on(start)
+            if visit_state.get(start, 0) != 0:
+                continue
+            visit_state[start] = 1
+            path: list[str] = [start]
+            path_index: dict[str, int] = {start: 0}
+            frames: list[tuple[str, list[str], int]] = [
+                (start, sorted(dep_edges.get(start, ())), 0)
+            ]
+            while frames:
+                node, neighbors, idx = frames[-1]
+                if idx < len(neighbors):
+                    frames[-1] = (node, neighbors, idx + 1)
+                    nxt = neighbors[idx]
+                    st = visit_state.get(nxt, 0)
+                    if st == 1:
+                        raw_cycle = path[path_index[nxt] :]
+                        min_idx = raw_cycle.index(min(raw_cycle))
+                        canon = tuple(raw_cycle[min_idx:] + raw_cycle[:min_idx])
+                        found_cycles.add(canon)
+                    elif st == 0:
+                        visit_state[nxt] = 1
+                        path_index[nxt] = len(path)
+                        path.append(nxt)
+                        frames.append((nxt, sorted(dep_edges.get(nxt, ())), 0))
+                else:
+                    frames.pop()
+                    popped = path.pop()
+                    del path_index[popped]
+                    visit_state[popped] = 2
 
         for canon in sorted(found_cycles):
             chain = " -> ".join([*canon, canon[0]])

@@ -811,6 +811,41 @@ def test_private_depends_on_cycle_refused_in_every_order(
         assert "Resolution:" in matching[0]
 
 
+def test_deep_depends_on_chain_and_cycle_avoid_recursion_error() -> None:
+    """Iterative traversal handles chains deeper than Python's recursion limit (PR #146 P2)."""
+    from tendcf.compile import conflict_check
+    from tendcf.sitemodel import Document
+
+    depth = 1500
+    acyclic_services = [
+        {"name": f"svc-{i:04d}", **({"depends_on": [f"svc-{i + 1:04d}"]} if i + 1 < depth else {})}
+        for i in range(depth)
+    ]
+    model = SiteModel(
+        services=Document(SERVICES_PATH, {"services": acyclic_services}, {}),
+        roles=Document(ROLES_PATH, {"roles": {}}, {}),
+        launchd_writers=Document(WRITERS_PATH, {"writers": []}, {}),
+    )
+    errs, diags = conflict_check(model, _host(SITE), [])
+    assert errs == []
+    assert diags == []
+
+    cyclic_services = [
+        {"name": f"svc-{i:04d}", "depends_on": [f"svc-{(i + 1) % depth:04d}"]}
+        for i in range(depth)
+    ]
+    cyclic_model = SiteModel(
+        services=Document(SERVICES_PATH, {"services": cyclic_services}, {}),
+        roles=Document(ROLES_PATH, {"roles": {}}, {}),
+        launchd_writers=Document(WRITERS_PATH, {"writers": []}, {}),
+    )
+    cerrs, _ = conflict_check(cyclic_model, _host(SITE), [])
+    assert len(cerrs) == 1
+    assert "depends_on` cycle detected" in cerrs[0]
+    assert "svc-0000 -> svc-0001" in cerrs[0]
+    assert "Resolution:" in cerrs[0]
+
+
 # --- 6. conflict-report contract checks (closed in issue #140) -------------------
 
 
