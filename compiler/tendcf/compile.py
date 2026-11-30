@@ -286,10 +286,10 @@ def conflict_check(model: SiteModel, host: HostSpec, selected: list[Selected]) -
         name = record.get("name")
         if not isinstance(name, str) or not name:
             continue
-        where = model.services.where(record)
-        deps = record.get("depends_on")
-        if deps is None:
+        if "depends_on" not in record:
             continue
+        where = model.services.where(record)
+        deps = record["depends_on"]
         if not isinstance(deps, list):
             errors.append(
                 f"{where}: service {name!r} `depends_on` must be a list of service names. "
@@ -312,15 +312,22 @@ def conflict_check(model: SiteModel, host: HostSpec, selected: list[Selected]) -
             dep_edges.setdefault(name, set()).add(dep)
 
     if dep_edges:
-        visit_state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
-        found_cycles: set[tuple[str, ...]] = set()
+        # Iterative Tarjan strongly connected components (O(V + E), zero Python recursion)
+        # so every member and origin of every cyclic SCC is reported independent of order.
+        index_counter = 0
+        indices: dict[str, int] = {}
+        lowlink: dict[str, int] = {}
+        tarjan_stack: list[str] = []
+        on_stack: set[str] = set()
+        cyclic_sccs: list[list[str]] = []
 
         for start in sorted(dep_edges):
-            if visit_state.get(start, 0) != 0:
+            if start in indices:
                 continue
-            visit_state[start] = 1
-            path: list[str] = [start]
-            path_index: dict[str, int] = {start: 0}
+            indices[start] = lowlink[start] = index_counter
+            index_counter += 1
+            tarjan_stack.append(start)
+            on_stack.add(start)
             frames: list[tuple[str, list[str], int]] = [
                 (start, sorted(dep_edges.get(start, ())), 0)
             ]
@@ -329,26 +336,66 @@ def conflict_check(model: SiteModel, host: HostSpec, selected: list[Selected]) -
                 if idx < len(neighbors):
                     frames[-1] = (node, neighbors, idx + 1)
                     nxt = neighbors[idx]
-                    st = visit_state.get(nxt, 0)
-                    if st == 1:
-                        raw_cycle = path[path_index[nxt] :]
-                        min_idx = raw_cycle.index(min(raw_cycle))
-                        canon = tuple(raw_cycle[min_idx:] + raw_cycle[:min_idx])
-                        found_cycles.add(canon)
-                    elif st == 0:
-                        visit_state[nxt] = 1
-                        path_index[nxt] = len(path)
-                        path.append(nxt)
+                    if nxt not in indices:
+                        indices[nxt] = lowlink[nxt] = index_counter
+                        index_counter += 1
+                        tarjan_stack.append(nxt)
+                        on_stack.add(nxt)
                         frames.append((nxt, sorted(dep_edges.get(nxt, ())), 0))
+                    elif nxt in on_stack:
+                        if indices[nxt] < lowlink[node]:
+                            lowlink[node] = indices[nxt]
                 else:
                     frames.pop()
-                    popped = path.pop()
-                    del path_index[popped]
-                    visit_state[popped] = 2
+                    if frames:
+                        parent = frames[-1][0]
+                        if lowlink[node] < lowlink[parent]:
+                            lowlink[parent] = lowlink[node]
+                    if lowlink[node] == indices[node]:
+                        comp: list[str] = []
+                        while True:
+                            member = tarjan_stack.pop()
+                            on_stack.remove(member)
+                            comp.append(member)
+                            if member == node:
+                                break
+                        if len(comp) > 1 or (len(comp) == 1 and comp[0] in dep_edges.get(comp[0], ())):
+                            cyclic_sccs.append(sorted(comp))
 
-        for canon in sorted(found_cycles):
-            chain = " -> ".join([*canon, canon[0]])
-            locs = ", ".join(f"{n!r} ({seen_names[n]})" for n in canon)
+        def _witness_cycle(members: list[str]) -> list[str]:
+            """Find one deterministic real cycle path inside cyclic SCC `members` (iterative BFS)."""
+            comp_set = set(members)
+            root = members[0]
+            if root in dep_edges.get(root, ()):
+                return [root, root]
+            parent_of: dict[str, str] = {}
+            queue: list[str] = []
+            q_head = 0
+            for nxt in sorted(dep_edges.get(root, ())):
+                if nxt in comp_set and nxt not in parent_of:
+                    parent_of[nxt] = root
+                    queue.append(nxt)
+            while q_head < len(queue):
+                cur = queue[q_head]
+                q_head += 1
+                for nxt in sorted(dep_edges.get(cur, ())):
+                    if nxt not in comp_set:
+                        continue
+                    if nxt == root:
+                        rev_path = [root, cur]
+                        while cur != root:
+                            cur = parent_of[cur]
+                            rev_path.append(cur)
+                        rev_path.reverse()
+                        return rev_path
+                    if nxt not in parent_of:
+                        parent_of[nxt] = cur
+                        queue.append(nxt)
+            return [*members, root]
+
+        for members in sorted(cyclic_sccs):
+            chain = " -> ".join(_witness_cycle(members))
+            locs = ", ".join(f"{n!r} ({seen_names[n]})" for n in members)
             errors.append(
                 f"service `depends_on` cycle detected: {chain} ({locs}). "
                 "Resolution: break the cycle by removing at least one `depends_on` edge"
@@ -902,8 +949,10 @@ def _compose_foreign_inputs(
     bundle_origins: dict[str, str] = {}
     merged_services: list[dict[str, Any]] = []
     merged_sources: dict[int, tuple[Path, int | None]] = {}
-    seen_interlock_ids: dict[str, str] = {}
-    seen_defines_classes: dict[str, str] = {}
+    seen_interlock_ids: dict[str, list[str]] = {}
+    seen_defines_classes: dict[str, list[str]] = {}
+    foreign_interlock_ids: set[str] = set()
+    foreign_defines_classes: set[str] = set()
 
     for bname, bdef in (private_data.get("bundles") or {}).items():
         bundle_origins[bname] = model.services.where(bdef)
@@ -923,10 +972,10 @@ def _compose_foreign_inputs(
                 if isinstance(il_copy, dict):
                     iid = il_copy.get("id")
                     if isinstance(iid, str):
-                        seen_interlock_ids.setdefault(iid, il_where)
+                        seen_interlock_ids.setdefault(iid, []).append(il_where)
                     dc = il_copy.get("defines_class")
                     if isinstance(dc, str):
-                        seen_defines_classes.setdefault(dc, il_where)
+                        seen_defines_classes.setdefault(dc, []).append(il_where)
                 new_interlocks.append(il_copy)
             b_copy["interlocks"] = new_interlocks
         merged_bundles[bname] = b_copy
@@ -1074,14 +1123,14 @@ def _compose_foreign_inputs(
                         bundle_errors = True
                         continue
                     il_where = foreign_doc.where(il)
-                    if ns_iid in seen_interlock_ids:
-                        errors.append(
-                            f"{il_where}: {origin_tag} namespaced interlock id {ns_iid!r} "
-                            f"collides with {seen_interlock_ids[ns_iid]}. "
-                            "Resolution: rename one of the colliding interlock ids or change the foreign input's namespace"
-                        )
+                    foreign_il_origin = f"{origin_tag} ({il_where})"
+                    il_valid = True
+                    seen_interlock_ids.setdefault(ns_iid, []).append(foreign_il_origin)
+                    foreign_interlock_ids.add(ns_iid)
+                    if len(seen_interlock_ids[ns_iid]) > 1:
                         bundle_errors = True
-                        continue
+                        il_valid = False
+
                     il_copy = copy.deepcopy(il)
                     il_copy["id"] = ns_iid
                     if "defines_class" in il and il["defines_class"] is not None:
@@ -1091,25 +1140,25 @@ def _compose_foreign_inputs(
                                 f"{il_where}: {origin_tag} invalid interlock defines_class {raw_dc!r}"
                             )
                             bundle_errors = True
-                            continue
-                        ns_dc = f"{ns_class_prefix}__{raw_dc}"
-                        if not INTERLOCK_CLASS_RE.match(ns_dc):
-                            errors.append(
-                                f"{il_where}: {origin_tag} namespaced defines_class {ns_dc!r} is invalid"
-                            )
-                            bundle_errors = True
-                            continue
-                        if ns_dc in seen_defines_classes:
-                            errors.append(
-                                f"{il_where}: {origin_tag} namespaced defines_class {ns_dc!r} "
-                                f"collides with {seen_defines_classes[ns_dc]}. "
-                                "Resolution: give each interlock a distinct `defines_class` or change the foreign input's namespace"
-                            )
-                            bundle_errors = True
-                            continue
-                        il_copy["defines_class"] = ns_dc
-                        seen_defines_classes[ns_dc] = il_where
-                    seen_interlock_ids[ns_iid] = il_where
+                            il_valid = False
+                        else:
+                            ns_dc = f"{ns_class_prefix}__{raw_dc}"
+                            if not INTERLOCK_CLASS_RE.match(ns_dc):
+                                errors.append(
+                                    f"{il_where}: {origin_tag} namespaced defines_class {ns_dc!r} is invalid"
+                                )
+                                bundle_errors = True
+                                il_valid = False
+                            else:
+                                seen_defines_classes.setdefault(ns_dc, []).append(foreign_il_origin)
+                                foreign_defines_classes.add(ns_dc)
+                                if len(seen_defines_classes[ns_dc]) > 1:
+                                    bundle_errors = True
+                                    il_valid = False
+                                else:
+                                    il_copy["defines_class"] = ns_dc
+                    if not il_valid:
+                        continue
                     merged_sources[id(il_copy)] = (foreign_services_path, foreign_doc.line_of(il))
                     new_interlocks.append(il_copy)
                 b_copy["interlocks"] = new_interlocks
@@ -1211,6 +1260,26 @@ def _compose_foreign_inputs(
             "Resolution: bind foreign services through private site roles or remove the "
             "conflicting direct host claim (architecture-DEFINITIVE-v3.md §3)"
         )
+
+    for ns_iid in sorted(foreign_interlock_ids):
+        claimants = seen_interlock_ids[ns_iid]
+        if len(claimants) > 1:
+            locs = ", ".join(sorted(claimants))
+            errors.append(
+                f"namespaced interlock id {ns_iid!r} collides across {len(claimants)} "
+                f"declarations ({locs}). Resolution: rename one of the colliding "
+                "interlock ids or change the foreign input's namespace"
+            )
+
+    for ns_dc in sorted(foreign_defines_classes):
+        claimants = seen_defines_classes[ns_dc]
+        if len(claimants) > 1:
+            locs = ", ".join(sorted(claimants))
+            errors.append(
+                f"namespaced defines_class {ns_dc!r} collides across {len(claimants)} "
+                f"declarations ({locs}). Resolution: give each interlock a distinct "
+                "`defines_class` or change the foreign input's namespace"
+            )
 
     if errors:
         raise CompileError(errors)

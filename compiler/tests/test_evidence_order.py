@@ -773,7 +773,7 @@ def test_private_depends_on_unknown_target_refused_in_every_order(schemas: Schem
         assert "Resolution:" in matching[0]
 
 
-@pytest.mark.parametrize("cycle_kind", ["self-loop", "two-node", "three-node"])
+@pytest.mark.parametrize("cycle_kind", ["self-loop", "two-node", "three-node", "overlapping-scc"])
 def test_private_depends_on_cycle_refused_in_every_order(
     cycle_kind: str, schemas: Schemas
 ) -> None:
@@ -792,11 +792,19 @@ def test_private_depends_on_cycle_refused_in_every_order(
             _service("charlie", "org.example.exact.charlie", bundle="edge", depends_on=("alpha",)),
         ]
         participants = ("alpha", "bravo")
-    else:
+    elif cycle_kind == "three-node":
         base = [
             _service("alpha", "org.example.a.alpha", depends_on=("bravo",)),
             _service("bravo", "org.example.b.bravo", depends_on=("charlie",)),
             _service("charlie", "org.example.exact.charlie", bundle="edge", depends_on=("alpha",)),
+        ]
+        participants = ("alpha", "bravo", "charlie")
+    else:
+        # PR #146 R1 M2: overlapping cycles in one SCC (a->b, b->a, a->c, c->b) must name a, b, AND c!
+        base = [
+            _service("alpha", "org.example.a.alpha", depends_on=("bravo", "charlie")),
+            _service("bravo", "org.example.b.bravo", depends_on=("alpha",)),
+            _service("charlie", "org.example.exact.charlie", bundle="edge", depends_on=("bravo",)),
         ]
         participants = ("alpha", "bravo", "charlie")
 
@@ -809,6 +817,30 @@ def test_private_depends_on_cycle_refused_in_every_order(
         for tag in participants:
             assert _names(matching[0], fx.origin(tag)), (tag, matching[0])
         assert "Resolution:" in matching[0]
+
+
+def test_depends_on_omission_vs_explicit_null_at_api_boundary() -> None:
+    """PR #146 R1 L1: omission is valid; explicit YAML null (`depends_on: null`) is refused."""
+    from tendcf.compile import conflict_check
+    from tendcf.sitemodel import Document
+
+    omitted = SiteModel(
+        services=Document(SERVICES_PATH, {"services": [{"name": "alpha"}]}, {}),
+        roles=Document(ROLES_PATH, {"roles": {}}, {}),
+        launchd_writers=Document(WRITERS_PATH, {"writers": []}, {}),
+    )
+    errs_ok, _ = conflict_check(omitted, _host(SITE), [])
+    assert errs_ok == []
+
+    explicit_null = SiteModel(
+        services=Document(SERVICES_PATH, {"services": [{"name": "alpha", "depends_on": None}]}, {}),
+        roles=Document(ROLES_PATH, {"roles": {}}, {}),
+        launchd_writers=Document(WRITERS_PATH, {"writers": []}, {}),
+    )
+    errs_null, _ = conflict_check(explicit_null, _host(SITE), [])
+    assert len(errs_null) == 1
+    assert "`depends_on` must be a list" in errs_null[0]
+    assert "Resolution:" in errs_null[0]
 
 
 def test_deep_depends_on_chain_and_cycle_avoid_recursion_error() -> None:
@@ -887,24 +919,82 @@ HUB = "org.hub.*"
 SPOKES = ("org.hub.x.*", "org.hub.y.*")
 
 
-def _overlap_orders(schemas: Schemas):
-    """Three writer keys: the hub overlaps both spokes; the spokes are disjoint."""
+def test_contract_three_way_writer_overlap_names_every_writer(schemas: Schemas) -> None:
+    """PR #146 R1 L2: require each expected (spoke, hub) pair, both origins, and remedy in the same finding."""
     trio = [_writer("prefix", key) for key in (HUB, *SPOKES)]
+    orders_checked = 0
     for order in itertools.permutations(trio):
+        orders_checked += 1
         fx = _fixture(writers=[*_base_writers(), *order])
         assert validate_site_model(fx.model, schemas) == []
         findings = _refusal(fx.model, schemas)
-        named = {
-            w.tag for w in trio if any(_names(f, fx.origin(w.tag)) for f in findings)
-        }
-        yield tuple(w.tag for w in order), named
+        for spoke in SPOKES:
+            pair_findings = [
+                f
+                for f in findings
+                if f"'{spoke}'" in f
+                and f"'{HUB}'" in f
+                and " overlaps " in f
+                and _names(f, fx.origin(spoke))
+                and _names(f, fx.origin(HUB))
+                and "Resolution:" in f
+            ]
+            assert len(pair_findings) == 1, (order, spoke, findings)
+    assert orders_checked == 6
 
 
-def test_contract_three_way_writer_overlap_names_every_writer(schemas: Schemas) -> None:
-    observed = dict(_overlap_orders(schemas))
-    assert len(observed) == 6
-    for order, named in observed.items():
-        assert named == {HUB, *SPOKES}, order
+def test_private_and_foreign_interlock_multi_claimant_id_and_class_reported_in_both_orders(
+    tmp_path: Path, schemas: Schemas
+) -> None:
+    """PR #146 R1 M1: two private interlocks + one foreign interlock colliding on both id and defines_class."""
+    lock = _two_input_lock(tmp_path, schemas)
+    priv_a = _interlock("alice--net", "alice__ready", tag="priv-a")
+    priv_b = _interlock("alice--net", "other_class", tag="priv-b")
+
+    foreign_dir_a = tmp_path / "m1-alice"
+    foreign_dir_b = tmp_path / "m1-bob"
+    foreign_dir_a.mkdir()
+    foreign_dir_b.mkdir()
+    alice_text, alice_lines = _assemble(
+        "contract_version: 4\n"
+        "domains:\n"
+        "  supervision:\n"
+        "    description: foreign\n"
+        "    comprehensive: false\n"
+        "    opt_out_reason: deliberately-unmanaged\n"
+        "bundles:\n"
+        "  core:\n"
+        "    description: foreign core\n"
+        "    domain: supervision\n"
+        "    interlocks:\n",
+        _interlock("net", "ready", tag="foreign-net"),
+        "services:\n",
+        *_foreign_services("alice"),
+    )
+    alice_path = foreign_dir_a / "services.yml"
+    alice_path.write_text(alice_text, encoding="utf-8")
+    _foreign_recipe(foreign_dir_b, _foreign_services("bob"))
+    foreign_origin = f"{alice_path}:{alice_lines['foreign-net']}"
+
+    for priv_order in ((priv_a, priv_b), (priv_b, priv_a)):
+        fx = _fixture(core=list(priv_order))
+        assert validate_site_model(fx.model, schemas) == []
+        findings = _refusal(
+            fx.model,
+            schemas,
+            overrides={"alice": foreign_dir_a, "bob": foreign_dir_b},
+            site_lock=lock,
+        )
+        id_findings = [f for f in findings if "namespaced interlock id 'alice--net' collides" in f]
+        cls_findings = [f for f in findings if "namespaced defines_class 'alice__ready' collides" in f]
+        assert len(id_findings) == 1, findings
+        assert len(cls_findings) == 1, findings
+        for origin in (fx.origin("priv-a"), fx.origin("priv-b"), foreign_origin):
+            assert _names(id_findings[0], origin), (origin, id_findings[0])
+        assert "Resolution:" in id_findings[0]
+        for origin in (fx.origin("priv-a"), foreign_origin):
+            assert _names(cls_findings[0], origin), (origin, cls_findings[0])
+        assert "Resolution:" in cls_findings[0]
 
 
 def _bundle_collision(
