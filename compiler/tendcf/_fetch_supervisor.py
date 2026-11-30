@@ -38,13 +38,22 @@ _MAX_CONFIG_BYTES = 4 * 1024 * 1024
 
 _term_requested = False
 _defer_term = False
+_term_signal_name = "SIGTERM"
 
 
-def _on_sigterm(_signum: int, _frame: Any) -> None:
-    global _term_requested
+def _on_term_signal(signum: int, _frame: Any) -> None:
+    global _term_requested, _term_signal_name
     _term_requested = True
+    try:
+        _term_signal_name = signal.Signals(signum).name
+    except ValueError:
+        _term_signal_name = f"signal {signum}"
     if not _defer_term:
-        raise KeyboardInterrupt("supervisor received SIGTERM")
+        raise KeyboardInterrupt(f"supervisor received {_term_signal_name}")
+
+
+# Backward-compatible alias for tests invoking `_on_sigterm` directly.
+_on_sigterm = _on_term_signal
 
 
 def _combine_errors(primary: str, abort_reason: str | None) -> str:
@@ -235,17 +244,19 @@ def _abort_process_group(
     sentinel_eof: bool,
     label: str,
     teardown_timeout: float = 5.0,
+    allow_signal: bool = True,
 ) -> tuple[bool, str | None]:
-    """Terminate owned process group, reap leader, and verify sentinel EOF independently of `sel`."""
+    """Terminate owned process group (when `allow_signal`), reap leader, and verify sentinel EOF."""
     unconfirmed = False
     reason: str | None = None
     deadline = time.monotonic() + teardown_timeout
 
     if proc.returncode is None:
-        sig_err = _signal_owned_group(proc.pid, label=label)
-        if sig_err is not None:
-            unconfirmed = True
-            reason = sig_err
+        if allow_signal:
+            sig_err = _signal_owned_group(proc.pid, label=label)
+            if sig_err is not None:
+                unconfirmed = True
+                reason = sig_err
 
         sleep_s = 0.002
         while proc.returncode is None:
@@ -351,7 +362,7 @@ def run_supervised(
             "ok": False,
             "rc": None,
             "teardown_confirmed": True,
-            "error": f"{label}: supervisor received SIGTERM before launch",
+            "error": f"{label}: supervisor received {_term_signal_name} before launch",
         }
 
     try:
@@ -359,9 +370,21 @@ def run_supervised(
     except RuntimeError as exc:
         return {"ok": False, "rc": None, "teardown_confirmed": True, "error": str(exc)}
 
+    for fd_name, fd in (("stdin", stdin_fd), ("stdout", stdout_fd), ("stderr", stderr_fd)):
+        try:
+            os.set_blocking(fd, False)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "rc": None,
+                "teardown_confirmed": True,
+                "error": f"{label}: failed to set non-blocking mode on {fd_name} pipe ({exc})",
+            }
+
     deadline = time.monotonic() + timeout
 
     proc: subprocess.Popen[bytes] | None = None
+    popen_entered = False
     sentinel_r_fd: int | None = None
     sentinel_w_fd: int | None = None
     sel: selectors.BaseSelector | None = None
@@ -369,6 +392,7 @@ def run_supervised(
     sentinel_eof = False
     teardown_done = False
     teardown_confirmed_already = False
+    may_signal_pgid = True
 
     out_bytes = 0
     err_bytes = 0
@@ -378,6 +402,8 @@ def run_supervised(
     err_write_open = True
     out_write_registered = False
     err_write_registered = False
+    write_error: tuple[str, Exception] | None = None
+    broken_pipe_error: tuple[str, OSError] | None = None
 
     def _close_sentinel_w() -> None:
         nonlocal sentinel_w_fd
@@ -395,6 +421,7 @@ def run_supervised(
 
     def _sync_write_watchers() -> None:
         nonlocal out_write_registered, err_write_registered
+        nonlocal out_write_open, err_write_open, write_error
         if sel is None:
             return
         want_out = bool(out_pending) and out_write_open
@@ -402,8 +429,11 @@ def run_supervised(
             try:
                 sel.register(stdout_fd, selectors.EVENT_WRITE, "write_out")
                 out_write_registered = True
-            except (KeyError, ValueError, OSError):
+            except (KeyError, ValueError, OSError) as exc:
                 out_pending.clear()
+                out_write_open = False
+                if write_error is None:
+                    write_error = ("out", exc)
         elif not want_out and out_write_registered:
             try:
                 sel.unregister(stdout_fd)
@@ -416,8 +446,11 @@ def run_supervised(
             try:
                 sel.register(stderr_fd, selectors.EVENT_WRITE, "write_err")
                 err_write_registered = True
-            except (KeyError, ValueError, OSError):
+            except (KeyError, ValueError, OSError) as exc:
                 err_pending.clear()
+                err_write_open = False
+                if write_error is None:
+                    write_error = ("err", exc)
         elif not want_err and err_write_registered:
             try:
                 sel.unregister(stderr_fd)
@@ -427,7 +460,7 @@ def run_supervised(
 
     def _try_flush_stream(stream: str) -> None:
         """Perform a single non-blocking write attempt without ever stalling the loop."""
-        nonlocal out_write_open, err_write_open
+        nonlocal out_write_open, err_write_open, write_error, broken_pipe_error
         if stream == "out":
             fd = stdout_fd
             buf = out_pending
@@ -444,12 +477,24 @@ def run_supervised(
         except BlockingIOError:
             _sync_write_watchers()
             return
-        except OSError:
+        except BrokenPipeError as exc:
             buf.clear()
             if stream == "out":
                 out_write_open = False
             else:
                 err_write_open = False
+            if broken_pipe_error is None:
+                broken_pipe_error = (stream, exc)
+            _sync_write_watchers()
+            return
+        except OSError as exc:
+            buf.clear()
+            if stream == "out":
+                out_write_open = False
+            else:
+                err_write_open = False
+            if write_error is None:
+                write_error = (stream, exc)
             _sync_write_watchers()
             return
         if n <= 0:
@@ -458,6 +503,8 @@ def run_supervised(
                 out_write_open = False
             else:
                 err_write_open = False
+            if write_error is None:
+                write_error = (stream, OSError(errno.EIO, f"zero-byte write on {stream} pipe"))
         else:
             del buf[:n]
         _sync_write_watchers()
@@ -465,8 +512,11 @@ def run_supervised(
     def _safe_abort() -> tuple[bool, str | None]:
         """Run `_abort_process_group` while shielding teardown from SIGTERM/exception masking."""
         global _defer_term
+        nonlocal may_signal_pgid
         assert proc is not None and sentinel_r_fd is not None
         _close_sentinel_w()
+        allow_sig = may_signal_pgid
+        may_signal_pgid = False
         prev_defer = _defer_term
         _defer_term = True
         try:
@@ -476,6 +526,7 @@ def run_supervised(
                 sentinel_r=sentinel_r_fd,
                 sentinel_eof=sentinel_eof,
                 label=label,
+                allow_signal=allow_sig,
             )
         except BaseException as abort_exc:
             return True, f"abort failed ({type(abort_exc).__name__}: {abort_exc})"
@@ -543,10 +594,11 @@ def run_supervised(
         sentinel_r_fd, sentinel_w_fd = os.pipe()
         os.set_blocking(sentinel_r_fd, False)
 
-        # Defer SIGTERM delivery across Popen + closing parent sentinel_w so an
+        # Defer SIGTERM/SIGINT delivery across Popen + closing parent sentinel_w so an
         # asynchronous signal cannot escape after spawn before `proc` is guarded.
         _defer_term = True
         try:
+            popen_entered = True
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
@@ -568,14 +620,9 @@ def run_supervised(
             _defer_term = False
 
         if _term_requested:
-            raise KeyboardInterrupt("supervisor received SIGTERM")
+            raise KeyboardInterrupt(f"supervisor received {_term_signal_name}")
 
         assert proc.stdout is not None and proc.stderr is not None
-        for fd in (stdin_fd, stdout_fd, stderr_fd):
-            try:
-                os.set_blocking(fd, False)
-            except OSError:
-                pass
         os.set_blocking(proc.stdout.fileno(), False)
         os.set_blocking(proc.stderr.fileno(), False)
         sel = selectors.DefaultSelector()
@@ -676,6 +723,7 @@ def run_supervised(
         # Exclusive single-owner supervisor: child is guaranteed to be our unreaped zombie!
         sig_err = _signal_owned_group(proc.pid, label=label)
         if sig_err is not None:
+            may_signal_pgid = False
             teardown_done = True
             try:
                 waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
@@ -698,6 +746,7 @@ def run_supervised(
                 break
             teardown_rem = teardown_deadline - time.monotonic()
             if teardown_rem <= 0:
+                may_signal_pgid = False
                 teardown_done = True
                 try:
                     waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
@@ -720,6 +769,7 @@ def run_supervised(
                     primary = f"{label}: failed reading {tag} stream ({read_exc})"
                     teardown_done = True
                     if tag == "sentinel":
+                        may_signal_pgid = False
                         try:
                             waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
                             if waited_pid == proc.pid:
@@ -760,6 +810,7 @@ def run_supervised(
                     except BlockingIOError:
                         continue
                     except OSError as exc:
+                        may_signal_pgid = False
                         teardown_done = True
                         try:
                             waited_pid, status = os.waitpid(proc.pid, os.WNOHANG)
@@ -776,6 +827,8 @@ def run_supervised(
                     if not chunk:
                         sentinel_eof = True
 
+        # Irreversible transition: from this point on we may ONLY reap, NEVER signal proc.pid's pgid.
+        may_signal_pgid = False
         waited_pid, status = os.waitpid(proc.pid, 0)
         if waited_pid != proc.pid:
             teardown_done = True
@@ -798,9 +851,12 @@ def run_supervised(
             if flush_rem <= 0:
                 return {
                     "ok": False,
-                    "rc": None,
+                    "rc": rc,
                     "teardown_confirmed": True,
-                    "error": f"{label}: timed out flushing diagnostics to caller",
+                    "error": (
+                        f"{label}: timed out flushing diagnostics to caller "
+                        f"(child exit status {rc})"
+                    ),
                 }
             if not sel.get_map():
                 break
@@ -811,17 +867,33 @@ def run_supervised(
                 tag, read_exc = read_error
                 return {
                     "ok": False,
-                    "rc": None,
+                    "rc": rc,
                     "teardown_confirmed": True,
-                    "error": f"{label}: failed reading {tag} stream ({read_exc})",
+                    "error": (
+                        f"{label}: failed reading {tag} stream ({read_exc}) "
+                        f"(child exit status {rc})"
+                    ),
                 }
             if cancelled:
                 return {
                     "ok": False,
-                    "rc": None,
+                    "rc": rc,
                     "teardown_confirmed": True,
                     "error": f"{label}: cancelled by caller",
                 }
+
+        transport_err = write_error or broken_pipe_error
+        if transport_err is not None:
+            w_stream, w_exc = transport_err
+            return {
+                "ok": False,
+                "rc": rc,
+                "teardown_confirmed": True,
+                "error": (
+                    f"{label}: failed forwarding {w_stream} diagnostics ({w_exc}) "
+                    f"(child exit status {rc})"
+                ),
+            }
 
         if watch_dir is not None and max_watch_bytes is not None:
             used = _dir_storage_bytes(watch_dir)
@@ -842,7 +914,7 @@ def run_supervised(
             return {
                 "ok": False,
                 "rc": None,
-                "teardown_confirmed": True,
+                "teardown_confirmed": not popen_entered,
                 "error": primary,
             }
         unconfirmed = not teardown_confirmed_already
@@ -916,7 +988,9 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(signal, "SIGPIPE"):
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, _on_sigterm)
+        signal.signal(signal.SIGTERM, _on_term_signal)
+    if hasattr(signal, "SIGINT"):
+        signal.signal(signal.SIGINT, _on_term_signal)
 
     args = sys.argv[1:] if argv is None else argv
     status_fd: int | None = _parse_status_fd_arg(args)
