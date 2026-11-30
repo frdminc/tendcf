@@ -1,0 +1,3537 @@
+{
+  "observation": "state1-vm-second-apply-drift-and-unreadable-inventory",
+  "started_utc": "2026-11-30T19:01:04Z",
+  "source": {
+    "head": "9910bb25fd34ce4cff4ddc511c48eed8a55be3cb",
+    "dirty_paths": [],
+    "component_sha256": {
+      "policy/tendcf_services.cf": "8aa538f17668bdf8282be9f844e67515dcb71c11749e0c7a356fcb6576106733",
+      "deploy/darwin/tendcf-install.sh": "efafe354c46cbf7b24b26383797c0265fca5eeb9c73934bca408ef9a4b07d052",
+      "tools/projector.py": "b40de6201e12f63d74c48c750372d06b5c30ee3b8c38728da750384dfe90b403",
+      "tools/audit_log.py": "6fa75b020d764f94dba6a0bb128e851b7a9271f0734e61392aa9d9a3531d884e",
+      "deploy/darwin/state1-vm/state1_vm.py": "9ed181a5f94867e92012fdbafc343dda1c3d61c8f3ba3e6a8240ca0d3fbe76bc",
+      "deploy/darwin/state1-vm/vmssh.py": "beda8f56aaed5a1f2f90510aa6d4a11c27f4806ea33229d1dcf1d2f46cb71302",
+      "tests/evidence/device/lib.py": "b1998c135901671dd57230322b65d09f5f739d947ef8f12cd4bfdf7e414ae5f5",
+      "tests/evidence/device/vm_obs1_apply_drift.py": "a3f5b99e567ed8ab274fad36f777e1b4f543e63d7fd6c11422a7d540846ff464"
+    }
+  },
+  "platform": {
+    "system": "Darwin",
+    "release": "27.2.0",
+    "machine": "arm64",
+    "python": "3.15.2",
+    "euid_is_root": false
+  },
+  "environment_class": "disposable macOS state-1 VM (tart clone of state1-golden)",
+  "tart_version": "2.42.0",
+  "golden_vm": "state1-golden",
+  "guest_sw_vers": "ProductName:\t\tmacOS / ProductVersion:\t\t27.2 / BuildVersion:\t\t26B123",
+  "artifact_run": "46329395667",
+  "artifact_sha256": "6cb15b1fccf6c0897472949686a5fa6008cdbc1cbd438acf00c94811809de2c1",
+  "cf_agent_version": "CFEngine Core 3.30.0a.b1d8b3652",
+  "pinned_fork_commit": "b1d8b3652240143241abd184fdca2e5f583c6572",
+  "cf_agent_is_pinned_build": true,
+  "real_components": [
+    "disposable macOS 27.2 VM (state1-golden clone)",
+    "pinned CFEngine fork build (macos-fork-build.yml)",
+    "deploy/darwin/tendcf-install.sh",
+    "policy/tendcf_services.cf (tendcf_services bundle)",
+    "/bin/launchctl (system domain)",
+    "/Library/LaunchDaemons/com.tendcf.canary.main.plist (root:wheel 0644)",
+    "/opt/tendcf/bin/cf-execd --once & org.tendcf.execd LaunchDaemon",
+    "host-side read-only observer over pinned SSH (vmssh)"
+  ],
+  "simulated": [
+    "none for Observation 1 (canary service command is /bin/sleep 86400)"
+  ],
+  "scenarios": [
+    {
+      "name": "first-apply-from-absent",
+      "boundary": "real-macos-vm-launchd",
+      "steps": [
+        {
+          "step": "starting state",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "plutil_lint_ok": null,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": false
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107398,
+                "mode": "0o600",
+                "mtime_ns": 1796065263601205598,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "first apply (run-once)",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/var/tmp/tendcf-stage.O7L0bp/tendcf-install.sh",
+              "run-once"
+            ],
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "    info: Created file '/Library/LaunchDaemons/com.tendcf.canary.main.plist', mode 0644",
+              "    info: Updated rendering of '/Library/LaunchDaemons/com.tendcf.canary.main.plist' from mustache template '/opt/tendcf/var/libntech/inputs/tendcf/templates/launchd.plist.mustache'",
+              "    info: Executing 'timeout=60s' ... '/bin/launchctl bootstrap system /Library/LaunchDaemons/com.tendcf.canary.main.plist'",
+              "    info: Command related to promiser '/bin/launchctl' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/bin/launchctl bootstrap system /Library/LaunchDaemons/com.tendcf.canary.main.plist'",
+              "Bad request.",
+              "Could not find service \"com.tendcf.canary.main\" in domain for system"
+            ],
+            "output_lines": 11
+          }
+        },
+        {
+          "step": "observer after: first apply (run-once)",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 4842,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107416,
+                "mode": "0o644",
+                "mtime_ns": 1796065265270354649,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107398,
+                "mode": "0o600",
+                "mtime_ns": 1796065263601205598,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: first apply (run-once)",
+          "reload_observation": {
+            "reloaded": true,
+            "cumulative_reloads": 1,
+            "pid_before": null,
+            "pid_after": 4842,
+            "runs_before": null,
+            "runs_after": 1
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "plist starts absent",
+          "expected": false,
+          "observed": false,
+          "ok": true
+        },
+        {
+          "check": "service starts unloaded",
+          "expected": false,
+          "observed": false,
+          "ok": true
+        },
+        {
+          "check": "first apply renders golden plist and loads once",
+          "expected": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "plist mode root:wheel 0o644",
+          "expected": [
+            0,
+            0,
+            "0o644"
+          ],
+          "observed": [
+            0,
+            0,
+            "0o644"
+          ],
+          "ok": true
+        },
+        {
+          "check": "plutil -lint passes",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "launchd reports running with expected program",
+          "expected": [
+            "running",
+            "/bin/sleep",
+            [
+              "/bin/sleep",
+              "86400"
+            ]
+          ],
+          "observed": [
+            "running",
+            "/bin/sleep",
+            [
+              "/bin/sleep",
+              "86400"
+            ]
+          ],
+          "ok": true
+        },
+        {
+          "check": "live launchd pid recorded",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "unchanged-second-apply",
+      "boundary": "real-macos-vm-launchd",
+      "steps": [
+        {
+          "step": "second apply, nothing changed",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/var/tmp/tendcf-stage.O7L0bp/tendcf-install.sh",
+              "run-once"
+            ],
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "system/com.tendcf.canary.main = {",
+              "\tactive count = 1",
+              "\tpath = /Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "\ttype = LaunchDaemon",
+              "\tstate = running",
+              "",
+              "\tprogram = /bin/sleep",
+              "\targuments = {",
+              "\t\t/bin/sleep",
+              "\t\t86400",
+              "\t}",
+              "",
+              "\tworking directory = /",
+              "",
+              "\tdefault environment = {",
+              "\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin",
+              "\t}",
+              "",
+              "\tenvironment = {",
+              "\t\tOSLogRateLimit => 64",
+              "\t\tXPC_SERVICE_NAME => com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tdomain = system",
+              "\tusername = nobody",
+              "",
+              "\tminimum runtime = 10",
+              "\texit timeout = 5",
+              "\truns = 1",
+              "\tpid = 4842",
+              "\timmediate reason = speculative",
+              "\tforks = 0",
+              "\texecs = 1",
+              "\tinitialized = 1",
+              "\ttrampolined = 1",
+              "\tstarted suspended = 0",
+              "\tproxy started suspended = 0",
+              "\tchecked allocations = 0 (queried = 1)",
+              "\tchecked allocations reason = no host",
+              "\tchecked allocations flags = 0x0",
+              "\tlast exit code = (never exited)",
+              "",
+              "\tresource coalition = {",
+              "\t\tID = 429",
+              "\t\ttype = resource",
+              "\t\tstate = active",
+              "\t\tactive count = 1",
+              "\t\tname = com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tjetsam coalition = {",
+              "\t\tID = 430",
+              "\t\ttype = jetsam",
+              "\t\tstate = active",
+              "\t\tactive count = 1",
+              "\t\tname = com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tspawn type = daemon (3)",
+              "\tjetsam priority = 40",
+              "\tjetsam memory limit (active) = (unlimited)",
+              "\tjetsam memory limit (inactive) = (unlimited)",
+              "\tjetsamproperties category = daemon",
+              "\tjetsam thread limit = 32",
+              "\tcpumon = default",
+              "\tjob state = running",
+              "\tsanitizer flags = 0x0",
+              "",
+              "\tproperties = keepalive | runatload | inferred program",
+              "}"
+            ],
+            "output_lines": 74
+          }
+        },
+        {
+          "step": "observer after: second apply, nothing changed",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 4842,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107416,
+                "mode": "0o644",
+                "mtime_ns": 1796065265270354649,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107398,
+                "mode": "0o600",
+                "mtime_ns": 1796065263601205598,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: second apply, nothing changed",
+          "reload_observation": {
+            "reloaded": false,
+            "cumulative_reloads": 1,
+            "pid_before": 4842,
+            "pid_after": 4842,
+            "runs_before": 1,
+            "runs_after": 1
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "no rewrite and no reload",
+          "expected": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "file not rewritten (inode, mtime)",
+          "expected": [
+            107416,
+            1796065265270354649
+          ],
+          "observed": [
+            107416,
+            1796065265270354649
+          ],
+          "ok": true
+        },
+        {
+          "check": "launchd pid unchanged",
+          "expected": 4842,
+          "observed": 4842,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "content-drift",
+      "boundary": "real-macos-vm-launchd",
+      "steps": [
+        {
+          "step": "HARNESS ACTION: edit the managed plist",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 4842,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107429,
+                "mode": "0o644",
+                "mtime_ns": 1796065266462297311,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107398,
+                "mode": "0o600",
+                "mtime_ns": 1796065263601205598,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "apply after content drift",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/var/tmp/tendcf-stage.O7L0bp/tendcf-install.sh",
+              "run-once"
+            ],
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "system/com.tendcf.canary.main = {",
+              "\tactive count = 1",
+              "\tpath = /Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "\ttype = LaunchDaemon",
+              "\tstate = running",
+              "",
+              "\tprogram = /bin/sleep",
+              "\targuments = {",
+              "\t\t/bin/sleep",
+              "\t\t86400",
+              "\t}",
+              "",
+              "\tworking directory = /",
+              "",
+              "\tdefault environment = {",
+              "\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin",
+              "\t}",
+              "",
+              "\tenvironment = {",
+              "\t\tOSLogRateLimit => 64",
+              "\t\tXPC_SERVICE_NAME => com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tdomain = system",
+              "\tusername = nobody",
+              "",
+              "\tminimum runtime = 10",
+              "\texit timeout = 5",
+              "\truns = 1",
+              "\tpid = 4842",
+              "\timmediate reason = speculative",
+              "\tforks = 0",
+              "\texecs = 1",
+              "\tinitialized = 1",
+              "\ttrampolined = 1",
+              "\tstarted suspended = 0",
+              "\tproxy started suspended = 0",
+              "\tchecked allocations = 0 (queried = 1)",
+              "\tchecked allocations reason = no host",
+              "\tchecked allocations flags = 0x0",
+              "\tlast exit code = (never exited)",
+              "",
+              "\tresource coalition = {",
+              "\t\tID = 429",
+              "\t\ttype = resource",
+              "\t\tstate = active",
+              "\t\tactive count = 1",
+              "\t\tname = com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tjetsam coalition = {",
+              "\t\tID = 430",
+              "\t\ttype = jetsam",
+              "\t\tstate = active",
+              "\t\tactive count = 1",
+              "\t\tname = com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tspawn type = daemon (3)",
+              "\tjetsam priority = 40",
+              "\tjetsam memory limit (active) = (unlimited)",
+              "\tjetsam memory limit (inactive) = (unlimited)",
+              "\tjetsamproperties category = daemon",
+              "\tjetsam thread limit = 32",
+              "\tcpumon = default",
+              "\tjob state = running",
+              "\tsanitizer flags = 0x0",
+              "",
+              "\tproperties = keepalive | runatload | inferred program",
+              "}",
+              "    info: Updated rendering of '/Library/LaunchDaemons/com.tendcf.canary.main.plist' from mustache template '/opt/tendcf/var/libntech/inputs/tendcf/templates/launchd.plist.mustache'",
+              "    info: Executing 'timeout=60s' ... '/bin/launchctl bootout system/com.tendcf.canary.main'",
+              "    info: Command related to promiser '/bin/launchctl' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/bin/launchctl bootout system/com.tendcf.canary.main'",
+              "    info: Executing 'timeout=60s' ... '/bin/launchctl bootstrap system /Library/LaunchDaemons/com.tendcf.canary.main.plist'",
+              "    info: Command related to promiser '/bin/launchctl' returned code '0' defined as promise repaired"
+            ],
+            "output_lines": 81
+          }
+        },
+        {
+          "step": "observer after: apply after content drift",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 4984,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107434,
+                "mode": "0o644",
+                "mtime_ns": 1796065267192713968,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107398,
+                "mode": "0o600",
+                "mtime_ns": 1796065263601205598,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: apply after content drift",
+          "reload_observation": {
+            "reloaded": true,
+            "cumulative_reloads": 2,
+            "pid_before": 4842,
+            "pid_after": 4984,
+            "runs_before": 1,
+            "runs_after": 1
+          }
+        },
+        {
+          "step": "apply once more after repair",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/var/tmp/tendcf-stage.O7L0bp/tendcf-install.sh",
+              "run-once"
+            ],
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "system/com.tendcf.canary.main = {",
+              "\tactive count = 1",
+              "\tpath = /Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "\ttype = LaunchDaemon",
+              "\tstate = running",
+              "",
+              "\tprogram = /bin/sleep",
+              "\targuments = {",
+              "\t\t/bin/sleep",
+              "\t\t86400",
+              "\t}",
+              "",
+              "\tworking directory = /",
+              "",
+              "\tdefault environment = {",
+              "\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin",
+              "\t}",
+              "",
+              "\tenvironment = {",
+              "\t\tOSLogRateLimit => 64",
+              "\t\tXPC_SERVICE_NAME => com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tdomain = system",
+              "\tusername = nobody",
+              "",
+              "\tminimum runtime = 10",
+              "\texit timeout = 5",
+              "\truns = 1",
+              "\tpid = 4984",
+              "\timmediate reason = speculative",
+              "\tforks = 0",
+              "\texecs = 1",
+              "\tinitialized = 1",
+              "\ttrampolined = 1",
+              "\tstarted suspended = 0",
+              "\tproxy started suspended = 0",
+              "\tchecked allocations = 0 (queried = 1)",
+              "\tchecked allocations reason = no host",
+              "\tchecked allocations flags = 0x0",
+              "\tlast exit code = (never exited)",
+              "",
+              "\tresource coalition = {",
+              "\t\tID = 443",
+              "\t\ttype = resource",
+              "\t\tstate = active",
+              "\t\tactive count = 1",
+              "\t\tname = com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tjetsam coalition = {",
+              "\t\tID = 444",
+              "\t\ttype = jetsam",
+              "\t\tstate = active",
+              "\t\tactive count = 1",
+              "\t\tname = com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tspawn type = daemon (3)",
+              "\tjetsam priority = 40",
+              "\tjetsam memory limit (active) = (unlimited)",
+              "\tjetsam memory limit (inactive) = (unlimited)",
+              "\tjetsamproperties category = daemon",
+              "\tjetsam thread limit = 32",
+              "\tcpumon = default",
+              "\tjob state = running",
+              "\tsanitizer flags = 0x0",
+              "",
+              "\tproperties = keepalive | runatload | inferred program",
+              "}"
+            ],
+            "output_lines": 74
+          }
+        },
+        {
+          "step": "observer after: apply once more after repair",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 4984,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107434,
+                "mode": "0o644",
+                "mtime_ns": 1796065267192713968,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107398,
+                "mode": "0o600",
+                "mtime_ns": 1796065263601205598,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: apply once more after repair",
+          "reload_observation": {
+            "reloaded": false,
+            "cumulative_reloads": 2,
+            "pid_before": 4984,
+            "pid_after": 4984,
+            "runs_before": 1,
+            "runs_after": 1
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "drift is visible to host observer",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "restored golden plist and reloaded in launchd",
+          "expected": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "launchd pid replaced on reload",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "converged again with no reload",
+          "expected": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "converged file not rewritten",
+          "expected": [
+            107434,
+            1796065267192713968
+          ],
+          "observed": [
+            107434,
+            1796065267192713968
+          ],
+          "ok": true
+        },
+        {
+          "check": "converged pid unchanged",
+          "expected": 4984,
+          "observed": 4984,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "deleted-file-drift",
+      "boundary": "real-macos-vm-launchd",
+      "steps": [
+        {
+          "step": "HARNESS ACTION: delete the managed plist",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 4984,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": null,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": false
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107398,
+                "mode": "0o600",
+                "mtime_ns": 1796065263601205598,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "apply after deletion",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/var/tmp/tendcf-stage.O7L0bp/tendcf-install.sh",
+              "run-once"
+            ],
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "system/com.tendcf.canary.main = {",
+              "\tactive count = 1",
+              "\tpath = /Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "\ttype = LaunchDaemon",
+              "\tstate = running",
+              "",
+              "\tprogram = /bin/sleep",
+              "\targuments = {",
+              "\t\t/bin/sleep",
+              "\t\t86400",
+              "\t}",
+              "",
+              "\tworking directory = /",
+              "",
+              "\tdefault environment = {",
+              "\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin",
+              "\t}",
+              "",
+              "\tenvironment = {",
+              "\t\tOSLogRateLimit => 64",
+              "\t\tXPC_SERVICE_NAME => com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tdomain = system",
+              "\tusername = nobody",
+              "",
+              "\tminimum runtime = 10",
+              "\texit timeout = 5",
+              "\truns = 1",
+              "\tpid = 4984",
+              "\timmediate reason = speculative",
+              "\tforks = 0",
+              "\texecs = 1",
+              "\tinitialized = 1",
+              "\ttrampolined = 1",
+              "\tstarted suspended = 0",
+              "\tproxy started suspended = 0",
+              "\tchecked allocations = 0 (queried = 1)",
+              "\tchecked allocations reason = no host",
+              "\tchecked allocations flags = 0x0",
+              "\tlast exit code = (never exited)",
+              "",
+              "\tresource coalition = {",
+              "\t\tID = 443",
+              "\t\ttype = resource",
+              "\t\tstate = active",
+              "\t\tactive count = 1",
+              "\t\tname = com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tjetsam coalition = {",
+              "\t\tID = 444",
+              "\t\ttype = jetsam",
+              "\t\tstate = active",
+              "\t\tactive count = 1",
+              "\t\tname = com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tspawn type = daemon (3)",
+              "\tjetsam priority = 40",
+              "\tjetsam memory limit (active) = (unlimited)",
+              "\tjetsam memory limit (inactive) = (unlimited)",
+              "\tjetsamproperties category = daemon",
+              "\tjetsam thread limit = 32",
+              "\tcpumon = default",
+              "\tjob state = running",
+              "\tsanitizer flags = 0x0",
+              "",
+              "\tproperties = keepalive | runatload | inferred program",
+              "}",
+              "    info: Created file '/Library/LaunchDaemons/com.tendcf.canary.main.plist', mode 0644",
+              "    info: Updated rendering of '/Library/LaunchDaemons/com.tendcf.canary.main.plist' from mustache template '/opt/tendcf/var/libntech/inputs/tendcf/templates/launchd.plist.mustache'",
+              "    info: Executing 'timeout=60s' ... '/bin/launchctl bootout system/com.tendcf.canary.main'",
+              "    info: Command related to promiser '/bin/launchctl' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/bin/launchctl bootout system/com.tendcf.canary.main'",
+              "    info: Executing 'timeout=60s' ... '/bin/launchctl bootstrap system /Library/LaunchDaemons/com.tendcf.canary.main.plist'"
+            ],
+            "output_lines": 82
+          }
+        },
+        {
+          "step": "observer after: apply after deletion",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5125,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107449,
+                "mode": "0o644",
+                "mtime_ns": 1796065269128124026,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107398,
+                "mode": "0o600",
+                "mtime_ns": 1796065263601205598,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: apply after deletion",
+          "reload_observation": {
+            "reloaded": true,
+            "cumulative_reloads": 3,
+            "pid_before": 4984,
+            "pid_after": 5125,
+            "runs_before": 1,
+            "runs_after": 1
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "deletion visible to host observer",
+          "expected": false,
+          "observed": false,
+          "ok": true
+        },
+        {
+          "check": "re-rendered golden plist and reloaded in launchd",
+          "expected": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "plutil -lint passes after re-render",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "service-state-drift",
+      "boundary": "real-macos-vm-launchd",
+      "steps": [
+        {
+          "step": "HARNESS ACTION: bootout service while keeping plist",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107449,
+                "mode": "0o644",
+                "mtime_ns": 1796065269128124026,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107398,
+                "mode": "0o600",
+                "mtime_ns": 1796065263601205598,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "apply after bootout",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/var/tmp/tendcf-stage.O7L0bp/tendcf-install.sh",
+              "run-once"
+            ],
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "    info: Executing 'timeout=60s' ... '/bin/launchctl bootstrap system /Library/LaunchDaemons/com.tendcf.canary.main.plist'",
+              "    info: Command related to promiser '/bin/launchctl' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/bin/launchctl bootstrap system /Library/LaunchDaemons/com.tendcf.canary.main.plist'",
+              "Bad request.",
+              "Could not find service \"com.tendcf.canary.main\" in domain for system"
+            ],
+            "output_lines": 9
+          }
+        },
+        {
+          "step": "observer after: apply after bootout",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5210,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107449,
+                "mode": "0o644",
+                "mtime_ns": 1796065269128124026,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107398,
+                "mode": "0o600",
+                "mtime_ns": 1796065263601205598,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: apply after bootout",
+          "reload_observation": {
+            "reloaded": true,
+            "cumulative_reloads": 4,
+            "pid_before": null,
+            "pid_after": 5210,
+            "runs_before": null,
+            "runs_after": 1
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "service unloaded in launchd",
+          "expected": false,
+          "observed": false,
+          "ok": true
+        },
+        {
+          "check": "plist intact on disk",
+          "expected": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+          "observed": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+          "ok": true
+        },
+        {
+          "check": "bootstrapped again without rewriting plist",
+          "expected": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "plist not rewritten (inode, mtime)",
+          "expected": [
+            107449,
+            1796065269128124026
+          ],
+          "observed": [
+            107449,
+            1796065269128124026
+          ],
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "unreadable-inventory-malformed",
+      "boundary": "real-macos-vm-launchd",
+      "steps": [
+        {
+          "step": "HARNESS ACTION: drift plist and write malformed host_specific.json",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5210,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107459,
+                "mode": "0o644",
+                "mtime_ns": 1796065270721586234,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107460,
+                "mode": "0o600",
+                "mtime_ns": 1796065270837200514,
+                "regular": true,
+                "sha256": "17eed55d881c0dd5fe0935a98d89dd9e52d62aed941f3fb7d17bd490e5aa3e8f",
+                "size": 4,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "apply with malformed inventory",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/var/tmp/tendcf-stage.O7L0bp/tendcf-install.sh",
+              "run-once"
+            ],
+            "exit_status": 0,
+            "output": [
+              "   error: Could not parse JSON file /opt/tendcf/var/libntech/data/host_specific.json: Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: Failed to load CMDB data",
+              "   error: Could not parse JSON file /opt/tendcf/var/libntech/data/host_specific.json: Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: Failed to load CMDB data",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "R: tendcf: CMDB cross-check failed: refusing to actuate anything (no interlock pre_action, no service, no tombstone) until /opt/tendcf/var/libntech/data/host_specific.json and the data CFEngine loaded from it agree",
+              "R: tendcf: CMDB cross-check: /opt/tendcf/var/libntech/data/host_specific.json exists but cannot be read as JSON (parse error or larger than 5242880 bytes)"
+            ],
+            "output_lines": 24
+          }
+        },
+        {
+          "step": "observer after: apply with malformed inventory",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5210,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107459,
+                "mode": "0o644",
+                "mtime_ns": 1796065270721586234,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107460,
+                "mode": "0o600",
+                "mtime_ns": 1796065270837200514,
+                "regular": true,
+                "sha256": "17eed55d881c0dd5fe0935a98d89dd9e52d62aed941f3fb7d17bd490e5aa3e8f",
+                "size": 4,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: apply with malformed inventory",
+          "reload_observation": {
+            "reloaded": false,
+            "cumulative_reloads": 4,
+            "pid_before": 5210,
+            "pid_after": 5210,
+            "runs_before": 1,
+            "runs_after": 1
+          }
+        },
+        {
+          "step": "HARNESS ACTION: restore valid host_specific.json",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5210,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107459,
+                "mode": "0o644",
+                "mtime_ns": 1796065270721586234,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107466,
+                "mode": "0o600",
+                "mtime_ns": 1796065271685920149,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "apply after restoring inventory",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/var/tmp/tendcf-stage.O7L0bp/tendcf-install.sh",
+              "run-once"
+            ],
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "system/com.tendcf.canary.main = {",
+              "\tactive count = 1",
+              "\tpath = /Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "\ttype = LaunchDaemon",
+              "\tstate = running",
+              "",
+              "\tprogram = /bin/sleep",
+              "\targuments = {",
+              "\t\t/bin/sleep",
+              "\t\t86400",
+              "\t}",
+              "",
+              "\tworking directory = /",
+              "",
+              "\tdefault environment = {",
+              "\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin",
+              "\t}",
+              "",
+              "\tenvironment = {",
+              "\t\tOSLogRateLimit => 64",
+              "\t\tXPC_SERVICE_NAME => com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tdomain = system",
+              "\tusername = nobody",
+              "",
+              "\tminimum runtime = 10",
+              "\texit timeout = 5",
+              "\truns = 1",
+              "\tpid = 5210",
+              "\timmediate reason = speculative",
+              "\tforks = 0",
+              "\texecs = 1",
+              "\tinitialized = 1",
+              "\ttrampolined = 1",
+              "\tstarted suspended = 0",
+              "\tproxy started suspended = 0",
+              "\tchecked allocations = 0 (queried = 1)",
+              "\tchecked allocations reason = no host",
+              "\tchecked allocations flags = 0x0",
+              "\tlast exit code = (never exited)",
+              "",
+              "\tresource coalition = {",
+              "\t\tID = 469",
+              "\t\ttype = resource",
+              "\t\tstate = active",
+              "\t\tactive count = 1",
+              "\t\tname = com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tjetsam coalition = {",
+              "\t\tID = 470",
+              "\t\ttype = jetsam",
+              "\t\tstate = active",
+              "\t\tactive count = 1",
+              "\t\tname = com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tspawn type = daemon (3)",
+              "\tjetsam priority = 40",
+              "\tjetsam memory limit (active) = (unlimited)",
+              "\tjetsam memory limit (inactive) = (unlimited)",
+              "\tjetsamproperties category = daemon",
+              "\tjetsam thread limit = 32",
+              "\tcpumon = default",
+              "\tjob state = running",
+              "\tsanitizer flags = 0x0",
+              "",
+              "\tproperties = keepalive | runatload | inferred program",
+              "}",
+              "    info: Updated rendering of '/Library/LaunchDaemons/com.tendcf.canary.main.plist' from mustache template '/opt/tendcf/var/libntech/inputs/tendcf/templates/launchd.plist.mustache'",
+              "    info: Executing 'timeout=60s' ... '/bin/launchctl bootout system/com.tendcf.canary.main'",
+              "    info: Command related to promiser '/bin/launchctl' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/bin/launchctl bootout system/com.tendcf.canary.main'",
+              "    info: Executing 'timeout=60s' ... '/bin/launchctl bootstrap system /Library/LaunchDaemons/com.tendcf.canary.main.plist'",
+              "    info: Command related to promiser '/bin/launchctl' returned code '0' defined as promise repaired"
+            ],
+            "output_lines": 81
+          }
+        },
+        {
+          "step": "observer after: apply after restoring inventory",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5371,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107471,
+                "mode": "0o644",
+                "mtime_ns": 1796065272406564417,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107466,
+                "mode": "0o600",
+                "mtime_ns": 1796065271685920149,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: apply after restoring inventory",
+          "reload_observation": {
+            "reloaded": true,
+            "cumulative_reloads": 5,
+            "pid_before": 5210,
+            "pid_after": 5371,
+            "runs_before": 1,
+            "runs_after": 1
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "drift visible before blind apply",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "refuses actuation and leaves drifted plist and pid untouched",
+          "expected": {
+            "exit_status": 0,
+            "plist_sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+            "loaded": true,
+            "reloaded": false,
+            "refusal_reported": true,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "plist_sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+            "loaded": true,
+            "reloaded": false,
+            "refusal_reported": true,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "drifted plist untouched (inode, mtime)",
+          "expected": [
+            107459,
+            1796065270721586234
+          ],
+          "observed": [
+            107459,
+            1796065270721586234
+          ],
+          "ok": true
+        },
+        {
+          "check": "launchd pid untouched during refusal",
+          "expected": 5210,
+          "observed": 5210,
+          "ok": true
+        },
+        {
+          "check": "recovers and reloads on next run",
+          "expected": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "unreadable-inventory-mode-000-as-root",
+      "boundary": "real-macos-vm-root-dac-override",
+      "steps": [
+        {
+          "step": "HARNESS ACTION: drift plist and chmod 000 host_specific.json",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5371,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107475,
+                "mode": "0o644",
+                "mtime_ns": 1796065272760276882,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107466,
+                "mode": "0o0",
+                "mtime_ns": 1796065271685920149,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "apply as root with mode 000 inventory",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/var/tmp/tendcf-stage.O7L0bp/tendcf-install.sh",
+              "run-once"
+            ],
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "system/com.tendcf.canary.main = {",
+              "\tactive count = 1",
+              "\tpath = /Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "\ttype = LaunchDaemon",
+              "\tstate = running",
+              "",
+              "\tprogram = /bin/sleep",
+              "\targuments = {",
+              "\t\t/bin/sleep",
+              "\t\t86400",
+              "\t}",
+              "",
+              "\tworking directory = /",
+              "",
+              "\tdefault environment = {",
+              "\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin",
+              "\t}",
+              "",
+              "\tenvironment = {",
+              "\t\tOSLogRateLimit => 64",
+              "\t\tXPC_SERVICE_NAME => com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tdomain = system",
+              "\tusername = nobody",
+              "",
+              "\tminimum runtime = 10",
+              "\texit timeout = 5",
+              "\truns = 1",
+              "\tpid = 5371",
+              "\timmediate reason = speculative",
+              "\tforks = 0",
+              "\texecs = 1",
+              "\tinitialized = 1",
+              "\ttrampolined = 1",
+              "\tstarted suspended = 0",
+              "\tproxy started suspended = 0",
+              "\tchecked allocations = 0 (queried = 1)",
+              "\tchecked allocations reason = no host",
+              "\tchecked allocations flags = 0x0",
+              "\tlast exit code = (never exited)",
+              "",
+              "\tresource coalition = {",
+              "\t\tID = 489",
+              "\t\ttype = resource",
+              "\t\tstate = active",
+              "\t\tactive count = 1",
+              "\t\tname = com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tjetsam coalition = {",
+              "\t\tID = 490",
+              "\t\ttype = jetsam",
+              "\t\tstate = active",
+              "\t\tactive count = 1",
+              "\t\tname = com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tspawn type = daemon (3)",
+              "\tjetsam priority = 40",
+              "\tjetsam memory limit (active) = (unlimited)",
+              "\tjetsam memory limit (inactive) = (unlimited)",
+              "\tjetsamproperties category = daemon",
+              "\tjetsam thread limit = 32",
+              "\tcpumon = default",
+              "\tjob state = running",
+              "\tsanitizer flags = 0x0",
+              "",
+              "\tproperties = keepalive | runatload | inferred program",
+              "}",
+              "    info: Updated rendering of '/Library/LaunchDaemons/com.tendcf.canary.main.plist' from mustache template '/opt/tendcf/var/libntech/inputs/tendcf/templates/launchd.plist.mustache'",
+              "    info: Executing 'timeout=60s' ... '/bin/launchctl bootout system/com.tendcf.canary.main'",
+              "    info: Command related to promiser '/bin/launchctl' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/bin/launchctl bootout system/com.tendcf.canary.main'",
+              "    info: Executing 'timeout=60s' ... '/bin/launchctl bootstrap system /Library/LaunchDaemons/com.tendcf.canary.main.plist'",
+              "    info: Command related to promiser '/bin/launchctl' returned code '0' defined as promise repaired"
+            ],
+            "output_lines": 81
+          }
+        },
+        {
+          "step": "observer after: apply as root with mode 000 inventory",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5457,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107480,
+                "mode": "0o644",
+                "mtime_ns": 1796065273582176882,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107466,
+                "mode": "0o0",
+                "mtime_ns": 1796065271685920149,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: apply as root with mode 000 inventory",
+          "reload_observation": {
+            "reloaded": true,
+            "cumulative_reloads": 6,
+            "pid_before": 5371,
+            "pid_after": 5457,
+            "runs_before": 1,
+            "runs_after": 1
+          }
+        },
+        {
+          "step": "HARNESS ACTION: restore mode 600 on host_specific.json",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5457,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107480,
+                "mode": "0o644",
+                "mtime_ns": 1796065273582176882,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107466,
+                "mode": "0o600",
+                "mtime_ns": 1796065271685920149,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "inventory mode is 0o0 on disk",
+          "expected": "0o0",
+          "observed": "0o0",
+          "ok": true
+        },
+        {
+          "check": "root bypasses 000 DAC bits and repairs drift (unlike unprivileged fixture)",
+          "expected": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "missing-inventory",
+      "boundary": "real-macos-vm-launchd",
+      "steps": [
+        {
+          "step": "HARNESS ACTION: drift plist and unlink host_specific.json",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5457,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107484,
+                "mode": "0o644",
+                "mtime_ns": 1796065274184694492,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": false
+              }
+            }
+          }
+        },
+        {
+          "step": "apply via tendcf-install.sh run-once with missing inventory",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/var/tmp/tendcf-stage.O7L0bp/tendcf-install.sh",
+              "run-once"
+            ],
+            "exit_status": 1,
+            "output": [
+              "tendcf-install: no CMDB data: run install --data FILE or data FILE first"
+            ],
+            "output_lines": 1
+          }
+        },
+        {
+          "step": "observer after: apply via tendcf-install.sh run-once with missing inventory",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5457,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107484,
+                "mode": "0o644",
+                "mtime_ns": 1796065274184694492,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": false
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: apply via tendcf-install.sh run-once with missing inventory",
+          "reload_observation": {
+            "reloaded": false,
+            "cumulative_reloads": 6,
+            "pid_before": 5457,
+            "pid_after": 5457,
+            "runs_before": 1,
+            "runs_after": 1
+          }
+        },
+        {
+          "step": "apply via direct cf-agent (promises.cf) with missing inventory",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/opt/tendcf/bin/cf-agent",
+              "--no-augments",
+              "-K",
+              "-I",
+              "-f",
+              "/opt/tendcf/var/libntech/inputs/promises.cf"
+            ],
+            "exit_status": 0,
+            "output": [],
+            "output_lines": 0
+          }
+        },
+        {
+          "step": "observer after: apply via direct cf-agent (promises.cf) with missing inventory",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5457,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107484,
+                "mode": "0o644",
+                "mtime_ns": 1796065274184694492,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": false
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: apply via direct cf-agent (promises.cf) with missing inventory",
+          "reload_observation": {
+            "reloaded": false,
+            "cumulative_reloads": 6,
+            "pid_before": 5457,
+            "pid_after": 5457,
+            "runs_before": 1,
+            "runs_after": 1
+          }
+        },
+        {
+          "step": "HARNESS ACTION: restore host_specific.json after missing-inventory test",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5457,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107484,
+                "mode": "0o644",
+                "mtime_ns": 1796065274184694492,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107490,
+                "mode": "0o600",
+                "mtime_ns": 1796065275439055846,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "apply after restoring missing inventory",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/var/tmp/tendcf-stage.O7L0bp/tendcf-install.sh",
+              "run-once"
+            ],
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "system/com.tendcf.canary.main = {",
+              "\tactive count = 1",
+              "\tpath = /Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "\ttype = LaunchDaemon",
+              "\tstate = running",
+              "",
+              "\tprogram = /bin/sleep",
+              "\targuments = {",
+              "\t\t/bin/sleep",
+              "\t\t86400",
+              "\t}",
+              "",
+              "\tworking directory = /",
+              "",
+              "\tdefault environment = {",
+              "\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin",
+              "\t}",
+              "",
+              "\tenvironment = {",
+              "\t\tOSLogRateLimit => 64",
+              "\t\tXPC_SERVICE_NAME => com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tdomain = system",
+              "\tusername = nobody",
+              "",
+              "\tminimum runtime = 10",
+              "\texit timeout = 5",
+              "\truns = 1",
+              "\tpid = 5457",
+              "\timmediate reason = speculative",
+              "\tforks = 0",
+              "\texecs = 1",
+              "\tinitialized = 1",
+              "\ttrampolined = 1",
+              "\tstarted suspended = 0",
+              "\tproxy started suspended = 0",
+              "\tchecked allocations = 0 (queried = 1)",
+              "\tchecked allocations reason = no host",
+              "\tchecked allocations flags = 0x0",
+              "\tlast exit code = (never exited)",
+              "",
+              "\tresource coalition = {",
+              "\t\tID = 501",
+              "\t\ttype = resource",
+              "\t\tstate = active",
+              "\t\tactive count = 1",
+              "\t\tname = com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tjetsam coalition = {",
+              "\t\tID = 502",
+              "\t\ttype = jetsam",
+              "\t\tstate = active",
+              "\t\tactive count = 1",
+              "\t\tname = com.tendcf.canary.main",
+              "\t}",
+              "",
+              "\tspawn type = daemon (3)",
+              "\tjetsam priority = 40",
+              "\tjetsam memory limit (active) = (unlimited)",
+              "\tjetsam memory limit (inactive) = (unlimited)",
+              "\tjetsamproperties category = daemon",
+              "\tjetsam thread limit = 32",
+              "\tcpumon = default",
+              "\tjob state = running",
+              "\tsanitizer flags = 0x0",
+              "",
+              "\tproperties = keepalive | runatload | inferred program",
+              "}",
+              "    info: Updated rendering of '/Library/LaunchDaemons/com.tendcf.canary.main.plist' from mustache template '/opt/tendcf/var/libntech/inputs/tendcf/templates/launchd.plist.mustache'",
+              "    info: Executing 'timeout=60s' ... '/bin/launchctl bootout system/com.tendcf.canary.main'",
+              "    info: Command related to promiser '/bin/launchctl' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/bin/launchctl bootout system/com.tendcf.canary.main'",
+              "    info: Executing 'timeout=60s' ... '/bin/launchctl bootstrap system /Library/LaunchDaemons/com.tendcf.canary.main.plist'",
+              "    info: Command related to promiser '/bin/launchctl' returned code '0' defined as promise repaired"
+            ],
+            "output_lines": 81
+          }
+        },
+        {
+          "step": "observer after: apply after restoring missing inventory",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5647,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107495,
+                "mode": "0o644",
+                "mtime_ns": 1796065276154228106,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107490,
+                "mode": "0o600",
+                "mtime_ns": 1796065275439055846,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: apply after restoring missing inventory",
+          "reload_observation": {
+            "reloaded": true,
+            "cumulative_reloads": 7,
+            "pid_before": 5457,
+            "pid_after": 5647,
+            "runs_before": 1,
+            "runs_after": 1
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "inventory missing on disk",
+          "expected": false,
+          "observed": false,
+          "ok": true
+        },
+        {
+          "check": "tendcf-install.sh run-once fails closed (exit 1) and leaves drifted plist/pid untouched",
+          "expected": {
+            "exit_status": 1,
+            "plist_sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+            "loaded": true,
+            "reloaded": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 1,
+            "plist_sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+            "loaded": true,
+            "reloaded": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "tendcf-install.sh reports missing CMDB data",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "drifted plist untouched after wrapper preflight (inode, mtime)",
+          "expected": [
+            107484,
+            1796065274184694492
+          ],
+          "observed": [
+            107484,
+            1796065274184694492
+          ],
+          "ok": true
+        },
+        {
+          "check": "launchd pid untouched after wrapper preflight",
+          "expected": 5457,
+          "observed": 5457,
+          "ok": true
+        },
+        {
+          "check": "direct cf-agent exits 0 silently and leaves drifted plist/pid untouched",
+          "expected": {
+            "exit_status": 0,
+            "plist_sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+            "loaded": true,
+            "reloaded": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "plist_sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+            "loaded": true,
+            "reloaded": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "drifted plist untouched after direct cf-agent (inode, mtime)",
+          "expected": [
+            107484,
+            1796065274184694492
+          ],
+          "observed": [
+            107484,
+            1796065274184694492
+          ],
+          "ok": true
+        },
+        {
+          "check": "launchd pid untouched after direct cf-agent",
+          "expected": 5457,
+          "observed": 5457,
+          "ok": true
+        },
+        {
+          "check": "recovers and reloads after inventory restored",
+          "expected": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "scheduled-cf-execd-once-and-ifelapsed",
+      "boundary": "real-macos-vm-cf-execd",
+      "steps": [
+        {
+          "step": "HARNESS ACTION: drift plist before first cf-execd --once",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5647,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107499,
+                "mode": "0o644",
+                "mtime_ns": 1796065276564366040,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107490,
+                "mode": "0o600",
+                "mtime_ns": 1796065275439055846,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "first cf-execd --once (establishes promise locks)",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/opt/tendcf/bin/cf-execd",
+              "--once"
+            ],
+            "exit_status": 0,
+            "output": [],
+            "output_lines": 0
+          }
+        },
+        {
+          "step": "observer after: first cf-execd --once (establishes promise locks)",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5694,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107506,
+                "mode": "0o644",
+                "mtime_ns": 1796065277372521905,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107490,
+                "mode": "0o600",
+                "mtime_ns": 1796065275439055846,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: first cf-execd --once (establishes promise locks)",
+          "reload_observation": {
+            "reloaded": true,
+            "cumulative_reloads": 8,
+            "pid_before": 5647,
+            "pid_after": 5694,
+            "runs_before": 1,
+            "runs_after": 1
+          }
+        },
+        {
+          "step": "HARNESS ACTION: drift plist immediately after first cf-execd --once (inside ifelapsed)",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5694,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107510,
+                "mode": "0o644",
+                "mtime_ns": 1796065277720189948,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107490,
+                "mode": "0o600",
+                "mtime_ns": 1796065275439055846,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "second cf-execd --once immediately (inside ifelapsed)",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/opt/tendcf/bin/cf-execd",
+              "--once"
+            ],
+            "exit_status": 0,
+            "output": [],
+            "output_lines": 0
+          }
+        },
+        {
+          "step": "observer after: second cf-execd --once immediately (inside ifelapsed)",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5694,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107510,
+                "mode": "0o644",
+                "mtime_ns": 1796065277720189948,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107490,
+                "mode": "0o600",
+                "mtime_ns": 1796065275439055846,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: second cf-execd --once immediately (inside ifelapsed)",
+          "reload_observation": {
+            "reloaded": false,
+            "cumulative_reloads": 8,
+            "pid_before": 5694,
+            "pid_after": 5694,
+            "runs_before": 1,
+            "runs_after": 1
+          }
+        },
+        {
+          "step": "ifelapsed observation",
+          "note": "second immediate cf-execd --once suppressed by CFEngine ifelapsed lock"
+        },
+        {
+          "step": "third cf-execd --once after 65s wait",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/opt/tendcf/bin/cf-execd",
+              "--once"
+            ],
+            "exit_status": 0,
+            "output": [],
+            "output_lines": 0
+          }
+        },
+        {
+          "step": "observer after: third cf-execd --once after 65s wait",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [
+                "/bin/sleep",
+                "86400"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "pid": 5777,
+              "program": "/bin/sleep",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "plutil_lint_ok": true,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107547,
+                "mode": "0o644",
+                "mtime_ns": 1796065344479974768,
+                "plist": {
+                  "KeepAlive": true,
+                  "Label": "com.tendcf.canary.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
+                "regular": true,
+                "sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+                "size": 558,
+                "uid": 0
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107490,
+                "mode": "0o600",
+                "mtime_ns": 1796065275439055846,
+                "regular": true,
+                "sha256": "3f4d7db15b770448979e72a13493cabbe26ebed84ec17f4917295f38b66b94ba",
+                "size": 460,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: third cf-execd --once after 65s wait",
+          "reload_observation": {
+            "reloaded": true,
+            "cumulative_reloads": 9,
+            "pid_before": 5694,
+            "pid_after": 5777,
+            "runs_before": 1,
+            "runs_after": 1
+          }
+        },
+        {
+          "step": "tendcf-install.sh enable",
+          "agent_report": {
+            "exit_status": 0,
+            "output": [
+              "tendcf-install: enabled: org.tendcf.execd"
+            ]
+          }
+        },
+        {
+          "step": "org.tendcf.execd verification",
+          "detail": "org.tendcf.execd loaded, state=running, pid=5896, user=root, comm=/opt/tendcf/bin/cf-execd"
+        }
+      ],
+      "checks": [
+        {
+          "check": "first cf-execd --once repairs drift and reloads in launchd",
+          "expected": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "second cf-execd --once exits 0",
+          "expected": 0,
+          "observed": 0,
+          "ok": true
+        },
+        {
+          "check": "second cf-execd --once skipped inside ifelapsed window",
+          "expected": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+          "observed": "860461df77e65e7bf39cf7d60fc91704d16e3cf01967ed8d9a592ba0d0b5b458",
+          "ok": true
+        },
+        {
+          "check": "no reload while suppressed by ifelapsed",
+          "expected": false,
+          "observed": false,
+          "ok": true
+        },
+        {
+          "check": "cf-execd --once repairs drift once ifelapsed expires",
+          "expected": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "plist_sha256": "954a677d1d54c05044191236d166d86c4285b5a98d7db4006ea2aaa0b1f2d036",
+            "loaded": true,
+            "reloaded": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "org.tendcf.execd enabled and running as root",
+          "expected": [
+            0,
+            true
+          ],
+          "observed": [
+            0,
+            true
+          ],
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "tombstone-teardown-and-disable",
+      "boundary": "real-macos-vm-launchd",
+      "steps": [
+        {
+          "step": "apply tombstone (absent)",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/var/tmp/tendcf-stage.O7L0bp/tendcf-install.sh",
+              "run-once"
+            ],
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=60s' ... '/bin/launchctl print system/com.tendcf.canary.main'",
+              "    info: Command related to promiser '/bin/launchctl' returned code '0' defined as promise kept",
+              "  notice: Q: \".../launchctl prin\": system/com.tendcf.canary.main = {",
+              "Q: \".../launchctl prin\": \tactive count = 1",
+              "Q: \".../launchctl prin\": \tpath = /Library/LaunchDaemons/com.tendcf.canary.main.plist",
+              "Q: \".../launchctl prin\": \ttype = LaunchDaemon",
+              "Q: \".../launchctl prin\": \tstate = running",
+              "Q: \".../launchctl prin\": \tprogram = /bin/sleep",
+              "Q: \".../launchctl prin\": \targuments = {",
+              "Q: \".../launchctl prin\": \t\t/bin/sleep",
+              "Q: \".../launchctl prin\": \t\t86400",
+              "Q: \".../launchctl prin\": \t}",
+              "Q: \".../launchctl prin\": \tworking directory = /",
+              "Q: \".../launchctl prin\": \tdefault environment = {",
+              "Q: \".../launchctl prin\": \t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin",
+              "Q: \".../launchctl prin\": \t}",
+              "Q: \".../launchctl prin\": \tenvironment = {",
+              "Q: \".../launchctl prin\": \t\tOSLogRateLimit => 64",
+              "Q: \".../launchctl prin\": \t\tXPC_SERVICE_NAME => com.tendcf.canary.main",
+              "Q: \".../launchctl prin\": \t}",
+              "Q: \".../launchctl prin\": \tdomain = system",
+              "Q: \".../launchctl prin\": \tusername = nobody",
+              "Q: \".../launchctl prin\": \tminimum runtime = 10",
+              "Q: \".../launchctl prin\": \texit timeout = 5",
+              "Q: \".../launchctl prin\": \truns = 1",
+              "Q: \".../launchctl prin\": \tpid = 5777",
+              "Q: \".../launchctl prin\": \timmediate reason = speculative",
+              "Q: \".../launchctl prin\": \tforks = 0",
+              "Q: \".../launchctl prin\": \texecs = 1",
+              "Q: \".../launchctl prin\": \tinitialized = 1",
+              "Q: \".../launchctl prin\": \ttrampolined = 1",
+              "Q: \".../launchctl prin\": \tstarted suspended = 0",
+              "Q: \".../launchctl prin\": \tproxy started suspended = 0",
+              "Q: \".../launchctl prin\": \tchecked allocations = 0 (queried = 1)",
+              "Q: \".../launchctl prin\": \tchecked allocations reason = no host",
+              "Q: \".../launchctl prin\": \tchecked allocations flags = 0x0",
+              "Q: \".../launchctl prin\": \tlast exit code = (never exited)",
+              "Q: \".../launchctl prin\": \tresource coalition = {",
+              "Q: \".../launchctl prin\": \t\tID = 553",
+              "Q: \".../launchctl prin\": \t\ttype = resource",
+              "Q: \".../launchctl prin\": \t\tstate = active",
+              "Q: \".../launchctl prin\": \t\tactive count = 1",
+              "Q: \".../launchctl prin\": \t\tname = com.tendcf.canary.main",
+              "Q: \".../launchctl prin\": \t}",
+              "Q: \".../launchctl prin\": \tjetsam coalition = {",
+              "Q: \".../launchctl prin\": \t\tID = 554",
+              "Q: \".../launchctl prin\": \t\ttype = jetsam",
+              "Q: \".../launchctl prin\": \t\tstate = active",
+              "Q: \".../launchctl prin\": \t\tactive count = 1",
+              "Q: \".../launchctl prin\": \t\tname = com.tendcf.canary.main",
+              "Q: \".../launchctl prin\": \t}",
+              "Q: \".../launchctl prin\": \tspawn type = daemon (3)",
+              "Q: \".../launchctl prin\": \tjetsam priority = 40",
+              "Q: \".../launchctl prin\": \tjetsam memory limit (active) = (unlimited)",
+              "Q: \".../launchctl prin\": \tjetsam memory limit (inactive) = (unlimited)",
+              "Q: \".../launchctl prin\": \tjetsamproperties category = daemon",
+              "Q: \".../launchctl prin\": \tjetsam thread limit = 32",
+              "Q: \".../launchctl prin\": \tcpumon = default",
+              "Q: \".../launchctl prin\": \tjob state = running",
+              "Q: \".../launchctl prin\": \tsanitizer flags = 0x0",
+              "Q: \".../launchctl prin\": \tproperties = keepalive | runatload | inferred program",
+              "Q: \".../launchctl prin\": }",
+              "    info: Last 60 quoted lines were generated by promiser '/bin/launchctl print system/com.tendcf.canary.main'",
+              "    info: Completed execution of '/bin/launchctl print system/com.tendcf.canary.main'",
+              "    info: Executing 'timeout=60s' ... '/bin/launchctl bootout system/com.tendcf.canary.main'",
+              "    info: Command related to promiser '/bin/launchctl' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/bin/launchctl bootout system/com.tendcf.canary.main'",
+              "    info: Deleted file '/Library/LaunchDaemons/com.tendcf.canary.main.plist'"
+            ],
+            "output_lines": 68
+          }
+        },
+        {
+          "step": "observer after: apply tombstone (absent)",
+          "observation": {
+            "execd": {
+              "arguments": [
+                "/opt/tendcf/bin/cf-execd",
+                "--no-fork"
+              ],
+              "loaded": true,
+              "path": "/Library/LaunchDaemons/org.tendcf.execd.plist",
+              "pid": 5896,
+              "program": "/opt/tendcf/bin/cf-execd",
+              "rc": 0,
+              "runs": 1,
+              "state": "running"
+            },
+            "launchd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "plutil_lint_ok": null,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": false
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107713,
+                "mode": "0o600",
+                "mtime_ns": 1796065349064003050,
+                "regular": true,
+                "sha256": "c43dedce5bf1d1819bd08b9f1e24d907b038d3b78862dcdd2a4fb799768e4850",
+                "size": 73,
+                "uid": 0
+              }
+            }
+          }
+        },
+        {
+          "step": "reload delta after: apply tombstone (absent)",
+          "reload_observation": {
+            "reloaded": false,
+            "cumulative_reloads": 9,
+            "pid_before": 5777,
+            "pid_after": null,
+            "runs_before": 1,
+            "runs_after": null
+          }
+        },
+        {
+          "step": "observer after tendcf-install.sh disable",
+          "observation": {
+            "execd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "launchd": {
+              "arguments": [],
+              "loaded": false,
+              "path": null,
+              "pid": null,
+              "program": null,
+              "rc": 113,
+              "runs": null,
+              "state": null
+            },
+            "plutil_lint_ok": null,
+            "resources": {
+              "com.tendcf.canary.main.plist": {
+                "exists": false
+              },
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 107713,
+                "mode": "0o600",
+                "mtime_ns": 1796065349064003050,
+                "regular": true,
+                "sha256": "c43dedce5bf1d1819bd08b9f1e24d907b038d3b78862dcdd2a4fb799768e4850",
+                "size": 73,
+                "uid": 0
+              }
+            }
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "install absent tombstone data exits 0",
+          "expected": 0,
+          "observed": 0,
+          "ok": true
+        },
+        {
+          "check": "tombstone removes plist",
+          "expected": false,
+          "observed": false,
+          "ok": true
+        },
+        {
+          "check": "tombstone unloads canary in launchd",
+          "expected": false,
+          "observed": false,
+          "ok": true
+        },
+        {
+          "check": "disable exits 0 and unloads org.tendcf.execd",
+          "expected": [
+            0,
+            false
+          ],
+          "observed": [
+            0,
+            false
+          ],
+          "ok": true
+        }
+      ]
+    }
+  ],
+  "finished_utc": "2026-11-30T19:02:30Z",
+  "summary": {
+    "scenarios": 10,
+    "checks": 49,
+    "failed": 0
+  },
+  "cleanup": "removed"
+}

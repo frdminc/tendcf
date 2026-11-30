@@ -1,11 +1,22 @@
 # One-host device observations (issue 137)
 
-Test-only fixtures for two checks in the
-[implementation queue](https://github.com/frdminc/tendcf/issues/137#issuecomment-7266179727).
-Nothing here runs in CI, starts a service, uses root, or touches a live host.
+Harnesses and committed records for two checks in the
+[implementation queue](https://github.com/frdminc/tendcf/issues/137#issuecomment-7266179727):
 
-**These are same-machine fixture results, not tendcf device results.** No VM,
-Android device or human reader took part. Neither queue box is complete.
+- **Observation 1 (second run, drift, missing/unreadable inventory, scheduled `cf-execd`)**
+  now has both an unprivileged same-machine fixture (`obs1_apply_drift.py`) and
+  a live disposable macOS state-1 VM runner (`vm_obs1_apply_drift.py`) that runs
+  the pinned CFEngine fork build as `root` against real `launchd` and
+  `cf-execd` with a host-side read-only observer over pinned SSH.
+- **Observation 2 (interrupted accept/refuse)** (`obs2_interrupt.py`) remains a
+  same-machine fixture only: no VM, Android device or human reader took part,
+  and its queue box remains open pending Step 9.
+
+Nothing in `obs1_apply_drift.py`, `obs2_interrupt.py`, `smoke.py` or
+`selftest.py` runs in CI, starts a service, uses root, or touches a live host.
+`vm_obs1_apply_drift.py` is operator-invoked only; it never runs in CI and
+operates exclusively on a fresh disposable `tart` clone of `state1-golden`
+(stopped and deleted in `finally:`) via `deploy/darwin/state1-vm/state1_vm.py`.
 
 ## Run
 
@@ -16,9 +27,15 @@ python3 -I -B tests/evidence/device/smoke.py       # measuring tools only
 python3 -I -B tests/evidence/device/selftest.py    # harness safety: driver death, redaction
 python3 -I -B tests/evidence/device/obs1_apply_drift.py --bindir ~/opt/cfengine-dev/bin --out OUT1.json
 python3 -I -B tests/evidence/device/obs2_interrupt.py --out OUT2.json
+python3 -I -B tests/evidence/device/vm_obs1_apply_drift.py --artifact-run <RUN_ID> --out OUT1_VM.json
 ```
 
 On the project Mac, put `~/ops/site-private/bin/bgrun` in front of each.
+`vm_obs1_apply_drift.py` requires an existing `state1-golden` VM prepared per
+`deploy/darwin/state1-vm/README.md` and a `macos-fork-build.yml` workflow run ID
+(or `--tarball` + `--sha256`). Hermetic unit tests for the VM runner live in
+`tests/darwin/test_vm_obs1_apply_drift.py` and run without Tart, VMs, or
+network access.
 Exit 0: every check held. Exit 1: a check failed (it is kept in the record).
 Exit 3 (observation 1): skipped, because there is no macOS or no `cf-agent`.
 `--keep` leaves the scratch directory; otherwise each run removes the one it
@@ -34,19 +51,28 @@ it exits after `--block-limit` seconds (default 120).
 
 ## What is real
 
-| | Observation 1: apply, drift, blind | Observation 2: interrupted accept/refuse |
-| --- | --- | --- |
-| Real | `cf-agent`, `policy/tendcf_services.cf`, `tools/projector.py` | `tools/approval_enforce.py`, `tools/projector.py`, process `SIGKILL` |
-| Stand-in | logging `launchctl` stub, scratch LaunchDaemons directory, direct call of `tendcf_services_apply` | apply step and reload counter, owner signing with public test seeds, ordinary-file rollback anchor, the caller that decides `applied_on_device` |
-| Managed file | the rendered plist | the projected `host_specific.json` |
-| Reload counter | stub `bootstrap`/`bootout` calls | lines appended by a separate shim process |
+| | Observation 1 (local fixture) | Observation 1 (disposable macOS state-1 VM) | Observation 2: interrupted accept/refuse (local fixture) |
+| --- | --- | --- | --- |
+| Real | `cf-agent` (local dev build), `policy/tendcf_services.cf`, `tools/projector.py` | disposable macOS 27.2 VM (`state1-golden` clone), pinned CFEngine fork build (`b1d8b36522`), `deploy/darwin/tendcf-install.sh`, `policy/tendcf_services.cf`, real `root` `/bin/launchctl` (system domain), real `/opt/tendcf/bin/cf-execd --once` and `org.tendcf.execd` | `tools/approval_enforce.py`, `tools/projector.py`, process `SIGKILL` |
+| Stand-in | logging `launchctl` stub, scratch LaunchDaemons directory, direct call of `tendcf_services_apply` | none for Observation 1 (canary command is `/bin/sleep 86400`) | apply step and reload counter, owner signing with public test seeds, ordinary-file rollback anchor, the caller that decides `applied_on_device` |
+| Managed file | the rendered plist in scratch | `/Library/LaunchDaemons/com.tendcf.canary.main.plist` (`root:wheel 0644`) | the projected `host_specific.json` |
+| Reload counter | stub `bootstrap`/`bootout` calls | host-side observation of `launchctl print system/com.tendcf.canary.main` (`loaded`, `state`, `pid`, `runs`) across SSH | lines appended by a separate shim process |
 
-Observer: `observe.py`, a separate process that imports neither tendcf nor the
-actor. It reads the file (hash, inode, mtime), the counter and the raw replay
-store, and re-hashes the store against the anchor. The record keeps the agent's
-own report (`agent_report`) apart from the observer's (`observation`). It runs
-as the same user on the same machine, so it is independent of the agent's code,
-not of the agent's host.
+Observer:
+- For the same-machine fixtures: `observe.py`, a separate process that imports
+  neither tendcf nor the actor. It reads the file (hash, inode, mtime), the
+  counter and the raw replay store, and re-hashes the store against the anchor.
+  The record keeps the agent's own report (`agent_report`) apart from the
+  observer's (`observation`). It runs as the same user on the same machine, so
+  it is independent of the agent's code, not of the agent's host.
+- For the disposable macOS state-1 VM runner (`vm_obs1_apply_drift.py`): the
+  driver runs on the host and invokes a pure-stdlib read-only observer script
+  in the guest over pinned SSH (`vmssh`), independent of `tendcf-install.sh`
+  and `cf-agent`. It reads `/Library/LaunchDaemons/com.tendcf.canary.main.plist`
+  (hash, inode, mtime, mode, uid/gid, `plistlib` parse, `plutil -lint`),
+  `host_specific.json` metadata, and `launchctl print` for both
+  `com.tendcf.canary.main` and `org.tendcf.execd`, recording `agent_report`,
+  `observation`, and `reload_observation` separately at every step.
 
 Interruption: the actor stops at a named boundary and the driver sends
 `SIGKILL` to its process group. The boundaries use `approval_enforce.py`'s test
@@ -70,16 +96,18 @@ alone. This is not a guarantee: a name in any other form stays, the run prints
 a note when it finds one as a word, and a record should be read before it is
 published.
 
-Both sets are same-machine fixture results:
+Committed record sets:
 
-| Directory under `records/` | Fixture source | Checks (observation 1, 2) | Status |
-| --- | --- | --- | --- |
-| `2026-11-30-macos-local` | `88bc2dd`, committed at `fb3d1f5` | 22, 70 | original, before the Astra R1 fixes; kept unchanged |
-| `2026-11-30-macos-local-after-r1` | `a4d3054` | 29, 74 | new run with the fixed fixtures |
+| Directory under `records/` | Environment | Source commit | Checks (obs 1, obs 2) | Status |
+| --- | --- | --- | --- | --- |
+| `2026-11-30-macos-local` | same-machine fixture | `88bc2dd`, committed at `fb3d1f5` | 22, 70 | original, before the Astra R1 fixes; kept unchanged |
+| `2026-11-30-macos-local-after-r1` | same-machine fixture | `a4d3054` | 29, 74 | local fixture rerun after Astra R1 fixes |
+| `2026-11-30-macos-state1-vm` | disposable macOS 27.2 state-1 VM (`state1-golden` clone, pinned fork `b1d8b36522` from `macos-fork-build.yml` run `46329395667`) | `9910bb2` (`dirty_paths: []`) | 49 (0 failed), n/a | live disposable VM Observation 1 evidence (companion baseline: `state1_vm.py check --artifact-run 46329395667` passed 25/25 on `4e4543de`) |
 
 ## Results and limits
 
-Observation 1, with a `cf-agent` that is **not** the pinned fork build:
+Observation 1 (local fixture, `obs1_apply_drift.py`, with a `cf-agent` that is
+**not** the pinned fork build):
 
 - The first plist, parsed by the observer, matched the declared service.
 - A second apply changed nothing (same inode and mtime, one `print` probe).
@@ -93,12 +121,60 @@ Observation 1, with a `cf-agent` that is **not** the pinned fork build:
   harness's completion line). That output alone cannot tell these two states
   apart.
 - `-K` ignores CFEngine locks. Scheduled `cf-execd` runs, where `ifelapsed` may
-  skip promises (issue 127), are not covered.
+  skip promises (issue 127), are not covered by the local fixture.
 - Existing coverage: `tests/policy/run.sh` already checks unchanged re-runs,
   drift and unparseable files; the macOS state-1 VM harness
   (`deploy/darwin/state1-vm/`) checks idempotent re-run and drift repair on a
   real VM. What is added here is the separate observer and counter, the
   per-step split of reports, and the permission and missing-file cases.
+
+Observation 1 (disposable macOS 27.2 state-1 VM, `vm_obs1_apply_drift.py`,
+`records/2026-11-30-macos-state1-vm/obs1.json`, pinned fork build
+`CFEngine Core 3.30.0a.b1d8b3652`, 49/49 checks passed across 10 scenarios):
+
+- **First apply and unchanged second apply:** rendered `/Library/LaunchDaemons/com.tendcf.canary.main.plist`
+  (`root:wheel 0o644`, `plutil -lint` passed), bootstrapped `com.tendcf.canary.main`
+  running `/bin/sleep 86400` in real `launchd`, and left the plist (same inode
+  and mtime) and live `launchd` PID unchanged on the second run.
+- **Content drift, deleted-file drift, and service-state drift:** content edits
+  and file deletion re-rendered the golden plist and replaced the live `launchd`
+  PID, followed by a converged no-op run; `launchctl bootout` while keeping the
+  plist bootstrapped the service again **without rewriting the plist** (same
+  inode and mtime).
+- **Malformed inventory (`{bad`):** `cf-agent` emitted the `REFUSAL: CMDB data ... failed to parse`
+  line, exited `0`, and left both the drifted plist (same inode and mtime) and
+  the live `launchd` PID untouched; restoring valid `host_specific.json`
+  repaired and reloaded on the next apply.
+- **Mode `000` inventory as `root` (real-device difference vs. local fixture):**
+  unlike the unprivileged fixture where `chmod 000` triggered a refusal, real
+  `root` `cf-agent` on macOS 27.2 bypasses POSIX `000` DAC bits, reads
+  `host_specific.json`, and repairs the drifted plist and reloads `launchd`.
+- **Missing inventory (wrapper vs. direct `cf-agent`):**
+  - `tendcf-install.sh run-once` fails closed before invoking `cf-agent` with
+    exit `1` (`tendcf-install: no CMDB data: run install --data FILE or data FILE first`)
+    and leaves the drifted plist and `launchd` PID untouched.
+  - Direct `/opt/tendcf/bin/cf-agent --no-augments -K -I -f .../inputs/promises.cf`
+    (matching the policy entry scheduled by `cf-execd` without the wrapper
+    preflight) exits `0` with **zero output lines**, leaving the drifted plist
+    (same inode and mtime) and `launchd` PID untouched. Restoring the file
+    recovers and reloads on the next apply.
+- **Scheduled `cf-execd --once` and `ifelapsed` (issue 127):**
+  - First `cf-execd --once` (after `-K` `run-once`, which writes no locks)
+    repaired a drifted plist and reloaded `launchd`, writing CFEngine's promise
+    locks.
+  - Second `cf-execd --once` immediately after a fresh drift was **suppressed by
+    CFEngine's default 1-minute `ifelapsed` lock**: exit `0`, drifted plist
+    untouched, `launchd` PID unchanged (`reloaded: false`).
+  - Third `cf-execd --once` after a 65-second wait repaired the drifted plist
+    and reloaded `launchd`.
+  - `tendcf-install.sh enable` booted `org.tendcf.execd` running as `root`
+    (`/opt/tendcf/bin/cf-execd --no-fork`).
+- **Tombstone teardown and cleanup:** installing `host_specific-absent.json`
+  removed the plist and unloaded `com.tendcf.canary.main`; `tendcf-install.sh disable`
+  unloaded `org.tendcf.execd`; the disposable VM clone was stopped and deleted
+  (`cleanup: removed`).
+- **Scope limit:** real-VM Observation 1 here covers macOS `launchd` only;
+  Linux `systemd` still needs a root Linux VM run.
 
 Observation 2:
 
@@ -129,16 +205,15 @@ Observation 2:
 
 ## Not covered: the device path
 
-On this branch's base nothing connects release verification, owner consent and
-`cf-agent` on a device.
+Nothing yet connects release verification, owner consent, and `cf-agent` on a
+device for Observation 2:
 
 1. [PR 138](https://github.com/frdminc/tendcf/pull/138), merged as
-   [5d1bb27](https://github.com/frdminc/tendcf/commit/5d1bb27) after this
-   branch's base, adds `tools/tendcf_validate.py` (release verification,
-   generation activation, push-apply and the `run` wrapper). Its push path
-   refuses a goal with consent tier `consented` or `local_yes_required: true`
-   (code `consent_required`), pending Step 9 local approval, and it does not
-   use `approval_enforce.py`. Read at that commit, not run here.
+   [5d1bb27](https://github.com/frdminc/tendcf/commit/5d1bb27), adds
+   `tools/tendcf_validate.py` (release verification, generation activation,
+   push-apply and the `run` wrapper). Its push path refuses a goal with consent
+   tier `consented` or `local_yes_required: true` (code `consent_required`),
+   pending Step 9 local approval, and it does not use `approval_enforce.py`.
 2. Observation 2's goal files use exactly that tier, so the device accept and
    refuse run waits for Step 9. That integration must call `approval_enforce.py`
    between verification and activation, define who answers `applied_on_device`
@@ -146,8 +221,10 @@ On this branch's base nothing connects release verification, owner consent and
 3. Then rerun observation 2 with the stand-in replaced by that path, on a
    reserved disposable VM, with a reboot or power-off as the interruption, and
    `observe.py` run from the host over SSH where possible.
-4. Observation 1 on a VM needs the pinned fork build, the real supervisor (the
-   systemd path needs Linux and root) and `cf-execd` scheduling.
+4. Observation 1 on a disposable macOS VM is now covered above (`vm_obs1_apply_drift.py`,
+   `records/2026-11-30-macos-state1-vm/obs1.json`) with the pinned fork build,
+   real `launchd`, and `cf-execd` scheduling. The Linux `systemd` Observation 1
+   path still needs a root Linux VM run.
 
 `approval_actor.py` marks the stand-in: replace `actuate()` and the `deliver`
 command. The observer and the expectations stay.
