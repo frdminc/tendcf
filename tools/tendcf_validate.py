@@ -2216,8 +2216,13 @@ def _cleanup_stale_tmp_generations(gen_root: Path) -> None:
 
 
 @contextlib.contextmanager
-def _acquire_staging_coord_lock(staging_root: Path) -> Iterator[None]:
-    """Short coordination lock serializing staging dir registration and reclamation without holding state lock (Astra M1/M2)."""
+def _acquire_staging_coord_lock(
+    staging_root: Path,
+    *,
+    nonblocking: bool = False,
+    timeout_seconds: float = 10.0,
+) -> Iterator[bool]:
+    """Short bounded coordination lock serializing staging registration and reclamation (Astra R4 M1/M2, R5 M1)."""
     pfd = _open_owned_dir_fd(staging_root, label="staging", require_private=True)
     lflags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
@@ -2231,14 +2236,32 @@ def _acquire_staging_coord_lock(staging_root: Path) -> Iterator[None]:
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
             raise DeviceValidateError("REFUSED: invalid staging coordination lock file", code="integrity_error")
         os.fchmod(cfd, 0o600)
-        fcntl.flock(cfd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        acquired = False
+        while True:
             try:
-                fcntl.flock(cfd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+                fcntl.flock(cfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if nonblocking:
+                    yield False
+                    return
+                if time.monotonic() >= deadline:
+                    raise DeviceValidateError(
+                        f"REFUSED: timed out waiting for staging coordination lock in {staging_root} after {timeout_seconds:.1f}s",
+                        code="lock_timeout",
+                        exit_code=EXIT_LOCK_TIMEOUT,
+                    )
+                time.sleep(0.02)
+        try:
+            yield True
+        finally:
+            if acquired:
+                try:
+                    fcntl.flock(cfd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
     finally:
         os.close(cfd)
 
@@ -2250,7 +2273,7 @@ def _reclaim_abandoned_staging_locked(staging_root: Path, *, exclude_name: str |
         names = list(os.listdir(sfd))
     finally:
         os.close(sfd)
-    lflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    lflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     for name in names:
         if not name.startswith("tendcf-apply-") or name == exclude_name:
             continue
@@ -2260,6 +2283,9 @@ def _reclaim_abandoned_staging_locked(staging_root: Path, *, exclude_name: str |
             lfd: int | None = None
             try:
                 lfd = os.open(os.fspath(lock_file), lflags)
+                st_l = os.fstat(lfd)
+                if not stat.S_ISREG(st_l.st_mode):
+                    continue
                 fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 # Live concurrent pre-lock unpacker holds this staging dir; preserve it!
@@ -2277,20 +2303,31 @@ def _reclaim_abandoned_staging_locked(staging_root: Path, *, exclude_name: str |
         shutil.rmtree(os.fspath(entry), ignore_errors=True)
 
 
-def _cleanup_abandoned_staging(staging_root: Path, *, exclude_name: str | None = None) -> None:
-    """Safely reclaim abandoned `tendcf-apply-*` staging dirs serialized by `.coord.lock` (Astra M1/M2, Fable L4)."""
+def _cleanup_abandoned_staging(
+    staging_root: Path,
+    *,
+    exclude_name: str | None = None,
+    nonblocking: bool = True,
+    timeout_seconds: float = 10.0,
+) -> bool:
+    """Safely reclaim abandoned `tendcf-apply-*` dirs; non-blocking by default so state-lock holders never stall (Astra R5 M1)."""
     if not staging_root.exists():
-        return
+        return False
     try:
-        with _acquire_staging_coord_lock(staging_root):
+        with _acquire_staging_coord_lock(
+            staging_root, nonblocking=nonblocking, timeout_seconds=timeout_seconds
+        ) as locked:
+            if not locked:
+                return False
             _reclaim_abandoned_staging_locked(staging_root, exclude_name=exclude_name)
+            return True
     except DeviceValidateError:
-        return
+        return False
 
 
 @contextlib.contextmanager
-def _locked_staging_dir(staging_parent: str | None) -> Iterator[Path]:
-    """Reclaim abandoned staging dirs FIRST, then register a locked private `0o700` staging dir (Astra M1/M2)."""
+def _locked_staging_dir(staging_parent: str | None, *, timeout_seconds: float = 30.0) -> Iterator[Path]:
+    """Reclaim abandoned staging dirs FIRST, then register a locked private `0o700` staging dir (bounded wait; Astra R5 M1)."""
     if staging_parent is None:
         with tempfile.TemporaryDirectory(prefix="tendcf-apply-") as tmp_root:
             tmp_dir = Path(tmp_root)
@@ -2301,7 +2338,7 @@ def _locked_staging_dir(staging_parent: str | None) -> Iterator[Path]:
     staging_root = Path(staging_parent)
     lock_fd: int | None = None
     tmp_dir: Path | None = None
-    with _acquire_staging_coord_lock(staging_root):
+    with _acquire_staging_coord_lock(staging_root, nonblocking=False, timeout_seconds=timeout_seconds):
         # Astra M2: reclaim abandoned bundles BEFORE allocating or writing the incoming bundle!
         _reclaim_abandoned_staging_locked(staging_root)
         try:
@@ -2505,7 +2542,7 @@ def verify_and_apply_release(
         _ensure_owned_private_dir(staging_root, mode=0o700, label="staging")
         staging_parent = os.fspath(staging_root)
         bundle_check_ancestors = True
-    with _locked_staging_dir(staging_parent) as tmp_dir:
+    with _locked_staging_dir(staging_parent, timeout_seconds=lock_timeout) as tmp_dir:
         unpacked_bundle_dir: Path | None = None
         if is_bundle:
             if isinstance(release_source, bytes):
@@ -2527,9 +2564,11 @@ def verify_and_apply_release(
 
         with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
             if not dry_run:
+                # Non-blocking opportunistic sweep so a stalled staging registrar can NEVER stall apply/run!
                 _cleanup_abandoned_staging(
                     abs_state / "staging",
                     exclude_name=tmp_dir.name if staging_parent is not None else None,
+                    nonblocking=True,
                 )
             try:
                 cfg = _load_device_config(abs_state)
@@ -2866,16 +2905,19 @@ def verify_and_apply_release(
 
 @contextlib.contextmanager
 def _acquire_state_lock_readonly(state_dir: Path) -> Iterator[bool]:
-    """Non-mutating shared read lock for `status` (Astra L1): never creates or chmods `<state_dir>/lock`."""
+    """Non-mutating shared read lock for `status` (Astra R4 L1, R5 L1/L2): never creates/chmods lock, never blocks on FIFO."""
     pfd = _open_owned_dir_fd(state_dir, label="state_dir", require_private=True)
-    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         try:
             fd = os.open("lock", rflags, dir_fd=pfd)
         except FileNotFoundError:
-            # No lock file exists yet (e.g. read-only mount or untouched init); do not create it!
-            yield True
-            return
+            # Astra R5 L1: missing lock on an initialized device cannot synchronize against concurrent writers;
+            # fail closed with integrity_error WITHOUT creating the lock file!
+            raise DeviceValidateError(
+                f"REFUSED: missing state lock file in {state_dir}",
+                code="integrity_error",
+            )
         except OSError as exc:
             raise DeviceValidateError(f"REFUSED: cannot inspect state lock in {state_dir}: {exc}", code="integrity_error") from exc
     finally:

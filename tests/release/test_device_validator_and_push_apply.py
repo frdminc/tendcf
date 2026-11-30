@@ -1833,7 +1833,7 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
 
             def _run_cleaner():
                 coord_started.wait(timeout=5.0)
-                _DV._cleanup_abandoned_staging(st_stg / "staging")
+                _DV._cleanup_abandoned_staging(st_stg / "staging", nonblocking=False, timeout_seconds=5.0)
                 cleaner_finished.set()
 
             t_clean = threading.Thread(target=_run_cleaner, daemon=True)
@@ -1901,8 +1901,35 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
                 enforce_push_only_consent=False,
             )
 
-            # 7. Fable L5 + Astra L1: get_device_status uses non-mutating shared read lock (returns busy when locked;
-            #    does NOT create `<state_dir>/lock` when absent!)
+            # Astra R5 M1: a held `.coord.lock` MUST NOT stall another directory `apply` or `run_converge`,
+            # and a contending bundle `apply` MUST fail fast on `lock_timeout` instead of blocking indefinitely!
+            proj_stg = d / "proj-stg.json"
+            with _DV._acquire_staging_coord_lock(st_stg / "staging", nonblocking=False, timeout_seconds=5.0):
+                t0 = time.monotonic()
+                rep_nb = _DV.verify_and_apply_release(st_stg, release_source=rel1, projection_out=proj_stg, now=NOW)
+                self.assertEqual(rep_nb["status"], "unchanged")
+                self.assertLess(time.monotonic() - t0, 2.0, "apply stalled on held .coord.lock")
+
+                rc_r5, _ = _DV.run_converge(
+                    st_stg,
+                    projection_out=proj_stg,
+                    command=[sys.executable, "-I", "-S", "-c", "pass"],
+                    timeout_seconds=5.0,
+                )
+                self.assertEqual(rc_r5, 0)
+
+                t1 = time.monotonic()
+                with self.assertRaises(_DV.DeviceValidateError) as cm_cto:
+                    _DV.verify_and_apply_release(
+                        st_stg, release_source=bundle1, is_bundle=True, lock_timeout=0.15, now=NOW
+                    )
+                self.assertEqual(cm_cto.exception.code, "lock_timeout")
+                self.assertEqual(cm_cto.exception.exit_code, _DV.EXIT_LOCK_TIMEOUT)
+                self.assertLess(time.monotonic() - t1, 2.0)
+
+            # 7. Fable L5 + Astra R4/R5 L1/L2: get_device_status uses non-mutating O_NONBLOCK shared read lock:
+            #    returns busy when locked, fails with integrity_error (WITHOUT creating lock) when missing,
+            #    and fails immediately (never hangs) if lock is a FIFO!
             st_lfd = os.open(os.fspath(st_stg / "lock"), os.O_RDWR)
             try:
                 fcntl.flock(st_lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1913,10 +1940,19 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
                 fcntl.flock(st_lfd, fcntl.LOCK_UN)
                 os.close(st_lfd)
             (st_stg / "lock").unlink()
-            ro_rep = _DV.get_device_status(st_stg)
-            self.assertEqual(ro_rep["status"], "ok")
-            self.assertTrue(ro_rep["integrity_verified"])
+            with self.assertRaises(_DV.DeviceValidateError) as cm_miss:
+                _DV.get_device_status(st_stg)
+            self.assertEqual(cm_miss.exception.code, "integrity_error")
             self.assertFalse((st_stg / "lock").exists(), "read-only status must not create missing lock file")
+            os.mkfifo(os.fspath(st_stg / "lock"))
+            try:
+                t_fifo = time.monotonic()
+                with self.assertRaises(_DV.DeviceValidateError) as cm_fifo:
+                    _DV.get_device_status(st_stg)
+                self.assertEqual(cm_fifo.exception.code, "integrity_error")
+                self.assertLess(time.monotonic() - t_fifo, 2.0, "status hung on FIFO lock file")
+            finally:
+                (st_stg / "lock").unlink()
 
     def test_tuf_hwm_four_rollback_guards_and_no_hwm_control(self) -> None:
         """Independently verify all 4 TUF HWM rollback guards (root, timestamp, snapshot, targets < hwm) + no-HWM control."""
