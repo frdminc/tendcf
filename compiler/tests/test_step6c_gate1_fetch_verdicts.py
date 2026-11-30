@@ -3479,12 +3479,14 @@ def test_issue139_r8_probes(
     orig_sel_cls = selectors_mod.DefaultSelector
     base_env = {"PATH": os.environ.get("PATH", os.defpath)}
 
-    # --- 1. R8 M1: SIGTERM during post-group-signal-denial reap preserves unconfirmed=True & denial cause ---
+    # --- 1. R8 M1 + R9 L1: SIGTERM during post-group-signal-denial reap preserves unconfirmed=True & denial cause ---
+    # Use socket challenge-response (PING/PONG) to prove helper liveness post-return and release it
+    # via connection close (identity-stable handle, never os.kill on a saved PID).
     m1_sock_dir = Path("/tmp") / f"tcf139-r8m1-{os.getpid()}-{time.time_ns()}"
     m1_sock_dir.mkdir(mode=0o700)
     m1_sock = m1_sock_dir / "helper.sock"
-    m1_helper_pid_file = tmp_path / "r8m1-helper.pid"
     m1_srv = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+    m1_conn: socket_mod.socket | None = None
     in_r1, in_w1 = os.pipe()
     out_r1, out_w1 = os.pipe()
     err_r1, err_w1 = os.pipe()
@@ -3494,10 +3496,14 @@ def test_issue139_r8_probes(
         m1_srv.listen(1)
         m1_srv.settimeout(5.0)
         helper_code = (
-            "import os, pathlib, socket, time; "
-            f"pathlib.Path({str(m1_helper_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
-            f"s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
-            f"s.connect({str(m1_sock)!r}); s.sendall(b'ALIVE'); time.sleep(60)"
+            "import socket\n"
+            f"s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect({str(m1_sock)!r})\n"
+            "s.settimeout(10.0)\n"
+            "s.sendall(b'READY')\n"
+            "if s.recv(16) == b'PING':\n"
+            "    s.sendall(b'PONG')\n"
+            "    s.recv(16)\n"
+            "s.close()\n"
         )
         leader_code = (
             "import subprocess, sys, time; "
@@ -3546,20 +3552,20 @@ def test_issue139_r8_probes(
         )
         assert "failed to terminate process group" in str(res_m1["error"])
         assert "SIGTERM" in str(res_m1["error"])
-        conn, _ = m1_srv.accept()
-        try:
-            assert conn.recv(16) == b"ALIVE"
-        finally:
-            conn.close()
+        m1_conn, _ = m1_srv.accept()
+        m1_conn.settimeout(5.0)
+        assert m1_conn.recv(16) == b"READY"
+        m1_conn.sendall(b"PING")
+        assert m1_conn.recv(16) == b"PONG"
     finally:
         sup_mod._term_requested = False
         sup_mod._defer_term = False
-        m1_srv.close()
-        if m1_helper_pid_file.exists():
+        if m1_conn is not None:
             try:
-                os.kill(int(m1_helper_pid_file.read_text(encoding="utf-8").strip()), signal_mod.SIGKILL)
+                m1_conn.close()
             except OSError:
                 pass
+        m1_srv.close()
         for fd in (in_r1, in_w1, out_r1, out_w1, err_r1, err_w1):
             try:
                 os.close(fd)
@@ -3610,25 +3616,29 @@ def test_issue139_r8_probes(
             if d.exists():
                 shutil.rmtree(d)
 
-    # --- 2. R8 M2: cancellation at entry to post-reap final storage scan responds promptly with teardown_confirmed=True ---
+    # --- 2. R8 M2 + R9 M1/M2: post-reap final storage scan honors cancel_fd AND deadline (even on empty dir) ---
+    # 2a: Real host + supervisor with slow post-reap scan (>6s if uninterrupted) and explicit
+    # FINAL_SCAN handshake; records actual supervisor verdict to prove cancellation came from
+    # the final scan's cancel_fd (not normal completion!).
     m2_watch = tmp_path / "r8m2-watch"
     m2_watch.mkdir()
-    for sub_i in range(6):
+    for sub_i in range(40):
         sub_d = m2_watch / f"s{sub_i}"
         sub_d.mkdir()
-        for f_i in range(16):
-            (sub_d / f"f{f_i}").write_bytes(b"y")
+        (sub_d / "f").write_bytes(b"y")
 
     m2_sock_dir = Path("/tmp") / f"tcf139-r8m2-{os.getpid()}-{time.time_ns()}"
     m2_sock_dir.mkdir(mode=0o700)
     m2_sock = m2_sock_dir / "final_scan.sock"
+    m2_verdict_file = tmp_path / "r8m2-verdict.json"
     m2_srv = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
     final_scan_sup = tmp_path / "final_scan_sup.py"
     final_scan_sup.write_text(
         f"import sys; sys.path.insert(0, {str(Path(sup_mod.__file__).parent.parent)!r})\n"
-        "import os, socket, time, tendcf._fetch_supervisor as s\n"
+        "import json, os, pathlib, socket, time, tendcf._fetch_supervisor as s\n"
         "real_waitpid = os.waitpid\n"
         "real_scandir = os.scandir\n"
+        "real_run_supervised = s.run_supervised\n"
         "reaped = [False]\n"
         "notified = [False]\n"
         "def track_waitpid(pid, opts):\n"
@@ -3642,10 +3652,15 @@ def test_issue139_r8_probes(
         "            notified[0] = True\n"
         f"            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); c.connect({str(m2_sock)!r})\n"
         "            c.sendall(b'FINAL_SCAN'); c.close()\n"
-        "        time.sleep(0.08)\n"
+        "        time.sleep(0.15)\n"
         "    return real_scandir(path)\n"
+        "def recording_run_supervised(cfg, **kw):\n"
+        "    res = real_run_supervised(cfg, **kw)\n"
+        f"    pathlib.Path({str(m2_verdict_file)!r}).write_text(json.dumps(res), encoding='utf-8')\n"
+        "    return res\n"
         "s.os.waitpid = track_waitpid\n"
         "s.os.scandir = slow_post_reap_scandir\n"
+        "s.run_supervised = recording_run_supervised\n"
         "raise SystemExit(s.main())\n",
         encoding="utf-8",
     )
@@ -3696,6 +3711,11 @@ def test_issue139_r8_probes(
         assert elapsed_m2 < 2.5, f"post-reap final scan stalled cancel for {elapsed_m2:.2f}s"
         assert m2_state["unconfirmed"] is False
         assert len(m2_sup_procs) == 1 and m2_sup_procs[0].returncode is not None
+        recorded_verdict = json.loads(m2_verdict_file.read_text(encoding="utf-8"))
+        assert recorded_verdict["ok"] is False
+        assert recorded_verdict["rc"] == 0
+        assert recorded_verdict["teardown_confirmed"] is True
+        assert "cancelled by caller" in str(recorded_verdict["error"])
     finally:
         m2_srv.close()
         for p in m2_sup_procs:
@@ -3710,51 +3730,74 @@ def test_issue139_r8_probes(
                     pass
         shutil.rmtree(m2_sock_dir, ignore_errors=True)
 
-    # Also verify deadline expiry inside post-reap final storage scan yields teardown_confirmed=True.
-    in_r2t, in_w2t = os.pipe()
-    out_r2t, out_w2t = os.pipe()
-    err_r2t, err_w2t = os.pipe()
-    try:
-        orig_scan_fn = sup_mod._dir_storage_bytes
-        reaped_t = False
+    # 2b: R9 M1 + M2 mutation-proof empty-dir probes — inside the final scandir on an EMPTY
+    # watch_dir (last directory!), separately (i) close the cancellation pipe and (ii) advance
+    # a controlled monotonic clock past production's actual configured deadline. Removing
+    # cancel_fd, deadline, or the trailing _check_interrupt() fails these checks directly.
+    empty_watch = tmp_path / "r9m1-empty-watch"
+    empty_watch.mkdir()
+    real_scandir = os.scandir
+    real_monotonic = time.monotonic
 
-        def _waitpid_mark_reaped(pid: int, opts: int) -> tuple[int, int]:
-            nonlocal reaped_t
-            r = real_waitpid(pid, opts)
-            if opts == 0 and r[0] == pid:
-                reaped_t = True
-            return r
+    for final_mode in ("cancel", "timeout"):
+        in_r2e, in_w2e = os.pipe()
+        out_r2e, out_w2e = os.pipe()
+        err_r2e, err_w2e = os.pipe()
+        reaped_e = False
+        clock_offset = [0.0]
+        triggered_e = False
+        try:
+            def _waitpid_mark_e(pid: int, opts: int) -> tuple[int, int]:
+                nonlocal reaped_e
+                r = real_waitpid(pid, opts)
+                if opts == 0 and r[0] == pid:
+                    reaped_e = True
+                return r
 
-        def _timeout_on_final_scan(root: str, **kw: Any) -> int:
-            if reaped_t:
-                return orig_scan_fn(root, cancel_fd=kw.get("cancel_fd"), deadline=0.0)
-            return orig_scan_fn(root, **kw)
+            def _controlled_mono_e() -> float:
+                return real_monotonic() + clock_offset[0]
 
-        with monkeypatch.context() as mp:
-            mp.setattr(sup_mod.os, "waitpid", _waitpid_mark_reaped)
-            mp.setattr(sup_mod, "_dir_storage_bytes", _timeout_on_final_scan)
-            res_m2t = sup_mod.run_supervised(
-                {
-                    "cmd": [sys.executable, "-c", "pass"],
-                    "env": base_env,
-                    "timeout": 5.0,
-                    "label": "r8-m2-post-reap-scan-timeout",
-                    "max_stdout_bytes": 4096,
-                    "max_stderr_bytes": 4096,
-                    "watch_dir": str(m2_watch),
-                    "max_watch_bytes": 10 * 1024 * 1024,
-                },
-                stdin_fd=in_r2t,
-                stdout_fd=out_w2t,
-                stderr_fd=err_w2t,
-            )
-        assert res_m2t["ok"] is False
-        assert res_m2t["rc"] == 0
-        assert res_m2t["teardown_confirmed"] is True
-        assert "timed out" in str(res_m2t["error"])
-    finally:
-        for fd in (in_r2t, in_w2t, out_r2t, out_w2t, err_r2t, err_w2t):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            def _scandir_trigger_on_final(path: Any) -> Any:
+                nonlocal triggered_e, in_w2e
+                it = real_scandir(path)
+                if reaped_e and not triggered_e:
+                    triggered_e = True
+                    if final_mode == "cancel":
+                        os.close(in_w2e)
+                        in_w2e = -1
+                    else:
+                        clock_offset[0] += 100.0
+                return it
+
+            with monkeypatch.context() as mp:
+                mp.setattr(sup_mod.os, "waitpid", _waitpid_mark_e)
+                mp.setattr(sup_mod.os, "scandir", _scandir_trigger_on_final)
+                mp.setattr(sup_mod.time, "monotonic", _controlled_mono_e)
+                res_e = sup_mod.run_supervised(
+                    {
+                        "cmd": [sys.executable, "-c", "pass"],
+                        "env": base_env,
+                        "timeout": 5.0,
+                        "label": f"r9-m1-empty-final-{final_mode}",
+                        "max_stdout_bytes": 4096,
+                        "max_stderr_bytes": 4096,
+                        "watch_dir": str(empty_watch),
+                        "max_watch_bytes": 10 * 1024 * 1024,
+                    },
+                    stdin_fd=in_r2e,
+                    stdout_fd=out_w2e,
+                    stderr_fd=err_w2e,
+                )
+            assert triggered_e is True
+            assert res_e["ok"] is False
+            assert res_e["rc"] == 0
+            assert res_e["teardown_confirmed"] is True
+            expected_substr = "cancelled by caller" if final_mode == "cancel" else "timed out after 5.0s"
+            assert expected_substr in str(res_e["error"]), res_e
+        finally:
+            for fd in (in_r2e, in_w2e, out_r2e, out_w2e, err_r2e, err_w2e):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass

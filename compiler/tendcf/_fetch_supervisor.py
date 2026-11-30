@@ -135,6 +135,7 @@ def _dir_storage_bytes(
                         total += st.st_size
         except OSError:
             continue
+    _check_interrupt()
     return total
 
 
