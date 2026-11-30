@@ -944,16 +944,20 @@ def test_contract_interlock_class_collision_offers_a_resolution(schemas: Schemas
 # listed set of wordings, not a reading of English: extend it if the compiler
 # words its remedy another way (the observed test above fails on any rewording).
 _CLASS = r"\b(?:defines_class|class(?:es)?)\b"
+_CLAUSE = r"(?:[^.;]|\.(?!\s))*?"  # a period inside a path does not end a clause
 _CLASS_REMEDY = re.compile(
-    r"(?:[.;:,]\s+|\bor\s+)(?:please\s+)?(?:"
+    r"(?:[.;:,]\s+|\s—\s+|\bor\s+)(?:please\s+)?(?:"
     # change the class itself (renaming an interlock would not end the collision)
-    rf"(?:rename|change)\b[^.;]*?{_CLASS}"
+    rf"(?:rename|change)\b(?!\s+of\b){_CLAUSE}{_CLASS}"
+    # the compiler's other duplicate messages: "rename one; X must be unique"
+    rf"|(?:rename|change)\s+one\s*;\s*`?{_CLASS}`?\s+must\s+be\s+unique"
     # or drop one of the two declarations
-    r"|(?:remove|delete|keep)\b[^.;]*?\b(?:one|interlocks?|declarations?)\b"
+    rf"|(?:remove|delete|drop)\b{_CLAUSE}\b(?:one|interlocks?|declarations?|duplicate)\b"
+    r"|keep\s+(?:only\s+)?one\b"
     # or ask for another value, naming the class in the same clause
     r"|(?:give|choose|pick|use|assign|set|make)\b"
-    r"(?=[^.;]*?\b(?:another|different|distinct|unique|new)\b)"
-    rf"(?=[^.;]*?{_CLASS})"
+    rf"(?={_CLAUSE}\b(?:another|other\s+than|different|distinct|unique|new)\b)"
+    rf"(?={_CLAUSE}{_CLASS})"
     r")",
     re.IGNORECASE,
 )
@@ -972,6 +976,11 @@ def _offers_class_remedy(finding: str) -> bool:
         ". To fix, choose a different defines_class",
         ". Resolution: keep one declaration per class",
         ". Remove one of the two interlocks, or make their classes unique",
+        ". Resolution: drop one of the two interlocks",
+        ". Resolution: rename one; `defines_class` must be unique per bundle",
+        ". Resolution: only one may define it \u2014 remove the duplicate `defines_class`",
+        ". Resolution: give 'rival' a defines_class other than 'net_ready'",
+        ". Change the entry in services.yml so its defines_class differs",
     ],
 )
 def test_control_class_remedy_check_accepts_equivalent_wording(
@@ -992,6 +1001,11 @@ def test_control_class_remedy_check_accepts_equivalent_wording(
         ". Both interlocks set the same class",
         ". Rename one of the interlocks",
         ". Give the interlock a new id",
+        ". Resolution: set defines_class 'net_ready'",  # no other value asked for
+        ". Resolution: remove it",  # no object
+        " which both interlocks use as a different class",  # not an instruction
+        ". Keep in mind interlock 'net-ready' was declared first",
+        ". Change of defines_class is not allowed",
     ],
 )
 def test_control_class_remedy_check_rejects_labels_and_restatements(
