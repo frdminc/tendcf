@@ -1,16 +1,16 @@
 {
   "observation": "second-apply-drift-and-unreadable-inventory",
-  "started_utc": "2026-11-30T01:48:28Z",
+  "started_utc": "2026-11-30T03:20:33Z",
   "source": {
-    "head": "88bc2ddbc5081606ca80b24f213a69d7e49fd3c5",
+    "head": "a4d305489b87c3fc78f5f7c6b2a214b801adaf91",
     "dirty_paths": [],
     "component_sha256": {
       "policy/tendcf_services.cf": "8aa538f17668bdf8282be9f844e67515dcb71c11749e0c7a356fcb6576106733",
       "tests/policy/fixtures/test-done.cf": "501d3b0b6936c5f28e6e9e058be51f1ddc0b346b1e5b4e3b52b937f1f1137f40",
       "tools/projector.py": "b40de6201e12f63d74c48c750372d06b5c30ee3b8c38728da750384dfe90b403",
-      "tests/evidence/device/lib.py": "a0f64e6fb09d81d51e777580d567365178e2ba5154b301dfa299653756c79239",
-      "tests/evidence/device/observe.py": "e67fdb6578c9f44b34e457c5a9dff5908f11a3c79474b52e5367bb4e61859dba",
-      "tests/evidence/device/obs1_apply_drift.py": "ef02187ccc9d885a5e54a2f9e25c683041df837ec590ce24dfa728e2db00783d"
+      "tests/evidence/device/lib.py": "18e3dbc106f153b3aecfe8603c4c532479f77384e7d21dadb884a334380ef8aa",
+      "tests/evidence/device/observe.py": "a9d2687bd94ad5f1fd4c2fd220f85365f8dfa2c9820a1eb3d56fe31ef6c62942",
+      "tests/evidence/device/obs1_apply_drift.py": "4154c67ead1d82ffbb726efe3c981fe805cd814bff8981b761da4b06f3cdc59f"
     }
   },
   "platform": {
@@ -54,9 +54,9 @@
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81456832,
+                "inode": 81949052,
                 "mode": "0o600",
-                "mtime_ns": 1796003308725350969,
+                "mtime_ns": 1796008833424928949,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -98,25 +98,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81456958,
+                "inode": 81949124,
                 "mode": "0o644",
-                "mtime_ns": 1796003309177750543,
+                "mtime_ns": 1796008834062457184,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "63be95915dc53ca8585fe67db3cd0ed9a66e41fac6325ffecb5d33b718574181",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81456832,
+                "inode": 81949052,
                 "mode": "0o600",
-                "mtime_ns": 1796003308725350969,
+                "mtime_ns": 1796008833424928949,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -130,7 +141,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -138,7 +149,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 }
               ]
             }
@@ -153,9 +164,29 @@
           "ok": true
         },
         {
-          "check": "a plist was rendered",
-          "expected": true,
-          "observed": true,
+          "check": "rendered plist matches the declared service",
+          "expected": {
+            "Label": "com.tendcf.evidence.main",
+            "ProgramArguments": [
+              "/bin/sleep",
+              "86400"
+            ],
+            "UserName": "nobody",
+            "WorkingDirectory": "/",
+            "RunAtLoad": true,
+            "KeepAlive": false
+          },
+          "observed": {
+            "KeepAlive": false,
+            "Label": "com.tendcf.evidence.main",
+            "ProgramArguments": [
+              "/bin/sleep",
+              "86400"
+            ],
+            "RunAtLoad": true,
+            "UserName": "nobody",
+            "WorkingDirectory": "/"
+          },
           "ok": true
         },
         {
@@ -223,25 +254,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81456958,
+                "inode": 81949124,
                 "mode": "0o644",
-                "mtime_ns": 1796003309177750543,
+                "mtime_ns": 1796008834062457184,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "63be95915dc53ca8585fe67db3cd0ed9a66e41fac6325ffecb5d33b718574181",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81456832,
+                "inode": 81949052,
                 "mode": "0o600",
-                "mtime_ns": 1796003308725350969,
+                "mtime_ns": 1796008833424928949,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -255,7 +297,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -263,14 +305,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 }
               ]
             }
@@ -301,12 +343,12 @@
         {
           "check": "file not rewritten (inode, mtime)",
           "expected": [
-            81456958,
-            1796003309177750543
+            81949124,
+            1796008834062457184
           ],
           "observed": [
-            81456958,
-            1796003309177750543
+            81949124,
+            1796008834062457184
           ],
           "ok": true
         },
@@ -341,25 +383,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81456958,
+                "inode": 81949124,
                 "mode": "0o644",
-                "mtime_ns": 1796003309854939459,
+                "mtime_ns": 1796008834795166283,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "200d0faaaffe3f58239b66f826dc1879f898f932293258221a40a7efb3d6302a",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81456832,
+                "inode": 81949052,
                 "mode": "0o600",
-                "mtime_ns": 1796003308725350969,
+                "mtime_ns": 1796008833424928949,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -373,7 +426,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -381,14 +434,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 }
               ]
             }
@@ -426,14 +479,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -441,25 +494,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457024,
+                "inode": 81949253,
                 "mode": "0o644",
-                "mtime_ns": 1796003310316806798,
+                "mtime_ns": 1796008835238776100,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "63be95915dc53ca8585fe67db3cd0ed9a66e41fac6325ffecb5d33b718574181",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81456832,
+                "inode": 81949052,
                 "mode": "0o600",
-                "mtime_ns": 1796003308725350969,
+                "mtime_ns": 1796008833424928949,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -473,7 +537,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -481,28 +545,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -510,7 +574,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 }
               ]
             }
@@ -541,14 +605,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -556,25 +620,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457024,
+                "inode": 81949253,
                 "mode": "0o644",
-                "mtime_ns": 1796003310316806798,
+                "mtime_ns": 1796008835238776100,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "63be95915dc53ca8585fe67db3cd0ed9a66e41fac6325ffecb5d33b718574181",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81456832,
+                "inode": 81949052,
                 "mode": "0o600",
-                "mtime_ns": 1796003308725350969,
+                "mtime_ns": 1796008833424928949,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -588,7 +663,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -596,28 +671,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -625,14 +700,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 }
               ]
             }
@@ -713,14 +788,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -728,7 +803,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 }
               ]
             },
@@ -738,9 +813,9 @@
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81456832,
+                "inode": 81949052,
                 "mode": "0o600",
-                "mtime_ns": 1796003308725350969,
+                "mtime_ns": 1796008833424928949,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -754,7 +829,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -762,28 +837,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -791,14 +866,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 }
               ]
             }
@@ -837,14 +912,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -852,14 +927,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -867,25 +942,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457044,
+                "inode": 81949358,
                 "mode": "0o644",
-                "mtime_ns": 1796003311461815421,
+                "mtime_ns": 1796008836558321275,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "63be95915dc53ca8585fe67db3cd0ed9a66e41fac6325ffecb5d33b718574181",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81456832,
+                "inode": 81949052,
                 "mode": "0o600",
-                "mtime_ns": 1796003308725350969,
+                "mtime_ns": 1796008833424928949,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -899,7 +985,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -907,28 +993,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -936,28 +1022,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -965,7 +1051,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 }
               ]
             }
@@ -1018,14 +1104,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -1033,14 +1119,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -1048,25 +1134,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457044,
+                "inode": 81949358,
                 "mode": "0o644",
-                "mtime_ns": 1796003311461815421,
+                "mtime_ns": 1796008836558321275,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "63be95915dc53ca8585fe67db3cd0ed9a66e41fac6325ffecb5d33b718574181",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81456832,
+                "inode": 81949052,
                 "mode": "0o600",
-                "mtime_ns": 1796003308725350969,
+                "mtime_ns": 1796008833424928949,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -1080,7 +1177,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -1088,28 +1185,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -1117,28 +1214,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -1146,7 +1243,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 }
               ]
             }
@@ -1180,14 +1277,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -1195,14 +1292,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -1210,7 +1307,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
@@ -1218,25 +1315,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457044,
+                "inode": 81949358,
                 "mode": "0o644",
-                "mtime_ns": 1796003311461815421,
+                "mtime_ns": 1796008836558321275,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "63be95915dc53ca8585fe67db3cd0ed9a66e41fac6325ffecb5d33b718574181",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81456832,
+                "inode": 81949052,
                 "mode": "0o600",
-                "mtime_ns": 1796003308725350969,
+                "mtime_ns": 1796008833424928949,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -1250,7 +1358,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -1258,28 +1366,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -1287,28 +1395,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -1316,14 +1424,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.966642+00:00"
+                  "utc": "2026-11-30T03:20:37.093276+00:00"
                 },
                 {
                   "argv": [
@@ -1331,7 +1439,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 }
               ]
             }
@@ -1340,7 +1448,7 @@
       ],
       "checks": [
         {
-          "check": "loaded again without rewrite",
+          "check": "loaded again with the same content",
           "expected": {
             "exit_status": 0,
             "evaluated_to_end": true,
@@ -1361,6 +1469,18 @@
             "refusal_reported": false,
             "service_failures": false
           },
+          "ok": true
+        },
+        {
+          "check": "file not rewritten (inode, mtime)",
+          "expected": [
+            81949358,
+            1796008836558321275
+          ],
+          "observed": [
+            81949358,
+            1796008836558321275
+          ],
           "ok": true
         }
       ]
@@ -1384,14 +1504,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -1399,14 +1519,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -1414,7 +1534,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
@@ -1422,25 +1542,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457044,
+                "inode": 81949358,
                 "mode": "0o644",
-                "mtime_ns": 1796003312217564221,
+                "mtime_ns": 1796008837403547807,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "200d0faaaffe3f58239b66f826dc1879f898f932293258221a40a7efb3d6302a",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81456832,
+                "inode": 81949052,
                 "mode": "0o0",
-                "mtime_ns": 1796003308725350969,
+                "mtime_ns": 1796008833424928949,
                 "regular": true,
                 "sha256": null,
                 "size": 242,
@@ -1455,7 +1586,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -1463,28 +1594,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -1492,28 +1623,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -1521,14 +1652,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.966642+00:00"
+                  "utc": "2026-11-30T03:20:37.093276+00:00"
                 },
                 {
                   "argv": [
@@ -1536,7 +1667,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 }
               ]
             }
@@ -1546,9 +1677,9 @@
           "step": "inventory state",
           "observer": {
             "exists": true,
-            "inode": 81456832,
+            "inode": 81949052,
             "mode": "0o0",
-            "mtime_ns": 1796003308725350969,
+            "mtime_ns": 1796008833424928949,
             "regular": true,
             "sha256": null,
             "size": 242,
@@ -1604,14 +1735,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -1619,14 +1750,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -1634,7 +1765,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
@@ -1642,25 +1773,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457044,
+                "inode": 81949358,
                 "mode": "0o644",
-                "mtime_ns": 1796003312217564221,
+                "mtime_ns": 1796008837403547807,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "200d0faaaffe3f58239b66f826dc1879f898f932293258221a40a7efb3d6302a",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81456832,
+                "inode": 81949052,
                 "mode": "0o0",
-                "mtime_ns": 1796003308725350969,
+                "mtime_ns": 1796008833424928949,
                 "regular": true,
                 "sha256": null,
                 "size": 242,
@@ -1675,7 +1817,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -1683,28 +1825,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -1712,28 +1854,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -1741,14 +1883,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.966642+00:00"
+                  "utc": "2026-11-30T03:20:37.093276+00:00"
                 },
                 {
                   "argv": [
@@ -1756,7 +1898,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 }
               ]
             }
@@ -1777,14 +1919,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -1792,14 +1934,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -1807,7 +1949,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
@@ -1815,25 +1957,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457044,
+                "inode": 81949358,
                 "mode": "0o644",
-                "mtime_ns": 1796003312217564221,
+                "mtime_ns": 1796008837403547807,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "200d0faaaffe3f58239b66f826dc1879f898f932293258221a40a7efb3d6302a",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81456832,
+                "inode": 81949052,
                 "mode": "0o600",
-                "mtime_ns": 1796003308725350969,
+                "mtime_ns": 1796008833424928949,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -1847,7 +2000,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -1855,28 +2008,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -1884,28 +2037,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -1913,14 +2066,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.966642+00:00"
+                  "utc": "2026-11-30T03:20:37.093276+00:00"
                 },
                 {
                   "argv": [
@@ -1928,7 +2081,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 }
               ]
             }
@@ -1966,14 +2119,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -1981,14 +2134,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -1996,7 +2149,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
@@ -2004,14 +2157,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -2019,25 +2172,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457259,
+                "inode": 81949448,
                 "mode": "0o644",
-                "mtime_ns": 1796003313103297506,
+                "mtime_ns": 1796008838215385958,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "63be95915dc53ca8585fe67db3cd0ed9a66e41fac6325ffecb5d33b718574181",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81456832,
+                "inode": 81949052,
                 "mode": "0o600",
-                "mtime_ns": 1796003308725350969,
+                "mtime_ns": 1796008833424928949,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -2051,7 +2215,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -2059,28 +2223,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -2088,28 +2252,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -2117,14 +2281,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.966642+00:00"
+                  "utc": "2026-11-30T03:20:37.093276+00:00"
                 },
                 {
                   "argv": [
@@ -2132,21 +2296,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:32.949939+00:00"
+                  "utc": "2026-11-30T03:20:38.085893+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -2154,7 +2318,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 }
               ]
             }
@@ -2162,6 +2326,12 @@
         }
       ],
       "checks": [
+        {
+          "check": "drift is visible to the observer",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
         {
           "check": "drift left in place, nothing reloaded",
           "expected": {
@@ -2180,6 +2350,18 @@
             "refusal_reported": true,
             "service_failures": false
           },
+          "ok": true
+        },
+        {
+          "check": "drifted file not rewritten (inode, mtime)",
+          "expected": [
+            81949358,
+            1796008837403547807
+          ],
+          "observed": [
+            81949358,
+            1796008837403547807
+          ],
           "ok": true
         },
         {
@@ -2235,14 +2417,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -2250,14 +2432,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -2265,7 +2447,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
@@ -2273,14 +2455,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -2288,25 +2470,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457259,
+                "inode": 81949448,
                 "mode": "0o644",
-                "mtime_ns": 1796003313276471331,
+                "mtime_ns": 1796008838395372202,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "200d0faaaffe3f58239b66f826dc1879f898f932293258221a40a7efb3d6302a",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81457299,
+                "inode": 81949472,
                 "mode": "0o600",
-                "mtime_ns": 1796003313276829666,
+                "mtime_ns": 1796008838395881705,
                 "regular": true,
                 "sha256": "17eed55d881c0dd5fe0935a98d89dd9e52d62aed941f3fb7d17bd490e5aa3e8f",
                 "size": 4
@@ -2320,7 +2513,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -2328,28 +2521,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -2357,28 +2550,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -2386,14 +2579,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.966642+00:00"
+                  "utc": "2026-11-30T03:20:37.093276+00:00"
                 },
                 {
                   "argv": [
@@ -2401,21 +2594,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:32.949939+00:00"
+                  "utc": "2026-11-30T03:20:38.085893+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -2423,7 +2616,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 }
               ]
             }
@@ -2433,9 +2626,9 @@
           "step": "inventory state",
           "observer": {
             "exists": true,
-            "inode": 81457299,
+            "inode": 81949472,
             "mode": "0o600",
-            "mtime_ns": 1796003313276829666,
+            "mtime_ns": 1796008838395881705,
             "regular": true,
             "sha256": "17eed55d881c0dd5fe0935a98d89dd9e52d62aed941f3fb7d17bd490e5aa3e8f",
             "size": 4
@@ -2490,14 +2683,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -2505,14 +2698,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -2520,7 +2713,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
@@ -2528,14 +2721,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -2543,25 +2736,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457259,
+                "inode": 81949448,
                 "mode": "0o644",
-                "mtime_ns": 1796003313276471331,
+                "mtime_ns": 1796008838395372202,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "200d0faaaffe3f58239b66f826dc1879f898f932293258221a40a7efb3d6302a",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81457299,
+                "inode": 81949472,
                 "mode": "0o600",
-                "mtime_ns": 1796003313276829666,
+                "mtime_ns": 1796008838395881705,
                 "regular": true,
                 "sha256": "17eed55d881c0dd5fe0935a98d89dd9e52d62aed941f3fb7d17bd490e5aa3e8f",
                 "size": 4
@@ -2575,7 +2779,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -2583,28 +2787,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -2612,28 +2816,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -2641,14 +2845,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.966642+00:00"
+                  "utc": "2026-11-30T03:20:37.093276+00:00"
                 },
                 {
                   "argv": [
@@ -2656,21 +2860,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:32.949939+00:00"
+                  "utc": "2026-11-30T03:20:38.085893+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -2678,7 +2882,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 }
               ]
             }
@@ -2699,14 +2903,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -2714,14 +2918,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -2729,7 +2933,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
@@ -2737,14 +2941,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -2752,25 +2956,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457259,
+                "inode": 81949448,
                 "mode": "0o644",
-                "mtime_ns": 1796003313276471331,
+                "mtime_ns": 1796008838395372202,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "200d0faaaffe3f58239b66f826dc1879f898f932293258221a40a7efb3d6302a",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81457359,
+                "inode": 81949498,
                 "mode": "0o600",
-                "mtime_ns": 1796003313666170781,
+                "mtime_ns": 1796008838836359086,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -2784,7 +2999,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -2792,28 +3007,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -2821,28 +3036,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -2850,14 +3065,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.966642+00:00"
+                  "utc": "2026-11-30T03:20:37.093276+00:00"
                 },
                 {
                   "argv": [
@@ -2865,21 +3080,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:32.949939+00:00"
+                  "utc": "2026-11-30T03:20:38.085893+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -2887,7 +3102,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 }
               ]
             }
@@ -2925,14 +3140,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -2940,14 +3155,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -2955,7 +3170,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
@@ -2963,14 +3178,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -2978,14 +3193,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.157872+00:00"
+                  "utc": "2026-11-30T03:20:39.341464+00:00"
                 },
                 {
                   "argv": [
@@ -2993,25 +3208,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:34.186207+00:00"
+                  "utc": "2026-11-30T03:20:39.372334+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457485,
+                "inode": 81949515,
                 "mode": "0o644",
-                "mtime_ns": 1796003314129976882,
+                "mtime_ns": 1796008839314249709,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "63be95915dc53ca8585fe67db3cd0ed9a66e41fac6325ffecb5d33b718574181",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81457359,
+                "inode": 81949498,
                 "mode": "0o600",
-                "mtime_ns": 1796003313666170781,
+                "mtime_ns": 1796008838836359086,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -3025,7 +3251,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -3033,28 +3259,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -3062,28 +3288,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -3091,14 +3317,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.966642+00:00"
+                  "utc": "2026-11-30T03:20:37.093276+00:00"
                 },
                 {
                   "argv": [
@@ -3106,21 +3332,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:32.949939+00:00"
+                  "utc": "2026-11-30T03:20:38.085893+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -3128,21 +3354,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.045471+00:00"
+                  "utc": "2026-11-30T03:20:39.171909+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.157872+00:00"
+                  "utc": "2026-11-30T03:20:39.341464+00:00"
                 },
                 {
                   "argv": [
@@ -3150,7 +3376,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:34.186207+00:00"
+                  "utc": "2026-11-30T03:20:39.372334+00:00"
                 }
               ]
             }
@@ -3158,6 +3384,12 @@
         }
       ],
       "checks": [
+        {
+          "check": "drift is visible to the observer",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
         {
           "check": "drift left in place, nothing reloaded",
           "expected": {
@@ -3176,6 +3408,18 @@
             "refusal_reported": true,
             "service_failures": false
           },
+          "ok": true
+        },
+        {
+          "check": "drifted file not rewritten (inode, mtime)",
+          "expected": [
+            81949448,
+            1796008838395372202
+          ],
+          "observed": [
+            81949448,
+            1796008838395372202
+          ],
           "ok": true
         },
         {
@@ -3231,14 +3475,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -3246,14 +3490,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -3261,7 +3505,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
@@ -3269,14 +3513,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -3284,14 +3528,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.157872+00:00"
+                  "utc": "2026-11-30T03:20:39.341464+00:00"
                 },
                 {
                   "argv": [
@@ -3299,16 +3543,27 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:34.186207+00:00"
+                  "utc": "2026-11-30T03:20:39.372334+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457485,
+                "inode": 81949515,
                 "mode": "0o644",
-                "mtime_ns": 1796003314306243975,
+                "mtime_ns": 1796008839524677441,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "200d0faaaffe3f58239b66f826dc1879f898f932293258221a40a7efb3d6302a",
                 "size": 561
@@ -3325,7 +3580,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -3333,28 +3588,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -3362,28 +3617,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -3391,14 +3646,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.966642+00:00"
+                  "utc": "2026-11-30T03:20:37.093276+00:00"
                 },
                 {
                   "argv": [
@@ -3406,21 +3661,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:32.949939+00:00"
+                  "utc": "2026-11-30T03:20:38.085893+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -3428,21 +3683,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.045471+00:00"
+                  "utc": "2026-11-30T03:20:39.171909+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.157872+00:00"
+                  "utc": "2026-11-30T03:20:39.341464+00:00"
                 },
                 {
                   "argv": [
@@ -3450,7 +3705,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:34.186207+00:00"
+                  "utc": "2026-11-30T03:20:39.372334+00:00"
                 }
               ]
             }
@@ -3487,14 +3742,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -3502,14 +3757,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -3517,7 +3772,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
@@ -3525,14 +3780,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -3540,14 +3795,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.157872+00:00"
+                  "utc": "2026-11-30T03:20:39.341464+00:00"
                 },
                 {
                   "argv": [
@@ -3555,16 +3810,27 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:34.186207+00:00"
+                  "utc": "2026-11-30T03:20:39.372334+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457485,
+                "inode": 81949515,
                 "mode": "0o644",
-                "mtime_ns": 1796003314306243975,
+                "mtime_ns": 1796008839524677441,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "200d0faaaffe3f58239b66f826dc1879f898f932293258221a40a7efb3d6302a",
                 "size": 561
@@ -3581,7 +3847,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -3589,28 +3855,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -3618,28 +3884,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -3647,14 +3913,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.966642+00:00"
+                  "utc": "2026-11-30T03:20:37.093276+00:00"
                 },
                 {
                   "argv": [
@@ -3662,21 +3928,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:32.949939+00:00"
+                  "utc": "2026-11-30T03:20:38.085893+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -3684,21 +3950,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.045471+00:00"
+                  "utc": "2026-11-30T03:20:39.171909+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.157872+00:00"
+                  "utc": "2026-11-30T03:20:39.341464+00:00"
                 },
                 {
                   "argv": [
@@ -3706,7 +3972,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:34.186207+00:00"
+                  "utc": "2026-11-30T03:20:39.372334+00:00"
                 }
               ]
             }
@@ -3727,14 +3993,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -3742,14 +4008,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -3757,7 +4023,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
@@ -3765,14 +4031,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -3780,14 +4046,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.157872+00:00"
+                  "utc": "2026-11-30T03:20:39.341464+00:00"
                 },
                 {
                   "argv": [
@@ -3795,25 +4061,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:34.186207+00:00"
+                  "utc": "2026-11-30T03:20:39.372334+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457485,
+                "inode": 81949515,
                 "mode": "0o644",
-                "mtime_ns": 1796003314306243975,
+                "mtime_ns": 1796008839524677441,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "11111"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "200d0faaaffe3f58239b66f826dc1879f898f932293258221a40a7efb3d6302a",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81457506,
+                "inode": 81949558,
                 "mode": "0o600",
-                "mtime_ns": 1796003314672236992,
+                "mtime_ns": 1796008839914739080,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -3827,7 +4104,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -3835,28 +4112,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -3864,28 +4141,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -3893,14 +4170,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.966642+00:00"
+                  "utc": "2026-11-30T03:20:37.093276+00:00"
                 },
                 {
                   "argv": [
@@ -3908,21 +4185,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:32.949939+00:00"
+                  "utc": "2026-11-30T03:20:38.085893+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -3930,21 +4207,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.045471+00:00"
+                  "utc": "2026-11-30T03:20:39.171909+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.157872+00:00"
+                  "utc": "2026-11-30T03:20:39.341464+00:00"
                 },
                 {
                   "argv": [
@@ -3952,7 +4229,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:34.186207+00:00"
+                  "utc": "2026-11-30T03:20:39.372334+00:00"
                 }
               ]
             }
@@ -3990,14 +4267,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -4005,14 +4282,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -4020,7 +4297,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
@@ -4028,14 +4305,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -4043,14 +4320,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.157872+00:00"
+                  "utc": "2026-11-30T03:20:39.341464+00:00"
                 },
                 {
                   "argv": [
@@ -4058,14 +4335,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:34.186207+00:00"
+                  "utc": "2026-11-30T03:20:39.372334+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:35.050547+00:00"
+                  "utc": "2026-11-30T03:20:40.404200+00:00"
                 },
                 {
                   "argv": [
@@ -4073,25 +4350,36 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:35.080286+00:00"
+                  "utc": "2026-11-30T03:20:40.438245+00:00"
                 }
               ]
             },
             "resources": {
               "com.tendcf.evidence.main.plist": {
                 "exists": true,
-                "inode": 81457520,
+                "inode": 81949566,
                 "mode": "0o644",
-                "mtime_ns": 1796003315022815209,
+                "mtime_ns": 1796008840375614885,
+                "plist": {
+                  "KeepAlive": false,
+                  "Label": "com.tendcf.evidence.main",
+                  "ProgramArguments": [
+                    "/bin/sleep",
+                    "86400"
+                  ],
+                  "RunAtLoad": true,
+                  "UserName": "nobody",
+                  "WorkingDirectory": "/"
+                },
                 "regular": true,
                 "sha256": "63be95915dc53ca8585fe67db3cd0ed9a66e41fac6325ffecb5d33b718574181",
                 "size": 561
               },
               "host_specific.json": {
                 "exists": true,
-                "inode": 81457506,
+                "inode": 81949558,
                 "mode": "0o600",
-                "mtime_ns": 1796003314672236992,
+                "mtime_ns": 1796008839914739080,
                 "regular": true,
                 "sha256": "e8db9d5d14c820a3c10bce7b4b60b62f777c13961f4bef6c65a1ec1e0a561120",
                 "size": 242
@@ -4105,7 +4393,7 @@
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.058501+00:00"
+                  "utc": "2026-11-30T03:20:33.906780+00:00"
                 },
                 {
                   "argv": [
@@ -4113,28 +4401,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:29.206287+00:00"
+                  "utc": "2026-11-30T03:20:34.091123+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:29.614388+00:00"
+                  "utc": "2026-11-30T03:20:34.530162+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.166258+00:00"
+                  "utc": "2026-11-30T03:20:35.125805+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.343165+00:00"
+                  "utc": "2026-11-30T03:20:35.285499+00:00"
                 },
                 {
                   "argv": [
@@ -4142,28 +4430,28 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:30.372588+00:00"
+                  "utc": "2026-11-30T03:20:35.320062+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:30.773013+00:00"
+                  "utc": "2026-11-30T03:20:35.837659+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.343655+00:00"
+                  "utc": "2026-11-30T03:20:36.429289+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.491049+00:00"
+                  "utc": "2026-11-30T03:20:36.585499+00:00"
                 },
                 {
                   "argv": [
@@ -4171,14 +4459,14 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:31.523513+00:00"
+                  "utc": "2026-11-30T03:20:36.617930+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:31.966642+00:00"
+                  "utc": "2026-11-30T03:20:37.093276+00:00"
                 },
                 {
                   "argv": [
@@ -4186,21 +4474,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:32.105423+00:00"
+                  "utc": "2026-11-30T03:20:37.275003+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:32.949939+00:00"
+                  "utc": "2026-11-30T03:20:38.085893+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:33.129486+00:00"
+                  "utc": "2026-11-30T03:20:38.243726+00:00"
                 },
                 {
                   "argv": [
@@ -4208,21 +4496,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:33.159460+00:00"
+                  "utc": "2026-11-30T03:20:38.275750+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.045471+00:00"
+                  "utc": "2026-11-30T03:20:39.171909+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.157872+00:00"
+                  "utc": "2026-11-30T03:20:39.341464+00:00"
                 },
                 {
                   "argv": [
@@ -4230,21 +4518,21 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:34.186207+00:00"
+                  "utc": "2026-11-30T03:20:39.372334+00:00"
                 },
                 {
                   "argv": [
                     "print",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:34.933885+00:00"
+                  "utc": "2026-11-30T03:20:40.260347+00:00"
                 },
                 {
                   "argv": [
                     "bootout",
                     "system/com.tendcf.evidence.main"
                   ],
-                  "utc": "2026-11-30T01:48:35.050547+00:00"
+                  "utc": "2026-11-30T03:20:40.404200+00:00"
                 },
                 {
                   "argv": [
@@ -4252,7 +4540,7 @@
                     "system",
                     "$WS/LaunchDaemons/com.tendcf.evidence.main.plist"
                   ],
-                  "utc": "2026-11-30T01:48:35.080286+00:00"
+                  "utc": "2026-11-30T03:20:40.438245+00:00"
                 }
               ]
             }
@@ -4260,6 +4548,12 @@
         }
       ],
       "checks": [
+        {
+          "check": "drift is visible to the observer",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
         {
           "check": "drift left in place, nothing reloaded",
           "expected": {
@@ -4278,6 +4572,18 @@
             "refusal_reported": false,
             "service_failures": false
           },
+          "ok": true
+        },
+        {
+          "check": "drifted file not rewritten (inode, mtime)",
+          "expected": [
+            81949515,
+            1796008839524677441
+          ],
+          "observed": [
+            81949515,
+            1796008839524677441
+          ],
           "ok": true
         },
         {
@@ -4325,10 +4631,10 @@
       ]
     }
   ],
-  "finished_utc": "2026-11-30T01:48:35Z",
+  "finished_utc": "2026-11-30T03:20:40Z",
   "summary": {
     "scenarios": 8,
-    "checks": 22,
+    "checks": 29,
     "failed": 0
   },
   "cleanup": "removed"
