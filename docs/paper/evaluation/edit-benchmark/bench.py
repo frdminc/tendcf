@@ -1454,9 +1454,9 @@ def concurrency_controls(validator: str) -> list[str]:
         return len(doc["attempts"]) == 1 and saved == listed and not list(cell.glob("*.tmp"))
 
     with tempfile.TemporaryDirectory() as tmp:
-        def new_cell() -> Path:
+        def new_cell(sub: str = "runs") -> Path:
             return init_cell(argparse.Namespace(
-                run_dir=Path(tmp) / "runs", task="T07", format="site-model", replicate=1,
+                run_dir=Path(tmp) / sub, task="T07", format="site-model", replicate=1,
                 model="SYNTHETIC-CONTROL", effort="none", revision="control",
                 validator=validator, synthetic=True))
 
@@ -1503,6 +1503,34 @@ def concurrency_controls(validator: str) -> list[str]:
         expect("overlap: a second call was not refused by the lock",
                len(answers) == 2 and all(a.startswith("another record call") for a in answers))
         expect("overlap: the cell is inconsistent", consistent(cell))
+
+        # Two different replies: the second arrives after the first has read the cell
+        # and before it has listed anything.
+        cell, answers = new_cell("two"), []
+        number = next_number
+
+        def between(*args: Any) -> int:
+            globals()["next_number"] = number
+            try:
+                record_reply(cell, "ACTION: clarify\nREASON: SYNTHETIC second recorder\n")
+                answers.append("accepted")
+            except SystemExit as exc:
+                answers.append(str(exc))
+            return number(*args)
+
+        try:
+            globals()["next_number"] = between
+            record_reply(cell, reply)
+        finally:
+            globals()["next_number"] = number
+        row = summarize(Path(tmp) / "two", rehearsal=True)["rows"][0]
+        expect("two recorders: the second was not refused by the lock",
+               len(answers) == 1 and answers[0].startswith("another record call"))
+        expect("two recorders: the winning bytes or their digest were lost",
+               consistent(cell) and (cell / "reply-01.txt").read_text(encoding="utf-8") == reply)
+        expect("two recorders: not exactly one first submission",
+               row["cells"] == 1 and row["cells_submitted"] == 1 and sum(row["submissions"].values()) == 1
+               and row["actions"] == ["refuse"])
 
         # Recorders released together: every success adds one attempt that matches its file.
         for _ in range(3):
