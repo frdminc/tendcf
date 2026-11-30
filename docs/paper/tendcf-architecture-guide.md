@@ -107,7 +107,7 @@ Collision of the same identity from two peer inputs is a **compile error**.
 Only the private site may bind a winner (`caddy: from: alice`) or a short name.
 Never silent last-wins.
 
-Six ideas in this picture come from [Bcfg2](https://www.usenix.org/legacy/events/lisa05/tech/full_papers/desai/desai.pdf),
+Six ideas in this picture come from [Bcfg2](https://www.usenix.org/legacy/event/lisa05/tech/full_papers/desai/desai.pdf),
 a configuration system built at Argonne and described in a series of papers
 by Narayan Desai and colleagues — extra entries (§11), Actions as
 bundle-scoped guards and the bundle as the re-verification scope (§12),
@@ -271,9 +271,12 @@ The pipeline has four stages:
 
 1. **Merge** site, role, and host layers into one picture per device.
 2. **Conflict check** over that already-merged picture. Two writers claiming
-   the same port or path is a build failure, not last-wins. The error names
-   the resource, every writer that declared it and where, the conflicting
-   values, and what a resolution would look like.
+   the same port or path cause the build to fail. The diagnostic should name
+   the resource, each writer and its source location, the keys they both claim,
+   and a concrete way to resolve the conflict. At the study revision four
+   refusal paths omitted a writer, location, or remedy. [Issue 140](https://github.com/frdminc/tendcf/issues/140)
+   documents those cases. [PR 146](https://github.com/frdminc/tendcf/pull/146)
+   corrected them after the cutoff.
 3. **Dependency inference** — see §10 (deferred).
 4. **Render** the per-host goal file (§7). The device, not the compiler,
    projects it to Augments JSON after approval.
@@ -659,16 +662,21 @@ ambition:
 - **Plus explicit `depends_on`**, written by someone who already knows
   that someone else’s resource exists and must run first.
 - **Plus inference.** Each type states only what it *provides* and what it
-  *requires*. The compiler derives ordering edges from those matches.
+  *requires*. Under D16 the compiler would derive ordering edges from those matches.
 
-This design uses all three. Retry-until-stable is the substrate. Explicit
-`depends_on` remains available and wins where it exists. The primary
-authoring mechanism is `provides` / `requires`, because each is answerable
+At the study revision (`bb992d8`), CFEngine retried unfinished work. The
+compiler accepted private `depends_on` declarations without checking their
+targets or cycles, and emitted no ordering edges. After the cutoff,
+[PR 146](https://github.com/frdminc/tendcf/pull/146) added validation of unknown
+targets and cycles. Even a valid declaration emits no goal-file edge.
+Ordering inference remains deferred under D16.
+
+The proposed authoring mechanism is `provides` / `requires`, because each is answerable
 from inside one file by an author that has never seen the rest of the
 system.
 
 A service named `caddy` **auto-provides** `service:caddy` unless it opts
-out. Explicit `depends_on` still wins. See §15 for how an author finds
+out. See §15 for how an author finds
 the name.
 
 Three compiler rules follow:
@@ -910,7 +918,7 @@ the separate limits on compiler and device support.
 
 `litellm-proxy`’s `requires: [service:caddy, …]` matches `caddy`’s
 `provides: [service:caddy, …]` (and would also match auto-provide of
-`service:caddy` from the name alone). The compiler derives an ordering
+`service:caddy` from the name alone). The proposed inference stage would derive an ordering
 edge from that match:
 
 This illustration is **preview-channel material and does not load as

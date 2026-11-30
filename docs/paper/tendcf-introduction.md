@@ -14,7 +14,7 @@ Consider Caddy, a program that answers web requests. In tendcf’s public exampl
 
 Imagine copying Caddy’s settings to describe the second service and forgetting to change the label. Each description looks reasonable on its own. Read them together, though, and both programs claim the same name on the same Mac. An assistant editing only the second description might never see the first.
 
-We tried exactly that edit on a copy of the public example. The tendcf compiler, the program that builds the goal file, stopped. It named both services, pointed to the lines that disagreed and suggested changing one label or moving one service. It wrote no goal file. The person making the edit had enough information to repair it without sending anything to a device.
+We tried exactly that edit on a copy of the public example. The tendcf compiler, the program that builds the goal file, stopped. It named both services, pointed to where each service was declared and suggested changing one label or moving one service. It wrote no goal file. The person making the edit had enough information to repair it without sending anything to a device.
 
 That example captures why the project cares about machine authors. Someone making a small edit should be able to find a mistake without reading the whole site’s configuration. The example shows that one diagnostic works. Whether it helps people or assistants make fewer mistakes across many edits is an open question.
 

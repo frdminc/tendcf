@@ -315,7 +315,7 @@ Facts and intent in data; behavior in generic code; adapters translate.
 
 - **`provides` / `requires`** per type. A service named `caddy`
   **auto-provides** `service:caddy` unless it opts out (D40). Explicit
-  `depends_on` remains available and wins. Origin-bearing edges
+  D16 would give explicit `depends_on` precedence; the current goal carries no edge. Origin-bearing edges
   (authored with location, or inferred with the rule) are **preview-channel
   only** — compiler output the person and the advisor see, never the goal
   file (corrected from this section's earlier text, which said edges in
@@ -415,8 +415,8 @@ receive, without touching X” ([Bcfg2 `buildfile`](https://docs.bcfg2.org/)
 shape). Then conflict check, extra-entry reporting, then inference.
 Inference waits until real types exist on **two** platforms.
 
-Conflict errors name the resource, every writer and location, the
-values, and what a resolution looks like.
+A conflict diagnostic must name the resource, each writer and its source
+location, the conflicting claim keys, and a concrete remedy.
 
 Compile-to-native-format is an established pattern
 ([NixOS](https://nixos.org/) → systemd, [nix-darwin](https://github.com/nix-darwin/nix-darwin)

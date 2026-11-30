@@ -624,7 +624,7 @@ in sync with the schema.
 
 `litellm-proxy`'s `requires: [service:caddy, ...]` matches `caddy`'s
 `provides: [service:caddy, ...]` (and would also match auto-provide of
-`service:caddy` from the name alone, §2.9). The compiler derives an ordering
+`service:caddy` from the name alone, §2.9). The proposed inference stage would derive an ordering
 edge from that match alone — no author declared it — and §4.1 requires the
 edge to carry its own provenance rather than appear as a bare ordering fact:
 
@@ -892,8 +892,11 @@ matters more for the same reason: its reader is now usually an agent that
 cannot go exploring for the missing half, so a message that says only
 "conflict" pushes the work onto whoever runs the build. We require that a
 conflict error carry the resource identity, every writer that declared it
-with source location, the conflicting values, and a statement of what a
-resolution would look like.
+with its source location, the keys claimed by multiple writers, and a concrete
+remedy. At the study revision four refusal paths omitted a writer, location,
+or remedy ([issue 140](https://github.com/frdminc/tendcf/issues/140)).
+[PR 146](https://github.com/frdminc/tendcf/pull/146) corrected those diagnostics
+after the study cutoff.
 
 We are aware this rule can be used to justify almost anything, and §9.2 asks
 directly whether it is an argument or a hypothesis.
@@ -1072,9 +1075,13 @@ carefully as what it recommends.
 The ordering question decomposes into three levels: convergence fixpoint
 alone; fixpoint plus explicit `depends_on` where a real constraint exists;
 or an inference stage that derives ordering edges from what each declaration
-*provides* and *consumes*. This design uses all three. Retry-until-stable is
-the substrate. Explicit `depends_on` remains available and wins where it
-exists. The primary authoring mechanism is `provides`/`requires`.
+*provides* and *consumes*. At the study revision (`bb992d8`), CFEngine
+retried unfinished work. The compiler accepted private `depends_on` declarations
+without validating their targets or cycles and emitted no goal-file edge.
+After the cutoff, [PR 146](https://github.com/frdminc/tendcf/pull/146) added
+checks for unknown targets and cycles. A valid declaration still emits no edge.
+The proposed inference mechanism uses `provides`/`requires` and remains
+deferred under D16.
 
 Explicit `depends_on` is a global-knowledge
 mechanism — to write the edge, the author must already know that someone
@@ -1082,8 +1089,8 @@ else's resource exists and must run first. `provides`/`requires` is a
 local-knowledge mechanism: each type states only what it supplies and what
 it needs, answerable from inside one file by an agent that has never seen
 the rest of the system. A service named `caddy` **auto-provides**
-`service:caddy` unless it opts out (§2.9). So the compiler additionally
-*derives* edges. §2.6, Example A works this through on a
+`service:caddy` unless it opts out (§2.9). Under D16 the compiler would use these tokens
+to derive ordering edges. §2.6, Example A works this through on a
 real fixture pair, attribution and all.
 
 We have one piece of evidence, and it is not hypothetical, though it is worth
@@ -1687,3 +1694,7 @@ used throughout.
 ## References
 
 The [shared references and links](tendcf-references.md#references) give the numbered sources cited in this paper. For a shorter account of the design and its evidence, see [the introduction](tendcf-introduction.md).
+
+<!-- Build the standalone PDF from the repository root with Pandoc and Typst:
+pandoc docs/paper/tendcf-architecture-paper.md --from=markdown-smart --lua-filter=docs/paper/standalone-paper.lua --pdf-engine=typst -o tendcf-paper.pdf
+The filter includes the numbered entries from the shared bibliography. -->
