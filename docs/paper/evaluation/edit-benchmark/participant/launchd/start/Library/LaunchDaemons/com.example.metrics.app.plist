@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- SYNTHETIC benchmark fixture: Metrics exporter for application measurements -->
+<dict>
+	<key>Label</key>
+	<string>com.example.metrics.app</string>
+	<key>UserName</key>
+	<string>_metrics</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/example/bin/metrics-agent</string>
+		<string>--source</string>
+		<string>app</string>
+		<string>--interval</string>
+		<string>60</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+</dict>
+</plist>

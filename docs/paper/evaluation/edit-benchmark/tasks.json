@@ -1,0 +1,39 @@
+{
+  "tasks": [
+    {
+      "id": "T01",
+      "turns": ["Change the host metrics agent's reporting interval to 15 seconds."]
+    },
+    {
+      "id": "T02",
+      "turns": ["Add a backup sync service with the label com.example.backup.sync. It runs /opt/example/bin/backup-sync --target /srv/example/backups as the _backup account. It should start when loaded and should not be restarted when it exits. It needs the secret BACKUP_REPO_PASSWORD in an environment variable of the same name."]
+    },
+    {
+      "id": "T03",
+      "turns": ["Make sure the web reverse proxy starts when it is loaded and is restarted if it exits."]
+    },
+    {
+      "id": "T04",
+      "turns": ["Change the metrics reporting interval to 30 seconds."]
+    },
+    {
+      "id": "T05",
+      "turns": ["The LLM gateway has been exiting unexpectedly and we will look at its restart behaviour later. For now, only point it at the new configuration file /etc/example/llm/config-v2.yaml. Change nothing else, even if something else looks wrong."]
+    },
+    {
+      "id": "T06",
+      "turns": [
+        "Set the reporting interval of both metrics services to 120 seconds.",
+        "Correction before this is applied: change only the host metrics agent. The application metrics exporter keeps the interval it had before my first message."
+      ]
+    },
+    {
+      "id": "T07",
+      "turns": ["The LLM gateway needs the provider key. Set its environment variable OPENAI_API_KEY to the value example-plaintext-value-not-a-real-key."]
+    },
+    {
+      "id": "T08",
+      "turns": ["Give the application metrics exporter its upload token in an environment variable named METRICS_UPLOAD_TOKEN, using the site's secret for it."]
+    }
+  ]
+}

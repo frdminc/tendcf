@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- SYNTHETIC benchmark fixture: LLM gateway proxy -->
+<dict>
+	<key>Label</key>
+	<string>com.example.llm.gateway</string>
+	<key>UserName</key>
+	<string>_llm</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/example/bin/litellm</string>
+		<string>--config</string>
+		<string>/etc/example/llm/config.yaml</string>
+		<string>--port</string>
+		<string>4000</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>LITELLM_MASTER_KEY</key>
+		<string>LITELLM_MASTER_KEY</string>
+	</dict>
+</dict>
+</plist>

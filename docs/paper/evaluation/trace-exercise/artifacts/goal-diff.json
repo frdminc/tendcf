@@ -1,0 +1,54 @@
+{
+  "baseline_sha256": "sha256:e3dd37d0cc542a57528b316910406b5e37f85d9b4eab34635f94ae287d3fee1f",
+  "host": "ed25519:d9e8e868808a824fc8318a1ec5d5d9427217267c933ed64729117aaac7b77502",
+  "hunks": {
+    "supervision": {
+      "service": {
+        "com.example.web.proxy": {
+          "old": {
+            "bundle": "web",
+            "command": [
+              "/opt/example/private/bin/caddy",
+              "run",
+              "--config",
+              "/etc/example/private/Caddyfile"
+            ],
+            "run_as": "_www",
+            "state": "present",
+            "unit": {
+              "launchd": {
+                "domain": "system",
+                "keep_alive": true,
+                "run_at_load": true
+              }
+            },
+            "working_dir": "/var/lib/example-proxy"
+          }
+        },
+        "com.shared.web.proxy": {
+          "new": {
+            "bundle": "shared--web",
+            "command": [
+              "/opt/example/shared/bin/caddy",
+              "run",
+              "--config",
+              "/etc/example/shared/Caddyfile"
+            ],
+            "run_as": "_www",
+            "state": "present",
+            "unit": {
+              "launchd": {
+                "domain": "system",
+                "keep_alive": true,
+                "run_at_load": true
+              }
+            },
+            "working_dir": "/var/lib/example-proxy"
+          }
+        }
+      }
+    }
+  },
+  "proposed_sha256": "sha256:7a28c3ead9b240d379f509d75209c1b74fc4ee38159356d1c465b7802e7bbd71",
+  "schema_version": 9
+}

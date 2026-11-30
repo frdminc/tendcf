@@ -1,0 +1,12 @@
+# SYNTHETIC benchmark fixture.
+contract_version: 2
+domain:
+  description: "The launchd label namespace on the example host"
+writers:
+  - prefix: com.example.*
+    writer: cfengine
+    repo: site-private
+    note: "This site's own daemons."
+  - prefix: com.apple.*
+    writer: apple
+    note: "Operating system vendor. Not ours."

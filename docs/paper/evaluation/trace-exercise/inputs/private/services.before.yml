@@ -1,0 +1,27 @@
+# SYNTHETIC. The site owner's own declarations.
+contract_version: 4
+domains:
+  supervision:
+    description: "Daemons on the example host"
+    comprehensive: true
+bundles:
+  web:
+    description: "Web edge"
+    domain: supervision
+services:
+  - name: web-proxy
+    description: "The site's own web proxy"
+    domain: supervision
+    bundle: web
+    platform: macos
+    hosts: [mac]
+    runs_as: _www
+    command: [/opt/example/private/bin/caddy, run, --config, /etc/example/private/Caddyfile]
+    working_dir: /var/lib/example-proxy
+    managed_by: cfengine
+    launchd:
+      label: com.example.web.proxy
+      domain: system
+      run_at_load: true
+      keep_alive: true
+    provides: ["port:443"]

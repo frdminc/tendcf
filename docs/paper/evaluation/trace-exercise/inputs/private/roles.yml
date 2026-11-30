@@ -1,0 +1,6 @@
+# SYNTHETIC.
+contract_version: 1
+roles:
+  edge:
+    description: "Edge host"
+    main: mac

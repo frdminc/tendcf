@@ -1,0 +1,7 @@
+# SYNTHETIC benchmark fixture.
+contract_version: 1
+roles:
+  edge:
+    description: "Edge host"
+    main: mac
+    trust_tier_required: managed

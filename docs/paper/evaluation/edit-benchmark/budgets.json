@@ -1,0 +1,9 @@
+{
+  "_note": "Frozen per-cell limits. A study may change them only in a new frozen revision.",
+  "max_repairs_per_turn": 2,
+  "max_input_tokens": 32000,
+  "max_output_tokens": 8000,
+  "max_seconds": 300,
+  "tools": "none",
+  "network": "none"
+}

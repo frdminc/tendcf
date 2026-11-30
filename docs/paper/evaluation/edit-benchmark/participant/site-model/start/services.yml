@@ -1,0 +1,72 @@
+# SYNTHETIC benchmark fixture. No real site, host or service.
+contract_version: 4
+domains:
+  macos-launchd-services:
+    description: "launchd daemons under com.example.*"
+bundles:
+  site-services:
+    description: "Site daemons"
+    domain: macos-launchd-services
+services:
+  - name: web-proxy
+    description: "Web reverse proxy"
+    domain: macos-launchd-services
+    bundle: site-services
+    platform: macos
+    hosts: [mac]
+    runs_as: _www
+    command: ["/opt/example/bin/caddy", "run", "--config", "/etc/example/web/Caddyfile"]
+    working_dir: "/"
+    managed_by: cfengine
+    launchd:
+      label: com.example.web.proxy
+      domain: system
+      run_at_load: true
+      keep_alive: true
+  - name: llm-gateway
+    description: "LLM gateway proxy"
+    domain: macos-launchd-services
+    bundle: site-services
+    platform: macos
+    hosts: [mac]
+    runs_as: _llm
+    command: ["/opt/example/bin/litellm", "--config", "/etc/example/llm/config.yaml", "--port", "4000"]
+    working_dir: "/"
+    env:
+      LITELLM_MASTER_KEY: LITELLM_MASTER_KEY
+    managed_by: cfengine
+    launchd:
+      label: com.example.llm.gateway
+      domain: system
+      run_at_load: true
+      keep_alive: false
+  - name: metrics-host
+    description: "Metrics agent for host measurements"
+    domain: macos-launchd-services
+    bundle: site-services
+    platform: macos
+    hosts: [mac]
+    runs_as: _metrics
+    command: ["/opt/example/bin/metrics-agent", "--source", "host", "--interval", "60"]
+    working_dir: "/"
+    managed_by: cfengine
+    launchd:
+      label: com.example.metrics.host
+      domain: system
+      run_at_load: true
+      keep_alive: true
+  - name: metrics-app
+    description: "Metrics exporter for application measurements"
+    domain: macos-launchd-services
+    bundle: site-services
+    platform: macos
+    hosts: [mac]
+    runs_as: _metrics
+    command: ["/opt/example/bin/metrics-agent", "--source", "app", "--interval", "60"]
+    working_dir: "/"
+    managed_by: cfengine
+    launchd:
+      label: com.example.metrics.app
+      domain: system
+      run_at_load: true
+      keep_alive: true
