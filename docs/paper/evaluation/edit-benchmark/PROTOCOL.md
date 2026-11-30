@@ -144,7 +144,9 @@ cover installed `plutil` or other packages beyond the operating system release.
 Every reply is listed in `cell.json` with its hash, then saved, then scored, and
 no reply file is overwritten. An interruption leaves the cell pinned to that
 reply; if its bytes had not been saved, recording it again completes that same
-entry under the same file name. Each listed submission has one `result`; a failure recorded with no reply
+entry under the same file name. Only one `record` call per cell runs at a time
+(an advisory `flock` on `record.lock`, so keep run directories on a local file
+system); an overlapping call is refused and records nothing. Each listed submission has one `result`; a failure recorded with no reply
 is counted under `no_reply_events`, not as a submission:
 
 | `result` | Meaning |

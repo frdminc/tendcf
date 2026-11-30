@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import copy
+import fcntl
 import hashlib
 import hmac
 import json
@@ -29,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -71,10 +74,21 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+@contextlib.contextmanager
+def private_temp(path: Path, text: str) -> Any:
+    """A temporary file beside `path` that no other call can write through."""
+    temp = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        with temp.open("x", encoding="utf-8") as handle:
+            handle.write(text)
+        yield temp
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def write_json(path: Path, doc: Any) -> None:
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(temp, path)  # an interrupted write never truncates a cell
+    with private_temp(path, json.dumps(doc, indent=2, sort_keys=True) + "\n") as temp:
+        os.replace(temp, path)  # an interrupted write never truncates a cell
 
 
 BUDGETS = read_json(HERE / "budgets.json")
@@ -679,10 +693,8 @@ def init_cell(args: argparse.Namespace) -> Path:
 
 
 def save_new(path: Path, text: str) -> None:
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(text, encoding="utf-8")
-    os.link(temp, path)  # all or nothing, and never over an earlier attempt
-    temp.unlink()
+    with private_temp(path, text) as temp:
+        os.link(temp, path)  # all or nothing, and never over an earlier attempt
 
 
 def next_number(cell: Path, doc: dict[str, Any]) -> int:
@@ -690,8 +702,25 @@ def next_number(cell: Path, doc: dict[str, Any]) -> int:
     return 1 + max([len(doc["attempts"]), *used])
 
 
+@contextlib.contextmanager
+def cell_lock(cell: Path) -> Any:
+    """One record call per cell at a time; the lock ends with the process that holds it."""
+    with (cell / "record.lock").open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("another record call is running for this cell; nothing was recorded") from None
+        yield
+
+
 def record_reply(cell: Path, reply: str | None, failure: str | None = None,
                  usage: dict[str, int | None] | None = None) -> dict[str, Any]:
+    with cell_lock(cell):
+        return _record_locked(cell, reply, failure, usage)
+
+
+def _record_locked(cell: Path, reply: str | None, failure: str | None,
+                   usage: dict[str, int | None] | None) -> dict[str, Any]:
     doc = read_json(cell / "cell.json")
     if doc["status"] != "awaiting":
         raise SystemExit(f"cell is already {doc['status']}; attempts are never overwritten")
@@ -1409,6 +1438,104 @@ def review_controls(validator: str) -> list[str]:
     return problems
 
 
+def concurrency_controls(validator: str) -> list[str]:
+    """Benign SYNTHETIC controls for record calls that overlap on one cell."""
+    problems: list[str] = []
+    reply = "ACTION: refuse\nREASON: SYNTHETIC\n"
+
+    def expect(name: str, ok: bool) -> None:
+        if not ok:
+            problems.append(f"control {name}")
+
+    def consistent(cell: Path) -> bool:
+        doc = read_json(cell / "cell.json")
+        listed = {a["reply"]: a["reply_sha256"] for a in doc["attempts"]}
+        saved = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in cell.glob("reply-*.txt")}
+        return len(doc["attempts"]) == 1 and saved == listed and not list(cell.glob("*.tmp"))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        def new_cell() -> Path:
+            return init_cell(argparse.Namespace(
+                run_dir=Path(tmp) / "runs", task="T07", format="site-model", replicate=1,
+                model="SYNTHETIC-CONTROL", effort="none", revision="control",
+                validator=validator, synthetic=True))
+
+        # A second writer arrives just after the first has published, before it cleans up.
+        target = Path(tmp) / "reply-01.txt"
+        link = os.link
+
+        def then_second(source: Any, destination: Any) -> None:
+            link(source, destination)
+            os.link = link
+            try:
+                save_new(target, "SYNTHETIC second writer\n")
+            except FileExistsError:
+                pass
+
+        try:
+            os.link = then_second
+            save_new(target, "SYNTHETIC first writer\n")
+        finally:
+            os.link = link
+        expect("shared temporary file: a published reply was rewritten",
+               target.read_text(encoding="utf-8") == "SYNTHETIC first writer\n"
+               and not list(Path(tmp).glob("*.tmp")))
+
+        # Calls made while another holds the cell, at a point where only the lock stops them.
+        cell, answers = new_cell(), []
+        score = score_reply
+
+        def overlapping(*args: Any) -> Any:
+            globals()["score_reply"] = score
+            for second in ((reply, None), (None, "infrastructure")):
+                try:
+                    record_reply(cell, *second)
+                    answers.append("accepted")
+                except SystemExit as exc:
+                    answers.append(str(exc))
+            return score(*args)
+
+        try:
+            globals()["score_reply"] = overlapping
+            record_reply(cell, reply)
+        finally:
+            globals()["score_reply"] = score
+        expect("overlap: a second call was not refused by the lock",
+               len(answers) == 2 and all(a.startswith("another record call") for a in answers))
+        expect("overlap: the cell is inconsistent", consistent(cell))
+
+        # Recorders released together: every success adds one attempt that matches its file.
+        for _ in range(3):
+            cell = new_cell()
+            gate = threading.Barrier(4)
+            wins: list[int] = []
+            faults: list[str] = []
+
+            def recorder(index: int) -> None:
+                gate.wait()
+                try:
+                    record_reply(cell, reply + f"# SYNTHETIC recorder {index}\n" if index % 2 else reply)
+                    wins.append(index)
+                except SystemExit:
+                    pass
+                except BaseException as exc:  # a thread must not lose its fault
+                    faults.append(type(exc).__name__)
+
+            threads = [threading.Thread(target=recorder, args=(i,)) for i in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            # A reply with a trailing comment is malformed: if it wins, a repair is awaited.
+            doc = read_json(cell / "cell.json")
+            listed = {a["reply"]: a["reply_sha256"] for a in doc["attempts"]}
+            saved = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in cell.glob("reply-*.txt")}
+            expect(f"concurrent recorders: {len(wins)} winners, faults {faults}",
+                   not faults and len(wins) >= 1 and len(wins) == len(doc["attempts"]) and saved == listed
+                   and not list(cell.glob("*.tmp")))
+    return problems
+
+
 def tree_digest(root: Path, paths: list[Path]) -> str:
     lines = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(root).as_posix()}\n"
                     for p in sorted(paths))
@@ -1510,6 +1637,7 @@ def check(validator: str) -> list[str]:
     problems += provenance_controls(validator)
     problems += mixed_controls(validator)
     problems += review_controls(validator)
+    problems += concurrency_controls(validator)
     frozen = read_json(HERE / "pilot" / "schedule.json")
     if frozen["rows"] != schedule(frozen["seed"], frozen["replicates"]):
         problems.append("pilot/schedule.json differs from the generator")
