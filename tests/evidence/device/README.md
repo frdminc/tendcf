@@ -102,7 +102,7 @@ Committed record sets:
 | --- | --- | --- | --- | --- |
 | `2026-11-30-macos-local` | same-machine fixture | `88bc2dd`, committed at `fb3d1f5` | 22, 70 | original, before the Astra R1 fixes; kept unchanged |
 | `2026-11-30-macos-local-after-r1` | same-machine fixture | `a4d3054` | 29, 74 | local fixture rerun after Astra R1 fixes |
-| `2026-11-30-macos-state1-vm` | disposable macOS 27.2 state-1 VM (`state1-golden` clone, pinned fork `b1d8b36522` from `macos-fork-build.yml` run `46329395667`) | `9910bb2` (`dirty_paths: []`) | 49 (0 failed), n/a | live disposable VM Observation 1 evidence (companion baseline: `state1_vm.py check --artifact-run 46329395667` passed 25/25 on `4e4543de`) |
+| `2026-11-30-macos-state1-vm` | disposable macOS 27.2 state-1 VM (`state1-golden` clone, pinned fork `b1d8b36522` from `macos-fork-build.yml` run `46329395667`) | `05e6887` (`dirty_paths: []`) | 54 (0 failed), n/a | live disposable VM Observation 1 evidence (companion baseline: `state1_vm.py check --artifact-run 46329395667` passed 25/25 on `4e4543de`) |
 
 ## Results and limits
 
@@ -130,7 +130,7 @@ Observation 1 (local fixture, `obs1_apply_drift.py`, with a `cf-agent` that is
 
 Observation 1 (disposable macOS 27.2 state-1 VM, `vm_obs1_apply_drift.py`,
 `records/2026-11-30-macos-state1-vm/obs1.json`, pinned fork build
-`CFEngine Core 3.30.0a.b1d8b3652`, 49/49 checks passed across 10 scenarios):
+`CFEngine Core 3.30.0a.b1d8b3652`, 54/54 checks passed across 10 scenarios):
 
 - **First apply and unchanged second apply:** rendered `/Library/LaunchDaemons/com.tendcf.canary.main.plist`
   (`root:wheel 0o644`, `plutil -lint` passed), bootstrapped `com.tendcf.canary.main`
@@ -141,10 +141,11 @@ Observation 1 (disposable macOS 27.2 state-1 VM, `vm_obs1_apply_drift.py`,
   PID, followed by a converged no-op run; `launchctl bootout` while keeping the
   plist bootstrapped the service again **without rewriting the plist** (same
   inode and mtime).
-- **Malformed inventory (`{bad`):** `cf-agent` emitted the `REFUSAL: CMDB data ... failed to parse`
-  line, exited `0`, and left both the drifted plist (same inode and mtime) and
-  the live `launchd` PID untouched; restoring valid `host_specific.json`
-  repaired and reloaded on the next apply.
+- **Malformed inventory (`{bad`):** `cf-agent` emitted
+  `CMDB cross-check failed: refusing to actuate anything`, exited `0`, and left
+  both the drifted plist (same inode and mtime) and the live `launchd` PID
+  untouched; restoring valid `host_specific.json` repaired and reloaded on the
+  next apply.
 - **Mode `000` inventory as `root` (real-device difference vs. local fixture):**
   unlike the unprivileged fixture where `chmod 000` triggered a refusal, real
   `root` `cf-agent` on macOS 27.2 bypasses POSIX `000` DAC bits, reads
@@ -160,19 +161,24 @@ Observation 1 (disposable macOS 27.2 state-1 VM, `vm_obs1_apply_drift.py`,
     recovers and reloads on the next apply.
 - **Scheduled `cf-execd --once` and `ifelapsed` (issue 127):**
   - First `cf-execd --once` (after `-K` `run-once`, which writes no locks)
-    repaired a drifted plist and reloaded `launchd`, writing CFEngine's promise
-    locks.
-  - Second `cf-execd --once` immediately after a fresh drift was **suppressed by
-    CFEngine's default 1-minute `ifelapsed` lock**: exit `0`, drifted plist
-    untouched, `launchd` PID unchanged (`reloaded: false`).
+    repaired a drifted plist and reloaded `launchd`.
+  - Second `cf-execd --once` ran 0.26 s after the first following a fresh drift
+    and exited `0` while leaving the drifted plist and `launchd` PID untouched
+    (`reloaded: false`). Because `cf-execd --once` itself emits no lock
+    diagnostic lines, this is recorded as **observed behavior consistent with
+    CFEngine's default 1-minute `ifelapsed` lock suppression**.
   - Third `cf-execd --once` after a 65-second wait repaired the drifted plist
     and reloaded `launchd`.
   - `tendcf-install.sh enable` booted `org.tendcf.execd` running as `root`
     (`/opt/tendcf/bin/cf-execd --no-fork`).
-- **Tombstone teardown and cleanup:** installing `host_specific-absent.json`
-  removed the plist and unloaded `com.tendcf.canary.main`; `tendcf-install.sh disable`
-  unloaded `org.tendcf.execd`; the disposable VM clone was stopped and deleted
-  (`cleanup: removed`).
+- **Disable, tombstone teardown, and verified VM cleanup:** `tendcf-install.sh disable`
+  first unloaded `org.tendcf.execd` so scheduled runs could not race teardown;
+  installing `host_specific-absent.json` and running `tendcf-install.sh run-once`
+  (exit `0`, zero service failures) removed the plist and unloaded
+  `com.tendcf.canary.main`. Before finalizing the JSON record, the runner
+  stopped and deleted the disposable Tart clone and verified it no longer
+  appeared in `tart list` (`vm_cleanup.removed: true`, separate from
+  `Recorder`'s host scratch directory `cleanup: "removed"`).
 - **Scope limit:** real-VM Observation 1 here covers macOS `launchd` only;
   Linux `systemd` still needs a root Linux VM run.
 
