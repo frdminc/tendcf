@@ -14,18 +14,23 @@ reload shim. It is not the Step 6f push-apply of PR 138 and not cf-agent.
     approval_actor.py --dir DIR reconcile --host KEY --applied true|false
 
 With --block-at, the process marks that it reached the named boundary and then
-sleeps until its parent kills it.
+waits for its parent to kill it. The parent holds the other end of the actor's
+stdin and never writes: if that pipe closes (the parent is gone) or
+--block-limit seconds pass, the actor exits at once, without unwinding.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import signal
+import os
+import select
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+sys.dont_write_bytecode = True  # keep run artifacts out of the source tree
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -43,11 +48,15 @@ BOUNDARIES = (
     "before-publish",  # actuator returned; baseline not yet published
     "after-return",  # call returned; the result never reaches the caller
 )
+BLOCK_LIMIT_SECONDS = 120.0  # backstop; the driver kills long before this
+EXIT_ORPHANED = 70
+EXIT_BLOCK_TIMEOUT = 71
 
 
 class Device:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, block_limit: float = BLOCK_LIMIT_SECONDS) -> None:
         self.root = root
+        self.block_limit = block_limit
         self.store_dir = root / "replay-store"
         self.anchor = root / "anchor" / "anchor.json"
         self.resource = root / "device" / "host_specific.json"
@@ -60,8 +69,10 @@ def block_if(device: Device, wanted: str | None, here: str) -> None:
     if wanted != here:
         return
     lib.atomic_write(device.marker, here.encode("ascii"))
-    while True:
-        signal.pause()
+    parent_gone, _, _ = select.select([sys.stdin], [], [], device.block_limit)
+    # Leave as a kill would: no cleanup code runs past the boundary, and the
+    # kernel drops the store lock.
+    os._exit(EXIT_ORPHANED if parent_gone else EXIT_BLOCK_TIMEOUT)
 
 
 def actuate(device: Device, goal: dict[str, Any], block_at: str | None) -> None:
@@ -71,7 +82,7 @@ def actuate(device: Device, goal: dict[str, Any], block_at: str | None) -> None:
     lib.atomic_write(device.resource, data)
     block_if(device, block_at, "between-write-and-reload")
     subprocess.run(
-        [sys.executable, "-I", str(device.shim), str(device.counter), str(device.resource)],
+        [sys.executable, "-I", "-B", str(device.shim), str(device.counter), str(device.resource)],
         check=True,
         timeout=30,
     )
@@ -82,7 +93,7 @@ def open_store(device: Device, host: str) -> Any:
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
-    device = Device(args.dir)
+    device = Device(args.dir, getattr(args, "block_limit", BLOCK_LIMIT_SECONDS))
     if args.command == "provision":
         goal = json.loads(args.goal.read_bytes())
         AE.ReplayStore.provision(
@@ -147,6 +158,7 @@ def main() -> int:
             cmd.add_argument("--record", required=True, type=Path)
             cmd.add_argument("--proposed", required=True, type=Path)
             cmd.add_argument("--block-at", choices=BOUNDARIES)
+            cmd.add_argument("--block-limit", type=float, default=BLOCK_LIMIT_SECONDS)
         else:
             cmd.add_argument("--applied", required=True, choices=("true", "false"))
     args = parser.parse_args()

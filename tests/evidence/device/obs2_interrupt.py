@@ -2,8 +2,8 @@
 """Observation 2: interrupt an owner acceptance or refusal, then recover.
 
 Each scenario gets a fresh device directory. The actor process is stopped with
-SIGKILL (its whole process group) at a named boundary; a separate observer
-process then reads the managed file, the reload counter and the replay store.
+SIGKILL (its whole process group) at a named boundary; if this driver dies
+first, the blocked actor exits by itself. A separate observer process then reads the managed file, the reload counter and the replay store.
 Recovery is a new actor process.
 
 Same-machine fixture: no VM, no root, no tendcf device path. See README.md for
@@ -23,6 +23,8 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+
+sys.dont_write_bytecode = True  # keep run artifacts out of the source tree
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -135,7 +137,7 @@ class Scenario:
 
     def argv(self, command: str, *extra: str) -> list[str]:
         return [
-            sys.executable, "-I", str(HERE / "approval_actor.py"),
+            sys.executable, "-I", "-B", str(HERE / "approval_actor.py"),
             "--dir", str(self.dir), command, "--host", KEY_HOST, *extra,
         ]  # fmt: skip
 
@@ -155,7 +157,7 @@ class Scenario:
     def observe(self, label: str) -> dict[str, Any]:
         done = subprocess.run(
             [
-                sys.executable, "-I", str(HERE / "observe.py"),
+                sys.executable, "-I", "-B", str(HERE / "observe.py"),
                 "--resource", str(self.dir / "device" / "host_specific.json"),
                 "--counter", str(self.dir / "counter" / "reload.log"),
                 "--store-dir", str(self.dir / "replay-store"),
@@ -238,24 +240,39 @@ class Scenario:
     def deliver(self, label: str, record: Path) -> dict[str, Any]:
         return self.agent(label, "deliver", *self.deliver_args(record))
 
-    def interrupt(self, record: Path, boundary: str) -> float:
-        """Deliver, wait for the boundary, SIGKILL; return the kill time."""
-        marker = self.dir / "boundary.reached"
-        proc = subprocess.Popen(
-            self.argv("deliver", *self.deliver_args(record), "--block-at", boundary),
+    def spawn_blocked(
+        self, record: Path, boundary: str, *extra: str
+    ) -> subprocess.Popen[str]:
+        """Start a delivery that stops at `boundary`.
+
+        The stdin pipe is never written to. Only this process holds its write
+        end, so the actor sees it close if this process dies in any way.
+        """
+        (self.dir / "boundary.reached").unlink(missing_ok=True)
+        return subprocess.Popen(
+            self.argv("deliver", *self.deliver_args(record), "--block-at", boundary, *extra),
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
         )
+
+    def wait_for_boundary(self, proc: subprocess.Popen[str]) -> bool:
+        marker = self.dir / "boundary.reached"
         deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and proc.poll() is None:
+            if marker.exists():
+                return True
+            time.sleep(0.01)
+        return marker.exists()
+
+    def interrupt(self, record: Path, boundary: str) -> float:
+        """Deliver, wait for the boundary, SIGKILL; return the kill time."""
+        proc = self.spawn_blocked(record, boundary)
         reached = False
         try:
-            while time.monotonic() < deadline and proc.poll() is None:
-                if marker.exists():
-                    reached = True
-                    break
-                time.sleep(0.01)
+            reached = self.wait_for_boundary(proc)
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -272,6 +289,17 @@ class Scenario:
         self.rec.check("actor died of SIGKILL", -signal.SIGKILL, proc.returncode)
         self.rec.check("no agent report was emitted", "", out)
         return killed_at
+
+    def unanchored(self, seen: dict[str, Any], boundary: str) -> None:
+        """Store generations on disk against the one the anchor still names."""
+        renamed = boundary == "before-anchor"
+        self.rec.check(
+            "store generations on disk and in the anchor",
+            {"files": [f"replay-store.v{n}.json" for n in ((1, 2) if renamed else (1,))],
+             "anchor": 1},
+            {"files": seen["store"].get("version_files"),
+             "anchor": seen["store"].get("anchor_generation")},
+        )  # fmt: skip
 
     def refused(self, label: str, report: dict[str, Any], code: str) -> None:
         got = (report.get("refused") or {}).get("code")
@@ -299,8 +327,10 @@ def accept_not_committed(boundary: str):
     def run(s: Scenario) -> None:
         record = s.record("accept", 1, "first")
         killed = s.interrupt(record, boundary)
-        s.expect(s.observe("after kill"), "nothing recorded or applied",
+        seen = s.observe("after kill")
+        s.expect(seen, "decision not in the anchored state, nothing applied",
                  resource="old", reloads=0, baseline="old", pending=False, seq=NO_SEQ)  # fmt: skip
+        s.unanchored(seen, boundary)
         report = s.deliver("redeliver the same record", record)
         s.decision("redelivery", report, "applied")
         s.expect(s.observe("after redelivery"), "applied exactly once",
@@ -350,7 +380,7 @@ def mid_actuation_repair(s: Scenario) -> None:
     s.expect(s.observe("after kill"), "partial: file written, not reloaded",
              resource="new", reloads=0, baseline="old", pending=True, seq=1)  # fmt: skip
     subprocess.run(
-        [sys.executable, "-I", str(s.dir / "counter" / "reload_shim.py"),
+        [sys.executable, "-I", "-B", str(s.dir / "counter" / "reload_shim.py"),
          str(s.dir / "counter" / "reload.log"), str(s.dir / "device" / "host_specific.json")],
         check=True, timeout=30,
     )  # fmt: skip
@@ -400,8 +430,10 @@ def refuse_not_committed(boundary: str):
     def run(s: Scenario) -> None:
         record = s.record("reject", 1, "first")
         killed = s.interrupt(record, boundary)
-        s.expect(s.observe("after kill"), "refusal not recorded",
+        seen = s.observe("after kill")
+        s.expect(seen, "refusal not in the anchored state",
                  resource="old", reloads=0, baseline="old", pending=False, seq=NO_SEQ)  # fmt: skip
+        s.unanchored(seen, boundary)
         s.decision("redelivery", s.deliver("redeliver the refusal", record), "rejected")
         s.expect(s.observe("after redelivery"), "refusal recorded, no side effect",
                  resource="old", reloads=0, baseline="old", pending=False, seq=1,

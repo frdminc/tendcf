@@ -30,6 +30,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.dont_write_bytecode = True  # keep run artifacts out of the source tree
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import lib  # noqa: E402
@@ -73,6 +75,24 @@ if verb == "bootout" and len(argv) == 2 and argv[1].startswith("system/"):
     sys.exit(0)
 sys.exit(64)
 """
+
+
+def declared_plist(service: dict[str, Any]) -> dict[str, Any]:
+    """What a system-domain launchd unit for the declared service must contain."""
+    unit = service["unit"]["launchd"]
+    return {
+        "Label": LABEL,
+        "ProgramArguments": service["command"],
+        "UserName": service["run_as"],
+        "WorkingDirectory": service["working_dir"],
+        "RunAtLoad": unit["run_at_load"],
+        "KeepAlive": unit["keep_alive"],
+    }
+
+
+def identity(resource: dict[str, Any]) -> list[Any]:
+    """Which file this is and when it was last written, as the observer saw it."""
+    return [resource.get("inode"), resource.get("mtime_ns")]
 
 
 def goal() -> dict[str, Any]:
@@ -163,7 +183,7 @@ bundle agent tendcf_evidence_harness
     def observe(self, label: str) -> dict[str, Any]:
         done = subprocess.run(
             [
-                sys.executable, "-I", str(HERE / "observe.py"),
+                sys.executable, "-I", "-B", str(HERE / "observe.py"),
                 "--resource", str(self.plist),
                 "--resource", str(self.inventory),
                 "--counter", str(self.stubdir / "reload.log"),
@@ -225,7 +245,12 @@ def scenarios(rec: lib.Recorder, host: Host) -> None:
     rec.check("starts absent", False, start["resources"][host.plist.name]["exists"])
     first = host.apply("first apply")
     good = first["plist"].get("sha256")
-    rec.check("a plist was rendered", True, good is not None)
+    service = goal()["domains"]["supervision"]["entries"]["service"][LABEL]
+    rec.check(
+        "rendered plist matches the declared service",
+        declared_plist(service),
+        first["plist"].get("plist"),
+    )
     host.check_run(first, "first apply loads once", sha=good, reloads=["bootstrap"])
     rec.check("stub reports it loaded", [LABEL], first["seen"]["loaded_markers"])
 
@@ -233,24 +258,25 @@ def scenarios(rec: lib.Recorder, host: Host) -> None:
     second = host.apply("second apply, nothing changed")
     host.check_run(second, "no rewrite and no reload", sha=good, reloads=[])
     rec.check(
-        "file not rewritten (inode, mtime)",
-        [first["plist"].get("inode"), first["plist"].get("mtime_ns")],
-        [second["plist"].get("inode"), second["plist"].get("mtime_ns")],
+        "file not rewritten (inode, mtime)", identity(first["plist"]), identity(second["plist"])
     )
     rec.check("exactly one state probe", ["print"], second["calls"])
 
-    def corrupt() -> str:
+    def corrupt() -> None:
         text = host.plist.read_bytes()
         changed = text.replace(b"86400", b"11111")
         if changed == text:
             raise RuntimeError("drift marker not found in the rendered plist")
         host.plist.write_bytes(changed)
-        return lib.sha256_file(host.plist) or ""
 
     rec.scenario("content-drift", "none")
-    drifted = corrupt()
-    host.observe("HARNESS ACTION: edit the managed file")
-    rec.check("drift is visible to the observer", True, drifted != good)
+    corrupt()
+    drifted = host.observe("HARNESS ACTION: edit the managed file")["resources"][host.plist.name]
+    rec.check(
+        "drift is visible to the observer",
+        True,
+        drifted.get("sha256") not in (None, good),
+    )
     repair = host.apply("apply after content drift")
     host.check_run(repair, "restored and reloaded once", sha=good, reloads=["bootout", "bootstrap"])
     again = host.apply("apply once more")
@@ -264,18 +290,27 @@ def scenarios(rec: lib.Recorder, host: Host) -> None:
 
     rec.scenario("service-state-drift", "none")
     (host.stubdir / "loaded" / LABEL).unlink()
-    host.observe("HARNESS ACTION: mark the service unloaded")
+    unloaded = host.observe("HARNESS ACTION: mark the service unloaded")
     reload = host.apply("apply after unload")
-    host.check_run(reload, "loaded again without rewrite", sha=good, reloads=["bootstrap"])
+    host.check_run(reload, "loaded again with the same content", sha=good, reloads=["bootstrap"])
+    rec.check(
+        "file not rewritten (inode, mtime)",
+        identity(unloaded["resources"][host.plist.name]),
+        identity(reload["plist"]),
+    )
 
     def blind(name: str, break_it, restore, *, refusal: bool, silent: bool = False) -> None:
         rec.scenario(name, "none")
-        bad = corrupt()
+        corrupt()
         break_it()
         seen = host.observe("HARNESS ACTION: drift the file and break the inventory")
         rec.step("inventory state", observer=seen["resources"]["host_specific.json"])
+        bad = seen["resources"][host.plist.name]
+        rec.check("drift is visible to the observer", True, bad.get("sha256") not in (None, good))
         run = host.apply("apply while blind")
-        host.check_run(run, "drift left in place, nothing reloaded", sha=bad, reloads=[], refusal=refusal)
+        host.check_run(run, "drift left in place, nothing reloaded", sha=bad.get("sha256"),
+                       reloads=[], refusal=refusal)
+        rec.check("drifted file not rewritten (inode, mtime)", identity(bad), identity(run["plist"]))
         rec.check("no supervisor call at all", [], run["calls"])
         if silent:
             rec.check("agent output equals the converged second run", second["output"], run["output"])

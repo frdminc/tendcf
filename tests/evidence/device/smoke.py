@@ -9,14 +9,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import plistlib
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
+sys.dont_write_bytecode = True  # keep run artifacts out of the source tree
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import lib  # noqa: E402
+import observe  # noqa: E402
 
 
 def main() -> int:
@@ -38,7 +42,7 @@ def main() -> int:
 
         def look() -> dict[str, Any]:
             done = subprocess.run(
-                [sys.executable, "-I", str(HERE / "observe.py"), "--resource", str(resource),
+                [sys.executable, "-I", "-B", str(HERE / "observe.py"), "--resource", str(resource),
                  "--counter", str(counter), "--store-dir", str(store), "--anchor", str(anchor)],
                 capture_output=True, text=True, timeout=60, check=True,
             )  # fmt: skip
@@ -46,6 +50,12 @@ def main() -> int:
 
         rec.scenario("observer", "none")
         rec.check("absent file", False, look()["resources"]["resource"]["exists"])
+        unit = root / "unit.plist"
+        unit.write_bytes(plistlib.dumps({"Label": "x"}))
+        parsed = observe.observe_file(unit)
+        rec.check("plist parsed", {"Label": "x"}, parsed.get("plist"))
+        unit.write_bytes(b"not a plist")
+        rec.check("bad plist reported", True, "plist_error" in observe.observe_file(unit))
         lib.atomic_write(resource, b"one")
         first = look()["resources"]["resource"]
         rec.check("content hash", hashlib.sha256(b"one").hexdigest(), first["sha256"])

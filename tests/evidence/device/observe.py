@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import plistlib
 import stat
 import sys
 from pathlib import Path
@@ -38,10 +39,17 @@ def observe_file(path: Path) -> dict[str, Any]:
     }
     if stat.S_ISREG(info.st_mode):
         try:
-            result["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            data = path.read_bytes()
         except PermissionError:
             result["sha256"] = None
             result["unreadable"] = True
+            return result
+        result["sha256"] = hashlib.sha256(data).hexdigest()
+        if path.suffix == ".plist":
+            try:
+                result["plist"] = plistlib.loads(data)
+            except Exception as exc:  # whatever the parser raises, report it
+                result["plist_error"] = type(exc).__name__
     return result
 
 

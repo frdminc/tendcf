@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -67,6 +67,52 @@ def atomic_write(path: Path, data: bytes, mode: int = 0o600) -> None:
 
 def utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# A host path or account name ends here, not in the middle of a longer name.
+NAME_END = r"(?![\w-]|\.\w)"
+ACCOUNT_WORD = re.compile(r"\b(?:owner|group|user)s?\b", re.IGNORECASE)
+
+
+def host_identity() -> tuple[str, str]:
+    return getpass.getuser(), grp.getgrgid(os.getgid()).gr_name
+
+
+def redact(value: Any, paths: list[tuple[str, str]], accounts: list[tuple[str, str]]) -> Any:
+    """Return a copy with host paths and account names replaced in string values.
+
+    Keys, numbers and booleans are never touched. An account name is replaced
+    only where the text marks it as one (a directory under /Users or /home, or
+    a quoted word on a line about owners, groups or users), so a login such as
+    "old" or "true" cannot rewrite the evidence itself.
+    """
+    if isinstance(value, dict):
+        return {key: redact(item, paths, accounts) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact(item, paths, accounts) for item in value]
+    if not isinstance(value, str):
+        return value
+    for path, label in paths:
+        value = re.sub(re.escape(path) + NAME_END, lambda _: label, value)
+    for name, label in accounts:
+        for home_root in ("/Users/", "/home/"):
+            value = re.sub(
+                re.escape(home_root + name) + NAME_END, lambda _: home_root + label, value
+            )
+        value = "\n".join(
+            line.replace(f"'{name}'", f"'{label}'") if ACCOUNT_WORD.search(line) else line
+            for line in value.split("\n")
+        )
+    return value
+
+
+def strings_in(value: Any) -> Iterator[str]:
+    """Every string value (not key) inside a JSON-like document."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from strings_in(item)
 
 
 class Workspace:
@@ -169,22 +215,23 @@ class Recorder:
             "failed": len(failed),
         }
         self.doc["cleanup"] = workspace.cleanup()
-        text = json.dumps(self.doc, indent=2, ensure_ascii=False) + "\n"
-        # Records are published: replace host-specific paths with placeholders.
-        for needle, label in (
-            (str(workspace.root), "$WS"),
-            (str(REPO), "$REPO"),
-            (str(Path.home()), "$HOME"),
-        ):
-            text = text.replace(needle, label)
-        for name, label in (
-            (getpass.getuser(), "$USER"),
-            (grp.getgrgid(os.getgid()).gr_name, "$GROUP"),
-        ):
-            text = re.sub(rf"\b{re.escape(name)}\b", lambda _: label, text)
+        # Records are published: replace host-specific values with placeholders,
+        # before serialising so that JSON syntax and types cannot be altered.
+        user, group = host_identity()
+        paths = [(str(workspace.root), "$WS"), (str(REPO), "$REPO")]
+        if len(Path.home().parts) > 1:  # a home of "/" would match every path
+            paths.append((str(Path.home()), "$HOME"))
+        published = redact(self.doc, paths, [(user, "$USER"), (group, "$GROUP")])
         if out is not None:
             out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(text, encoding="utf-8")
+            out.write_text(
+                json.dumps(published, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            named = re.compile(rf"(?<![\w$])(?:{re.escape(user)}|{re.escape(group)})(?!\w)")
+            left = sum(1 for text in strings_in(published) if named.search(text))
+            if left:
+                print(f"note: {left} record strings contain the account or group name "
+                      "as a word; read them before publishing")  # fmt: skip
         for case in self.doc["scenarios"]:
             bad = [c for c in case["checks"] if not c["ok"]]
             print(f"{'FAIL' if bad else 'ok  '} {case['name']} ({len(case['checks'])} checks)")

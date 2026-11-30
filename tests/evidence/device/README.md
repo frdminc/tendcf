@@ -12,9 +12,10 @@ Android device or human reader took part. Neither queue box is complete.
 From the repository root, as an unprivileged user (stdlib only):
 
 ```sh
-python3 -I tests/evidence/device/smoke.py          # measuring tools only
-python3 -I tests/evidence/device/obs1_apply_drift.py --bindir ~/opt/cfengine-dev/bin --out OUT1.json
-python3 -I tests/evidence/device/obs2_interrupt.py  --out OUT2.json
+python3 -I -B tests/evidence/device/smoke.py       # measuring tools only
+python3 -I -B tests/evidence/device/selftest.py    # harness safety: driver death, redaction
+python3 -I -B tests/evidence/device/obs1_apply_drift.py --bindir ~/opt/cfengine-dev/bin --out OUT1.json
+python3 -I -B tests/evidence/device/obs2_interrupt.py --out OUT2.json
 ```
 
 On the project Mac, put `~/ops/site-private/bin/bgrun` in front of each.
@@ -23,7 +24,13 @@ Exit 3 (observation 1): skipped, because there is no macOS or no `cf-agent`.
 `--keep` leaves the scratch directory; otherwise each run removes the one it
 made, and only if that directory carries its sentinel. A run killed from
 outside leaves a `tendcf-evidence-*` directory under `$TMPDIR`; remove it by
-hand.
+hand. Run artifacts stay in scratch (and the `--out` file): `-B` and the
+scripts themselves turn off Python's bytecode cache.
+
+A blocked actor does not outlive its driver. The driver holds the only write end
+of the actor's stdin and never writes; when that pipe closes, however the driver
+died, the actor exits at once and the kernel drops the store lock. Independently
+it exits after `--block-limit` seconds (default 120).
 
 ## What is real
 
@@ -54,12 +61,23 @@ durability across a crash. Recovery intervals are driver timing only.
 hashes, platform, each step and each check (and, for observation 1, the
 `cf-agent` version).
 
+Records are meant for publication. Before a record is written, the scratch,
+repository and home paths in its string values become `$WS`, `$REPO` and
+`$HOME`, and the account and group name are replaced where the text marks them
+as such (a directory under `/Users` or `/home`, a quoted word on a line about
+owners, groups or users). Keys, numbers, booleans and other words are left
+alone. This is not a guarantee: a name in any other form stays, the run prints
+a note when it finds one as a word, and a record should be read before it is
+published.
+
 ## Results and limits
 
 Observation 1, with a `cf-agent` that is **not** the pinned fork build:
 
+- The first plist, parsed by the observer, matched the declared service.
 - A second apply changed nothing (same inode and mtime, one `print` probe).
-- Content drift, deletion and an unloaded service were repaired.
+- Content drift, deletion and an unloaded service were repaired; reloading the
+  unloaded service did not rewrite the file (same inode and mtime).
 - With the inventory unreadable (mode 000) or unparseable, the policy reported a
   refusal, made no supervisor call and left the drifted file. `cf-agent` still
   exited 0. For mode 000 `readjson` says `No such file or directory`.
@@ -77,8 +95,11 @@ Observation 1, with a `cf-agent` that is **not** the pinned fork build:
 
 Observation 2:
 
-- Killed before the anchor advanced: nothing is recorded; the same record works
-  when delivered again.
+- Killed before the anchor advanced: the decision was never committed to the
+  anchored state, and the same record works when delivered again. This is not
+  "nothing on disk": killed after the new store generation was renamed into
+  place, `replay-store.v2.json` stays beside `v1` while the anchor still names
+  `v1`.
 - Killed after the decision committed: `pending_actuation` blocks that record
   until someone reconciles. After "not applied", the nonce stays consumed, so
   the accepted change needs a new owner record.
@@ -101,15 +122,20 @@ Observation 2:
 
 ## Not covered: the device path
 
-On this revision nothing connects release verification, owner consent and
+On this branch's base nothing connects release verification, owner consent and
 `cf-agent` on a device.
 
-1. [PR 138](https://github.com/frdminc/tendcf/pull/138) (draft) adds
-   `tools/tendcf_validate.py` (release verification, generation activation, the
-   `run` wrapper). Its description names a push-only consent gate.
-2. Consent integration must then call `approval_enforce.py` between
-   verification and activation, define who answers `applied_on_device` from
-   observed state (including a partial state), and handle a killed `apply`.
+1. [PR 138](https://github.com/frdminc/tendcf/pull/138), merged as
+   [5d1bb27](https://github.com/frdminc/tendcf/commit/5d1bb27) after this
+   branch's base, adds `tools/tendcf_validate.py` (release verification,
+   generation activation, push-apply and the `run` wrapper). Its push path
+   refuses a goal with consent tier `consented` or `local_yes_required: true`
+   (code `consent_required`), pending Step 9 local approval, and it does not
+   use `approval_enforce.py`. Read at that commit, not run here.
+2. Observation 2's goal files use exactly that tier, so the device accept and
+   refuse run waits for Step 9. That integration must call `approval_enforce.py`
+   between verification and activation, define who answers `applied_on_device`
+   from observed state (including a partial state), and handle a killed `apply`.
 3. Then rerun observation 2 with the stand-in replaced by that path, on a
    reserved disposable VM, with a reboot or power-off as the interruption, and
    `observe.py` run from the host over SSH where possible.
