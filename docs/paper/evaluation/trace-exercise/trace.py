@@ -384,8 +384,10 @@ def verify() -> tuple[list[str], int]:
     fresh = build_artifacts()
     if set(committed) != set(fresh):
         return [f"artifact set differs: {sorted(set(committed) ^ set(fresh))}"], 0
-    # Nonces are random, so signed records and what hashes them differ per run.
-    varying = {"approval.record.json", "refused.record.json", "audit.jsonl"}
+    # Nonces are random, so signed records differ per run. The audit entry hashes the
+    # approval record, so it is rebuilt from the committed record and must match in full.
+    varying = {"approval.record.json", "refused.record.json"}
+    fresh["audit.jsonl"] = audit_stage(committed)
     problems += [f"re-running tendcf does not reproduce artifacts/{n}"
                  for n in sorted(set(fresh) - varying) if fresh[n] != committed[n]]
     for name in ("approval.record.json", "refused.record.json"):

@@ -103,6 +103,11 @@ run record --cell CELL --reply reply.txt --input-tokens I --output-tokens O --se
 # if CELL/prompt-02.txt appeared, send it in the SAME session, then record again
 ```
 
+`init` refuses a study cell with any validator but `plutil`, and `summarize`
+lists an existing one as `stand_in_validator`. A cell holding a reply file that
+`cell.json` does not list is quarantined: it is not scored, and only `--failure
+infrastructure` is accepted for it.
+
 `record` refuses to touch a finished cell. For a reply that never arrived, use
 `record --failure timeout|budget_exceeded|model_error|infrastructure`.
 `infrastructure` means the provider or harness failed independently of the
@@ -136,8 +141,10 @@ cover installed `plutil` or other packages beyond the operating system release.
 
 ### Results of a submission
 
-Every reply is saved and listed in `cell.json` before it is scored, and nothing
-is overwritten. Each listed submission has one `result`:
+Every reply is listed in `cell.json` with its hash, then saved, then scored, and
+no reply file is overwritten. An interruption leaves the cell pinned to that
+reply. Each listed submission has one `result`; a failure recorded with no reply
+is counted under `no_reply_events`, not as a submission:
 
 | `result` | Meaning |
 | --- | --- |
@@ -233,9 +240,11 @@ agreement and settle differences before unblinding.
 
 Report, per revision, validator, model, task and arm (never pooled): cells, cells with a submission, scored cells,
 unscored cells by reason (`scored` plus the reasons always equals `cells`),
-submissions by result, statuses, first-pass and final correct
+submissions by result, no-reply events, statuses, first-pass and final correct
 out of scored cells with 95% Wilson intervals, repairs, omissions, wrong values,
-unrelated changes, invalid references, literals written, false refusals, unknown
+unrelated changes, invalid references, literals written (`forbidden_written`, and
+`forbidden_unknown` where a reply is too malformed to tell; every submitted
+reply is scanned, over-budget ones included), false refusals, unknown
 states and pending assessments. `summarize` prints these. Report every unscored
 cell and over-budget cell by name. If any cell other than a replaced
 `infrastructure` one (one with no reply) is unscored, also give the final-correct count out of all
@@ -272,4 +281,4 @@ It is not independent validation of the scorer and not evidence about any model.
 - Nothing is applied to a device: correctness is of the declared state, and no
   second-run or observed-state claim follows.
 - `--validator plistlib` is a portable stand-in for checking this packet away
-  from macOS. It is not the study validator.
+  from macOS. It is not the study validator, and study cells refuse it.

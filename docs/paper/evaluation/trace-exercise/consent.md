@@ -9,9 +9,13 @@ Read this to the reader, or let them read it, before showing the packet.
   what you found missing, and how familiar you already are with tendcf and
   configuration management. No name, email, recording or screen capture goes in
   the record; you get a code.
-- **Where it goes.** The record is kept privately by the facilitator. Anonymous
-  answers or short quotes are published only if you say yes below, and you
-  should know that in a small project people may guess who you are.
+- **Where it goes.** The record is kept privately by the facilitator. There are
+  two separate permissions below, and saying no to either is fine. "Anonymous
+  answers" means your answers reworded, with their scores, times, how sure you
+  were and what you found missing. "Short quotes" means brief passages in your
+  own words. Whatever you answer, the number of sessions (completed, stopped,
+  withdrawn or not publishable) may be reported. In a small project people may
+  guess who you are.
 - **Your choice.** Taking part is voluntary and unpaid. You may skip a question,
   stop at any time or withdraw your record afterwards, without giving a reason,
   until it has been published. After publication we can remove it from later

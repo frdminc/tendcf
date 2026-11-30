@@ -87,11 +87,28 @@ repository. Record the packet commit.
 
 Score after the session with `facilitator/answer-key.md`, from the written
 answers. Where possible a second person scores independently; report both and
-how disagreements were settled. Report every question's answer, score, time,
-confidence and missing information, including stopped and timed-out sessions.
-Report confident wrong answers on questions 4, 5 and 7 prominently: they are
-mistakes about authority and state. Do not report a single total as a usability
-score. Withdrawn records are deleted and only counted.
+how disagreements were settled. Score and keep every record privately,
+including stopped and timed-out sessions. Do not report a single total as a
+usability score. Withdrawn records are deleted and only counted.
+
+## Publication
+
+Each permission in `consent.md` is separate, defaults to no, and applies to
+completed, stopped and timed-out sessions alike.
+
+| Reader said yes to | May be published for that reader |
+| --- | --- |
+| anonymous answers | per question: answer, score, time, confidence and missing information, without verbatim text |
+| short quotes | short verbatim excerpts of what they wrote or said |
+| neither | nothing but their place in the session counts |
+
+Verbatim text, including a verbatim answer, needs the quote permission. Without
+it, paraphrase an answer. Quote permission alone does not release scores or
+times. Report how many sessions took place, completed, stopped or were
+withdrawn, and how many records each permission excludes, so that a reader of
+the report can see what is missing. Among publishable answers, report confident
+wrong answers on questions 4, 5 and 7 prominently: they are mistakes about
+authority and state.
 
 ## Limitations
 
