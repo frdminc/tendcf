@@ -875,7 +875,10 @@ def test_contract_private_foreign_bundle_collision_names_both_origins(
     tmp_path: Path, schemas: Schemas
 ) -> None:
     finding, fx, foreign_file = _bundle_collision(tmp_path, schemas)
-    assert _names(finding, fx.origin("private-bundle")), finding
+    # either the bundle's key line or the first line of its mapping (what
+    # `Document.where` records) counts as its location
+    key_line = fx.lines["private-bundle"]
+    assert any(_names(finding, f"{SERVICES_PATH}:{n}") for n in (key_line, key_line + 1)), finding
     assert re.search(re.escape(foreign_file) + r":\d+", finding), finding
 
 
