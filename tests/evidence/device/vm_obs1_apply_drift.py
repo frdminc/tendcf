@@ -53,6 +53,7 @@ REFUSAL = "CMDB cross-check failed: refusing to actuate anything"
 SERVICE_PROBLEM = re.compile(
     r"tendcf: service .*(failed|refused|skipped|deferred)|service actuation refused"
 )
+OBS1_CLONE_PREFIX = f"{drv.CHECK_PREFIX}obs1-"
 
 # Pure-stdlib read-only guest observer streamed via stdin over pinned SSH.
 # Imports nothing from tendcf and mutates nothing on the guest.
@@ -78,7 +79,8 @@ def obs_file(p):
     }
     if stat.S_ISREG(st.st_mode):
         try:
-            data = open(p, "rb").read()
+            with open(p, "rb") as fh:
+                data = fh.read()
         except PermissionError:
             out["sha256"] = None
             out["unreadable"] = True
@@ -107,7 +109,13 @@ def obs_launchd(lbl):
         "arguments": [],
     }
     if r.returncode != 0:
-        return info
+        combined = (r.stderr or "") + "\n" + (r.stdout or "")
+        if r.returncode == 113 or "Could not find service" in combined:
+            return info
+        sys.stderr.write(
+            f"unexpected launchctl print system/{lbl} failure (rc={r.returncode}): {combined.strip()[:240]}\n"
+        )
+        sys.exit(2)
     in_args = False
     args = []
     for raw in r.stdout.splitlines():
@@ -287,10 +295,17 @@ class VmHost:
         timeout: int = 180,
     ) -> dict[str, Any]:
         before_ld = self.last_launchd
+        started_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        t0 = time.monotonic()
         r = drv.rssh(self.ctx, self.t, argv, timeout=timeout)
+        elapsed_s = round(time.monotonic() - t0, 3)
+        finished_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         output = (r.stdout + r.stderr).splitlines()
         report = {
             "command": argv,
+            "started_utc": started_utc,
+            "finished_utc": finished_utc,
+            "elapsed_s": elapsed_s,
             "exit_status": r.rc,
             "output": output[:80],
             "output_lines": len(output),
@@ -324,6 +339,7 @@ class VmHost:
             "failures_reported": any(SERVICE_PROBLEM.search(line) for line in output),
             "output": output,
             "rc": r.rc,
+            "finished_mono": time.monotonic(),
         }
 
     def apply(self, label: str, *, wait_running_s: float = 5.0) -> dict[str, Any]:
@@ -609,6 +625,11 @@ def scenarios(rec: lib.Recorder, host: VmHost) -> None:
         refusal=False,
         expected_rc=0,
     )
+    rec.check(
+        "direct cf-agent emits zero output lines when inventory missing",
+        0,
+        len(miss_direct["output"]),
+    )
     rec.check("drifted plist untouched after direct cf-agent (inode, mtime)", identity(miss_bad_plist), identity(miss_direct["plist"]))
     rec.check("launchd pid untouched after direct cf-agent", miss_obs["launchd"].get("pid"), miss_direct["launchd"].get("pid"))
 
@@ -617,11 +638,16 @@ def scenarios(rec: lib.Recorder, host: VmHost) -> None:
     miss_rec = host.apply("apply after restoring missing inventory")
     host.check_run(miss_rec, "recovers and reloads after inventory restored", sha=good, reloaded=True)
 
-    # 9. Real scheduled cf-execd --once (no -K) across ifelapsed lock window + org.tendcf.execd enable
+    # 9. Real scheduled cf-execd --once (no -K) across ifelapsed lock window + org.tendcf.execd enable/disable
     rec.scenario("scheduled-cf-execd-once-and-ifelapsed", "real-macos-vm-cf-execd")
     host.drift_plist()
     ex1_drift = host.observe("HARNESS ACTION: drift plist before first cf-execd --once")
     host.last_launchd = ex1_drift["launchd"]
+    rec.check(
+        "drift visible before first cf-execd --once",
+        True,
+        ex1_drift["resources"][host.plist_name].get("sha256") not in (None, good),
+    )
     ex1 = host.execd_once("first cf-execd --once (establishes promise locks)", wait_running_s=5.0)
     host.check_run(ex1, "first cf-execd --once repairs drift and reloads in launchd", sha=good, reloaded=True)
 
@@ -630,31 +656,48 @@ def scenarios(rec: lib.Recorder, host: VmHost) -> None:
     ex2_drift = host.observe("HARNESS ACTION: drift plist immediately after first cf-execd --once (inside ifelapsed)")
     host.last_launchd = ex2_drift["launchd"]
     ex2_bad_sha = ex2_drift["resources"][host.plist_name].get("sha256")
+    rec.check("drift visible before second cf-execd --once", True, ex2_bad_sha not in (None, good))
+    gap_before_ex2 = round(time.monotonic() - ex1["finished_mono"], 3)
     ex2_imm = host.execd_once("second cf-execd --once immediately (inside ifelapsed)", wait_running_s=2.0)
     rec.check("second cf-execd --once exits 0", 0, ex2_imm["rc"])
     if ex2_imm["plist"].get("sha256") == good:
-        rec.step("ifelapsed observation", note="second immediate cf-execd --once repaired without lock suppression")
-        rec.check("second cf-execd --once repaired drift", good, ex2_imm["plist"].get("sha256"))
+        rec.step(
+            "ifelapsed observation",
+            seconds_since_first_execd=gap_before_ex2,
+            note="second immediate cf-execd --once repaired without observable lock suppression",
+        )
+        host.check_run(ex2_imm, "second cf-execd --once repaired drift and reloaded", sha=good, reloaded=True)
     else:
-        rec.step("ifelapsed observation", note="second immediate cf-execd --once suppressed by CFEngine ifelapsed lock")
-        rec.check("second cf-execd --once skipped inside ifelapsed window", ex2_bad_sha, ex2_imm["plist"].get("sha256"))
-        rec.check("no reload while suppressed by ifelapsed", False, ex2_imm["reloaded"])
+        rec.step(
+            "ifelapsed observation",
+            seconds_since_first_execd=gap_before_ex2,
+            note=(
+                "observed behavior consistent with CFEngine 1-minute ifelapsed lock suppression "
+                "(cf-execd --once emitted no lock diagnostic line; waited past 1m to confirm subsequent repair)"
+            ),
+        )
+        rec.check("second cf-execd --once left drifted plist untouched inside ifelapsed window", ex2_bad_sha, ex2_imm["plist"].get("sha256"))
+        rec.check("no reload while second cf-execd --once skipped repair", False, ex2_imm["reloaded"])
         if host.ifelapsed_wait_s > 0:
             time.sleep(host.ifelapsed_wait_s)
         ex3_after = host.execd_once(
             f"third cf-execd --once after {host.ifelapsed_wait_s:.0f}s wait", wait_running_s=5.0
         )
-        host.check_run(ex3_after, "cf-execd --once repairs drift once ifelapsed expires", sha=good, reloaded=True)
+        host.check_run(ex3_after, "third cf-execd --once repairs drift and reloads after wait", sha=good, reloaded=True)
 
-    # Enable org.tendcf.execd LaunchDaemon and verify root ownership + running state.
+    # Enable org.tendcf.execd LaunchDaemon and verify root ownership + running state, then disable it
+    # before tombstone teardown so scheduled runs cannot race the explicit tombstone apply.
     en = drv.rssh(host.ctx, host.t, ["sudo", "-n", host.installer, "enable"], timeout=120)
     rec.step("tendcf-install.sh enable", agent_report={"exit_status": en.rc, "output": (en.stdout + en.stderr).splitlines()[:40]})
     ok_ex, ev_ex = drv.check_execd_running(host.ctx, host.t)
     rec.check("org.tendcf.execd enabled and running as root", [0, True], [en.rc, ok_ex])
     rec.step("org.tendcf.execd verification", detail=ev_ex)
 
-    # 10. Tombstone teardown and execd disable before clone deletion
+    # 10. Disable scheduled daemon, then tombstone teardown via explicit run-once
     rec.scenario("tombstone-teardown-and-disable", "real-macos-vm-launchd")
+    dis = drv.rssh(host.ctx, host.t, ["sudo", "-n", host.installer, "disable"], timeout=120)
+    after_dis = host.observe("observer after tendcf-install.sh disable")
+    rec.check("disable exits 0 and unloads org.tendcf.execd", [0, False], [dis.rc, after_dis["execd"]["loaded"]])
     abs_data = drv.rssh(
         host.ctx,
         host.t,
@@ -663,11 +706,18 @@ def scenarios(rec: lib.Recorder, host: VmHost) -> None:
     )
     rec.check("install absent tombstone data exits 0", 0, abs_data.rc)
     tomb = host.apply("apply tombstone (absent)", wait_running_s=0.0)
+    rec.check(
+        "tombstone apply exits 0 without service failures",
+        [0, False],
+        [tomb["rc"], tomb["failures_reported"]],
+    )
     rec.check("tombstone removes plist", False, tomb["plist"]["exists"])
     rec.check("tombstone unloads canary in launchd", False, tomb["launchd"]["loaded"])
-    dis = drv.rssh(host.ctx, host.t, ["sudo", "-n", host.installer, "disable"], timeout=120)
-    after_dis = host.observe("observer after tendcf-install.sh disable")
-    rec.check("disable exits 0 and unloads org.tendcf.execd", [0, False], [dis.rc, after_dis["execd"]["loaded"]])
+
+
+def _macos_version_label(sw_vers_text: str) -> str:
+    m = re.search(r"ProductVersion:\s*([^\s/]+)", sw_vers_text)
+    return f"macOS {m.group(1)}" if m else "macOS"
 
 
 def run_vm_observation(
@@ -680,9 +730,21 @@ def run_vm_observation(
     out_path: Path | None,
     ifelapsed_wait_s: float = 65.0,
 ) -> int:
+    # Validate all arguments and golden namespace BEFORE taking any mutating action (including sweep).
+    if artifact_run is not None and tarball is not None:
+        raise drv.Refusal("pass only one of --artifact-run or --tarball")
+    if artifact_run is None and tarball is None:
+        raise drv.Refusal("pass either --artifact-run RUN_ID or --tarball FILE")
+    if artifact_run is not None and not drv.RUN_ID_RE.fullmatch(artifact_run):
+        raise drv.Refusal(f"--artifact-run must be numeric, got {artifact_run!r}")
+
     image = drv.load_image(image_path)
     golden = image["golden_name"]
-    clone = f"{drv.CHECK_PREFIX}obs1-{ctx.run_id}".lower()
+    if golden.lower().startswith(drv.CHECK_PREFIX):
+        raise drv.Refusal(
+            f"golden_name {golden!r} must not live under the disposable {drv.CHECK_PREFIX!r} prefix"
+        )
+    clone = f"{OBS1_CLONE_PREFIX}{ctx.run_id}".lower()
     known_hosts = ctx.state_dir / "known_hosts"
     golden_plist_bytes = drv.CANARY_GOLDEN.read_bytes()
     good_inventory_bytes = (drv.DARWIN_CANARY_DIR / "host_specific.json").read_bytes()
@@ -690,12 +752,12 @@ def run_vm_observation(
 
     artifact_tmpdir: Path | None = None
     cloned = False
+    teardown_attempted = False
     vm = drv.Vm(ctx, clone)
 
     with drv.driver_lock(ctx), drv.signals_to_exception():
         try:
             tart_ver = drv.tart_version(ctx)
-            drv.sweep(ctx, drv.CHECK_PREFIX)
             vms = drv.local_vms(ctx)
             if golden not in vms:
                 raise drv.Refusal(f"{golden} does not exist; run `state1_vm.py golden` first")
@@ -705,21 +767,21 @@ def run_vm_observation(
             if not_ours:
                 raise drv.Refusal(not_ours)
             identity_key = drv.golden_usable(ctx, golden)
+
+            # Sweep only stale Observation 1 clones after argument and golden checks pass.
+            drv.sweep(ctx, OBS1_CLONE_PREFIX)
             drv.assert_vm_cap(ctx)
 
             if artifact_run is not None:
-                if not drv.RUN_ID_RE.fullmatch(artifact_run):
-                    raise drv.Refusal(f"--artifact-run must be numeric, got {artifact_run!r}")
                 artifact_tmpdir = Path(tempfile.mkdtemp(dir=ctx.state_dir, prefix="obs1-artifact-"))
                 resolved_tarball, resolved_sha, artifact_digest = drv.download_artifact_run(
                     ctx, artifact_run, artifact_tmpdir
                 )
-            elif tarball is not None:
+            else:
+                assert tarball is not None
                 resolved_sha = sha256_path or Path(str(tarball) + ".sha256")
                 artifact_digest = drv.verify_local_tarball(tarball, resolved_sha)
                 resolved_tarball = tarball
-            else:
-                raise drv.Refusal("pass either --artifact-run RUN_ID or --tarball FILE")
 
             cloned = True
             cr = drv.clone_vm(ctx, golden, clone, 600)
@@ -771,9 +833,21 @@ def run_vm_observation(
                 raise drv.StepFail(f"bad workdir from installer (rc {wd_r.rc}): {workdir!r}")
 
             ver_r = drv.rssh(ctx, target, [f"{drv.TENDCF_PREFIX}/bin/cf-agent", "--version"], timeout=60)
+            if ver_r.rc != 0:
+                raise drv.StepFail(
+                    f"cf-agent --version failed (rc {ver_r.rc}): {drv.clip(ver_r.stderr or ver_r.stdout, 200)}"
+                )
             cf_version = ver_r.stdout.strip()
             sw_r = drv.rssh(ctx, target, ["/usr/bin/sw_vers"], timeout=60)
             guest_sw_vers = " / ".join(line.strip() for line in sw_r.stdout.splitlines() if line.strip())
+            os_label = _macos_version_label(guest_sw_vers)
+            if artifact_run is not None:
+                artifact_provenance = f"github-actions:macos-fork-build.yml#{artifact_run}"
+                build_label = f"CFEngine fork build (macos-fork-build.yml run {artifact_run})"
+            else:
+                artifact_provenance = "local-tarball-sha256-only"
+                build_label = "CFEngine build (local sha256-verified tarball)"
+            cf_agent_is_pinned = bool(ver_r.rc == 0 and pin[:9] in cf_version)
 
             rec = lib.Recorder(
                 "state1-vm-second-apply-drift-and-unreadable-inventory",
@@ -788,18 +862,19 @@ def run_vm_observation(
                     HERE / "vm_obs1_apply_drift.py",
                 ],
                 {
-                    "environment_class": "disposable macOS state-1 VM (tart clone of state1-golden)",
+                    "environment_class": f"disposable macOS state-1 VM (tart clone of {golden})",
                     "tart_version": tart_ver,
                     "golden_vm": golden,
                     "guest_sw_vers": guest_sw_vers,
                     "artifact_run": artifact_run,
+                    "artifact_provenance": artifact_provenance,
                     "artifact_sha256": artifact_digest,
                     "cf_agent_version": cf_version,
                     "pinned_fork_commit": pin,
-                    "cf_agent_is_pinned_build": pin[:9] in cf_version or artifact_run is not None,
+                    "cf_agent_is_pinned_build": cf_agent_is_pinned,
                     "real_components": [
-                        "disposable macOS 27.2 VM (state1-golden clone)",
-                        "pinned CFEngine fork build (macos-fork-build.yml)",
+                        f"disposable {os_label} VM ({golden} clone)",
+                        build_label,
                         "deploy/darwin/tendcf-install.sh",
                         "policy/tendcf_services.cf (tendcf_services bundle)",
                         "/bin/launchctl (system domain)",
@@ -829,16 +904,38 @@ def run_vm_observation(
                     if not rec.doc["scenarios"]:
                         rec.scenario("setup", "real-macos-vm-launchd")
                     rec.check("scenarios ran to completion", None, f"{type(exc).__name__}: {exc}")
+
+                # Stop, delete, and verify removal of the disposable VM clone BEFORE finalizing the
+                # evidence record so cleanup failures cannot exit 0 or write a green record.
+                teardown_attempted = True
+                vm_removed = False
+                vm_cleanup_error: str | None = None
+                with drv.signals_ignored():
+                    try:
+                        drv.remove_vm(ctx, clone, vm.proc)
+                        remaining = drv.local_vms(ctx)
+                        if clone in remaining:
+                            vm_cleanup_error = f"clone {clone} still present in tart list after remove_vm"
+                        else:
+                            vm_removed = True
+                            cloned = False
+                    except Exception as exc:
+                        vm_cleanup_error = f"{type(exc).__name__}: {exc}"
+                rec.doc["vm_cleanup"] = {
+                    "clone": clone,
+                    "removed": vm_removed,
+                    "error": vm_cleanup_error,
+                }
+                if not rec.doc["scenarios"]:
+                    rec.scenario("vm-cleanup", "disposable-tart-vm")
+                rec.check("disposable VM clone stopped and removed", True, vm_removed)
                 return rec.finish(ws, out_path)
         finally:
             with drv.signals_ignored():
                 if artifact_tmpdir is not None:
                     shutil.rmtree(artifact_tmpdir, ignore_errors=True)
-                if cloned:
-                    try:
-                        drv.remove_vm(ctx, clone, vm.proc)
-                    except Exception:
-                        pass
+                if cloned and not teardown_attempted:
+                    drv.remove_vm(ctx, clone, vm.proc)
 
 
 def main(argv: list[str] | None = None, ctx: drv.Ctx | None = None) -> int:
