@@ -8,7 +8,7 @@ its origin was missing or its content did not match the locked digest.
 
     rebuild_evidence.py run --out record.json --work-root DIR [--attempts 2]
         [--source URL|PATH] [--rev SHA] [--network] [--builder-label NAME]
-    rebuild_evidence.py compare record-a.json record-b.json [...]
+    rebuild_evidence.py compare [--expect LABEL ...] record-a.json record-b.json [...]
 
 `run` gives each attempt its own HOME, XDG directories, TMPDIR, uv cache, uv
 environment, source checkout and input caches. That is process and filesystem
@@ -209,6 +209,16 @@ def classify(rc: int, output: str | None, before: dict, after: dict, tree: str, 
     return "accepted"
 
 
+def case_failed(row: dict) -> bool:
+    """Whether a case's recorded facts miss its expectation, whatever a summary says."""
+    if "expected" not in row or row["expected"] != row.get("observed"):
+        return True
+    needs_reason = row["expected"] == "refused" and row.get("command") != "check"
+    if needs_reason:
+        return row.get("reason_matched") is not True
+    return row.get("reason_matched") is False
+
+
 class Attempt:
     """One attempt: a work directory, an isolated environment and a compiler command."""
 
@@ -219,6 +229,7 @@ class Attempt:
         self.env = env
         self.cases: list[dict] = []
         self.digests: dict[str, str] = {}
+        self.last_stdout = ""  # of the latest compiler command; not recorded
 
     def scrub(self, text: str) -> str:
         for path, name in (
@@ -258,6 +269,7 @@ class Attempt:
         before = snapshot(cache)
         argv = [*args, "-o", str(output)] if output is not None else args
         r = self.run([*self.python, "-c", CLI, *argv], cwd=self.checkout / "compiler")
+        self.last_stdout = r.stdout
         after = snapshot(cache)
         exists = output is not None and output.exists()
         state = None
@@ -562,20 +574,27 @@ class Attempt:
             reason=(f"fetch pinned input '{NAMESPACE}' ({MISSING_ORIGIN} ref 'main')",
                     "git fetch failed"),
         )
+        head = self.git(self.checkout, "rev-parse", "HEAD")
         head_tree = self.git(self.checkout, "rev-parse", "HEAD^{tree}")
         pin = self.case("network.fetch-public-tendcf-pin", "accepted",
-                        ["lock", "fetch", "--input", "tendcf", *flags], cache=cache,
+                        ["lock", "fetch", "--input", "tendcf", *flags, "--json"], cache=cache,
                         tree=head_tree)
-        self.check("network.public-pin-cached", (cache / head_tree).is_dir(),
-                   f"cache entry for tree {head_tree}")
+        try:
+            fetched = [(f["input_name"], f["rev"], f["tree"], f["cached_dir"])
+                       for f in json.loads(self.last_stdout)["fetched"]]
+        except (ValueError, KeyError, TypeError):
+            fetched = []
+        # The compiler caches foreign inputs only; the tendcf pin is verified.
+        self.check("network.public-pin-verified",
+                   fetched == [("tendcf", head, head_tree, None)],
+                   f"fetch reports tendcf rev {head} tree {head_tree}, nothing cached")
         # A refused fetch of an absent origin looks like a network outage. It says
         # something about the origin only if another fetch worked alongside it.
         self.check("network.missing-origin-interpretable", pin["observed"] == "accepted",
                    "public pin fetched in the same attempt")
 
     def failures(self) -> list[str]:
-        return [c["id"] for c in self.cases
-                if c["expected"] != c["observed"] or c.get("reason_matched") is False]
+        return [c["id"] for c in self.cases if case_failed(c)]
 
 
 def isolated_env(work: Path) -> dict[str, str]:
@@ -703,24 +722,35 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def failure_kind(case: dict) -> str:
-    """Why a case failed: an input that could not be retrieved is not an output result."""
-    if case["id"].startswith("network.") and "git fetch failed" in case.get("message", ""):
-        return "input-unavailable"
+    """What the record shows went wrong. It does not name a cause."""
     if case.get("command") == "check":
         return "assertion-failed"
+    if "expected" in case and case["expected"] == case.get("observed"):
+        return "reason-mismatch"
+    if case["id"].startswith("network.") and "git fetch failed" in case.get("message", ""):
+        return "fetch-error"
     return "unexpected-command-result"
 
 
-def compare(records: list[dict]) -> dict:
+def compare(records: list[dict], expect: tuple[str, ...] = (),
+            unreadable: tuple[str, ...] = ()) -> dict:
     """Agreement across builder records. One record alone is never agreement.
 
-    `agreement` needs every attempt to pass. `outputs_agree` answers the narrower
-    question (equal inputs, digests and offline outcomes on two reported
-    platforms), so a failed network probe is visible without being read as differing output.
+    Failures are recomputed from each case's recorded facts; a record whose own
+    summary says otherwise is itself a problem. `expect` names the builder labels
+    that must be present, so a builder that produced nothing is named.
+
+    `agreement` needs every expected record and every case as expected.
+    `commands_as_expected` says only that about the cases. `outputs_agree` answers
+    a narrower question (equal inputs, digests and offline outcomes on two
+    reported platforms). It ignores network cases, so it says nothing about fetch
+    or refusal behaviour and is never a pass.
     """
-    problems: list[str] = []
-    differences: list[str] = []
+    differences: list[str] = []  # the builders' results differ
+    structural: list[str] = []  # the records cannot support a comparison
+    failed: list[str] = []  # attempts with a failed case or an error
     failures: list[dict] = []
+    network: dict[str, dict] = {}
     seen: dict[str, tuple[str, object]] = {}
 
     def same(key: str, value: object, where: str) -> None:
@@ -729,39 +759,60 @@ def compare(records: list[dict]) -> dict:
         elif seen[key][1] != value:
             differences.append(f"{key} differs: {seen[key][0]} vs {where}")
 
+    def failure(where: str, case: str | None, kind: str, message: str) -> None:
+        failures.append({"where": where, "case": case, "kind": kind, "message": message[-300:]})
+
     labels = []
     for rec in records:
         label = rec.get("builder", {}).get("label", "?")
         labels.append(label)
         if rec.get("schema") != RECORD_SCHEMA:
-            problems.append(f"{label}: unknown record schema")
+            structural.append(f"{label}: unknown record schema")
         same("pinned_rev", rec.get("pinned_rev"), label)
         same("runner_sha256", rec.get("runner_sha256"), label)
         if not rec.get("attempts"):
-            problems.append(f"{label}: no attempts")
+            structural.append(f"{label}: no attempts")
         for a in rec.get("attempts", []):
             where = f"{label}#{a.get('attempt')}"
-            if a.get("outcome") != "pass":
-                problems.append(f"{where}: outcome {a.get('outcome')}")
-                for c in a.get("cases", []):
-                    if c["id"] in a.get("failed_cases", []):
-                        failures.append({"where": where, "case": c["id"], "kind": failure_kind(c),
-                                         "message": c.get("message", c.get("detail", ""))[-300:]})
-                if "error" in a:
-                    kind = ("input-unavailable" if "NOT retrieved" in a.get(
-                        "input_availability", "") else "attempt-error")
-                    failures.append({"where": where, "case": None, "kind": kind,
-                                     "message": a["error"][-300:]})
+            cases = a.get("cases", [])
+            bad = [c for c in cases if case_failed(c)]
+            passed = bool(cases) and not bad and "error" not in a
+            outcome = "pass" if passed else "fail"
+            claimed = (a.get("outcome"), sorted(a.get("failed_cases", [])))
+            if claimed != (outcome, sorted(c["id"] for c in bad)):
+                structural.append(f"{where}: summary disagrees with its case facts "
+                                  f"(recorded {claimed[0]} {claimed[1]}, facts say {outcome} "
+                                  f"{sorted(c['id'] for c in bad)})")
+            if not passed:
+                failed.append(f"{where}: outcome fail")
+            for c in bad:
+                failure(where, c["id"], failure_kind(c),
+                        c.get("message", c.get("detail", "")))
+            if "error" in a:
+                kind = ("fetch-error" if a["error"].startswith("git fetch failed")
+                        else "attempt-error")
+                failure(where, None, kind, a["error"])
+            network[where] = {c["id"]: c.get("observed") for c in cases
+                              if c["id"].startswith("network.")}
             if not a.get("digests") or any(v is None for v in a["digests"].values()):
                 differences.append(f"{where}: missing digests")
             same("inputs", a.get("inputs"), where)
             same("digests", a.get("digests"), where)
             # Network probes are optional per record; offline cases must match.
             same("classifications",
-                 [(c["id"], c["observed"]) for c in a.get("cases", [])
+                 [(c["id"], c.get("observed")) for c in cases
                   if not c["id"].startswith("network.")], where)
+    if not records:
+        structural.append("no records")
     if len(set(labels)) != len(labels):
-        problems.append("duplicate builder labels")
+        structural.append("duplicate builder labels")
+    missing = [label for label in expect if label not in labels]
+    for label in missing:
+        structural.append(f"{label}: expected builder has no record")
+        failure(label, None, "missing-record", "no record from this builder")
+    for name in unreadable:
+        structural.append(f"unreadable record: {name}")
+        failure(name, None, "unreadable-record", "not a readable JSON record")
     platforms = {
         (r["builder"].get("provider"), r["builder"].get("system"), r["builder"].get("machine"),
          (r["builder"].get("ci") or {}).get("RUNNER_NAME"))
@@ -770,15 +821,22 @@ def compare(records: list[dict]) -> dict:
     if len(records) < 2 or len(platforms) < 2:
         differences.append("fewer than two distinct reported platforms")
     providers = sorted({str(m[0]) for m in platforms})
-    # Anything that undermines the output comparison itself, plus failed offline cases.
-    offline_failed = [f for f in failures if not str(f["case"]).startswith("network.")]
-    outputs_agree = not differences and not offline_failed and not any(
-        p.endswith(("unknown record schema", "no attempts", "labels")) for p in problems)
-    problems = differences + problems
+    on_network = [f for f in failures if str(f["case"]).startswith("network.")]
+    off_network = [f for f in failures if not str(f["case"]).startswith("network.")]
+    problems = differences + structural + failed
+    counts: dict[str, int] = {}
+    for f in failures:
+        counts[f["kind"]] = counts.get(f["kind"], 0) + 1
     return {
         "agreement": not problems,
-        "outputs_agree": outputs_agree,
+        "outputs_agree": not differences and not structural and not off_network,
+        "commands_as_expected": bool(records) and not (missing or unreadable or failed),
         "failures": failures,
+        "failure_counts": counts,
+        "network_failures": len(on_network),
+        "other_failures": len(off_network),
+        "network_outcomes": network,
+        "missing_records": missing,
         "builders": labels,
         "distinct_reported_platforms": len(platforms),
         "reported_providers": providers,
@@ -792,12 +850,22 @@ def compare(records: list[dict]) -> dict:
         "note": "provider, system, machine and runner name are what each record says "
                 "about itself and are not verified here: one machine reporting two "
                 "architectures (native and emulated) counts twice. Check hosted runs "
-                "against the CI service's API.",
+                "against the CI service's API. outputs_agree is not a pass.",
     }
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
-    result = compare([json.loads(Path(p).read_text()) for p in args.records])
+    records, unreadable = [], []
+    for name in args.records:
+        try:
+            record = json.loads(Path(name).read_text())
+            if not isinstance(record, dict):
+                raise ValueError("not an object")
+        except (OSError, ValueError):
+            unreadable.append(Path(name).name)
+            continue
+        records.append(record)
+    result = compare(records, tuple(args.expect), tuple(unreadable))
     print(json.dumps(result, indent=1, sort_keys=True))
     return 0 if result["agreement"] else 1
 
@@ -815,7 +883,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--builder-label", default="local")
     r.set_defaults(func=cmd_run)
     c = sub.add_parser("compare")
-    c.add_argument("records", nargs="+")
+    c.add_argument("records", nargs="*")
+    c.add_argument("--expect", action="append", default=[], metavar="LABEL",
+                   help="a builder label that must have a record (repeatable)")
     c.set_defaults(func=cmd_compare)
     args = ap.parse_args(argv)
     if args.cmd == "run" and args.attempts < 1:

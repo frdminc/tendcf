@@ -57,7 +57,7 @@ jobs:
   compare:
     needs: rebuild
     # Runs after a failed rebuild job too, so the comparison is never hidden;
-    # it still fails, and names each failure and whether outputs agree.
+    # it still fails, naming each failed case and each builder with no record.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -72,4 +72,10 @@ jobs:
           merge-multiple: true
 
       - name: Compare builder records
-        run: python3 -I compiler/scripts/rebuild_evidence.py compare records/record-*.json
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          shopt -s nullglob  # no records is reported by name, not as a missing file
+          python3 -I compiler/scripts/rebuild_evidence.py compare \
+            --expect github-ubuntu-24.04 --expect github-ubuntu-24.04-arm \
+            records/record-*.json

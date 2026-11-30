@@ -230,8 +230,15 @@ is checked when an input is imported, not by an offline compile.
 python3 -I compiler/scripts/rebuild_evidence.py run \
     --work-root /path/to/new/dir --attempts 2 --network \
     --builder-label my-machine --out record.json
-python3 -I compiler/scripts/rebuild_evidence.py compare record-a.json record-b.json
+python3 -I compiler/scripts/rebuild_evidence.py compare \
+    --expect machine-a --expect machine-b record-a.json record-b.json
 ```
+
+`compare` recomputes failures from each case's recorded facts and names every
+expected builder that has no record. `agreement` is the pass or fail result.
+`outputs_agree` compares inputs, digests and offline outcomes only: it ignores
+network cases, so it says nothing about fetch or refusal behaviour and is never
+a pass. `commands_as_expected`, `failures` and `network_outcomes` report those.
 
 Attempts on one machine show isolation between directories only. `compare`
 refuses to report agreement for fewer than two distinct reported platforms. The

@@ -6,6 +6,30 @@ evidence". Produced by `compiler/scripts/rebuild_evidence.py` at commit
 revision `f3a2dc3dca5f2b5154379ab5333b148f5e0d24eb`, fetched from the public
 repository over HTTPS in every attempt.
 
+## Corrections (adversary review, 2026-11-29)
+
+These records use the first record format and a weaker classifier. They are kept
+unchanged. A later study with the corrected checks is in
+[`../rebuild-v2/`](../rebuild-v2/README.md). Read this page with these limits:
+
+- The public-pin fetch is **not** reliably accepted: it failed in one later
+  hosted attempt (see "A failed run, kept"; compiler issue
+  [#139](https://github.com/frdminc/tendcf/issues/139)).
+- The cache snapshot did not follow symlinks, so for the symlinked entry
+  "unchanged" covers the link and not what it points to.
+- "Cold cache" means the cache directory did not exist. An existing, empty
+  cache was not tried.
+- "Repaired" required a new `.corrupt-*` name; its bytes were not compared with
+  the old entry.
+- "Accepted" meant exit status 0. A requested output or an unchanged cache was
+  not part of that classification.
+- "Three machines" and "two providers" are what the records say about
+  themselves. The Mac record has no provenance beyond its author's word.
+- Compiled output binds the input **tree** only; the commit id is checked at
+  import.
+- Expected refusal reasons were general substrings, and a refused fetch of the
+  absent origin looks the same as a network outage.
+
 ## Builders
 
 | Record | Kind | OS / arch | Python | Attempts |
@@ -42,7 +66,7 @@ Pinned input: commit `f2f2f1fcb7fca218d22a74114c9ebdc5a5526868`, tree
 `79a7d6a7ae2308734e50d58d4039a78add3d3c06`, built by each attempt from bytes in
 the runner.
 
-## Origin and cache outcomes (same on all six attempts)
+## Origin and cache outcomes (these six attempts)
 
 | Situation | `lock verify` / `compile` | `cache-input` |
 |---|---|---|
@@ -54,7 +78,7 @@ the runner.
 | correct entry renamed to the wrong digest | compile refused | not run |
 | lock names a wrong commit, right tree, warm cache | **accepted**, same goal digest | refused |
 | HTTPS fetch of the declared, nonexistent origin | n/a | `lock fetch` refused, cache unchanged |
-| HTTPS fetch of the public `tendcf` pin | n/a | `lock fetch` accepted |
+| HTTPS fetch of the public `tendcf` pin | n/a | accepted in these six; **failed once later** ([#139](https://github.com/frdminc/tendcf/issues/139)) |
 
 A "refused" row also had to carry its expected reason in the compiler's message.
 "Repaired" happens only on an explicit import; `compile` never changed a cache.
@@ -70,7 +94,7 @@ signed attestation: the repository's workflow lint forbids the `id-token` and
 
 ## Limits
 
-- Three machines, two infrastructure providers, **one controller**: the same
+- Three reported platforms, two reported providers, **one controller**: the same
   author wrote the runner and started every build. Nothing here is a third
   party's independent rebuild.
 - The two hosted runners share a provider and a workflow. Their recorded kernel
@@ -94,19 +118,36 @@ signed attestation: the repository's workflow lint forbids the `id-token` and
 `[Errno 39] Directory not empty: 'objects'`. Attempt 2 and both x86_64 attempts
 passed. The compare job was skipped. All four attempts have the same pinned-goal
 digest, and the later comparison logic reports `agreement: false`,
-`outputs_agree: true` for these two records.
+`outputs_agree: true` for these two records. `outputs_agree` ignores network
+cases: it says nothing about the fetch and is not a pass.
 
-- This was not an unavailable input in the "fetch could not retrieve" sense, and
-  not differing output. It is an error raised by the compiler's `lock fetch`.
-- Mechanism: tracing the compiler's own fetch command (git 2.56.1, Mac) shows it
-  starts `git maintenance run --auto --detach`. `lock_fetch.py` does not disable
-  it, and fetches into a `TemporaryDirectory`.
-- Inference, not reproduced: the detached process wrote under `objects/` while
-  that directory was being removed, so an otherwise finished fetch exited 2.
-- Not fixed here: the code is `compiler/tendcf/lock_fetch.py`, and these records
-  test the pinned revision. A fix would pass `-c maintenance.auto=false`
-  (and `-c gc.auto=0`) to the fetch, in its own reviewed change. Until the pin
-  includes one, this probe can fail intermittently. The runner does not retry.
+Counted over the public-pin probes of runs 46336342548, 46336960638 and
+[46337538887](https://github.com/frdminc/tendcf/actions/runs/46337538887) (four
+hosted attempts each): **1 failing probe in 12**. Later passes do not show the
+failure is gone. Observed once; the cause is inferred and is open in
+[#139](https://github.com/frdminc/tendcf/issues/139).
+
+What is known:
+
+- The message is the whole recorded outcome. `lock_fetch.py` fetches into a
+  `TemporaryDirectory`, and an error from removing that directory replaces
+  whatever the code inside it concluded. **The fetch's own result is unknown**:
+  it may have retrieved and verified the pin, or failed for another reason. It
+  is not differing output.
+- On a Mac (git 2.56.1), a trace of the compiler's own fetch command shows a
+  detached `git maintenance run --auto` that was still working after the
+  `git fetch` process had exited, ran `git commit-graph write`, and left files
+  under `objects/info/commit-graphs/`
+  ([excerpt](../rebuild-v2/mac-fetch-trace-excerpt.json)). That fetch
+  succeeded. It was not taken on the ARM runner that failed.
+- `lock_fetch.py` sets neither `maintenance.auto=false` nor `gc.auto=0`.
+
+What is inferred, not reproduced: on the ARM runner such a process was writing
+under `objects/` while the temporary directory was being removed.
+
+Not changed here: the code is `compiler/tendcf/lock_fetch.py`, and these records
+test the pinned revision. Disabling auto-maintenance for the fetch is a
+candidate fix that has not been tested. The runner does not retry.
 
 ## Release side: rotation and rollback (separate, owned by Step 6f / 6e)
 

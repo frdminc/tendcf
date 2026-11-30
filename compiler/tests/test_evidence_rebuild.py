@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -159,8 +160,8 @@ class _Scripted(ev.Attempt):
     def run(self, argv: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess:
         if ev.CLI not in argv:
             return super().run(argv, cwd=cwd)
-        rc, stderr = self.script(argv)
-        return subprocess.CompletedProcess(argv, rc, "", stderr)
+        rc, stderr, stdout = (*self.script(argv), "")[:3]
+        return subprocess.CompletedProcess(argv, rc, stdout, stderr)
 
 
 def _linked_cache(root: Path) -> tuple[Path, Path, str]:
@@ -280,34 +281,38 @@ def test_a_reason_naming_another_path_does_not_match(tmp_path: Path) -> None:
     assert row["reason_matched"] is False and att.failures() == ["other-path"]
 
 
-@pytest.mark.parametrize("pin_error", [None, "ERROR: [Errno 39] Directory not empty: 'objects'",
+@pytest.mark.parametrize("pin_error", [None, "wrong-report",
+                                       "ERROR: [Errno 39] Directory not empty: 'objects'",
                                        "ERROR: git fetch failed (exit 128): offline"])
 def test_missing_origin_probe_needs_the_public_pin_in_the_same_attempt(
     tmp_path: Path, pin_error: str | None
 ) -> None:
     """F1/F8: a failed public fetch stays a failure and voids the missing-origin reading."""
-    head_tree = subprocess.run(
-        ["git", "-C", str(COMPILER.parent), "rev-parse", "HEAD^{tree}"],
+    head, head_tree = subprocess.run(
+        ["git", "-C", str(COMPILER.parent), "rev-parse", "HEAD", "HEAD^{tree}"],
         check=True, capture_output=True, text=True,
-    ).stdout.strip()
+    ).stdout.split()
 
-    def script(argv: list[str]) -> tuple[int, str]:
+    def script(argv: list[str]) -> tuple:
         if "--namespace" in argv:
             return 2, (f"fetch pinned input '{ev.NAMESPACE}' ({ev.MISSING_ORIGIN} ref 'main'): "
                        "git fetch failed (exit 128)")
-        if pin_error:
+        if pin_error and pin_error != "wrong-report":
             return 2, pin_error
-        (Path(argv[argv.index("--input-cache") + 1]) / head_tree).mkdir(parents=True)
-        return 0, ""
+        row = {"input_name": "tendcf", "rev": head, "tree": head_tree, "cached_dir": None}
+        if pin_error:
+            row["rev"] = "0" * 40
+        return 0, "", json.dumps({"ok": True, "fetched": [row]})
 
     work = tmp_path / "work"
     work.mkdir()
     att = _Scripted(work, script)
     att.network_cases()
-    expected = [] if pin_error is None else [
-        "network.fetch-public-tendcf-pin", "network.public-pin-cached",
-        "network.missing-origin-interpretable",
-    ]
+    expected = {
+        None: [],
+        "wrong-report": ["network.public-pin-verified"],
+    }.get(pin_error, ["network.fetch-public-tendcf-pin", "network.public-pin-verified",
+                      "network.missing-origin-interpretable"])
     assert att.failures() == expected
 
 
@@ -320,6 +325,17 @@ def test_workflow_checkouts_persist_no_credentials() -> None:
     assert all("persist-credentials: false" in step for step in checkouts)
 
 
+def test_workflow_expects_a_record_from_every_matrix_builder() -> None:
+    """D1."""
+    text = (COMPILER.parent / ".github/workflows/evidence-rebuild.yml").read_text()
+    matrix = re.search(r"runner: \[([^\]]+)\]", text)
+    assert matrix is not None
+    runners = [r.strip() for r in matrix.group(1).split(",")]
+    assert re.findall(r"--expect (\S+)", text) == [f"github-{r}" for r in runners]
+    assert '--builder-label "github-${{ matrix.runner }}"' in text
+    assert "shopt -s nullglob" in text
+
+
 def _record(label: str, machine: str) -> dict:
     return {
         "schema": ev.RECORD_SCHEMA,
@@ -329,7 +345,9 @@ def _record(label: str, machine: str) -> dict:
         "attempts": [{
             "attempt": 1, "outcome": "pass", "inputs": {"tree": "t"},
             "digests": {"pinned_goal": "g"},
-            "cases": [{"id": "baseline.compile", "observed": "accepted"}],
+            "failed_cases": [],
+            "cases": [{"id": "baseline.compile", "command": "compile",
+                       "expected": "accepted", "observed": "accepted"}],
         }],
     }
 
@@ -369,35 +387,115 @@ def test_compare_reports_platforms_as_claims_not_machines() -> None:
     assert "not verified" in result["note"]
 
 
+def _fail(record: dict, case_id: str, message: str, observed: str = "refused",
+          expected: str = "accepted") -> dict:
+    """A copy of `record` with one failing case and an honest summary."""
+    changed = copy.deepcopy(record)
+    att = changed["attempts"][0]
+    att.update(outcome="fail", failed_cases=[case_id])
+    row = {"id": case_id, "command": "lock fetch", "expected": expected,
+           "observed": observed, "message": message}
+    if case_id.startswith("network."):
+        att["cases"].append(row)
+    else:
+        att["cases"][0].update(row)
+    return changed
+
+
+PIN = "network.fetch-public-tendcf-pin"
+
+
 def test_compare_separates_a_failed_probe_from_differing_output() -> None:
     """Regression for run 46336960638: one network probe failed, outputs matched."""
     a, b = _record("a", "x86_64"), _record("b", "aarch64")
-
-    def fail(record: dict, case_id: str, message: str) -> dict:
-        changed = copy.deepcopy(record)
-        att = changed["attempts"][0]
-        att.update(outcome="fail", failed_cases=[case_id])
-        row = {"id": case_id, "command": "lock fetch", "observed": "refused", "message": message}
-        if case_id.startswith("network."):
-            att["cases"].append(row)
-        else:
-            att["cases"][0].update(row)
-        return changed
-
-    probe = "network.fetch-public-tendcf-pin"
     for message, kind in (
         ("ERROR: [Errno 39] Directory not empty: 'objects'", "unexpected-command-result"),
-        ("ERROR: git fetch failed (exit 128): fatal: unable to access", "input-unavailable"),
+        ("ERROR: git fetch failed (exit 128): fatal: unable to access", "fetch-error"),
     ):
-        result = ev.compare([a, fail(b, probe, message)])
+        result = ev.compare([a, _fail(b, PIN, message)])
         assert result["agreement"] is False and result["outputs_agree"] is True
-        assert [(f["case"], f["kind"]) for f in result["failures"]] == [(probe, kind)]
+        assert result["commands_as_expected"] is False
+        assert [(f["case"], f["kind"]) for f in result["failures"]] == [(PIN, kind)]
+        assert result["failure_counts"] == {kind: 1}
 
     # The same failed probe does not hide a real digest difference.
-    differing = fail(b, probe, "git fetch failed")
+    differing = _fail(b, PIN, "git fetch failed")
     differing["attempts"][0]["digests"]["pinned_goal"] = "other"
     assert ev.compare([a, differing])["outputs_agree"] is False
     # A failed offline case is never "outputs agree".
-    assert ev.compare([a, fail(b, "baseline.compile", "boom")])["outputs_agree"] is False
+    assert ev.compare([a, _fail(b, "baseline.compile", "boom")])["outputs_agree"] is False
     assert ev.compare([a])["outputs_agree"] is False
 
+
+def test_matching_outputs_do_not_hide_a_wrongly_accepted_fetch() -> None:
+    """D2: command outcomes are reported apart from output agreement."""
+    a, b = _record("a", "x86_64"), _record("b", "aarch64")
+    probe = "network.fetch-missing-origin"
+    accepted = _fail(b, probe, "", observed="accepted", expected="refused")
+    result = ev.compare([a, accepted])
+    assert result["outputs_agree"] is True
+    assert result["agreement"] is False and result["commands_as_expected"] is False
+    assert (result["network_failures"], result["other_failures"]) == (1, 0)
+    assert result["network_outcomes"]["b#1"] == {probe: "accepted"}
+    assert "not a pass" in result["note"]
+    good = ev.compare([a, b])
+    assert good["commands_as_expected"] is True and good["failures"] == []
+
+
+@pytest.mark.parametrize("present", [[], ["a"], ["a", "b"]])
+def test_compare_names_each_builder_without_a_record(present: list) -> None:
+    """D1: including when no builder produced anything."""
+    records = [_record(label, label) for label in present]
+    result = ev.compare(records, expect=("a", "b"))
+    missing = [label for label in ("a", "b") if label not in present]
+    assert result["missing_records"] == missing
+    assert [(f["where"], f["kind"]) for f in result["failures"]] == [
+        (label, "missing-record") for label in missing]
+    assert result["agreement"] is (not missing)
+    assert result["outputs_agree"] is (not missing)
+    assert result["commands_as_expected"] is (not missing)
+    if not present:
+        assert "no records" in result["problems"]
+
+
+def test_compare_command_reports_absent_and_broken_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """D1: an unmatched glob or a truncated file is named, not a traceback."""
+    broken = tmp_path / "record-broken.json"
+    broken.write_text("{")
+    for argv in (["compare", "--expect", "a"],
+                 ["compare", "--expect", "a", str(tmp_path / "record-*.json"), str(broken)]):
+        assert ev.main(argv) == 1
+        result = json.loads(capsys.readouterr().out)
+        assert result["missing_records"] == ["a"] and "no records" in result["problems"]
+    assert result["failure_counts"] == {"missing-record": 1, "unreadable-record": 2}
+
+
+@pytest.mark.parametrize(
+    ("row_update", "kind"),
+    [
+        ({"observed": "refused"}, "unexpected-command-result"),
+        ({"expected": "refused", "observed": "refused", "reason_matched": False},
+         "reason-mismatch"),
+        ({"expected": "refused", "observed": "refused"}, "reason-mismatch"),
+    ],
+)
+def test_compare_recomputes_failures_from_case_facts(row_update: dict, kind: str) -> None:
+    """A record cannot call itself a pass over a failing row."""
+    a, b = _record("a", "x86_64"), _record("b", "aarch64")
+    for rec in (a, b):  # identical rows, so only the facts-versus-summary check can object
+        rec["attempts"][0]["cases"][0].update(row_update)
+    result = ev.compare([a, b])
+    assert result["agreement"] is False and result["outputs_agree"] is False
+    assert result["commands_as_expected"] is False
+    assert {f["kind"] for f in result["failures"]} == {kind}
+    assert sum("summary disagrees" in p for p in result["problems"]) == 2
+
+
+def test_compare_flags_a_failure_summary_the_facts_do_not_support() -> None:
+    a, b = _record("a", "x86_64"), _record("b", "aarch64")
+    b["attempts"][0].update(outcome="fail", failed_cases=["baseline.compile"])
+    result = ev.compare([a, b])
+    assert result["agreement"] is False
+    assert any("summary disagrees" in p for p in result["problems"])

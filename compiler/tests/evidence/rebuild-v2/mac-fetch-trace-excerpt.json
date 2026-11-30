@@ -1,0 +1,275 @@
+{
+ "what": "GIT_TRACE2 excerpt of one run of the compiler's fetch command on a Mac (macOS arm64). The fetch succeeded. Not the ARM runner that failed.",
+ "git": "2.56.1",
+ "selection": "start, child_start and exit events; local path and host name replaced",
+ "events": [
+  {
+   "time_utc": "2026-11-30T01:51:31.023624Z",
+   "depth": 0,
+   "process": "P000115bc",
+   "event": "start",
+   "argv": [
+    "git",
+    "-C",
+    "$TRACE_DIR/repo.git",
+    "--no-replace-objects",
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.https.allow=always",
+    "-c",
+    "http.followRedirects=false",
+    "-c",
+    "transfer.fsckObjects=true",
+    "-c",
+    "fetch.fsckObjects=true",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.symlinks=false",
+    "-c",
+    "submodule.recurse=false",
+    "fetch",
+    "--no-tags",
+    "--no-recurse-submodules",
+    "--",
+    "https://github.com/frdminc/tendcf",
+    "+refs/heads/master:refs/remotes/tendcf/pinned-ref"
+   ]
+  },
+  {
+   "time_utc": "2026-11-30T01:51:31.024363Z",
+   "depth": 0,
+   "process": "P000115bc",
+   "event": "child_start",
+   "argv": [
+    "git",
+    "remote-https",
+    "https://github.com/frdminc/tendcf",
+    "https://github.com/frdminc/tendcf"
+   ]
+  },
+  {
+   "time_utc": "2026-11-30T01:51:31.030767Z",
+   "depth": 1,
+   "process": "P000115bd",
+   "event": "start",
+   "argv": [
+    "/opt/homebrew/opt/git/libexec/git-core/git",
+    "remote-https",
+    "https://github.com/frdminc/tendcf",
+    "https://github.com/frdminc/tendcf"
+   ]
+  },
+  {
+   "time_utc": "2026-11-30T01:51:31.031133Z",
+   "depth": 1,
+   "process": "P000115bd",
+   "event": "child_start",
+   "argv": [
+    "git-remote-https",
+    "https://github.com/frdminc/tendcf",
+    "https://github.com/frdminc/tendcf"
+   ]
+  },
+  {
+   "time_utc": "2026-11-30T01:51:31.038013Z",
+   "depth": 2,
+   "process": "P000115be",
+   "event": "start",
+   "argv": [
+    "/opt/homebrew/opt/git/libexec/git-core/git-remote-https",
+    "https://github.com/frdminc/tendcf",
+    "https://github.com/frdminc/tendcf"
+   ]
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.101441Z",
+   "depth": 0,
+   "process": "P000115bc",
+   "event": "child_start",
+   "argv": [
+    "git",
+    "index-pack",
+    "--stdin",
+    "--fix-thin",
+    "--keep=fetch-pack 71100 on $HOST",
+    "--pack_header=2,8104",
+    "--strict"
+   ]
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.108123Z",
+   "depth": 1,
+   "process": "P00011655",
+   "event": "start",
+   "argv": [
+    "/opt/homebrew/opt/git/libexec/git-core/git",
+    "index-pack",
+    "--stdin",
+    "--fix-thin",
+    "--keep=fetch-pack 71100 on $HOST",
+    "--pack_header=2,8104",
+    "--strict"
+   ]
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.796668Z",
+   "depth": 2,
+   "process": "P000115be",
+   "event": "exit",
+   "exit": 0
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.797965Z",
+   "depth": 1,
+   "process": "P000115bd",
+   "event": "exit",
+   "exit": 0
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.861486Z",
+   "depth": 1,
+   "process": "P00011655",
+   "event": "exit",
+   "exit": 0
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.862557Z",
+   "depth": 0,
+   "process": "P000115bc",
+   "event": "child_start",
+   "argv": [
+    "git",
+    "rev-list",
+    "--objects",
+    "--stdin",
+    "--not",
+    "--exclude-hidden=fetch",
+    "--all",
+    "--quiet",
+    "--alternate-refs"
+   ]
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.868968Z",
+   "depth": 1,
+   "process": "P00011674",
+   "event": "start",
+   "argv": [
+    "/opt/homebrew/opt/git/libexec/git-core/git",
+    "rev-list",
+    "--objects",
+    "--stdin",
+    "--not",
+    "--exclude-hidden=fetch",
+    "--all",
+    "--quiet",
+    "--alternate-refs"
+   ]
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.881882Z",
+   "depth": 1,
+   "process": "P00011674",
+   "event": "exit",
+   "exit": 0
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.883599Z",
+   "depth": 0,
+   "process": "P000115bc",
+   "event": "child_start",
+   "argv": [
+    "git",
+    "maintenance",
+    "run",
+    "--auto",
+    "--no-quiet",
+    "--detach"
+   ]
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.890593Z",
+   "depth": 1,
+   "process": "P00011676",
+   "event": "start",
+   "argv": [
+    "/opt/homebrew/opt/git/libexec/git-core/git",
+    "maintenance",
+    "run",
+    "--auto",
+    "--no-quiet",
+    "--detach"
+   ]
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.893186Z",
+   "depth": 1,
+   "process": "P00011676",
+   "event": "exit",
+   "exit": 0
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.893907Z",
+   "depth": 0,
+   "process": "P000115bc",
+   "event": "exit",
+   "exit": 0
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.894407Z",
+   "depth": 1,
+   "process": "P00011676",
+   "event": "child_start",
+   "argv": [
+    "git",
+    "commit-graph",
+    "write",
+    "--split",
+    "--reachable",
+    "--progress"
+   ]
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.901466Z",
+   "depth": 2,
+   "process": "P00011679",
+   "event": "start",
+   "argv": [
+    "/opt/homebrew/opt/git/libexec/git-core/git",
+    "commit-graph",
+    "write",
+    "--split",
+    "--reachable",
+    "--progress"
+   ]
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.909976Z",
+   "depth": 2,
+   "process": "P00011679",
+   "event": "exit",
+   "exit": 0
+  },
+  {
+   "time_utc": "2026-11-30T01:51:32.911740Z",
+   "depth": 1,
+   "process": "P00011676",
+   "event": "exit",
+   "exit": 0
+  }
+ ],
+ "files_under_objects_info_afterwards": [
+  {
+   "path": "objects/info/commit-graphs/commit-graph-chain",
+   "mtime_utc": "2026-11-30T01:51:32.909+00:00"
+  },
+  {
+   "path": "objects/info/commit-graphs/graph-875b91881eb998de96601d9a5576a93579c81e29.graph",
+   "mtime_utc": "2026-11-30T01:51:32.909+00:00"
+  }
+ ]
+}
