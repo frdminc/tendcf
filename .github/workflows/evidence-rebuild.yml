@@ -30,6 +30,10 @@ jobs:
         with:
           enable-cache: false
 
+      - name: Rebuild evidence tests
+        working-directory: compiler
+        run: uv run --locked pytest tests/test_evidence_rebuild.py
+
       - name: Rebuild in two clean directories
         run: |
           python3 -I compiler/scripts/rebuild_evidence.py run \

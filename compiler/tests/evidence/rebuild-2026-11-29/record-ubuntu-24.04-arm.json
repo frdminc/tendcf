@@ -1,0 +1,1701 @@
+{
+ "attempts": [
+  {
+   "attempt": 1,
+   "cases": [
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "example.compile",
+     "message": "tendcf: note: 1 `requires` of kind 'path' on host 'mac' not checked: those tokens are provided by site registries the compiler is not wired to yet\ntendcf: note: 1 `requires` of kind 'secret' on host 'mac' not checked: those tokens are provided by site registries the compiler is not wired to yet",
+     "observed": "accepted",
+     "output_sha256": "3c8b36d8803e8bb31d9295ecd91473662f03c05f161d30a13fda48ea23b20e7c"
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "example.project",
+     "message": "tendcf: note: 1 `requires` of kind 'path' on host 'mac' not checked: those tokens are provided by site registries the compiler is not wired to yet\ntendcf: note: 1 `requires` of kind 'secret' on host 'mac' not checked: those tokens are provided by site registries the compiler is not wired to yet",
+     "observed": "accepted",
+     "output_sha256": "73596897a5181f8db8c1a76cf833f11f609459648f1fb03a3ad29a5aea98050c"
+    },
+    {
+     "command": "check",
+     "detail": "golden sha256=3c8b36d8803e8bb31d9295ecd91473662f03c05f161d30a13fda48ea23b20e7c",
+     "expected": "true",
+     "id": "example.goal-equals-committed-golden",
+     "observed": "true"
+    },
+    {
+     "command": "check",
+     "detail": "rfc8785.dumps(parsed) == bytes",
+     "expected": "true",
+     "id": "example.goal-is-canonical",
+     "observed": "true"
+    },
+    {
+     "command": "check",
+     "detail": "rev=f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 tree=79a7d6a7ae2308734e50d58d4039a78add3d3c06",
+     "expected": "true",
+     "id": "input.foreign-matches-pin",
+     "observed": "true"
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 1,
+     "expected": "refused",
+     "id": "cold.verify",
+     "message": "FAIL: pinned foreign input 'evshared' (tree 79a7d6a7ae2308734e50d58d4039a78add3d3c06) unavailable: cannot open offline input cache directory $ATTEMPT/cache-cold: [Errno 2] No such file or directory: '$ATTEMPT/cache-cold'. Populate the offline cache with: `tendcf lock cache-input --namespace evshared --repo <local-git-repo>`",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "Populate",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "cold.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (tree 79a7d6a7ae2308734e50d58d4039a78add3d3c06) unavailable: cannot open offline input cache directory $ATTEMPT/cache-cold: [Errno 2] No such file or directory: '$ATTEMPT/cache-cold'. Populate the offline cache with: `tendcf lock cache-input --namespace evshared --repo <local-git-repo>`\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "Populate",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "cold.import-missing-origin",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/origin-that-does-not-exist: [Errno 2] No such file or directory: '$ATTEMPT/origin-that-does-not-exist'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "baseline.import",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "baseline.verify",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "baseline.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-baseline/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "baseline.project",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-baseline/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "9366208d00c4c0762d12206e6ab4d780b6504a202a50f1d4dd490b1d4af57a34"
+    },
+    {
+     "command": "check",
+     "detail": "rfc8785.dumps(parsed) == bytes",
+     "expected": "true",
+     "id": "baseline.goal-is-canonical",
+     "observed": "true"
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "origin-gone.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-baseline/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "command": "check",
+     "detail": "warm cache, no origin",
+     "expected": "true",
+     "id": "origin-gone.same-goal-digest",
+     "observed": "true"
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "origin-gone.reimport",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/foreign-origin: [Errno 2] No such file or directory: '$ATTEMPT/foreign-origin'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "flipped-byte.seed",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 1,
+     "expected": "refused",
+     "id": "flipped-byte.verify",
+     "message": "FAIL: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-flipped-byte/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 7ccd300bce885686d0a5339f7174df1ea0d17143, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "flipped-byte.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-flipped-byte/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 7ccd300bce885686d0a5339f7174df1ea0d17143, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "flipped-byte.import-missing-origin",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/origin-that-does-not-exist: [Errno 2] No such file or directory: '$ATTEMPT/origin-that-does-not-exist'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "flipped-byte.import-wrong-origin",
+     "message": "tendcf: ERROR: git verify commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 failed (exit 128): fatal: Needed a single revision",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "verify commit",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "repaired",
+     "id": "flipped-byte.import-good-origin",
+     "message": "",
+     "observed": "repaired",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "flipped-byte.compile-after",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-flipped-byte/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "command": "check",
+     "detail": "after repair",
+     "expected": "true",
+     "id": "flipped-byte.same-goal-digest",
+     "observed": "true"
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "substituted-tree.seed",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 1,
+     "expected": "refused",
+     "id": "substituted-tree.verify",
+     "message": "FAIL: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-substituted-tree/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 0ca3d57cb32ed17a91a451f9390ebe8912a8ba4f, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "substituted-tree.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-substituted-tree/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 0ca3d57cb32ed17a91a451f9390ebe8912a8ba4f, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "substituted-tree.import-missing-origin",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/origin-that-does-not-exist: [Errno 2] No such file or directory: '$ATTEMPT/origin-that-does-not-exist'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "substituted-tree.import-wrong-origin",
+     "message": "tendcf: ERROR: git verify commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 failed (exit 128): fatal: Needed a single revision",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "verify commit",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "repaired",
+     "id": "substituted-tree.import-good-origin",
+     "message": "",
+     "observed": "repaired",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "substituted-tree.compile-after",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-substituted-tree/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "command": "check",
+     "detail": "after repair",
+     "expected": "true",
+     "id": "substituted-tree.same-goal-digest",
+     "observed": "true"
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "extra-file.seed",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 1,
+     "expected": "refused",
+     "id": "extra-file.verify",
+     "message": "FAIL: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-extra-file/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 5e3e93b92fb226dda5d4e4f53b36672ae344bccc, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "extra-file.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-extra-file/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 5e3e93b92fb226dda5d4e4f53b36672ae344bccc, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "extra-file.import-missing-origin",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/origin-that-does-not-exist: [Errno 2] No such file or directory: '$ATTEMPT/origin-that-does-not-exist'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "extra-file.import-wrong-origin",
+     "message": "tendcf: ERROR: git verify commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 failed (exit 128): fatal: Needed a single revision",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "verify commit",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "repaired",
+     "id": "extra-file.import-good-origin",
+     "message": "",
+     "observed": "repaired",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "extra-file.compile-after",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-extra-file/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "command": "check",
+     "detail": "after repair",
+     "expected": "true",
+     "id": "extra-file.same-goal-digest",
+     "observed": "true"
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "missing-file.seed",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 1,
+     "expected": "refused",
+     "id": "missing-file.verify",
+     "message": "FAIL: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-missing-file/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 1ac8f977ec64275140a50c036b1d91cabbc92682, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "missing-file.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-missing-file/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 1ac8f977ec64275140a50c036b1d91cabbc92682, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "missing-file.import-missing-origin",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/origin-that-does-not-exist: [Errno 2] No such file or directory: '$ATTEMPT/origin-that-does-not-exist'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "missing-file.import-wrong-origin",
+     "message": "tendcf: ERROR: git verify commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 failed (exit 128): fatal: Needed a single revision",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "verify commit",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "repaired",
+     "id": "missing-file.import-good-origin",
+     "message": "",
+     "observed": "repaired",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "missing-file.compile-after",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-missing-file/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "command": "check",
+     "detail": "after repair",
+     "expected": "true",
+     "id": "missing-file.same-goal-digest",
+     "observed": "true"
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "mode-change.seed",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 1,
+     "expected": "refused",
+     "id": "mode-change.verify",
+     "message": "FAIL: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-mode-change/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 0a4c18e09f2f05c7303fa6ff97383a4a7f82dc25, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "mode-change.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-mode-change/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 0a4c18e09f2f05c7303fa6ff97383a4a7f82dc25, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "mode-change.import-missing-origin",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/origin-that-does-not-exist: [Errno 2] No such file or directory: '$ATTEMPT/origin-that-does-not-exist'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "mode-change.import-wrong-origin",
+     "message": "tendcf: ERROR: git verify commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 failed (exit 128): fatal: Needed a single revision",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "verify commit",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "repaired",
+     "id": "mode-change.import-good-origin",
+     "message": "",
+     "observed": "repaired",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "mode-change.compile-after",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-mode-change/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "command": "check",
+     "detail": "after repair",
+     "expected": "true",
+     "id": "mode-change.same-goal-digest",
+     "observed": "true"
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "symlinked-entry.seed",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 1,
+     "expected": "refused",
+     "id": "symlinked-entry.verify",
+     "message": "FAIL: pinned foreign input 'evshared' (rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868, tree 79a7d6a7ae2308734e50d58d4039a78add3d3c06) not cached at $ATTEMPT/cache-symlinked-entry/79a7d6a7ae2308734e50d58d4039a78add3d3c06: cached tree for foreign input 'evshared' $ATTEMPT/cache-symlinked-entry/79a7d6a7ae2308734e50d58d4039a78add3d3c06 is a symlink (refused; must be a real directory). Populate with: `tendcf lock cache-input --namespace evshared --repo <local-git-repo>`",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "is a symlink (refused",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "symlinked-entry.compile",
+     "message": "e=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868, tree 79a7d6a7ae2308734e50d58d4039a78add3d3c06) not cached at $ATTEMPT/cache-symlinked-entry/79a7d6a7ae2308734e50d58d4039a78add3d3c06: cached tree for foreign input 'evshared' $ATTEMPT/cache-symlinked-entry/79a7d6a7ae2308734e50d58d4039a78add3d3c06 is a symlink (refused; must be a real directory). Populate with: `tendcf lock cache-input --namespace evshared --repo <local-git-repo>`\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "is a symlink (refused",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "symlinked-entry.import-missing-origin",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/origin-that-does-not-exist: [Errno 2] No such file or directory: '$ATTEMPT/origin-that-does-not-exist'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "symlinked-entry.import-wrong-origin",
+     "message": "tendcf: ERROR: git verify commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 failed (exit 128): fatal: Needed a single revision",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "verify commit",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "symlinked-entry.import-good-origin",
+     "message": "tendcf: ERROR: refusing symlinked cache entry at $ATTEMPT/cache-symlinked-entry/79a7d6a7ae2308734e50d58d4039a78add3d3c06",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "refusing symlinked cache entry",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "symlinked-entry.compile-after",
+     "message": "e=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868, tree 79a7d6a7ae2308734e50d58d4039a78add3d3c06) not cached at $ATTEMPT/cache-symlinked-entry/79a7d6a7ae2308734e50d58d4039a78add3d3c06: cached tree for foreign input 'evshared' $ATTEMPT/cache-symlinked-entry/79a7d6a7ae2308734e50d58d4039a78add3d3c06 is a symlink (refused; must be a real directory). Populate with: `tendcf lock cache-input --namespace evshared --repo <local-git-repo>`\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "is a symlink (refused",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "lock-wrong-tree.compile",
+     "message": "s-wrong-tree/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868, tree 79a7d6a7ae2308734e50d58d4039a78add3d3c00) not cached at $ATTEMPT/cache-baseline/79a7d6a7ae2308734e50d58d4039a78add3d3c00: cannot open cached tree for foreign input 'evshared' $ATTEMPT/cache-baseline/79a7d6a7ae2308734e50d58d4039a78add3d3c00: [Errno 2] No such file or directory: '79a7d6a7ae2308734e50d58d4039a78add3d3c00'. Populate with: `tendcf lock cache-input --namespace evshared --repo <local-git-repo>`\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "Populate",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "lock-wrong-tree.import",
+     "message": "tendcf: ERROR: pinned input 'evshared': commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 in $ATTEMPT/foreign-origin has tree 79a7d6a7ae2308734e50d58d4039a78add3d3c06, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c00",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "has tree",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "renamed-entry.seed",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "renamed-entry.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops-wrong-tree/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-renamed/79a7d6a7ae2308734e50d58d4039a78add3d3c00: got 79a7d6a7ae2308734e50d58d4039a78add3d3c06, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c00 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "lock-wrong-rev.import",
+     "message": "tendcf: ERROR: git verify commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526860 failed (exit 128): fatal: Needed a single revision",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "verify commit",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "lock-wrong-rev.verify",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "lock-wrong-rev.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops-wrong-rev/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-baseline/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:e3cf2f0ef383eccf93f758564e895c70323e60da6a00f7093b008ac438bc93c8",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "command": "check",
+     "detail": "compile output does not depend on the locked commit id",
+     "expected": "true",
+     "id": "lock-wrong-rev.same-goal-digest",
+     "observed": "true"
+    },
+    {
+     "command": "check",
+     "detail": "other tree=0ca3d57cb32ed17a91a451f9390ebe8912a8ba4f",
+     "expected": "true",
+     "id": "input.substitute-tree-differs",
+     "observed": "true"
+    },
+    {
+     "cache_changed": false,
+     "command": "lock fetch",
+     "exit": 2,
+     "expected": "refused",
+     "id": "network.fetch-missing-origin",
+     "message": "tendcf: ERROR: fetch pinned input 'evshared' (https://github.com/frdminc/tendcf-evidence-missing-origin ref 'main'): git fetch failed (exit 128): fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "fetch pinned input",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock fetch",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "network.fetch-public-tendcf-pin",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "command": "check",
+     "detail": "",
+     "expected": "true",
+     "id": "source.unmodified-after-run",
+     "observed": "true"
+    }
+   ],
+   "digests": {
+    "example_goal": "3c8b36d8803e8bb31d9295ecd91473662f03c05f161d30a13fda48ea23b20e7c",
+    "example_projection": "73596897a5181f8db8c1a76cf833f11f609459648f1fb03a3ad29a5aea98050c",
+    "foreign_rev": "f2f2f1fcb7fca218d22a74114c9ebdc5a5526868",
+    "foreign_tree": "79a7d6a7ae2308734e50d58d4039a78add3d3c06",
+    "pinned_goal": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751",
+    "pinned_projection": "9366208d00c4c0762d12206e6ab4d780b6504a202a50f1d4dd490b1d4af57a34",
+    "site_lock": "6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c"
+   },
+   "failed_cases": [],
+   "input_availability": "source revision retrieved",
+   "inputs": {
+    "example_site_sha256": {
+     "device-trust.json": "48b2b486a3f151679acc4c8d9816aacfc276907dbb3c5329a6f5b5f5767e7df4",
+     "launchd-writers.yml": "251294271b063a5b3f2b8e17b2688d6589843d116f35a946af3bca8d684c4947",
+     "roles.yml": "e2323c00ed7df98335f22ba546cb40f0ef7c662487fe22a5e726a3b8d3cf8738",
+     "services.yml": "0a4207a7a5fbd8a0c9ad98de2c513290a3e565d23d4cc15b615c1ac6964dadcf",
+     "site.nix": "32f72a9d58df192806c502917486e67d81848eeb21a6b9a7c6fbef24511121bb"
+    },
+    "rev": "f3a2dc3dca5f2b5154379ab5333b148f5e0d24eb",
+    "subtrees": {
+     "compiler": "6206aba65b5f10aa8b5e351ddb967c6f70ee7542",
+     "plugins": "35d0944d468adf0aa75ccabbe0c4a99aad95082d",
+     "schema": "cb8654bdf15fa936ece2666eb611e99480923af4",
+     "tools": "7fac7c1775b29b8cf2f0e66c98bfaf36d733e225"
+    },
+    "tree": "65843cd9f52dd291b513f30bcb2abd0d76472eb9",
+    "uv_lock_sha256": "912a93a11e881ed275e00cb34e04abf453bd00c07a7fc6591032a7229c786361"
+   },
+   "outcome": "pass",
+   "seconds": 28.6,
+   "source": "https://github.com/frdminc/tendcf",
+   "started": "2026-11-30T01:41:21+00:00",
+   "toolchain": {
+    "git": "git version 2.56.1",
+    "implementation": "CPython",
+    "packages": {
+     "attrs": "26.1.0",
+     "jsonschema": "4.26.0",
+     "jsonschema-specifications": "2025.9.1",
+     "pyyaml": "6.0.3",
+     "referencing": "0.37.0",
+     "rfc8785": "0.1.4",
+     "rpds-py": "2026.9.1",
+     "tendcf": "0.0.1",
+     "typing_extensions": "4.16.0"
+    },
+    "python": "3.12.3",
+    "uv": "uv 0.13.10 (aarch64-unknown-linux-gnu)"
+   }
+  },
+  {
+   "attempt": 2,
+   "cases": [
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "example.compile",
+     "message": "tendcf: note: 1 `requires` of kind 'path' on host 'mac' not checked: those tokens are provided by site registries the compiler is not wired to yet\ntendcf: note: 1 `requires` of kind 'secret' on host 'mac' not checked: those tokens are provided by site registries the compiler is not wired to yet",
+     "observed": "accepted",
+     "output_sha256": "3c8b36d8803e8bb31d9295ecd91473662f03c05f161d30a13fda48ea23b20e7c"
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "example.project",
+     "message": "tendcf: note: 1 `requires` of kind 'path' on host 'mac' not checked: those tokens are provided by site registries the compiler is not wired to yet\ntendcf: note: 1 `requires` of kind 'secret' on host 'mac' not checked: those tokens are provided by site registries the compiler is not wired to yet",
+     "observed": "accepted",
+     "output_sha256": "73596897a5181f8db8c1a76cf833f11f609459648f1fb03a3ad29a5aea98050c"
+    },
+    {
+     "command": "check",
+     "detail": "golden sha256=3c8b36d8803e8bb31d9295ecd91473662f03c05f161d30a13fda48ea23b20e7c",
+     "expected": "true",
+     "id": "example.goal-equals-committed-golden",
+     "observed": "true"
+    },
+    {
+     "command": "check",
+     "detail": "rfc8785.dumps(parsed) == bytes",
+     "expected": "true",
+     "id": "example.goal-is-canonical",
+     "observed": "true"
+    },
+    {
+     "command": "check",
+     "detail": "rev=f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 tree=79a7d6a7ae2308734e50d58d4039a78add3d3c06",
+     "expected": "true",
+     "id": "input.foreign-matches-pin",
+     "observed": "true"
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 1,
+     "expected": "refused",
+     "id": "cold.verify",
+     "message": "FAIL: pinned foreign input 'evshared' (tree 79a7d6a7ae2308734e50d58d4039a78add3d3c06) unavailable: cannot open offline input cache directory $ATTEMPT/cache-cold: [Errno 2] No such file or directory: '$ATTEMPT/cache-cold'. Populate the offline cache with: `tendcf lock cache-input --namespace evshared --repo <local-git-repo>`",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "Populate",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "cold.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (tree 79a7d6a7ae2308734e50d58d4039a78add3d3c06) unavailable: cannot open offline input cache directory $ATTEMPT/cache-cold: [Errno 2] No such file or directory: '$ATTEMPT/cache-cold'. Populate the offline cache with: `tendcf lock cache-input --namespace evshared --repo <local-git-repo>`\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "Populate",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "cold.import-missing-origin",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/origin-that-does-not-exist: [Errno 2] No such file or directory: '$ATTEMPT/origin-that-does-not-exist'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "baseline.import",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "baseline.verify",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "baseline.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-baseline/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "baseline.project",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-baseline/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "9366208d00c4c0762d12206e6ab4d780b6504a202a50f1d4dd490b1d4af57a34"
+    },
+    {
+     "command": "check",
+     "detail": "rfc8785.dumps(parsed) == bytes",
+     "expected": "true",
+     "id": "baseline.goal-is-canonical",
+     "observed": "true"
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "origin-gone.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-baseline/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "command": "check",
+     "detail": "warm cache, no origin",
+     "expected": "true",
+     "id": "origin-gone.same-goal-digest",
+     "observed": "true"
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "origin-gone.reimport",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/foreign-origin: [Errno 2] No such file or directory: '$ATTEMPT/foreign-origin'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "flipped-byte.seed",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 1,
+     "expected": "refused",
+     "id": "flipped-byte.verify",
+     "message": "FAIL: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-flipped-byte/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 7ccd300bce885686d0a5339f7174df1ea0d17143, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "flipped-byte.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-flipped-byte/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 7ccd300bce885686d0a5339f7174df1ea0d17143, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "flipped-byte.import-missing-origin",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/origin-that-does-not-exist: [Errno 2] No such file or directory: '$ATTEMPT/origin-that-does-not-exist'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "flipped-byte.import-wrong-origin",
+     "message": "tendcf: ERROR: git verify commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 failed (exit 128): fatal: Needed a single revision",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "verify commit",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "repaired",
+     "id": "flipped-byte.import-good-origin",
+     "message": "",
+     "observed": "repaired",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "flipped-byte.compile-after",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-flipped-byte/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "command": "check",
+     "detail": "after repair",
+     "expected": "true",
+     "id": "flipped-byte.same-goal-digest",
+     "observed": "true"
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "substituted-tree.seed",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 1,
+     "expected": "refused",
+     "id": "substituted-tree.verify",
+     "message": "FAIL: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-substituted-tree/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 0ca3d57cb32ed17a91a451f9390ebe8912a8ba4f, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "substituted-tree.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-substituted-tree/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 0ca3d57cb32ed17a91a451f9390ebe8912a8ba4f, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "substituted-tree.import-missing-origin",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/origin-that-does-not-exist: [Errno 2] No such file or directory: '$ATTEMPT/origin-that-does-not-exist'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "substituted-tree.import-wrong-origin",
+     "message": "tendcf: ERROR: git verify commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 failed (exit 128): fatal: Needed a single revision",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "verify commit",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "repaired",
+     "id": "substituted-tree.import-good-origin",
+     "message": "",
+     "observed": "repaired",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "substituted-tree.compile-after",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-substituted-tree/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "command": "check",
+     "detail": "after repair",
+     "expected": "true",
+     "id": "substituted-tree.same-goal-digest",
+     "observed": "true"
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "extra-file.seed",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 1,
+     "expected": "refused",
+     "id": "extra-file.verify",
+     "message": "FAIL: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-extra-file/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 5e3e93b92fb226dda5d4e4f53b36672ae344bccc, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "extra-file.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-extra-file/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 5e3e93b92fb226dda5d4e4f53b36672ae344bccc, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "extra-file.import-missing-origin",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/origin-that-does-not-exist: [Errno 2] No such file or directory: '$ATTEMPT/origin-that-does-not-exist'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "extra-file.import-wrong-origin",
+     "message": "tendcf: ERROR: git verify commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 failed (exit 128): fatal: Needed a single revision",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "verify commit",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "repaired",
+     "id": "extra-file.import-good-origin",
+     "message": "",
+     "observed": "repaired",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "extra-file.compile-after",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-extra-file/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "command": "check",
+     "detail": "after repair",
+     "expected": "true",
+     "id": "extra-file.same-goal-digest",
+     "observed": "true"
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "missing-file.seed",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 1,
+     "expected": "refused",
+     "id": "missing-file.verify",
+     "message": "FAIL: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-missing-file/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 1ac8f977ec64275140a50c036b1d91cabbc92682, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "missing-file.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-missing-file/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 1ac8f977ec64275140a50c036b1d91cabbc92682, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "missing-file.import-missing-origin",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/origin-that-does-not-exist: [Errno 2] No such file or directory: '$ATTEMPT/origin-that-does-not-exist'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "missing-file.import-wrong-origin",
+     "message": "tendcf: ERROR: git verify commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 failed (exit 128): fatal: Needed a single revision",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "verify commit",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "repaired",
+     "id": "missing-file.import-good-origin",
+     "message": "",
+     "observed": "repaired",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "missing-file.compile-after",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-missing-file/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "command": "check",
+     "detail": "after repair",
+     "expected": "true",
+     "id": "missing-file.same-goal-digest",
+     "observed": "true"
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "mode-change.seed",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 1,
+     "expected": "refused",
+     "id": "mode-change.verify",
+     "message": "FAIL: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-mode-change/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 0a4c18e09f2f05c7303fa6ff97383a4a7f82dc25, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "mode-change.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-mode-change/79a7d6a7ae2308734e50d58d4039a78add3d3c06: got 0a4c18e09f2f05c7303fa6ff97383a4a7f82dc25, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c06 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "mode-change.import-missing-origin",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/origin-that-does-not-exist: [Errno 2] No such file or directory: '$ATTEMPT/origin-that-does-not-exist'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "mode-change.import-wrong-origin",
+     "message": "tendcf: ERROR: git verify commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 failed (exit 128): fatal: Needed a single revision",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "verify commit",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "repaired",
+     "id": "mode-change.import-good-origin",
+     "message": "",
+     "observed": "repaired",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "mode-change.compile-after",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-mode-change/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "command": "check",
+     "detail": "after repair",
+     "expected": "true",
+     "id": "mode-change.same-goal-digest",
+     "observed": "true"
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "symlinked-entry.seed",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 1,
+     "expected": "refused",
+     "id": "symlinked-entry.verify",
+     "message": "FAIL: pinned foreign input 'evshared' (rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868, tree 79a7d6a7ae2308734e50d58d4039a78add3d3c06) not cached at $ATTEMPT/cache-symlinked-entry/79a7d6a7ae2308734e50d58d4039a78add3d3c06: cached tree for foreign input 'evshared' $ATTEMPT/cache-symlinked-entry/79a7d6a7ae2308734e50d58d4039a78add3d3c06 is a symlink (refused; must be a real directory). Populate with: `tendcf lock cache-input --namespace evshared --repo <local-git-repo>`",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "is a symlink (refused",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "symlinked-entry.compile",
+     "message": "e=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868, tree 79a7d6a7ae2308734e50d58d4039a78add3d3c06) not cached at $ATTEMPT/cache-symlinked-entry/79a7d6a7ae2308734e50d58d4039a78add3d3c06: cached tree for foreign input 'evshared' $ATTEMPT/cache-symlinked-entry/79a7d6a7ae2308734e50d58d4039a78add3d3c06 is a symlink (refused; must be a real directory). Populate with: `tendcf lock cache-input --namespace evshared --repo <local-git-repo>`\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "is a symlink (refused",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "symlinked-entry.import-missing-origin",
+     "message": "tendcf: ERROR: cannot resolve local git repository $ATTEMPT/origin-that-does-not-exist: [Errno 2] No such file or directory: '$ATTEMPT/origin-that-does-not-exist'",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cannot resolve local git repository",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "symlinked-entry.import-wrong-origin",
+     "message": "tendcf: ERROR: git verify commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 failed (exit 128): fatal: Needed a single revision",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "verify commit",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "symlinked-entry.import-good-origin",
+     "message": "tendcf: ERROR: refusing symlinked cache entry at $ATTEMPT/cache-symlinked-entry/79a7d6a7ae2308734e50d58d4039a78add3d3c06",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "refusing symlinked cache entry",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "symlinked-entry.compile-after",
+     "message": "e=evidence source=cli private=$ATTEMPT/ops/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868, tree 79a7d6a7ae2308734e50d58d4039a78add3d3c06) not cached at $ATTEMPT/cache-symlinked-entry/79a7d6a7ae2308734e50d58d4039a78add3d3c06: cached tree for foreign input 'evshared' $ATTEMPT/cache-symlinked-entry/79a7d6a7ae2308734e50d58d4039a78add3d3c06 is a symlink (refused; must be a real directory). Populate with: `tendcf lock cache-input --namespace evshared --repo <local-git-repo>`\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "is a symlink (refused",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "lock-wrong-tree.compile",
+     "message": "s-wrong-tree/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868, tree 79a7d6a7ae2308734e50d58d4039a78add3d3c00) not cached at $ATTEMPT/cache-baseline/79a7d6a7ae2308734e50d58d4039a78add3d3c00: cannot open cached tree for foreign input 'evshared' $ATTEMPT/cache-baseline/79a7d6a7ae2308734e50d58d4039a78add3d3c00: [Errno 2] No such file or directory: '79a7d6a7ae2308734e50d58d4039a78add3d3c00'. Populate with: `tendcf lock cache-input --namespace evshared --repo <local-git-repo>`\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "Populate",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "lock-wrong-tree.import",
+     "message": "tendcf: ERROR: pinned input 'evshared': commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526868 in $ATTEMPT/foreign-origin has tree 79a7d6a7ae2308734e50d58d4039a78add3d3c06, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c00",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "has tree",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": true,
+     "command": "lock cache-input",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "renamed-entry.seed",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 1,
+     "expected": "refused",
+     "id": "renamed-entry.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops-wrong-tree/tendcf-private-evidence public=none\ntendcf: REFUSED: pinned foreign input 'evshared' (input 'evshared', rev f2f2f1fcb7fca218d22a74114c9ebdc5a5526868): cached tree hash mismatch at $ATTEMPT/cache-renamed/79a7d6a7ae2308734e50d58d4039a78add3d3c00: got 79a7d6a7ae2308734e50d58d4039a78add3d3c06, expected 79a7d6a7ae2308734e50d58d4039a78add3d3c00 (tampered or corrupt offline cache; re-import with `tendcf lock cache-input`)\ntendcf: 1 finding(s); no goal file written",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "cached tree hash mismatch",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock cache-input",
+     "exit": 2,
+     "expected": "refused",
+     "id": "lock-wrong-rev.import",
+     "message": "tendcf: ERROR: git verify commit f2f2f1fcb7fca218d22a74114c9ebdc5a5526860 failed (exit 128): fatal: Needed a single revision",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "verify commit",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock verify",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "lock-wrong-rev.verify",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "cache_changed": false,
+     "command": "compile",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "lock-wrong-rev.compile",
+     "message": "tendcf: workspace: site=evidence source=cli private=$ATTEMPT/ops-wrong-rev/tendcf-private-evidence public=none\ntendcf: note: pinned input 'evshared': ignored private-only file(s) in foreign input ($ATTEMPT/cache-baseline/79a7d6a7ae2308734e50d58d4039a78add3d3c06/roles.yml); foreign inputs supply services.yml recipes only\ntendcf: note: verified pinned foreign input(s) [evshared@79a7d6a7ae23] from offline input cache against site.lock sha256:e3cf2f0ef383eccf93f758564e895c70323e60da6a00f7093b008ac438bc93c8",
+     "observed": "accepted",
+     "output_sha256": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751"
+    },
+    {
+     "command": "check",
+     "detail": "compile output does not depend on the locked commit id",
+     "expected": "true",
+     "id": "lock-wrong-rev.same-goal-digest",
+     "observed": "true"
+    },
+    {
+     "command": "check",
+     "detail": "other tree=0ca3d57cb32ed17a91a451f9390ebe8912a8ba4f",
+     "expected": "true",
+     "id": "input.substitute-tree-differs",
+     "observed": "true"
+    },
+    {
+     "cache_changed": false,
+     "command": "lock fetch",
+     "exit": 2,
+     "expected": "refused",
+     "id": "network.fetch-missing-origin",
+     "message": "tendcf: ERROR: fetch pinned input 'evshared' (https://github.com/frdminc/tendcf-evidence-missing-origin ref 'main'): git fetch failed (exit 128): fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+     "observed": "refused",
+     "output_sha256": null,
+     "reason_expected": "fetch pinned input",
+     "reason_matched": true
+    },
+    {
+     "cache_changed": false,
+     "command": "lock fetch",
+     "exit": 0,
+     "expected": "accepted",
+     "id": "network.fetch-public-tendcf-pin",
+     "message": "",
+     "observed": "accepted",
+     "output_sha256": null
+    },
+    {
+     "command": "check",
+     "detail": "",
+     "expected": "true",
+     "id": "source.unmodified-after-run",
+     "observed": "true"
+    }
+   ],
+   "digests": {
+    "example_goal": "3c8b36d8803e8bb31d9295ecd91473662f03c05f161d30a13fda48ea23b20e7c",
+    "example_projection": "73596897a5181f8db8c1a76cf833f11f609459648f1fb03a3ad29a5aea98050c",
+    "foreign_rev": "f2f2f1fcb7fca218d22a74114c9ebdc5a5526868",
+    "foreign_tree": "79a7d6a7ae2308734e50d58d4039a78add3d3c06",
+    "pinned_goal": "7ed6fb132255a197d830db764eda669102b7f2b311b375c571636281c1342751",
+    "pinned_projection": "9366208d00c4c0762d12206e6ab4d780b6504a202a50f1d4dd490b1d4af57a34",
+    "site_lock": "6602c58a9e98a07a6af5301c1ff75fbf6a1f19818d9ca508f0ea71a861618e9c"
+   },
+   "failed_cases": [],
+   "input_availability": "source revision retrieved",
+   "inputs": {
+    "example_site_sha256": {
+     "device-trust.json": "48b2b486a3f151679acc4c8d9816aacfc276907dbb3c5329a6f5b5f5767e7df4",
+     "launchd-writers.yml": "251294271b063a5b3f2b8e17b2688d6589843d116f35a946af3bca8d684c4947",
+     "roles.yml": "e2323c00ed7df98335f22ba546cb40f0ef7c662487fe22a5e726a3b8d3cf8738",
+     "services.yml": "0a4207a7a5fbd8a0c9ad98de2c513290a3e565d23d4cc15b615c1ac6964dadcf",
+     "site.nix": "32f72a9d58df192806c502917486e67d81848eeb21a6b9a7c6fbef24511121bb"
+    },
+    "rev": "f3a2dc3dca5f2b5154379ab5333b148f5e0d24eb",
+    "subtrees": {
+     "compiler": "6206aba65b5f10aa8b5e351ddb967c6f70ee7542",
+     "plugins": "35d0944d468adf0aa75ccabbe0c4a99aad95082d",
+     "schema": "cb8654bdf15fa936ece2666eb611e99480923af4",
+     "tools": "7fac7c1775b29b8cf2f0e66c98bfaf36d733e225"
+    },
+    "tree": "65843cd9f52dd291b513f30bcb2abd0d76472eb9",
+    "uv_lock_sha256": "912a93a11e881ed275e00cb34e04abf453bd00c07a7fc6591032a7229c786361"
+   },
+   "outcome": "pass",
+   "seconds": 28.8,
+   "source": "https://github.com/frdminc/tendcf",
+   "started": "2026-11-30T01:41:49+00:00",
+   "toolchain": {
+    "git": "git version 2.56.1",
+    "implementation": "CPython",
+    "packages": {
+     "attrs": "26.1.0",
+     "jsonschema": "4.26.0",
+     "jsonschema-specifications": "2025.9.1",
+     "pyyaml": "6.0.3",
+     "referencing": "0.37.0",
+     "rfc8785": "0.1.4",
+     "rpds-py": "2026.9.1",
+     "tendcf": "0.0.1",
+     "typing_extensions": "4.16.0"
+    },
+    "python": "3.12.3",
+    "uv": "uv 0.13.10 (aarch64-unknown-linux-gnu)"
+   }
+  }
+ ],
+ "builder": {
+  "ci": {
+   "GITHUB_JOB": "rebuild",
+   "GITHUB_REPOSITORY": "frdminc/tendcf",
+   "GITHUB_RUN_ATTEMPT": "1",
+   "GITHUB_RUN_ID": "46336342548",
+   "GITHUB_SHA": "f5d82cb4cd4d1025790b285707c8973f43050d5c",
+   "GITHUB_WORKFLOW_REF": "frdminc/tendcf/.github/workflows/evidence-rebuild.yml@refs/heads/research/evidence-rebuild",
+   "ImageOS": "ubuntu24-arm64",
+   "ImageVersion": "20261122.193.1",
+   "RUNNER_ARCH": "ARM64",
+   "RUNNER_ENVIRONMENT": "github-hosted",
+   "RUNNER_NAME": "GitHub Actions 1000009902",
+   "RUNNER_OS": "Linux"
+  },
+  "label": "github-ubuntu-24.04-arm",
+  "machine": "aarch64",
+  "provider": "github-hosted",
+  "release": "7.0.0-1020-azure",
+  "system": "Linux"
+ },
+ "network_probes": true,
+ "pinned_rev": "f3a2dc3dca5f2b5154379ab5333b148f5e0d24eb",
+ "runner_sha256": "183f1fe71dd08f153aef082a9dc79d7eab55b166f34b2e3298977f37914e1b3d",
+ "schema": "tendcf-rebuild-evidence/1"
+}
