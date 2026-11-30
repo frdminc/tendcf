@@ -994,6 +994,30 @@ def test_private_and_foreign_interlock_multi_claimant_id_and_class_reported_in_b
         assert "Resolution:" in id_findings[0]
         for origin in (fx.origin("priv-a"), foreign_origin):
             assert _names(cls_findings[0], origin), (origin, cls_findings[0])
+        assert "interlock 'alice--net'" in cls_findings[0]
+        assert "Resolution:" in cls_findings[0]
+
+    # PR #146 R2 M1: distinct interlock IDs colliding on a composed defines_class must each be
+    # named alongside their own source origin.
+    priv_one = _interlock("private-net", "alice__ready", tag="priv-one")
+    priv_two = _interlock("another-net", "alice__ready", tag="priv-two")
+    for priv_order in ((priv_one, priv_two), (priv_two, priv_one)):
+        fx = _fixture(core=list(priv_order))
+        assert validate_site_model(fx.model, schemas) == []
+        findings = _refusal(
+            fx.model,
+            schemas,
+            overrides={"alice": foreign_dir_a, "bob": foreign_dir_b},
+            site_lock=lock,
+        )
+        cls_findings = [f for f in findings if "namespaced defines_class 'alice__ready' collides" in f]
+        assert len(cls_findings) == 1, findings
+        for expected_pair in (
+            f"interlock 'private-net' ({fx.origin('priv-one')})",
+            f"interlock 'another-net' ({fx.origin('priv-two')})",
+            f"interlock 'alice--net' (override 'alice' ({foreign_origin}))",
+        ):
+            assert expected_pair in cls_findings[0], (expected_pair, cls_findings[0])
         assert "Resolution:" in cls_findings[0]
 
 

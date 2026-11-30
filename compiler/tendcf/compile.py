@@ -950,7 +950,7 @@ def _compose_foreign_inputs(
     merged_services: list[dict[str, Any]] = []
     merged_sources: dict[int, tuple[Path, int | None]] = {}
     seen_interlock_ids: dict[str, list[str]] = {}
-    seen_defines_classes: dict[str, list[str]] = {}
+    seen_defines_classes: dict[str, list[tuple[str, str]]] = {}
     foreign_interlock_ids: set[str] = set()
     foreign_defines_classes: set[str] = set()
 
@@ -975,7 +975,8 @@ def _compose_foreign_inputs(
                         seen_interlock_ids.setdefault(iid, []).append(il_where)
                     dc = il_copy.get("defines_class")
                     if isinstance(dc, str):
-                        seen_defines_classes.setdefault(dc, []).append(il_where)
+                        owner_id = iid if isinstance(iid, str) else "<unnamed>"
+                        seen_defines_classes.setdefault(dc, []).append((owner_id, il_where))
                 new_interlocks.append(il_copy)
             b_copy["interlocks"] = new_interlocks
         merged_bundles[bname] = b_copy
@@ -1150,7 +1151,9 @@ def _compose_foreign_inputs(
                                 bundle_errors = True
                                 il_valid = False
                             else:
-                                seen_defines_classes.setdefault(ns_dc, []).append(foreign_il_origin)
+                                seen_defines_classes.setdefault(ns_dc, []).append(
+                                    (ns_iid, foreign_il_origin)
+                                )
                                 foreign_defines_classes.add(ns_dc)
                                 if len(seen_defines_classes[ns_dc]) > 1:
                                     bundle_errors = True
@@ -1274,10 +1277,11 @@ def _compose_foreign_inputs(
     for ns_dc in sorted(foreign_defines_classes):
         claimants = seen_defines_classes[ns_dc]
         if len(claimants) > 1:
-            locs = ", ".join(sorted(claimants))
+            ordered = sorted(claimants, key=lambda pair: (pair[0], pair[1]))
+            writers = ", ".join(f"interlock {oid!r} ({owhere})" for oid, owhere in ordered)
             errors.append(
-                f"namespaced defines_class {ns_dc!r} collides across {len(claimants)} "
-                f"declarations ({locs}). Resolution: give each interlock a distinct "
+                f"namespaced defines_class {ns_dc!r} collides across {len(ordered)} "
+                f"interlocks: {writers}. Resolution: give each interlock a distinct "
                 "`defines_class` or change the foreign input's namespace"
             )
 
