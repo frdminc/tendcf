@@ -181,6 +181,12 @@ class FakeGuest:
         if len(cmd) >= 2 and cmd[0].endswith("tendcf-install.sh"):
             sub = cmd[1]
             if sub == "run-once":
+                if self.inv_bytes is None:
+                    return drv.Result(
+                        1,
+                        "",
+                        "tendcf-install: no CMDB data: run install --data FILE or data FILE first\n",
+                    )
                 return self._apply_policy()
             if sub == "enable":
                 self.execd_loaded = True
@@ -193,10 +199,12 @@ class FakeGuest:
             if sub == "data":
                 self.tombstone = cmd[2].endswith("host_specific-absent.json")
                 return drv.Result(0, "tendcf-install: data updated\n", "")
+        if cmd[:2] == [f"{drv.TENDCF_PREFIX}/bin/cf-agent", "--no-augments"]:
+            return self._apply_policy()
         if cmd == [f"{drv.TENDCF_PREFIX}/bin/cf-execd", "--once"]:
             self.execd_calls += 1
-            if self.execd_calls == 1:
-                # Simulate default 1-minute ifelapsed skipping immediate repair
+            if self.execd_calls == 2:
+                # Simulate default 1-minute ifelapsed skipping second immediate repair
                 return drv.Result(0, "", "")
             return self._apply_policy()
         raise AssertionError(f"unexpected guest command: {argv!r}")

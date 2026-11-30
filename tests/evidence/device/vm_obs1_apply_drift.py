@@ -333,6 +333,22 @@ class VmHost:
             wait_running_s=wait_running_s,
         )
 
+    def apply_direct_cf_agent(self, label: str, *, wait_running_s: float = 0.0) -> dict[str, Any]:
+        return self._run_agent(
+            label,
+            [
+                "sudo",
+                "-n",
+                f"{drv.TENDCF_PREFIX}/bin/cf-agent",
+                "--no-augments",
+                "-K",
+                "-I",
+                "-f",
+                f"{self.workdir}/inputs/promises.cf",
+            ],
+            wait_running_s=wait_running_s,
+        )
+
     def execd_once(self, label: str, *, wait_running_s: float = 5.0) -> dict[str, Any]:
         return self._run_agent(
             label,
@@ -412,11 +428,12 @@ class VmHost:
         reloaded: bool,
         loaded: bool = True,
         refusal: bool = False,
+        expected_rc: int = 0,
     ) -> None:
         self.rec.check(
             what,
             {
-                "exit_status": 0,
+                "exit_status": expected_rc,
                 "plist_sha256": sha,
                 "loaded": loaded,
                 "reloaded": reloaded,
@@ -553,7 +570,7 @@ def scenarios(rec: lib.Recorder, host: VmHost) -> None:
     host.chmod_inventory("600")
     host.observe("HARNESS ACTION: restore mode 600 on host_specific.json")
 
-    # 8. Missing inventory
+    # 8. Missing inventory: compare tendcf-install.sh run-once preflight vs direct cf-agent (execd path)
     rec.scenario("missing-inventory", "real-macos-vm-launchd")
     host.drift_plist()
     host.unlink_inventory()
@@ -561,42 +578,73 @@ def scenarios(rec: lib.Recorder, host: VmHost) -> None:
     host.last_launchd = miss_obs["launchd"]
     miss_bad_plist = miss_obs["resources"][host.plist_name]
     rec.check("inventory missing on disk", False, miss_obs["resources"][host.inv_name]["exists"])
-    miss_run = host.apply("apply with missing inventory", wait_running_s=0.0)
+
+    # 8a. Wrapper path: tendcf-install.sh run-once fails closed before invoking cf-agent
+    miss_wrap = host.apply("apply via tendcf-install.sh run-once with missing inventory", wait_running_s=0.0)
     host.check_run(
-        miss_run,
-        "leaves drifted plist and pid untouched with no refusal line (silent missing inventory)",
+        miss_wrap,
+        "tendcf-install.sh run-once fails closed (exit 1) and leaves drifted plist/pid untouched",
         sha=miss_bad_plist.get("sha256"),
         reloaded=False,
         refusal=False,
+        expected_rc=1,
     )
-    rec.check("drifted plist untouched (inode, mtime)", identity(miss_bad_plist), identity(miss_run["plist"]))
-    rec.check("launchd pid untouched when inventory missing", miss_obs["launchd"].get("pid"), miss_run["launchd"].get("pid"))
+    rec.check(
+        "tendcf-install.sh reports missing CMDB data",
+        True,
+        any("no CMDB data" in line for line in miss_wrap["output"]),
+    )
+    rec.check("drifted plist untouched after wrapper preflight (inode, mtime)", identity(miss_bad_plist), identity(miss_wrap["plist"]))
+    rec.check("launchd pid untouched after wrapper preflight", miss_obs["launchd"].get("pid"), miss_wrap["launchd"].get("pid"))
+
+    # 8b. Direct cf-agent path (as scheduled by cf-execd without wrapper preflight): exits 0 silently
+    miss_direct = host.apply_direct_cf_agent(
+        "apply via direct cf-agent (promises.cf) with missing inventory", wait_running_s=0.0
+    )
+    host.check_run(
+        miss_direct,
+        "direct cf-agent exits 0 silently and leaves drifted plist/pid untouched",
+        sha=miss_bad_plist.get("sha256"),
+        reloaded=False,
+        refusal=False,
+        expected_rc=0,
+    )
+    rec.check("drifted plist untouched after direct cf-agent (inode, mtime)", identity(miss_bad_plist), identity(miss_direct["plist"]))
+    rec.check("launchd pid untouched after direct cf-agent", miss_obs["launchd"].get("pid"), miss_direct["launchd"].get("pid"))
+
     host.write_inventory(host.good_inventory_bytes)
     host.observe("HARNESS ACTION: restore host_specific.json after missing-inventory test")
     miss_rec = host.apply("apply after restoring missing inventory")
     host.check_run(miss_rec, "recovers and reloads after inventory restored", sha=good, reloaded=True)
 
-    # 9. Real scheduled cf-execd --once (no -K) across ifelapsed window + org.tendcf.execd enable
+    # 9. Real scheduled cf-execd --once (no -K) across ifelapsed lock window + org.tendcf.execd enable
     rec.scenario("scheduled-cf-execd-once-and-ifelapsed", "real-macos-vm-cf-execd")
     host.drift_plist()
-    ex_drift = host.observe("HARNESS ACTION: drift plist right after run-once (inside ifelapsed)")
-    host.last_launchd = ex_drift["launchd"]
-    ex_bad_sha = ex_drift["resources"][host.plist_name].get("sha256")
-    ex_imm = host.execd_once("cf-execd --once immediately after run-once", wait_running_s=3.0)
-    rec.check("cf-execd --once immediate run exits 0", 0, ex_imm["rc"])
-    if ex_imm["plist"].get("sha256") == good:
-        # Record honestly if cf-execd --once repaired immediately (e.g. ifelapsed=0 or >1m elapsed).
-        rec.step("ifelapsed observation", note="repaired on immediate cf-execd --once")
-        rec.check("cf-execd --once repaired drift", good, ex_imm["plist"].get("sha256"))
+    ex1_drift = host.observe("HARNESS ACTION: drift plist before first cf-execd --once")
+    host.last_launchd = ex1_drift["launchd"]
+    ex1 = host.execd_once("first cf-execd --once (establishes promise locks)", wait_running_s=5.0)
+    host.check_run(ex1, "first cf-execd --once repairs drift and reloads in launchd", sha=good, reloaded=True)
+
+    # Immediately drift again inside CFEngine's default 1-minute ifelapsed lock window.
+    host.drift_plist()
+    ex2_drift = host.observe("HARNESS ACTION: drift plist immediately after first cf-execd --once (inside ifelapsed)")
+    host.last_launchd = ex2_drift["launchd"]
+    ex2_bad_sha = ex2_drift["resources"][host.plist_name].get("sha256")
+    ex2_imm = host.execd_once("second cf-execd --once immediately (inside ifelapsed)", wait_running_s=2.0)
+    rec.check("second cf-execd --once exits 0", 0, ex2_imm["rc"])
+    if ex2_imm["plist"].get("sha256") == good:
+        rec.step("ifelapsed observation", note="second immediate cf-execd --once repaired without lock suppression")
+        rec.check("second cf-execd --once repaired drift", good, ex2_imm["plist"].get("sha256"))
     else:
-        # Default CFEngine ifelapsed=1m skipped the immediate file promise; wait past 1m and confirm repair!
-        rec.check("immediate cf-execd --once skipped inside ifelapsed window", ex_bad_sha, ex_imm["plist"].get("sha256"))
+        rec.step("ifelapsed observation", note="second immediate cf-execd --once suppressed by CFEngine ifelapsed lock")
+        rec.check("second cf-execd --once skipped inside ifelapsed window", ex2_bad_sha, ex2_imm["plist"].get("sha256"))
+        rec.check("no reload while suppressed by ifelapsed", False, ex2_imm["reloaded"])
         if host.ifelapsed_wait_s > 0:
             time.sleep(host.ifelapsed_wait_s)
-        ex_after = host.execd_once(
-            f"cf-execd --once after {host.ifelapsed_wait_s:.0f}s wait", wait_running_s=5.0
+        ex3_after = host.execd_once(
+            f"third cf-execd --once after {host.ifelapsed_wait_s:.0f}s wait", wait_running_s=5.0
         )
-        host.check_run(ex_after, "cf-execd --once repairs drift once ifelapsed clears", sha=good, reloaded=True)
+        host.check_run(ex3_after, "cf-execd --once repairs drift once ifelapsed expires", sha=good, reloaded=True)
 
     # Enable org.tendcf.execd LaunchDaemon and verify root ownership + running state.
     en = drv.rssh(host.ctx, host.t, ["sudo", "-n", host.installer, "enable"], timeout=120)
