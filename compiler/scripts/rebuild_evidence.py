@@ -768,6 +768,48 @@ def case_inventory(network: bool) -> dict[str, str]:
     return out
 
 
+INPUT_KEYS = ("rev", "tree", "subtrees", "uv_lock_sha256", "example_site_sha256")
+TOOLCHAIN_KEYS = ("python", "implementation", "packages", "git", "uv")
+BUILDER_KEYS = ("label", "provider", "system", "machine")
+
+
+def case_command(case_id: str, expected: str) -> str:
+    """The kind of command behind a case; an attempt may not record it as another."""
+    if expected == "true":
+        return "check"
+    if case_id.endswith((".compile", ".project", ".compile-after")):
+        return "compile"
+    if case_id.endswith(".verify"):
+        return "lock verify"
+    return "lock fetch" if case_id.startswith("network.fetch-") else "lock cache-input"
+
+
+def identity_defects(record: dict) -> list[str]:
+    """Identity a record must state, so removing it everywhere cannot look like agreement."""
+    builder = record.get("builder") or {}
+    out = [f"missing builder {k}" for k in BUILDER_KEYS if not builder.get(k)]
+    out += [f"missing {k}" for k in ("runner_sha256", "pinned_rev") if not record.get(k)]
+    if builder.get("provider") != "local":
+        ci = builder.get("ci") or {}
+        out += [f"missing builder ci {k}" for k in ("GITHUB_SHA", "GITHUB_RUN_ID", "RUNNER_NAME")
+                if not ci.get(k)]
+    for a in record.get("attempts", []):
+        where = f"attempt {a.get('attempt')}:"
+        out += [f"{where} missing {k}" for k in ("source", "input_availability") if not a.get(k)]
+        if not isinstance(a.get("failed_cases"), list):
+            out.append(f"{where} missing failed_cases")
+        inputs = a.get("inputs") or {}
+        out += [f"{where} missing input {k}" for k in INPUT_KEYS if not inputs.get(k)]
+        subtrees = inputs.get("subtrees") or {}
+        out += [f"{where} missing subtree {k}" for k in SUBTREES if not subtrees.get(k)]
+        tools = a.get("toolchain") or {}
+        out += [f"{where} missing toolchain {k}" for k in TOOLCHAIN_KEYS if not tools.get(k)]
+        # The record's own pin, which --rev may set, not the script's default.
+        if inputs.get("rev") != record.get("pinned_rev"):
+            out.append(f"{where} observed rev differs from the record's pinned_rev")
+    return out
+
+
 def attempt_defects(attempt: dict, network: bool) -> list[str]:
     """Omissions, repeats, and raw fields that contradict a row's classification."""
     cases = attempt.get("cases", [])
@@ -782,10 +824,17 @@ def attempt_defects(attempt: dict, network: bool) -> list[str]:
         name = str(c.get("id"))
         if name in inventory and c.get("expected") != inventory[name]:
             out.append(f"{name}: expected {c.get('expected')}, study expects {inventory[name]}")
-        if inventory.get(name) == "true":
-            if c.get("command") != "check":
-                out.append(f"{name}: not recorded as a check")
+        if name not in inventory:
             continue
+        command = case_command(name, inventory[name])
+        if c.get("command") != command:
+            out.append(f"{name}: recorded as {c.get('command')}, study runs {command}")
+        if command == "check":
+            continue
+        if inventory[name] == "refused" and not c.get("reason_expected"):
+            out.append(f"{name}: reason_expected not recorded")
+        if "output_sha256" not in c:
+            out.append(f"{name}: output_sha256 not recorded")
         seen, code, changed = c.get("observed"), c.get("exit"), c.get("cache_changed")
         output = c.get("output_sha256")
         compiles = name.endswith((".compile", ".project", ".compile-after"))
@@ -867,6 +916,7 @@ def compare(records: list[dict], expect: tuple[str, ...] = (),
             structural.append(f"{label}: unknown record schema")
         same("pinned_rev", rec.get("pinned_rev"), label)
         same("runner_sha256", rec.get("runner_sha256"), label)
+        structural.extend(f"{label}: {d}" for d in identity_defects(rec))
         if not rec.get("attempts"):
             structural.append(f"{label}: no attempts")
         numbers = [a.get("attempt") for a in rec.get("attempts", [])]
@@ -876,7 +926,8 @@ def compare(records: list[dict], expect: tuple[str, ...] = (),
             structural.append(f"{label}: network_probes is not {network_study}")
         for a in rec.get("attempts", []):
             where = f"{label}#{a.get('attempt')}"
-            cases = a.get("cases", [])
+            # attempt_defects reports a row without an id; the rest needs a name for it.
+            cases = [{**c, "id": str(c.get("id"))} for c in a.get("cases", [])]
             bad = [c for c in cases if case_failed(c)]
             passed = bool(cases) and not bad and "error" not in a
             outcome = "pass" if passed else "fail"

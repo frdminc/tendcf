@@ -391,6 +391,68 @@ def test_compare_rejects_incomplete_or_contradictory_studies(damage) -> None:
     assert ev.compare(records)["agreement"] is False
 
 
+def _first(record: dict, case_id: str) -> dict:
+    return next(c for c in record["attempts"][0]["cases"] if c["id"] == case_id)
+
+
+def _each_attempt(records: list, change) -> None:
+    for record in records:
+        for attempt in record["attempts"]:
+            change(attempt)
+
+
+@pytest.mark.parametrize("damage", [
+    lambda rs: (_first(rs[0], "cold.verify").update(command="check"),
+                _first(rs[0], "cold.verify").pop("reason_matched")),
+    lambda rs: _first(rs[0], "cold.verify").update(command="check"),
+    lambda rs: _first(rs[0], "cold.verify").pop("reason_matched"),
+    lambda rs: _first(rs[0], "cold.verify").pop("reason_expected"),
+    lambda rs: _first(rs[0], "cold.compile").pop("output_sha256"),
+    lambda rs: _first(rs[0], "baseline.verify").update(command="compile"),
+    lambda rs: _first(rs[0], "cold.compile").pop("id"),
+], ids=["refusal-as-check", "command", "reason-matched", "reason-expected", "no-output-key",
+        "wrong-command", "no-id"])
+def test_compare_rejects_one_damaged_row_in_one_record(damage) -> None:
+    """R2 M2: a missing measurement is not a measured null."""
+    records = _archived()
+    damage(records)
+    assert ev.compare(records)["agreement"] is False
+
+
+@pytest.mark.parametrize("damage", [
+    lambda rs: _each_attempt(rs, lambda a: a.pop("inputs")),
+    *[lambda rs, k=k: _each_attempt(rs, lambda a: a["inputs"].pop(k))
+      for k in ev.INPUT_KEYS],
+    *[lambda rs, k=k: _each_attempt(rs, lambda a: a["inputs"]["subtrees"].pop(k))
+      for k in ev.SUBTREES],
+    *[lambda rs, k=k: _each_attempt(rs, lambda a: a["toolchain"].pop(k))
+      for k in ev.TOOLCHAIN_KEYS],
+    *[lambda rs, k=k: _each_attempt(rs, lambda a: a.pop(k))
+      for k in ("source", "input_availability", "failed_cases")],
+    *[lambda rs, k=k: [r.pop(k) for r in rs] for k in ("runner_sha256", "pinned_rev")],
+    *[lambda rs, k=k: [r["builder"].pop(k) for r in rs] for k in ev.BUILDER_KEYS],
+    *[lambda rs, k=k: [r["builder"]["ci"].pop(k) for r in rs if "ci" in r["builder"]]
+      for k in ("GITHUB_SHA", "GITHUB_RUN_ID", "RUNNER_NAME")],
+    lambda rs: [r.update(pinned_rev="0" * 40) for r in rs],
+    lambda rs: rs[0]["attempts"][0]["inputs"].update(rev="0" * 40),
+])
+def test_compare_requires_input_and_builder_identity(damage) -> None:
+    """R2 M1: removing identity from every record must not look like agreement."""
+    records = _archived()
+    damage(records)
+    assert ev.compare(records)["agreement"] is False
+
+
+def test_compare_accepts_an_explicitly_selected_revision() -> None:
+    """R2 M1: the observed rev is held to the record's pin, not to the script's default."""
+    records = _archived()
+    for record in records:
+        record["pinned_rev"] = "1" * 40
+    _each_attempt(records, lambda a: a["inputs"].update(rev="1" * 40))
+    result = ev.compare(records)
+    assert result["agreement"] is True, result["problems"]
+
+
 def test_workflow_expects_a_record_from_every_matrix_builder() -> None:
     """D1."""
     text = (COMPILER.parent / ".github/workflows/evidence-rebuild.yml").read_text()
@@ -410,11 +472,11 @@ def _row(case_id: str, expected: str) -> dict:
     if compiles and expected == "accepted":
         output = {"example.compile": "eg", "example.project": "ep",
                   "baseline.project": "pp"}.get(case_id, "g")
-    row = {"id": case_id, "command": "compile" if compiles else "lock", "expected": expected,
+    row = {"id": case_id, "command": ev.case_command(case_id, expected), "expected": expected,
            "observed": expected, "exit": 2 if expected == "refused" else 0,
            "cache_changed": expected == "repaired", "output_sha256": output}
     if expected == "refused":
-        row["reason_matched"] = True
+        row.update(reason_matched=True, reason_expected=["why"])
     return row
 
 
@@ -423,6 +485,8 @@ def _record(label: str, machine: str) -> dict:
                "foreign_tree": "t", "pinned_goal": "g", "pinned_projection": "pp",
                "site_lock": "l"}
     cases = [_row(i, e) for i, e in ev.case_inventory(True).items()]
+    inputs = {"rev": ev.PINNED_REV, "tree": "t", "subtrees": dict.fromkeys(ev.SUBTREES, "s"),
+              "uv_lock_sha256": "u", "example_site_sha256": {"site.nix": "n"}}
     return {
         "schema": ev.RECORD_SCHEMA,
         "runner_sha256": "r",
@@ -430,8 +494,10 @@ def _record(label: str, machine: str) -> dict:
         "network_probes": True,
         "builder": {"label": label, "provider": "local", "system": "Linux", "machine": machine},
         "attempts": [
-            {"attempt": n, "outcome": "pass", "inputs": {"tree": "t"}, "digests": dict(digests),
-             "failed_cases": [], "cases": copy.deepcopy(cases)}
+            {"attempt": n, "outcome": "pass", "inputs": copy.deepcopy(inputs),
+             "digests": dict(digests), "failed_cases": [], "cases": copy.deepcopy(cases),
+             "toolchain": dict.fromkeys(ev.TOOLCHAIN_KEYS, "v"), "source": "src",
+             "input_availability": "source revision retrieved"}
             for n in (1, 2)
         ],
     }

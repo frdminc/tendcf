@@ -238,7 +238,11 @@ python3 -I compiler/scripts/rebuild_evidence.py compare \
 expected builder that has no record. Each record must hold at least `--attempts`
 attempts (default 2) and, in each, every case and digest of the study, with raw
 exit, cache and output fields that fit the recorded outcome; `--no-network`
-declares a study run without `--network`. This checks that records are complete
+declares a study run without `--network`. A record must also state its builder,
+runner hash and pinned revision, and each attempt its source, inputs and
+toolchain; the observed revision must equal the record's own pin (which `--rev`
+may select). Each case must be recorded as the study's kind of command, with an
+output field, and a refusal with its matched reason. This checks that records are complete
 and consistent with themselves, not that they are truthful. `agreement` is the
 pass or fail result.
 `outputs_agree` compares inputs, digests and offline outcomes only: it ignores
