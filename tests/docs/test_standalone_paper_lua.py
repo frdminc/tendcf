@@ -178,6 +178,39 @@ class TestStandalonePaperLua(unittest.TestCase):
             self.assertNotEqual(r_lookalike.returncode, 0)
             self.assertIn("paper_rev", r_lookalike.stderr)
 
+            # Space-suffixed remote URL MUST ALSO be rejected (no whitespace truncation)!
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(td),
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "https://github.com/frdminc/tendcf backup",
+                ],
+                check=True,
+            )
+            r_space = _run_pandoc(sample, lua_filter=sub / "standalone-paper.lua", cwd=sub)
+            self.assertNotEqual(r_space.returncode, 0)
+            self.assertIn("paper_rev", r_space.stderr)
+
+            # Canonical HTTP remote URL is accepted (exact allowlist match).
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(td),
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "http://github.com/frdminc/tendcf",
+                ],
+                check=True,
+            )
+            r_http = _run_pandoc(sample, lua_filter=sub / "standalone-paper.lua", cwd=sub)
+            self.assertEqual(r_http.returncode, 0, msg=r_http.stderr)
+
     def test_git_fallback_root_prefix_dirty_warning_and_strict_clean_including_untracked(self) -> None:
         with tempfile.TemporaryDirectory() as td_str:
             td = Path(td_str)

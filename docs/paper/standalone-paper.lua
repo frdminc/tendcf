@@ -71,9 +71,11 @@ end
 
 local ALLOWED_REMOTES = {
   ["https://github.com/frdminc/tendcf"] = true,
+  ["http://github.com/frdminc/tendcf"] = true,
   ["ssh://git@github.com/frdminc/tendcf"] = true,
   ["git@github.com:frdminc/tendcf"] = true,
   ["https://github.com/djbclark/tendcf"] = true,
+  ["http://github.com/djbclark/tendcf"] = true,
   ["ssh://git@github.com/djbclark/tendcf"] = true,
   ["git@github.com:djbclark/tendcf"] = true,
 }
@@ -84,8 +86,8 @@ local function has_tendcf_remote(toplevel)
     return false
   end
   for line in remotes:gmatch("[^\r\n]+") do
-    local url = line:match("^%S+%s+(%S+)")
-    if url then
+    local url, kind = line:match("^[^\t]+\t(.+) %((%a+)%)$")
+    if url and (kind == "fetch" or kind == "push") then
       local norm = url:lower():gsub("/+$", "")
       if norm:sub(-4) == ".git" then
         norm = norm:sub(1, -5)
