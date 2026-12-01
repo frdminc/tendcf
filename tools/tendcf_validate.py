@@ -17164,14 +17164,17 @@ def _build_cf_promises_prevalidate_argv(cf_promises_bin: Path, canonical_cf_agen
 
 
 class _PersistentChildReaper:
-    """Process-wide persistent daemon reaper for detached Linux pin helpers and unconfirmed cancelled commands (R39 H1 + M2).
+    """Process-wide persistent daemon reaper for detached Linux pin helpers and unconfirmed cancelled commands (R40 H1 + M2 + R39 H1 + M2).
 
     - `ensure_started()` starts ONE single daemon thread BEFORE any child command is released so teardown handoff
       (`accept(...)`) performs ZERO thread creation (cannot fail under thread limits at teardown).
-    - Holds strong references to unconfirmed `Popen` command handles until `proc.poll() is not None` so an exited
-      command is reaped automatically (never lingering as a zombie blocking `pin_helper`'s `killpg(pgid, 0)` check
-      and never emitting `ResourceWarning` under `-W error`).
-    - Reaps every registered detached `pin_pid` via non-blocking `os.waitpid(pid, os.WNOHANG)` once it exits.
+    - Fork-safe: registers an `os.register_at_fork(after_in_child=...)` reset hook AND checks `_owner_pid != os.getpid()`
+      before acquiring `_lock`, reinitializing lock, condition, thread handle, and queues in a forked child without
+      ever touching an inherited (possibly locked) parent mutex or parent-owned child queues.
+    - Holds strong references to unconfirmed `Popen` command handles until confirmed exit or definitive `ECHILD`,
+      retaining entries across transient/inconclusive `OSError`s with bounded backoff (50 ms -> 500 ms).
+    - Reaps every registered detached `pin_pid` via non-blocking `os.waitpid(pid, os.WNOHANG)` once confirmed exited
+      or `ECHILD`.
     """
 
     def __init__(self) -> None:
@@ -17180,8 +17183,25 @@ class _PersistentChildReaper:
         self._procs: list[subprocess.Popen[Any]] = []
         self._pids: list[int] = []
         self._thread: threading.Thread | None = None
+        self._owner_pid: int = os.getpid()
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(after_in_child=self._reset_after_fork)
+
+    def _reset_after_fork(self) -> None:
+        # R40 H1: NEVER touch or acquire the inherited (possibly locked!) parent mutex!
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._procs = []
+        self._pids = []
+        self._thread = None
+        self._owner_pid = os.getpid()
+
+    def _ensure_pid_fresh(self) -> None:
+        if self._owner_pid != os.getpid():
+            self._reset_after_fork()
 
     def ensure_started(self) -> None:
+        self._ensure_pid_fresh()
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
@@ -17195,8 +17215,9 @@ class _PersistentChildReaper:
         proc: subprocess.Popen[Any] | None = None,
         pin_pid: int | None = None,
     ) -> bool:
+        self._ensure_pid_fresh()
         with self._lock:
-            if proc is not None and proc.poll() is None:
+            if proc is not None and proc.returncode is None:
                 self._procs.append(proc)
             if pin_pid is not None:
                 self._pids.append(pin_pid)
@@ -17205,20 +17226,28 @@ class _PersistentChildReaper:
             return live
 
     def _run(self) -> None:
+        backoff_s = 0.05
         while True:
             with self._lock:
                 while not self._procs and not self._pids:
+                    backoff_s = 0.05
                     self._cond.wait()
                 procs_snap = list(self._procs)
                 pids_snap = list(self._pids)
             reaped_procs: list[subprocess.Popen[Any]] = []
+            reaped_pids: list[int] = []
+            inconclusive = False
             for p in procs_snap:
                 try:
                     if p.poll() is not None:
                         reaped_procs.append(p)
-                except OSError:
+                except ChildProcessError:
                     reaped_procs.append(p)
-            reaped_pids: list[int] = []
+                except OSError as exc:
+                    if exc.errno == errno.ECHILD:
+                        reaped_procs.append(p)
+                    else:
+                        inconclusive = True
             for pid in pids_snap:
                 try:
                     wpid, _ = os.waitpid(pid, os.WNOHANG)
@@ -17226,8 +17255,11 @@ class _PersistentChildReaper:
                         reaped_pids.append(pid)
                 except ChildProcessError:
                     reaped_pids.append(pid)
-                except OSError:
-                    reaped_pids.append(pid)
+                except OSError as exc:
+                    if exc.errno == errno.ECHILD:
+                        reaped_pids.append(pid)
+                    else:
+                        inconclusive = True
             with self._lock:
                 for p in reaped_procs:
                     if p in self._procs:
@@ -17235,8 +17267,12 @@ class _PersistentChildReaper:
                 for pid in reaped_pids:
                     if pid in self._pids:
                         self._pids.remove(pid)
+                if reaped_procs or reaped_pids or not inconclusive:
+                    backoff_s = 0.05
+                else:
+                    backoff_s = min(backoff_s * 2.0, 0.5)
                 if self._procs or self._pids:
-                    self._cond.wait(timeout=0.05)
+                    self._cond.wait(timeout=backoff_s)
 
 
 _CHILD_REAPER = _PersistentChildReaper()
@@ -17264,12 +17300,15 @@ def run_converge(
     Verified-input, pin-helper reaping, and surviving-worker ownership contract (R37 H1-H2/M1-M4 + R36 H1-H3/M1-M3):
     - Every launch MUST bind the private verified projection/workdir via an inode-stable directory view (Linux
       `/proc/<pin_pid>/fd/3`; Darwin `/.vol/<dev>/<ino>`) BEFORE durable outputs are published.
-    - Linux pin-helper reaping contract:
+    - Linux pin-helper reaping contract (R40 M1 + R39 M2 + R37 M4):
       1. Normal runs (child pgroup dead at return): `run_converge` sends `DONE` and synchronously reaps `pin_pid`
          via `os.waitpid(pin_pid, 0)` before returning.
-      2. Long-lived in-process API callers with a surviving child pgroup: `run_converge` hands `pin_pid` to
-         `_spawn_pin_reaper` (daemon thread calling `os.waitpid(pin_pid, 0)`), reaping it automatically once the
-         surviving worker pgroup exits.
+      2. Long-lived in-process API callers with a surviving child pgroup: `run_converge` hands `pin_pid` to the
+         persistent fork-safe `_CHILD_REAPER` (secured before launch) and reports `pin_helper_pid`,
+         `pin_helper_reaper_assigned: True`, and `pin_helper_reaper_owner: "tendcf_reaper"`. If in-process reaper
+         admission fails at teardown, the worker's input pin is STILL preserved and the report explicitly sets
+         `pin_helper_reaper_assigned: False` and `pin_helper_reaper_owner: "caller"`, indicating that an embedded
+         caller owns reaping `pin_helper_pid` (`os.waitpid(report["pin_helper_pid"], ...)`) after the worker exits.
       3. Short-lived CLI (`tendcf-validate run`) exiting while a surviving worker pgroup remains alive: both the
          surviving worker and the detached `pin_helper_pid` (reported in the JSON status report) are adopted by
          the hosting supervisor/subreaper or PID 1 (`systemd`/`init`), which owns reaping adopted descendants once
@@ -17314,7 +17353,10 @@ def run_converge(
           pin_ack_r: int | None = None
           launch_cancel_attempted = False
           unconfirmed_cancel_details: dict[str, Any] | None = None
+          unconfirmed_cancel_exc: DeviceValidateError | None = None
+          unconfirmed_cancel_base_msg: str | None = None
           handed_off_pin_pid: int | None = None
+          pin_helper_reaper_assigned = False
           staging_retained = False
           try:
             cfg = _load_device_config(abs_state)
@@ -17582,7 +17624,7 @@ def run_converge(
                 return outer, inner, run_proj_file, cf_bins
 
             def _publish_durable_outputs_and_launch() -> None:
-                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r, launch_cancel_attempted, unconfirmed_cancel_details
+                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r, launch_cancel_attempted, unconfirmed_cancel_details, unconfirmed_cancel_exc, unconfirmed_cancel_base_msg
                 is_cf_agent = bool(command) and Path(command[0]).name == "cf-agent"
                 # R32 H4/H5/H6 + R31 H4 + R30 H2: Verify effective input binding BEFORE staging or launching!
                 _, pol_argv_bound, proj_argv_bound, conflict_wd, conflict_pol = _rewrite_run_command_args(
@@ -18033,6 +18075,7 @@ def run_converge(
                                         "pin_helper_pid": None,
                                         "staging_dir": os.fspath(run_policy_outer) if run_policy_outer is not None else None,
                                         "reaper_assigned": False,
+                                        "reaper_owner": "caller",
                                     }
                             status_note = (
                                 "process group terminated under authority locks"
@@ -18040,34 +18083,57 @@ def run_converge(
                                 else f"cancellation pending for unreaped process group {surviving_pgid}"
                             )
                             if fail_kind == "ack_failed":
-                                raise DeviceValidateError(
-                                    f"REFUSED: Linux verified-workdir pin helper failed launch ownership handshake ({status_note})",
+                                base_m = "REFUSED: Linux verified-workdir pin helper failed launch ownership handshake"
+                                err_out = DeviceValidateError(
+                                    f"{base_m}; {status_note}",
                                     code="integrity_error",
                                     details=unconfirmed_cancel_details,
-                                ) from None
+                                )
+                                if not reaped_dead:
+                                    unconfirmed_cancel_base_msg = base_m
+                                    unconfirmed_cancel_exc = err_out
+                                raise err_out from None
                             if fail_kind == "exec_error":
-                                raise DeviceValidateError(
-                                    f"REFUSED: failed to launch child command: {fail_detail} ({status_note})",
+                                base_m = f"REFUSED: failed to launch child command: {fail_detail}"
+                                err_out = DeviceValidateError(
+                                    f"{base_m}; {status_note}",
                                     code="io_error",
                                     details=unconfirmed_cancel_details,
-                                ) from None
+                                )
+                                if not reaped_dead:
+                                    unconfirmed_cancel_base_msg = base_m
+                                    unconfirmed_cancel_exc = err_out
+                                raise err_out from None
                             if fail_kind == "exec_timeout":
-                                raise DeviceValidateError(
-                                    f"REFUSED: child launcher did not confirm exec before deadline; {status_note}",
+                                base_m = "REFUSED: child launcher did not confirm exec before deadline"
+                                err_out = DeviceValidateError(
+                                    f"{base_m}; {status_note}",
                                     code="timeout",
                                     exit_code=EXIT_TIMEOUT,
                                     details=unconfirmed_cancel_details,
-                                ) from None
+                                )
+                                if not reaped_dead:
+                                    unconfirmed_cancel_base_msg = base_m
+                                    unconfirmed_cancel_exc = err_out
+                                raise err_out from None
                             if isinstance(exc, DeviceValidateError):
                                 if unconfirmed_cancel_details is not None and exc.details is None:
                                     exc.details = unconfirmed_cancel_details
+                                if not reaped_dead:
+                                    unconfirmed_cancel_base_msg = str(exc)
+                                    unconfirmed_cancel_exc = exc
                                 raise
                             if isinstance(exc, (OSError, ValueError)):
-                                raise DeviceValidateError(
-                                    f"REFUSED: child exec-confirmation channel failed under authority locks ({exc}); {status_note}",
+                                base_m = f"REFUSED: child exec-confirmation channel failed under authority locks ({exc})"
+                                err_out = DeviceValidateError(
+                                    f"{base_m}; {status_note}",
                                     code="io_error",
                                     details=unconfirmed_cancel_details,
-                                ) from exc
+                                )
+                                if not reaped_dead:
+                                    unconfirmed_cancel_base_msg = base_m
+                                    unconfirmed_cancel_exc = err_out
+                                raise err_out from exc
                             raise
                     finally:
                         for _gfd in gate_owned_fds:
@@ -18270,10 +18336,12 @@ def run_converge(
                                 )
                             except Exception:
                                 reaper_accepted = False
+                            pin_helper_reaper_assigned = reaper_accepted
                             if unconfirmed_cancel_details is not None:
                                 if handed_off_pin_pid is not None:
                                     unconfirmed_cancel_details["pin_helper_pid"] = handed_off_pin_pid
                                 unconfirmed_cancel_details["reaper_assigned"] = reaper_accepted
+                                unconfirmed_cancel_details["reaper_owner"] = "tendcf_reaper" if reaper_accepted else "caller"
                     elif not pgroup_dead and proc is not None and proc.poll() is None:
                         try:
                             _CHILD_REAPER.ensure_started()
@@ -18282,6 +18350,7 @@ def run_converge(
                             reaper_ok_nonlinux = False
                         if unconfirmed_cancel_details is not None:
                             unconfirmed_cancel_details["reaper_assigned"] = reaper_ok_nonlinux
+                            unconfirmed_cancel_details["reaper_owner"] = "tendcf_reaper" if reaper_ok_nonlinux else "caller"
                 finally:
                     if pin_ctrl_w is not None:
                         try:
@@ -18327,6 +18396,15 @@ def run_converge(
                         expected_root_ino=run_dir_ino,
                         expected_cfkey_scratch_ino=run_cfkey_scratch_ino,
                     )
+                # R40 M3: If teardown resolved an initially inconclusive cancellation (reaped the command, stopped
+                # `pin_helper`, and cleaned staging), update the in-flight exception to match the FINAL disposition
+                # so no supervisor receives a stale `cancellation_pending=True` request!
+                if pgroup_dead and unconfirmed_cancel_exc is not None:
+                    unconfirmed_cancel_exc.details = None
+                    if unconfirmed_cancel_base_msg is not None:
+                        unconfirmed_cancel_exc.args = (
+                            f"{unconfirmed_cancel_base_msg}; process group terminated and reaped during teardown",
+                        )
             finally:
                 if run_dfd is not None:
                     try:
@@ -18349,7 +18427,7 @@ def run_converge(
                         pass
                 os.close(run_state_dfd)
 
-          # R38 M4: Construct the report strictly from the exact teardown disposition decided in `finally`!
+          # R40 M1 + R38 M4: Construct the report strictly from the exact teardown disposition decided in `finally`!
           report: dict[str, Any] = {
               "status": "timeout" if timed_out else ("ok" if rc == 0 else "child_failed"),
               "complete": (not timed_out) and (not received_signal) and (raw_rc >= 0),
@@ -18362,6 +18440,8 @@ def run_converge(
           }
           if handed_off_pin_pid is not None:
               report["pin_helper_pid"] = handed_off_pin_pid
+              report["pin_helper_reaper_assigned"] = pin_helper_reaper_assigned
+              report["pin_helper_reaper_owner"] = "tendcf_reaper" if pin_helper_reaper_assigned else "caller"
           if preserved_ambiguous_staging:
               report["preserved_ambiguous_staging"] = preserved_ambiguous_staging
           return rc, report

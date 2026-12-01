@@ -23942,6 +23942,9 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(rep["staging_retained_for_surviving_pgroup"])
             self.assertIn("pin_helper_pid", rep)
+            # R40 M1: Failed in-process reaper admission MUST explicitly report caller ownership!
+            self.assertFalse(rep["pin_helper_reaper_assigned"])
+            self.assertEqual(rep["pin_helper_reaper_owner"], "caller")
             pin_pid_to_reap = rep["pin_helper_pid"]
             # Wait for worker readiness, then tell worker to open its verified inputs AFTER teardown handoff failed!
             end = time.monotonic() + 5.0
@@ -23955,6 +23958,23 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertTrue(proof.is_file(), "surviving worker must still open verified inputs after handoff failure!")
             parsed = json.loads(proof.read_text(encoding="utf-8"))
             self.assertIsInstance(parsed, dict)
+            # Documented caller contract: because `pin_helper_reaper_owner == "caller"`, caller stops worker
+            # and reaps `pin_helper_pid` cleanly once worker exits!
+            stop.write_text("1", encoding="ascii")
+            end = time.monotonic() + 5.0
+            while not exited.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            self.assertTrue(exited.exists())
+            reaped_status: int | None = None
+            dl = time.monotonic() + 5.0
+            while time.monotonic() < dl:
+                wpid, st_w = os.waitpid(pin_pid_to_reap, os.WNOHANG)
+                if wpid == pin_pid_to_reap:
+                    reaped_status = os.waitstatus_to_exitcode(st_w)
+                    pin_pid_to_reap = None
+                    break
+                time.sleep(0.03)
+            self.assertEqual(reaped_status, 0, "caller-owned pin_helper must exit cleanly (0) and be reapable!")
         finally:
             read_now.write_text("1", encoding="ascii")
             stop.write_text("1", encoding="ascii")
@@ -23962,7 +23982,6 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             while not exited.exists() and time.monotonic() < end:
                 time.sleep(0.02)
             if pin_pid_to_reap is not None:
-                # Reap helper since accept() was mocked to fail in this test.
                 dl = time.monotonic() + 5.0
                 while time.monotonic() < dl:
                     try:
@@ -24076,14 +24095,16 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             script: str,
             *,
             expect_ready: bool,
-            extra_inheritable_fd: int | None = None,
-        ) -> tuple[bytes, int]:
-            """Spawn pin-helper script with bounded readiness wait, ctrl_w closure, and guaranteed reap (R39 L1)."""
+            extra_inheritable_r: int | None = None,
+            extra_inheritable_w: int | None = None,
+        ) -> tuple[bytes, int, bool]:
+            """Spawn pin-helper script with bounded readiness wait, live-EOF check before DONE, and guaranteed reap (R40 L1 + R39 L1)."""
             ctrl_r, ctrl_w = os.pipe()
             ack_r, ack_w = os.pipe()
             dfd_tmp = os.open(os.fspath(self.td), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_CLOEXEC)
             pid_h: int | None = None
             reaped = False
+            live_eof_observed = False
             try:
                 src_dfd = fcntl.fcntl(dfd_tmp, fcntl.F_DUPFD_CLOEXEC, 10)
                 src_cr = fcntl.fcntl(ctrl_r, fcntl.F_DUPFD_CLOEXEC, 11)
@@ -24121,9 +24142,16 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     ready_data += chunk
                     if b"\n" in ready_data:
                         break
-                if extra_inheritable_fd is not None and expect_ready:
-                    # Verify helper closed the extra inheritable fd BEFORE we send DONE!
-                    os.close(extra_inheritable_fd)
+                if extra_inheritable_w is not None and extra_inheritable_r is not None and expect_ready:
+                    # R40 L1: Verify EOF on `extra_inheritable_r` AFTER READY and BEFORE sending DONE, while
+                    # confirming `pid_h` is STILL ALIVE both before and after the EOF read!
+                    wp_before, _ = os.waitpid(pid_h, os.WNOHANG)
+                    self.assertEqual(wp_before, 0, "helper must still be alive before EOF check!")
+                    os.close(extra_inheritable_w)
+                    if _DV._poll_fd_readable(extra_inheritable_r, 2.0) and os.read(extra_inheritable_r, 1) == b"":
+                        wp_after, _ = os.waitpid(pid_h, os.WNOHANG)
+                        self.assertEqual(wp_after, 0, "helper must still be alive after observing EOF!")
+                        live_eof_observed = True
                 if expect_ready and ctrl_w >= 0:
                     try:
                         os.write(ctrl_w, b"DONE\n")
@@ -24141,7 +24169,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                         exit_code = os.waitstatus_to_exitcode(st_h)
                         break
                     time.sleep(0.02)
-                return ready_data, exit_code
+                return ready_data, exit_code, live_eof_observed
             finally:
                 if pid_h is not None and not reaped:
                     try:
@@ -24167,11 +24195,12 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             "sys.modules['_ctypes'] = None\n"
             + _DV._build_linux_pin_helper_script("/nonexistent/proc/self/fd")
         )
-        ready_c, rc_c = _run_helper_script_bounded(refuse_script, expect_ready=False)
+        ready_c, rc_c, _ = _run_helper_script_bounded(refuse_script, expect_ready=False)
         self.assertEqual(ready_c, b"")
         self.assertEqual(rc_c, 125)
 
-        # Subcase D (R39 M4): Ordinary procfs isolation MUST succeed even when `ctypes` / `_ctypes` is unavailable!
+        # Subcase D (R40 L1 + R39 M4): Ordinary procfs isolation MUST succeed even when `ctypes` / `_ctypes` is
+        # unavailable, closing the inheritable fd while the helper is STILL ALIVE before DONE!
         pr_d, pw_d0 = os.pipe()
         pw_d = fcntl.fcntl(pw_d0, fcntl.F_DUPFD, 24)
         os.close(pw_d0)
@@ -24183,19 +24212,20 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 "sys.modules['_ctypes'] = None\n"
                 + _DV._build_linux_pin_helper_script("/proc/self/fd")
             )
-            ready_d, rc_d = _run_helper_script_bounded(no_ctypes_script, expect_ready=True, extra_inheritable_fd=pw_d)
+            ready_d, rc_d, eof_d = _run_helper_script_bounded(
+                no_ctypes_script, expect_ready=True, extra_inheritable_r=pr_d, extra_inheritable_w=pw_d
+            )
             pw_d = -1
             self.assertEqual(ready_d.strip(), b"READY")
+            self.assertTrue(eof_d, "EOF must arrive AFTER READY and BEFORE DONE while helper is alive!")
             self.assertEqual(rc_d, 0)
-            self.assertTrue(_DV._poll_fd_readable(pr_d, 2.0))
-            self.assertEqual(os.read(pr_d, 1), b"")
         finally:
             if pw_d >= 0:
                 os.close(pw_d)
             os.close(pr_d)
 
-        # Subcase E (R39 M5): Individual `os.close` failure (EPERM) on an inheritable fd >= 6 MUST NOT be discarded:
-        # E1: with `close_range` available, helper falls back to `close_range`, closes the fd, and signals READY!
+        # Subcase E (R40 L1 + R39 M5): Individual `os.close` failure (EPERM) on an inheritable fd >= 6 MUST NOT be
+        # discarded: E1 falls back to `close_range`, closes the fd WHILE HELPER IS ALIVE before DONE, and signals READY!
         pr_e1, pw_e10 = os.pipe()
         pw_e1 = fcntl.fcntl(pw_e10, fcntl.F_DUPFD, 25)
         os.close(pw_e10)
@@ -24211,12 +24241,13 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 "_o0.close = _deny_target\n"
                 + _DV._build_linux_pin_helper_script("/proc/self/fd")
             )
-            ready_e1, rc_e1 = _run_helper_script_bounded(eperm_fallback_script, expect_ready=True, extra_inheritable_fd=pw_e1)
+            ready_e1, rc_e1, eof_e1 = _run_helper_script_bounded(
+                eperm_fallback_script, expect_ready=True, extra_inheritable_r=pr_e1, extra_inheritable_w=pw_e1
+            )
             pw_e1 = -1
             self.assertEqual(ready_e1.strip(), b"READY")
+            self.assertTrue(eof_e1, "close_range fallback must close fd while helper is STILL ALIVE before DONE!")
             self.assertEqual(rc_e1, 0)
-            self.assertTrue(_DV._poll_fd_readable(pr_e1, 2.0))
-            self.assertEqual(os.read(pr_e1, 1), b"")
         finally:
             if pw_e1 >= 0:
                 os.close(pw_e1)
@@ -24241,7 +24272,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 "_o0.close = _deny_target\n"
                 + _DV._build_linux_pin_helper_script("/proc/self/fd")
             )
-            ready_e2, rc_e2 = _run_helper_script_bounded(eperm_refuse_script, expect_ready=False)
+            ready_e2, rc_e2, _ = _run_helper_script_bounded(eperm_refuse_script, expect_ready=False)
             self.assertEqual(ready_e2, b"")
             self.assertEqual(rc_e2, 125)
         finally:
@@ -24761,6 +24792,8 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertEqual(calls_b[0], 1, "must not re-sample liveness between report and teardown!")
             self.assertTrue(rep_b["staging_retained_for_surviving_pgroup"])
             self.assertIn("pin_helper_pid", rep_b)
+            self.assertTrue(rep_b["pin_helper_reaper_assigned"])
+            self.assertEqual(rep_b["pin_helper_reaper_owner"], "tendcf_reaper")
             pin_pid = rep_b["pin_helper_pid"]
             self.assertIsInstance(pin_pid, int)
             # `pin_helper` was actually handed off (still alive while worker is alive!)
@@ -24770,6 +24803,226 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             end = time.monotonic() + 3.0
             while not exited.exists() and time.monotonic() < end:
                 time.sleep(0.02)
+
+    def test_r40_h1_persistent_reaper_fork_safe_while_mutex_held_and_parent_reaps_own(self) -> None:
+        # R40 H1: Verify in a clean subprocess that forking while another thread holds `_CHILD_REAPER._lock`
+        # does NOT deadlock the forked child in `ensure_started()` / `accept()`, clears inherited parent queues
+        # in the child, lets the child reap its own child, AND lets the parent still reap its own child!
+        stop_parent_child = self.td / "r40_h1_parent_stop"
+        repo_root = Path(__file__).resolve().parents[2]
+        fork_script = (
+            "import json, os, pathlib, subprocess, sys, threading, time, warnings\n"
+            f"sys.path.insert(0, {os.fspath(repo_root)!r})\n"
+            "import tools.tendcf_validate as dv\n"
+            "reaper = dv._CHILD_REAPER\n"
+            "reaper.ensure_started()\n"
+            f"stop_p = pathlib.Path({os.fspath(stop_parent_child)!r})\n"
+            "p_parent = subprocess.Popen([sys.executable, '-I', '-S', '-c', "
+            "\"import pathlib, time; p=pathlib.Path(sys.argv[1]) if False else pathlib.Path(\" + repr(str(stop_p)) + \"); "
+            "end=time.monotonic()+10.0\\nwhile not p.exists() and time.monotonic()<end: time.sleep(0.02)\"])\n"
+            "assert reaper.accept(proc=p_parent) is True\n"
+            "lock_held = threading.Event()\n"
+            "release_lock = threading.Event()\n"
+            "def _hold():\n"
+            "    with reaper._lock:\n"
+            "        lock_held.set()\n"
+            "        release_lock.wait(timeout=10.0)\n"
+            "ht = threading.Thread(target=_hold, daemon=True)\n"
+            "ht.start()\n"
+            "assert lock_held.wait(timeout=5.0)\n"
+            "with warnings.catch_warnings():\n"
+            "    warnings.simplefilter('ignore', DeprecationWarning)\n"
+            "    pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    try:\n"
+            "        # Must NOT block on inherited locked mutex and must NOT inherit parent queue!\n"
+            "        assert len(reaper._procs) == 0 and len(reaper._pids) == 0\n"
+            "        reaper.ensure_started()\n"
+            "        p_child = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'pass'])\n"
+            "        assert reaper.accept(proc=p_child) is True\n"
+            "        dl = time.monotonic() + 5.0\n"
+            "        while p_child.returncode is None and time.monotonic() < dl:\n"
+            "            time.sleep(0.02)\n"
+            "        os._exit(0 if p_child.returncode == 0 else 2)\n"
+            "    except BaseException:\n"
+            "        os._exit(3)\n"
+            "# Parent waits for forked child with bounded deadline while STILL holding reaper._lock!\n"
+            "child_rc = -1\n"
+            "dl_c = time.monotonic() + 6.0\n"
+            "while time.monotonic() < dl_c:\n"
+            "    wp, st = os.waitpid(pid, os.WNOHANG)\n"
+            "    if wp == pid:\n"
+            "        child_rc = os.waitstatus_to_exitcode(st)\n"
+            "        break\n"
+            "    time.sleep(0.02)\n"
+            "if child_rc == -1:\n"
+            "    os.kill(pid, 9)\n"
+            "    os.waitpid(pid, 0)\n"
+            "release_lock.set()\n"
+            "ht.join(timeout=5.0)\n"
+            "# Now let parent's own child exit and verify parent reaper still reaps it!\n"
+            "stop_p.write_text('1', encoding='ascii')\n"
+            "dl_p = time.monotonic() + 5.0\n"
+            "while p_parent.returncode is None and time.monotonic() < dl_p:\n"
+            "    time.sleep(0.02)\n"
+            "print(json.dumps({'child_rc': child_rc, 'parent_reaped': p_parent.returncode == 0}))\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", fork_script],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"fork test subprocess failed: stdout={res.stdout!r}, stderr={res.stderr!r}")
+        out = json.loads(res.stdout)
+        self.assertEqual(out["child_rc"], 0, "forked child deadlocked or failed to reset reaper!")
+        self.assertTrue(out["parent_reaped"], "parent reaper failed to reap its own child after fork!")
+
+    def test_r40_m2_persistent_reaper_retains_entry_across_inconclusive_wait_and_reaps_on_retry(self) -> None:
+        from unittest import mock
+
+        reaper = _DV._PersistentChildReaper()
+        reaper.ensure_started()
+
+        # 1. `Popen` handle whose first poll raises inconclusive `OSError(EAGAIN)` MUST stay queued and be reaped on retry!
+        p_cmd = subprocess.Popen([sys.executable, "-I", "-S", "-c", "import time; time.sleep(0.05)"])
+        orig_poll = p_cmd.poll
+        cmd_poll_calls = [0]
+
+        def _flaky_poll() -> int | None:
+            cmd_poll_calls[0] += 1
+            if cmd_poll_calls[0] == 1:
+                raise OSError(errno.EAGAIN, "transient inconclusive poll")
+            return orig_poll()
+
+        p_cmd.poll = _flaky_poll  # type: ignore[method-assign]
+        try:
+            self.assertTrue(reaper.accept(proc=p_cmd))
+            dl = time.monotonic() + 5.0
+            while p_cmd.returncode is None and time.monotonic() < dl:
+                time.sleep(0.02)
+            self.assertEqual(p_cmd.returncode, 0, "Popen must be retained across EAGAIN and reaped on retry!")
+            self.assertGreaterEqual(cmd_poll_calls[0], 2)
+        finally:
+            if p_cmd.returncode is None:
+                p_cmd.kill()
+                p_cmd.wait()
+
+        # 2. Detached helper PID whose first `os.waitpid` raises inconclusive `OSError(EAGAIN)` MUST stay queued and be reaped!
+        pid_h = os.posix_spawn(sys.executable, [sys.executable, "-I", "-S", "-c", "import time; time.sleep(0.05)"], os.environ)
+        orig_waitpid = _DV.os.waitpid
+        wait_calls = [0]
+
+        def _flaky_waitpid(pid: int, options: int) -> tuple[int, int]:
+            if pid == pid_h:
+                wait_calls[0] += 1
+                if wait_calls[0] == 1:
+                    raise OSError(errno.EAGAIN, "transient inconclusive waitpid")
+            return orig_waitpid(pid, options)
+
+        reaped_pid = False
+        try:
+            with mock.patch.object(_DV.os, "waitpid", side_effect=_flaky_waitpid):
+                self.assertTrue(reaper.accept(pin_pid=pid_h))
+                dl2 = time.monotonic() + 5.0
+                while time.monotonic() < dl2:
+                    with reaper._lock:
+                        still_queued = pid_h in reaper._pids
+                    if not still_queued:
+                        reaped_pid = True
+                        break
+                    time.sleep(0.02)
+            self.assertTrue(reaped_pid, "detached PID must stay queued across EAGAIN and be reaped on retry!")
+            self.assertGreaterEqual(wait_calls[0], 2)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid_h, os.WNOHANG)
+        finally:
+            if not reaped_pid:
+                try:
+                    os.kill(pid_h, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    os.waitpid(pid_h, 0)
+                except OSError:
+                    pass
+
+    def test_r40_m3_linux_inconclusive_initial_cancel_resolved_before_teardown_clears_pending(self) -> None:
+        from unittest import mock
+
+        if sys.platform != "linux":
+            self.skipTest("Linux teardown cancellation resolution test is Linux-specific")
+
+        st, _ = self._init_consented_device("state_r40_m3")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r40_m3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r40_m3_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        stg_root = self.td / "r40_m3_stg"
+        stg_root.mkdir(mode=0o700)
+        orig_poll = _DV._poll_fd_readable
+        orig_spawn = _DV.os.posix_spawn
+        poll_calls = [0]
+        spawned_pins: list[int] = []
+
+        def _timeout_on_exec_err(fd: int, timeout_s: float) -> bool:
+            poll_calls[0] += 1
+            if poll_calls[0] == 3:
+                return False
+            return orig_poll(fd, timeout_s)
+
+        def _track_pin(*args: Any, **kwargs: Any) -> int:
+            pid = orig_spawn(*args, **kwargs)
+            spawned_pins.append(pid)
+            return pid
+
+        def _inconclusive_then_child_exits(pgid: int, proc: subprocess.Popen[Any]) -> bool:
+            # Terminate the group so the child actually finishes BEFORE teardown runs, yet return False to
+            # simulate an inconclusive initial check (leaving `proc` unreaped for `finally:`'s `proc.poll()`!).
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            dl_z = time.monotonic() + 2.0
+            while time.monotonic() < dl_z:
+                try:
+                    stat_txt = Path(f"/proc/{proc.pid}/stat").read_text(encoding="ascii", errors="ignore")
+                    rp = stat_txt.rfind(")")
+                    if rp != -1 and stat_txt[rp + 2 : rp + 3] == "Z":
+                        break
+                except OSError:
+                    break
+                time.sleep(0.01)
+            return False
+
+        with (
+            mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(stg_root)}),
+            mock.patch.object(_DV, "_poll_fd_readable", side_effect=_timeout_on_exec_err),
+            mock.patch.object(_DV, "_terminate_process_group", side_effect=_inconclusive_then_child_exits),
+            mock.patch.object(_DV.os, "posix_spawn", side_effect=_track_pin),
+            self.assertRaises(_DV.DeviceValidateError) as cm,
+        ):
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", "import time; time.sleep(30)"],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        exc = cm.exception
+        self.assertEqual(exc.code, "timeout")
+        # Teardown reaped the exited command, stopped `pin_helper`, and cleaned staging -> NO stale pending details!
+        self.assertIsNone(exc.details, f"resolved teardown must clear cancellation_pending details, got {exc.details!r}")
+        self.assertNotIn("cancellation pending", str(exc).lower())
+        self.assertIn("terminated and reaped", str(exc).lower())
+        self.assertEqual(len(spawned_pins), 1)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(spawned_pins[0], os.WNOHANG)
+        ns_dir = stg_root / f"{_DV._RUN_STAGING_NS_PREFIX}{os.geteuid()}"
+        self.assertEqual([p for p in ns_dir.iterdir() if p.name.startswith("run-")], [])
 
     def test_r37_m2_linux_partial_descriptor_allocation_emfile_leaks_zero_fds(self) -> None:
         from unittest import mock
