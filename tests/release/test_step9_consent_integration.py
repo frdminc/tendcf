@@ -16131,19 +16131,22 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         evil_pol = vol_evil / "current" / "policy" / "tendcf_services.cf"
         evil_pol.write_bytes(b"# EVIL TAMPERED POLICY\n")
 
-        # 1. During-execution swap: child waits until parent swaps `vol_evil` onto `mount_path`, then reads `pol_link/tendcf_services.cf`!
+        # 1. During-execution swap: child waits until parent swaps `vol_evil` onto `mount_path`, then reads its
+        #    private verified policy reference (`TENDCF_VERIFIED_POLICY_DIR` + rewritten argv path) — R26 H4/H5!
         ready_flag = self.td / "r25_h5_child_ready"
         go_flag = self.td / "r25_h5_child_go"
         observed_out = self.td / "r25_h5_observed.bin"
         child_script = (
-            "import pathlib, time\n"
+            "import os, pathlib, sys, time\n"
             f"pathlib.Path({str(ready_flag)!r}).write_text('ready', encoding='ascii')\n"
             f"go = pathlib.Path({str(go_flag)!r})\n"
             "deadline = time.monotonic() + 5.0\n"
             "while not go.exists() and time.monotonic() < deadline:\n"
             "    time.sleep(0.01)\n"
-            f"data = (pathlib.Path({str(pol_link)!r}) / 'tendcf_services.cf').read_bytes()\n"
-            f"pathlib.Path({str(observed_out)!r}).write_bytes(data)\n"
+            "d_env = (pathlib.Path(os.environ['TENDCF_VERIFIED_POLICY_DIR']) / 'tendcf_services.cf').read_bytes()\n"
+            "d_arg = pathlib.Path(sys.argv[1]).read_bytes()\n"
+            "assert d_env == d_arg, (d_env, d_arg)\n"
+            f"pathlib.Path({str(observed_out)!r}).write_bytes(d_env)\n"
         )
 
         swapped_exec = [False]
@@ -16165,7 +16168,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 mount_path,
                 projection_out=proj,
                 policy_symlink=pol_link,
-                command=[sys.executable, "-I", "-S", "-c", child_script],
+                command=[sys.executable, "-I", "-S", "-c", child_script, str(pol_link / "tendcf_services.cf")],
                 allow_same_fs_anchor=True,
                 timeout_seconds=10.0,
             )
@@ -16444,6 +16447,720 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             _DV.recover_approval_store(st2, record_bytes=rec2, recovery_epoch=ch2["recovery_epoch"], allow_same_fs_anchor=True, now=t2)
         self.assertEqual(cm_nc.exception.code, "integrity_error")
         self.assertEqual(anc2.read_bytes(), anc2_before)
+
+    def test_r26_h1_ordinary_commit_refuses_volume_switch_between_lock_and_candidate_write(self) -> None:
+        from unittest import mock
+
+        mount_path, anc = self._init_consented_device("state_r26_h1_mount")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r26_h1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r26_h1_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        proj = self.td / "r26_h1_proj.json"
+        self._adopt_v1(mount_path, rel_dir=r1, proj_out=proj)
+
+        # Create a same-path snapshot carrying the exact current authority token!
+        vol_snap = self.td / "r26_h1_vol_snap"
+        vol_saved = self.td / "r26_h1_vol_saved"
+        shutil.copytree(mount_path, vol_snap, symlinks=True)
+        os.chmod(os.fspath(vol_snap), 0o700)
+        os.chmod(os.fspath(vol_snap / "approval"), 0o700)
+        os.chmod(os.fspath(vol_snap / "approval" / "replay-store"), 0o700)
+
+        anc_before = anc.read_bytes()
+        snap_files_before = sorted(os.listdir(vol_snap / "approval" / "replay-store"))
+        t2 = NOW + datetime.timedelta(minutes=5)
+
+        # Swap `mount_path` -> `vol_snap` right AFTER `ReplayStore.locked()` acquires the lock and BEFORE candidate write!
+        orig_two_phase = _DV._AE.ReplayStore._two_phase_commit_unlocked
+        swapped = [False]
+
+        def _swap_before_candidate(self_store: Any, *args: Any, **kwargs: Any) -> Any:
+            if not swapped[0]:
+                swapped[0] = True
+                mount_path.rename(vol_saved)
+                vol_snap.rename(mount_path)
+            return orig_two_phase(self_store, *args, **kwargs)
+
+        try:
+            with mock.patch.object(_DV._AE.ReplayStore, "_two_phase_commit_unlocked", _swap_before_candidate):
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    _DV.propose_release(mount_path, release_source=r2, allow_same_fs_anchor=True, now=t2)
+            self.assertTrue(swapped[0])
+            self.assertEqual(cm.exception.code, "anchor_state_changed")
+            # Anchor MUST be untouched, and ZERO candidate file written onto the replacement snapshot!
+            self.assertEqual(anc.read_bytes(), anc_before)
+            self.assertEqual(sorted(os.listdir(mount_path / "approval" / "replay-store")), snap_files_before)
+        finally:
+            if swapped[0]:
+                mount_path.rename(vol_snap)
+                vol_saved.rename(mount_path)
+
+        # Original volume STILL retains authority and succeeds cleanly!
+        prop_ok = _DV.propose_release(mount_path, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(prop_ok["status"], "proposed")
+
+    def test_r26_h2_unavailable_linux_mount_id_leaves_prepared_subtree_untouched(self) -> None:
+        from unittest import mock
+
+        st, _anc = self._init_consented_device("state_r26_h2")
+        prep = st / "gen" / ".prepared-unavail"
+        sub = prep / "nested_bind"
+        sub.mkdir(parents=True, mode=0o700, exist_ok=True)
+        precious = sub / "keep_me.txt"
+        precious.write_bytes(b"must-survive-procfs-unavailable")
+
+        sfd = _DV._open_owned_dir_fd(st, label="state_dir", require_private=True)
+        try:
+            # Subcase A: On Linux when `/proc/self/fdinfo` mount ID is unavailable (returns None), leave subtree untouched!
+            with (
+                mock.patch.object(_DV.sys, "platform", "linux"),
+                mock.patch.object(_DV, "_read_linux_fd_mount_id", return_value=None),
+            ):
+                _DV._clear_prepared_generations_at_dfd(sfd, actuation_id="unavail")
+                gen_dfd = _DV._open_owned_subdir_at(sfd, "gen", label="gen", require_private=False, create_if_missing=False)
+                try:
+                    self.assertFalse(_DV._rmtree_at_dfd(gen_dfd, ".prepared-unavail"))
+                finally:
+                    os.close(gen_dfd)
+            self.assertTrue(precious.exists())
+            self.assertEqual(precious.read_bytes(), b"must-survive-procfs-unavailable")
+
+            # Subcase B: On Linux with positive matching mount IDs EXCEPT mismatched nested mount, normal sibling removed & mount preserved!
+            sibling = prep / "normal_file.txt"
+            sibling.write_bytes(b"ok-to-remove")
+            sub_ino = os.stat(os.fspath(sub)).st_ino
+
+            def _mnt_id_map(fd: int) -> int:
+                return 909 if os.fstat(fd).st_ino == sub_ino else 101
+
+            with (
+                mock.patch.object(_DV.sys, "platform", "linux"),
+                mock.patch.object(_DV, "_read_linux_fd_mount_id", _mnt_id_map),
+            ):
+                _DV._clear_prepared_generations_at_dfd(sfd, actuation_id="unavail")
+            self.assertFalse(sibling.exists())
+            self.assertTrue(precious.exists())
+        finally:
+            os.close(sfd)
+
+    def test_r26_h3_public_reconcile_abort_uses_mount_aware_prepared_cleanup(self) -> None:
+        from unittest import mock
+
+        st, _anc = self._init_consented_device("state_r26_h3")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r26_h3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r26_h3_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        proj = self.td / "r26_h3_proj.json"
+        pol_link = self.td / "r26_h3_pol"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        # Interrupt activation BEFORE `current` switches so baseline remains active and `pending_actuation` + `.prepared-*` exist!
+        t2 = NOW + datetime.timedelta(minutes=5)
+        prop2 = _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        acc_rec2 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 2,
+                "verdict": "accept",
+                "ceremony_class": "ordinary",
+                "nonce": prop2["nonce"],
+                "baseline_sha256": prop2["baseline_sha256"],
+                "proposed_sha256": prop2["proposed_sha256"],
+                "briefing_sha256": prop2["briefing_sha256"],
+            },
+        )
+        with self.assertRaises(RuntimeError):
+            _DV.accept_release(
+                st,
+                release_source=r2,
+                record_bytes=acc_rec2,
+                projection_out=proj,
+                policy_symlink=pol_link,
+                allow_same_fs_anchor=True,
+                now=t2,
+                before_apply_hook=lambda: (_ for _ in ()).throw(RuntimeError("power cut before activation")),
+            )
+
+        # Plant a leftover `.prepared-<actuation_id>` carrying a nested mount for the exact pending actuation!
+        st_pend = _DV.get_device_status(st, allow_same_fs_anchor=True, now=t2)
+        act_id = st_pend["approval_store"]["pending_actuation_id"]
+        self.assertIsNotNone(act_id)
+        prep_dir = st / "gen" / f".prepared-{act_id}"
+        prep_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        (prep_dir / "ordinary_staged.txt").write_bytes(b"ok-to-clean")
+        nested_mnt = prep_dir / "nested_vol"
+        nested_mnt.mkdir(mode=0o700, exist_ok=True)
+        precious = nested_mnt / "precious.dat"
+        precious.write_bytes(b"survive-reconcile-abort")
+        nested_ino = os.stat(os.fspath(nested_mnt)).st_ino
+
+        def _fake_mnt_id(fd: int) -> int:
+            return 777 if os.fstat(fd).st_ino == nested_ino else 111
+
+        # Public `reconcile_device_actuation` abort path MUST route cleanup through mount-aware descriptor helper!
+        with mock.patch.object(_DV, "_read_linux_fd_mount_id", _fake_mnt_id):
+            rec = _DV.reconcile_device_actuation(
+                st,
+                applied="auto",
+                projection_out=proj,
+                policy_symlink=pol_link,
+                allow_same_fs_anchor=True,
+            )
+        self.assertEqual(rec["status"], "aborted")
+        self.assertFalse((prep_dir / "ordinary_staged.txt").exists())
+        self.assertTrue(precious.exists())
+        self.assertEqual(precious.read_bytes(), b"survive-reconcile-abort")
+
+    def test_r26_h4_run_converge_private_policy_ref_survives_in_state_link_and_overlapping_external_link(self) -> None:
+        import threading
+
+        # Subcase A: Caller passes an IN-STATE `policy_symlink` (`mount_path / "active-policy"`); replacing `mount_path`
+        # during execution MUST NOT affect the child's verified policy tree (`TENDCF_VERIFIED_POLICY_DIR` or rewritten argv)!
+        mount_a, _anc_a = self._init_consented_device("state_r26_h4_a")
+        pt_v1 = _policy_tar(b"# r26-h4 verified v1\n")
+        g1 = _goal_bytes(policy_tar_bytes=pt_v1, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r26_h4_r1", kr=self.kr, release_version=1, policy_tar_bytes=pt_v1, goal_bytes=g1)
+        proj_a = self.td / "r26_h4_proj_a.json"
+        self._adopt_v1(mount_a, rel_dir=r1, proj_out=proj_a)
+        in_state_pol = mount_a / "active-policy"
+
+        vol_evil = self.td / "r26_h4_evil"
+        vol_saved = self.td / "r26_h4_saved"
+        shutil.copytree(mount_a, vol_evil, symlinks=True)
+        os.chmod(os.fspath(vol_evil), 0o700)
+        (vol_evil / "current" / "policy" / "tendcf_services.cf").write_bytes(b"# EVIL IN-STATE REPLACEMENT\n")
+
+        ready_a = self.td / "r26_h4_ready_a"
+        go_a = self.td / "r26_h4_go_a"
+        obs_a = self.td / "r26_h4_obs_a.bin"
+        script_a = (
+            "import os, pathlib, sys, time\n"
+            f"pathlib.Path({str(ready_a)!r}).write_text('1', encoding='ascii')\n"
+            f"go = pathlib.Path({str(go_a)!r})\n"
+            "end = time.monotonic() + 5.0\n"
+            "while not go.exists() and time.monotonic() < end:\n"
+            "    time.sleep(0.01)\n"
+            "p_env = pathlib.Path(os.environ['TENDCF_VERIFIED_POLICY_DIR'])\n"
+            "p_arg = pathlib.Path(sys.argv[1])\n"
+            "b1 = (p_env / 'tendcf_services.cf').read_bytes()\n"
+            "b2 = p_arg.read_bytes()\n"
+            "assert b1 == b2, (b1, b2)\n"
+            f"pathlib.Path({str(obs_a)!r}).write_bytes(b1)\n"
+        )
+        swapped_a = [False]
+
+        def _swap_a() -> None:
+            end = time.monotonic() + 5.0
+            while not ready_a.exists() and time.monotonic() < end:
+                time.sleep(0.01)
+            if ready_a.exists():
+                mount_a.rename(vol_saved)
+                vol_evil.rename(mount_a)
+                swapped_a[0] = True
+                go_a.write_text("1", encoding="ascii")
+
+        t_a = threading.Thread(target=_swap_a)
+        t_a.start()
+        try:
+            rc_a, _ = _DV.run_converge(
+                mount_a,
+                projection_out=proj_a,
+                policy_symlink=in_state_pol,
+                command=[sys.executable, "-I", "-S", "-c", script_a, str(in_state_pol / "tendcf_services.cf")],
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+            t_a.join(timeout=5.0)
+            self.assertTrue(swapped_a[0])
+            self.assertEqual(rc_a, 0)
+            self.assertEqual(obs_a.read_bytes(), b"# r26-h4 verified v1\n")
+        finally:
+            if swapped_a[0]:
+                mount_a.rename(vol_evil)
+                vol_saved.rename(mount_a)
+
+        # Subcase B: Overlapping publication to a shared external `policy_symlink` by a second authorized state dir!
+        state_b, _anc_b = self._init_consented_device("state_r26_h4_b")
+        pt_v2 = _policy_tar(b"# r26-h4 state_b v2\n")
+        g2 = _goal_bytes(policy_tar_bytes=pt_v2, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r26_h4_r2", kr=self.kr, release_version=1, policy_tar_bytes=pt_v2, goal_bytes=g2)
+        proj_b = self.td / "r26_h4_proj_b.json"
+        shared_ext_pol = self.td / "r26_h4_shared_ext_pol"
+        self._adopt_v1(state_b, rel_dir=r2, proj_out=proj_b)
+
+        ready_b = self.td / "r26_h4_ready_b"
+        go_b = self.td / "r26_h4_go_b"
+        obs_b = self.td / "r26_h4_obs_b.bin"
+        script_b = (
+            "import os, pathlib, sys, time\n"
+            f"pathlib.Path({str(ready_b)!r}).write_text('1', encoding='ascii')\n"
+            f"go = pathlib.Path({str(go_b)!r})\n"
+            "end = time.monotonic() + 5.0\n"
+            "while not go.exists() and time.monotonic() < end:\n"
+            "    time.sleep(0.01)\n"
+            "b1 = (pathlib.Path(os.environ['TENDCF_VERIFIED_POLICY_DIR']) / 'tendcf_services.cf').read_bytes()\n"
+            "b2 = pathlib.Path(sys.argv[1]).read_bytes()\n"
+            "assert b1 == b2, (b1, b2)\n"
+            f"pathlib.Path({str(obs_b)!r}).write_bytes(b1)\n"
+        )
+        repointed_b = [False]
+
+        def _publish_state_b() -> None:
+            end = time.monotonic() + 5.0
+            while not ready_b.exists() and time.monotonic() < end:
+                time.sleep(0.01)
+            if ready_b.exists():
+                env_b = dict(os.environ)
+                env_b["TENDCF_ALLOW_SIMULATED_ANCHOR"] = "1"
+                proc_b = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-S",
+                        "-W",
+                        "error",
+                        str(REPO / "tools" / "tendcf_validate.py"),
+                        "run",
+                        "--state-dir",
+                        str(state_b),
+                        "--projection-out",
+                        str(proj_b),
+                        "--policy-symlink",
+                        str(shared_ext_pol),
+                        "--",
+                        sys.executable,
+                        "-I",
+                        "-S",
+                        "-c",
+                        "pass",
+                    ],
+                    env=env_b,
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                if proc_b.returncode == 0:
+                    repointed_b[0] = True
+                go_b.write_text("1", encoding="ascii")
+
+        t_b = threading.Thread(target=_publish_state_b)
+        t_b.start()
+        rc_ab, _ = _DV.run_converge(
+            mount_a,
+            projection_out=proj_a,
+            policy_symlink=shared_ext_pol,
+            command=[sys.executable, "-I", "-S", "-c", script_b, str(shared_ext_pol / "tendcf_services.cf")],
+            allow_same_fs_anchor=True,
+            timeout_seconds=10.0,
+        )
+        t_b.join(timeout=5.0)
+        self.assertTrue(repointed_b[0])
+        self.assertEqual(rc_ab, 0)
+        # Child from `mount_a` MUST still read v1 bytes even after `state_b` updated `shared_ext_pol`!
+        self.assertEqual(obs_b.read_bytes(), b"# r26-h4 verified v1\n")
+        # Teardown of `mount_a` MUST NOT clobber `state_b`'s durable `shared_ext_pol` target!
+        self.assertEqual(os.readlink(os.fspath(shared_ext_pol)), str(state_b.resolve() / "current" / "policy"))
+
+    def test_r26_h5_run_converge_leaves_durable_policy_link_untouched_through_mount_swap_and_power_cut(self) -> None:
+        import threading
+        from unittest import mock
+
+        mount_path, _anc = self._init_consented_device("state_r26_h5")
+        pt_v1 = _policy_tar(b"# r26-h5 v1\n")
+        g1 = _goal_bytes(policy_tar_bytes=pt_v1, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r26_h5_r1", kr=self.kr, release_version=1, policy_tar_bytes=pt_v1, goal_bytes=g1)
+        proj = self.td / "r26_h5_proj.json"
+        pol_link = self.td / "r26_h5_pol"
+        self._adopt_v1(mount_path, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+        expected_durable = str(mount_path.resolve() / "current" / "policy")
+        self.assertEqual(os.readlink(os.fspath(pol_link)), expected_durable)
+
+        # During execution, `pol_link` MUST stay on the durable target (never a temp dir) and `_atomic_replace_symlink`
+        # MUST NOT be called at all when already durable (including during teardown after a mount swap)!
+        vol_evil = self.td / "r26_h5_evil"
+        vol_saved = self.td / "r26_h5_saved"
+        shutil.copytree(mount_path, vol_evil, symlinks=True)
+        os.chmod(os.fspath(vol_evil), 0o700)
+
+        ready = self.td / "r26_h5_ready"
+        go = self.td / "r26_h5_go"
+        seen_link = self.td / "r26_h5_seen_link.txt"
+        child_script = (
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(seen_link)!r}).write_text(os.readlink({str(pol_link)!r}), encoding='utf-8')\n"
+            f"pathlib.Path({str(ready)!r}).write_text('1', encoding='ascii')\n"
+            f"go = pathlib.Path({str(go)!r})\n"
+            "end = time.monotonic() + 5.0\n"
+            "while not go.exists() and time.monotonic() < end:\n"
+            "    time.sleep(0.01)\n"
+        )
+        swapped = [False]
+
+        def _swap() -> None:
+            end = time.monotonic() + 5.0
+            while not ready.exists() and time.monotonic() < end:
+                time.sleep(0.01)
+            if ready.exists():
+                mount_path.rename(vol_saved)
+                vol_evil.rename(mount_path)
+                swapped[0] = True
+                go.write_text("1", encoding="ascii")
+
+        t = threading.Thread(target=_swap)
+        t.start()
+        try:
+            with mock.patch.object(_DV, "_atomic_replace_symlink", wraps=_DV._atomic_replace_symlink) as spy_sym:
+                rc, _ = _DV.run_converge(
+                    mount_path,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[sys.executable, "-I", "-S", "-c", child_script],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            t.join(timeout=5.0)
+            self.assertTrue(swapped[0])
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_link.read_text(encoding="utf-8"), expected_durable)
+            self.assertEqual(spy_sym.call_count, 0)
+            self.assertEqual(os.readlink(os.fspath(pol_link)), expected_durable)
+        finally:
+            if swapped[0]:
+                mount_path.rename(vol_evil)
+                vol_saved.rename(mount_path)
+
+    def test_r26_m1_run_converge_staging_keeps_0700_outer_dir_and_skips_staging_on_contention(self) -> None:
+        from unittest import mock
+
+        st, _anc = self._init_consented_device("state_r26_m1")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r26_m1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r26_m1_proj.json"
+        pol_link = self.td / "r26_m1_pol"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        # Subcase A: Check effective permissions of outer staging dir during child execution AND cleanup after exit!
+        info_out = self.td / "r26_m1_info.json"
+        script = (
+            "import json, os, pathlib, stat\n"
+            "inner = pathlib.Path(os.environ['TENDCF_VERIFIED_POLICY_DIR'])\n"
+            "outer = inner.parent\n"
+            "doc = {\n"
+            "  'inner': str(inner),\n"
+            "  'outer': str(outer),\n"
+            "  'outer_mode': stat.S_IMODE(os.lstat(os.fspath(outer)).st_mode),\n"
+            "  'inner_mode': stat.S_IMODE(os.lstat(os.fspath(inner)).st_mode),\n"
+            "}\n"
+            f"pathlib.Path({str(info_out)!r}).write_text(json.dumps(doc), encoding='utf-8')\n"
+        )
+        rc, _ = _DV.run_converge(
+            st,
+            projection_out=proj,
+            policy_symlink=pol_link,
+            command=[sys.executable, "-I", "-S", "-c", script],
+            allow_same_fs_anchor=True,
+            timeout_seconds=10.0,
+        )
+        self.assertEqual(rc, 0)
+        info = json.loads(info_out.read_text(encoding="utf-8"))
+        self.assertEqual(info["outer_mode"], 0o700)
+        self.assertEqual(info["inner_mode"], 0o755)
+        self.assertFalse(Path(info["outer"]).exists())
+        self.assertFalse(Path(info["outer"]).is_relative_to(st.resolve()))
+
+        # Subcase B: Contended `replay-store.lock` (`locked_skip`) MUST NOT create any staging directory at all!
+        lock_file = st / "approval" / "replay-store" / "replay-store.lock"
+        fd_hold = os.open(os.fspath(lock_file), os.O_RDWR)
+        try:
+            fcntl.flock(fd_hold, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with mock.patch.object(_DV.tempfile, "mkdtemp", wraps=_DV.tempfile.mkdtemp) as spy_mkdtemp:
+                rc_s, rep_s = _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[sys.executable, "-I", "-S", "-c", "pass"],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(rc_s, 0)
+            self.assertEqual(rep_s["status"], "locked_skip")
+            self.assertEqual(spy_mkdtemp.call_count, 0)
+        finally:
+            try:
+                fcntl.flock(fd_hold, fcntl.LOCK_UN)
+            finally:
+                os.close(fd_hold)
+
+    def test_r26_m2_inconclusive_witness_read_on_missing_leaf_never_cancels_signed_recovery_retry(self) -> None:
+        from unittest import mock
+
+        st, anc = self._init_consented_device("state_r26_m2")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r26_m2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r26_m2_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        proj = self.td / "r26_m2_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        # 1. Whole-directory loss sets `directory_loss_void: True`; issue recovery challenge & sign record.
+        shutil.rmtree(st / "approval")
+        t2 = NOW + datetime.timedelta(minutes=5)
+        with self.assertRaises(_DV.DeviceValidateError) as cm_l:
+            _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_l.exception.code, "approval_store_lost")
+        ch = _DV.issue_recovery_nonce_for_device(st, allow_same_fs_anchor=True, now=t2)
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+        anc_with_ch = anc.read_bytes()
+        w_gen = json.loads(anc_with_ch.decode("utf-8"))["store_generation"]
+
+        # 2. Simulate power cut AFTER recovery recreated `approval/replay-store/` and wrote candidate `v<w_gen+1>`
+        #    (so directory HAS a version file, while previously anchored void version `v<w_gen>` is absent!).
+        rs_dir = st / "approval" / "replay-store"
+        rs_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        os.chmod(os.fspath(st / "approval"), 0o700)
+        os.chmod(os.fspath(rs_dir), 0o700)
+        cand = rs_dir / f"replay-store.v{w_gen + 1}.json"
+        cand.write_bytes(_AE.jcs_dumps(_AE._fresh_store_state(HOST_KEY, store_generation=w_gen + 1)))
+        os.chmod(os.fspath(cand), 0o600)
+
+        # 3. Inject a brief inconclusive witness read failure inside `check_missing_leaf_void_decision`!
+        #    Operation MUST propagate `anchor_unreadable` WITHOUT publishing a second void or cancelling the challenge!
+        def _eio_decision(self_anc: Any, *, observed_generation: int) -> str:
+            raise _DV._AE.StoreRollbackError("anchor_unreadable", "simulated transient EIO reading witness")
+
+        with mock.patch.object(_DV._StrictFileRollbackAnchor, "check_missing_leaf_void_decision", _eio_decision):
+            with self.assertRaises(_DV.DeviceValidateError) as cm_eio:
+                _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_eio.exception.code, "anchor_unreadable")
+        self.assertEqual(anc.read_bytes(), anc_with_ch)
+
+        # Also verify `is_directory_loss_void_active()` itself propagates inconclusive reads (never coerces to False)!
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY, store_dir=rs_dir, state_dir=st)
+        with mock.patch.object(
+            _DV._StrictFileRollbackAnchor,
+            "read_witness",
+            side_effect=_DV._AE.StoreRollbackError("anchor_unreadable", "transient EIO"),
+        ):
+            with self.assertRaises(_DV._AE.StoreRollbackError) as cm_flag:
+                raw_anc.is_directory_loss_void_active()
+        self.assertEqual(cm_flag.exception.code, "anchor_unreadable")
+
+        # 4. Retry the EXACT SAME signed recovery record -> succeeds cleanly!
+        ok = _DV.recover_approval_store(
+            st,
+            record_bytes=rec,
+            recovery_epoch=ch["recovery_epoch"],
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        self.assertEqual(ok["status"], "recovered")
+
+    def test_r26_m3_nonblocking_run_converge_across_legacy_store_empty_store_and_shared_rlock(self) -> None:
+        import threading
+
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r26_m3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+
+        # Subcase A: Contended `replay-store.lock` on an INTACT LEGACY (unpinned) store -> immediate `locked_skip`!
+        st_leg, anc_leg = self._init_consented_device("state_r26_m3_leg")
+        proj_leg = self.td / "r26_m3_proj_leg.json"
+        self._adopt_v1(st_leg, rel_dir=r1, proj_out=proj_leg)
+        w_leg = json.loads(anc_leg.read_text(encoding="utf-8"))
+        w_leg.pop("pinned_state_instance_sha256", None)
+        anc_leg.write_bytes(_AE.jcs_dumps(w_leg))
+        os.chmod(os.fspath(anc_leg), 0o600)
+
+        lock_leg = st_leg / "approval" / "replay-store" / "replay-store.lock"
+        fd_leg = os.open(os.fspath(lock_leg), os.O_RDWR)
+        try:
+            fcntl.flock(fd_leg, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            t0 = time.monotonic()
+            rc_leg, rep_leg = _DV.run_converge(
+                st_leg,
+                projection_out=proj_leg,
+                command=[sys.executable, "-c", "pass"],
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertEqual(rc_leg, 0)
+            self.assertEqual(rep_leg["status"], "locked_skip")
+        finally:
+            try:
+                fcntl.flock(fd_leg, fcntl.LOCK_UN)
+            finally:
+                os.close(fd_leg)
+
+        # Subcase B: Contended `replay-store.lock` on an EXISTING EMPTY store without `directory_loss_void` -> immediate `locked_skip`!
+        st_emp, _anc_emp = self._init_consented_device("state_r26_m3_emp")
+        proj_emp = self.td / "r26_m3_proj_emp.json"
+        self._adopt_v1(st_emp, rel_dir=r1, proj_out=proj_emp)
+        rs_emp = st_emp / "approval" / "replay-store"
+        for p in list(rs_emp.iterdir()):
+            if _AE.STORE_VERSION_FILE_RE.match(p.name):
+                p.unlink()
+        fd_emp = os.open(os.fspath(rs_emp / "replay-store.lock"), os.O_RDWR)
+        try:
+            fcntl.flock(fd_emp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            t0 = time.monotonic()
+            rc_emp, rep_emp = _DV.run_converge(
+                st_emp,
+                projection_out=proj_emp,
+                command=[sys.executable, "-c", "pass"],
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertEqual(rc_emp, 0)
+            self.assertEqual(rep_emp["status"], "locked_skip")
+        finally:
+            try:
+                fcntl.flock(fd_emp, fcntl.LOCK_UN)
+            finally:
+                os.close(fd_emp)
+
+        # Subcase C: Shared `ReplayStore` instance held by another thread -> `locked(nonblocking=True)` fails immediately!
+        rs_dir = self.td / "r26_m3_shared_rs"
+        shared_store = _AE.ReplayStore.provision(rs_dir, HOST_KEY, anchor=_AE.InMemoryRollbackAnchor())
+        held_evt = threading.Event()
+        release_evt = threading.Event()
+
+        def _hold_in_thread() -> None:
+            with shared_store.locked():
+                held_evt.set()
+                release_evt.wait(timeout=5.0)
+
+        th = threading.Thread(target=_hold_in_thread)
+        th.start()
+        try:
+            self.assertTrue(held_evt.wait(timeout=2.0))
+            t0 = time.monotonic()
+            with self.assertRaises(_AE.StoreRollbackError) as cm_rlock:
+                with shared_store.locked(nonblocking=True):
+                    pass
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertEqual(cm_rlock.exception.code, "store_lock_busy")
+        finally:
+            release_evt.set()
+            th.join(timeout=5.0)
+
+    def test_r26_m4_custom_anchor_with_legacy_locked_signature_gets_structured_refusal(self) -> None:
+        import contextlib
+
+        st, _ = self._init_consented_device("state_r26_m4", with_anchor=False)
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r26_m4_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r26_m4_proj.json"
+
+        class _LegacyLockedAnchor(_DV._AE.InMemoryRollbackAnchor):
+            @contextlib.contextmanager
+            def locked(self):  # Prior 0-arg signature without timeout_seconds or try_locked!
+                yield
+
+        class _ModernNonblockingAnchor(_DV._AE.InMemoryRollbackAnchor):
+            supports_nonblocking_lock = True
+
+            def __init__(self, initial: Any = None, *, busy: bool = False) -> None:
+                super().__init__(initial)
+                self.busy = busy
+
+            @contextlib.contextmanager
+            def try_locked(self):
+                if self.busy:
+                    raise _DV._AE.StoreRollbackError("anchor_lock_timeout", "busy custom anchor")
+                yield
+
+        # Adopt v1 directly against the custom `RollbackAnchor` backend (no file anchor configured).
+        legacy_anc = _LegacyLockedAnchor()
+        prop1 = _DV.propose_release(
+            st,
+            release_source=r1,
+            confirmed_domains=DEFAULT_DOMAINS,
+            rollback_anchor=legacy_anc,
+            now=NOW,
+        )
+        rec1 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": prop1["nonce"],
+                "proposed_sha256": prop1["proposed_sha256"],
+                "briefing_sha256": prop1["briefing_sha256"],
+            },
+        )
+        acc1 = _DV.accept_release(
+            st,
+            release_source=r1,
+            record_bytes=rec1,
+            projection_out=proj,
+            confirmed_domains=DEFAULT_DOMAINS,
+            rollback_anchor=legacy_anc,
+            now=NOW,
+        )
+        self.assertEqual(acc1["status"], "applied")
+        cur_state = legacy_anc.read()
+        self.assertIsNotNone(cur_state)
+
+        # 1. `run_converge` with legacy 0-arg `locked()` MUST raise structured `DeviceValidateError` (NEVER `TypeError`)!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_leg:
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                rollback_anchor=legacy_anc,
+            )
+        self.assertEqual(cm_leg.exception.code, "anchor_nonblocking_lock_unsupported")
+
+        # 2. Modern custom anchor implementing `try_locked()` returns `locked_skip` when busy and runs cleanly when free!
+        busy_anc = _ModernNonblockingAnchor(cur_state, busy=True)
+        rc_b, rep_b = _DV.run_converge(
+            st,
+            projection_out=proj,
+            command=[sys.executable, "-I", "-S", "-c", "pass"],
+            rollback_anchor=busy_anc,
+        )
+        self.assertEqual(rc_b, 0)
+        self.assertEqual(rep_b["status"], "locked_skip")
+
+        free_anc = _ModernNonblockingAnchor(cur_state, busy=False)
+        rc_f, rep_f = _DV.run_converge(
+            st,
+            projection_out=proj,
+            command=[sys.executable, "-I", "-S", "-c", "pass"],
+            rollback_anchor=free_anc,
+        )
+        self.assertEqual(rc_f, 0)
+        self.assertEqual(rep_f["status"], "ok")
 
 
 if __name__ == "__main__":

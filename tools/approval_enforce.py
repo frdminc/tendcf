@@ -31,6 +31,7 @@ Implements:
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import dataclasses
 import datetime
@@ -872,10 +873,16 @@ class AnchorState:
 class RollbackAnchor:
     """Abstract monotonic anchor stored outside the replay store rollback domain."""
 
+    supports_nonblocking_lock: bool = False
+
     def read(self) -> AnchorState | None:
         raise NotImplementedError
 
     def write(self, state: AnchorState) -> None:
+        raise NotImplementedError
+
+    def try_locked(self) -> contextlib.AbstractContextManager[None]:
+        """Optional nonblocking lock context manager (R26 M4); raises StoreRollbackError('anchor_lock_timeout', ...) if contended."""
         raise NotImplementedError
 
 
@@ -1277,6 +1284,8 @@ class ReplayStore:
         self._thread_lock = threading.RLock()
         self._lock_depth: int = 0
         self._lock_fd: int | None = None
+        self._lock_dir_fd: int | None = None
+        self._lock_dir_st: os.stat_result | None = None
         self._in_actuation_tx: bool = False
         self.write_count: int = 0
         self.nonce_consume_count: int = 0
@@ -1334,14 +1343,19 @@ class ReplayStore:
         return self.store_dir / f"replay-store.v{generation}.json"
 
     def _list_version_files(self) -> list[Path]:
-        if not os.path.lexists(os.fspath(self.store_dir)):
-            return []
-        try:
-            dfd = _open_dir_fd_nofollow(
-                self.store_dir, require_owned=True, require_private=self.require_private
-            )
-        except OSError as exc:
-            raise StoreRollbackError("store_unreadable", f"store_dir unsafe/unreadable: {exc}") from exc
+        if self._lock_dir_fd is not None:
+            dfd = self._lock_dir_fd
+            owns_dfd = False
+        else:
+            if not os.path.lexists(os.fspath(self.store_dir)):
+                return []
+            try:
+                dfd = _open_dir_fd_nofollow(
+                    self.store_dir, require_owned=True, require_private=self.require_private
+                )
+            except OSError as exc:
+                raise StoreRollbackError("store_unreadable", f"store_dir unsafe/unreadable: {exc}") from exc
+            owns_dfd = True
         try:
             names = sorted(os.listdir(dfd))
             out: list[Path] = []
@@ -1356,7 +1370,39 @@ class ReplayStore:
                     out.append(self.store_dir / name)
             return out
         finally:
-            os.close(dfd)
+            if owns_dfd:
+                os.close(dfd)
+
+    def _assert_locked_store_dir_unchanged(self) -> None:
+        """Verify live `store_dir` still refers to the exact directory locked by `self.locked()` (R26 H1)."""
+        if self._lock_dir_fd is None or self._lock_dir_st is None:
+            return
+        try:
+            live_st = os.stat(os.fspath(self.store_dir))
+        except OSError as exc:
+            raise StoreRollbackError(
+                "anchor_state_changed",
+                f"replay-store directory unavailable after lock acquisition: {exc}",
+            ) from exc
+        if live_st.st_dev != self._lock_dir_st.st_dev or live_st.st_ino != self._lock_dir_st.st_ino:
+            raise StoreRollbackError(
+                "anchor_state_changed",
+                "replay-store directory volume changed after lock acquisition; refusing commit",
+            )
+        if self._lock_fd is not None:
+            try:
+                lock_st = os.fstat(self._lock_fd)
+                cur_lock_st = os.lstat("replay-store.lock", dir_fd=self._lock_dir_fd)
+            except OSError as exc:
+                raise StoreRollbackError(
+                    "anchor_state_changed",
+                    f"replay-store.lock missing or unreadable on locked store_dir: {exc}",
+                ) from exc
+            if cur_lock_st.st_dev != lock_st.st_dev or cur_lock_st.st_ino != lock_st.st_ino:
+                raise StoreRollbackError(
+                    "anchor_state_changed",
+                    "held replay-store.lock no longer matches locked store_dir; refusing commit",
+                )
 
     @property
     def current_store_path(self) -> Path | None:
@@ -1367,10 +1413,18 @@ class ReplayStore:
 
     @contextmanager
     def locked(self, *, create_if_missing: bool = True, nonblocking: bool = False) -> Iterator[None]:
-        """Re-entrant in-process RLock + cross-process advisory flock (zero self-deadlock; supports nonblocking R25 M3)."""
+        """Re-entrant in-process RLock + cross-process advisory flock retaining pinned `store_dir` fd (R26 H1 + M3)."""
         if create_if_missing and not os.path.lexists(os.fspath(self.store_dir)):
             self.store_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        with self._thread_lock:
+        if nonblocking:
+            if not self._thread_lock.acquire(blocking=False):
+                raise StoreRollbackError(
+                    "store_lock_busy",
+                    "replay-store in-process lock is held by another thread",
+                )
+        else:
+            self._thread_lock.acquire()
+        try:
             if self._lock_depth == 0:
                 try:
                     dfd = _open_dir_fd_nofollow(
@@ -1388,56 +1442,61 @@ class ReplayStore:
                     | getattr(os, "O_CLOEXEC", 0)
                 )
                 try:
-                    lock_fd = (
-                        os.open("replay-store.lock", lock_flags, 0o600, dir_fd=dfd)
-                        if create_if_missing
-                        else os.open("replay-store.lock", lock_flags, dir_fd=dfd)
-                    )
-                except FileNotFoundError as exc:
-                    raise StoreRollbackError(
-                        "store_lock_missing", f"replay-store.lock missing: {exc}"
-                    ) from exc
-                except OSError as exc:
-                    raise StoreRollbackError(
-                        "store_lock_unsafe", f"cannot safely open replay-store.lock: {exc}"
-                    ) from exc
-                finally:
-                    os.close(dfd)
-                try:
-                    st = os.fstat(lock_fd)
-                    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
-                        raise StoreRollbackError(
-                            "store_lock_unsafe",
-                            "replay-store.lock must be a regular file owned by current user",
+                    dfd_st = os.fstat(dfd)
+                    try:
+                        lock_fd = (
+                            os.open("replay-store.lock", lock_flags, 0o600, dir_fd=dfd)
+                            if create_if_missing
+                            else os.open("replay-store.lock", lock_flags, dir_fd=dfd)
                         )
-                    if self.require_private and (st.st_mode & 0o077):
+                    except FileNotFoundError as exc:
                         raise StoreRollbackError(
-                            "store_lock_unsafe",
-                            f"replay-store.lock has unsafe permissions 0o{stat.S_IMODE(st.st_mode):o}",
-                        )
-                    if create_if_missing:
-                        os.fchmod(lock_fd, 0o600)
-                    if nonblocking:
-                        try:
-                            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        except BlockingIOError as exc:
+                            "store_lock_missing", f"replay-store.lock missing: {exc}"
+                        ) from exc
+                    except OSError as exc:
+                        raise StoreRollbackError(
+                            "store_lock_unsafe", f"cannot safely open replay-store.lock: {exc}"
+                        ) from exc
+                    try:
+                        st = os.fstat(lock_fd)
+                        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
                             raise StoreRollbackError(
-                                "store_lock_busy", "replay-store.lock is held by another operation"
-                            ) from exc
-                        except OSError as exc:
-                            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                                "store_lock_unsafe",
+                                "replay-store.lock must be a regular file owned by current user",
+                            )
+                        if self.require_private and (st.st_mode & 0o077):
+                            raise StoreRollbackError(
+                                "store_lock_unsafe",
+                                f"replay-store.lock has unsafe permissions 0o{stat.S_IMODE(st.st_mode):o}",
+                            )
+                        if create_if_missing:
+                            os.fchmod(lock_fd, 0o600)
+                        if nonblocking:
+                            try:
+                                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError as exc:
                                 raise StoreRollbackError(
                                     "store_lock_busy", "replay-store.lock is held by another operation"
                                 ) from exc
-                            raise StoreRollbackError(
-                                "store_lock_unsafe", f"flock failed on replay-store.lock: {exc}"
-                            ) from exc
-                    else:
-                        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                            except OSError as exc:
+                                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                                    raise StoreRollbackError(
+                                        "store_lock_busy", "replay-store.lock is held by another operation"
+                                    ) from exc
+                                raise StoreRollbackError(
+                                    "store_lock_unsafe", f"flock failed on replay-store.lock: {exc}"
+                                ) from exc
+                        else:
+                            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    except BaseException:
+                        os.close(lock_fd)
+                        raise
                 except BaseException:
-                    os.close(lock_fd)
+                    os.close(dfd)
                     raise
                 self._lock_fd = lock_fd
+                self._lock_dir_fd = dfd
+                self._lock_dir_st = dfd_st
             self._lock_depth += 1
             try:
                 yield
@@ -1445,12 +1504,21 @@ class ReplayStore:
                 self._lock_depth -= 1
                 if self._lock_depth == 0:
                     fd = self._lock_fd
+                    dfd_held = self._lock_dir_fd
                     self._lock_fd = None
-                    if fd is not None:
-                        try:
-                            fcntl.flock(fd, fcntl.LOCK_UN)
-                        finally:
-                            os.close(fd)
+                    self._lock_dir_fd = None
+                    self._lock_dir_st = None
+                    try:
+                        if fd is not None:
+                            try:
+                                fcntl.flock(fd, fcntl.LOCK_UN)
+                            finally:
+                                os.close(fd)
+                    finally:
+                        if dfd_held is not None:
+                            os.close(dfd_held)
+        finally:
+            self._thread_lock.release()
 
     def _fail_closed_void_unlocked(
         self,
@@ -1500,15 +1568,20 @@ class ReplayStore:
                 "replay store is not provisioned (missing both anchor and store files)",
             )
 
-        # R25 H1 + M1: Read the anchored generation leaf ONCE relative to its verified directory fd.
-        # Reserve durable voiding for confirmed absence (`FileNotFoundError`) or metadata/integrity errors;
-        # transient OS I/O errors (`EIO`, `EACCES`, etc.) MUST NOT void healthy grants, and an already-recorded
-        # `directory_loss_void` MUST NOT be overwritten with a second void (which would cancel an active challenge)!
+        # R26 H1 + M2 + R25 H1 + M1: Read the anchored generation leaf ONCE relative to the lock-pinned
+        # directory fd (when held). Reserve durable voiding for confirmed absence (`FileNotFoundError`) or
+        # metadata/integrity errors; transient OS I/O errors and inconclusive witness reads MUST propagate
+        # without voiding healthy grants or cancelling an active recovery challenge!
         target_path = self.version_path(anchor_state.store_generation)
         try:
-            dfd = _open_dir_fd_nofollow(
-                self.store_dir, require_owned=True, require_private=self.require_private
-            )
+            if self._lock_dir_fd is not None:
+                dfd = self._lock_dir_fd
+                owns_dfd = False
+            else:
+                dfd = _open_dir_fd_nofollow(
+                    self.store_dir, require_owned=True, require_private=self.require_private
+                )
+                owns_dfd = True
             try:
                 raw = _read_regular_file_at(
                     dfd,
@@ -1519,8 +1592,37 @@ class ReplayStore:
                     require_private=self.require_private,
                 )
             finally:
-                os.close(dfd)
+                if owns_dfd:
+                    os.close(dfd)
         except FileNotFoundError as exc:
+            # R26 M2: Atomically check directory_loss_void, generation stability, and caller authority in ONE
+            # locked witness read (propagating any inconclusive witness read error without voiding!).
+            decision_fn = getattr(self.anchor, "check_missing_leaf_void_decision", None)
+            if callable(decision_fn):
+                decision = decision_fn(observed_generation=anchor_state.store_generation)
+                if decision == "already_directory_loss_void":
+                    raise StoreRollbackError(
+                        "store_missing_rollback",
+                        "anchored replay store already recorded directory-loss void; complete owner recovery without re-voiding",
+                    ) from exc
+                if decision == "generation_changed":
+                    raise StoreRollbackError(
+                        "anchor_state_changed",
+                        "rollback anchor generation changed during missing-leaf check; refusing secondary void",
+                    ) from exc
+                if decision == "allow_void":
+                    self._fail_closed_void_unlocked(
+                        "store file missing for anchored generation (store loss or directory rollback)",
+                        anchor_gen=anchor_state.store_generation,
+                    )
+                    raise StoreRollbackError(
+                        "store_missing_rollback",
+                        "anchored replay store file missing; all standing grants and nonces voided",
+                    ) from exc
+                raise StoreRollbackError(
+                    "store_missing_rollback",
+                    "anchored replay store file missing (local refusal only: state directory is not the anchor's active authority; shared anchor was not voided)",
+                ) from exc
             dir_loss_fn = getattr(self.anchor, "is_directory_loss_void_active", None)
             if callable(dir_loss_fn) and bool(dir_loss_fn()):
                 raise StoreRollbackError(
@@ -1680,14 +1782,25 @@ class ReplayStore:
         gen = state["store_generation"]
         target = self.version_path(gen)
 
-        self.store_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if self._lock_dir_fd is not None:
+            # R26 H1: Retain the exact lock-matched `store_dir` fd from lock acquisition through candidate write,
+            # anchor commit, and old-generation cleanup; verify mount stability BEFORE writing any candidate!
+            self._assert_locked_store_dir_unchanged()
+            sfd = self._lock_dir_fd
+            owns_sfd = False
+        else:
+            self.store_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            try:
+                sfd = _open_dir_fd_nofollow(
+                    self.store_dir, require_owned=True, require_private=self.require_private
+                )
+            except OSError as exc:
+                raise StoreRollbackError("store_unreadable", f"store_dir unsafe for commit: {exc}") from exc
+            owns_sfd = True
         try:
-            sfd = _open_dir_fd_nofollow(
-                self.store_dir, require_owned=True, require_private=self.require_private
-            )
-        except OSError as exc:
-            raise StoreRollbackError("store_unreadable", f"store_dir unsafe for commit: {exc}") from exc
-        try:
+            pre_cand_fn = getattr(self.anchor, "verify_before_candidate_write", None)
+            if callable(pre_cand_fn):
+                pre_cand_fn(store_dfd=sfd)
             _atomic_write_file_at_dfd(
                 sfd,
                 target.name,
@@ -1698,17 +1811,21 @@ class ReplayStore:
             if before_anchor_hook is not None:
                 before_anchor_hook()
             anchor_state = AnchorState(store_generation=gen, store_sha256=digest)
-            if is_void and callable(getattr(self.anchor, "write_void", None)):
-                self.anchor.write_void(anchor_state)
-            else:
-                self.anchor.write(anchor_state)
+            bind_fn = getattr(self.anchor, "bind_caller_store_dfd", None)
+            bind_ctx = bind_fn(sfd) if callable(bind_fn) else contextlib.nullcontext()
+            with bind_ctx:
+                if is_void and callable(getattr(self.anchor, "write_void", None)):
+                    self.anchor.write_void(anchor_state)
+                else:
+                    self.anchor.write(anchor_state)
             if count_write:
                 self.write_count += 1
             if after_commit_hook is not None:
                 after_commit_hook()
             self._cleanup_old_generations_at_dfd(sfd, gen)
         finally:
-            os.close(sfd)
+            if owns_sfd:
+                os.close(sfd)
 
     def commit_unlocked(
         self,

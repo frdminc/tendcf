@@ -50,6 +50,7 @@ import fcntl
 import hashlib
 import hmac
 import importlib.util
+import inspect
 import io
 import json
 import math
@@ -849,6 +850,19 @@ def _read_owned_state_file(state_dir: Path, rel_parts: Sequence[str], *, max_byt
 _STATE_LOCK_TLS = threading.local()
 
 
+def _get_held_state_lock_dfd(abs_state: Path | None) -> int | None:
+    """Return the currently held state-lock dir-fd when it belongs to `abs_state` (R26 H1)."""
+    if abs_state is None:
+        return None
+    held_fd = getattr(_STATE_LOCK_TLS, "state_dfd", None)
+    held_path = getattr(_STATE_LOCK_TLS, "state_dir_path", None)
+    if not isinstance(held_fd, int) or held_path is None:
+        return None
+    if held_path == abs_state or os.fspath(held_path) == os.fspath(abs_state):
+        return held_fd
+    return None
+
+
 def _open_state_dir_matching_lock(abs_state: Path) -> tuple[int, os.stat_result]:
     """Open pinned `state_dfd` and prove it matches the currently held `_acquire_state_lock` dir & lock file (R24 H3 + H4)."""
     sfd = _open_owned_dir_fd(abs_state, label="state_dir", require_private=True)
@@ -887,7 +901,7 @@ def _acquire_state_lock(
     nonblocking: bool = False,
     timeout_seconds: float = 30.0,
 ) -> Iterator[bool]:
-    """Acquire exclusive `flock` on `<state_dir>/lock` via pinned owned `state_dir` fd."""
+    """Acquire exclusive `flock` on `<state_dir>/lock` and retain pinned `state_dir` fd for lock lifetime (R26 H1)."""
     pfd = _open_owned_dir_fd(state_dir, label="state_dir", require_private=True)
     euid = os.geteuid()
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -897,13 +911,16 @@ def _acquire_state_lock(
             fd = os.open("lock", flags, 0o600, dir_fd=pfd)
         except OSError as exc:
             raise DeviceValidateError(f"REFUSED: cannot open state lock {state_dir / 'lock'}: {exc}", code="io_error") from exc
-    finally:
+    except BaseException:
         os.close(pfd)
+        raise
 
     acquired = False
     op_deadline = time.monotonic() + (0.0 if nonblocking else max(0.0, timeout_seconds))
     prev_anchor_deadline = getattr(_ANCHOR_LOCK_TLS, "deadline", None)
     prev_lock_identity = getattr(_STATE_LOCK_TLS, "lock_identity", None)
+    prev_state_dfd = getattr(_STATE_LOCK_TLS, "state_dfd", None)
+    prev_state_dir_path = getattr(_STATE_LOCK_TLS, "state_dir_path", None)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != euid:
@@ -943,16 +960,23 @@ def _acquire_state_lock(
                     time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
         _ANCHOR_LOCK_TLS.deadline = op_deadline
         _STATE_LOCK_TLS.lock_identity = (st_dir.st_dev, st_dir.st_ino, st.st_dev, st.st_ino)
+        _STATE_LOCK_TLS.state_dfd = pfd
+        _STATE_LOCK_TLS.state_dir_path = state_dir
         yield True
     finally:
+        _STATE_LOCK_TLS.state_dir_path = prev_state_dir_path
+        _STATE_LOCK_TLS.state_dfd = prev_state_dfd
         _STATE_LOCK_TLS.lock_identity = prev_lock_identity
         _ANCHOR_LOCK_TLS.deadline = prev_anchor_deadline
-        if acquired:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        os.close(fd)
+        try:
+            if acquired:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+        finally:
+            os.close(pfd)
 
 
 # ---------------------------------------------------------------------------
@@ -3087,11 +3111,11 @@ def _rmtree_at_dfd(
     expected_mnt_id: int | None = None,
     _depth: int = 0,
 ) -> bool:
-    """Recursively remove a child strictly within the staging filesystem & mount boundary (R25 H4 + R24 H4).
+    """Recursively remove a child strictly within the staging filesystem & mount boundary (R26 H2 + R25 H4 + R24 H4).
 
-    Declines traversal across any mount boundary (different `st_dev`, Linux `mnt_id` mismatch including
-    same-filesystem bind mounts, or parent `..` inode mismatch), leaving mount subtrees untouched.
-    Returns True iff `name` was removed (or already absent), False if skipped due to mount boundary or error.
+    Declines traversal across any mount boundary (different `st_dev`, Linux `mnt_id` mismatch or unavailable
+    Linux `mnt_id` including same-filesystem bind mounts, or parent `..` inode mismatch), leaving mount subtrees
+    untouched. Returns True iff `name` was removed (or already absent), False if skipped due to mount boundary or error.
     """
     if _depth > 64 or not name or name in (".", "..") or "/" in name or "\x00" in name:
         return False
@@ -3101,8 +3125,11 @@ def _rmtree_at_dfd(
         return False
     if expected_dev is None:
         expected_dev = parent_st.st_dev
+    require_mnt_id = sys.platform == "linux"
     if expected_mnt_id is None:
         expected_mnt_id = _read_linux_fd_mount_id(parent_dfd)
+    if require_mnt_id and expected_mnt_id is None:
+        return False
     try:
         st = os.lstat(name, dir_fd=parent_dfd)
     except FileNotFoundError:
@@ -3126,9 +3153,9 @@ def _rmtree_at_dfd(
         st_c = os.fstat(cfd)
         if not stat.S_ISDIR(st_c.st_mode) or st_c.st_dev != expected_dev:
             return False
-        if expected_mnt_id is not None:
+        if require_mnt_id or expected_mnt_id is not None:
             child_mnt_id = _read_linux_fd_mount_id(cfd)
-            if child_mnt_id is None or child_mnt_id != expected_mnt_id:
+            if expected_mnt_id is None or child_mnt_id is None or child_mnt_id != expected_mnt_id:
                 return False
         try:
             dotdot_st = os.lstat("..", dir_fd=cfd)
@@ -3162,11 +3189,14 @@ def _rmtree_at_dfd(
 
 
 def _clear_prepared_generations_at_dfd(state_dfd: int, *, actuation_id: str | None = None) -> None:
-    """Remove `.prepared-*` staging directories strictly relative to pinned `state_dfd` within its mount (R25 H4 + R24 H4)."""
+    """Remove `.prepared-*` staging directories strictly relative to pinned `state_dfd` within its mount (R26 H2 + R25 H4 + R24 H4)."""
     dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    require_mnt_id = sys.platform == "linux"
     try:
         state_st = os.fstat(state_dfd)
         state_mnt_id = _read_linux_fd_mount_id(state_dfd)
+        if require_mnt_id and state_mnt_id is None:
+            return
         gen_dfd = os.open("gen", dflags, dir_fd=state_dfd)
     except OSError:
         return
@@ -3175,7 +3205,10 @@ def _clear_prepared_generations_at_dfd(state_dfd: int, *, actuation_id: str | No
         if not stat.S_ISDIR(st_g.st_mode) or st_g.st_uid != os.geteuid() or st_g.st_dev != state_st.st_dev:
             return
         gen_mnt_id = _read_linux_fd_mount_id(gen_dfd)
-        if state_mnt_id is not None and (gen_mnt_id is None or gen_mnt_id != state_mnt_id):
+        if require_mnt_id:
+            if gen_mnt_id is None or gen_mnt_id != state_mnt_id:
+                return
+        elif state_mnt_id is not None and (gen_mnt_id is None or gen_mnt_id != state_mnt_id):
             return
         try:
             names = list(os.listdir(gen_dfd))
@@ -3505,6 +3538,8 @@ def _anchor_locked(fn: Any) -> Any:
 class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
     """Hardened dir-fd, nofollow, nonblocking, host-bound private file rollback anchor (R4 H1 + H2 + H5 + M2)."""
 
+    supports_nonblocking_lock: bool = True
+
     def __init__(
         self,
         path: Path | str,
@@ -3531,6 +3566,84 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         self._next_owners: list[str] | None = sorted(set(pinned_owners)) if pinned_owners is not None else None
         self._next_hwm: dict[str, Any] | None = None
         self._has_next_hwm: bool = False
+        self._caller_store_dfd_tls = threading.local()
+
+    def try_locked(self) -> contextlib.AbstractContextManager[None]:
+        """Acquire the independent anchor lock strictly nonblocking (R26 M4)."""
+        return self.locked(timeout_seconds=0.0)
+
+    @contextlib.contextmanager
+    def bind_caller_store_dfd(self, store_dfd: int) -> Iterator[None]:
+        """Bind the lock-matched `store_dir` fd across anchor commit so `_write_locked` verifies exact volume match (R26 H1)."""
+        prev = getattr(self._caller_store_dfd_tls, "store_dfd", None)
+        self._caller_store_dfd_tls.store_dfd = store_dfd
+        try:
+            yield
+        finally:
+            self._caller_store_dfd_tls.store_dfd = prev
+
+    def verify_before_candidate_write(self, *, store_dfd: int) -> None:
+        """Verify lock-matched state and replay-store volumes have NOT switched BEFORE writing any candidate file (R26 H1)."""
+        try:
+            store_st = os.fstat(store_dfd)
+        except OSError as exc:
+            raise _AE.StoreRollbackError("anchor_state_changed", f"locked store_dir fd invalid before candidate write: {exc}") from exc
+        if self.store_dir is not None:
+            try:
+                live_store_st = os.stat(os.fspath(self.store_dir))
+            except OSError as exc:
+                raise _AE.StoreRollbackError(
+                    "anchor_state_changed", f"store_dir unavailable before candidate write: {exc}"
+                ) from exc
+            if live_store_st.st_dev != store_st.st_dev or live_store_st.st_ino != store_st.st_ino:
+                raise _AE.StoreRollbackError(
+                    "anchor_state_changed",
+                    "store_dir volume changed before candidate write; refusing commit",
+                )
+        if self.state_dir is not None:
+            held_sfd = _get_held_state_lock_dfd(self.state_dir)
+            if held_sfd is not None:
+                try:
+                    held_st = os.fstat(held_sfd)
+                    live_st = os.stat(os.fspath(self.state_dir))
+                except OSError as exc:
+                    raise _AE.StoreRollbackError(
+                        "anchor_state_changed", f"state_dir unavailable before candidate write: {exc}"
+                    ) from exc
+                if live_st.st_dev != held_st.st_dev or live_st.st_ino != held_st.st_ino:
+                    raise _AE.StoreRollbackError(
+                        "anchor_state_changed",
+                        "state_dir volume changed after state lock acquisition and before candidate write; refusing commit",
+                    )
+                if self.store_dir is not None and self.store_dir == (self.state_dir / "approval" / "replay-store"):
+                    try:
+                        app_dfd = _open_owned_subdir_at(
+                            held_sfd, "approval", label="approval", require_private=True, create_if_missing=False
+                        )
+                        try:
+                            rs_dfd = _open_owned_subdir_at(
+                                app_dfd,
+                                "replay-store",
+                                label="approval replay-store",
+                                require_private=True,
+                                create_if_missing=False,
+                            )
+                            try:
+                                rs_st = os.fstat(rs_dfd)
+                            finally:
+                                os.close(rs_dfd)
+                        finally:
+                            os.close(app_dfd)
+                    except (DeviceValidateError, OSError) as exc:
+                        raise _AE.StoreRollbackError(
+                            "anchor_state_changed",
+                            f"locked state_dir cannot reach locked replay-store before candidate write: {exc}",
+                        ) from exc
+                    if rs_st.st_dev != store_st.st_dev or rs_st.st_ino != store_st.st_ino:
+                        raise _AE.StoreRollbackError(
+                            "anchor_state_changed",
+                            "locked replay-store directory does not belong to locked state_dir volume; refusing candidate write",
+                        )
 
     def _store_dir_sha256(self) -> str | None:
         """Canonical SHA-256 of raw filesystem realpath bytes for the active replay-store directory (R22 L1 + R21 H2)."""
@@ -5742,12 +5855,28 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
 
     @_anchor_locked
     def is_directory_loss_void_active(self) -> bool:
-        """True iff the independent witness currently records `directory_loss_void: True` (R25 M1)."""
-        try:
-            prior = self.read_witness()
-        except _AE.StoreRollbackError:
-            return False
+        """True iff the independent witness currently records `directory_loss_void: True`; propagates inconclusive reads (R26 M2)."""
+        prior = self.read_witness()
         return isinstance(prior, dict) and prior.get("directory_loss_void") is True
+
+    @_anchor_locked
+    def check_missing_leaf_void_decision(self, *, observed_generation: int) -> str:
+        """Atomically inspect directory_loss_void, generation stability, and caller authority in ONE locked witness read (R26 M2).
+
+        Propagates any `StoreRollbackError` from witness or authority reads so inconclusive faults NEVER cancel a signed retry.
+        """
+        prior = self.read_witness()
+        if isinstance(prior, dict) and prior.get("directory_loss_void") is True:
+            return "already_directory_loss_void"
+        if not isinstance(prior, dict):
+            return "unauthorized"
+        if prior.get("store_generation") != observed_generation:
+            return "generation_changed"
+        if not (prior.get("enrolled") is True or prior.get("store_generation") is not None):
+            return "unauthorized"
+        if self._caller_matches_available_pins(prior, strict=True):
+            return "allow_void"
+        return "unauthorized"
 
     @_anchor_locked
     def record_directory_loss_void(self, *, host_key: str, state_dfd: int) -> bool:
@@ -5884,6 +6013,12 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 "rollback_anchor_unavailable",
                 "refusing to write rollback anchor without existing witness or explicit provisioning intent",
             )
+        # R26 M2: Never overwrite an active `directory_loss_void` with a secondary missing-leaf void (which would clear an active challenge)!
+        if allow_unpinned_void and not directory_loss_void and prior.get("directory_loss_void") is True:
+            raise _AE.StoreRollbackError(
+                "store_missing_rollback",
+                "anchored replay store already recorded directory-loss void; complete owner recovery without re-voiding",
+            )
         epoch = int(prior.get("recovery_epoch", 0))
         pinned_base = (
             self._next_baseline_sha256
@@ -6003,31 +6138,23 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             pinned_state_dfd = caller_state_dfd
             pinned_state_st = os.fstat(pinned_state_dfd)
         elif self.state_dir is not None:
-            try:
-                pinned_state_dfd = _open_owned_dir_fd(self.state_dir, label="state_dir", require_private=True)
-                owns_pinned_state_dfd = True
+            held_sfd = _get_held_state_lock_dfd(self.state_dir)
+            if held_sfd is not None:
+                # R26 H1: Reuse the exact lock-matched state_dir handle instead of reopening by pathname!
+                pinned_state_dfd = held_sfd
                 pinned_state_st = os.fstat(pinned_state_dfd)
-            except DeviceValidateError as exc:
-                cause = exc.__cause__
-                if isinstance(cause, OSError) and cause.errno is not None and cause.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
-                    raise _AE.StoreRollbackError("state_authority_unreadable", str(exc)) from exc
-                raise _AE.StoreRollbackError("state_authority_corrupt", str(exc)) from exc
+            else:
+                try:
+                    pinned_state_dfd = _open_owned_dir_fd(self.state_dir, label="state_dir", require_private=True)
+                    owns_pinned_state_dfd = True
+                    pinned_state_st = os.fstat(pinned_state_dfd)
+                except DeviceValidateError as exc:
+                    cause = exc.__cause__
+                    if isinstance(cause, OSError) and cause.errno is not None and cause.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                        raise _AE.StoreRollbackError("state_authority_unreadable", str(exc)) from exc
+                    raise _AE.StoreRollbackError("state_authority_corrupt", str(exc)) from exc
 
         try:
-            pinned_toks: tuple[str, str | None] | None = None
-            if pinned_state_dfd is not None:
-                pinned_toks = _read_state_authority_tokens_at_dfd(
-                    pinned_state_dfd, expected_host_key=self.expected_host_key
-                )
-            pinned_cands: tuple[str, ...] = (
-                (_state_instance_sha256(pinned_toks[0]), _state_instance_sha256(pinned_toks[1]))
-                if (pinned_toks is not None and pinned_toks[1] is not None)
-                else ((_state_instance_sha256(pinned_toks[0]),) if pinned_toks is not None else ())
-            )
-
-            def _matches_pin_on_pinned_dfd(pin_sha: str) -> bool:
-                return any(hmac.compare_digest(pin_sha, c) for c in pinned_cands)
-
             def _assert_state_mount_unchanged() -> None:
                 if self.state_dir is None or pinned_state_st is None:
                     return
@@ -6042,6 +6169,21 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                         "anchor_state_changed",
                         "state_dir volume changed during anchor commit; refusing write",
                     )
+
+            _assert_state_mount_unchanged()
+            pinned_toks: tuple[str, str | None] | None = None
+            if pinned_state_dfd is not None:
+                pinned_toks = _read_state_authority_tokens_at_dfd(
+                    pinned_state_dfd, expected_host_key=self.expected_host_key
+                )
+            pinned_cands: tuple[str, ...] = (
+                (_state_instance_sha256(pinned_toks[0]), _state_instance_sha256(pinned_toks[1]))
+                if (pinned_toks is not None and pinned_toks[1] is not None)
+                else ((_state_instance_sha256(pinned_toks[0]),) if pinned_toks is not None else ())
+            )
+
+            def _matches_pin_on_pinned_dfd(pin_sha: str) -> bool:
+                return any(hmac.compare_digest(pin_sha, c) for c in pinned_cands)
 
             if prior_enrolled:
                 if prior_pinned:
@@ -6114,6 +6256,15 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                             create_if_missing=False,
                         )
                         try:
+                            caller_sfd = getattr(self._caller_store_dfd_tls, "store_dfd", None)
+                            if isinstance(caller_sfd, int):
+                                cand_dir_st = os.fstat(cand_st_dfd)
+                                caller_dir_st = os.fstat(caller_sfd)
+                                if cand_dir_st.st_dev != caller_dir_st.st_dev or cand_dir_st.st_ino != caller_dir_st.st_ino:
+                                    raise _AE.StoreRollbackError(
+                                        "anchor_state_changed",
+                                        "locked replay-store volume disagrees with pinned state_dir volume; refusing commit",
+                                    )
                             cand_raw = _AE._read_regular_file_at(
                                 cand_st_dfd,
                                 cand_name,
@@ -7814,6 +7965,7 @@ def _open_approval_store(
     allow_same_fs_anchor: bool = False,
     now: datetime.datetime | None = None,
     read_only: bool = False,
+    nonblocking: bool = False,
     max_store_bytes: int = _AE.MAX_STORE_FILE_BYTES,
     before_anchor_hook: Any | None = None,
 ) -> Any:
@@ -7989,7 +8141,7 @@ def _open_approval_store(
                               require_private=True,
                               max_store_bytes=max_store_bytes,
                           )
-                          with st_obj.locked():
+                          with st_obj.locked(nonblocking=nonblocking):
                               st_obj.load_verified_unlocked(allow_voided=False)
                       except _AE.EnforcementError as exc:
                           raise _map_enforcement_error(exc) from exc
@@ -8135,7 +8287,7 @@ def _open_approval_store(
             except _AE.EnforcementError as exc:
                 raise _map_enforcement_error(exc) from exc
             try:
-                with store_obj.locked():
+                with store_obj.locked(nonblocking=nonblocking):
                     store_obj.load_verified_unlocked(allow_voided=False)
             except _AE.EnforcementError as exc:
                 raise _map_enforcement_error(exc) from exc
@@ -8318,14 +8470,15 @@ def _build_device_tx(
 
 
 def _clear_prepared_generations(abs_state: Path, *, actuation_id: str | None = None) -> None:
-    gen_root = abs_state / "gen"
-    if gen_root.exists():
-        for name in list(os.listdir(os.fspath(gen_root))):
-            if actuation_id is not None:
-                if name == f".prepared-{actuation_id}":
-                    shutil.rmtree(os.fspath(gen_root / name), ignore_errors=True)
-            elif name.startswith(".prepared-"):
-                shutil.rmtree(os.fspath(gen_root / name), ignore_errors=True)
+    """Remove `.prepared-*` staging directories strictly via the mount-aware descriptor implementation (R26 H3 + R25 H4)."""
+    try:
+        sfd, _ = _open_state_dir_matching_lock(abs_state)
+    except (DeviceValidateError, OSError):
+        return
+    try:
+        _clear_prepared_generations_at_dfd(sfd, actuation_id=actuation_id)
+    finally:
+        os.close(sfd)
 
 
 def _extract_managed_domains(goal_doc: Mapping[str, Any]) -> tuple[list[str], list[str], list[str]]:
@@ -13770,6 +13923,93 @@ def _terminate_process_group(pgid: int, proc: subprocess.Popen[Any]) -> None:
             pass
 
 
+def _acquire_anchor_nonblocking_lock(anchor: Any) -> contextlib.AbstractContextManager[None]:
+    """Resolve explicit nonblocking lock acquisition for `anchor`, refusing legacy blocking-only backends structurally (R26 M4)."""
+    has_try_locked = bool(getattr(anchor, "supports_nonblocking_lock", False))
+    if not has_try_locked:
+        if isinstance(anchor, _AE.RollbackAnchor):
+            has_try_locked = type(anchor).try_locked is not _AE.RollbackAnchor.try_locked
+        else:
+            has_try_locked = callable(getattr(anchor, "try_locked", None))
+    if has_try_locked:
+        return anchor.try_locked()
+    locked_fn = getattr(anchor, "locked", None)
+    if not callable(locked_fn):
+        return contextlib.nullcontext()
+    try:
+        sig = inspect.signature(locked_fn)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None and (
+        "timeout_seconds" in sig.parameters
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    ):
+        return locked_fn(timeout_seconds=0.0)
+    raise DeviceValidateError(
+        "REFUSED: rollback anchor backend implements `locked()` without a nonblocking `try_locked()` "
+        "or `timeout_seconds` capability; refusing potentially blocking launch",
+        code="anchor_nonblocking_lock_unsupported",
+    )
+
+
+def _pick_private_run_temp_root(abs_state: Path) -> Path:
+    """Choose a real temporary directory strictly OUTSIDE `abs_state` for private execution staging (R26 H4 + M1)."""
+    state_res = Path(os.path.realpath(os.fspath(abs_state)))
+    candidates: list[Path] = []
+    for raw in (tempfile.gettempdir(), "/tmp", "/var/tmp"):
+        p = Path(raw)
+        if p not in candidates:
+            candidates.append(p)
+    for cand in candidates:
+        try:
+            if not cand.is_dir():
+                continue
+            cand_res = Path(os.path.realpath(os.fspath(cand)))
+            if cand_res == state_res or cand_res.is_relative_to(state_res):
+                continue
+            return cand_res
+        except OSError:
+            continue
+    raise DeviceValidateError(
+        "REFUSED: cannot locate a temporary directory outside state_dir for private execution policy staging",
+        code="io_error",
+    )
+
+
+def _rewrite_policy_command_args(
+    command: Sequence[str],
+    *,
+    policy_symlink: Path | None,
+    abs_pol: Path | None,
+    run_policy_tree: Path,
+) -> list[str]:
+    """Rewrite exact/prefix argv references to `policy_symlink`/`abs_pol` onto the private `run_policy_tree` (R26 H4)."""
+    if abs_pol is None:
+        return list(command)
+    prefixes: list[str] = []
+    for p in (abs_pol, policy_symlink):
+        if p is None:
+            continue
+        s = os.fspath(p).rstrip("/")
+        if s and s not in prefixes:
+            prefixes.append(s)
+    # Match longest prefix first.
+    prefixes.sort(key=len, reverse=True)
+    target = os.fspath(run_policy_tree).rstrip("/")
+    out: list[str] = []
+    for arg in command:
+        replaced = arg
+        for pref in prefixes:
+            if arg == pref:
+                replaced = target
+                break
+            if arg.startswith(pref + "/"):
+                replaced = target + arg[len(pref):]
+                break
+        out.append(replaced)
+    return out
+
+
 def run_converge(
     state_dir: Path,
     *,
@@ -13794,10 +14034,12 @@ def run_converge(
     with _acquire_state_lock(abs_state, nonblocking=True) as locked:
         if not locked:
             return EXIT_OK, {"status": "locked_skip", "reason": "state lock held by another run or apply"}
-        # R25 H5: Pin the state-lock-matched `run_state_dfd` from verification through launch!
+        # R26 H4/H5/M1 + R25 H5: Pin the state-lock-matched `run_state_dfd` from verification through launch.
+        # Stage the child's private, immutable policy tree inside a 0700 outer directory strictly outside `abs_state`
+        # ONLY after all nonblocking locks & authority/parity checks succeed, and leave the durable `abs_pol` link
+        # pointing only at `abs_state/current/policy` (never at a temp directory and never mutated during teardown)!
         run_state_dfd, run_state_st = _open_state_dir_matching_lock(abs_state)
-        run_policy_dir: Path | None = None
-        pol_pointed_to_run_dir = False
+        run_policy_outer: Path | None = None
         try:
             cfg = _load_device_config(abs_state)
             hwm_path = abs_state / "hwm.json"
@@ -13814,47 +14056,38 @@ def run_converge(
                 raise DeviceValidateError("REFUSED: no active verified generation in state_dir/current", code="integrity_error")
             gen_name, meta, goal_doc, _goal_bytes, projection_bytes = current
 
-            # R25 H5: When `policy_symlink` is requested, read the verified `policy-tree.tar` strictly through
-            # pinned `run_state_dfd -> gen -> <gen_name>` and materialize an immutable execution-scoped policy tree
-            # adjacent to `abs_pol.parent` (OUTSIDE `abs_state`) so replacing the mount at `abs_state` cannot alter
-            # the policy bytes observed by the launched child for its execution lifetime!
-            if abs_pol is not None:
-                gen_dfd_run = _open_owned_subdir_at(
-                    run_state_dfd, "gen", label="gen", require_private=False, create_if_missing=False
+            # Read & SHA-256 verify `policy-tree.tar` into memory strictly through pinned `run_state_dfd`
+            # (zero disk staging before contention/authority gates pass — R26 M1!).
+            gen_dfd_run = _open_owned_subdir_at(
+                run_state_dfd, "gen", label="gen", require_private=False, create_if_missing=False
+            )
+            try:
+                ver_dfd_run = _open_owned_subdir_at(
+                    gen_dfd_run, gen_name, label=f"gen/{gen_name}", require_private=False, create_if_missing=False
                 )
                 try:
-                    ver_dfd_run = _open_owned_subdir_at(
-                        gen_dfd_run, gen_name, label=f"gen/{gen_name}", require_private=False, create_if_missing=False
+                    tar_bytes_run = _AE._read_regular_file_at(
+                        ver_dfd_run,
+                        "policy-tree.tar",
+                        max_bytes=MAX_POLICY_TAR_TOTAL_BYTES,
+                        label="policy-tree.tar",
+                        require_owned=True,
+                        require_private=False,
                     )
-                    try:
-                        tar_bytes_run = _AE._read_regular_file_at(
-                            ver_dfd_run,
-                            "policy-tree.tar",
-                            max_bytes=MAX_POLICY_TAR_TOTAL_BYTES,
-                            label="policy-tree.tar",
-                            require_owned=True,
-                            require_private=False,
-                        )
-                    except (OSError, _AE.EnforcementError) as exc:
-                        raise DeviceValidateError(
-                            f"REFUSED: cannot read verified policy-tree.tar on pinned state_dir: {exc}",
-                            code="integrity_error",
-                        ) from exc
-                    finally:
-                        os.close(ver_dfd_run)
-                finally:
-                    os.close(gen_dfd_run)
-                if not hmac.compare_digest(_TUF.sha256_hex(tar_bytes_run), meta.policy_tar_sha256):
+                except (OSError, _AE.EnforcementError) as exc:
                     raise DeviceValidateError(
-                        "REFUSED: policy-tree.tar digest on pinned state_dir disagrees with verified generation metadata",
+                        f"REFUSED: cannot read verified policy-tree.tar on pinned state_dir: {exc}",
                         code="integrity_error",
-                    )
-                run_policy_dir = Path(
-                    tempfile.mkdtemp(prefix=f".{abs_pol.name}.run-policy-", dir=os.fspath(abs_pol.parent))
+                    ) from exc
+                finally:
+                    os.close(ver_dfd_run)
+            finally:
+                os.close(gen_dfd_run)
+            if not hmac.compare_digest(_TUF.sha256_hex(tar_bytes_run), meta.policy_tar_sha256):
+                raise DeviceValidateError(
+                    "REFUSED: policy-tree.tar digest on pinned state_dir disagrees with verified generation metadata",
+                    code="integrity_error",
                 )
-                os.chmod(os.fspath(run_policy_dir), 0o700)
-                extract_verified_policy_tar_bytes(tar_bytes_run, run_policy_dir)
-                verify_extracted_policy_tree(run_policy_dir, tar_bytes_run)
 
             # Step 9 "approved equals applied" gate (R8 H3: classify ONE single validated witness snapshot!).
             witness_state = _inspect_independent_witness_state(
@@ -13881,21 +14114,31 @@ def run_converge(
                 )
             store_for_launch: Any | None = None
             if approval_present or consent_enrolled:
-                store_for_launch = _open_approval_store(
-                    abs_state,
-                    cfg,
-                    create_if_missing=False,
-                    rollback_anchor=rollback_anchor,
-                    rollback_anchor_path=rollback_anchor_path,
-                    allow_same_fs_anchor=allow_same_fs_anchor,
-                )
+                try:
+                    store_for_launch = _open_approval_store(
+                        abs_state,
+                        cfg,
+                        create_if_missing=False,
+                        rollback_anchor=rollback_anchor,
+                        rollback_anchor_path=rollback_anchor_path,
+                        allow_same_fs_anchor=allow_same_fs_anchor,
+                        nonblocking=True,
+                    )
+                except DeviceValidateError as exc:
+                    if exc.code in ("store_lock_busy", "anchor_lock_timeout"):
+                        return EXIT_OK, {
+                            "status": "locked_skip",
+                            "reason": f"approval store or rollback anchor lock held by another operation ({exc.code})",
+                        }
+                    raise
 
-            # Astra M2 + Fable L2 + R25 H5/M3 + R24 H5:
-            # - Acquire `store.locked(create_if_missing=False, nonblocking=True)` and `anchor.locked(timeout_seconds=0.0)`
-            #   BEFORE installing child signal-forwarding handlers so lock contention returns `locked_skip` immediately
-            #   without blocking, ignoring SIGTERM, publishing outputs, or launching a child!
-            # - Install forwarding handlers immediately before `subprocess.Popen(command)` under the held locks, defining
-            #   process launch as the atomic ordering point against authority transfer on the shared anchor!
+            # Astra M2 + Fable L2 + R26 H4/H5/M1/M3/M4 + R25 H5/M3 + R24 H5:
+            # - Acquire `store.locked(create_if_missing=False, nonblocking=True)` and explicit nonblocking anchor lock
+            #   BEFORE staging any files or installing child signal-forwarding handlers so lock contention returns
+            #   `locked_skip` immediately without blocking, disclosing policy, publishing outputs, or launching a child!
+            # - Stage verified policy under a 0700 outer directory strictly outside `abs_state` (`run_policy_outer/policy`),
+            #   keep durable `abs_pol` pointing only at `abs_state/current/policy`, and give the child its private
+            #   stable reference via `TENDCF_VERIFIED_POLICY_DIR` + argv rewrite.
             fwd_sigs = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
             received_signal: list[int] = []
             early_signals: list[int] = []
@@ -13935,13 +14178,59 @@ def run_converge(
                         code="anchor_authority_mismatch",
                     )
 
+            def _stage_private_policy_tree() -> tuple[Path, Path]:
+                tmp_root = _pick_private_run_temp_root(abs_state)
+                outer = Path(tempfile.mkdtemp(prefix="tendcf-run-policy-", dir=os.fspath(tmp_root)))
+                os.chmod(os.fspath(outer), 0o700)
+                inner = outer / "policy"
+                extract_verified_policy_tar_bytes(tar_bytes_run, inner)
+                verify_extracted_policy_tree(inner, tar_bytes_run)
+                # Ensure outer 0700 privacy barrier was never widened during extraction (R26 M1).
+                outer_mode = stat.S_IMODE(os.lstat(os.fspath(outer)).st_mode)
+                if outer_mode != 0o700:
+                    os.chmod(os.fspath(outer), 0o700)
+                return outer, inner
+
+            def _publish_durable_outputs_and_launch() -> None:
+                nonlocal run_policy_outer, proc
+                run_policy_outer, run_policy_tree = _stage_private_policy_tree()
+                _assert_run_mount_unchanged()
+                _atomic_write_file_strict(abs_proj, projection_bytes, mode=0o600, check_parent_owner=False)
+                if abs_pol is not None:
+                    durable_pol_target = str(abs_state / "current" / "policy")
+                    try:
+                        already_durable = os.path.islink(os.fspath(abs_pol)) and os.readlink(os.fspath(abs_pol)) == durable_pol_target
+                    except OSError:
+                        already_durable = False
+                    if not already_durable:
+                        _atomic_replace_symlink(
+                            abs_pol,
+                            durable_pol_target,
+                            check_parent_owner=False,
+                        )
+                child_cmd = _rewrite_policy_command_args(
+                    command,
+                    policy_symlink=policy_symlink,
+                    abs_pol=abs_pol,
+                    run_policy_tree=run_policy_tree,
+                )
+                child_env = dict(os.environ)
+                child_env["TENDCF_VERIFIED_POLICY_DIR"] = os.fspath(run_policy_tree)
+                _install_fwd_handlers()
+                try:
+                    proc = subprocess.Popen(
+                        child_cmd,
+                        env=child_env,
+                        start_new_session=True,
+                        close_fds=True,
+                    )
+                except OSError as exc:
+                    raise DeviceValidateError(f"REFUSED: failed to launch child command: {exc}", code="io_error") from exc
+                child_pgid_box[0] = proc.pid
+
             try:
                 if store_for_launch is not None:
-                    anchor_launch_lock = (
-                        store_for_launch.anchor.locked(timeout_seconds=0.0)
-                        if hasattr(store_for_launch.anchor, "locked")
-                        else contextlib.nullcontext()
-                    )
+                    anchor_launch_lock = _acquire_anchor_nonblocking_lock(store_for_launch.anchor)
                     try:
                         with store_for_launch.locked(create_if_missing=False, nonblocking=True), anchor_launch_lock:
                             _assert_run_mount_unchanged()
@@ -13979,25 +14268,7 @@ def run_converge(
                                     "REFUSED: verified on-device HWM disagrees with anchored approval-store HWM commitment",
                                     code="approval_hwm_mismatch",
                                 )
-                            _atomic_write_file_strict(abs_proj, projection_bytes, mode=0o600, check_parent_owner=False)
-                            if abs_pol is not None:
-                                assert run_policy_dir is not None
-                                _atomic_replace_symlink(
-                                    abs_pol,
-                                    str(run_policy_dir),
-                                    check_parent_owner=False,
-                                )
-                                pol_pointed_to_run_dir = True
-                            _install_fwd_handlers()
-                            try:
-                                proc = subprocess.Popen(
-                                    list(command),
-                                    start_new_session=True,
-                                    close_fds=True,
-                                )
-                            except OSError as exc:
-                                raise DeviceValidateError(f"REFUSED: failed to launch child command: {exc}", code="io_error") from exc
-                            child_pgid_box[0] = proc.pid
+                            _publish_durable_outputs_and_launch()
                     except _AE.StoreRollbackError as exc:
                         if exc.code in ("store_lock_busy", "anchor_lock_timeout"):
                             return EXIT_OK, {
@@ -14009,25 +14280,8 @@ def run_converge(
                         raise _map_enforcement_error(exc) from exc
                 else:
                     _assert_run_mount_unchanged()
-                    _atomic_write_file_strict(abs_proj, projection_bytes, mode=0o600, check_parent_owner=False)
-                    if abs_pol is not None:
-                        assert run_policy_dir is not None
-                        _atomic_replace_symlink(
-                            abs_pol,
-                            str(run_policy_dir),
-                            check_parent_owner=False,
-                        )
-                        pol_pointed_to_run_dir = True
-                    _install_fwd_handlers()
-                    try:
-                        proc = subprocess.Popen(
-                            list(command),
-                            start_new_session=True,
-                            close_fds=True,
-                        )
-                    except OSError as exc:
-                        raise DeviceValidateError(f"REFUSED: failed to launch child command: {exc}", code="io_error") from exc
-                    child_pgid_box[0] = proc.pid
+                    _publish_durable_outputs_and_launch()
+                assert proc is not None
                 while early_signals:
                     sig = early_signals.pop(0)
                     received_signal.append(sig)
@@ -14076,18 +14330,8 @@ def run_converge(
             }
             return rc, report
         finally:
-            if abs_pol is not None and run_policy_dir is not None:
-                if pol_pointed_to_run_dir:
-                    try:
-                        if os.path.islink(os.fspath(abs_pol)) and os.readlink(os.fspath(abs_pol)) == str(run_policy_dir):
-                            _atomic_replace_symlink(
-                                abs_pol,
-                                str(abs_state / "current" / "policy"),
-                                check_parent_owner=False,
-                            )
-                    except (OSError, DeviceValidateError):
-                        pass
-                shutil.rmtree(os.fspath(run_policy_dir), ignore_errors=True)
+            if run_policy_outer is not None:
+                shutil.rmtree(os.fspath(run_policy_outer), ignore_errors=True)
             os.close(run_state_dfd)
 
 
