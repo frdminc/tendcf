@@ -17545,8 +17545,8 @@ class TestStep9ConsentIntegration(unittest.TestCase):
 
         orig_extract = _DV.extract_verified_policy_tar_bytes
 
-        def _fail_mid_extract(tar_b: bytes, dest_dir: Path) -> Any:
-            orig_extract(tar_b, dest_dir)
+        def _fail_mid_extract(tar_b: bytes, dest_dir: Path, **kwargs: Any) -> Any:
+            orig_extract(tar_b, dest_dir, **kwargs)
             raise _DV.DeviceValidateError("REFUSED: simulated mid-extraction failure", code="io_error")
 
         with (
@@ -19535,15 +19535,15 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         proj = self.td / "r30_h5_proj.json"
         self._adopt_v1(st, rel_dir=r1, proj_out=proj)
 
-        orig_atomic_write = _DV._atomic_write_file_strict
+        orig_atomic_write_dfd = _DV._atomic_write_file_at_dfd
         meta_writes = [0]
 
-        def _fail_second_meta_write(path: Path, data: bytes, *args: Any, **kwargs: Any) -> None:
-            if path.name == _DV._RUN_STAGING_META_NAME:
+        def _fail_second_meta_write(parent_dfd: int, fname: str, data: bytes, *args: Any, **kwargs: Any) -> None:
+            if fname == _DV._RUN_STAGING_META_NAME:
                 meta_writes[0] += 1
                 if meta_writes[0] == 2:
                     raise OSError(errno.EIO, "simulated post-launch metadata write failure")
-            return orig_atomic_write(path, data, *args, **kwargs)
+            return orig_atomic_write_dfd(parent_dfd, fname, data, *args, **kwargs)
 
         worker_stop = self.td / "r30_h5_stop"
         worker_wd_file = self.td / "r30_h5_wd.txt"
@@ -19566,7 +19566,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         try:
             with (
                 mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(staging_root)}, clear=False),
-                mock.patch.object(_DV, "_atomic_write_file_strict", side_effect=_fail_second_meta_write),
+                mock.patch.object(_DV, "_atomic_write_file_at_dfd", side_effect=_fail_second_meta_write),
             ):
                 rc, rep = _DV.run_converge(
                     st,
@@ -20634,16 +20634,16 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         os.chmod(os.fspath(ppkeys / "localhost.priv"), 0o600)
         (ppkeys / "localhost.pub").write_bytes(b"ORIG-PUB")
         os.chmod(os.fspath(ppkeys / "localhost.pub"), 0o600)
-        orig_read_at = _DV._AE._read_regular_file_at
+        orig_open = _DV.os.open
 
-        def _eio_priv(dfd: int, name: str, *args: Any, **kwargs: Any) -> bytes:
-            if name == "localhost.priv":
+        def _eio_priv_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if path == "localhost.priv" and "dir_fd" in kwargs:
                 raise OSError(errno.EIO, "transient read error on localhost.priv")
-            return orig_read_at(dfd, name, *args, **kwargs)
+            return orig_open(path, flags, *args, **kwargs)
 
         with (
             mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
-            mock.patch.object(_DV._AE, "_read_regular_file_at", side_effect=_eio_priv),
+            mock.patch.object(_DV.os, "open", side_effect=_eio_priv_open),
             self.assertRaises(_DV.DeviceValidateError) as cm_eio,
         ):
             _DV.run_converge(st, projection_out=proj, policy_symlink=pol_link, command=cf_cmd, allow_same_fs_anchor=True)
@@ -20764,6 +20764,672 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(rep["staging_retained_for_surviving_pgroup"])
         self.assertTrue(Path(wd_obs.read_text(encoding="utf-8")).is_dir())
+
+    def test_r32_h1_same_target_metadata_refresh_detects_gen_or_current_change_post_hwm(self) -> None:
+        st, _anc = self._init_consented_device("state_r32_h1")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r32_h1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r32_h1_proj.json"
+        pol_link = self.td / "r32_h1_pol"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        # Build a same-target timestamp refresh (targets v1 identical, timestamp v2 newer!).
+        t2 = NOW + datetime.timedelta(hours=1)
+        r1_refresh = self.td / "r32_h1_r1_refresh"
+        shutil.copytree(r1, r1_refresh)
+        ts_v2_signed = dict(json.loads((r1_refresh / "timestamp.json").read_text(encoding="utf-8"))["signed"])
+        ts_v2_signed["version"] = int(ts_v2_signed["version"]) + 1
+        ts_v2_signed["expires"] = _TUF.format_utc_timestamp(t2 + datetime.timedelta(days=1))
+        _TUF.atomic_write_bytes(
+            r1_refresh / "timestamp.json",
+            _TUF.sign_tuf_metadata("timestamp", ts_v2_signed, (self.kr["ts"],)),
+            mode=0o644,
+        )
+
+        # Swap `current` symlink to a rogue generation inside `after_hwm_hook` on the fast metadata-refresh path!
+        orig_cur_target = os.readlink(os.fspath(st / "current"))
+        rogue_gen = st / "gen" / "9-0000000000000000"
+        rogue_gen.mkdir(mode=0o700)
+        swapped = [False]
+
+        def _swap_current_post_hwm() -> None:
+            if not swapped[0]:
+                swapped[0] = True
+                os.unlink(os.fspath(st / "current"))
+                os.symlink("gen/9-0000000000000000", os.fspath(st / "current"))
+
+        cfg = _DV._load_device_config(st)
+        pol_link.unlink()
+        try:
+            with _DV._acquire_state_lock(st, nonblocking=False):
+                vc = _DV._verify_release_under_lock(
+                    st,
+                    cfg_pre=cfg,
+                    release_dir=r1_refresh,
+                    revoked_versions=(),
+                    current_time=t2,
+                    enforce_push_only_consent=False,
+                )
+                self.assertTrue(vc.same_release_as_hwm and vc.current_already_matches)
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    _DV._commit_verified_generation_locked(
+                        st,
+                        vc,
+                        projection_out=proj,
+                        policy_symlink=pol_link,
+                        current_time=t2,
+                        after_hwm_hook=_swap_current_post_hwm,
+                    )
+            self.assertTrue(swapped[0])
+            self.assertEqual(cm.exception.code, "integrity_error")
+            self.assertFalse(os.path.lexists(os.fspath(pol_link)))
+        finally:
+            if swapped[0]:
+                os.unlink(os.fspath(st / "current"))
+                os.symlink(orig_cur_target, os.fspath(st / "current"))
+
+    def test_r32_h2_stage_bind_mount_between_mkdir_and_open_refused_before_chmod_or_write(self) -> None:
+        from unittest import mock
+
+        st, _anc = self._init_consented_device("state_r32_h2")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r32_h2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r32_h2_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        proj = self.td / "r32_h2_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        cfg = _DV._load_device_config(st)
+        state_ino = os.stat(os.fspath(st)).st_ino
+        gen_ino = os.stat(os.fspath(st / "gen")).st_ino
+        fchmod_called = [False]
+        orig_fchmod = _DV.os.fchmod
+
+        def _mnt_stage_diff(fd: int) -> int:
+            ino = os.fstat(fd).st_ino
+            if ino in (state_ino, gen_ino):
+                return 100
+            return 250  # Simulated same-filesystem bind mount appearing on newly opened `stage_dfd`!
+
+        def _track_fchmod(fd: int, mode: int) -> None:
+            if os.fstat(fd).st_ino not in (state_ino, gen_ino):
+                fchmod_called[0] = True
+            return orig_fchmod(fd, mode)
+
+        with _DV._acquire_state_lock(st, nonblocking=False):
+            vc = _DV._verify_release_under_lock(
+                st,
+                cfg_pre=cfg,
+                release_dir=r2,
+                revoked_versions=(),
+                current_time=t2,
+                enforce_push_only_consent=False,
+            )
+            with (
+                mock.patch.object(_DV, "_read_linux_fd_mount_id", side_effect=_mnt_stage_diff),
+                mock.patch.object(_DV.os, "fchmod", side_effect=_track_fchmod),
+            ):
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    _DV._commit_verified_generation_locked(
+                        st,
+                        vc,
+                        projection_out=proj,
+                        policy_symlink=None,
+                        current_time=t2,
+                        actuation_id="act-r32-h2",
+                    )
+        self.assertEqual(cm.exception.code, "integrity_error")
+        self.assertFalse(fchmod_called[0], "fchmod must not execute on mounted stage_dfd")
+        prep = st / "gen" / ".prepared-act-r32-h2"
+        if prep.exists():
+            self.assertEqual(list(prep.iterdir()), [], "no generation files may be written into mounted stage_dfd")
+
+    def test_r32_h3_rollforward_rejects_writable_candidate_dir_and_leaf_files_before_any_recovery_write(self) -> None:
+        st, _anc = self._init_consented_device("state_r32_h3")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r32_h3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r32_h3_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        proj = self.td / "r32_h3_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+        cur_v1 = os.readlink(os.fspath(st / "current"))
+        root_before = (st / "trusted-root.json").read_bytes()
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        p2 = _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        rec2 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 2,
+                "verdict": "accept",
+                "ceremony_class": p2["ceremony_class"],
+                "nonce": p2["nonce"],
+                "baseline_sha256": p2["baseline_sha256"],
+                "proposed_sha256": p2["proposed_sha256"],
+                "briefing_sha256": p2["briefing_sha256"],
+            },
+        )
+        with self.assertRaises(RuntimeError):
+            _DV.accept_release(
+                st,
+                release_source=r2,
+                record_bytes=rec2,
+                projection_out=proj,
+                allow_same_fs_anchor=True,
+                now=t2,
+                after_hwm_hook=lambda: (_ for _ in ()).throw(RuntimeError("crash after HWM")),
+            )
+        prep_dirs = [p for p in (st / "gen").iterdir() if p.name.startswith(".prepared-")]
+        self.assertEqual(len(prep_dirs), 1)
+        prep_dir = prep_dirs[0]
+
+        # Subcase A: Group-writable candidate dir (0775) MUST fail BEFORE touching root, renaming candidate, or changing `current`!
+        os.chmod(os.fspath(prep_dir), 0o775)
+        with self.assertRaises(_DV.DeviceValidateError) as cm_dir:
+            _DV.reconcile_device_actuation(st, applied="auto", allow_same_fs_anchor=True)
+        self.assertEqual(cm_dir.exception.code, "reconcile_ambiguous")
+        self.assertTrue(prep_dir.is_dir())
+        self.assertEqual(os.readlink(os.fspath(st / "current")), cur_v1)
+        self.assertEqual((st / "trusted-root.json").read_bytes(), root_before)
+
+        # Subcase B: Group-writable leaf file `goal.json` (0664) MUST ALSO fail BEFORE any recovery write!
+        os.chmod(os.fspath(prep_dir), 0o700)
+        os.chmod(os.fspath(prep_dir / "goal.json"), 0o664)
+        with self.assertRaises(_DV.DeviceValidateError) as cm_leaf:
+            _DV.reconcile_device_actuation(st, applied="auto", allow_same_fs_anchor=True)
+        self.assertEqual(cm_leaf.exception.code, "reconcile_ambiguous")
+        self.assertTrue(prep_dir.is_dir())
+        self.assertEqual(os.readlink(os.fspath(st / "current")), cur_v1)
+        self.assertEqual((st / "trusted-root.json").read_bytes(), root_before)
+
+        # Restoring safe permissions allows clean roll-forward!
+        os.chmod(os.fspath(prep_dir / "goal.json"), 0o600)
+        promoted = _DV.reconcile_device_actuation(st, applied="auto", allow_same_fs_anchor=True)
+        self.assertEqual(promoted["status"], "promoted")
+
+    def test_r32_h4_cf_agent_closed_cli_parser_matches_getopt_long(self) -> None:
+        from unittest import mock
+
+        st, _anc = self._init_consented_device("state_r32_h4")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--r32-h4"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r32_h4_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        orig_wd = self.td / "r32_h4_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700)
+        (orig_wd / "ppkeys").mkdir(mode=0o700)
+        os.chmod(os.fspath(orig_wd / "ppkeys"), 0o700)
+        (orig_wd / "ppkeys" / "localhost.priv").write_bytes(b"priv")
+        os.chmod(os.fspath(orig_wd / "ppkeys" / "localhost.priv"), 0o600)
+        (orig_wd / "ppkeys" / "localhost.pub").write_bytes(b"pub")
+        os.chmod(os.fspath(orig_wd / "ppkeys" / "localhost.pub"), 0o600)
+        proj = orig_wd / "data" / "host_specific.json"
+        pol_link = orig_wd / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        argv_obs = self.td / "r32_h4_argv.txt"
+        fake_bin = self.td / "r32_h4_bin"
+        fake_bin.mkdir(mode=0o755)
+        os.chmod(os.fspath(fake_bin), 0o755)
+        (fake_bin / "cf-promises").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+        os.chmod(os.fspath(fake_bin / "cf-promises"), 0o755)
+        fake_cfa = fake_bin / "cf-agent"
+        fake_cfa.write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {os.fspath(argv_obs)}\n",
+            encoding="ascii",
+        )
+        os.chmod(os.fspath(fake_cfa), 0o755)
+
+        # 1. Grouped `-KIt` (value-less `-t`!) + value-taking `-g info` + `-w<orig_wd>` + positional policy file!
+        with mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False):
+            rc, _ = _DV.run_converge(
+                st,
+                projection_out=proj,
+                policy_symlink=pol_link,
+                command=[os.fspath(fake_cfa), "-KIt", "-g", "info", f"-w{orig_wd}", str(pol_link / "tendcf_services.cf")],
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertEqual(rc, 0)
+        got_args = argv_obs.read_text(encoding="utf-8").splitlines()
+        # Emitted child argv is unambiguous: `--workdir <private>`, `-K`, `-I`, `-t`, `-g`, `info`, `-f`, `<private>/policy/tendcf_services.cf`!
+        self.assertEqual(got_args[0], "--workdir")
+        self.assertNotEqual(os.path.realpath(got_args[1]), os.path.realpath(os.fspath(orig_wd)))
+        self.assertIn("-g", got_args)
+        self.assertEqual(got_args[got_args.index("-g") + 1], "info")
+        self.assertIn("-t", got_args)
+        self.assertEqual(got_args[-2], "-f")
+        self.assertTrue(got_args[-1].endswith("/policy/tendcf_services.cf"))
+
+        # 1b. Also exercise grouped `-KIt -g info -w<wd> <policy_file>` against REAL `cf-agent` when installed!
+        env_bindir = os.environ.get("TENDCF_CFENGINE_BINDIR", "").strip()
+        real_cfa = str(Path(env_bindir) / "cf-agent") if env_bindir else shutil.which("cf-agent")
+        real_cfp = str(Path(env_bindir) / "cf-promises") if env_bindir else shutil.which("cf-promises")
+        if real_cfa and Path(real_cfa).is_file() and real_cfp and Path(real_cfp).is_file():
+            eff_bd = Path(real_cfp).parent
+            eff_cfa = real_cfa
+            if _DV._validate_trusted_cfengine_executable(Path(real_cfp)) is None:
+                eff_bd = self.td / "r32_h4_real_cf_bin"
+                eff_bd.mkdir(mode=0o755, exist_ok=True)
+                os.chmod(os.fspath(eff_bd), 0o755)
+                for bn in ("cf-agent", "cf-promises", "cf-key"):
+                    sb = Path(real_cfp).parent / bn
+                    if sb.exists():
+                        shutil.copyfile(os.path.realpath(os.fspath(sb)), os.fspath(eff_bd / bn))
+                        os.chmod(os.fspath(eff_bd / bn), 0o755)
+                eff_cfa = os.fspath(eff_bd / "cf-agent")
+            st_real, _ = self._init_consented_device("state_r32_h4_real")
+            marker = self.td / "r32_h4_real_marker.txt"
+            entry_cf = (
+                'body common control { bundlesequence => { "r32_h4_real_b" }; }\n'
+                'bundle agent r32_h4_real_b {\n'
+                '  vars:\n'
+                '    "d" data => readjson("$(sys.workdir)/data/host_specific.json", 65536);\n'
+                '    "s" string => format("%S", "d");\n'
+                '  commands:\n'
+                f'    "/bin/sh -c \'printf \\"%s\\" \\"$1\\" > {os.fspath(marker)}\' _ \'$(sys.workdir)|$(s)\'" contain => r32_sh;\n'
+                '}\n'
+                'body contain r32_sh { useshell => "useshell"; }\n'
+            ).encode("utf-8")
+            pt_r = _policy_tar(entry_cf)
+            gr = _goal_bytes(policy_tar_bytes=pt_r, service_cmd=["/usr/bin/demo", "--r32-h4-real"], owner_key=self.owner_key)
+            rr = _cut_release(self.td / "r32_h4_rr", kr=self.kr, release_version=1, policy_tar_bytes=pt_r, goal_bytes=gr)
+            wd_r = self.td / "r32_h4_wd_real"
+            (wd_r / "data").mkdir(parents=True, mode=0o700)
+            self._adopt_v1(st_real, rel_dir=rr, proj_out=wd_r / "data" / "host_specific.json", pol_link=wd_r / "inputs")
+            with mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(eff_bd)}, clear=False):
+                rc_r, _ = _DV.run_converge(
+                    st_real,
+                    projection_out=wd_r / "data" / "host_specific.json",
+                    policy_symlink=wd_r / "inputs",
+                    command=[eff_cfa, "-KIt", "-g", "info", f"-w{wd_r}", str(wd_r / "inputs" / "tendcf_services.cf")],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=20.0,
+                )
+            self.assertEqual(rc_r, 0)
+            self.assertTrue(marker.is_file())
+            self.assertIn("--r32-h4-real", marker.read_text(encoding="utf-8"))
+
+        # 2. Unsupported/dangerous cf-agent options (`--no-host-specific-data`, unknown `--evil`, grouped `-Kw/evil`) -> REFUSED!
+        for bad_args in (
+            [os.fspath(fake_cfa), "--workdir", str(orig_wd), "--no-host-specific-data", "-f", str(pol_link / "tendcf_services.cf")],
+            [os.fspath(fake_cfa), "--workdir", str(orig_wd), "--unknown-opt=1", "-f", str(pol_link / "tendcf_services.cf")],
+            [os.fspath(fake_cfa), "-Kw/tmp/evil", "-f", str(pol_link / "tendcf_services.cf")],
+            [os.fspath(fake_cfa), "--workdir", str(orig_wd), "-Z", "-f", str(pol_link / "tendcf_services.cf")],
+        ):
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+                self.assertRaises(_DV.DeviceValidateError) as cm_bad,
+            ):
+                _DV.run_converge(st, projection_out=proj, policy_symlink=pol_link, command=bad_args, allow_same_fs_anchor=True)
+            self.assertEqual(cm_bad.exception.code, "unverified_policy_consumer")
+
+    def test_r32_h5_policy_path_traversal_and_non_manifest_files_refused(self) -> None:
+        st, _anc = self._init_consented_device("state_r32_h5")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r32_h5_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        orig_wd = self.td / "r32_h5_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700)
+        proj = orig_wd / "data" / "host_specific.json"
+        pol_link = orig_wd / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        # Parent-directory traversal (`..`) and files NOT in the verified policy manifest MUST be refused for BOTH
+        # explicit `policy_symlink` and `<workdir>/inputs` spellings!
+        for bad_pol_arg in (
+            f"{pol_link}/../escape.cf",
+            f"{orig_wd}/inputs/../data/host_specific.json",
+            f"{pol_link}/./tendcf_services.cf",
+            f"{pol_link}/not_in_manifest.cf",
+            f"{orig_wd}/inputs/not_in_manifest.cf",
+        ):
+            with self.assertRaises(_DV.DeviceValidateError) as cm_wrap:
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[sys.executable, "-I", "-S", "-c", "pass", str(orig_wd), bad_pol_arg],
+                    allow_same_fs_anchor=True,
+                )
+            self.assertEqual(cm_wrap.exception.code, "unverified_policy_consumer")
+
+            with self.assertRaises(_DV.DeviceValidateError) as cm_cf:
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=["/usr/sbin/cf-agent", "--workdir", str(orig_wd), "-f", bad_pol_arg],
+                    allow_same_fs_anchor=True,
+                )
+            self.assertEqual(cm_cf.exception.code, "unverified_policy_consumer")
+
+    def test_r32_h6_opaque_wrapper_workdir_option_rewritten_to_private_workdir(self) -> None:
+        st, _anc = self._init_consented_device("state_r32_h6")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--r32-h6-private"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r32_h6_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        orig_wd = self.td / "r32_h6_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700)
+        proj = orig_wd / "data" / "host_specific.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        # Wrapper explicitly prefers its `--workdir` argv value over `TENDCF_VERIFIED_WORKDIR`!
+        obs_file = self.td / "r32_h6_obs.txt"
+        wrapper_code = (
+            "import argparse, os, pathlib\n"
+            "ap = argparse.ArgumentParser()\n"
+            "ap.add_argument('--workdir', required=True)\n"
+            "ns = ap.parse_args()\n"
+            "wd = pathlib.Path(ns.workdir)\n"
+            "data = (wd / 'data' / 'host_specific.json').read_text(encoding='utf-8')\n"
+            f"pathlib.Path({str(obs_file)!r}).write_text(str(wd) + '|' + data, encoding='utf-8')\n"
+        )
+        for wd_args in (["--workdir", str(orig_wd)], [f"--workdir={orig_wd}"]):
+            rc, _ = _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", wrapper_code, *wd_args],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+            self.assertEqual(rc, 0)
+            got_wd, _, got_data = obs_file.read_text(encoding="utf-8").partition("|")
+            self.assertNotEqual(os.path.realpath(got_wd), os.path.realpath(os.fspath(orig_wd)))
+            self.assertIn("--r32-h6-private", got_data)
+
+    def test_r32_h7_run_staging_detects_run_dir_replacement_before_launch(self) -> None:
+        from unittest import mock
+
+        st, _anc = self._init_consented_device("state_r32_h7")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r32_h7_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r32_h7_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        staging_root = self.td / "r32_h7_staging"
+        staging_root.mkdir(mode=0o700)
+        os.chmod(os.fspath(staging_root), 0o700)
+        aside_dir = self.td / "r32_h7_aside"
+        ran_flag = self.td / "r32_h7_ran"
+
+        orig_write = _DV._atomic_write_file_strict
+        swapped = [False]
+
+        def _swap_run_dir_before_launch(path: Path, data: bytes, *args: Any, **kwargs: Any) -> None:
+            orig_write(path, data, *args, **kwargs)
+            if not swapped[0] and path.name == proj.name:
+                ns_dir = staging_root / f"{_DV._RUN_STAGING_NS_PREFIX}{os.geteuid()}"
+                for ent in ns_dir.iterdir():
+                    if ent.name.startswith("run-"):
+                        swapped[0] = True
+                        ent.rename(aside_dir)
+                        ent.mkdir(mode=0o700)
+                        break
+
+        with (
+            mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(staging_root)}, clear=False),
+            mock.patch.object(_DV, "_atomic_write_file_strict", side_effect=_swap_run_dir_before_launch),
+            self.assertRaises(_DV.DeviceValidateError) as cm,
+        ):
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    f"import pathlib; pathlib.Path({str(ran_flag)!r}).write_text('ran', encoding='ascii')",
+                ],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertTrue(swapped[0])
+        self.assertEqual(cm.exception.code, "integrity_error")
+        self.assertFalse(ran_flag.exists(), "child must not launch when run staging directory identity changed")
+
+    def test_r32_m1_nonroot_helper_trust_accepts_sticky_01777_intermediate_and_rejects_direct_or_nonsticky(self) -> None:
+        from unittest import mock
+
+        sticky_tmp = self.td / "r32_m1_sticky_tmp"
+        sticky_tmp.mkdir(mode=0o755)
+        os.chmod(os.fspath(sticky_tmp), 0o1777)
+        nested_bin = sticky_tmp / "overlay-cf" / "bin"
+        nested_bin.mkdir(parents=True, mode=0o755)
+        os.chmod(os.fspath(sticky_tmp / "overlay-cf"), 0o755)
+        os.chmod(os.fspath(nested_bin), 0o755)
+        nested_cfp = nested_bin / "cf-promises"
+        nested_cfp.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+        os.chmod(os.fspath(nested_cfp), 0o755)
+
+        direct_cfp = sticky_tmp / "cf-promises"
+        direct_cfp.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+        os.chmod(os.fspath(direct_cfp), 0o755)
+
+        sticky_ino = os.stat(os.fspath(sticky_tmp)).st_ino
+        orig_fstat = os.fstat
+
+        def _root_sticky_fstat(fd: int) -> os.stat_result:
+            st_r = orig_fstat(fd)
+            if st_r.st_ino == sticky_ino:
+                vals = list(st_r)
+                vals[4] = 0  # root-owned 01777 `/tmp`!
+                return os.stat_result(vals)
+            return st_r
+
+        with mock.patch.object(_DV.os, "fstat", side_effect=_root_sticky_fstat):
+            # 1. Non-root binary under root-owned 01777 sticky intermediate `/tmp/overlay-cf/bin` -> ACCEPTED!
+            self.assertEqual(
+                _DV._validate_trusted_cfengine_executable(nested_cfp),
+                Path(os.path.realpath(os.fspath(nested_cfp))),
+            )
+            # 2. Binary placed DIRECTLY inside 01777 sticky dir -> STILL REJECTED!
+            self.assertIsNone(_DV._validate_trusted_cfengine_executable(direct_cfp))
+
+    def test_r32_m2_fifo_at_helper_binary_name_refuses_promptly_and_releases_locks(self) -> None:
+        from unittest import mock
+
+        st, _anc = self._init_consented_device("state_r32_m2")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r32_m2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        orig_wd = self.td / "r32_m2_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700)
+        proj = orig_wd / "data" / "host_specific.json"
+        pol_link = orig_wd / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        fifo_bin = self.td / "r32_m2_fifo_bin"
+        fifo_bin.mkdir(mode=0o755)
+        os.chmod(os.fspath(fifo_bin), 0o755)
+        os.mkfifo(os.fspath(fifo_bin / "cf-promises"), 0o755)
+
+        t0 = time.monotonic()
+        with (
+            mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fifo_bin)}, clear=False),
+            self.assertRaises(_DV.DeviceValidateError) as cm_fifo,
+        ):
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                policy_symlink=pol_link,
+                command=["/usr/sbin/cf-agent", "--workdir", str(orig_wd), "-f", str(pol_link / "tendcf_services.cf")],
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(cm_fifo.exception.code, "integrity_error")
+        self.assertLess(elapsed, 3.0, f"FIFO helper discovery stalled for {elapsed:.2f}s")
+        # Subsequent ordinary convergence acquires locks immediately (no held lock)!
+        rc_ok, rep_ok = _DV.run_converge(
+            st,
+            projection_out=proj,
+            command=[sys.executable, "-I", "-S", "-c", "pass"],
+            verified_policy_env_contract=True,
+            allow_same_fs_anchor=True,
+            timeout_seconds=10.0,
+        )
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(rep_ok["status"], "ok")
+
+    def test_r32_m3_trailing_newline_boot_uuid_rejected_and_live_staging_preserved(self) -> None:
+        staging_root = self.td / "r32_m3_staging"
+        staging_root.mkdir(mode=0o700)
+        os.chmod(os.fspath(staging_root), 0o700)
+        ns_dir = _DV._ensure_versioned_run_staging_ns(staging_root)
+        cur_boot = _DV._get_device_boot_epoch()
+
+        self.assertTrue(_DV._is_valid_boot_epoch(cur_boot))
+        self.assertFalse(_DV._is_valid_boot_epoch(f"{cur_boot}\n"))
+        self.assertFalse(_DV._is_valid_boot_epoch(f" {cur_boot}"))
+
+        nl_dir = ns_dir / "run-trailing-newline-boot"
+        nl_dir.mkdir(mode=0o700)
+        (nl_dir / ".run.lock").write_bytes(b"")
+        os.chmod(os.fspath(nl_dir / ".run.lock"), 0o600)
+        (nl_dir / "keep.txt").write_bytes(b"must-survive")
+        (nl_dir / _DV._RUN_STAGING_META_NAME).write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "kind": _DV._RUN_STAGING_META_KIND,
+                    "state": "running",
+                    "wrapper_pid": 999999,
+                    "child_pgid": os.getpgrp(),
+                    "boot_epoch": f"{cur_boot}\n",
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(os.fspath(nl_dir / _DV._RUN_STAGING_META_NAME), 0o600)
+
+        _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
+        self.assertTrue((nl_dir / "keep.txt").is_file())
+
+    def test_r32_m4_deferred_mount_teardown_preserves_registration_and_reclaims_after_unmount(self) -> None:
+        from unittest import mock
+
+        st, _anc = self._init_consented_device("state_r32_m4")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r32_m4_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r32_m4_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        staging_root = self.td / "r32_m4_staging"
+        staging_root.mkdir(mode=0o700)
+        os.chmod(os.fspath(staging_root), 0o700)
+        mnt_path_file = self.td / "r32_m4_mnt.txt"
+        child_mnt = (
+            "import os, pathlib\n"
+            "m = pathlib.Path(os.environ['TENDCF_VERIFIED_WORKDIR']) / 'mounted_sub'\n"
+            "m.mkdir(mode=0o700)\n"
+            "(m / 'precious.txt').write_bytes(b'mount-active')\n"
+            f"pathlib.Path({str(mnt_path_file)!r}).write_text(str(m), encoding='utf-8')\n"
+        )
+        mnt_ino_box: list[int | None] = [None]
+
+        def _mnt_active_hook(fd: int) -> int:
+            if mnt_ino_box[0] is None and mnt_path_file.exists():
+                p = Path(mnt_path_file.read_text(encoding="utf-8"))
+                if p.exists():
+                    mnt_ino_box[0] = os.stat(os.fspath(p)).st_ino
+            return 900 if (mnt_ino_box[0] is not None and os.fstat(fd).st_ino == mnt_ino_box[0]) else 100
+
+        with (
+            mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(staging_root)}, clear=False),
+            mock.patch.object(_DV, "_read_linux_fd_mount_id", side_effect=_mnt_active_hook),
+        ):
+            rc1, _ = _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", child_mnt],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertEqual(rc1, 0)
+        mounted_sub = Path(mnt_path_file.read_text(encoding="utf-8"))
+        retained_run_dir = mounted_sub.parent
+        # Mounted data AND registration files (`.run.lock`, `.tendcf-run-v2.json`) MUST stay intact on deferred teardown!
+        self.assertTrue((mounted_sub / "precious.txt").is_file())
+        self.assertTrue((retained_run_dir / ".run.lock").is_file())
+        self.assertTrue((retained_run_dir / _DV._RUN_STAGING_META_NAME).is_file())
+
+        # After "unmount" (all mount IDs match again), a subsequent run reclaims `retained_run_dir` completely!
+        with mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(staging_root)}, clear=False):
+            rc2, _ = _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertEqual(rc2, 0)
+        self.assertFalse(retained_run_dir.exists())
+
+    def test_r32_m5_host_key_leaf_permissions_classify_as_integrity_error_not_io_error(self) -> None:
+        from unittest import mock
+
+        st, _anc = self._init_consented_device("state_r32_m5")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r32_m5_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        orig_wd = self.td / "r32_m5_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700)
+        ppkeys = orig_wd / "ppkeys"
+        ppkeys.mkdir(mode=0o700)
+        os.chmod(os.fspath(ppkeys), 0o700)
+        (ppkeys / "localhost.priv").write_bytes(b"ORIG-PRIV")
+        (ppkeys / "localhost.pub").write_bytes(b"ORIG-PUB")
+        proj = orig_wd / "data" / "host_specific.json"
+        pol_link = orig_wd / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        cfkey_called = self.td / "r32_m5_cfkey_called"
+        fake_bin = self.td / "r32_m5_bin"
+        fake_bin.mkdir(mode=0o755)
+        os.chmod(os.fspath(fake_bin), 0o755)
+        for name in ("cf-promises", "cf-agent"):
+            (fake_bin / name).write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            os.chmod(os.fspath(fake_bin / name), 0o755)
+        (fake_bin / "cf-key").write_text(f"#!/bin/sh\nprintf 'x' > {os.fspath(cfkey_called)}\n", encoding="ascii")
+        os.chmod(os.fspath(fake_bin / "cf-key"), 0o755)
+        cf_cmd = [os.fspath(fake_bin / "cf-agent"), "--workdir", str(orig_wd), "-K", "-f", str(pol_link / "tendcf_services.cf")]
+
+        # 1. World/group-readable `localhost.priv` (0644) -> `integrity_error` (NOT retryable `io_error`), `cf-key` NOT called!
+        os.chmod(os.fspath(ppkeys / "localhost.priv"), 0o644)
+        os.chmod(os.fspath(ppkeys / "localhost.pub"), 0o644)
+        with (
+            mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+            self.assertRaises(_DV.DeviceValidateError) as cm_priv,
+        ):
+            _DV.run_converge(st, projection_out=proj, policy_symlink=pol_link, command=cf_cmd, allow_same_fs_anchor=True)
+        self.assertEqual(cm_priv.exception.code, "integrity_error")
+        self.assertFalse(cfkey_called.exists())
+
+        # 2. Group-writable `localhost.pub` (0664) -> `integrity_error` (NOT retryable `io_error`), `cf-key` NOT called!
+        os.chmod(os.fspath(ppkeys / "localhost.priv"), 0o600)
+        os.chmod(os.fspath(ppkeys / "localhost.pub"), 0o664)
+        with (
+            mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+            self.assertRaises(_DV.DeviceValidateError) as cm_pub,
+        ):
+            _DV.run_converge(st, projection_out=proj, policy_symlink=pol_link, command=cf_cmd, allow_same_fs_anchor=True)
+        self.assertEqual(cm_pub.exception.code, "integrity_error")
+        self.assertFalse(cfkey_called.exists())
+
+        # 3. Safe leaf modes (`0600` priv, `0644` pub) -> copies existing keys cleanly without calling `cf-key`!
+        os.chmod(os.fspath(ppkeys / "localhost.pub"), 0o644)
+        with mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False):
+            rc_ok, _ = _DV.run_converge(
+                st, projection_out=proj, policy_symlink=pol_link, command=cf_cmd, allow_same_fs_anchor=True
+            )
+        self.assertEqual(rc_ok, 0)
+        self.assertFalse(cfkey_called.exists())
 
 
 if __name__ == "__main__":

@@ -3349,14 +3349,17 @@ def _rmtree_at_dfd(
     expected_dev: int | None = None,
     expected_mnt_id: int | None = None,
     expected_root_ino: int | None = None,
+    preserve_on_partial: frozenset[str] = frozenset(),
     _depth: int = 0,
 ) -> bool:
-    """Recursively remove a child strictly within the staging filesystem & mount boundary (R30 H4 + R26 H2 + R25 H4 + R24 H4).
+    """Recursively remove a child strictly within the staging filesystem & mount boundary (R32 M4 + R30 H4 + R26 H2).
 
     Declines traversal across any mount boundary (different `st_dev`, Linux `mnt_id` mismatch or unavailable
     Linux `mnt_id` including same-filesystem bind mounts, or parent `..` inode mismatch) and, when
     `expected_root_ino` is given at `_depth == 0`, refuses to touch or delete any entry whose inode does not
-    match `expected_root_ino`. Returns True iff `name` was removed (or already absent), False otherwise.
+    match `expected_root_ino`. When `preserve_on_partial` names root-level registration entries (e.g. `.run.lock`,
+    `.tendcf-run-v2.json`), removes them ONLY AFTER every other child succeeds so deferred retries remain valid.
+    Returns True iff `name` was removed (or already absent), False otherwise.
     """
     if _depth > 64 or not name or name in (".", "..") or "/" in name or "\x00" in name:
         return False
@@ -3414,8 +3417,10 @@ def _rmtree_at_dfd(
             entries = list(os.listdir(cfd))
         except OSError:
             return False
+        deferred = [c for c in entries if _depth == 0 and c in preserve_on_partial]
+        immediate = [c for c in entries if not (_depth == 0 and c in preserve_on_partial)]
         all_removed = True
-        for child in entries:
+        for child in immediate:
             if not _rmtree_at_dfd(
                 cfd,
                 child,
@@ -3424,6 +3429,16 @@ def _rmtree_at_dfd(
                 _depth=_depth + 1,
             ):
                 all_removed = False
+        if all_removed:
+            for child in deferred:
+                if not _rmtree_at_dfd(
+                    cfd,
+                    child,
+                    expected_dev=expected_dev,
+                    expected_mnt_id=expected_mnt_id,
+                    _depth=_depth + 1,
+                ):
+                    all_removed = False
     finally:
         os.close(cfd)
     if not all_removed:
@@ -8824,13 +8839,13 @@ def _extract_managed_domains(goal_doc: Mapping[str, Any]) -> tuple[list[str], li
 
 
 _BOOT_EPOCH_UUID_RE = re.compile(
-    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    r"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
 )
 
 
 def _is_valid_boot_epoch(val: Any) -> bool:
-    """Return True iff `val` is a syntactically valid canonical OS boot UUID (R31 M3)."""
-    return isinstance(val, str) and bool(_BOOT_EPOCH_UUID_RE.match(val))
+    """Return True iff `val` is a syntactically valid canonical OS boot UUID with no trailing newline (R32 M3 + R31 M3)."""
+    return isinstance(val, str) and bool(_BOOT_EPOCH_UUID_RE.fullmatch(val))
 
 
 def _get_device_boot_epoch() -> str:
@@ -9619,11 +9634,54 @@ def _commit_verified_generation_locked(
     created_stage_ino: int | None = None
     try:
         if vc.same_release_as_hwm and vc.current_already_matches:
-            _assert_state_identity_unchanged(abs_state, state_st, phase="before HWM refresh")
+            # R32 H1: Pin & verify active `gen` + `vc.gen_name` + `current` symlink BEFORE and AFTER HWM refresh!
+            dflags_fast = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            gen_dfd = _open_owned_subdir_at(state_dfd, "gen", label="gen", require_private=True, create_if_missing=False)
+            gen_st = os.fstat(gen_dfd)
+            _assert_child_dir_same_mount(state_dfd, gen_dfd, label="state_dir/gen")
+            try:
+                stage_dfd = os.open(vc.gen_name, dflags_fast, dir_fd=gen_dfd)
+            except OSError as exc:
+                raise DeviceValidateError(
+                    f"REFUSED: active generation {vc.gen_name!r} unavailable during metadata refresh: {exc}",
+                    code="integrity_error",
+                ) from exc
+            active_st = os.fstat(stage_dfd)
+            if not stat.S_ISDIR(active_st.st_mode) or active_st.st_uid != os.geteuid() or (active_st.st_mode & 0o022):
+                raise DeviceValidateError(
+                    f"REFUSED: active generation {vc.gen_name!r} has untrusted owner/mode during metadata refresh",
+                    code="integrity_error",
+                )
+            _assert_child_dir_same_mount(gen_dfd, stage_dfd, label=f"state_dir/gen/{vc.gen_name}")
+
+            def _assert_fast_refresh_identity(*, phase: str) -> None:
+                _assert_state_identity_unchanged(abs_state, state_st, phase=phase)
+                try:
+                    cur_gen_st = os.lstat("gen", dir_fd=state_dfd)
+                    cur_act_st = os.lstat(vc.gen_name, dir_fd=gen_dfd)
+                    cur_lnk = os.readlink("current", dir_fd=state_dfd)
+                except OSError as exc:
+                    raise DeviceValidateError(
+                        f"REFUSED: active generation or current symlink unavailable {phase}: {exc}",
+                        code="integrity_error",
+                    ) from exc
+                if (
+                    cur_gen_st.st_dev != gen_st.st_dev
+                    or cur_gen_st.st_ino != gen_st.st_ino
+                    or cur_act_st.st_dev != active_st.st_dev
+                    or cur_act_st.st_ino != active_st.st_ino
+                    or cur_lnk != f"gen/{vc.gen_name}"
+                ):
+                    raise DeviceValidateError(
+                        f"REFUSED: active generation or current symlink diverged {phase}; refusing refresh",
+                        code="integrity_error",
+                    )
+
+            _assert_fast_refresh_identity(phase="before HWM refresh")
             hwm_changed = _commit_root_and_hwm_at_dfd(state_dfd)
             if after_hwm_hook is not None:
                 after_hwm_hook()
-            _assert_state_identity_unchanged(abs_state, state_st, phase="before exposing outputs")
+            _assert_fast_refresh_identity(phase="before exposing outputs")
             if projection_out is not None:
                 _atomic_write_file_strict(projection_out, vc.projection_bytes, mode=0o600, check_parent_owner=False)
             if policy_symlink is not None:
@@ -9690,6 +9748,8 @@ def _commit_verified_generation_locked(
                 f"REFUSED: stage directory {prepared_name} ownership/type changed concurrently",
                 code="integrity_error",
             )
+        # R32 H2: Verify `gen_dfd -> stage_dfd` mount boundary BEFORE fchmod or writing ANY generation data!
+        _assert_child_dir_same_mount(gen_dfd, stage_dfd, label=f"state_dir/gen/{prepared_name}")
         created_stage_ino = stage_st.st_ino
         os.fchmod(stage_dfd, 0o700)
         _fsync_dir_fd_strict(stage_dfd, label=prepared_name)
@@ -13727,6 +13787,44 @@ def recover_approval_store(
         os.close(state_dfd)
 
 
+def _read_owned_regular_file_at_dfd(parent_dfd: int, fname: str, *, max_bytes: int, label: str) -> bytes:
+    """Read a regular file strictly relative to pinned `parent_dfd`, matching `_read_owned_state_file` owner/mode rules (R32 H3)."""
+    if not fname or fname in (".", "..") or "/" in fname or "\x00" in fname:
+        raise DeviceValidateError(f"REFUSED: unsafe filename {fname!r} for {label}", code="integrity_error")
+    euid = os.geteuid()
+    fflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        ffd = os.open(fname, fflags, dir_fd=parent_dfd)
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot open {label} on pinned descriptor: {exc}", code="integrity_error") from exc
+    try:
+        fst = os.fstat(ffd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise DeviceValidateError(f"REFUSED: {label} is not a regular file", code="integrity_error")
+        if fst.st_uid != euid or (fst.st_mode & 0o022):
+            raise DeviceValidateError(
+                f"REFUSED: {label} has untrusted owner/mode (uid={fst.st_uid}, mode=0o{stat.S_IMODE(fst.st_mode):o})",
+                code="integrity_error",
+            )
+        if fst.st_size > max_bytes:
+            raise DeviceValidateError(f"REFUSED: {label} exceeds {max_bytes} bytes", code="integrity_error")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(ffd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise DeviceValidateError(f"REFUSED: {label} exceeded {max_bytes} bytes while reading", code="integrity_error")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: I/O error reading {label}: {exc}", code="integrity_error") from exc
+    finally:
+        os.close(ffd)
+
+
 def _verify_candidate_generation_dir(
     abs_state: Path,
     *,
@@ -13737,24 +13835,17 @@ def _verify_candidate_generation_dir(
     expected_proposed_sha: str,
     cand_dfd: int | None = None,
 ) -> tuple[GenerationMeta, dict[str, Any], bytes, bytes, bytes | None]:
-    """Cryptographically verify a staged `.prepared-*` or committed `gen/<name>` dir against HWM & proposed goal (R31 H3 + H5)."""
+    """Cryptographically verify a staged `.prepared-*` or committed `gen/<name>` dir against HWM & proposed goal (R32 H3 + R31 H3 + H5)."""
     eff_root = _load_effective_root_for_hwm(abs_state, hwm)
     if cand_dfd is not None:
-        try:
-            meta_raw = _AE._read_regular_file_at(
-                cand_dfd, "release-meta.json", max_bytes=262144, label="release-meta.json", require_owned=True, require_private=False
-            )
-            targets_bytes = _AE._read_regular_file_at(
-                cand_dfd, "targets.json", max_bytes=_TUF.MAX_METADATA_BYTES, label="targets.json", require_owned=True, require_private=False
-            )
-            goal_bytes = _AE._read_regular_file_at(
-                cand_dfd, "goal.json", max_bytes=MAX_GOAL_FILE_BYTES, label="goal.json", require_owned=True, require_private=False
-            )
-            tar_bytes = _AE._read_regular_file_at(
-                cand_dfd, "policy-tree.tar", max_bytes=MAX_POLICY_TAR_TOTAL_BYTES, label="policy-tree.tar", require_owned=True, require_private=False
-            )
-        except (OSError, _AE.EnforcementError) as exc:
-            raise DeviceValidateError(f"REFUSED: cannot read candidate generation files on pinned descriptor: {exc}", code="reconcile_ambiguous") from exc
+        meta_raw = _read_owned_regular_file_at_dfd(cand_dfd, "release-meta.json", max_bytes=262144, label="release-meta.json")
+        targets_bytes = _read_owned_regular_file_at_dfd(
+            cand_dfd, "targets.json", max_bytes=_TUF.MAX_METADATA_BYTES, label="targets.json"
+        )
+        goal_bytes = _read_owned_regular_file_at_dfd(cand_dfd, "goal.json", max_bytes=MAX_GOAL_FILE_BYTES, label="goal.json")
+        tar_bytes = _read_owned_regular_file_at_dfd(
+            cand_dfd, "policy-tree.tar", max_bytes=MAX_POLICY_TAR_TOTAL_BYTES, label="policy-tree.tar"
+        )
     else:
         cand_rel = ("gen", rel_dir_name)
         meta_raw = _read_owned_state_file(abs_state, (*cand_rel, "release-meta.json"), max_bytes=262144, label="release-meta.json")
@@ -13912,9 +14003,9 @@ def _inspect_rollforward_candidate_locked(
                 code="reconcile_ambiguous",
             ) from exc
         cand_st = os.fstat(cand_dfd)
-        if not stat.S_ISDIR(cand_st.st_mode) or cand_st.st_uid != os.geteuid():
+        if not stat.S_ISDIR(cand_st.st_mode) or cand_st.st_uid != os.geteuid() or (cand_st.st_mode & 0o022):
             raise DeviceValidateError(
-                f"REFUSED: roll-forward candidate {rel_dir_name!r} has untrusted type/owner",
+                f"REFUSED: roll-forward candidate {rel_dir_name!r} has untrusted type/owner/mode (mode=0o{stat.S_IMODE(cand_st.st_mode):o})",
                 code="reconcile_ambiguous",
             )
         _assert_child_dir_same_mount(gen_dfd, cand_dfd, label=f"state_dir/gen/{rel_dir_name}")
@@ -15307,16 +15398,18 @@ def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> None:
                     expected_dev=ns_st.st_dev,
                     expected_mnt_id=ns_mnt_id,
                     expected_root_ino=st.st_ino,
+                    preserve_on_partial=frozenset({".run.lock", _RUN_STAGING_META_NAME}),
                 )
     finally:
         os.close(ns_dfd)
 
 
 def _open_trusted_exec_dir_fd(path: Path, *, allow_final_symlink: bool = False) -> int:
-    """Walk `path` from `/` verifying EVERY ancestor's ownership & non-writability for BOTH root and non-root UIDs (R31 H5).
+    """Walk `path` from `/` verifying EVERY ancestor's ownership & non-writability for BOTH root and non-root UIDs (R32 M1 + R31 H5).
 
     Rejects foreign-owned (`uid not in (0, euid)`), group-writable (`mode & 0o020`), and world-writable (`mode & 0o002`)
-    directories (allowing only a root-owned sticky intermediate ancestor like `/tmp` for non-root UIDs).
+    directories, while permitting a standard root-owned sticky intermediate directory (such as `01777 /tmp`) for
+    non-root intermediate hops only (NEVER as the binary's direct parent, and NEVER for root `euid == 0`).
     """
     euid = os.geteuid()
     root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -15336,13 +15429,14 @@ def _open_trusted_exec_dir_fd(path: Path, *, allow_final_symlink: bool = False) 
             return
         if st.st_uid not in (0, euid):
             raise DeviceValidateError("REFUSED: foreign-owned directory on helper binary path", code="integrity_error")
+        # R32 M1: Check the narrow non-root root-owned sticky intermediate directory rule (e.g. 01777 `/tmp`)
+        # BEFORE rejecting `mode & 0o022`, since `01777` carries both `0o020` and `0o002`!
+        if not is_final and st.st_uid == 0 and (st.st_mode & stat.S_ISVTX) != 0:
+            return
         if st.st_mode & 0o020:
             raise DeviceValidateError("REFUSED: group-writable directory on helper binary path", code="integrity_error")
         if st.st_mode & 0o002:
-            # Permit a root-owned sticky intermediate directory (e.g. `/tmp`) ONLY for non-root intermediate hops,
-            # NEVER as the binary's direct parent!
-            if is_final or st.st_uid != 0 or not (st.st_mode & stat.S_ISVTX):
-                raise DeviceValidateError("REFUSED: world-writable directory on helper binary path", code="integrity_error")
+            raise DeviceValidateError("REFUSED: world-writable directory on helper binary path", code="integrity_error")
 
     cur_fd = os.open("/", root_flags)
     symlink_hops = 0
@@ -15408,7 +15502,8 @@ def _validate_trusted_cfengine_executable(bin_path: Path) -> Path | None:
                 os.close(p_dfd)
         r_dfd = _open_trusted_exec_dir_fd(real_p.parent, allow_final_symlink=False)
         try:
-            fflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            # R32 M2: Include `O_NONBLOCK` so a FIFO at a helper name refuses promptly instead of stalling while holding locks!
+            fflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
             bfd = os.open(real_p.name, fflags, dir_fd=r_dfd)
             try:
                 st = os.fstat(bfd)
@@ -15496,167 +15591,260 @@ def _find_trusted_cfengine_bins(
     return {}
 
 
+def _read_cfengine_host_key_at_dfd(
+    pk_dfd: int,
+    fname: str,
+    *,
+    require_private: bool,
+    label: str,
+) -> bytes:
+    """Read an existing CFEngine host key strictly relative to `pk_dfd`, distinguishing integrity vs I/O errors (R32 M5)."""
+    euid = os.geteuid()
+    fflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        ffd = os.open(fname, fflags, dir_fd=pk_dfd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", -1)):
+            raise DeviceValidateError(
+                f"REFUSED: unsafe symlink/non-regular existing CFEngine host key {label} (refusing identity regeneration)",
+                code="integrity_error",
+            ) from exc
+        raise DeviceValidateError(
+            f"REFUSED: transient I/O error opening existing CFEngine host key {label} (retryable; refusing identity regeneration): {exc}",
+            code="io_error",
+        ) from exc
+    try:
+        try:
+            fst = os.fstat(ffd)
+        except OSError as exc:
+            raise DeviceValidateError(
+                f"REFUSED: transient I/O error stating existing CFEngine host key {label}: {exc}",
+                code="io_error",
+            ) from exc
+        if not stat.S_ISREG(fst.st_mode):
+            raise DeviceValidateError(
+                f"REFUSED: existing CFEngine host key {label} is not a regular file (refusing identity regeneration)",
+                code="integrity_error",
+            )
+        if fst.st_uid != euid:
+            raise DeviceValidateError(
+                f"REFUSED: existing CFEngine host key {label} owned by uid {fst.st_uid} != {euid} (refusing identity regeneration)",
+                code="integrity_error",
+            )
+        if fst.st_nlink != 1:
+            raise DeviceValidateError(
+                f"REFUSED: existing CFEngine host key {label} is hard-linked (st_nlink={fst.st_nlink}; refusing identity regeneration)",
+                code="integrity_error",
+            )
+        if require_private:
+            if fst.st_mode & 0o077:
+                raise DeviceValidateError(
+                    f"REFUSED: existing CFEngine private key {label} has unsafe mode 0o{stat.S_IMODE(fst.st_mode):o} "
+                    "(must be 0600; refusing identity regeneration)",
+                    code="integrity_error",
+                )
+        else:
+            if fst.st_mode & 0o022:
+                raise DeviceValidateError(
+                    f"REFUSED: existing CFEngine public key {label} is group/world-writable (mode 0o{stat.S_IMODE(fst.st_mode):o}; "
+                    "refusing identity regeneration)",
+                    code="integrity_error",
+                )
+        if fst.st_size > 65536:
+            raise DeviceValidateError(
+                f"REFUSED: existing CFEngine host key {label} exceeds 65536 bytes (refusing identity regeneration)",
+                code="integrity_error",
+            )
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            while True:
+                chunk = os.read(ffd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 65536:
+                    raise DeviceValidateError(
+                        f"REFUSED: existing CFEngine host key {label} exceeded 65536 bytes while reading",
+                        code="integrity_error",
+                    )
+                chunks.append(chunk)
+        except OSError as exc:
+            raise DeviceValidateError(
+                f"REFUSED: transient I/O error reading existing CFEngine host key {label} (retryable; refusing identity regeneration): {exc}",
+                code="io_error",
+            ) from exc
+        return b"".join(chunks)
+    finally:
+        os.close(ffd)
+
+
 def _stage_cfengine_runtime(
+    run_dfd: int,
     outer: Path,
     *,
     command: Sequence[str],
     orig_workdirs: Sequence[Path],
 ) -> None:
-    """Populate CFEngine workdir runtime subdirs (`state/`, `tmp/`, `ppkeys/`, `bin/cf-promises`) in `outer` (R31 M2 + R30 H1)."""
+    """Populate CFEngine workdir runtime subdirs (`state/`, `tmp/`, `ppkeys/`, `bin/cf-promises`) strictly relative to pinned `run_dfd` (R32 H7/M5 + R31 M2 + R30 H1)."""
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     for sub in ("state", "tmp", "ppkeys", "bin"):
-        os.mkdir(os.fspath(outer / sub), 0o700)
+        os.mkdir(sub, 0o700, dir_fd=run_dfd)
     is_cf_agent = bool(command) and Path(command[0]).name == "cf-agent"
     cf_bins = _find_trusted_cfengine_bins(command, orig_workdirs)
-    for bname, target_real in cf_bins.items():
-        os.symlink(os.fspath(target_real), os.fspath(outer / "bin" / bname))
+    bin_dfd = os.open("bin", dflags, dir_fd=run_dfd)
+    try:
+        for bname, target_real in cf_bins.items():
+            os.symlink(os.fspath(target_real), bname, dir_fd=bin_dfd)
+    finally:
+        os.close(bin_dfd)
     if is_cf_agent and "cf-promises" not in cf_bins:
         raise DeviceValidateError(
             "REFUSED: cf-agent requires a trusted cf-promises binary in private workdir/bin for pre-validation",
             code="integrity_error",
         )
 
-    # R31 M2: Distinguish confirmed keyless workdir from incomplete, unsafe, or transiently unreadable existing keys!
+    # R32 M5 + R31 M2: Distinguish confirmed keyless workdir from incomplete, unsafe, or transiently unreadable existing keys!
     # NEVER silently regenerate a fresh CFEngine host identity when an existing key pair is unreadable or unsafe!
-    copied_priv = False
-    for wd in orig_workdirs:
-        src_ppkeys = wd / "ppkeys"
-        try:
-            os.lstat(os.fspath(src_ppkeys))
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise DeviceValidateError(
-                f"REFUSED: transient I/O error inspecting existing CFEngine ppkeys directory {src_ppkeys}: {exc}",
-                code="io_error",
-            ) from exc
-        pk_dfd = _open_dir_walk_fd(
-            src_ppkeys,
-            label="source ppkeys",
-            require_owned=True,
-            require_private=True,
-            check_privileged_ancestors=True,
-            allow_final_symlink=False,
-        )
-        try:
-            priv_present = False
-            pub_present = False
+    ppkeys_dfd = os.open("ppkeys", dflags, dir_fd=run_dfd)
+    try:
+        copied_priv = False
+        for wd in orig_workdirs:
+            src_ppkeys = wd / "ppkeys"
             try:
-                os.lstat("localhost.priv", dir_fd=pk_dfd)
-                priv_present = True
+                os.lstat(os.fspath(src_ppkeys))
             except FileNotFoundError:
-                priv_present = False
-            except OSError as exc:
-                raise DeviceValidateError(
-                    f"REFUSED: transient I/O error inspecting existing CFEngine private key: {exc}",
-                    code="io_error",
-                ) from exc
-            try:
-                os.lstat("localhost.pub", dir_fd=pk_dfd)
-                pub_present = True
-            except FileNotFoundError:
-                pub_present = False
-            except OSError as exc:
-                raise DeviceValidateError(
-                    f"REFUSED: transient I/O error inspecting existing CFEngine public key: {exc}",
-                    code="io_error",
-                ) from exc
-            if not priv_present and not pub_present:
-                # Confirmed deliberately keyless `ppkeys/` directory: cf-key initialization is permitted.
                 continue
-            if priv_present != pub_present:
-                raise DeviceValidateError(
-                    "REFUSED: incomplete CFEngine host key pair in source ppkeys/; refusing to silently regenerate identity",
-                    code="integrity_error",
-                )
-            try:
-                priv_raw = _AE._read_regular_file_at(
-                    pk_dfd,
-                    "localhost.priv",
-                    max_bytes=65536,
-                    label="ppkeys/localhost.priv",
-                    require_owned=True,
-                    require_private=True,
-                )
-                pub_raw = _AE._read_regular_file_at(
-                    pk_dfd,
-                    "localhost.pub",
-                    max_bytes=65536,
-                    label="ppkeys/localhost.pub",
-                    require_owned=True,
-                    require_private=False,
-                )
             except OSError as exc:
                 raise DeviceValidateError(
-                    f"REFUSED: transient I/O error reading existing CFEngine host keys (retryable; refusing identity regeneration): {exc}",
+                    f"REFUSED: transient I/O error inspecting existing CFEngine ppkeys directory {src_ppkeys}: {exc}",
                     code="io_error",
                 ) from exc
-            except _AE.EnforcementError as exc:
-                raise DeviceValidateError(
-                    f"REFUSED: unsafe existing CFEngine host key in source ppkeys/ (refusing identity regeneration): {exc}",
-                    code="integrity_error",
-                ) from exc
-            _atomic_write_file_strict(outer / "ppkeys" / "localhost.priv", priv_raw, mode=0o600, check_parent_owner=True)
-            _atomic_write_file_strict(outer / "ppkeys" / "localhost.pub", pub_raw, mode=0o600, check_parent_owner=True)
-            copied_priv = True
-            break
-        finally:
-            os.close(pk_dfd)
-
-    needs_key_init = is_cf_agent or (
-        "cf-key" in cf_bins and any(a in ("--workdir", "-w") or a.startswith("--workdir=") for a in command)
-    )
-    if not copied_priv and needs_key_init:
-        cf_key_bin = cf_bins.get("cf-key")
-        if cf_key_bin is None:
-            if is_cf_agent:
-                raise DeviceValidateError(
-                    "REFUSED: cf-agent requires existing trusted ppkeys or trusted cf-key to initialize private workdir",
-                    code="integrity_error",
-                )
-        else:
-            key_env = dict(os.environ)
-            key_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(outer)
+            pk_dfd = _open_dir_walk_fd(
+                src_ppkeys,
+                label="source ppkeys",
+                require_owned=True,
+                require_private=True,
+                check_privileged_ancestors=True,
+                allow_final_symlink=False,
+            )
             try:
-                res_key = subprocess.run(
-                    [os.fspath(cf_key_bin)],
-                    env=key_env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=15.0,
-                    close_fds=True,
-                    check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                if is_cf_agent:
+                priv_present = False
+                pub_present = False
+                try:
+                    os.lstat("localhost.priv", dir_fd=pk_dfd)
+                    priv_present = True
+                except FileNotFoundError:
+                    priv_present = False
+                except OSError as exc:
                     raise DeviceValidateError(
-                        f"REFUSED: cf-key failed while initializing private workdir ppkeys: {exc}",
-                        code="integrity_error",
+                        f"REFUSED: transient I/O error inspecting existing CFEngine private key: {exc}",
+                        code="io_error",
                     ) from exc
-            else:
-                if is_cf_agent and (
-                    res_key.returncode != 0 or not (outer / "ppkeys" / "localhost.priv").is_file()
-                ):
+                try:
+                    os.lstat("localhost.pub", dir_fd=pk_dfd)
+                    pub_present = True
+                except FileNotFoundError:
+                    pub_present = False
+                except OSError as exc:
                     raise DeviceValidateError(
-                        "REFUSED: cf-key did not initialize private workdir ppkeys/localhost.priv",
+                        f"REFUSED: transient I/O error inspecting existing CFEngine public key: {exc}",
+                        code="io_error",
+                    ) from exc
+                if not priv_present and not pub_present:
+                    # Confirmed deliberately keyless `ppkeys/` directory: cf-key initialization is permitted.
+                    continue
+                if priv_present != pub_present:
+                    raise DeviceValidateError(
+                        "REFUSED: incomplete CFEngine host key pair in source ppkeys/; refusing to silently regenerate identity",
                         code="integrity_error",
                     )
+                priv_raw = _read_cfengine_host_key_at_dfd(
+                    pk_dfd, "localhost.priv", require_private=True, label="ppkeys/localhost.priv"
+                )
+                pub_raw = _read_cfengine_host_key_at_dfd(
+                    pk_dfd, "localhost.pub", require_private=False, label="ppkeys/localhost.pub"
+                )
+                _atomic_write_file_at_dfd(ppkeys_dfd, "localhost.priv", priv_raw, mode=0o600, label="ppkeys/localhost.priv")
+                _atomic_write_file_at_dfd(ppkeys_dfd, "localhost.pub", pub_raw, mode=0o600, label="ppkeys/localhost.pub")
+                copied_priv = True
+                break
+            finally:
+                os.close(pk_dfd)
+
+        needs_key_init = is_cf_agent or (
+            "cf-key" in cf_bins and any(a in ("--workdir", "-w") or a.startswith("--workdir=") for a in command)
+        )
+        if not copied_priv and needs_key_init:
+            cf_key_bin = cf_bins.get("cf-key")
+            if cf_key_bin is None:
+                if is_cf_agent:
+                    raise DeviceValidateError(
+                        "REFUSED: cf-agent requires existing trusted ppkeys or trusted cf-key to initialize private workdir",
+                        code="integrity_error",
+                    )
+            else:
+                key_env = dict(os.environ)
+                key_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(outer)
+                try:
+                    res_key = subprocess.run(
+                        [os.fspath(cf_key_bin)],
+                        env=key_env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=15.0,
+                        close_fds=True,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    if is_cf_agent:
+                        raise DeviceValidateError(
+                            f"REFUSED: cf-key failed while initializing private workdir ppkeys: {exc}",
+                            code="integrity_error",
+                        ) from exc
+                else:
+                    priv_ok = False
+                    try:
+                        priv_ok = stat.S_ISREG(os.lstat("localhost.priv", dir_fd=ppkeys_dfd).st_mode)
+                    except OSError:
+                        priv_ok = False
+                    if is_cf_agent and (res_key.returncode != 0 or not priv_ok):
+                        raise DeviceValidateError(
+                            "REFUSED: cf-key did not initialize private workdir ppkeys/localhost.priv",
+                            code="integrity_error",
+                        )
+    finally:
+        os.close(ppkeys_dfd)
 
 
-_CF_AGENT_VALUE_SHORT_FLAGS = frozenset({"-b", "-B", "-D", "-N", "-f", "-w", "-s", "-t", "-Z"})
-_CF_AGENT_VALUE_LONG_FLAGS = frozenset(
+_CF_AGENT_BOOL_SHORT = frozenset({"d", "n", "I", "K", "v", "t", "E", "l", "p"})
+_CF_AGENT_BOOL_LONG = frozenset(
     {
-        "--bundlesequence",
-        "--bootstrap",
-        "--define",
-        "--negate",
-        "--file",
-        "--workdir",
-        "--log-level",
-        "--color",
-        "--show-evaluated-classes",
-        "--show-evaluated-vars",
+        "--debug",
+        "--dry-run",
+        "--inform",
+        "--no-lock",
+        "--verbose",
+        "--timing-output",
+        "--no-extensions",
+        "--timestamp",
+        "--profile",
+        "--ignore-preferred-augments",
+        "--no-augments",
     }
 )
+_CF_AGENT_VAL_SHORT = frozenset({"b", "D", "N", "g"})
+_CF_AGENT_VAL_LONG = frozenset(
+    {
+        "--bundlesequence",
+        "--define",
+        "--negate",
+        "--log-level",
+        "--log-modules",
+        "--simulate",
+    }
+)
+_CF_AGENT_OPTVAL_LONG = frozenset({"--color", "--show-evaluated-classes", "--show-evaluated-vars"})
 
 
 def _rewrite_run_command_args(
@@ -15669,15 +15857,19 @@ def _rewrite_run_command_args(
     abs_proj: Path | None,
     run_projection_file: Path,
     run_workdir: Path,
+    verified_policy_files: frozenset[str] = frozenset(),
 ) -> tuple[list[str], bool, bool, bool, bool]:
-    """Validate & rewrite effective child input arguments onto private per-run paths (R31 H4 + R30 H1/H2).
+    """Validate & rewrite effective child input arguments onto private per-run paths (R32 H4/H5/H6 + R31 H4).
 
     Returns `(rewritten_cmd, pol_bound, proj_bound, conflicting_workdir, conflicting_policy)`.
-    - For direct `cf-agent`: parses CFEngine's exact `--workdir`/`-w`, `--file`/`-f`, and positional `FILE`
-      options, flagging any conflicting workdir/file override (including `CFENGINE_TEST_OVERRIDE_WORKDIR`).
-    - For opaque wrappers: NEVER infers input binding from arbitrary `--option=<path>` or `--option <path>`
-      flags (requiring explicit `--verified-policy-env` or clean non-option positional arguments) and rejects
-      conflicting `--workdir` overrides.
+    - For direct `cf-agent`: validates a CLOSED allowlist matching pinned `cf-agent/cf-agent.c` (`getopt_long`,
+      including grouped short flags, value-less `-t`, value-taking `-g`, rejecting `--no-host-specific-data` and
+      unknown options) and emits a canonical unambiguous child argv with explicit `--workdir` and contained
+      manifest-verified `-f`.
+    - For policy paths: requires normalized, contained relative paths present in `verified_policy_files` (rejecting
+      `..`, `.`, empty segments, or paths outside the verified manifest) for both `policy_symlink` and `<wd>/inputs`.
+    - For opaque wrappers: NEVER infers input binding from arbitrary `--option=<path>` or `--option <path>` flags,
+      and rewrites any matching `--workdir` value to `run_workdir` so argv-over-env wrappers never read the shared workdir.
     """
     pol_prefixes: list[str] = []
     if abs_pol is not None:
@@ -15707,18 +15899,37 @@ def _rewrite_run_command_args(
     proj_target = os.fspath(run_projection_file)
     wd_target = os.fspath(run_workdir).rstrip("/")
 
-    def _match_pol(val: str) -> str | None:
-        v = val.rstrip("/")
+    def _validate_manifest_rel(rel: str) -> str | None:
+        if not rel or rel.startswith("/") or rel.endswith("/") or "\\" in rel or "\x00" in rel:
+            return None
+        segs = rel.split("/")
+        if any(s in ("", ".", "..") for s in segs):
+            return None
+        if rel not in verified_policy_files:
+            return None
+        return rel
+
+    def _match_pol(val: str, *, allow_root_dir: bool) -> str | None:
+        if "\x00" in val:
+            return None
+        v_strip = val.rstrip("/")
         for pref in pol_prefixes:
-            if v == pref:
-                return pol_target
+            if v_strip == pref and val.count("/") == pref.count("/") + (1 if val.endswith("/") else 0):
+                return pol_target if allow_root_dir else None
             if val.startswith(pref + "/"):
-                return pol_target + val[len(pref):]
+                rel = _validate_manifest_rel(val[len(pref) + 1 :])
+                if rel is not None:
+                    return f"{pol_target}/{rel}"
+                return None
         for wd in workdir_exact:
-            if val.startswith(wd + "/"):
-                suffix = val[len(wd):]
-                if suffix == "/inputs" or suffix.startswith("/inputs/"):
-                    return wd_target + suffix
+            inp = f"{wd}/inputs"
+            if v_strip == inp and val.count("/") == inp.count("/") + (1 if val.endswith("/") else 0):
+                return f"{wd_target}/inputs" if allow_root_dir else None
+            if val.startswith(inp + "/"):
+                rel = _validate_manifest_rel(val[len(inp) + 1 :])
+                if rel is not None:
+                    return f"{wd_target}/inputs/{rel}"
+                return None
         return None
 
     def _match_wd(val: str) -> str | None:
@@ -15738,7 +15949,6 @@ def _rewrite_run_command_args(
         return None
 
     is_cf_agent = bool(command) and Path(command[0]).name == "cf-agent"
-    out: list[str] = []
     pol_bound = False
     proj_bound = False
     conflicting_workdir = False
@@ -15748,148 +15958,180 @@ def _rewrite_run_command_args(
         env_wd = os.environ.get("CFENGINE_TEST_OVERRIDE_WORKDIR", "").strip()
         if env_wd and _match_wd(env_wd) is None:
             conflicting_workdir = True
-        out.append(command[0])
+        norm_flags: list[str] = []
+        eff_policy_file: str | None = None
+        positional_count = 0
+        invalid_opt = False
         i = 1
         after_dd = False
         while i < len(command):
             arg = command[i]
             if after_dd:
-                # Positional FILE overrides `-f`/`--file` in cf-agent!
-                mp = _match_pol(arg)
-                if mp is not None:
-                    out.append(mp)
+                positional_count += 1
+                mp = _match_pol(arg, allow_root_dir=False)
+                if mp is not None and positional_count == 1:
+                    eff_policy_file = mp
                     pol_bound = True
                 else:
-                    out.append(arg)
                     conflicting_policy = True
                 i += 1
                 continue
             if arg == "--":
                 after_dd = True
-                out.append(arg)
                 i += 1
                 continue
-            if arg in ("--workdir", "-w"):
-                out.append(arg)
-                if i + 1 < len(command):
-                    val = command[i + 1]
-                    mw = _match_wd(val)
-                    if mw is not None:
-                        out.append(mw)
+            if arg.startswith("--"):
+                if "=" in arg:
+                    opt, val = arg.split("=", 1)
+                    if opt == "--workdir":
+                        mw = _match_wd(val)
+                        if mw is not None:
+                            proj_bound = True
+                        else:
+                            conflicting_workdir = True
+                    elif opt == "--file":
+                        mp = _match_pol(val, allow_root_dir=False)
+                        if mp is not None:
+                            eff_policy_file = mp
+                            pol_bound = True
+                        else:
+                            conflicting_policy = True
+                    elif opt in _CF_AGENT_VAL_LONG or opt in _CF_AGENT_OPTVAL_LONG:
+                        norm_flags.append(f"{opt}={val}")
+                    else:
+                        invalid_opt = True
+                    i += 1
+                    continue
+                if arg == "--workdir":
+                    if i + 1 < len(command) and _match_wd(command[i + 1]) is not None:
                         proj_bound = True
+                        i += 2
                     else:
-                        out.append(val)
                         conflicting_workdir = True
-                    i += 2
-                else:
-                    conflicting_workdir = True
-                    i += 1
-                continue
-            if arg.startswith("--workdir="):
-                val = arg.split("=", 1)[1]
-                mw = _match_wd(val)
-                if mw is not None:
-                    out.append(f"--workdir={mw}")
-                    proj_bound = True
-                else:
-                    out.append(arg)
-                    conflicting_workdir = True
-                i += 1
-                continue
-            if arg.startswith("-w") and len(arg) > 2:
-                val = arg[2:]
-                mw = _match_wd(val)
-                if mw is not None:
-                    out.append(f"-w{mw}")
-                    proj_bound = True
-                else:
-                    out.append(arg)
-                    conflicting_workdir = True
-                i += 1
-                continue
-            if arg in ("--file", "-f"):
-                out.append(arg)
-                if i + 1 < len(command):
-                    val = command[i + 1]
-                    mp = _match_pol(val)
-                    if mp is not None:
-                        out.append(mp)
-                        pol_bound = True
+                        i += 2 if i + 1 < len(command) else 1
+                    continue
+                if arg == "--file":
+                    if i + 1 < len(command):
+                        mp = _match_pol(command[i + 1], allow_root_dir=False)
+                        if mp is not None:
+                            eff_policy_file = mp
+                            pol_bound = True
+                        else:
+                            conflicting_policy = True
+                        i += 2
                     else:
-                        out.append(val)
                         conflicting_policy = True
-                    i += 2
-                else:
-                    conflicting_policy = True
+                        i += 1
+                    continue
+                if arg in _CF_AGENT_BOOL_LONG or arg in _CF_AGENT_OPTVAL_LONG:
+                    norm_flags.append(arg)
                     i += 1
-                continue
-            if arg.startswith("--file="):
-                val = arg.split("=", 1)[1]
-                mp = _match_pol(val)
-                if mp is not None:
-                    out.append(f"--file={mp}")
-                    pol_bound = True
-                else:
-                    out.append(arg)
-                    conflicting_policy = True
+                    continue
+                if arg in _CF_AGENT_VAL_LONG:
+                    if i + 1 < len(command):
+                        norm_flags.extend([arg, command[i + 1]])
+                        i += 2
+                    else:
+                        invalid_opt = True
+                        i += 1
+                    continue
+                invalid_opt = True
                 i += 1
                 continue
-            if arg.startswith("-f") and len(arg) > 2:
-                val = arg[2:]
-                mp = _match_pol(val)
-                if mp is not None:
-                    out.append(f"-f{mp}")
-                    pol_bound = True
-                else:
-                    out.append(arg)
-                    conflicting_policy = True
+            if arg.startswith("-") and len(arg) > 1:
+                j = 1
+                while j < len(arg):
+                    ch = arg[j]
+                    rem = arg[j + 1 :]
+                    if ch in _CF_AGENT_BOOL_SHORT:
+                        norm_flags.append(f"-{ch}")
+                        j += 1
+                        continue
+                    if ch == "C":
+                        if rem:
+                            norm_flags.append(f"--color={rem}")
+                        else:
+                            norm_flags.append("--color=auto")
+                        break
+                    if ch == "w":
+                        val = rem if rem else (command[i + 1] if i + 1 < len(command) else None)
+                        if not rem and i + 1 < len(command):
+                            i += 1
+                        if val is not None and _match_wd(val) is not None:
+                            proj_bound = True
+                        else:
+                            conflicting_workdir = True
+                        break
+                    if ch == "f":
+                        val = rem if rem else (command[i + 1] if i + 1 < len(command) else None)
+                        if not rem and i + 1 < len(command):
+                            i += 1
+                        mp = _match_pol(val, allow_root_dir=False) if val is not None else None
+                        if mp is not None:
+                            eff_policy_file = mp
+                            pol_bound = True
+                        else:
+                            conflicting_policy = True
+                        break
+                    if ch in _CF_AGENT_VAL_SHORT:
+                        val = rem if rem else (command[i + 1] if i + 1 < len(command) else None)
+                        if not rem and i + 1 < len(command):
+                            i += 1
+                        if val is None:
+                            invalid_opt = True
+                        else:
+                            norm_flags.extend([f"-{ch}", val])
+                        break
+                    invalid_opt = True
+                    break
                 i += 1
                 continue
-            if arg in _CF_AGENT_VALUE_SHORT_FLAGS or arg in _CF_AGENT_VALUE_LONG_FLAGS:
-                out.append(arg)
-                if i + 1 < len(command):
-                    out.append(command[i + 1])
-                    i += 2
-                else:
-                    i += 1
-                continue
-            if arg.startswith("-"):
-                out.append(arg)
-                i += 1
-                continue
-            # Positional FILE argument in cf-agent overrides `-f`/`--file`!
-            mp = _match_pol(arg)
-            if mp is not None:
-                out.append(mp)
+            # Positional FILE argument overrides `-f`/`--file`!
+            positional_count += 1
+            mp = _match_pol(arg, allow_root_dir=False)
+            if mp is not None and positional_count == 1:
+                eff_policy_file = mp
                 pol_bound = True
             else:
-                out.append(arg)
                 conflicting_policy = True
             i += 1
-        return out, pol_bound, proj_bound, conflicting_workdir, conflicting_policy
+
+        if invalid_opt:
+            conflicting_workdir = True
+        canonical_cmd: list[str] = [command[0], "--workdir", wd_target, *norm_flags]
+        if eff_policy_file is not None:
+            canonical_cmd.extend(["-f", eff_policy_file])
+        return canonical_cmd, pol_bound, proj_bound, conflicting_workdir, conflicting_policy
 
     # Opaque (non-cf-agent) wrapper: NEVER infer binding from arbitrary `--opt=<val>` or `--opt <val>` flags!
-    # Only rewrite clean bare positional arguments (not preceded by a `-...` option flag) and detect conflicting `--workdir`.
+    # R32 H6: Rewrite any recognized matching `--workdir` value to private `wd_target` (NEVER passing shared `orig_wd`!).
+    out: list[str] = []
     for idx, arg in enumerate(command):
         if arg == "--workdir":
             out.append(arg)
             continue
         if arg.startswith("--workdir="):
             val = arg.split("=", 1)[1]
-            if _match_wd(val) is None:
+            mw = _match_wd(val)
+            if mw is None:
                 conflicting_workdir = True
-            out.append(arg)
+                out.append(arg)
+            else:
+                out.append(f"--workdir={mw}")
             continue
         prev = command[idx - 1] if idx > 0 else ""
         if prev == "--workdir":
-            if _match_wd(arg) is None:
+            mw = _match_wd(arg)
+            if mw is None:
                 conflicting_workdir = True
-            out.append(arg)
+                out.append(arg)
+            else:
+                out.append(mw)
             continue
         if arg.startswith("-") or prev.startswith("-"):
             out.append(arg)
             continue
-        mp = _match_pol(arg)
+        mp = _match_pol(arg, allow_root_dir=True)
         if mp is not None:
             out.append(mp)
             pol_bound = True
@@ -15922,16 +16164,14 @@ def run_converge(
 ) -> tuple[int, dict[str, Any]]:
     """Non-blocking `flock` convergence wrapper (`tendcf-validate-proposal-2026-11-03.md` §1).
 
-    Verified-input & surviving-worker ownership contract (R31 H4-H6/M1-M3 + R30 H1-H6/M1/M3):
-    - Every launch MUST bind the private verified projection/workdir (for direct `cf-agent`, sets
-      `CFENGINE_TEST_OVERRIDE_WORKDIR` + rewrites `--workdir`/`-w`/`--file`/`-f`/positional `FILE`, rejecting any
-      conflicting overrides; for opaque wrappers, requires explicit `--verified-policy-env` or clean non-option
-      positional arguments without inferring binding from arbitrary option flags).
-    - The child runs in its own session/process group (`start_new_session=True`, `close_fds=True`). Output locks are
-      NOT inherited by children. Surviving workers that stay in the child's process group retain access to the
-      private verified staging tree after wrapper exit (normal or abrupt) until definitive process-group exit
-      (`ESRCH`), at which point teardown or subsequent runs remove the directory via pinned namespace fd + inode +
-      mount-boundary checks. Workers that detach into a separate process group are not supported.
+    Verified-input & surviving-worker ownership contract (R32 H4-H7/M1-M5 + R31 H4-H6/M1-M3):
+    - Every launch MUST bind the private verified projection/workdir (for direct `cf-agent`, validates a closed
+      `cf-agent` option set, sets `CFENGINE_TEST_OVERRIDE_WORKDIR`, and emits canonical unambiguous `--workdir` and
+      manifest-contained `-f`; for opaque wrappers, requires explicit `--verified-policy-env` or clean non-option
+      positional arguments, rewriting any matching `--workdir` to the private workdir).
+    - Staging pins `run_ns_dfd -> run_dfd` across lock/metadata/extraction/CFEngine-runtime creation, verifies
+      namespace & leaf identity before launch, and removes on definitive `ESRCH` via pinned `run_ns_dfd` + inode +
+      mount-boundary checks (preserving registration files on partial mount-blocked teardown so retry succeeds).
     """
     if not command:
         raise DeviceValidateError("REFUSED: run requires a child command after '--'", code="usage_error", exit_code=EXIT_USAGE)
@@ -15950,11 +16190,14 @@ def run_converge(
         with _acquire_output_locks((abs_proj, abs_pol), nonblocking=True) as out_locked:
           if not out_locked:
               return EXIT_OK, {"status": "locked_skip", "reason": "output lock held by another convergence run or apply"}
-          # R31 H6 + R30 H1-H6/M1/M3: Pin state-lock-matched `run_state_dfd` AND namespace fd + run dir inode through teardown!
+          # R32 H7 + R31 H6: Pin `run_state_dfd`, `run_ns_dfd`, AND `run_dfd` across staging, launch, and teardown!
           run_state_dfd, run_state_st = _open_state_dir_matching_lock(abs_state)
+          run_ns_path: Path | None = None
           run_ns_dfd: int | None = None
+          run_ns_st: os.stat_result | None = None
           run_ns_dev: int | None = None
           run_ns_mnt_id: int | None = None
+          run_dfd: int | None = None
           run_dir_name: str | None = None
           run_dir_ino: int | None = None
           run_policy_outer: Path | None = None
@@ -16008,6 +16251,10 @@ def run_converge(
                     "REFUSED: policy-tree.tar digest on pinned state_dir disagrees with verified generation metadata",
                     code="integrity_error",
                 )
+            # R32 H5: Exact verified policy file manifest for containment & membership checks!
+            verified_policy_files = frozenset(
+                rel for rel, (is_dir, _m, _d) in _parse_and_validate_policy_tar_bytes(tar_bytes_run).items() if not is_dir
+            )
 
             # Step 9 "approved equals applied" gate (R8 H3: classify ONE single validated witness snapshot!).
             witness_state = _inspect_independent_witness_state(
@@ -16090,7 +16337,34 @@ def run_converge(
                         code="anchor_authority_mismatch",
                     )
 
-            def _write_run_meta(outer: Path, *, state: str, child_pgid: int | None) -> None:
+            def _assert_run_staging_identity_unchanged() -> None:
+                # R32 H7: Verify pinned staging namespace AND run directory pathname still resolve to our exact
+                # created `(dev, ino)` BEFORE launching the child into `run_policy_outer`!
+                if run_ns_path is None or run_ns_dfd is None or run_ns_st is None or run_dir_name is None or run_dir_ino is None or run_policy_outer is None:
+                    raise DeviceValidateError("REFUSED: run staging identity unavailable before launch", code="integrity_error")
+                try:
+                    live_ns_st = os.stat(os.fspath(run_ns_path))
+                    live_leaf_at_ns = os.lstat(run_dir_name, dir_fd=run_ns_dfd)
+                    live_outer_st = os.stat(os.fspath(run_policy_outer))
+                except OSError as exc:
+                    raise DeviceValidateError(
+                        f"REFUSED: run staging namespace or directory unavailable before launch: {exc}",
+                        code="integrity_error",
+                    ) from exc
+                if (
+                    live_ns_st.st_dev != run_ns_st.st_dev
+                    or live_ns_st.st_ino != run_ns_st.st_ino
+                    or live_leaf_at_ns.st_dev != run_ns_dev
+                    or live_leaf_at_ns.st_ino != run_dir_ino
+                    or live_outer_st.st_dev != run_ns_dev
+                    or live_outer_st.st_ino != run_dir_ino
+                ):
+                    raise DeviceValidateError(
+                        "REFUSED: run staging namespace or run directory identity changed before launch",
+                        code="integrity_error",
+                    )
+
+            def _write_run_meta_at_dfd(r_dfd: int, *, state: str, child_pgid: int | None) -> None:
                 meta_bytes = json.dumps(
                     {
                         "schema_version": 2,
@@ -16102,14 +16376,15 @@ def run_converge(
                     },
                     sort_keys=True,
                 ).encode("utf-8")
-                _atomic_write_file_strict(outer / _RUN_STAGING_META_NAME, meta_bytes, mode=0o600, check_parent_owner=True)
+                _atomic_write_file_at_dfd(r_dfd, _RUN_STAGING_META_NAME, meta_bytes, mode=0o600, label=_RUN_STAGING_META_NAME)
 
             def _stage_private_inputs() -> tuple[Path, Path, Path]:
-                nonlocal run_ns_dfd, run_ns_dev, run_ns_mnt_id, run_dir_name, run_dir_ino, run_policy_outer, run_lock_fd
+                nonlocal run_ns_path, run_ns_dfd, run_ns_st, run_ns_dev, run_ns_mnt_id, run_dfd, run_dir_name, run_dir_ino, run_policy_outer, run_lock_fd
                 tmp_root = _pick_private_run_temp_root(abs_state, abs_proj=abs_proj, abs_pol=abs_pol)
-                # R31 H6 + R30 H6/M3: Pin dedicated versioned namespace fd + created run dir inode through teardown!
+                # R32 H7 + R31 H6: Pin dedicated versioned namespace fd AND created `run_dfd` across ALL staging!
                 staging_ns = _ensure_versioned_run_staging_ns(tmp_root)
                 _reclaim_abandoned_run_staging_dirs(staging_ns)
+                run_ns_path = staging_ns
                 run_ns_dfd = _open_dir_walk_fd(
                     staging_ns,
                     label="versioned run staging namespace",
@@ -16118,8 +16393,8 @@ def run_converge(
                     check_privileged_ancestors=True,
                     allow_final_symlink=False,
                 )
-                ns_st = os.fstat(run_ns_dfd)
-                run_ns_dev = ns_st.st_dev
+                run_ns_st = os.fstat(run_ns_dfd)
+                run_ns_dev = run_ns_st.st_dev
                 run_ns_mnt_id = _read_linux_fd_mount_id(run_ns_dfd)
                 dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
                 created_name: str | None = None
@@ -16134,48 +16409,46 @@ def run_converge(
                 if created_name is None:
                     raise DeviceValidateError("REFUSED: cannot allocate unique run staging directory", code="io_error")
                 run_dfd = os.open(created_name, dflags, dir_fd=run_ns_dfd)
-                try:
-                    run_st = os.fstat(run_dfd)
-                    if not stat.S_ISDIR(run_st.st_mode) or run_st.st_uid != os.geteuid() or run_st.st_dev != run_ns_dev:
-                        raise DeviceValidateError("REFUSED: created run staging dir changed identity", code="integrity_error")
-                    os.fchmod(run_dfd, 0o700)
-                    run_dir_name = created_name
-                    run_dir_ino = run_st.st_ino
-                finally:
-                    os.close(run_dfd)
+                run_st = os.fstat(run_dfd)
+                if not stat.S_ISDIR(run_st.st_mode) or run_st.st_uid != os.geteuid() or run_st.st_dev != run_ns_dev:
+                    raise DeviceValidateError("REFUSED: created run staging dir changed identity", code="integrity_error")
+                _assert_child_dir_same_mount(run_ns_dfd, run_dfd, label=f"run staging dir {created_name}")
+                os.fchmod(run_dfd, 0o700)
+                run_dir_name = created_name
+                run_dir_ino = run_st.st_ino
                 outer = staging_ns / created_name
                 run_policy_outer = outer
                 lflags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-                lfd = os.open(os.fspath(outer / ".run.lock"), lflags, 0o600)
+                lfd = os.open(".run.lock", lflags, 0o600, dir_fd=run_dfd)
                 run_lock_fd = lfd
                 fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                # R30 H5: Durably mark `state="launching"` BEFORE launching child; preserved for the entire boot
-                # if wrapper dies or post-launch metadata publication fails!
-                _write_run_meta(outer, state="launching", child_pgid=None)
+                # R32 H7 + R30 H5: Durably mark `state="launching"` strictly via pinned `run_dfd` BEFORE launch!
+                _write_run_meta_at_dfd(run_dfd, state="launching", child_pgid=None)
                 inner = outer / "policy"
-                extract_verified_policy_tar_bytes(tar_bytes_run, inner)
-                verify_extracted_policy_tree(inner, tar_bytes_run)
-                # R31 M2 + R30 H1: Populate complete CFEngine-compatible private workdir layout:
-                # `inputs -> policy`, `data/host_specific.json` (0600), `state/`, `tmp/`, `ppkeys/`, and `bin/cf-promises`!
-                os.symlink("policy", os.fspath(outer / "inputs"))
-                data_dir = outer / "data"
-                os.mkdir(os.fspath(data_dir), 0o700)
-                run_proj_file = data_dir / "host_specific.json"
-                _atomic_write_file_strict(run_proj_file, projection_bytes, mode=0o600, check_parent_owner=True)
+                extract_verified_policy_tar_bytes(tar_bytes_run, inner, parent_dfd=run_dfd, subdir_name="policy")
+                verify_extracted_policy_tree(inner, tar_bytes_run, parent_dfd=run_dfd, subdir_name="policy")
+                # R32 H7 + R31 M2 + R30 H1: Populate complete CFEngine-compatible private workdir strictly relative to `run_dfd`!
+                os.symlink("policy", "inputs", dir_fd=run_dfd)
+                os.mkdir("data", 0o700, dir_fd=run_dfd)
+                data_dfd = os.open("data", dflags, dir_fd=run_dfd)
+                try:
+                    _atomic_write_file_at_dfd(data_dfd, "host_specific.json", projection_bytes, mode=0o600, label="host_specific.json")
+                finally:
+                    os.close(data_dfd)
+                run_proj_file = outer / "data" / "host_specific.json"
                 orig_workdirs: list[Path] = []
                 if abs_proj is not None and abs_proj.parent.name == "data" and abs_proj.parent.parent != abs_proj.parent:
                     orig_workdirs.append(abs_proj.parent.parent)
-                _stage_cfengine_runtime(outer, command=command, orig_workdirs=orig_workdirs)
+                _stage_cfengine_runtime(run_dfd, outer, command=command, orig_workdirs=orig_workdirs)
                 # Ensure outer 0700 privacy barrier was never widened during extraction (R26 M1).
-                outer_mode = stat.S_IMODE(os.lstat(os.fspath(outer)).st_mode)
-                if outer_mode != 0o700:
-                    os.chmod(os.fspath(outer), 0o700)
+                if stat.S_IMODE(os.fstat(run_dfd).st_mode) != 0o700:
+                    os.fchmod(run_dfd, 0o700)
                 return outer, inner, run_proj_file
 
             def _publish_durable_outputs_and_launch() -> None:
                 nonlocal proc
                 is_cf_agent = bool(command) and Path(command[0]).name == "cf-agent"
-                # R31 H4 + R30 H2: Verify effective input binding BEFORE staging or launching!
+                # R32 H4/H5/H6 + R31 H4 + R30 H2: Verify effective input binding BEFORE staging or launching!
                 _, pol_argv_bound, proj_argv_bound, conflict_wd, conflict_pol = _rewrite_run_command_args(
                     command,
                     policy_symlink=policy_symlink,
@@ -16185,21 +16458,19 @@ def run_converge(
                     abs_proj=abs_proj,
                     run_projection_file=Path("/"),
                     run_workdir=Path("/"),
+                    verified_policy_files=verified_policy_files,
                 )
                 if conflict_wd:
                     raise DeviceValidateError(
-                        "REFUSED: child command or environment specifies a conflicting workdir override outside verified inputs",
+                        "REFUSED: child command or environment specifies an unsupported option or conflicting workdir override",
                         code="unverified_policy_consumer",
                     )
                 if is_cf_agent:
-                    if conflict_pol and abs_pol is not None:
+                    if conflict_pol:
                         raise DeviceValidateError(
-                            "REFUSED: cf-agent specifies a conflicting policy file override outside verified policy tree",
+                            "REFUSED: cf-agent specifies an unverified, uncontained, or conflicting policy file argument",
                             code="unverified_policy_consumer",
                         )
-                    # Direct cf-agent uses --workdir/-w OR CFENGINE_TEST_OVERRIDE_WORKDIR (which we set below when
-                    # verified_policy_env_contract=True and no conflicting --workdir/-w exists); when --policy-symlink
-                    # is supplied, effective -f/--file/FILE MUST also bind the verified policy tree!
                     if not (proj_argv_bound or bool(verified_policy_env_contract)):
                         raise DeviceValidateError(
                             "REFUSED: cf-agent launch requires --workdir <workdir> (or explicit --verified-policy-env to use CFENGINE_TEST_OVERRIDE_WORKDIR)",
@@ -16207,7 +16478,7 @@ def run_converge(
                         )
                     if abs_pol is not None and not pol_argv_bound:
                         raise DeviceValidateError(
-                            "REFUSED: cf-agent with --policy-symlink must bind effective -f/--file/FILE to the verified policy tree",
+                            "REFUSED: cf-agent with --policy-symlink must bind effective -f/--file/FILE to a verified file in the policy manifest",
                             code="unverified_policy_consumer",
                         )
                 else:
@@ -16223,11 +16494,12 @@ def run_converge(
                         if not policy_bound:
                             raise DeviceValidateError(
                                 "REFUSED: --policy-symlink supplied to `run` without binding policy to private verified inputs "
-                                "(pass policy_symlink path as a positional argument, or opt in explicitly via --verified-policy-env)",
+                                "(pass a contained policy_symlink path as a positional argument, or opt in explicitly via --verified-policy-env)",
                                 code="unverified_policy_consumer",
                             )
                 run_workdir, run_policy_tree, run_proj_file = _stage_private_inputs()
                 _assert_run_mount_unchanged()
+                _assert_run_staging_identity_unchanged()
                 _atomic_write_file_strict(abs_proj, projection_bytes, mode=0o600, check_parent_owner=False)
                 if abs_pol is not None:
                     durable_pol_target = str(abs_state / "current" / "policy")
@@ -16259,6 +16531,7 @@ def run_converge(
                     abs_proj=abs_proj,
                     run_projection_file=run_proj_file,
                     run_workdir=run_workdir,
+                    verified_policy_files=verified_policy_files,
                 )
                 child_env = dict(os.environ)
                 child_env["TENDCF_VERIFIED_WORKDIR"] = os.fspath(run_workdir)
@@ -16267,6 +16540,8 @@ def run_converge(
                 if is_cf_agent:
                     # R31 H4: Pin libntech's effective workdir env var for direct cf-agent!
                     child_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(run_workdir)
+                # R32 H7: Final namespace & run-dir identity verification immediately before Popen!
+                _assert_run_staging_identity_unchanged()
                 _install_fwd_handlers()
                 try:
                     proc = subprocess.Popen(
@@ -16278,10 +16553,10 @@ def run_converge(
                 except OSError as exc:
                     raise DeviceValidateError(f"REFUSED: failed to launch child command: {exc}", code="io_error") from exc
                 child_pgid_box[0] = proc.pid
-                # R31 M1 + R30 H5: Record `state="running"` + `child_pgid`; any probe/write error leaves durable
-                # `state="launching"` on disk without aborting or terminating the running child!
+                # R32 H7 + R31 M1: Record `state="running"` + `child_pgid` strictly via pinned `run_dfd`!
+                assert run_dfd is not None
                 try:
-                    _write_run_meta(run_workdir, state="running", child_pgid=proc.pid)
+                    _write_run_meta_at_dfd(run_dfd, state="running", child_pgid=proc.pid)
                 except (OSError, DeviceValidateError, subprocess.SubprocessError, UnicodeError):
                     pass
 
@@ -16390,8 +16665,8 @@ def run_converge(
             return rc, report
           finally:
             try:
-                # R31 H6/M3 + R30 M1: Remove staging ONLY when child never started OR pgroup is definitively `dead`
-                # (`ESRCH`), strictly via pinned `run_ns_dfd` + `run_dir_ino` + mount-boundary check!
+                # R32 M4 + R31 H6/M3 + R30 M1: Remove staging ONLY when child never started OR pgroup is definitively
+                # `dead` (`ESRCH`), preserving `.run.lock` & `.tendcf-run-v2.json` if a nested mount blocks full cleanup!
                 if (
                     run_ns_dfd is not None
                     and run_dir_name is not None
@@ -16404,8 +16679,14 @@ def run_converge(
                         expected_dev=run_ns_dev,
                         expected_mnt_id=run_ns_mnt_id,
                         expected_root_ino=run_dir_ino,
+                        preserve_on_partial=frozenset({".run.lock", _RUN_STAGING_META_NAME}),
                     )
             finally:
+                if run_dfd is not None:
+                    try:
+                        os.close(run_dfd)
+                    except OSError:
+                        pass
                 if run_lock_fd is not None:
                     try:
                         fcntl.flock(run_lock_fd, fcntl.LOCK_UN)
