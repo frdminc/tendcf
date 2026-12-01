@@ -31,9 +31,11 @@ Implements:
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import dataclasses
 import datetime
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -43,6 +45,7 @@ import math
 import os
 import re
 import secrets
+import stat
 import sys
 import tempfile
 import threading
@@ -870,11 +873,19 @@ class AnchorState:
 class RollbackAnchor:
     """Abstract monotonic anchor stored outside the replay store rollback domain."""
 
+    supports_nonblocking_lock: bool = False
+
     def read(self) -> AnchorState | None:
         raise NotImplementedError
 
     def write(self, state: AnchorState) -> None:
         raise NotImplementedError
+
+    def try_locked(self) -> contextlib.AbstractContextManager[None]:
+        """Optional nonblocking lock context manager (R26 M4); raises StoreRollbackError('anchor_lock_timeout', ...) if contended."""
+        raise NotImplementedError
+
+    try_locked._is_abstract_rollback_anchor_try_locked = True  # type: ignore[attr-defined]
 
 
 class InMemoryRollbackAnchor(RollbackAnchor):
@@ -927,17 +938,141 @@ def _atomic_write_file(
         raise
 
 
+def _atomic_write_file_at_dfd(
+    dir_fd: int,
+    fname: str,
+    data: bytes,
+    *,
+    mode: int = 0o600,
+    before_replace_hook: Callable[[], None] | None = None,
+) -> None:
+    """Atomically write all bytes strictly relative to pinned `dir_fd` (`O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync`, `os.replace`, dir `fsync`; R25 H3)."""
+    if not fname or fname in (".", "..") or "/" in fname or "\x00" in fname:
+        raise ValueError(f"invalid target filename: {fname!r}")
+    tmp_name = f".{fname}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
+    wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(tmp_name, wflags, mode, dir_fd=dir_fd)
+    try:
+        try:
+            os.fchmod(fd, mode)
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if before_replace_hook is not None:
+            before_replace_hook()
+        os.replace(tmp_name, fname, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+
+
+MAX_ANCHOR_FILE_BYTES = 65536
+MAX_STORE_FILE_BYTES = 16 * 1024 * 1024
+MAX_OUTSTANDING_NONCES = 256
+DEFAULT_NONCE_TTL_SECONDS = 86400
+
+
+def _open_dir_fd_nofollow(directory: Path, *, require_owned: bool = True, require_private: bool = False) -> int:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dfd = os.open(os.fspath(directory), flags)
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"{directory} is not a directory")
+        if require_owned and st.st_uid != os.geteuid():
+            raise OSError(f"{directory} owned by uid {st.st_uid} != expected uid {os.geteuid()}")
+        if require_private and (st.st_mode & 0o077):
+            raise OSError(f"{directory} has unsafe permissions 0o{stat.S_IMODE(st.st_mode):o}")
+        return dfd
+    except BaseException:
+        os.close(dfd)
+        raise
+
+
+def _read_regular_file_at(
+    dir_fd: int,
+    name: str,
+    *,
+    max_bytes: int,
+    label: str,
+    require_owned: bool = True,
+    require_private: bool = False,
+) -> bytes:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(name, flags, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{label} is not a regular file")
+        if require_owned and st.st_uid != os.geteuid():
+            raise OSError(f"{label} owned by uid {st.st_uid} != expected uid {os.geteuid()}")
+        if require_private and (st.st_mode & 0o077):
+            raise OSError(f"{label} has unsafe permissions 0o{stat.S_IMODE(st.st_mode):o}")
+        if st.st_size > max_bytes:
+            raise OSError(f"{label} size {st.st_size} exceeds cap {max_bytes}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise OSError(f"{label} exceeds cap {max_bytes}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 class FileRollbackAnchor(RollbackAnchor):
     """File-backed monotonic rollback anchor for simulation (separate rollback domain)."""
 
-    def __init__(self, path: Path | str) -> None:
+    def __init__(self, path: Path | str, *, require_private: bool = False) -> None:
         self.path = Path(path)
+        self.require_private = bool(require_private)
 
     def read(self) -> AnchorState | None:
-        if not self.path.exists():
+        if not os.path.lexists(os.fspath(self.path)):
             return None
         try:
-            doc = parse_strict_json(self.path.read_bytes())
+            pfd = _open_dir_fd_nofollow(
+                self.path.parent, require_owned=True, require_private=self.require_private
+            )
+            try:
+                raw = _read_regular_file_at(
+                    pfd,
+                    self.path.name,
+                    max_bytes=MAX_ANCHOR_FILE_BYTES,
+                    label="rollback anchor",
+                    require_owned=True,
+                    require_private=self.require_private,
+                )
+            finally:
+                os.close(pfd)
+            doc = parse_strict_json(raw)
+        except FileNotFoundError:
+            return None
         except (OSError, MalformedRecordError) as exc:
             raise StoreRollbackError(
                 "anchor_corrupt", f"rollback anchor unreadable/corrupt: {exc}"
@@ -980,10 +1115,12 @@ def _fresh_store_state(
     *,
     store_generation: int = 0,
     applied_baseline_goal: dict[str, Any] | None = None,
+    applied_hwm: dict[str, Any] | None = None,
+    consumed_recovery_nonces: Collection[str] = (),
 ) -> dict[str, Any]:
     base_copy = copy.deepcopy(applied_baseline_goal) if applied_baseline_goal is not None else None
     base_sha = canonical_sha256(base_copy) if base_copy is not None else None
-    return {
+    doc: dict[str, Any] = {
         "store_version": 2,
         "host": host,
         "store_generation": store_generation,
@@ -999,6 +1136,11 @@ def _fresh_store_state(
         "grants": {},
         "pending_holds": {},
     }
+    if applied_hwm is not None:
+        doc["applied_hwm"] = copy.deepcopy(applied_hwm)
+    if consumed_recovery_nonces:
+        doc["consumed_recovery_nonces"] = list(consumed_recovery_nonces)
+    return doc
 
 
 def _validate_store_shape(doc: Any, expected_host: str) -> dict[str, Any]:
@@ -1020,11 +1162,18 @@ def _validate_store_shape(doc: Any, expected_host: str) -> dict[str, Any]:
         "grants",
         "pending_holds",
     }
-    if set(doc) != required:
+    optional = {"applied_hwm", "consumed_recovery_nonces"}
+    if not required.issubset(set(doc)) or not set(doc).issubset(required | optional):
         raise StoreRollbackError(
             "store_corrupt",
-            f"replay store keys mismatch: missing={sorted(required - set(doc))}, extra={sorted(set(doc) - required)}",
+            f"replay store keys mismatch: missing={sorted(required - set(doc))}, extra={sorted(set(doc) - (required | optional))}",
         )
+    if "applied_hwm" in doc and doc["applied_hwm"] is not None and not isinstance(doc["applied_hwm"], dict):
+        raise StoreRollbackError("store_corrupt", "invalid applied_hwm")
+    if "consumed_recovery_nonces" in doc:
+        crn = doc["consumed_recovery_nonces"]
+        if not isinstance(crn, list) or not all(isinstance(x, str) and NONCE_RE.match(x) for x in crn):
+            raise StoreRollbackError("store_corrupt", "invalid consumed_recovery_nonces")
     if not _is_exact_int(doc["store_version"]) or doc["store_version"] != 2:
         raise StoreRollbackError(
             "store_corrupt", f"unsupported store_version {doc['store_version']!r}"
@@ -1068,9 +1217,11 @@ def _validate_store_shape(doc: Any, expected_host: str) -> dict[str, Any]:
             )
     pa = doc["pending_actuation"]
     if pa is not None:
+        pa_base_keys = {"actuation_id", "proposed_sha256", "proposed_goal", "baseline_sha256"}
         if (
             not isinstance(pa, dict)
-            or set(pa) != {"actuation_id", "proposed_sha256", "proposed_goal", "baseline_sha256"}
+            or (set(pa) != pa_base_keys and set(pa) != (pa_base_keys | {"device_tx"}))
+            or ("device_tx" in pa and not isinstance(pa["device_tx"], dict))
             or not isinstance(pa["actuation_id"], str)
             or not ACTUATION_ID_RE.match(pa["actuation_id"])
             or not isinstance(pa["proposed_sha256"], str)
@@ -1107,13 +1258,20 @@ class ReplayStore:
         host: str,
         *,
         anchor: RollbackAnchor,
+        require_private: bool = False,
+        max_store_bytes: int = MAX_STORE_FILE_BYTES,
     ) -> None:
         if not isinstance(host, str) or not KEY_ID_RE.match(host):
             raise ValueError(f"invalid host key_id: {host!r}")
-        if not isinstance(anchor, RollbackAnchor):
+        if not (
+            isinstance(anchor, RollbackAnchor)
+            or (callable(getattr(anchor, "read", None)) and callable(getattr(anchor, "write", None)))
+        ):
             raise TypeError(
                 "ReplayStore requires an explicit RollbackAnchor from an independent rollback domain"
             )
+        if not _is_exact_int(max_store_bytes) or max_store_bytes < 512 or max_store_bytes > MAX_STORE_FILE_BYTES:
+            raise ValueError(f"max_store_bytes must be in 512..{MAX_STORE_FILE_BYTES}")
         self.store_dir = Path(store_dir)
         if isinstance(anchor, FileRollbackAnchor):
             # Fail closed on resolution failure and reject store_dir itself or any resolved descendant!
@@ -1126,9 +1284,13 @@ class ReplayStore:
         self.lock_path = self.store_dir / "replay-store.lock"
         self.host = host
         self.anchor = anchor
+        self.require_private = bool(require_private)
+        self.max_store_bytes = max_store_bytes
         self._thread_lock = threading.RLock()
         self._lock_depth: int = 0
         self._lock_fd: int | None = None
+        self._lock_dir_fd: int | None = None
+        self._lock_dir_st: os.stat_result | None = None
         self._in_actuation_tx: bool = False
         self.write_count: int = 0
         self.nonce_consume_count: int = 0
@@ -1142,10 +1304,20 @@ class ReplayStore:
         *,
         anchor: RollbackAnchor,
         baseline_goal: dict[str, Any] | None = None,
+        applied_hwm: dict[str, Any] | None = None,
+        require_private: bool = False,
+        max_store_bytes: int = MAX_STORE_FILE_BYTES,
+        before_anchor_hook: Callable[[], None] | None = None,
     ) -> "ReplayStore":
         """Explicitly provision a brand-new replay store and anchor."""
         baseline_snap = copy.deepcopy(baseline_goal) if baseline_goal is not None else None
-        store = cls(store_dir, host, anchor=anchor)
+        store = cls(
+            store_dir,
+            host,
+            anchor=anchor,
+            require_private=require_private,
+            max_store_bytes=max_store_bytes,
+        )
         if baseline_snap is not None:
             validate_goal_file_basics(baseline_snap, host)
         with store.locked():
@@ -1160,22 +1332,82 @@ class ReplayStore:
                     "cannot provision store while versioned store files already exist",
                 )
             initial = _fresh_store_state(
-                host, store_generation=0, applied_baseline_goal=baseline_snap
+                host,
+                store_generation=0,
+                applied_baseline_goal=baseline_snap,
+                applied_hwm=applied_hwm,
             )
-            store._two_phase_commit_unlocked(initial, count_write=False)
+            store._two_phase_commit_unlocked(
+                initial,
+                before_anchor_hook=before_anchor_hook,
+                count_write=False,
+            )
         return store
 
     def version_path(self, generation: int) -> Path:
         return self.store_dir / f"replay-store.v{generation}.json"
 
     def _list_version_files(self) -> list[Path]:
-        if not self.store_dir.exists():
-            return []
-        out: list[Path] = []
-        for entry in self.store_dir.iterdir():
-            if entry.is_file() and STORE_VERSION_FILE_RE.match(entry.name):
-                out.append(entry)
-        return sorted(out)
+        if self._lock_dir_fd is not None:
+            dfd = self._lock_dir_fd
+            owns_dfd = False
+        else:
+            if not os.path.lexists(os.fspath(self.store_dir)):
+                return []
+            try:
+                dfd = _open_dir_fd_nofollow(
+                    self.store_dir, require_owned=True, require_private=self.require_private
+                )
+            except OSError as exc:
+                raise StoreRollbackError("store_unreadable", f"store_dir unsafe/unreadable: {exc}") from exc
+            owns_dfd = True
+        try:
+            names = sorted(os.listdir(dfd))
+            out: list[Path] = []
+            for name in names:
+                if not STORE_VERSION_FILE_RE.match(name):
+                    continue
+                try:
+                    st = os.lstat(name, dir_fd=dfd)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or stat.S_ISFIFO(st.st_mode):
+                    out.append(self.store_dir / name)
+            return out
+        finally:
+            if owns_dfd:
+                os.close(dfd)
+
+    def _assert_locked_store_dir_unchanged(self) -> None:
+        """Verify live `store_dir` still refers to the exact directory locked by `self.locked()` (R26 H1)."""
+        if self._lock_dir_fd is None or self._lock_dir_st is None:
+            return
+        try:
+            live_st = os.stat(os.fspath(self.store_dir))
+        except OSError as exc:
+            raise StoreRollbackError(
+                "anchor_state_changed",
+                f"replay-store directory unavailable after lock acquisition: {exc}",
+            ) from exc
+        if live_st.st_dev != self._lock_dir_st.st_dev or live_st.st_ino != self._lock_dir_st.st_ino:
+            raise StoreRollbackError(
+                "anchor_state_changed",
+                "replay-store directory volume changed after lock acquisition; refusing commit",
+            )
+        if self._lock_fd is not None:
+            try:
+                lock_st = os.fstat(self._lock_fd)
+                cur_lock_st = os.lstat("replay-store.lock", dir_fd=self._lock_dir_fd)
+            except OSError as exc:
+                raise StoreRollbackError(
+                    "anchor_state_changed",
+                    f"replay-store.lock missing or unreadable on locked store_dir: {exc}",
+                ) from exc
+            if cur_lock_st.st_dev != lock_st.st_dev or cur_lock_st.st_ino != lock_st.st_ino:
+                raise StoreRollbackError(
+                    "anchor_state_changed",
+                    "held replay-store.lock no longer matches locked store_dir; refusing commit",
+                )
 
     @property
     def current_store_path(self) -> Path | None:
@@ -1185,18 +1417,91 @@ class ReplayStore:
         return self.version_path(anchor_state.store_generation)
 
     @contextmanager
-    def locked(self) -> Iterator[None]:
-        """Re-entrant in-process RLock + cross-process advisory flock (zero self-deadlock)."""
-        self.store_dir.mkdir(parents=True, exist_ok=True)
-        with self._thread_lock:
+    def locked(self, *, create_if_missing: bool = True, nonblocking: bool = False) -> Iterator[None]:
+        """Re-entrant in-process RLock + cross-process advisory flock retaining pinned `store_dir` fd (R26 H1 + M3)."""
+        if create_if_missing and not os.path.lexists(os.fspath(self.store_dir)):
+            self.store_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if nonblocking:
+            if not self._thread_lock.acquire(blocking=False):
+                raise StoreRollbackError(
+                    "store_lock_busy",
+                    "replay-store in-process lock is held by another thread",
+                )
+        else:
+            self._thread_lock.acquire()
+        try:
             if self._lock_depth == 0:
-                lock_fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
                 try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    dfd = _open_dir_fd_nofollow(
+                        self.store_dir, require_owned=True, require_private=self.require_private
+                    )
+                except OSError as exc:
+                    raise StoreRollbackError(
+                        "store_lock_unsafe", f"store_dir unsafe before lock: {exc}"
+                    ) from exc
+                lock_flags = (
+                    (os.O_CREAT if create_if_missing else 0)
+                    | os.O_RDWR
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                try:
+                    dfd_st = os.fstat(dfd)
+                    try:
+                        lock_fd = (
+                            os.open("replay-store.lock", lock_flags, 0o600, dir_fd=dfd)
+                            if create_if_missing
+                            else os.open("replay-store.lock", lock_flags, dir_fd=dfd)
+                        )
+                    except FileNotFoundError as exc:
+                        raise StoreRollbackError(
+                            "store_lock_missing", f"replay-store.lock missing: {exc}"
+                        ) from exc
+                    except OSError as exc:
+                        raise StoreRollbackError(
+                            "store_lock_unsafe", f"cannot safely open replay-store.lock: {exc}"
+                        ) from exc
+                    try:
+                        st = os.fstat(lock_fd)
+                        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+                            raise StoreRollbackError(
+                                "store_lock_unsafe",
+                                "replay-store.lock must be a regular file owned by current user",
+                            )
+                        if self.require_private and (st.st_mode & 0o077):
+                            raise StoreRollbackError(
+                                "store_lock_unsafe",
+                                f"replay-store.lock has unsafe permissions 0o{stat.S_IMODE(st.st_mode):o}",
+                            )
+                        if create_if_missing:
+                            os.fchmod(lock_fd, 0o600)
+                        if nonblocking:
+                            try:
+                                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError as exc:
+                                raise StoreRollbackError(
+                                    "store_lock_busy", "replay-store.lock is held by another operation"
+                                ) from exc
+                            except OSError as exc:
+                                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                                    raise StoreRollbackError(
+                                        "store_lock_busy", "replay-store.lock is held by another operation"
+                                    ) from exc
+                                raise StoreRollbackError(
+                                    "store_lock_unsafe", f"flock failed on replay-store.lock: {exc}"
+                                ) from exc
+                        else:
+                            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    except BaseException:
+                        os.close(lock_fd)
+                        raise
                 except BaseException:
-                    os.close(lock_fd)
+                    os.close(dfd)
                     raise
                 self._lock_fd = lock_fd
+                self._lock_dir_fd = dfd
+                self._lock_dir_st = dfd_st
             self._lock_depth += 1
             try:
                 yield
@@ -1204,12 +1509,21 @@ class ReplayStore:
                 self._lock_depth -= 1
                 if self._lock_depth == 0:
                     fd = self._lock_fd
+                    dfd_held = self._lock_dir_fd
                     self._lock_fd = None
-                    if fd is not None:
-                        try:
-                            fcntl.flock(fd, fcntl.LOCK_UN)
-                        finally:
-                            os.close(fd)
+                    self._lock_dir_fd = None
+                    self._lock_dir_st = None
+                    try:
+                        if fd is not None:
+                            try:
+                                fcntl.flock(fd, fcntl.LOCK_UN)
+                            finally:
+                                os.close(fd)
+                    finally:
+                        if dfd_held is not None:
+                            os.close(dfd_held)
+        finally:
+            self._thread_lock.release()
 
     def _fail_closed_void_unlocked(
         self,
@@ -1228,75 +1542,182 @@ class ReplayStore:
         voided_state = _fresh_store_state(self.host, store_generation=next_gen)
         voided_state["voided"] = True
         voided_state["void_reason"] = reason
-        self._two_phase_commit_unlocked(voided_state, count_write=True)
+        self._two_phase_commit_unlocked(voided_state, count_write=True, is_void=True)
+
+    def _should_publish_fail_closed_void(self) -> bool:
+        """Return True iff this store is authorized to publish a global fail-closed void to `self.anchor` (R22 H2 + R21 H2)."""
+        fn = getattr(self.anchor, "allows_fail_closed_void", None)
+        if callable(fn):
+            return bool(fn())
+        return True
 
     def load_verified_unlocked(self, *, allow_voided: bool = False) -> dict[str, Any]:
         """Load the anchored store generation and verify exact SHA-256; fail closed on mismatch."""
         anchor_state = self.anchor.read()
         if anchor_state is None:
             if self._list_version_files():
-                self._fail_closed_void_unlocked(
-                    "rollback anchor missing while store files exist", anchor_gen=0
-                )
+                if self._should_publish_fail_closed_void():
+                    self._fail_closed_void_unlocked(
+                        "rollback anchor missing while store files exist", anchor_gen=0
+                    )
+                    raise StoreRollbackError(
+                        "anchor_missing",
+                        "rollback anchor missing while store exists; all standing grants voided",
+                    )
                 raise StoreRollbackError(
                     "anchor_missing",
-                    "rollback anchor missing while store exists; all standing grants voided",
+                    "rollback anchor missing while store exists (local refusal only; shared anchor was not voided)",
                 )
             raise StoreRollbackError(
                 "store_unprovisioned",
                 "replay store is not provisioned (missing both anchor and store files)",
             )
 
+        # R26 H1 + M2 + R25 H1 + M1: Read the anchored generation leaf ONCE relative to the lock-pinned
+        # directory fd (when held). Reserve durable voiding for confirmed absence (`FileNotFoundError`) or
+        # metadata/integrity errors; transient OS I/O errors and inconclusive witness reads MUST propagate
+        # without voiding healthy grants or cancelling an active recovery challenge!
         target_path = self.version_path(anchor_state.store_generation)
-        if not target_path.exists():
-            self._fail_closed_void_unlocked(
-                "store file missing for anchored generation (store loss or directory rollback)",
-                anchor_gen=anchor_state.store_generation,
-            )
+        try:
+            if self._lock_dir_fd is not None:
+                dfd = self._lock_dir_fd
+                owns_dfd = False
+            else:
+                dfd = _open_dir_fd_nofollow(
+                    self.store_dir, require_owned=True, require_private=self.require_private
+                )
+                owns_dfd = True
+            try:
+                raw = _read_regular_file_at(
+                    dfd,
+                    target_path.name,
+                    max_bytes=self.max_store_bytes,
+                    label=target_path.name,
+                    require_owned=True,
+                    require_private=self.require_private,
+                )
+            finally:
+                if owns_dfd:
+                    os.close(dfd)
+        except FileNotFoundError as exc:
+            # R26 M2: Atomically check directory_loss_void, generation stability, and caller authority in ONE
+            # locked witness read (propagating any inconclusive witness read error without voiding!).
+            decision_fn = getattr(self.anchor, "check_missing_leaf_void_decision", None)
+            if callable(decision_fn):
+                decision = decision_fn(observed_generation=anchor_state.store_generation)
+                if decision == "already_directory_loss_void":
+                    raise StoreRollbackError(
+                        "store_missing_rollback",
+                        "anchored replay store already recorded directory-loss void; complete owner recovery without re-voiding",
+                    ) from exc
+                if decision == "generation_changed":
+                    raise StoreRollbackError(
+                        "anchor_state_changed",
+                        "rollback anchor generation changed during missing-leaf check; refusing secondary void",
+                    ) from exc
+                if decision == "allow_void":
+                    self._fail_closed_void_unlocked(
+                        "store file missing for anchored generation (store loss or directory rollback)",
+                        anchor_gen=anchor_state.store_generation,
+                    )
+                    raise StoreRollbackError(
+                        "store_missing_rollback",
+                        "anchored replay store file missing; all standing grants and nonces voided",
+                    ) from exc
+                raise StoreRollbackError(
+                    "store_missing_rollback",
+                    "anchored replay store file missing (local refusal only: state directory is not the anchor's active authority; shared anchor was not voided)",
+                ) from exc
+            dir_loss_fn = getattr(self.anchor, "is_directory_loss_void_active", None)
+            if callable(dir_loss_fn) and bool(dir_loss_fn()):
+                raise StoreRollbackError(
+                    "store_missing_rollback",
+                    "anchored replay store already recorded directory-loss void; complete owner recovery without re-voiding",
+                ) from exc
+            if self._should_publish_fail_closed_void():
+                self._fail_closed_void_unlocked(
+                    "store file missing for anchored generation (store loss or directory rollback)",
+                    anchor_gen=anchor_state.store_generation,
+                )
+                raise StoreRollbackError(
+                    "store_missing_rollback",
+                    "anchored replay store file missing; all standing grants and nonces voided",
+                ) from exc
             raise StoreRollbackError(
                 "store_missing_rollback",
-                "anchored replay store file missing; all standing grants and nonces voided",
-            )
-
-        try:
-            raw = target_path.read_bytes()
+                "anchored replay store file missing (local refusal only: state directory is not the anchor's active authority; shared anchor was not voided)",
+            ) from exc
         except OSError as exc:
-            self._fail_closed_void_unlocked(
-                f"store unreadable: {exc}", anchor_gen=anchor_state.store_generation
+            is_transient_io = exc.errno is not None and exc.errno not in (
+                errno.ENOENT,
+                errno.ELOOP,
+                errno.EISDIR,
+                errno.ENOTDIR,
             )
-            raise StoreRollbackError("store_unreadable", str(exc)) from exc
+            if is_transient_io:
+                raise StoreRollbackError(
+                    "store_unreadable",
+                    f"transient I/O error reading {target_path.name}: {exc} (shared anchor was not voided)",
+                ) from exc
+            if self._should_publish_fail_closed_void():
+                self._fail_closed_void_unlocked(
+                    f"store unreadable: {exc}", anchor_gen=anchor_state.store_generation
+                )
+                raise StoreRollbackError(
+                    "store_unreadable", f"{exc}; all standing grants and nonces voided"
+                ) from exc
+            raise StoreRollbackError(
+                "store_unreadable",
+                f"{exc} (local refusal only: state directory is not the anchor's active authority; shared anchor was not voided)",
+            ) from exc
 
         # Authenticate bytes BEFORE parsing or trusting any field!
         actual_sha = hashlib.sha256(raw).hexdigest()
         if not hmac.compare_digest(actual_sha, anchor_state.store_sha256):
-            self._fail_closed_void_unlocked(
-                "store digest mismatch vs rollback anchor",
-                anchor_gen=anchor_state.store_generation,
-            )
+            if self._should_publish_fail_closed_void():
+                self._fail_closed_void_unlocked(
+                    "store digest mismatch vs rollback anchor",
+                    anchor_gen=anchor_state.store_generation,
+                )
+                raise StoreRollbackError(
+                    "store_rollback_detected",
+                    "replay store digest does not match rollback anchor; all standing grants and nonces voided",
+                )
             raise StoreRollbackError(
                 "store_rollback_detected",
-                "replay store digest does not match rollback anchor; all standing grants and nonces voided",
+                "replay store digest does not match rollback anchor (local refusal only: state directory is not the anchor's active authority; shared anchor was not voided)",
             )
 
         try:
             doc = parse_strict_json(raw)
             doc = _validate_store_shape(doc, self.host)
         except (MalformedRecordError, StoreRollbackError) as exc:
-            self._fail_closed_void_unlocked(
-                f"store corrupt: {exc}", anchor_gen=anchor_state.store_generation
-            )
+            if self._should_publish_fail_closed_void():
+                self._fail_closed_void_unlocked(
+                    f"store corrupt: {exc}", anchor_gen=anchor_state.store_generation
+                )
+                raise StoreRollbackError(
+                    "store_corrupt",
+                    f"replay store corrupted/invalid: {exc}; all standing grants and nonces voided",
+                ) from exc
             raise StoreRollbackError(
-                "store_corrupt", f"replay store corrupted/invalid: {exc}"
+                "store_corrupt",
+                f"replay store corrupted/invalid: {exc} (local refusal only: state directory is not the anchor's active authority; shared anchor was not voided)",
             ) from exc
 
         if doc["store_generation"] != anchor_state.store_generation:
-            self._fail_closed_void_unlocked(
-                "store generation mismatch vs rollback anchor",
-                anchor_gen=anchor_state.store_generation,
-            )
+            if self._should_publish_fail_closed_void():
+                self._fail_closed_void_unlocked(
+                    "store generation mismatch vs rollback anchor",
+                    anchor_gen=anchor_state.store_generation,
+                )
+                raise StoreRollbackError(
+                    "store_rollback_detected",
+                    "replay store generation does not match rollback anchor; all standing grants voided",
+                )
             raise StoreRollbackError(
                 "store_rollback_detected",
-                "replay store generation does not match rollback anchor; all standing grants voided",
+                "replay store generation does not match rollback anchor (local refusal only: state directory is not the anchor's active authority; shared anchor was not voided)",
             )
 
         if doc["voided"] and not allow_voided:
@@ -1307,14 +1728,38 @@ class ReplayStore:
 
         return doc
 
-    def _cleanup_old_generations_unlocked(self, keep_generation: int) -> None:
+    def _cleanup_old_generations_at_dfd(self, dfd: int, keep_generation: int) -> None:
+        """Unlink older `replay-store.v*.json` files strictly relative to pinned `dfd` (R25 H3)."""
         keep_name = self.version_path(keep_generation).name
-        for path in self._list_version_files():
-            if path.name != keep_name:
+        try:
+            names = list(os.listdir(dfd))
+        except OSError:
+            return
+        removed = False
+        for name in names:
+            if name != keep_name and STORE_VERSION_FILE_RE.match(name):
                 try:
-                    path.unlink(missing_ok=True)
+                    os.unlink(name, dir_fd=dfd)
+                    removed = True
                 except OSError:
                     pass
+        if removed:
+            try:
+                os.fsync(dfd)
+            except OSError:
+                pass
+
+    def _cleanup_old_generations_unlocked(self, keep_generation: int) -> None:
+        try:
+            dfd = _open_dir_fd_nofollow(
+                self.store_dir, require_owned=True, require_private=self.require_private
+            )
+        except OSError:
+            return
+        try:
+            self._cleanup_old_generations_at_dfd(dfd, keep_generation)
+        finally:
+            os.close(dfd)
 
     def _two_phase_commit_unlocked(
         self,
@@ -1324,29 +1769,68 @@ class ReplayStore:
         before_anchor_hook: Callable[[], None] | None = None,
         after_commit_hook: Callable[[], None] | None = None,
         count_write: bool = True,
+        is_void: bool = False,
     ) -> None:
-        """Crash-safe two-phase commit:
+        """Crash-safe two-phase commit holding ONE pinned `store_dir` fd from candidate write through cleanup (R25 H3).
 
-        Phase 1: Atomically write & fsync immutable `replay-store.v<gen>.json`
-                 (leaving `v<gen-1>` completely untouched).
-        Phase 2: Advance independent `RollbackAnchor` to `(gen, sha256)` — this
-                 is the single atomic commit point.
-        Cleanup: Best-effort unlink of older `v<old>.json` files.
+        Phase 1: Atomically write & fsync immutable `replay-store.v<gen>.json` relative to pinned `sfd`.
+        Phase 2: Advance independent `RollbackAnchor` to `(gen, sha256)` — this is the single atomic commit point.
+        Cleanup: Best-effort dir-fd-relative unlink of older `v<old>.json` files on that same `sfd`.
         """
         raw = jcs_dumps(state)
+        if len(raw) > self.max_store_bytes:
+            raise StoreRollbackError(
+                "store_size_cap_exceeded",
+                f"serialized replay store size {len(raw)} exceeds write/read cap {self.max_store_bytes}",
+            )
         digest = hashlib.sha256(raw).hexdigest()
         gen = state["store_generation"]
         target = self.version_path(gen)
 
-        _atomic_write_file(target, raw, before_replace_hook=before_replace_hook)
-        if before_anchor_hook is not None:
-            before_anchor_hook()
-        self.anchor.write(AnchorState(store_generation=gen, store_sha256=digest))
-        if count_write:
-            self.write_count += 1
-        if after_commit_hook is not None:
-            after_commit_hook()
-        self._cleanup_old_generations_unlocked(gen)
+        if self._lock_dir_fd is not None:
+            # R26 H1: Retain the exact lock-matched `store_dir` fd from lock acquisition through candidate write,
+            # anchor commit, and old-generation cleanup; verify mount stability BEFORE writing any candidate!
+            self._assert_locked_store_dir_unchanged()
+            sfd = self._lock_dir_fd
+            owns_sfd = False
+        else:
+            self.store_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            try:
+                sfd = _open_dir_fd_nofollow(
+                    self.store_dir, require_owned=True, require_private=self.require_private
+                )
+            except OSError as exc:
+                raise StoreRollbackError("store_unreadable", f"store_dir unsafe for commit: {exc}") from exc
+            owns_sfd = True
+        try:
+            pre_cand_fn = getattr(self.anchor, "verify_before_candidate_write", None)
+            if callable(pre_cand_fn):
+                pre_cand_fn(store_dfd=sfd)
+            _atomic_write_file_at_dfd(
+                sfd,
+                target.name,
+                raw,
+                mode=0o600,
+                before_replace_hook=before_replace_hook,
+            )
+            if before_anchor_hook is not None:
+                before_anchor_hook()
+            anchor_state = AnchorState(store_generation=gen, store_sha256=digest)
+            bind_fn = getattr(self.anchor, "bind_caller_store_dfd", None)
+            bind_ctx = bind_fn(sfd) if callable(bind_fn) else contextlib.nullcontext()
+            with bind_ctx:
+                if is_void and callable(getattr(self.anchor, "write_void", None)):
+                    self.anchor.write_void(anchor_state)
+                else:
+                    self.anchor.write(anchor_state)
+            if count_write:
+                self.write_count += 1
+            if after_commit_hook is not None:
+                after_commit_hook()
+            self._cleanup_old_generations_at_dfd(sfd, gen)
+        finally:
+            if owns_sfd:
+                os.close(sfd)
 
     def commit_unlocked(
         self,
@@ -1377,6 +1861,68 @@ class ReplayStore:
             after_commit_hook=after_commit_hook,
             count_write=True,
         )
+
+    def inspect_readonly(self, *, allow_voided: bool = True, require_private: bool | None = None) -> dict[str, Any]:
+        """Strictly non-mutating integrity inspection (never creates locks, voids state, or writes anchor)."""
+        req_priv = self.require_private if require_private is None else bool(require_private)
+        anchor_state = self.anchor.read()
+        if anchor_state is None:
+            if self._list_version_files():
+                raise StoreRollbackError(
+                    "anchor_missing",
+                    "rollback anchor missing while store exists (read-only inspection; state untouched)",
+                )
+            raise StoreRollbackError(
+                "store_unprovisioned",
+                "replay store is not provisioned (missing both anchor and store files)",
+            )
+
+        target_name = self.version_path(anchor_state.store_generation).name
+        try:
+            dfd = _open_dir_fd_nofollow(self.store_dir, require_owned=True, require_private=req_priv)
+            try:
+                raw = _read_regular_file_at(
+                    dfd,
+                    target_name,
+                    max_bytes=self.max_store_bytes,
+                    label=target_name,
+                    require_owned=True,
+                    require_private=req_priv,
+                )
+            finally:
+                os.close(dfd)
+        except FileNotFoundError as exc:
+            raise StoreRollbackError(
+                "store_missing_rollback",
+                "anchored replay store file missing (read-only inspection; state untouched)",
+            ) from exc
+        except OSError as exc:
+            raise StoreRollbackError("store_unreadable", str(exc)) from exc
+
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if not hmac.compare_digest(actual_sha, anchor_state.store_sha256):
+            raise StoreRollbackError(
+                "store_rollback_detected",
+                "replay store digest does not match rollback anchor (read-only inspection; state untouched)",
+            )
+        try:
+            doc = parse_strict_json(raw)
+            doc = _validate_store_shape(doc, self.host)
+        except (MalformedRecordError, StoreRollbackError) as exc:
+            raise StoreRollbackError(
+                "store_corrupt", f"replay store corrupted/invalid: {exc}"
+            ) from exc
+        if doc["store_generation"] != anchor_state.store_generation:
+            raise StoreRollbackError(
+                "store_rollback_detected",
+                "replay store generation does not match rollback anchor (read-only inspection; state untouched)",
+            )
+        if doc["voided"] and not allow_voided:
+            raise StoreRollbackError(
+                "store_voided",
+                f"replay store is voided ({doc['void_reason']}); fresh owner recovery required",
+            )
+        return copy.deepcopy(doc)
 
     def snapshot(self, *, allow_voided: bool = True) -> dict[str, Any]:
         """Return a deep copy of the verified store state for read-only inspection."""
@@ -2112,6 +2658,7 @@ class ApprovalEnforcer:
         store: ReplayStore,
         *,
         apply_callback: Callable[[dict[str, Any]], None] | None = None,
+        clock_fn: Callable[[], datetime.datetime] | None = None,
     ) -> None:
         if not isinstance(host, str) or not KEY_ID_RE.match(host):
             raise ValueError(f"invalid host key_id: {host!r}")
@@ -2120,6 +2667,7 @@ class ApprovalEnforcer:
         self.host = host
         self.store = store
         self._apply_callback = apply_callback
+        self._clock_fn = clock_fn or (lambda: datetime.datetime.now(datetime.timezone.utc))
         # Diagnostic counters (used by tests to assert Option B zero side effects).
         self.prompt_count: int = 0
         self.actuation_count: int = 0
@@ -2145,7 +2693,8 @@ class ApprovalEnforcer:
         self._check_utc_clock_monotonic(state, now_dt)
         state["last_seen_utc"] = format_utc_timestamp(now_dt)
 
-    def _is_expired(self, not_after_str: str | None, now_dt: datetime.datetime) -> bool:
+    @staticmethod
+    def _is_expired(not_after_str: str | None, now_dt: datetime.datetime) -> bool:
         if not_after_str is None:
             return False
         expiry_dt = parse_utc_timestamp(not_after_str, field="not_after")
@@ -2181,13 +2730,55 @@ class ApprovalEnforcer:
         proposed_sha256: str,
         proposed_goal: dict[str, Any],
         baseline_sha256: str | None,
+        *,
+        device_tx: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return {
+        pa: dict[str, Any] = {
             "actuation_id": secrets.token_hex(16),
             "proposed_sha256": proposed_sha256,
             "proposed_goal": copy.deepcopy(proposed_goal),
             "baseline_sha256": baseline_sha256,
         }
+        if device_tx is not None:
+            pa["device_tx"] = copy.deepcopy(device_tx)
+        return pa
+
+    def run_metadata_refresh_actuation(
+        self,
+        *,
+        proposed_goal: dict[str, Any],
+        device_tx: dict[str, Any],
+        now_utc: datetime.datetime | str,
+        before_apply_hook: Callable[[], None] | None = None,
+        before_publish_hook: Callable[[], None] | None = None,
+    ) -> str:
+        """Execute an anchored metadata-only refresh/fleet-advance transaction for unchanged host content (H3)."""
+        goal_copy = copy.deepcopy(proposed_goal)
+        tx_copy = copy.deepcopy(device_tx)
+        now_dt = _coerce_utc(now_utc)
+        validate_goal_file_basics(goal_copy, self.host)
+        goal_sha = canonical_sha256(goal_copy)
+        with self.store.locked():
+            state = self.store.load_verified_unlocked()
+            self._ensure_no_pending_actuation(state)
+            self._check_utc_clock_monotonic(state, now_dt)
+            cur_base_sha = state.get("applied_baseline_sha256")
+            if cur_base_sha is None or not hmac.compare_digest(cur_base_sha, goal_sha):
+                raise ReplayError(
+                    "baseline_sha256_mismatch",
+                    "metadata refresh goal does not match approved baseline",
+                )
+            pa = self._new_pending_actuation(goal_sha, goal_copy, cur_base_sha, device_tx=tx_copy)
+            state["pending_actuation"] = pa
+            self._advance_utc_clock(state, now_dt)
+            self.store.commit_unlocked(state)
+            self._actuate_and_publish_baseline_unlocked(
+                goal_copy,
+                goal_sha,
+                before_apply_hook=before_apply_hook,
+                before_publish_hook=before_publish_hook,
+            )
+            return pa["actuation_id"]
 
     def _actuate_and_publish_baseline_unlocked(
         self,
@@ -2221,8 +2812,15 @@ class ApprovalEnforcer:
         finally:
             self.store._in_actuation_tx = False
 
-        # Reload fresh state after callback, publish confirmed baseline, clear pending_actuation.
+        # Reload fresh state after callback, publish confirmed baseline (+ full HWM commitment if present), clear pending_actuation.
         fresh = self.store.load_verified_unlocked()
+        pa_cur = fresh.get("pending_actuation")
+        if (
+            isinstance(pa_cur, dict)
+            and isinstance(pa_cur.get("device_tx"), dict)
+            and isinstance(pa_cur["device_tx"].get("next_hwm"), dict)
+        ):
+            fresh["applied_hwm"] = copy.deepcopy(pa_cur["device_tx"]["next_hwm"])
         fresh["applied_baseline_goal"] = copy.deepcopy(proposed_goal)
         fresh["applied_baseline_sha256"] = proposed_sha256
         fresh["pending_actuation"] = None
@@ -2258,6 +2856,11 @@ class ApprovalEnforcer:
                     "reconciliation actuation_id does not match current pending_actuation intent",
                 )
             if applied_on_device:
+                if (
+                    isinstance(pa.get("device_tx"), dict)
+                    and isinstance(pa["device_tx"].get("next_hwm"), dict)
+                ):
+                    state["applied_hwm"] = copy.deepcopy(pa["device_tx"]["next_hwm"])
                 state["applied_baseline_goal"] = copy.deepcopy(pa["proposed_goal"])
                 state["applied_baseline_sha256"] = pa["proposed_sha256"]
                 state["pending_holds"].pop(pa["proposed_sha256"], None)
@@ -2281,6 +2884,176 @@ class ApprovalEnforcer:
     # Ceremony nonce issuance (Items 2, 12, 22, PR #75 R4 #3 & #5)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def validate_enrollment_nonce_request(
+        *,
+        host: str,
+        grant_id: str,
+        mode: str,
+        covered_signers: list[str],
+        grant_class: str,
+        developer_mode: bool,
+        ceremony_level: str,
+        hold_seconds: int | None = None,
+        not_after: str | None = None,
+        baseline_goal: dict[str, Any] | None = None,
+        now_utc: datetime.datetime | str | None = None,
+    ) -> None:
+        """Validate standing-enrollment scope & ceremony parameters BEFORE any state mutation/provisioning (M7)."""
+        if not isinstance(grant_id, str) or not GRANT_ID_RE.match(grant_id):
+            raise MalformedRecordError("invalid_grant_id", f"invalid grant_id {grant_id!r}")
+        if mode not in STANDING_MODES:
+            raise MalformedRecordError("invalid_mode", f"invalid mode {mode!r}")
+        if grant_class not in CEREMONY_CLASSES:
+            raise MalformedRecordError("invalid_class", f"invalid grant_class {grant_class!r}")
+        if ceremony_level not in CEREMONY_CLASSES:
+            raise MalformedRecordError(
+                "invalid_ceremony_level", f"invalid ceremony_level {ceremony_level!r}"
+            )
+        if not _is_exact_bool(developer_mode):
+            raise MalformedRecordError("invalid_developer_mode", "developer_mode must be bool")
+        if mode == "hold-window":
+            if not _is_exact_int(hold_seconds) or hold_seconds < 1 or hold_seconds > MAX_SAFE_INT:
+                raise MalformedRecordError(
+                    "invalid_hold_seconds",
+                    "hold-window requires exact integer hold_seconds in 1..2^53-1",
+                )
+        elif hold_seconds is not None:
+            raise MalformedRecordError(
+                "unexpected_hold_seconds", "hold_seconds is only allowed for hold-window"
+            )
+        if (
+            not isinstance(covered_signers, list)
+            or not covered_signers
+            or not all(isinstance(k, str) and KEY_ID_RE.match(k) for k in covered_signers)
+            or len(set(covered_signers)) != len(covered_signers)
+            or covered_signers != sorted(covered_signers)
+        ):
+            raise MalformedRecordError(
+                "invalid_covered_signers",
+                "covered_signers must be a non-empty ascending unique list of key_ids",
+            )
+        if host in covered_signers:
+            raise TrustRootError("host_key_in_covered_signers", "device host key may never be a covered signer")
+        if not_after is not None:
+            parse_utc_timestamp(not_after, field="not_after")
+            if now_utc is not None and ApprovalEnforcer._is_expired(not_after, _coerce_utc(now_utc)):
+                raise ScopeError("enrollment_expired", f"requested not_after {not_after!r} is already expired")
+        if mode in ("standing-approval", "hold-window") and not_after is None:
+            raise ScopeError("missing_not_after", f"mode {mode!r} requires not_after (R4)")
+        if developer_mode:
+            if grant_class != "ordinary":
+                raise ScopeError("developer_mode_class_invalid", "developer_mode is limited to ordinary class (R6)")
+            if not_after is None:
+                raise ScopeError("developer_mode_missing_not_after", "developer_mode requires not_after (R6)")
+        req_rank = max(CEREMONY_RANK[grant_class], CEREMONY_RANK["privileged"] if developer_mode else 0)
+        if CEREMONY_RANK[ceremony_level] < req_rank:
+            raise ScopeError(
+                "insufficient_ceremony_level",
+                f"ceremony_level {ceremony_level!r} below required rank for class={grant_class!r} developer_mode={developer_mode}",
+            )
+        if baseline_goal is not None:
+            roles = extract_baseline_roles(baseline_goal, host)
+            if not any(r == "owner" for r in roles.values()):
+                raise TrustRootError("ownerless_baseline", "baseline goal has no owner advisor-key")
+            for cs in covered_signers:
+                if roles.get(cs) == "owner":
+                    raise TrustRootError("owner_in_covered_signers", f"owner key {cs!r} cannot be a covered signer")
+                if not developer_mode and roles.get(cs) != "covered-signer":
+                    raise TrustRootError(
+                        "covered_signer_not_in_trust_root",
+                        f"non-developer covered signer {cs!r} must have role 'covered-signer' in baseline",
+                    )
+
+    @staticmethod
+    def _is_nonce_expired(
+        entry: dict[str, Any],
+        now_dt: datetime.datetime,
+        *,
+        ttl_seconds: int = DEFAULT_NONCE_TTL_SECONDS,
+    ) -> bool:
+        issued_raw = entry.get("issued_at")
+        # R5 M3: Undated legacy nonce entries are treated as expired so they can never wedge or bypass expiry!
+        if not isinstance(issued_raw, str):
+            return True
+        try:
+            issued_dt = _parse_internal_utc_timestamp(issued_raw, field="issued_at")
+        except MalformedRecordError:
+            return True
+        return now_dt > (issued_dt + datetime.timedelta(seconds=ttl_seconds))
+
+    @classmethod
+    def _prune_expired_nonces_unlocked(
+        cls,
+        state: dict[str, Any],
+        now_dt: datetime.datetime,
+        *,
+        ttl_seconds: int = DEFAULT_NONCE_TTL_SECONDS,
+    ) -> int:
+        out = state["outstanding_nonces"]
+        expired_keys = [
+            k
+            for k, v in out.items()
+            if isinstance(v, dict) and cls._is_nonce_expired(v, now_dt, ttl_seconds=ttl_seconds)
+        ]
+        for k in expired_keys:
+            del out[k]
+        return len(expired_keys)
+
+    def invalidate_outstanding_nonces(
+        self,
+        *,
+        nonce: str | None = None,
+        before_utc: datetime.datetime | str | None = None,
+        all_nonces: bool = False,
+        now_utc: datetime.datetime | str | None = None,
+        ttl_seconds: int = DEFAULT_NONCE_TTL_SECONDS,
+    ) -> int:
+        """Safely invalidate abandoned outstanding nonces so they can never be used again (R4 M3)."""
+        if not all_nonces and nonce is None and before_utc is None and now_utc is None:
+            raise MalformedRecordError(
+                "invalid_prune_request",
+                "invalidate_outstanding_nonces requires nonce, before_utc, now_utc, or all_nonces=True",
+            )
+        before_dt = _coerce_utc(before_utc) if before_utc is not None else None
+        now_dt = _coerce_utc(now_utc) if now_utc is not None else None
+        with self.store.locked():
+            state = self.store.load_verified_unlocked()
+            self._ensure_no_pending_actuation(state)
+            if now_dt is not None:
+                self._check_utc_clock_monotonic(state, now_dt)
+            out = state["outstanding_nonces"]
+            removed = 0
+            if all_nonces:
+                removed = len(out)
+                out.clear()
+            else:
+                if nonce is not None:
+                    for k in list(out.keys()):
+                        if hmac.compare_digest(k.encode("utf-8"), nonce.encode("utf-8")):
+                            del out[k]
+                            removed += 1
+                            break
+                if before_dt is not None:
+                    for k in list(out.keys()):
+                        entry = out.get(k)
+                        issued_raw = entry.get("issued_at") if isinstance(entry, dict) else None
+                        if isinstance(issued_raw, str):
+                            try:
+                                if _parse_internal_utc_timestamp(issued_raw, field="issued_at") < before_dt:
+                                    del out[k]
+                                    removed += 1
+                            except MalformedRecordError:
+                                del out[k]
+                                removed += 1
+                if now_dt is not None:
+                    removed += self._prune_expired_nonces_unlocked(state, now_dt, ttl_seconds=ttl_seconds)
+            if removed > 0:
+                if now_dt is not None:
+                    self._advance_utc_clock(state, now_dt)
+                self.store.commit_unlocked(state)
+            return removed
+
     def issue_enrollment_nonce(
         self,
         *,
@@ -2293,6 +3066,7 @@ class ApprovalEnforcer:
         hold_seconds: int | None = None,
         not_after: str | None = None,
         now_utc: datetime.datetime | str | None = None,
+        nonce_ttl_seconds: int = DEFAULT_NONCE_TTL_SECONDS,
     ) -> str:
         """Issue and durably bind a >=128-bit single-use nonce for an owner enrollment ceremony."""
         if not isinstance(grant_id, str) or not GRANT_ID_RE.match(grant_id):
@@ -2334,13 +3108,21 @@ class ApprovalEnforcer:
         with self.store.locked():
             state = self.store.load_verified_unlocked()
             self._ensure_no_pending_actuation(state)
-            if now_utc is not None:
-                self._advance_utc_clock(state, _coerce_utc(now_utc))
+            # R6 M3: Sample trusted clock on default calls, check monotonic floor, prune expired nonces, and persist floor!
+            effective_dt = _coerce_utc(now_utc) if now_utc is not None else _coerce_utc(self._clock_fn())
+            self._check_utc_clock_monotonic(state, effective_dt)
+            self._prune_expired_nonces_unlocked(state, effective_dt, ttl_seconds=nonce_ttl_seconds)
+            if len(state["outstanding_nonces"]) >= MAX_OUTSTANDING_NONCES:
+                raise ReplayError(
+                    "too_many_outstanding_nonces",
+                    f"outstanding_nonces reached cap {MAX_OUTSTANDING_NONCES}; consume or prune before issuing new nonces",
+                )
+            self._advance_utc_clock(state, effective_dt)
             nonce = generate_device_nonce()
             while nonce in state["outstanding_nonces"] or nonce in self.store._seen_nonces_memory:
                 nonce = generate_device_nonce()
             self.store._seen_nonces_memory.add(nonce)
-            state["outstanding_nonces"][nonce] = {
+            entry: dict[str, Any] = {
                 "record_kind": "standing-enrollment",
                 "host": self.host,
                 "grant_id": grant_id,
@@ -2351,7 +3133,9 @@ class ApprovalEnforcer:
                 "hold_seconds": hold_seconds,
                 "not_after": not_after,
                 "ceremony_level": ceremony_level,
+                "issued_at": format_utc_timestamp(effective_dt),
             }
+            state["outstanding_nonces"][nonce] = entry
             self.store.commit_unlocked(state)
             return nonce
 
@@ -2361,28 +3145,44 @@ class ApprovalEnforcer:
         proposed_sha256: str,
         ceremony_class: str,
         now_utc: datetime.datetime | str | None = None,
+        release_binding: dict[str, Any] | None = None,
+        nonce_ttl_seconds: int = DEFAULT_NONCE_TTL_SECONDS,
     ) -> str:
         """Issue and durably bind a >=128-bit single-use nonce for a per-change ceremony."""
         if not isinstance(proposed_sha256, str) or not SHA256_RE.match(proposed_sha256):
             raise MalformedRecordError("invalid_proposed_sha256", "invalid proposed_sha256")
         if ceremony_class not in CEREMONY_CLASSES:
             raise MalformedRecordError("invalid_ceremony_class", f"invalid class {ceremony_class!r}")
+        if release_binding is not None and not isinstance(release_binding, dict):
+            raise MalformedRecordError("invalid_release_binding", "release_binding must be a dict")
 
         with self.store.locked():
             state = self.store.load_verified_unlocked()
             self._ensure_no_pending_actuation(state)
-            if now_utc is not None:
-                self._advance_utc_clock(state, _coerce_utc(now_utc))
+            # R6 M3: Sample trusted clock on default calls, check monotonic floor, prune expired nonces, and persist floor!
+            effective_dt = _coerce_utc(now_utc) if now_utc is not None else _coerce_utc(self._clock_fn())
+            self._check_utc_clock_monotonic(state, effective_dt)
+            self._prune_expired_nonces_unlocked(state, effective_dt, ttl_seconds=nonce_ttl_seconds)
+            if len(state["outstanding_nonces"]) >= MAX_OUTSTANDING_NONCES:
+                raise ReplayError(
+                    "too_many_outstanding_nonces",
+                    f"outstanding_nonces reached cap {MAX_OUTSTANDING_NONCES}; consume or prune before issuing new nonces",
+                )
+            self._advance_utc_clock(state, effective_dt)
             nonce = generate_device_nonce()
             while nonce in state["outstanding_nonces"] or nonce in self.store._seen_nonces_memory:
                 nonce = generate_device_nonce()
             self.store._seen_nonces_memory.add(nonce)
-            state["outstanding_nonces"][nonce] = {
+            entry: dict[str, Any] = {
                 "record_kind": "per-change",
                 "host": self.host,
                 "proposed_sha256": proposed_sha256,
                 "ceremony_class": ceremony_class,
+                "issued_at": format_utc_timestamp(effective_dt),
             }
+            if release_binding is not None:
+                entry["release_binding"] = copy.deepcopy(release_binding)
+            state["outstanding_nonces"][nonce] = entry
             self.store.commit_unlocked(state)
             return nonce
 
@@ -2623,6 +3423,11 @@ class ApprovalEnforcer:
                 )
 
             bound = state["outstanding_nonces"][matched_nonce_key]
+            if isinstance(bound, dict) and self._is_nonce_expired(bound, now_dt):
+                del state["outstanding_nonces"][matched_nonce_key]
+                self._advance_utc_clock(state, now_dt)
+                self.store.commit_unlocked(state)
+                raise NonceError("nonce_expired", "enrollment ceremony nonce has expired")
             if bound.get("record_kind") != "standing-enrollment" or bound.get("host") != self.host:
                 raise NonceError(
                     "nonce_scope_mismatch",
@@ -2775,6 +3580,8 @@ class ApprovalEnforcer:
         touches_replay_store: bool = False,
         migrate_fn: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
         device_trust_comparable: bool = False,
+        device_tx: dict[str, Any] | None = None,
+        display_binding: dict[str, Any] | None = None,
         before_replace_hook: Callable[[], None] | None = None,
         before_anchor_hook: Callable[[], None] | None = None,
         before_apply_hook: Callable[[], None] | None = None,
@@ -3011,7 +3818,7 @@ class ApprovalEnforcer:
             if effective_mode == "hold-window":
                 assert effective_hold_seconds is not None
                 hold_id = f"{grant_id}:{generation}:{app_seq}"
-                state["pending_holds"][actual_proposed_hash] = {
+                hold_entry: dict[str, Any] = {
                     "hold_id": hold_id,
                     "grant_id": grant_id,
                     "generation": generation,
@@ -3026,6 +3833,11 @@ class ApprovalEnforcer:
                     "hold_seconds": effective_hold_seconds,
                     "application_seq": app_seq,
                 }
+                if display_confirmed and display_binding is not None:
+                    bound_copy = copy.deepcopy(display_binding)
+                    bound_copy["hold_id"] = hold_id
+                    hold_entry["display_binding"] = bound_copy
+                state["pending_holds"][actual_proposed_hash] = hold_entry
                 self.store.commit_unlocked(
                     state,
                     before_replace_hook=before_replace_hook,
@@ -3048,7 +3860,7 @@ class ApprovalEnforcer:
             # effective_mode == "standing-approval":
             # Phase A: durably persist replay reservation + pending_actuation intent BEFORE actuation.
             state["pending_actuation"] = self._new_pending_actuation(
-                actual_proposed_hash, proposed_goal, current_baseline_hash
+                actual_proposed_hash, proposed_goal, current_baseline_hash, device_tx=device_tx
             )
             self.store.commit_unlocked(
                 state,
@@ -3078,10 +3890,20 @@ class ApprovalEnforcer:
         *,
         now_mono: float,
         boot_epoch: str,
-    ) -> None:
-        """Record trusted UI display confirmation to start a hold window's monotonic timer (Codex #6)."""
+        expected_hold_id: str | None = None,
+        display_binding: dict[str, Any] | None = None,
+    ) -> str:
+        """Record trusted UI display confirmation to start a hold window's monotonic timer (Codex #6 + R4 H4)."""
         mono = _coerce_mono(now_mono)
         epoch = _validate_boot_epoch(boot_epoch)
+        if display_binding is not None:
+            if not isinstance(display_binding, dict):
+                raise MalformedRecordError("invalid_display_binding", "display_binding must be a dict")
+            if not isinstance(expected_hold_id, str) or not expected_hold_id:
+                raise MalformedRecordError(
+                    "missing_hold_id",
+                    "display_binding requires explicit expected_hold_id to prevent replacement-hold confusion",
+                )
         with self.store.locked():
             state = self.store.load_verified_unlocked()
             self._ensure_no_pending_actuation(state)
@@ -3090,6 +3912,11 @@ class ApprovalEnforcer:
                 raise ReplayError(
                     "no_pending_hold",
                     f"no pending hold exists for {proposed_sha256!r}",
+                )
+            if expected_hold_id is not None and hold.get("hold_id") != expected_hold_id:
+                raise ReplayError(
+                    "hold_id_mismatch",
+                    f"pending hold_id {hold.get('hold_id')!r} != expected {expected_hold_id!r}",
                 )
             # Allow re-display after a reboot (boot_epoch change), refuse duplicate confirm on same epoch.
             if hold.get("displayed") is True and hold.get("boot_epoch") == epoch:
@@ -3100,8 +3927,15 @@ class ApprovalEnforcer:
             hold["displayed"] = True
             hold["first_shown_mono"] = mono
             hold["boot_epoch"] = epoch
+            if display_binding is not None:
+                bound_copy = copy.deepcopy(display_binding)
+                bound_copy["hold_id"] = hold["hold_id"]
+                hold["display_binding"] = bound_copy
+            else:
+                hold.pop("display_binding", None)
             self.store.commit_unlocked(state)
             self.prompt_count += 1
+            return str(hold["hold_id"])
 
     def complete_hold_window(
         self,
@@ -3115,6 +3949,9 @@ class ApprovalEnforcer:
         touches_replay_store: bool = False,
         migrate_fn: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
         device_trust_comparable: bool = False,
+        device_tx: dict[str, Any] | None = None,
+        expected_hold_id: str | None = None,
+        expected_display_binding: dict[str, Any] | None = None,
         before_apply_hook: Callable[[], None] | None = None,
         before_publish_hook: Callable[[], None] | None = None,
     ) -> ApplicationResult:
@@ -3137,6 +3974,11 @@ class ApprovalEnforcer:
                 raise ReplayError(
                     "no_pending_hold",
                     f"no pending hold exists for {proposed_sha256!r} (cancelled, revoked, or absent)",
+                )
+            if expected_hold_id is not None and hold.get("hold_id") != expected_hold_id:
+                raise ReplayError(
+                    "hold_id_mismatch",
+                    f"pending hold_id {hold.get('hold_id')!r} != expected {expected_hold_id!r}",
                 )
 
             def prune_dead_hold_and_commit() -> None:
@@ -3161,12 +4003,23 @@ class ApprovalEnforcer:
                 hold["displayed"] = False
                 hold["first_shown_mono"] = None
                 hold["boot_epoch"] = None
+                hold.pop("display_binding", None)
                 self._advance_utc_clock(state, now_dt)
                 self.store.commit_unlocked(state)
                 raise ClockRollbackError(
                     "monotonic_boot_epoch_mismatch",
                     f"boot_epoch changed during hold ({prev_epoch!r} -> {epoch!r}); display reset, re-show required",
                 )
+
+            if expected_display_binding is not None:
+                stored_binding = hold.get("display_binding")
+                exp_bound = copy.deepcopy(expected_display_binding)
+                exp_bound["hold_id"] = hold["hold_id"]
+                if not isinstance(stored_binding, dict) or not jcs_equal(stored_binding, exp_bound):
+                    raise ScopeError(
+                        "hold_display_mismatch",
+                        "held release identity or briefing digest does not match the displayed hold acknowledgment",
+                    )
 
             first_shown = _coerce_mono(hold["first_shown_mono"])
             if mono < first_shown:
@@ -3314,7 +4167,7 @@ class ApprovalEnforcer:
             # Phase A: remove pending hold, record pending_actuation & UTC durably BEFORE actuating.
             del state["pending_holds"][proposed_sha256]
             state["pending_actuation"] = self._new_pending_actuation(
-                proposed_sha256, proposed_goal, current_baseline_hash
+                proposed_sha256, proposed_goal, current_baseline_hash, device_tx=device_tx
             )
             self._advance_utc_clock(state, now_dt)
             self.store.commit_unlocked(state)
@@ -3351,6 +4204,7 @@ class ApprovalEnforcer:
         now_utc: datetime.datetime | str,
         bootstrap_owner_keys: Collection[str] | None = None,
         is_readoption: bool = False,
+        device_tx: dict[str, Any] | None = None,
         before_replace_hook: Callable[[], None] | None = None,
         before_anchor_hook: Callable[[], None] | None = None,
         before_apply_hook: Callable[[], None] | None = None,
@@ -3444,12 +4298,54 @@ class ApprovalEnforcer:
                         "first adoption signer must be an authorized bootstrap owner present as owner in proposed trust root",
                     )
             else:
-                roles = extract_baseline_roles(baseline_goal, self.host)
-                if roles.get(record["signer"]) != "owner":
-                    raise TrustRootError(
-                        "signer_not_owner",
-                        f"per-change record requires baseline owner role; got {roles.get(record['signer'])!r}",
-                    )
+                try:
+                    roles = extract_baseline_roles(baseline_goal, self.host)
+                except TrustRootError as exc:
+                    if exc.code == "missing_trust_root":
+                        roles = {}
+                    else:
+                        raise
+                has_baseline_owner = any(r == "owner" for r in roles.values())
+                if has_baseline_owner:
+                    if roles.get(record["signer"]) != "owner":
+                        raise TrustRootError(
+                            "signer_not_owner",
+                            f"per-change record requires baseline owner role; got {roles.get(record['signer'])!r}",
+                        )
+                else:
+                    # Legacy ownerless Step 6 operator baseline transition: requires explicit
+                    # baseline re-adoption signed by an independently configured bootstrap owner
+                    # who is also established as owner in the proposed trust root.
+                    if not is_readoption:
+                        raise TrustRootError(
+                            "ownerless_baseline",
+                            "baseline has no owner advisor-key; explicit bootstrap re-adoption required",
+                        )
+                    if proposed_goal is None:
+                        raise MalformedRecordError(
+                            "missing_proposed_goal",
+                            "ownerless baseline re-adoption requires proposed_goal",
+                        )
+                    if not bootstrap_owner_keys:
+                        raise TrustRootError(
+                            "missing_bootstrap_authority",
+                            "ownerless baseline re-adoption requires independently established bootstrap_owner_keys",
+                        )
+                    boot_set = set(bootstrap_owner_keys)
+                    if self.host in boot_set:
+                        raise TrustRootError(
+                            "host_key_in_trust_root",
+                            "device host key may never be a bootstrap owner (Item 10)",
+                        )
+                    proposed_roles = extract_baseline_roles(proposed_goal, self.host)
+                    if (
+                        record["signer"] not in boot_set
+                        or proposed_roles.get(record["signer"]) != "owner"
+                    ):
+                        raise TrustRootError(
+                            "signer_not_owner",
+                            "ownerless baseline re-adoption signer must be an authorized bootstrap owner present as owner in proposed trust root",
+                        )
 
             # Narrow Item 18 hold-window override reject!
             if verdict == "reject" and proposed_sha256 in state["pending_holds"]:
@@ -3594,6 +4490,11 @@ class ApprovalEnforcer:
                     "per-change nonce is not an outstanding device-issued nonce",
                 )
             bound = state["outstanding_nonces"][matched_nonce_key]
+            if isinstance(bound, dict) and self._is_nonce_expired(bound, now_dt):
+                del state["outstanding_nonces"][matched_nonce_key]
+                self._advance_utc_clock(state, now_dt)
+                self.store.commit_unlocked(state)
+                raise NonceError("nonce_expired", "per-change ceremony nonce has expired")
             if (
                 bound.get("record_kind") != "per-change"
                 or bound.get("host") != self.host
@@ -3662,7 +4563,7 @@ class ApprovalEnforcer:
             if proposed_sha256 in state["pending_holds"]:
                 cancelled_holds.append(state["pending_holds"].pop(proposed_sha256)["hold_id"])
             state["pending_actuation"] = self._new_pending_actuation(
-                proposed_sha256, proposed_goal, state["applied_baseline_sha256"]
+                proposed_sha256, proposed_goal, state["applied_baseline_sha256"], device_tx=device_tx
             )
             self._advance_utc_clock(state, now_dt)
             # Phase A: commit replay reservation + pending_actuation intent BEFORE actuation.

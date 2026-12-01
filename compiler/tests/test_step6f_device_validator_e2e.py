@@ -212,7 +212,7 @@ def test_step6e_openssl_signed_release_to_step6f_device_push_apply_and_run(tmp_p
     assert st_doc["integrity_verified"] is True
     assert st_doc["high_water_mark"]["targets_version"] == 1
 
-    # 4. run
+    # 4. run (bind verified projection via positional argument rewritten to the private verified input)
     proof_file = tmp_path / "proof.json"
     r_run = subprocess.run(
         [
@@ -221,7 +221,8 @@ def test_step6e_openssl_signed_release_to_step6f_device_push_apply_and_run(tmp_p
             "--projection-out", str(proj_out),
             "--",
             sys.executable, "-I", "-S", "-c",
-            f"import pathlib; pathlib.Path({str(proof_file)!r}).write_bytes(pathlib.Path({str(proj_out)!r}).read_bytes())",
+            f"import pathlib, sys; pathlib.Path({str(proof_file)!r}).write_bytes(pathlib.Path(sys.argv[1]).read_bytes())",
+            str(proj_out),
         ],
         capture_output=True, text=True, check=True,
     )

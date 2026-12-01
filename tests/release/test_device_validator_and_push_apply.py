@@ -389,7 +389,8 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
                     "-I",
                     "-S",
                     "-c",
-                    f"import pathlib; pathlib.Path({str(marker_out)!r}).write_bytes(pathlib.Path({str(proj_out)!r}).read_bytes())",
+                    f"import pathlib, sys; pathlib.Path({str(marker_out)!r}).write_bytes(pathlib.Path(sys.argv[1]).read_bytes())",
+                    str(proj_out),
                 ],
                 timeout_seconds=15.0,
             )
@@ -811,6 +812,7 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
                 state_a,
                 projection_out=proj_out,
                 command=[sys.executable, "-I", "-S", "-c", spawner],
+                verified_policy_env_contract=True,
                 timeout_seconds=1.5,
             )
             self.assertEqual(rc_to, _DV.EXIT_TIMEOUT)
@@ -910,14 +912,14 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
             _TUF.atomic_write_bytes(rel1 / "timestamp.json", ts_v2_bytes, mode=0o644)
 
             # Inject crash right when replacing trusted-root.json (after roots/2.root.json and hwm.json are saved!)
-            orig_write = _DV._atomic_write_file_strict
+            orig_write = _DV._atomic_write_file_at_dfd
 
-            def _crash_on_trusted_root(path: Path, data: bytes, **kwargs):
-                if path.name == "trusted-root.json":
-                    raise OSError(errno.EIO, "simulated power loss before trusted-root swap")
-                return orig_write(path, data, **kwargs)
+            def _crash_on_trusted_root(parent_dfd: int, fname: str, data: bytes, **kwargs):
+                if fname == "trusted-root.json":
+                    raise _DV.DeviceValidateError("simulated power loss before trusted-root swap", code="io_error")
+                return orig_write(parent_dfd, fname, data, **kwargs)
 
-            with unittest.mock.patch.object(_DV, "_atomic_write_file_strict", side_effect=_crash_on_trusted_root):
+            with unittest.mock.patch.object(_DV, "_atomic_write_file_at_dfd", side_effect=_crash_on_trusted_root):
                 with self.assertRaises(_DV.DeviceValidateError) as cm_io:
                     _DV.verify_and_apply_release(state_a, release_source=rel1, now=NOW + datetime.timedelta(hours=1))
                 self.assertEqual(cm_io.exception.code, "io_error")
@@ -1308,6 +1310,7 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
                 st_res,
                 projection_out=proj_out,
                 command=[sys.executable, "-I", "-S", "-c", direct_leader],
+                verified_policy_env_contract=True,
                 timeout_seconds=10.0,
             )
             self.assertEqual(rc_sig, 128 + signal.SIGTERM)
@@ -1339,6 +1342,7 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
                 st_res,
                 projection_out=proj_out,
                 command=[sys.executable, "-I", "-S", "-c", leader_code],
+                verified_policy_env_contract=True,
                 timeout_seconds=1.0,
             )
             self.assertEqual(rc_esc, _DV.EXIT_TIMEOUT)
@@ -1383,7 +1387,9 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
 
             # 1. Crash AT first save_high_water_mark leaves NO committed gen dir -> status ok & retry succeeds (Astra H1 / Fable N1)
             with unittest.mock.patch.object(
-                _DV._TUF, "save_high_water_mark", side_effect=OSError(errno.ENOSPC, "no space")
+                _DV,
+                "_save_hwm_at_state_dfd",
+                side_effect=_DV.DeviceValidateError("no space", code="io_error"),
             ):
                 with self.assertRaises(_DV.DeviceValidateError) as cm_enospc:
                     _DV.verify_and_apply_release(state_a, release_source=rel1, projection_out=proj_out, now=NOW)
@@ -1394,14 +1400,14 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
 
             # 2. Crash AFTER first save_high_water_mark and BEFORE current symlink swap -> status refuses (Astra L1),
             #    advancing v2 refuses (Astra H4), and exact v1 redelivery recovers cleanly!
-            orig_symlink = _DV._atomic_replace_symlink
+            orig_symlink = _DV._atomic_replace_symlink_at_dfd
 
-            def _crash_on_current(link_path: Path, target_str: str, **kwargs):
-                if link_path.name == "current":
-                    raise OSError(errno.EIO, "power loss before current swap")
-                return orig_symlink(link_path, target_str, **kwargs)
+            def _crash_on_current(parent_dfd: int, lname: str, target_str: str, **kwargs):
+                if lname == "current":
+                    raise _DV.DeviceValidateError("power loss before current swap", code="io_error")
+                return orig_symlink(parent_dfd, lname, target_str, **kwargs)
 
-            with unittest.mock.patch.object(_DV, "_atomic_replace_symlink", side_effect=_crash_on_current):
+            with unittest.mock.patch.object(_DV, "_atomic_replace_symlink_at_dfd", side_effect=_crash_on_current):
                 with self.assertRaises(_DV.DeviceValidateError) as cm_cur:
                     _DV.verify_and_apply_release(state_a, release_source=rel1, projection_out=proj_out, now=NOW)
                 self.assertEqual(cm_cur.exception.code, "io_error")
@@ -1914,6 +1920,7 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
                     st_stg,
                     projection_out=proj_stg,
                     command=[sys.executable, "-I", "-S", "-c", "pass"],
+                    verified_policy_env_contract=True,
                     timeout_seconds=5.0,
                 )
                 self.assertEqual(rc_r5, 0)
