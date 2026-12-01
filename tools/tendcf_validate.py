@@ -15383,15 +15383,16 @@ def _retire_and_remove_run_dir_at_dfd(
     expected_dev: int,
     expected_mnt_id: int | None,
     expected_root_ino: int,
+    expected_cfkey_scratch_ino: int | None = None,
 ) -> bool:
     """Safely remove an identified `run-*` dir: clear non-registration children first, then atomically rename into
-    `.retired/` BEFORE dismantling `.run.lock`, `.tendcf-run-v2.json`, and `rmdir` (R33 M2 + R32 M4).
+    `.retired/` BEFORE dismantling `.run.lock`, `.tendcf-run-v2.json`, and `rmdir` (R37 H2 + R33 M2 + R32 M4).
 
-    - If a nested mount blocks ordinary child removal, returns False immediately with BOTH registration files
-      intact in `ns_dfd` so a subsequent retry still recognizes the directory.
-    - Once only registration files remain, atomically renames `name` into private `.retired/` before touching
-      registration files, so any failure/interruption between registration unlinks or `rmdir` remains durably
-      reclaimable by `_reclaim_abandoned_run_staging_dirs`.
+    - If a nested mount OR a replaced `.cfkey-init` scratch entry blocks ordinary child removal, returns False
+      immediately with BOTH registration files intact in `ns_dfd` so a subsequent retry still recognizes the dir
+      and never deletes a replacement `.cfkey-init` directory.
+    - Once only registration files remain, atomically renames `name` into private `.retired/` and durably fsyncs
+      both parents before touching registration files.
     """
     if not name or name in (".", "..") or "/" in name or "\x00" in name:
         return False
@@ -15427,11 +15428,44 @@ def _retire_and_remove_run_dir_at_dfd(
             return False
         if dotdot_st.st_dev != ns_st.st_dev or dotdot_st.st_ino != ns_st.st_ino:
             return False
-        # Phase 1: remove non-registration children strictly in place; if ANY fails (e.g., nested mount),
-        # keep BOTH `.run.lock` and `.tendcf-run-v2.json` completely untouched for retry!
+        # R37 H2: Recover persisted `cfkey_scratch_ino` from `.tendcf-run-v2.json` when `.cfkey-init` is present so
+        # BOTH outer wrapper teardown AND collector passes refuse to delete a replaced `.cfkey-init` directory!
+        eff_scratch_ino = expected_cfkey_scratch_ino
+        if ".cfkey-init" in entries and eff_scratch_ino is None:
+            try:
+                m_raw = _AE._read_regular_file_at(
+                    cfd,
+                    _RUN_STAGING_META_NAME,
+                    max_bytes=4096,
+                    label=_RUN_STAGING_META_NAME,
+                    require_owned=True,
+                    require_private=True,
+                )
+                m_doc = json.loads(m_raw.decode("utf-8"))
+                m_sino = m_doc.get("cfkey_scratch_ino") if isinstance(m_doc, dict) else None
+                if isinstance(m_sino, int) and not isinstance(m_sino, bool) and m_sino > 0:
+                    eff_scratch_ino = m_sino
+            except (FileNotFoundError, OSError, ValueError, _AE.EnforcementError):
+                eff_scratch_ino = None
+        # Phase 1: remove non-registration children strictly in place; if ANY fails (e.g., nested mount or replaced
+        # `.cfkey-init`), keep BOTH `.run.lock` and `.tendcf-run-v2.json` completely untouched!
         all_non_reg_removed = True
         for child in entries:
             if child in _RUN_STAGING_REG_FILES:
+                continue
+            if child == ".cfkey-init":
+                if eff_scratch_ino is None:
+                    all_non_reg_removed = False
+                    continue
+                if not _rmtree_at_dfd(
+                    cfd,
+                    child,
+                    expected_dev=expected_dev,
+                    expected_mnt_id=expected_mnt_id,
+                    expected_root_ino=eff_scratch_ino,
+                    _depth=0,
+                ):
+                    all_non_reg_removed = False
                 continue
             if not _rmtree_at_dfd(
                 cfd,
@@ -15939,6 +15973,7 @@ def _stage_cfengine_runtime(
     staging_ns: Path | None = None,
     run_ns_dev: int | None = None,
     run_ns_mnt_id: int | None = None,
+    on_scratch_ino: Any | None = None,
 ) -> dict[str, Path]:
     """Populate CFEngine workdir runtime subdirs (`state/`, `tmp/`, `ppkeys/`, `bin/cf-promises`) strictly relative to pinned `run_dfd` (R35 H4 + R34 H3 + R32 H7/M5 + R31 M2 + R30 H1)."""
     dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -16078,6 +16113,10 @@ def _stage_cfengine_runtime(
                         _assert_child_dir_same_mount(run_dfd, scratch_dfd, label=f"cf-key scratch dir {scratch_name}")
                         os.fchmod(scratch_dfd, 0o700)
                         scratch_ino = scratch_st.st_ino
+                        # R37 H2: Durably persist expected `.cfkey-init` inode in `.tendcf-run-v2.json` BEFORE invoking
+                        # `cf-key` so outer teardown and collector passes preserve any replacement directory!
+                        if on_scratch_ino is not None:
+                            on_scratch_ino(scratch_ino)
                         vol_scratch = Path(f"/.vol/{scratch_st.st_dev}/{scratch_ino}")
                         vol_ok = False
                         try:
@@ -16155,13 +16194,15 @@ def _stage_cfengine_runtime(
                         except OSError:
                             pass
                     if scratch_name is not None and scratch_ino is not None:
-                        _rmtree_at_dfd(
+                        removed_scratch = _rmtree_at_dfd(
                             run_dfd,
                             scratch_name,
                             expected_dev=run_dev,
                             expected_mnt_id=run_ns_mnt_id,
                             expected_root_ino=scratch_ino,
                         )
+                        if removed_scratch and on_scratch_ino is not None:
+                            on_scratch_ino(None)
     finally:
         os.close(ppkeys_dfd)
     return cf_bins
@@ -16707,14 +16748,21 @@ def run_converge(
 ) -> tuple[int, dict[str, Any]]:
     """Non-blocking `flock` convergence wrapper (`tendcf-validate-proposal-2026-11-03.md` §1).
 
-    Verified-input & surviving-worker ownership contract (R32 H4-H7/M1-M5 + R31 H4-H6/M1-M3):
-    - Every launch MUST bind the private verified projection/workdir (for direct `cf-agent`, validates a closed
-      `cf-agent` option set, sets `CFENGINE_TEST_OVERRIDE_WORKDIR`, and emits canonical unambiguous `--workdir` and
-      manifest-contained `-f`; for opaque wrappers, requires explicit `--verified-policy-env` or clean non-option
-      positional arguments, rewriting any matching `--workdir` to the private workdir).
-    - Staging pins `run_ns_dfd -> run_dfd` across lock/metadata/extraction/CFEngine-runtime creation, verifies
-      namespace & leaf identity before launch, and removes on definitive `ESRCH` via pinned `run_ns_dfd` + inode +
-      mount-boundary checks (preserving registration files on partial mount-blocked teardown so retry succeeds).
+    Verified-input, pin-helper reaping, and surviving-worker ownership contract (R37 H1-H2/M1-M4 + R36 H1-H3/M1-M3):
+    - Every launch MUST bind the private verified projection/workdir via an inode-stable directory view (Linux
+      `/proc/<pin_pid>/fd/3`; Darwin `/.vol/<dev>/<ino>`) BEFORE durable outputs are published.
+    - Linux pin-helper reaping contract:
+      1. Normal runs (child pgroup dead at return): `run_converge` sends `DONE` and synchronously reaps `pin_pid`
+         via `os.waitpid(pin_pid, 0)` before returning.
+      2. Long-lived in-process API callers with a surviving child pgroup: `run_converge` hands `pin_pid` to
+         `_spawn_pin_reaper` (daemon thread calling `os.waitpid(pin_pid, 0)`), reaping it automatically once the
+         surviving worker pgroup exits.
+      3. Short-lived CLI (`tendcf-validate run`) exiting while a surviving worker pgroup remains alive: both the
+         surviving worker and the detached `pin_helper_pid` (reported in the JSON status report) are adopted by
+         the hosting supervisor/subreaper or PID 1 (`systemd`/`init`), which owns reaping adopted descendants once
+         the surviving pgroup exits (the pin helper exits cleanly with status 0 on `ESRCH`).
+    - Staging pins `run_ns_dfd -> run_dfd`, persists expected `.cfkey-init` scratch inode in `.tendcf-run-v2.json`
+      when allocated, and removes only on definitive `ESRCH` via pinned `run_ns_dfd` + inode + mount-boundary checks.
     """
     if not command:
         raise DeviceValidateError("REFUSED: run requires a child command after '--'", code="usage_error", exit_code=EXIT_USAGE)
@@ -16745,6 +16793,7 @@ def run_converge(
           run_dir_ino: int | None = None
           run_policy_outer: Path | None = None
           run_lock_fd: int | None = None
+          run_cfkey_scratch_ino: int | None = None
           proc: subprocess.Popen[Any] | None = None
           pin_pid: int | None = None
           pin_ctrl_w: int | None = None
@@ -16910,22 +16959,29 @@ def run_converge(
                         code="integrity_error",
                     )
 
-            def _write_run_meta_at_dfd(r_dfd: int, *, state: str, child_pgid: int | None) -> None:
-                meta_bytes = json.dumps(
-                    {
-                        "schema_version": 2,
-                        "kind": _RUN_STAGING_META_KIND,
-                        "state": state,
-                        "wrapper_pid": os.getpid(),
-                        "child_pgid": child_pgid,
-                        "boot_epoch": _get_device_boot_epoch_optional(),
-                    },
-                    sort_keys=True,
-                ).encode("utf-8")
+            def _write_run_meta_at_dfd(
+                r_dfd: int,
+                *,
+                state: str,
+                child_pgid: int | None,
+                cfkey_scratch_ino: int | None = None,
+            ) -> None:
+                doc: dict[str, Any] = {
+                    "schema_version": 2,
+                    "kind": _RUN_STAGING_META_KIND,
+                    "state": state,
+                    "wrapper_pid": os.getpid(),
+                    "child_pgid": child_pgid,
+                    "boot_epoch": _get_device_boot_epoch_optional(),
+                }
+                eff_sino = cfkey_scratch_ino if cfkey_scratch_ino is not None else run_cfkey_scratch_ino
+                if eff_sino is not None:
+                    doc["cfkey_scratch_ino"] = eff_sino
+                meta_bytes = json.dumps(doc, sort_keys=True).encode("utf-8")
                 _atomic_write_file_at_dfd(r_dfd, _RUN_STAGING_META_NAME, meta_bytes, mode=0o600, label=_RUN_STAGING_META_NAME)
 
-            def _stage_private_inputs() -> tuple[Path, Path, Path]:
-                nonlocal run_ns_path, run_ns_dfd, run_ns_st, run_ns_dev, run_ns_mnt_id, run_dfd, run_dir_name, run_dir_ino, run_policy_outer, run_lock_fd
+            def _stage_private_inputs() -> tuple[Path, Path, Path, dict[str, Path]]:
+                nonlocal run_ns_path, run_ns_dfd, run_ns_st, run_ns_dev, run_ns_mnt_id, run_dfd, run_dir_name, run_dir_ino, run_policy_outer, run_lock_fd, run_cfkey_scratch_ino
                 tmp_root = _pick_private_run_temp_root(abs_state, abs_proj=abs_proj, abs_pol=abs_pol)
                 # R32 H7 + R31 H6: Pin dedicated versioned namespace fd AND created `run_dfd` across ALL staging!
                 staging_ns = _ensure_versioned_run_staging_ns(tmp_root)
@@ -16985,6 +17041,12 @@ def run_converge(
                 orig_workdirs: list[Path] = []
                 if abs_proj is not None and abs_proj.parent.name == "data" and abs_proj.parent.parent != abs_proj.parent:
                     orig_workdirs.append(abs_proj.parent.parent)
+                def _update_scratch_ino(ino: int | None) -> None:
+                    nonlocal run_cfkey_scratch_ino
+                    run_cfkey_scratch_ino = ino
+                    assert run_dfd is not None
+                    _write_run_meta_at_dfd(run_dfd, state="launching", child_pgid=None, cfkey_scratch_ino=ino)
+
                 cf_bins = _stage_cfengine_runtime(
                     run_dfd,
                     outer,
@@ -16994,6 +17056,7 @@ def run_converge(
                     staging_ns=staging_ns,
                     run_ns_dev=run_ns_dev,
                     run_ns_mnt_id=run_ns_mnt_id,
+                    on_scratch_ino=_update_scratch_ino,
                 )
                 # Ensure outer 0700 privacy barrier was never widened during extraction (R26 M1).
                 if stat.S_IMODE(os.fstat(run_dfd).st_mode) != 0o700:
@@ -17061,14 +17124,24 @@ def run_converge(
                 assert run_dfd is not None and run_ns_dev is not None and run_dir_ino is not None
                 _pinned_run_dfd = run_dfd
                 if sys.platform == "linux":
-                    # R36 H1 + M3: Spawn direct-child pin helper via `os.posix_spawn` (DUP2 to slots 3/4/5, zero Popen
-                    # ResourceWarning under `-W error`, zero multi-threaded fork DeprecationWarning, synchronously reaped
-                    # on normal exit via `waitpid`, and reaped by `_spawn_pin_reaper` on surviving-worker detach so even
-                    # an embedding subreaper accumulates zero zombies!).
+                    # R37 M1 + M2 + R36 H1 + M3: Spawn direct-child pin helper via `os.posix_spawn` (DUP2 to slots
+                    # 3/4/5, closing ALL unrelated inheritable descriptors >= 6 both in spawn `file_actions` and inside
+                    # the helper before READY, tracking every allocated fd immediately so EMFILE leaks zero fds!).
                     _pin_helper_script = (
                         "import os, time\n"
                         "os.setsid()\n"
                         "dfd, ctrl_r, ack_w = 3, 4, 5\n"
+                        "try:\n"
+                        "    for _e in os.listdir('/proc/self/fd'):\n"
+                        "        if _e.isdigit():\n"
+                        "            _fd = int(_e)\n"
+                        "            if _fd >= 6:\n"
+                        "                try:\n"
+                        "                    os.close(_fd)\n"
+                        "                except OSError:\n"
+                        "                    pass\n"
+                        "except OSError:\n"
+                        "    os.closerange(6, 4096)\n"
                         "os.write(ack_w, b'READY\\n')\n"
                         "pgid = None\n"
                         "buf = b''\n"
@@ -17129,29 +17202,61 @@ def run_converge(
                         "    pass\n"
                         "os._exit(0)\n"
                     )
-                    ctrl_r, ctrl_w = os.pipe()
-                    ack_r, ack_w = os.pipe()
-                    pin_ctrl_w = ctrl_w
-                    pin_ack_r = ack_r
-                    src_dfd = fcntl.fcntl(_pinned_run_dfd, fcntl.F_DUPFD_CLOEXEC, 10)
-                    src_ctrl_r = fcntl.fcntl(ctrl_r, fcntl.F_DUPFD_CLOEXEC, 11)
-                    src_ack_w = fcntl.fcntl(ack_w, fcntl.F_DUPFD_CLOEXEC, 12)
+                    pin_owned_fds: list[int] = []
                     try:
-                        os.close(ctrl_r)
-                        os.close(ack_w)
+                        try:
+                            ctrl_r, ctrl_w = os.pipe()
+                            pin_owned_fds.extend((ctrl_r, ctrl_w))
+                            ack_r, ack_w = os.pipe()
+                            pin_owned_fds.extend((ack_r, ack_w))
+                            src_dfd = fcntl.fcntl(_pinned_run_dfd, fcntl.F_DUPFD_CLOEXEC, 10)
+                            pin_owned_fds.append(src_dfd)
+                            src_ctrl_r = fcntl.fcntl(ctrl_r, fcntl.F_DUPFD_CLOEXEC, 11)
+                            pin_owned_fds.append(src_ctrl_r)
+                            src_ack_w = fcntl.fcntl(ack_w, fcntl.F_DUPFD_CLOEXEC, 12)
+                            pin_owned_fds.append(src_ack_w)
+                        except OSError as exc:
+                            raise DeviceValidateError(
+                                f"REFUSED: failed to allocate descriptors for Linux verified-workdir pin helper: {exc}",
+                                code="io_error",
+                            ) from exc
+                        # Transfer parent ends to outer `finally` ownership immediately; close child-only ends right away.
+                        pin_ctrl_w = ctrl_w
+                        pin_owned_fds.remove(ctrl_w)
+                        pin_ack_r = ack_r
+                        pin_owned_fds.remove(ack_r)
+                        for _ce in (ctrl_r, ack_w):
+                            pin_owned_fds.remove(_ce)
+                            os.close(_ce)
+                        spawn_actions: list[Any] = [
+                            (os.POSIX_SPAWN_OPEN, 0, "/dev/null", os.O_RDONLY, 0),
+                            (os.POSIX_SPAWN_OPEN, 1, "/dev/null", os.O_WRONLY, 0),
+                            (os.POSIX_SPAWN_OPEN, 2, "/dev/null", os.O_WRONLY, 0),
+                            (os.POSIX_SPAWN_DUP2, src_dfd, 3),
+                            (os.POSIX_SPAWN_DUP2, src_ctrl_r, 4),
+                            (os.POSIX_SPAWN_DUP2, src_ack_w, 5),
+                        ]
+                        # R37 M1: Explicitly close every unrelated inheritable fd >= 6 in `posix_spawn` file_actions!
+                        try:
+                            for _fd_name in os.listdir("/proc/self/fd"):
+                                if not _fd_name.isdigit():
+                                    continue
+                                _ofd = int(_fd_name)
+                                if _ofd < 6 or _ofd in (src_dfd, src_ctrl_r, src_ack_w):
+                                    continue
+                                try:
+                                    if os.get_inheritable(_ofd):
+                                        spawn_actions.append((os.POSIX_SPAWN_CLOSE, _ofd))
+                                except OSError:
+                                    pass
+                        except OSError:
+                            pass
                         try:
                             pin_pid = os.posix_spawn(
                                 sys.executable,
                                 [sys.executable, "-I", "-S", "-c", _pin_helper_script],
                                 os.environ,
-                                file_actions=[
-                                    (os.POSIX_SPAWN_OPEN, 0, "/dev/null", os.O_RDONLY, 0),
-                                    (os.POSIX_SPAWN_OPEN, 1, "/dev/null", os.O_WRONLY, 0),
-                                    (os.POSIX_SPAWN_OPEN, 2, "/dev/null", os.O_WRONLY, 0),
-                                    (os.POSIX_SPAWN_DUP2, src_dfd, 3),
-                                    (os.POSIX_SPAWN_DUP2, src_ctrl_r, 4),
-                                    (os.POSIX_SPAWN_DUP2, src_ack_w, 5),
-                                ],
+                                file_actions=spawn_actions,
                             )
                         except OSError as exc:
                             raise DeviceValidateError(
@@ -17159,7 +17264,7 @@ def run_converge(
                                 code="io_error",
                             ) from exc
                     finally:
-                        for _tfd in (src_dfd, src_ctrl_r, src_ack_w):
+                        for _tfd in pin_owned_fds:
                             try:
                                 os.close(_tfd)
                             except OSError:
@@ -17306,11 +17411,12 @@ def run_converge(
                 _assert_run_staging_identity_unchanged()
                 _install_fwd_handlers()
                 if pin_ctrl_w is not None and pin_ack_r is not None:
-                    # R36 H1: Use a post-exec gate launcher (NEVER blocking inside `preexec_fn`, which deadlocks
-                    # CPython's `Popen.__init__`!) so `Popen` returns immediately, parent registers `proc.pid` with
-                    # `pin_helper` and awaits `ACK`, and only then releases the launcher to `execvp(child_cmd)`!
+                    # R37 H1 + M2 + M3 + R36 H1: Post-exec gate launcher that restores Popen's default signal
+                    # dispositions (`SIGPIPE`, `SIGXFZ`, `SIGXFSZ`) before `os.execvp`, tracks every pipe fd on
+                    # allocation (zero EMFILE leaks), and requires explicit close-on-exec EOF within deadline
+                    # (terminating & reaping the process group under locks on timeout or exec error)!
                     _gate_exec_script = (
-                        "import os, sys\n"
+                        "import os, signal, sys\n"
                         "gfd, efd = int(sys.argv[1]), int(sys.argv[2])\n"
                         "argv = sys.argv[3:]\n"
                         "os.set_inheritable(efd, False)\n"
@@ -17323,6 +17429,13 @@ def run_converge(
                         "        pass\n"
                         "if b != b'G':\n"
                         "    os._exit(126)\n"
+                        "for _sn in ('SIGPIPE', 'SIGXFZ', 'SIGXFSZ'):\n"
+                        "    _s = getattr(signal, _sn, None)\n"
+                        "    if _s is not None:\n"
+                        "        try:\n"
+                        "            signal.signal(_s, signal.SIG_DFL)\n"
+                        "        except OSError:\n"
+                        "            pass\n"
                         "try:\n"
                         "    os.execvp(argv[0], argv)\n"
                         "except OSError as exc:\n"
@@ -17332,9 +17445,18 @@ def run_converge(
                         "        pass\n"
                         "    os._exit(127)\n"
                     )
-                    gate_r, gate_w = os.pipe()
-                    exec_err_r, exec_err_w = os.pipe()
+                    gate_owned_fds: list[int] = []
                     try:
+                        try:
+                            gate_r, gate_w = os.pipe()
+                            gate_owned_fds.extend((gate_r, gate_w))
+                            exec_err_r, exec_err_w = os.pipe()
+                            gate_owned_fds.extend((exec_err_r, exec_err_w))
+                        except OSError as exc:
+                            raise DeviceValidateError(
+                                f"REFUSED: failed to allocate launch gate pipes: {exc}",
+                                code="io_error",
+                            ) from exc
                         try:
                             proc = subprocess.Popen(
                                 [
@@ -17359,16 +17481,22 @@ def run_converge(
                             ) from exc
                         finally:
                             for _cfd in (gate_r, exec_err_w):
-                                try:
-                                    os.close(_cfd)
-                                except OSError:
-                                    pass
+                                if _cfd in gate_owned_fds:
+                                    gate_owned_fds.remove(_cfd)
+                                    try:
+                                        os.close(_cfd)
+                                    except OSError:
+                                        pass
                         ack_ok = False
                         try:
                             os.write(pin_ctrl_w, f"PGID {proc.pid}\n".encode("ascii"))
                             ack_buf = b""
+                            ack_deadline = time.monotonic() + 5.0
                             while len(ack_buf) < 16:
-                                rlist, _, _ = select.select([pin_ack_r], [], [], 5.0)
+                                rem_a = ack_deadline - time.monotonic()
+                                if rem_a <= 0:
+                                    break
+                                rlist, _, _ = select.select([pin_ack_r], [], [], rem_a)
                                 if not rlist:
                                     break
                                 ch = os.read(pin_ack_r, 16 - len(ack_buf))
@@ -17381,53 +17509,58 @@ def run_converge(
                         except OSError:
                             ack_ok = False
                         if not ack_ok:
-                            try:
-                                os.close(gate_w)
-                            except OSError:
-                                pass
-                            gate_w = -1
-                            try:
-                                proc.wait(timeout=5.0)
-                            except subprocess.TimeoutExpired:
-                                _terminate_process_group(proc.pid, proc)
+                            if gate_w in gate_owned_fds:
+                                gate_owned_fds.remove(gate_w)
+                                try:
+                                    os.close(gate_w)
+                                except OSError:
+                                    pass
+                            _terminate_process_group(proc.pid, proc)
                             proc = None
                             raise DeviceValidateError(
                                 "REFUSED: Linux verified-workdir pin helper failed launch ownership handshake",
                                 code="integrity_error",
                             )
                         os.write(gate_w, b"G")
+                        gate_owned_fds.remove(gate_w)
                         os.close(gate_w)
-                        gate_w = -1
                         exec_err_chunks: list[bytes] = []
+                        exec_eof = False
+                        exec_deadline = time.monotonic() + 5.0
                         while True:
-                            rlist, _, _ = select.select([exec_err_r], [], [], 5.0)
+                            rem_e = exec_deadline - time.monotonic()
+                            if rem_e <= 0:
+                                break
+                            rlist, _, _ = select.select([exec_err_r], [], [], rem_e)
                             if not rlist:
                                 break
                             ch = os.read(exec_err_r, 256)
                             if not ch:
+                                exec_eof = True
                                 break
                             exec_err_chunks.append(ch)
-                        if exec_err_chunks:
-                            err_msg = b"".join(exec_err_chunks).decode("utf-8", "replace")
-                            try:
-                                proc.wait(timeout=5.0)
-                            except subprocess.TimeoutExpired:
-                                _terminate_process_group(proc.pid, proc)
+                        if not exec_eof or exec_err_chunks:
+                            # R37 H1: Unconfirmed exec (timeout before close-on-exec EOF) or exec error MUST
+                            # terminate & reap the process group WHILE STILL HOLDING ALL AUTHORITY LOCKS!
+                            _terminate_process_group(proc.pid, proc)
                             proc = None
+                            if exec_err_chunks:
+                                err_msg = b"".join(exec_err_chunks).decode("utf-8", "replace")
+                                raise DeviceValidateError(
+                                    f"REFUSED: failed to launch child command: {err_msg}",
+                                    code="io_error",
+                                )
                             raise DeviceValidateError(
-                                f"REFUSED: failed to launch child command: {err_msg}",
-                                code="io_error",
+                                "REFUSED: child launcher did not confirm exec before deadline; process group terminated under authority locks",
+                                code="timeout",
+                                exit_code=EXIT_TIMEOUT,
                             )
                     finally:
-                        if gate_w >= 0:
+                        for _gfd in gate_owned_fds:
                             try:
-                                os.close(gate_w)
+                                os.close(_gfd)
                             except OSError:
                                 pass
-                        try:
-                            os.close(exec_err_r)
-                        except OSError:
-                            pass
                 else:
                     try:
                         proc = subprocess.Popen(
@@ -17542,7 +17675,7 @@ def run_converge(
                 rc = raw_rc
 
             surviving_pgroup = proc is not None and _pgroup_liveness_state(proc.pid) != "dead"
-            report = {
+            report: dict[str, Any] = {
                 "status": "timeout" if timed_out else ("ok" if rc == 0 else "child_failed"),
                 "complete": (not timed_out) and (not received_signal) and (raw_rc >= 0),
                 "exit_code": rc,
@@ -17552,6 +17685,8 @@ def run_converge(
                 "signals_forwarded": received_signal,
                 "staging_retained_for_surviving_pgroup": surviving_pgroup,
             }
+            if surviving_pgroup and pin_pid is not None:
+                report["pin_helper_pid"] = pin_pid
             return rc, report
           finally:
             try:
@@ -17649,6 +17784,7 @@ def run_converge(
                         expected_dev=run_ns_dev,
                         expected_mnt_id=run_ns_mnt_id,
                         expected_root_ino=run_dir_ino,
+                        expected_cfkey_scratch_ino=run_cfkey_scratch_ino,
                     )
             finally:
                 if run_dfd is not None:

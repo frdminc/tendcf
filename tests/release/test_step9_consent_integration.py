@@ -23076,16 +23076,25 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         # Initialization state landed strictly in the ORIGINAL moved `.cfkey-init`, and replacement received ZERO writes!
         self.assertEqual((scratch_moved / "state" / "init.dat").read_text(encoding="ascii"), "PINNED-INIT")
         self.assertEqual(json.loads(repl_obs.read_text(encoding="utf-8")), ["replacement_sentinel.txt"])
+        # R37 H2: Replacement `.cfkey-init` AND its sentinel MUST STILL exist on disk AFTER BOTH wrapper teardown
+        # AND a subsequent collector pass!
+        self.assertTrue((phys_sc / "replacement_sentinel.txt").is_file())
+        self.assertEqual((phys_sc / "replacement_sentinel.txt").read_text(encoding="ascii"), "MUST-SURVIVE")
+        _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
+        self.assertTrue((phys_sc / "replacement_sentinel.txt").is_file())
+        self.assertEqual((phys_sc / "replacement_sentinel.txt").read_text(encoding="ascii"), "MUST-SURVIVE")
 
-        # R36 M2: Interrupted key initialization leaves `.cfkey-init` INSIDE the registered `run-*` directory;
-        # `_reclaim_abandoned_run_staging_dirs` reclaims it completely while preserving unrelated entries in `ns_dir`!
+        # R36 M2: Interrupted key initialization leaves `.cfkey-init` INSIDE the registered `run-*` directory with
+        # its persisted `cfkey_scratch_ino`; `_reclaim_abandoned_run_staging_dirs` reclaims it completely while
+        # preserving unrelated entries in `ns_dir`!
         unrelated = ns_dir / "keep-unrelated"
         unrelated.mkdir(mode=0o700)
         (unrelated / "keep.txt").write_text("unrelated", encoding="ascii")
         abandoned = ns_dir / "run-999998-cfkeycut"
         abandoned.mkdir(mode=0o700)
-        (abandoned / ".cfkey-init").mkdir(mode=0o700)
-        (abandoned / ".cfkey-init" / "state.tmp").write_bytes(b"partial-init")
+        abandoned_sc = abandoned / ".cfkey-init"
+        abandoned_sc.mkdir(mode=0o700)
+        (abandoned_sc / "state.tmp").write_bytes(b"partial-init")
         (abandoned / ".run.lock").write_bytes(b"")
         os.chmod(os.fspath(abandoned / ".run.lock"), 0o600)
         (abandoned / _DV._RUN_STAGING_META_NAME).write_text(
@@ -23096,6 +23105,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     "state": "launching",
                     "wrapper_pid": 999998,
                     "child_pgid": None,
+                    "cfkey_scratch_ino": os.lstat(os.fspath(abandoned_sc)).st_ino,
                     "boot_epoch": "00000000-0000-4000-8000-000000000000",
                 }
             ),
@@ -23105,6 +23115,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
         self.assertFalse(abandoned.exists())
         self.assertTrue((unrelated / "keep.txt").is_file())
+        self.assertTrue((phys_sc / "replacement_sentinel.txt").is_file())
 
     def test_r35_m1_surviving_worker_pin_helper_emits_zero_warnings_and_reaps_cleanly(self) -> None:
         st, _ = self._init_consented_device("state_r35_m1")
@@ -23195,22 +23206,66 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertFalse(Path(f"/proc/{pin_pid}").exists(), f"pin helper pid {pin_pid} was not reaped after worker exited")
 
-                # Subcase B (R36 M3): Repeated runs hosted under a Linux PR_SET_CHILD_SUBREAPER process MUST
-                # leave zero zombie pin helpers!
+                # Subcase B (R37 M4 + R36 M3): Under a Linux PR_SET_CHILD_SUBREAPER process, verify BOTH:
+                # 1. Repeated normal CLI runs leave zero adopted zombies;
+                # 2. A surviving worker outliving the CLI reports `pin_helper_pid` and is reaped cleanly (status 0)
+                #    under the explicit supervisor adoption contract once the worker exits;
+                # 3. A long-lived in-process API caller (`run_converge`) reaps `pin_helper_pid` automatically via
+                #    `_spawn_pin_reaper` once the surviving worker exits!
+                sub_ready = self.td / "r35_m1_sub_ready"
+                sub_stop = self.td / "r35_m1_sub_stop"
+                sub_exited = self.td / "r35_m1_sub_exited"
+                sub_worker = (
+                    "import pathlib, time\n"
+                    f"pathlib.Path({str(sub_ready)!r}).write_text('1', encoding='ascii')\n"
+                    f"stop = pathlib.Path({str(sub_stop)!r})\n"
+                    "end = time.monotonic() + 10.0\n"
+                    "while not stop.exists() and time.monotonic() < end: time.sleep(0.02)\n"
+                    f"pathlib.Path({str(sub_exited)!r}).write_text('1', encoding='ascii')\n"
+                )
+                sub_launcher = (
+                    "import subprocess, sys, time\n"
+                    f"subprocess.Popen([sys.executable, '-I', '-S', '-c', {sub_worker!r}], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                    "time.sleep(0.05)\n"
+                )
                 subreaper_code = (
-                    "import ctypes, os, pathlib, subprocess, sys, time\n"
+                    "import ctypes, json, os, pathlib, subprocess, sys, time\n"
                     "libc = ctypes.CDLL('libc.so.6')\n"
                     "assert libc.prctl(36, 1, 0, 0, 0) == 0\n"
                     f"st = {str(st)!r}; proj = {str(proj)!r}; val = {str(REPO / 'tools' / 'tendcf_validate.py')!r}\n"
                     "for _ in range(3):\n"
                     "    r = subprocess.run([sys.executable, '-I', '-S', '-W', 'error', val, 'run', '--state-dir', st, '--projection-out', proj, '--verified-policy-env', '--', sys.executable, '-I', '-S', '-c', 'pass'], capture_output=True, text=True, timeout=15.0, check=True)\n"
                     "    assert 'Warning' not in r.stderr\n"
-                    "# Check for any unreaped zombie children adopted by this subreaper (WNOHANG must return ChildProcessError/0)!\n"
                     "try:\n"
                     "    zpid, _ = os.waitpid(-1, os.WNOHANG)\n"
                     "except ChildProcessError:\n"
                     "    zpid = 0\n"
                     "assert zpid == 0, f'unreaped adopted child/zombie pid={zpid}'\n"
+                    "# Now launch a surviving worker outliving the CLI under this subreaper:\n"
+                    f"r_surv = subprocess.run([sys.executable, '-I', '-S', '-W', 'error', val, 'run', '--state-dir', st, '--projection-out', proj, '--verified-policy-env', '--', sys.executable, '-I', '-S', '-c', {sub_launcher!r}], capture_output=True, text=True, timeout=15.0, check=True)\n"
+                    "rep = json.loads(r_surv.stderr)\n"
+                    "assert rep['staging_retained_for_surviving_pgroup'] is True\n"
+                    "pin_p = rep['pin_helper_pid']\n"
+                    "assert isinstance(pin_p, int) and pin_p > 1\n"
+                    f"end = time.monotonic() + 5.0\n"
+                    f"while not pathlib.Path({str(sub_ready)!r}).exists() and time.monotonic() < end: time.sleep(0.02)\n"
+                    f"pathlib.Path({str(sub_stop)!r}).write_text('1', encoding='ascii')\n"
+                    f"end = time.monotonic() + 5.0\n"
+                    f"while not pathlib.Path({str(sub_exited)!r}).exists() and time.monotonic() < end: time.sleep(0.02)\n"
+                    "# Reap adopted descendants (surviving worker + pin_helper_pid) and confirm pin_helper_pid exits 0!\n"
+                    "reaped = {}\n"
+                    "deadline = time.monotonic() + 5.0\n"
+                    "while pin_p not in reaped and time.monotonic() < deadline:\n"
+                    "    try:\n"
+                    "        p, status = os.waitpid(-1, os.WNOHANG)\n"
+                    "    except ChildProcessError:\n"
+                    "        break\n"
+                    "    if p > 0:\n"
+                    "        reaped[p] = os.waitstatus_to_exitcode(status)\n"
+                    "    else:\n"
+                    "        time.sleep(0.05)\n"
+                    "assert reaped.get(pin_p) == 0, f'expected pin_helper_pid {pin_p} reaped with 0, got {reaped}'\n"
+                    "assert not pathlib.Path(f'/proc/{pin_p}').exists()\n"
                 )
                 sub_res = subprocess.run(
                     [sys.executable, "-I", "-S", "-W", "error", "-c", subreaper_code],
@@ -23494,22 +23549,53 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         wd_r = self.td / "r36_m1_wd_real"
         (wd_r / "data").mkdir(parents=True, mode=0o700)
         self._adopt_v1(st_real, rel_dir=rr, proj_out=wd_r / "data" / "host_specific.json", pol_link=wd_r / "inputs")
+        cf_cmd = [
+            real_cfa,
+            "--workdir",
+            str(wd_r),
+            "-K",
+            "-b",
+            "r36_explicit_only",
+            "--ignore-preferred-augments",
+            "-f",
+            str(wd_r / "inputs" / "tendcf_services.cf"),
+        ]
+        # R37 L1: Directly exercise `_build_cf_promises_prevalidate_argv` against the real trusted `cf-promises`
+        # binary on the same explicit-bundle fixture (proving `-b` without `-c` succeeds while `-c` fails)!
+        canon_cmd, _, _, _, _ = _DV._rewrite_run_command_args(
+            cf_cmd,
+            policy_symlink=wd_r / "inputs",
+            abs_pol=wd_r / "inputs",
+            run_policy_tree=st_real / "current" / "policy",
+            projection_out=wd_r / "data" / "host_specific.json",
+            abs_proj=wd_r / "data" / "host_specific.json",
+            run_projection_file=wd_r / "data" / "host_specific.json",
+            run_workdir=wd_r,
+            verified_policy_files=frozenset({"tendcf_services.cf"}),
+        )
+        probe_argv = _DV._build_cf_promises_prevalidate_argv(Path(real_cfp), canon_cmd)
+        self.assertIsNotNone(probe_argv)
+        assert probe_argv is not None
+        probe_env = dict(os.environ)
+        probe_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(wd_r)
+        probe_ok = subprocess.run(probe_argv, env=probe_env, capture_output=True, text=True, timeout=15.0, check=False)
+        self.assertEqual(probe_ok.returncode, 0, f"real cf-promises failed on builder argv {probe_argv!r}: {probe_ok.stdout!r} {probe_ok.stderr!r}")
+        probe_bad_c = subprocess.run(
+            [real_cfp, "-c", os.fspath(st_real / "current" / "policy" / "tendcf_services.cf")],
+            env=probe_env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        self.assertNotEqual(probe_bad_c.returncode, 0, "expected real cf-promises -c to fail without body common control")
+
         with mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(eff_bd)}, clear=False):
             rc_r, _ = _DV.run_converge(
                 st_real,
                 projection_out=wd_r / "data" / "host_specific.json",
                 policy_symlink=wd_r / "inputs",
-                command=[
-                    real_cfa,
-                    "--workdir",
-                    str(wd_r),
-                    "-K",
-                    "-b",
-                    "r36_explicit_only",
-                    "--ignore-preferred-augments",
-                    "-f",
-                    str(wd_r / "inputs" / "tendcf_services.cf"),
-                ],
+                command=cf_cmd,
                 allow_same_fs_anchor=True,
                 timeout_seconds=20.0,
             )
@@ -23547,6 +23633,285 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(rep["status"], "ok")
         self.assertFalse(marker.exists())
+
+    def test_r37_h1_linux_exec_timeout_and_delayed_ack_terminate_pgroup_under_locks(self) -> None:
+        from unittest import mock
+
+        if sys.platform != "linux":
+            self.skipTest("Linux post-exec gate launcher timeout/ACK test is Linux-specific")
+
+        st, _ = self._init_consented_device("state_r37_h1")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r37_h1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r37_h1_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        # Subcase A: Delayed exec (timeout waiting on `exec_err_r` before close-on-exec EOF) MUST NOT treat timeout
+        # as success — MUST terminate & reap the process group under locks and return `code="timeout"`!
+        orig_select = _DV.select.select
+        select_calls = [0]
+
+        def _timeout_on_exec_err_select(rlist: Any, wlist: Any, xlist: Any, timeout: Any = None) -> Any:
+            select_calls[0] += 1
+            # Call 1 = READY, Call 2 = ACK, Call 3 = exec_err_r!
+            if select_calls[0] == 3:
+                return ([], [], [])
+            return orig_select(rlist, wlist, xlist, timeout)
+
+        with (
+            mock.patch.object(_DV.select, "select", side_effect=_timeout_on_exec_err_select),
+            self.assertRaises(_DV.DeviceValidateError) as cm_to,
+        ):
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertEqual(cm_to.exception.code, "timeout")
+
+        # Subcase B: Delayed PGID ACK (timeout waiting on `pin_ack_r` for `ACK`) MUST abort BEFORE child execs!
+        ran_flag = self.td / "r37_h1_ack_ran"
+        select_calls_b = [0]
+
+        def _timeout_on_ack_select(rlist: Any, wlist: Any, xlist: Any, timeout: Any = None) -> Any:
+            select_calls_b[0] += 1
+            # Call 1 = READY, Call 2 = ACK!
+            if select_calls_b[0] == 2:
+                return ([], [], [])
+            return orig_select(rlist, wlist, xlist, timeout)
+
+        with (
+            mock.patch.object(_DV.select, "select", side_effect=_timeout_on_ack_select),
+            self.assertRaises(_DV.DeviceValidateError) as cm_ack,
+        ):
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    f"import pathlib; pathlib.Path({str(ran_flag)!r}).write_text('ran', encoding='ascii')",
+                ],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertEqual(cm_ack.exception.code, "integrity_error")
+        self.assertFalse(ran_flag.exists())
+
+        # Locks are cleanly released after both refusals!
+        rc_ok, _ = _DV.run_converge(
+            st,
+            projection_out=proj,
+            command=[sys.executable, "-I", "-S", "-c", "pass"],
+            verified_policy_env_contract=True,
+            allow_same_fs_anchor=True,
+            timeout_seconds=10.0,
+        )
+        self.assertEqual(rc_ok, 0)
+
+    def test_r37_m1_linux_pin_helper_closes_unrelated_inheritable_descriptors(self) -> None:
+        import select as _sel
+
+        if sys.platform != "linux":
+            self.skipTest("Linux pin helper inheritable descriptor closure test is Linux-specific")
+
+        st, _ = self._init_consented_device("state_r37_m1")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r37_m1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r37_m1_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        ready = self.td / "r37_m1_ready"
+        stop = self.td / "r37_m1_stop"
+        exited = self.td / "r37_m1_exited"
+        worker_code = (
+            "import pathlib, time\n"
+            f"pathlib.Path({str(ready)!r}).write_text('1', encoding='ascii')\n"
+            f"stop = pathlib.Path({str(stop)!r})\n"
+            "end = time.monotonic() + 10.0\n"
+            "while not stop.exists() and time.monotonic() < end: time.sleep(0.02)\n"
+            f"pathlib.Path({str(exited)!r}).write_text('1', encoding='ascii')\n"
+        )
+        launcher_code = (
+            "import subprocess, sys, time\n"
+            f"subprocess.Popen([sys.executable, '-I', '-S', '-c', {worker_code!r}], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "time.sleep(0.05)\n"
+        )
+        # Create an intentionally inheritable harmless pipe in the parent!
+        pr, pw = os.pipe()
+        os.set_inheritable(pw, True)
+        try:
+            rc, rep = _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", launcher_code],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(rep["staging_retained_for_surviving_pgroup"])
+            end = time.monotonic() + 5.0
+            while not ready.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists())
+            # Close writer in parent while BOTH pin helper and surviving worker are STILL alive!
+            os.close(pw)
+            pw = -1
+            # Reader MUST see immediate EOF (proving pin helper did NOT retain the unrelated inheritable pipe)!
+            rlist, _, _ = _sel.select([pr], [], [], 2.0)
+            self.assertTrue(bool(rlist), "unrelated inheritable pipe writer was leaked into pin helper!")
+            self.assertEqual(os.read(pr, 1), b"")
+        finally:
+            stop.write_text("1", encoding="ascii")
+            if pw >= 0:
+                try:
+                    os.close(pw)
+                except OSError:
+                    pass
+            try:
+                os.close(pr)
+            except OSError:
+                pass
+            end = time.monotonic() + 3.0
+            while not exited.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+
+    def test_r37_m2_linux_partial_descriptor_allocation_emfile_leaks_zero_fds(self) -> None:
+        from unittest import mock
+
+        if sys.platform != "linux":
+            self.skipTest("Linux pin/gate pipe allocation EMFILE test is Linux-specific")
+
+        st, _ = self._init_consented_device("state_r37_m2")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r37_m2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r37_m2_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        def _open_fd_count() -> int:
+            return len(os.listdir("/proc/self/fd"))
+
+        # Warm up once before measuring.
+        rc0, _ = _DV.run_converge(
+            st,
+            projection_out=proj,
+            command=[sys.executable, "-I", "-S", "-c", "pass"],
+            verified_policy_env_contract=True,
+            allow_same_fs_anchor=True,
+            timeout_seconds=10.0,
+        )
+        self.assertEqual(rc0, 0)
+        orig_pipe = _DV.os.pipe
+        orig_fcntl = _DV.fcntl.fcntl
+
+        # 1. EMFILE on 2nd `os.pipe()` during pin helper setup:
+        fds_before = _open_fd_count()
+        p_calls = [0]
+
+        def _fail_pipe_2() -> tuple[int, int]:
+            p_calls[0] += 1
+            if p_calls[0] == 2:
+                raise OSError(errno.EMFILE, "too many open files")
+            return orig_pipe()
+
+        with (
+            mock.patch.object(_DV.os, "pipe", side_effect=_fail_pipe_2),
+            self.assertRaises(_DV.DeviceValidateError) as cm1,
+        ):
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+            )
+        self.assertEqual(cm1.exception.code, "io_error")
+        self.assertEqual(_open_fd_count(), fds_before)
+
+        # 2. EMFILE on 3rd `fcntl(F_DUPFD_CLOEXEC)` during pin helper setup:
+        fds_before = _open_fd_count()
+        f_calls = [0]
+
+        def _fail_dup_3(fd: int, cmd: int, *args: Any) -> Any:
+            if cmd == fcntl.F_DUPFD_CLOEXEC:
+                f_calls[0] += 1
+                if f_calls[0] == 3:
+                    raise OSError(errno.EMFILE, "too many open files")
+            return orig_fcntl(fd, cmd, *args)
+
+        with (
+            mock.patch.object(_DV.fcntl, "fcntl", side_effect=_fail_dup_3),
+            self.assertRaises(_DV.DeviceValidateError) as cm2,
+        ):
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+            )
+        self.assertEqual(cm2.exception.code, "io_error")
+        self.assertEqual(_open_fd_count(), fds_before)
+
+        # 3. EMFILE on 2nd gate `os.pipe()` (4th `os.pipe()` overall):
+        fds_before = _open_fd_count()
+        p_calls_3 = [0]
+
+        def _fail_pipe_4() -> tuple[int, int]:
+            p_calls_3[0] += 1
+            if p_calls_3[0] == 4:
+                raise OSError(errno.EMFILE, "too many open files")
+            return orig_pipe()
+
+        with (
+            mock.patch.object(_DV.os, "pipe", side_effect=_fail_pipe_4),
+            self.assertRaises(_DV.DeviceValidateError) as cm3,
+        ):
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+            )
+        self.assertEqual(cm3.exception.code, "io_error")
+        self.assertEqual(_open_fd_count(), fds_before)
+
+    def test_r37_m3_linux_gate_launcher_restores_sigpipe_disposition_for_native_child(self) -> None:
+        if sys.platform != "linux":
+            self.skipTest("Linux Python gate launcher SIGPIPE restoration test is Linux-specific")
+
+        st, _ = self._init_consented_device("state_r37_m3")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r37_m3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r37_m3_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        # Direct native check: `/bin/sh` sends SIGPIPE to itself without modifying its inherited disposition:
+        # if SIGPIPE is SIG_DFL (restored!), `kill -PIPE $$` terminates `/bin/sh` with signal 13 -> rc 141;
+        # if SIGPIPE was left SIG_IGN by the Python relay, `kill -PIPE $$` is ignored and `/bin/sh` exits 42!
+        native_cmd = ["/bin/sh", "-c", "kill -PIPE $$; exit 42"]
+        direct = subprocess.run(native_cmd, check=False)
+        self.assertEqual(direct.returncode, -13, f"expected direct native Popen -13, got {direct.returncode}")
+
+        rc, rep = _DV.run_converge(
+            st,
+            projection_out=proj,
+            command=native_cmd,
+            verified_policy_env_contract=True,
+            allow_same_fs_anchor=True,
+            timeout_seconds=10.0,
+        )
+        # POSIX 128 + SIGPIPE (13) == 141 (NOT 42!) matching direct native Popen!
+        self.assertEqual(rc, 141, f"expected SIGPIPE exit 141 (not 42), got rc={rc}, rep={rep!r}")
+        self.assertFalse(rep["complete"])
 
 
 if __name__ == "__main__":
