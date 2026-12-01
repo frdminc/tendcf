@@ -3333,13 +3333,15 @@ def _rmtree_at_dfd(
     *,
     expected_dev: int | None = None,
     expected_mnt_id: int | None = None,
+    expected_root_ino: int | None = None,
     _depth: int = 0,
 ) -> bool:
-    """Recursively remove a child strictly within the staging filesystem & mount boundary (R26 H2 + R25 H4 + R24 H4).
+    """Recursively remove a child strictly within the staging filesystem & mount boundary (R30 H4 + R26 H2 + R25 H4 + R24 H4).
 
     Declines traversal across any mount boundary (different `st_dev`, Linux `mnt_id` mismatch or unavailable
-    Linux `mnt_id` including same-filesystem bind mounts, or parent `..` inode mismatch), leaving mount subtrees
-    untouched. Returns True iff `name` was removed (or already absent), False if skipped due to mount boundary or error.
+    Linux `mnt_id` including same-filesystem bind mounts, or parent `..` inode mismatch) and, when
+    `expected_root_ino` is given at `_depth == 0`, refuses to touch or delete any entry whose inode does not
+    match `expected_root_ino`. Returns True iff `name` was removed (or already absent), False otherwise.
     """
     if _depth > 64 or not name or name in (".", "..") or "/" in name or "\x00" in name:
         return False
@@ -3360,7 +3362,11 @@ def _rmtree_at_dfd(
         return True
     except OSError:
         return False
+    if _depth == 0 and expected_root_ino is not None and (st.st_dev != expected_dev or st.st_ino != expected_root_ino):
+        return False
     if not stat.S_ISDIR(st.st_mode):
+        if _depth == 0 and expected_root_ino is not None:
+            return False
         try:
             os.unlink(name, dir_fd=parent_dfd)
             return True
@@ -3376,6 +3382,8 @@ def _rmtree_at_dfd(
     try:
         st_c = os.fstat(cfd)
         if not stat.S_ISDIR(st_c.st_mode) or st_c.st_dev != expected_dev:
+            return False
+        if _depth == 0 and expected_root_ino is not None and st_c.st_ino != expected_root_ino:
             return False
         if require_mnt_id or expected_mnt_id is not None:
             child_mnt_id = _read_linux_fd_mount_id(cfd)
@@ -3405,6 +3413,15 @@ def _rmtree_at_dfd(
         os.close(cfd)
     if not all_removed:
         return False
+    if _depth == 0 and expected_root_ino is not None:
+        try:
+            cur_st = os.lstat(name, dir_fd=parent_dfd)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if cur_st.st_dev != expected_dev or cur_st.st_ino != expected_root_ino:
+            return False
     try:
         os.rmdir(name, dir_fd=parent_dfd)
         return True
@@ -8821,6 +8838,14 @@ def _get_device_boot_epoch() -> str:
     )
 
 
+def _get_device_boot_epoch_optional() -> str | None:
+    """Best-effort OS boot epoch for run-staging housekeeping; returns None instead of blocking convergence (R30 M3)."""
+    try:
+        return _get_device_boot_epoch()
+    except DeviceValidateError:
+        return None
+
+
 def _resolve_mono_and_boot_epoch(
     now_mono: float | None,
     boot_epoch: str | None,
@@ -9344,6 +9369,140 @@ def _verify_release_under_lock(
     )
 
 
+def _atomic_replace_symlink_at_dfd(parent_dfd: int, lname: str, target_str: str, *, label: str) -> None:
+    """Atomically replace symlink `lname` strictly relative to pinned `parent_dfd` (R30 H3)."""
+    if not lname or lname in (".", "..") or "/" in lname or "\x00" in lname:
+        raise DeviceValidateError(f"REFUSED: invalid symlink name {lname!r}", code="usage_error", exit_code=EXIT_USAGE)
+    tmp_name = f".{lname}.lnk-{os.getpid()}-{secrets.token_hex(8)}"
+    try:
+        st = os.lstat(lname, dir_fd=parent_dfd)
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            raise DeviceValidateError(
+                f"REFUSED: {label} is a real directory, not a symlink",
+                code="integrity_error",
+            )
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot inspect {label}: {exc}", code="io_error") from exc
+    try:
+        os.symlink(target_str, tmp_name, dir_fd=parent_dfd)
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot create temp symlink for {label}: {exc}", code="io_error") from exc
+    try:
+        os.replace(tmp_name, lname, src_dir_fd=parent_dfd, dst_dir_fd=parent_dfd)
+    except OSError as exc:
+        try:
+            os.unlink(tmp_name, dir_fd=parent_dfd)
+        except OSError:
+            pass
+        raise DeviceValidateError(f"REFUSED: atomic symlink replace failed for {label}: {exc}", code="io_error") from exc
+    _fsync_dir_fd_strict(parent_dfd, label=label)
+
+
+def _save_hwm_at_state_dfd(
+    state_dfd: int,
+    next_state: Any,
+    *,
+    expected_previous: Any | None = None,
+    require_expected_match: bool = False,
+) -> None:
+    """Atomically advance `hwm.json` strictly relative to pinned `state_dfd` under `.hwm.json.lock` (R30 H3)."""
+    lflags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        lfd = os.open(".hwm.json.lock", lflags, 0o600, dir_fd=state_dfd)
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot open high-water-mark lock on pinned state_dir: {exc}", code="tuf_error") from exc
+    try:
+        lst = os.fstat(lfd)
+        if not stat.S_ISREG(lst.st_mode):
+            raise DeviceValidateError("REFUSED: high-water-mark lock must be a regular file", code="tuf_error")
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        try:
+            existing: Any | None = None
+            try:
+                raw_hwm = _AE._read_regular_file_at(
+                    state_dfd,
+                    "hwm.json",
+                    max_bytes=65536,
+                    label="high-water-mark state",
+                    require_owned=True,
+                    require_private=False,
+                )
+            except FileNotFoundError:
+                raw_hwm = None
+            except (OSError, _AE.EnforcementError) as exc:
+                raise DeviceValidateError(f"REFUSED: cannot read hwm.json on pinned state_dir: {exc}", code="tuf_error") from exc
+            if raw_hwm is not None:
+                try:
+                    existing = _TUF.HighWaterMarkState.from_bytes(raw_hwm)
+                except _TUF.TufReleaseError as exc:
+                    raise DeviceValidateError(str(exc), code="tuf_error") from exc
+            if (expected_previous is not None or require_expected_match) and existing != expected_previous:
+                raise DeviceValidateError(
+                    "REFUSED: durable high-water-mark changed concurrently since verification (CAS mismatch)",
+                    code="tuf_error",
+                )
+            try:
+                _TUF._check_hwm_transition(existing, next_state)
+            except _TUF.TufReleaseError as exc:
+                raise DeviceValidateError(str(exc), code="tuf_error") from exc
+            _atomic_write_file_at_dfd(
+                state_dfd,
+                "hwm.json",
+                _TUF.jcs_bytes(next_state.to_dict()),
+                mode=0o600,
+                label="hwm.json",
+            )
+        finally:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(lfd)
+
+
+def _prune_old_generations_at_dfd(
+    gen_dfd: int,
+    *,
+    keep_active: str,
+    expected_dev: int,
+    expected_mnt_id: int | None,
+    max_retained: int = MAX_RETAINED_GENERATIONS,
+) -> None:
+    """Prune superseded committed generations strictly relative to pinned `gen_dfd` (R30 H3)."""
+    try:
+        names = list(os.listdir(gen_dfd))
+    except OSError:
+        return
+    committed: list[tuple[int, str]] = []
+    for name in names:
+        if name == keep_active or not GEN_DIR_NAME_RE.match(name):
+            continue
+        ver = int(name.split("-", 1)[0])
+        committed.append((ver, name))
+    committed.sort(reverse=True)
+    for _ver, old_name in committed[max(0, max_retained - 1) :]:
+        _rmtree_at_dfd(gen_dfd, old_name, expected_dev=expected_dev, expected_mnt_id=expected_mnt_id)
+
+
+def _assert_state_identity_unchanged(abs_state: Path, state_st: os.stat_result, *, phase: str) -> None:
+    """Verify `abs_state` still resolves to the exact pinned `(st_dev, st_ino)` before exposing outputs (R30 H3)."""
+    try:
+        live_st = os.stat(os.fspath(abs_state))
+    except OSError as exc:
+        raise DeviceValidateError(
+            f"REFUSED: state_dir unavailable {phase}: {exc}",
+            code="integrity_error",
+        ) from exc
+    if live_st.st_dev != state_st.st_dev or live_st.st_ino != state_st.st_ino:
+        raise DeviceValidateError(
+            f"REFUSED: state_dir volume identity changed {phase}; refusing to expose outputs",
+            code="integrity_error",
+        )
+
+
 def _commit_verified_generation_locked(
     abs_state: Path,
     vc: _VerifiedRelease,
@@ -9357,62 +9516,74 @@ def _commit_verified_generation_locked(
     after_current_swap_hook: Any | None = None,
 ) -> dict[str, Any]:
     """Atomically commit a verified release generation (`prepared + journal -> roots/ -> hwm.json -> trusted-root -> gen -> current`)."""
-    roots_dir = abs_state / "roots"
-    hwm_path = abs_state / "hwm.json"
 
-    def _commit_root_and_hwm() -> bool:
+    def _commit_root_and_hwm_at_dfd(s_dfd: int) -> bool:
         if vc.root_rotated:
-            _ensure_owned_private_dir(roots_dir, mode=0o700, label="roots")
-            for idx_r, rbytes in enumerate(vc.root_updates, start=vc.cur_root.version + 1):
-                _atomic_write_file_strict(roots_dir / f"{idx_r}.root.json", rbytes, mode=0o600)
+            r_dfd = _open_owned_subdir_at(s_dfd, "roots", label="roots", require_private=True, create_if_missing=True)
+            try:
+                for idx_r, rbytes in enumerate(vc.root_updates, start=vc.cur_root.version + 1):
+                    _atomic_write_file_at_dfd(r_dfd, f"{idx_r}.root.json", rbytes, mode=0o600, label=f"roots/{idx_r}.root.json")
+            finally:
+                os.close(r_dfd)
         hwm_changed = vc.prev_hwm != vc.verified.next_high_water_mark
         if hwm_changed:
-            try:
-                _TUF.save_high_water_mark(
-                    hwm_path,
-                    vc.verified.next_high_water_mark,
-                    expected_previous=vc.prev_hwm,
-                    require_expected_match=True,
-                )
-            except _TUF.TufReleaseError as exc:
-                raise DeviceValidateError(str(exc), code="tuf_error") from exc
+            _save_hwm_at_state_dfd(
+                s_dfd,
+                vc.verified.next_high_water_mark,
+                expected_previous=vc.prev_hwm,
+                require_expected_match=True,
+            )
         if vc.root_rotated:
-            _atomic_write_file_strict(abs_state / "trusted-root.json", vc.verified.root.raw_bytes, mode=0o600)
+            _atomic_write_file_at_dfd(
+                s_dfd,
+                "trusted-root.json",
+                vc.verified.root.raw_bytes,
+                mode=0o600,
+                label="trusted-root.json",
+            )
         return hwm_changed
 
-    if vc.same_release_as_hwm and vc.current_already_matches:
-        hwm_changed = _commit_root_and_hwm()
-        if after_hwm_hook is not None:
-            after_hwm_hook()
-        if projection_out is not None:
-            _atomic_write_file_strict(projection_out, vc.projection_bytes, mode=0o600, check_parent_owner=False)
-        if policy_symlink is not None:
-            _atomic_replace_symlink(
-                policy_symlink,
-                str(abs_state / "current" / "policy"),
-                check_parent_owner=False,
-            )
-        return {**vc.result_base, "status": "refreshed" if (hwm_changed or vc.root_rotated) else "unchanged"}
-
-    gen_root = abs_state / "gen"
-    _ensure_owned_private_dir(gen_root, mode=0o700, label="gen")
-    _cleanup_stale_tmp_generations(gen_root)
-    if actuation_id is not None:
-        prepared_name = f".prepared-{actuation_id}"
-        stage_dir = gen_root / prepared_name
-    else:
-        prepared_name = f".tmp-{vc.gen_name}-{os.getpid()}-{secrets.token_hex(6)}"
-        stage_dir = gen_root / prepared_name
-    # R29 H3 + R28 M5 + R27 H4: Pin state_dfd -> gen_dfd -> stage_dfd from exclusive `mkdir` through
-    # population, extraction, fsync, pre-HWM identity verification, and `os.replace(..., dir_fd=gen_dfd)` promotion!
+    # R30 H3: Pin `state_dfd` across ALL state mutations (roots, HWM, trusted-root, gen promotion, current symlink,
+    # and pruning) on BOTH the fast path and full generation commit path, refusing on identity divergence before outputs!
     state_dfd, state_st = _open_state_dir_matching_lock(abs_state)
     gen_dfd: int | None = None
     stage_dfd: int | None = None
     old_aside_name: str | None = None
     hwm_commit_started = False
+    created_stage_ino: int | None = None
     try:
-        gen_dfd = _open_owned_subdir_at(state_dfd, "gen", label="gen", require_private=True, create_if_missing=False)
+        if vc.same_release_as_hwm and vc.current_already_matches:
+            _assert_state_identity_unchanged(abs_state, state_st, phase="before HWM refresh")
+            hwm_changed = _commit_root_and_hwm_at_dfd(state_dfd)
+            if after_hwm_hook is not None:
+                after_hwm_hook()
+            _assert_state_identity_unchanged(abs_state, state_st, phase="before exposing outputs")
+            if projection_out is not None:
+                _atomic_write_file_strict(projection_out, vc.projection_bytes, mode=0o600, check_parent_owner=False)
+            if policy_symlink is not None:
+                _atomic_replace_symlink(
+                    policy_symlink,
+                    str(abs_state / "current" / "policy"),
+                    check_parent_owner=False,
+                )
+            return {**vc.result_base, "status": "refreshed" if (hwm_changed or vc.root_rotated) else "unchanged"}
+
+        gen_root = abs_state / "gen"
+        gen_dfd = _open_owned_subdir_at(state_dfd, "gen", label="gen", require_private=True, create_if_missing=True)
         gen_st = os.fstat(gen_dfd)
+        gen_mnt_id = _read_linux_fd_mount_id(gen_dfd)
+        try:
+            for existing_name in list(os.listdir(gen_dfd)):
+                if existing_name.startswith(".tmp-") or existing_name.startswith(".old-"):
+                    _rmtree_at_dfd(gen_dfd, existing_name, expected_dev=gen_st.st_dev, expected_mnt_id=gen_mnt_id)
+        except OSError:
+            pass
+        if actuation_id is not None:
+            prepared_name = f".prepared-{actuation_id}"
+            stage_dir = gen_root / prepared_name
+        else:
+            prepared_name = f".tmp-{vc.gen_name}-{os.getpid()}-{secrets.token_hex(6)}"
+            stage_dir = gen_root / prepared_name
         if actuation_id is not None:
             try:
                 os.lstat(prepared_name, dir_fd=gen_dfd)
@@ -9447,11 +9618,12 @@ def _commit_verified_generation_locked(
                 code="integrity_error",
             ) from exc
         stage_st = os.fstat(stage_dfd)
-        if not stat.S_ISDIR(stage_st.st_mode) or stage_st.st_uid != os.geteuid():
+        if not stat.S_ISDIR(stage_st.st_mode) or stage_st.st_uid != os.geteuid() or stage_st.st_dev != gen_st.st_dev:
             raise DeviceValidateError(
                 f"REFUSED: stage directory {prepared_name} ownership/type changed concurrently",
                 code="integrity_error",
             )
+        created_stage_ino = stage_st.st_ino
         os.fchmod(stage_dfd, 0o700)
         _fsync_dir_fd_strict(stage_dfd, label=prepared_name)
         _fsync_dir_fd_strict(gen_dfd, label="gen")
@@ -9491,7 +9663,7 @@ def _commit_verified_generation_locked(
             _fsync_dir_fd_strict(stage_dfd, label=prepared_name)
             _fsync_dir_fd_strict(gen_dfd, label="gen")
 
-            # R29 H3: Verify `state_dfd -> gen_dfd -> stage_dfd` relationship to locked `abs_state` BEFORE advancing HWM!
+            # R30 H3 + R29 H3: Verify `state_dfd -> gen_dfd -> stage_dfd` relationship to locked `abs_state` BEFORE advancing HWM!
             try:
                 live_state_st = os.stat(os.fspath(abs_state))
                 cur_gen_st = os.lstat("gen", dir_fd=state_dfd)
@@ -9515,7 +9687,7 @@ def _commit_verified_generation_locked(
                 )
 
             hwm_commit_started = True
-            _commit_root_and_hwm()
+            _commit_root_and_hwm_at_dfd(state_dfd)
             if after_hwm_hook is not None:
                 after_hwm_hook()
             final_exists = False
@@ -9533,13 +9705,16 @@ def _commit_verified_generation_locked(
                 after_gen_rename_hook()
         except BaseException:
             if actuation_id is None or not hwm_commit_started:
-                # R29 H3 + R27 H4: Route pre-HWM exception cleanup strictly through pinned `gen_dfd` (NEVER reopening `gen` by name)!
-                _rmtree_at_dfd(
-                    gen_dfd,
-                    prepared_name,
-                    expected_dev=gen_st.st_dev,
-                    expected_mnt_id=_read_linux_fd_mount_id(gen_dfd),
-                )
+                # R30 H4 + R29 H3: Clean up `prepared_name` strictly on pinned `gen_dfd` AND ONLY when the entry
+                # still matches our created stage's `(st_dev, st_ino)` — NEVER deleting an unfamiliar replacement!
+                if created_stage_ino is not None:
+                    _rmtree_at_dfd(
+                        gen_dfd,
+                        prepared_name,
+                        expected_dev=gen_st.st_dev,
+                        expected_mnt_id=gen_mnt_id,
+                        expected_root_ino=created_stage_ino,
+                    )
                 if old_aside_name is not None:
                     try:
                         os.lstat(vc.gen_name, dir_fd=gen_dfd)
@@ -9554,8 +9729,22 @@ def _commit_verified_generation_locked(
                 gen_dfd,
                 old_aside_name,
                 expected_dev=gen_st.st_dev,
-                expected_mnt_id=_read_linux_fd_mount_id(gen_dfd),
+                expected_mnt_id=gen_mnt_id,
             )
+
+        # R30 H3: Publish `current` symlink and prune old generations strictly relative to pinned `state_dfd`/`gen_dfd`,
+        # so root/HWM/gen/current ALWAYS land atomically on the SAME state volume!
+        _atomic_replace_symlink_at_dfd(state_dfd, "current", f"gen/{vc.gen_name}", label="state_dir/current")
+        _prune_old_generations_at_dfd(
+            gen_dfd,
+            keep_active=vc.gen_name,
+            expected_dev=gen_st.st_dev,
+            expected_mnt_id=gen_mnt_id,
+        )
+        if after_current_swap_hook is not None:
+            after_current_swap_hook()
+        # Refuse BEFORE exposing pathname-based outputs if `abs_state` diverged to a different volume!
+        _assert_state_identity_unchanged(abs_state, state_st, phase="before exposing outputs")
     finally:
         if stage_dfd is not None:
             os.close(stage_dfd)
@@ -9563,10 +9752,6 @@ def _commit_verified_generation_locked(
             os.close(gen_dfd)
         os.close(state_dfd)
 
-    _atomic_replace_symlink(abs_state / "current", f"gen/{vc.gen_name}")
-    _prune_old_generations(gen_root, keep_active=vc.gen_name)
-    if after_current_swap_hook is not None:
-        after_current_swap_hook()
     if projection_out is not None:
         _atomic_write_file_strict(projection_out, vc.projection_bytes, mode=0o600, check_parent_owner=False)
     if policy_symlink is not None:
@@ -13749,6 +13934,8 @@ def reconcile_device_actuation(
 
         proj_targets: list[tuple[Path, bool]] = []
         seen_proj: set[str] = set()
+        has_legacy_reserved_proj = False
+        legacy_prior_proj_existed = True
         if device_tx is not None and device_tx.get("promised_projection_out"):
             p_str = str(device_tx["promised_projection_out"])
             if not os.path.isabs(p_str):
@@ -13756,18 +13943,24 @@ def reconcile_device_actuation(
                     "REFUSED: anchored device_tx promised_projection_out must be an absolute path",
                     code="reconcile_ambiguous",
                 )
-            # R29 M4: Allow pre-upgrade journal promises ending in `.tendcf-output.lock` to reach branch
-            # selection so baseline aborts are never stranded and applied roll-forwards can migrate cleanly!
+            # R30 M4 + R29 M4: Allow pre-upgrade journal promises ending in `.tendcf-output.lock` to reach branch
+            # selection so baseline aborts and applied roll-forwards can migrate cleanly without touching live lock inodes!
             p_path = _resolve_output_abs_path(Path(p_str), label="promised_projection_out", allow_reserved_lock_name=True)
             assert p_path is not None
-            proj_targets.append((p_path, bool(device_tx.get("prior_projection_existed", True))))
+            prior_proj_ex = bool(device_tx.get("prior_projection_existed", True))
+            if _is_reserved_output_lock_name(p_path.name):
+                has_legacy_reserved_proj = True
+                legacy_prior_proj_existed = prior_proj_ex
+            proj_targets.append((p_path, prior_proj_ex))
             seen_proj.add(os.fspath(p_path))
         if abs_proj_arg is not None and os.fspath(abs_proj_arg) not in seen_proj:
-            proj_targets.append((abs_proj_arg, True))
+            proj_targets.append((abs_proj_arg, legacy_prior_proj_existed if has_legacy_reserved_proj else True))
             seen_proj.add(os.fspath(abs_proj_arg))
 
         pol_targets: list[tuple[Path, bool]] = []
         seen_pol: set[str] = set()
+        has_legacy_reserved_pol = False
+        legacy_prior_pol_existed = True
         if device_tx is not None and device_tx.get("promised_policy_symlink"):
             s_str = str(device_tx["promised_policy_symlink"])
             if not os.path.isabs(s_str):
@@ -13777,10 +13970,14 @@ def reconcile_device_actuation(
                 )
             s_path = _resolve_output_abs_path(Path(s_str), label="promised_policy_symlink", allow_reserved_lock_name=True)
             assert s_path is not None
-            pol_targets.append((s_path, bool(device_tx.get("prior_policy_symlink_existed", True))))
+            prior_pol_ex = bool(device_tx.get("prior_policy_symlink_existed", True))
+            if _is_reserved_output_lock_name(s_path.name):
+                has_legacy_reserved_pol = True
+                legacy_prior_pol_existed = prior_pol_ex
+            pol_targets.append((s_path, prior_pol_ex))
             seen_pol.add(os.fspath(s_path))
         if abs_pol_arg is not None and os.fspath(abs_pol_arg) not in seen_pol:
-            pol_targets.append((abs_pol_arg, True))
+            pol_targets.append((abs_pol_arg, legacy_prior_pol_existed if has_legacy_reserved_pol else True))
             seen_pol.add(os.fspath(abs_pol_arg))
 
         # R28 H1: Acquire canonical output locks for the COMPLETE set of journal-promised + CLI-supplied outputs,
@@ -14063,7 +14260,8 @@ def reconcile_device_actuation(
                     "REFUSED: --applied=true contradicts verified on-device state (device is still uninitialized)",
                     code="reconcile_state_mismatch",
                 )
-            # R29 H2: Inspect uninitialized output absence strictly relative to the locked parent descriptor!
+            # R30 M2/M4 + R29 H2: Inspect uninitialized output absence strictly relative to locked parent descriptors
+            # for BOTH projections AND promised policy links!
             for p_path, _ex in proj_targets:
                 pfd, owns_pfd = _resolve_locked_output_parent_fd(
                     p_path,
@@ -14073,7 +14271,7 @@ def reconcile_device_actuation(
                 )
                 try:
                     try:
-                        os.lstat(p_path.name, dir_fd=pfd)
+                        st_p = os.lstat(p_path.name, dir_fd=pfd)
                     except FileNotFoundError:
                         continue
                     except OSError as exc:
@@ -14081,8 +14279,56 @@ def reconcile_device_actuation(
                             f"REFUSED: cannot reconcile uninitialized first adoption: inconclusive lookup of {p_path} ({exc})",
                             code="reconcile_ambiguous",
                         ) from exc
+                    if (
+                        _is_reserved_output_lock_name(p_path.name)
+                        and stat.S_ISREG(st_p.st_mode)
+                        and st_p.st_size == 0
+                    ):
+                        if abs_proj_arg is not None:
+                            continue
+                        raise DeviceValidateError(
+                            f"REFUSED: legacy reserved projection path {p_path.name!r} is occupied by a live lock sidecar; "
+                            "re-run `reconcile` with a safe --projection-out destination to verify without touching the lock inode",
+                            code="reserved_output_migration_required",
+                        )
                     raise DeviceValidateError(
                         f"REFUSED: cannot reconcile uninitialized first adoption while projection output {p_path} exists",
+                        code="reconcile_ambiguous",
+                    )
+                finally:
+                    if owns_pfd:
+                        os.close(pfd)
+            for s_path, _ex in pol_targets:
+                pfd, owns_pfd = _resolve_locked_output_parent_fd(
+                    s_path,
+                    check_parent_owner=False,
+                    check_privileged_ancestors=True,
+                    label=f"parent of symlink {s_path.name}",
+                )
+                try:
+                    try:
+                        st_s = os.lstat(s_path.name, dir_fd=pfd)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        raise DeviceValidateError(
+                            f"REFUSED: cannot reconcile uninitialized first adoption: inconclusive lookup of policy_symlink {s_path} ({exc})",
+                            code="reconcile_ambiguous",
+                        ) from exc
+                    if (
+                        _is_reserved_output_lock_name(s_path.name)
+                        and stat.S_ISREG(st_s.st_mode)
+                        and st_s.st_size == 0
+                    ):
+                        if abs_pol_arg is not None:
+                            continue
+                        raise DeviceValidateError(
+                            f"REFUSED: legacy reserved policy_symlink path {s_path.name!r} is occupied by a live lock sidecar; "
+                            "re-run `reconcile` with a safe --policy-symlink destination to verify without touching the lock inode",
+                            code="reserved_output_migration_required",
+                        )
+                    raise DeviceValidateError(
+                        f"REFUSED: cannot reconcile uninitialized first adoption while policy symlink {s_path} exists",
                         code="reconcile_ambiguous",
                     )
                 finally:
@@ -14097,10 +14343,12 @@ def reconcile_device_actuation(
                     "REFUSED: --applied=true contradicts verified on-device state (current still matches prior baseline)",
                     code="reconcile_state_mismatch",
                 )
-            # R29 H2: Validate parent identity AND inspect projection & policy_symlink strictly through
+            # R30 M4 + R29 H2: Validate parent identity AND inspect projection & policy_symlink strictly through
             # the locked parent descriptors! Only confirmed FileNotFoundError satisfies optional outputs;
-            # parent replacement or inconclusive I/O preserves the pending record.
+            # live 0-byte lock sidecars at legacy reserved names preserve the lock inode and delegate baseline
+            # verification to an explicit safe CLI replacement (or refuse with `reserved_output_migration_required`).
             for p_path, must_exist in proj_targets:
+                is_legacy_reserved = _is_reserved_output_lock_name(p_path.name)
                 pfd, owns_pfd = _resolve_locked_output_parent_fd(
                     p_path,
                     check_parent_owner=False,
@@ -14118,12 +14366,12 @@ def reconcile_device_actuation(
                             require_private=False,
                         )
                     except FileNotFoundError:
-                        if must_exist:
-                            raise DeviceValidateError(
-                                f"REFUSED: cannot reconcile baseline branch while expected projection output {p_path} is missing",
-                                code="reconcile_ambiguous",
-                            )
-                        continue
+                        if (not must_exist) or (is_legacy_reserved and abs_proj_arg is not None):
+                            continue
+                        raise DeviceValidateError(
+                            f"REFUSED: cannot reconcile baseline branch while expected projection output {p_path} is missing",
+                            code="reconcile_ambiguous",
+                        )
                     except (OSError, _AE.EnforcementError) as exc:
                         raise DeviceValidateError(
                             f"REFUSED: cannot reconcile: unreadable projection_out ({exc})",
@@ -14132,13 +14380,23 @@ def reconcile_device_actuation(
                 finally:
                     if owns_pfd:
                         os.close(pfd)
-                if not hmac.compare_digest(proj_disk, current[4]):
+                if hmac.compare_digest(proj_disk, current[4]):
+                    continue
+                if is_legacy_reserved and len(proj_disk) == 0:
+                    if abs_proj_arg is not None:
+                        continue
                     raise DeviceValidateError(
-                        "REFUSED: cannot reconcile: projection_out diverges from verified baseline generation",
-                        code="reconcile_ambiguous",
+                        f"REFUSED: legacy reserved projection path {p_path.name!r} is occupied by a live lock sidecar; "
+                        "re-run `reconcile` with a safe --projection-out destination to verify baseline without touching the lock inode",
+                        code="reserved_output_migration_required",
                     )
+                raise DeviceValidateError(
+                    "REFUSED: cannot reconcile: projection_out diverges from verified baseline generation",
+                    code="reconcile_ambiguous",
+                )
             expected_pol_target = str(abs_state / "current" / "policy")
             for s_path, must_exist in pol_targets:
+                is_legacy_reserved = _is_reserved_output_lock_name(s_path.name)
                 pfd, owns_pfd = _resolve_locked_output_parent_fd(
                     s_path,
                     check_parent_owner=False,
@@ -14149,17 +14407,25 @@ def reconcile_device_actuation(
                     try:
                         st_s = os.lstat(s_path.name, dir_fd=pfd)
                     except FileNotFoundError:
-                        if must_exist:
-                            raise DeviceValidateError(
-                                f"REFUSED: cannot reconcile baseline branch while expected policy_symlink {s_path} is missing",
-                                code="reconcile_ambiguous",
-                            )
-                        continue
+                        if (not must_exist) or (is_legacy_reserved and abs_pol_arg is not None):
+                            continue
+                        raise DeviceValidateError(
+                            f"REFUSED: cannot reconcile baseline branch while expected policy_symlink {s_path} is missing",
+                            code="reconcile_ambiguous",
+                        )
                     except OSError as exc:
                         raise DeviceValidateError(
                             f"REFUSED: cannot reconcile: inconclusive lookup of policy_symlink ({exc})",
                             code="reconcile_ambiguous",
                         ) from exc
+                    if is_legacy_reserved and stat.S_ISREG(st_s.st_mode) and st_s.st_size == 0:
+                        if abs_pol_arg is not None:
+                            continue
+                        raise DeviceValidateError(
+                            f"REFUSED: legacy reserved policy_symlink path {s_path.name!r} is occupied by a live lock sidecar; "
+                            "re-run `reconcile` with a safe --policy-symlink destination to verify baseline without touching the lock inode",
+                            code="reserved_output_migration_required",
+                        )
                     if not stat.S_ISLNK(st_s.st_mode):
                         raise DeviceValidateError(
                             f"REFUSED: cannot reconcile: policy_symlink {s_path} diverges from baseline",
@@ -14622,103 +14888,396 @@ def _pick_private_run_temp_root(
     )
 
 
-def _reclaim_abandoned_run_staging_dirs(staging_root: Path) -> None:
-    """Reclaim abandoned `tendcf-run-policy-*` dirs left by abrupt wrapper death once their child pgroup exits (R29 M3).
+_RUN_STAGING_NS_PREFIX = "tendcf-run-v2-uid"
+_RUN_STAGING_META_NAME = ".tendcf-run-v2.json"
+_RUN_STAGING_META_KIND = "tendcf_run_staging_v2"
+_CFENGINE_STD_BINDIRS: tuple[Path, ...] = (
+    Path("/var/cfengine/bin"),
+    Path("/opt/tendcf/bin"),
+    Path("/usr/sbin"),
+    Path("/usr/bin"),
+    Path("/usr/local/sbin"),
+    Path("/usr/local/bin"),
+    Path("/opt/homebrew/bin"),
+    Path("/opt/homebrew/sbin"),
+)
+_CFENGINE_SIBLING_BINS: tuple[str, ...] = (
+    "cf-promises",
+    "cf-agent",
+    "cf-key",
+    "cf-execd",
+    "cf-monitord",
+    "cf-serverd",
+    "cf-runagent",
+    "cf-check",
+)
 
-    NEVER touches directories whose `.run.lock` is held (live wrapper) or whose recorded `.run.meta.json`
-    `child_pgid` is still alive in the current boot epoch (surviving child still reading its private verified inputs).
-    """
+
+def _ensure_versioned_run_staging_ns(staging_root: Path) -> Path:
+    """Create/validate a dedicated per-UID versioned staging namespace inside `staging_root` (R30 H6)."""
+    ns_name = f"{_RUN_STAGING_NS_PREFIX}{os.geteuid()}"
+    root_dfd = _open_dir_walk_fd(
+        staging_root,
+        label="run staging root",
+        require_owned=False,
+        check_privileged_ancestors=True,
+        allow_final_symlink=False,
+    )
     try:
-        root_dfd = _open_dir_walk_fd(
-            staging_root,
-            label="run staging root",
-            require_owned=False,
+        try:
+            os.mkdir(ns_name, 0o700, dir_fd=root_dfd)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise DeviceValidateError(
+                f"REFUSED: cannot create versioned run staging namespace {staging_root / ns_name}: {exc}",
+                code="integrity_error",
+            ) from exc
+    finally:
+        os.close(root_dfd)
+    ns_path = staging_root / ns_name
+    ns_dfd = _open_dir_walk_fd(
+        ns_path,
+        label="versioned run staging namespace",
+        require_owned=True,
+        require_private=True,
+        check_privileged_ancestors=True,
+        allow_final_symlink=False,
+    )
+    os.close(ns_dfd)
+    return Path(os.path.realpath(os.fspath(ns_path)))
+
+
+def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> None:
+    """Reclaim abandoned v2 `run-*` dirs inside our dedicated versioned namespace once their child pgroup exits (R30 H5/H6/M3).
+
+    NEVER deletes by prefix+age, NEVER touches legacy `tendcf-run-policy-*` dirs, NEVER deletes when boot identity
+    is unavailable or metadata cannot be read/validated, and preserves ambiguous same-boot `launching` runs for the
+    rest of the boot.
+    """
+    # R30 M3: Acquire boot identity BEFORE opening `ns_dfd`; skip reclamation gracefully if unavailable!
+    cur_boot = _get_device_boot_epoch_optional()
+    if cur_boot is None:
+        return
+    try:
+        ns_dfd = _open_dir_walk_fd(
+            staging_ns,
+            label="versioned run staging namespace",
+            require_owned=True,
+            require_private=True,
             check_privileged_ancestors=True,
             allow_final_symlink=False,
         )
     except (DeviceValidateError, OSError):
         return
-    euid = os.geteuid()
-    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    lflags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-    cur_boot = _get_device_boot_epoch()
     try:
-        root_st = os.fstat(root_dfd)
-        root_mnt_id = _read_linux_fd_mount_id(root_dfd)
+        euid = os.geteuid()
+        dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        lflags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        ns_st = os.fstat(ns_dfd)
+        ns_mnt_id = _read_linux_fd_mount_id(ns_dfd)
         try:
-            names = list(os.listdir(root_dfd))
+            names = list(os.listdir(ns_dfd))
         except OSError:
             return
         for name in names:
-            if not name.startswith("tendcf-run-policy-"):
+            if not name.startswith("run-"):
                 continue
             try:
-                st = os.lstat(name, dir_fd=root_dfd)
+                st = os.lstat(name, dir_fd=ns_dfd)
             except OSError:
                 continue
-            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != euid or st.st_dev != root_st.st_dev:
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != euid or st.st_dev != ns_st.st_dev:
                 continue
             try:
-                dfd = os.open(name, dflags, dir_fd=root_dfd)
+                dfd = os.open(name, dflags, dir_fd=ns_dfd)
             except OSError:
                 continue
             reclaim = False
             try:
-                lfd: int | None = None
+                # R30 H6: Positive registration evidence (`.run.lock` + `.tendcf-run-v2.json`) is MANDATORY!
                 try:
                     lfd = os.open(".run.lock", lflags, dir_fd=dfd)
-                except FileNotFoundError:
-                    # Only reclaim lockless orphan if stale (>10s old) so we never race a fresh mkdtemp.
-                    if (time.time() - st.st_mtime) > 10.0:
-                        reclaim = True
                 except OSError:
                     continue
-                if lfd is not None:
+                try:
+                    lst = os.fstat(lfd)
+                    if not stat.S_ISREG(lst.st_mode) or lst.st_uid != euid or lst.st_nlink != 1:
+                        continue
                     try:
-                        try:
-                            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        except (BlockingIOError, OSError):
-                            continue
-                        # Wrapper is dead; check whether its surviving child process group is still alive!
-                        child_still_alive = False
-                        try:
-                            meta_raw = _AE._read_regular_file_at(
-                                dfd,
-                                ".run.meta.json",
-                                max_bytes=4096,
-                                label=".run.meta.json",
-                                require_owned=True,
-                                require_private=True,
-                            )
-                            meta_doc = json.loads(meta_raw.decode("utf-8"))
-                            if isinstance(meta_doc, dict):
-                                m_boot = meta_doc.get("boot_epoch")
-                                m_pgid = meta_doc.get("child_pgid")
-                                if (
-                                    isinstance(m_boot, str)
-                                    and m_boot == cur_boot
-                                    and isinstance(m_pgid, int)
-                                    and not isinstance(m_pgid, bool)
-                                    and m_pgid > 1
-                                    and _pgroup_alive(m_pgid)
-                                ):
-                                    child_still_alive = True
-                        except (FileNotFoundError, OSError, ValueError, _AE.EnforcementError):
-                            pass
-                        if not child_still_alive:
+                        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except (BlockingIOError, OSError):
+                        continue
+                    # R30 H5/M3: Treat ANY unreadable, malformed, missing-boot, or ambiguous same-boot `launching`
+                    # metadata as a reason to DEFER deletion!
+                    try:
+                        meta_raw = _AE._read_regular_file_at(
+                            dfd,
+                            _RUN_STAGING_META_NAME,
+                            max_bytes=4096,
+                            label=_RUN_STAGING_META_NAME,
+                            require_owned=True,
+                            require_private=True,
+                        )
+                        meta_doc = json.loads(meta_raw.decode("utf-8"))
+                    except (FileNotFoundError, OSError, ValueError, _AE.EnforcementError):
+                        continue
+                    if (
+                        not isinstance(meta_doc, dict)
+                        or meta_doc.get("schema_version") != 2
+                        or meta_doc.get("kind") != _RUN_STAGING_META_KIND
+                    ):
+                        continue
+                    m_boot = meta_doc.get("boot_epoch")
+                    if not isinstance(m_boot, str) or not m_boot:
+                        continue
+                    if m_boot != cur_boot:
+                        reclaim = True
+                    else:
+                        m_state = meta_doc.get("state")
+                        m_pgid = meta_doc.get("child_pgid")
+                        if (
+                            m_state in ("running", "exited")
+                            and isinstance(m_pgid, int)
+                            and not isinstance(m_pgid, bool)
+                            and m_pgid > 1
+                            and not _pgroup_alive(m_pgid)
+                        ):
                             reclaim = True
-                    finally:
-                        try:
-                            fcntl.flock(lfd, fcntl.LOCK_UN)
-                        except OSError:
-                            pass
-                        os.close(lfd)
+                finally:
+                    try:
+                        fcntl.flock(lfd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    os.close(lfd)
             finally:
                 os.close(dfd)
             if reclaim:
-                _rmtree_at_dfd(root_dfd, name, expected_dev=root_st.st_dev, expected_mnt_id=root_mnt_id)
+                _rmtree_at_dfd(
+                    ns_dfd,
+                    name,
+                    expected_dev=ns_st.st_dev,
+                    expected_mnt_id=ns_mnt_id,
+                    expected_root_ino=st.st_ino,
+                )
     finally:
-        os.close(root_dfd)
+        os.close(ns_dfd)
+
+
+def _validate_trusted_cfengine_executable(bin_path: Path) -> Path | None:
+    """Validate that `bin_path` resolves to a trusted, non-writable regular executable (R30 H1)."""
+    euid = os.geteuid()
+    try:
+        if not bin_path.exists():
+            return None
+        real_p = Path(os.path.realpath(os.fspath(bin_path)))
+        r_dfd = _open_dir_walk_fd(
+            real_p.parent,
+            label="cfengine binary parent",
+            require_owned=False,
+            check_privileged_ancestors=True,
+            allow_final_symlink=False,
+        )
+        try:
+            r_dir_st = os.fstat(r_dfd)
+            if r_dir_st.st_mode & 0o002:
+                return None
+        finally:
+            os.close(r_dfd)
+        if bin_path.parent != real_p.parent:
+            p_dfd = _open_dir_walk_fd(
+                bin_path.parent,
+                label="cfengine bindir",
+                require_owned=False,
+                check_privileged_ancestors=True,
+                allow_final_symlink=True,
+            )
+            try:
+                p_dir_st = os.fstat(p_dfd)
+                if p_dir_st.st_mode & 0o002:
+                    return None
+            finally:
+                os.close(p_dfd)
+        st = os.lstat(os.fspath(real_p))
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if (st.st_mode & 0o111) == 0 or (st.st_mode & 0o022) != 0:
+            return None
+        if euid == 0:
+            if st.st_uid != 0:
+                return None
+        elif st.st_uid not in (0, euid):
+            return None
+        return real_p
+    except (DeviceValidateError, OSError):
+        return None
+
+
+def _find_trusted_cfengine_bins(
+    command: Sequence[str],
+    orig_workdirs: Sequence[Path],
+) -> dict[str, Path]:
+    """Locate trusted CFEngine runtime binaries (`cf-promises` + siblings) for private workdir staging (R30 H1)."""
+    candidates: list[Path] = []
+    if command:
+        c0 = command[0]
+        resolved0 = Path(c0) if "/" in c0 else (Path(shutil.which(c0)) if shutil.which(c0) else None)
+        if resolved0 is not None and resolved0.name.startswith("cf-"):
+            candidates.append(resolved0.parent)
+            try:
+                candidates.append(Path(os.path.realpath(os.fspath(resolved0))).parent)
+            except OSError:
+                pass
+    env_bindir = os.environ.get("TENDCF_CFENGINE_BINDIR", "").strip()
+    if env_bindir:
+        env_p = Path(env_bindir)
+        cf_p = _validate_trusted_cfengine_executable(env_p / "cf-promises")
+        if cf_p is None:
+            if command and Path(command[0]).name == "cf-agent":
+                raise DeviceValidateError(
+                    f"REFUSED: TENDCF_CFENGINE_BINDIR={env_bindir!r} does not contain a trusted cf-promises binary",
+                    code="integrity_error",
+                )
+        else:
+            bins: dict[str, Path] = {"cf-promises": cf_p}
+            for bname in _CFENGINE_SIBLING_BINS:
+                if bname in bins:
+                    continue
+                sib = _validate_trusted_cfengine_executable(env_p / bname)
+                if sib is not None:
+                    bins[bname] = sib
+            return bins
+    for wd in orig_workdirs:
+        candidates.append(wd / "bin")
+    which_promises = shutil.which("cf-promises")
+    if which_promises:
+        wp = Path(which_promises)
+        candidates.append(wp.parent)
+        try:
+            candidates.append(Path(os.path.realpath(os.fspath(wp))).parent)
+        except OSError:
+            pass
+    candidates.extend(_CFENGINE_STD_BINDIRS)
+
+    seen: set[str] = set()
+    for cand in candidates:
+        key = os.fspath(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        cf_p = _validate_trusted_cfengine_executable(cand / "cf-promises")
+        if cf_p is None:
+            continue
+        bins = {"cf-promises": cf_p}
+        for bname in _CFENGINE_SIBLING_BINS:
+            if bname in bins:
+                continue
+            sib = _validate_trusted_cfengine_executable(cand / bname)
+            if sib is not None:
+                bins[bname] = sib
+        return bins
+    return {}
+
+
+def _stage_cfengine_runtime(
+    outer: Path,
+    *,
+    command: Sequence[str],
+    orig_workdirs: Sequence[Path],
+) -> None:
+    """Populate CFEngine workdir runtime subdirs (`state/`, `tmp/`, `ppkeys/`, `bin/cf-promises`) in `outer` (R30 H1)."""
+    for sub in ("state", "tmp", "ppkeys", "bin"):
+        os.mkdir(os.fspath(outer / sub), 0o700)
+    is_cf_agent = bool(command) and Path(command[0]).name == "cf-agent"
+    cf_bins = _find_trusted_cfengine_bins(command, orig_workdirs)
+    for bname, target_real in cf_bins.items():
+        os.symlink(os.fspath(target_real), os.fspath(outer / "bin" / bname))
+    if is_cf_agent and "cf-promises" not in cf_bins:
+        raise DeviceValidateError(
+            "REFUSED: cf-agent requires a trusted cf-promises binary in private workdir/bin for pre-validation",
+            code="integrity_error",
+        )
+
+    copied_priv = False
+    for wd in orig_workdirs:
+        src_ppkeys = wd / "ppkeys"
+        if not src_ppkeys.is_dir():
+            continue
+        try:
+            pk_dfd = _open_dir_walk_fd(
+                src_ppkeys,
+                label="source ppkeys",
+                require_owned=True,
+                require_private=True,
+                check_privileged_ancestors=True,
+                allow_final_symlink=False,
+            )
+        except (DeviceValidateError, OSError):
+            continue
+        try:
+            priv_raw = _AE._read_regular_file_at(
+                pk_dfd,
+                "localhost.priv",
+                max_bytes=65536,
+                label="ppkeys/localhost.priv",
+                require_owned=True,
+                require_private=True,
+            )
+            pub_raw = _AE._read_regular_file_at(
+                pk_dfd,
+                "localhost.pub",
+                max_bytes=65536,
+                label="ppkeys/localhost.pub",
+                require_owned=True,
+                require_private=False,
+            )
+            _atomic_write_file_strict(outer / "ppkeys" / "localhost.priv", priv_raw, mode=0o600, check_parent_owner=True)
+            _atomic_write_file_strict(outer / "ppkeys" / "localhost.pub", pub_raw, mode=0o600, check_parent_owner=True)
+            copied_priv = True
+            break
+        except (FileNotFoundError, OSError, _AE.EnforcementError):
+            continue
+        finally:
+            os.close(pk_dfd)
+
+    needs_key_init = is_cf_agent or (
+        "cf-key" in cf_bins and any(a == "--workdir" or a.startswith("--workdir=") for a in command)
+    )
+    if not copied_priv and needs_key_init:
+        cf_key_bin = cf_bins.get("cf-key")
+        if cf_key_bin is None:
+            if is_cf_agent:
+                raise DeviceValidateError(
+                    "REFUSED: cf-agent requires existing trusted ppkeys or trusted cf-key to initialize private workdir",
+                    code="integrity_error",
+                )
+        else:
+            key_env = dict(os.environ)
+            key_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(outer)
+            try:
+                res_key = subprocess.run(
+                    [os.fspath(cf_key_bin)],
+                    env=key_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15.0,
+                    close_fds=True,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                if is_cf_agent:
+                    raise DeviceValidateError(
+                        f"REFUSED: cf-key failed while initializing private workdir ppkeys: {exc}",
+                        code="integrity_error",
+                    ) from exc
+            else:
+                if is_cf_agent and (
+                    res_key.returncode != 0 or not (outer / "ppkeys" / "localhost.priv").is_file()
+                ):
+                    raise DeviceValidateError(
+                        "REFUSED: cf-key did not initialize private workdir ppkeys/localhost.priv",
+                        code="integrity_error",
+                    )
 
 
 def _rewrite_run_command_args(
@@ -14732,7 +15291,7 @@ def _rewrite_run_command_args(
     run_projection_file: Path,
     run_workdir: Path,
 ) -> tuple[list[str], bool, bool]:
-    """Rewrite exact/prefix argv references to policy_symlink, projection_out, and CFEngine workdir onto private per-run paths (R29 H1/H4 + R27 H2/H3)."""
+    """Rewrite exact/prefix/`--flag=` argv references to policy_symlink, projection_out, and CFEngine workdir onto private per-run paths (R30 H1/H2 + R29 H1/H4)."""
     pol_prefixes: list[str] = []
     if abs_pol is not None:
         for p in (abs_pol, policy_symlink):
@@ -14760,54 +15319,41 @@ def _rewrite_run_command_args(
     pol_target = os.fspath(run_policy_tree).rstrip("/")
     proj_target = os.fspath(run_projection_file)
     wd_target = os.fspath(run_workdir).rstrip("/")
+
+    def _rewrite_value(val: str) -> tuple[str, bool, bool]:
+        for pref in pol_prefixes:
+            if val == pref:
+                return pol_target, True, False
+            if val.startswith(pref + "/"):
+                return pol_target + val[len(pref):], True, False
+        for pe in proj_exact:
+            if val == pe:
+                return proj_target, False, True
+        for wd in workdir_exact:
+            if val == wd:
+                return wd_target, False, True
+            if val.startswith(wd + "/"):
+                suffix = val[len(wd):]
+                if suffix == "/data/host_specific.json":
+                    return proj_target, False, True
+                if suffix == "/inputs" or suffix.startswith("/inputs/"):
+                    return wd_target + suffix, True, False
+        return val, False, False
+
     out: list[str] = []
     pol_bound = False
     proj_bound = False
     for arg in command:
-        replaced = arg
-        matched = False
-        for pref in pol_prefixes:
-            if arg == pref:
-                replaced = pol_target
-                matched = True
-                pol_bound = True
-                break
-            if arg.startswith(pref + "/"):
-                replaced = pol_target + arg[len(pref):]
-                matched = True
-                pol_bound = True
-                break
-        if not matched:
-            for pe in proj_exact:
-                if arg == pe:
-                    replaced = proj_target
-                    matched = True
-                    proj_bound = True
-                    break
-        if not matched and workdir_exact:
-            for wd in workdir_exact:
-                if arg == wd:
-                    replaced = wd_target
-                    matched = True
-                    proj_bound = True
-                    break
-                if arg == f"--workdir={wd}":
-                    replaced = f"--workdir={wd_target}"
-                    matched = True
-                    proj_bound = True
-                    break
-                if arg.startswith(wd + "/"):
-                    suffix = arg[len(wd):]
-                    if suffix == "/data/host_specific.json":
-                        replaced = proj_target
-                        matched = True
-                        proj_bound = True
-                        break
-                    if suffix == "/inputs" or suffix.startswith("/inputs/"):
-                        replaced = wd_target + suffix
-                        matched = True
-                        pol_bound = True
-                        break
+        replaced, p_b, pr_b = _rewrite_value(arg)
+        if not (p_b or pr_b) and arg.startswith("--") and "=" in arg:
+            flag_part, val_part = arg.split("=", 1)
+            new_val, p_b, pr_b = _rewrite_value(val_part)
+            if p_b or pr_b:
+                replaced = f"{flag_part}={new_val}"
+        if p_b:
+            pol_bound = True
+        if pr_b:
+            proj_bound = True
         out.append(replaced)
     return out, pol_bound, proj_bound
 
@@ -14824,7 +15370,18 @@ def run_converge(
     allow_same_fs_anchor: bool = False,
     timeout_seconds: float = 300.0,
 ) -> tuple[int, dict[str, Any]]:
-    """Non-blocking `flock` convergence wrapper (`tendcf-validate-proposal-2026-11-03.md` §1)."""
+    """Non-blocking `flock` convergence wrapper (`tendcf-validate-proposal-2026-11-03.md` §1).
+
+    Verified-input & surviving-worker ownership contract (R30 H1/H2/H5/H6/M1/M3):
+    - Every launch MUST bind the private verified projection/workdir (via rewritten argv paths or explicit
+      `verified_policy_env_contract=True` / `--verified-policy-env`), and when `policy_symlink` is supplied MUST
+      also bind policy.
+    - The child runs in its own session/process group (`start_new_session=True`, `close_fds=True`). Output locks are
+      NOT inherited by children. Surviving workers that stay in the child's process group retain access to the
+      private verified staging tree after wrapper exit (normal or abrupt) until the process group exits, at which
+      point subsequent runs reclaim the directory from the dedicated versioned namespace. Workers that detach into
+      a separate process group are outside tracked ownership and are not supported.
+    """
     if not command:
         raise DeviceValidateError("REFUSED: run requires a child command after '--'", code="usage_error", exit_code=EXIT_USAGE)
     if timeout_seconds <= 0:
@@ -14842,10 +15399,11 @@ def run_converge(
         with _acquire_output_locks((abs_proj, abs_pol), nonblocking=True) as out_locked:
           if not out_locked:
               return EXIT_OK, {"status": "locked_skip", "reason": "output lock held by another convergence run or apply"}
-          # R29 H1/H4/M3 + R27 H1/H2/H3/M1 + R26 H4/H5/M1: Pin state-lock-matched `run_state_dfd` from verification through launch.
+          # R30 H1-H6/M1/M3 + R29 H1/H4/M3: Pin state-lock-matched `run_state_dfd` from verification through launch.
           run_state_dfd, run_state_st = _open_state_dir_matching_lock(abs_state)
           run_policy_outer: Path | None = None
           run_lock_fd: int | None = None
+          proc: subprocess.Popen[Any] | None = None
           try:
             cfg = _load_device_config(abs_state)
             hwm_path = abs_state / "hwm.json"
@@ -14955,7 +15513,6 @@ def run_converge(
                     early_signals.append(signum)
 
             prev_handlers: dict[int, Any] = {}
-            proc: subprocess.Popen[Any] | None = None
             timed_out = False
 
             def _install_fwd_handlers() -> None:
@@ -14977,23 +15534,27 @@ def run_converge(
                         code="anchor_authority_mismatch",
                     )
 
-            def _write_run_meta(outer: Path, *, child_pgid: int | None) -> None:
+            def _write_run_meta(outer: Path, *, state: str, child_pgid: int | None) -> None:
                 meta_bytes = json.dumps(
                     {
+                        "schema_version": 2,
+                        "kind": _RUN_STAGING_META_KIND,
+                        "state": state,
                         "wrapper_pid": os.getpid(),
                         "child_pgid": child_pgid,
-                        "boot_epoch": _get_device_boot_epoch(),
+                        "boot_epoch": _get_device_boot_epoch_optional(),
                     },
                     sort_keys=True,
                 ).encode("utf-8")
-                _atomic_write_file_strict(outer / ".run.meta.json", meta_bytes, mode=0o600, check_parent_owner=True)
+                _atomic_write_file_strict(outer / _RUN_STAGING_META_NAME, meta_bytes, mode=0o600, check_parent_owner=True)
 
             def _stage_private_inputs() -> tuple[Path, Path, Path]:
                 nonlocal run_policy_outer, run_lock_fd
                 tmp_root = _pick_private_run_temp_root(abs_state, abs_proj=abs_proj, abs_pol=abs_pol)
-                # R29 M3: Reclaim abandoned staging dirs whose wrapper died AND child process group exited!
-                _reclaim_abandoned_run_staging_dirs(tmp_root)
-                outer = Path(tempfile.mkdtemp(prefix="tendcf-run-policy-", dir=os.fspath(tmp_root)))
+                # R30 H6/M3: Create/validate dedicated versioned namespace and reclaim only positively registered dead v2 runs!
+                staging_ns = _ensure_versioned_run_staging_ns(tmp_root)
+                _reclaim_abandoned_run_staging_dirs(staging_ns)
+                outer = Path(tempfile.mkdtemp(prefix="run-", dir=os.fspath(staging_ns)))
                 # R27 M1: Register cleanup target IMMEDIATELY after mkdtemp so ANY mid-extraction/verification
                 # failure ALWAYS removes `outer` in the enclosing `finally` block!
                 run_policy_outer = outer
@@ -15002,17 +15563,23 @@ def run_converge(
                 lfd = os.open(os.fspath(outer / ".run.lock"), lflags, 0o600)
                 run_lock_fd = lfd
                 fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                _write_run_meta(outer, child_pgid=None)
+                # R30 H5: Durably mark `state="launching"` BEFORE launching child; preserved for the entire boot
+                # if wrapper dies or post-launch metadata publication fails!
+                _write_run_meta(outer, state="launching", child_pgid=None)
                 inner = outer / "policy"
                 extract_verified_policy_tar_bytes(tar_bytes_run, inner)
                 verify_extracted_policy_tree(inner, tar_bytes_run)
-                # R29 H1: Populate complete CFEngine-compatible private workdir layout:
-                # `<outer>/inputs -> policy` and `<outer>/data/host_specific.json` (0600 inside 0700 `data/`).
+                # R30 H1 + R29 H1: Populate complete CFEngine-compatible private workdir layout:
+                # `inputs -> policy`, `data/host_specific.json` (0600), `state/`, `tmp/`, `ppkeys/`, and `bin/cf-promises`!
                 os.symlink("policy", os.fspath(outer / "inputs"))
                 data_dir = outer / "data"
                 os.mkdir(os.fspath(data_dir), 0o700)
                 run_proj_file = data_dir / "host_specific.json"
                 _atomic_write_file_strict(run_proj_file, projection_bytes, mode=0o600, check_parent_owner=True)
+                orig_workdirs: list[Path] = []
+                if abs_proj is not None and abs_proj.parent.name == "data" and abs_proj.parent.parent != abs_proj.parent:
+                    orig_workdirs.append(abs_proj.parent.parent)
+                _stage_cfengine_runtime(outer, command=command, orig_workdirs=orig_workdirs)
                 # Ensure outer 0700 privacy barrier was never widened during extraction (R26 M1).
                 outer_mode = stat.S_IMODE(os.lstat(os.fspath(outer)).st_mode)
                 if outer_mode != 0o700:
@@ -15021,27 +15588,31 @@ def run_converge(
 
             def _publish_durable_outputs_and_launch() -> None:
                 nonlocal proc
-                # R29 H1 + R28 H2 + R27 H2: When `policy_symlink` is supplied, require BOTH policy AND
-                # workdir/projection to be explicitly bound to the private verified inputs (via rewritten argv
-                # arguments OR explicit `verified_policy_env_contract=True` / `--verified-policy-env`).
-                if abs_pol is not None:
-                    _, pol_argv_bound, proj_argv_bound = _rewrite_run_command_args(
-                        command,
-                        policy_symlink=policy_symlink,
-                        abs_pol=abs_pol,
-                        run_policy_tree=Path("/"),
-                        projection_out=projection_out,
-                        abs_proj=abs_proj,
-                        run_projection_file=Path("/"),
-                        run_workdir=Path("/"),
+                # R30 H2 + R29 H1 + R28 H2: ALWAYS require verified projection/workdir binding on EVERY launch
+                # (independently of `--policy-symlink`), and ALSO require policy binding whenever `--policy-symlink` is given!
+                _, pol_argv_bound, proj_argv_bound = _rewrite_run_command_args(
+                    command,
+                    policy_symlink=policy_symlink,
+                    abs_pol=abs_pol,
+                    run_policy_tree=Path("/"),
+                    projection_out=projection_out,
+                    abs_proj=abs_proj,
+                    run_projection_file=Path("/"),
+                    run_workdir=Path("/"),
+                )
+                projection_bound = proj_argv_bound or bool(verified_policy_env_contract)
+                if not projection_bound:
+                    raise DeviceValidateError(
+                        "REFUSED: `run` requires binding the verified projection/workdir to private verified inputs "
+                        "(pass --projection-out or its CFEngine workdir as an argv argument, or opt in explicitly via --verified-policy-env)",
+                        code="unverified_policy_consumer",
                     )
+                if abs_pol is not None:
                     policy_bound = pol_argv_bound or bool(verified_policy_env_contract)
-                    projection_bound = proj_argv_bound or bool(verified_policy_env_contract)
-                    if not (policy_bound and projection_bound):
+                    if not policy_bound:
                         raise DeviceValidateError(
-                            "REFUSED: --policy-symlink supplied to `run` without binding both policy and projection/workdir "
-                            "to private verified inputs (pass policy + --workdir/projection paths as argv arguments, or opt in "
-                            "explicitly via --verified-policy-env)",
+                            "REFUSED: --policy-symlink supplied to `run` without binding policy to private verified inputs "
+                            "(pass policy_symlink path as an argv argument, or opt in explicitly via --verified-policy-env)",
                             code="unverified_policy_consumer",
                         )
                 run_workdir, run_policy_tree, run_proj_file = _stage_private_inputs()
@@ -15093,9 +15664,10 @@ def run_converge(
                 except OSError as exc:
                     raise DeviceValidateError(f"REFUSED: failed to launch child command: {exc}", code="io_error") from exc
                 child_pgid_box[0] = proc.pid
-                # R29 M3: Record child process group so post-SIGKILL reclamation preserves inputs until child exits!
+                # R30 H5: Record `state="running"` + `child_pgid`; if this write fails, durable `state="launching"`
+                # remains on disk and preserves the staging tree for the rest of the boot!
                 try:
-                    _write_run_meta(run_workdir, child_pgid=proc.pid)
+                    _write_run_meta(run_workdir, state="running", child_pgid=proc.pid)
                 except (OSError, DeviceValidateError):
                     pass
 
@@ -15190,6 +15762,7 @@ def run_converge(
             else:
                 rc = raw_rc
 
+            surviving_pgroup = proc is not None and _pgroup_alive(proc.pid)
             report = {
                 "status": "timeout" if timed_out else ("ok" if rc == 0 else "child_failed"),
                 "complete": (not timed_out) and (not received_signal) and (raw_rc >= 0),
@@ -15198,11 +15771,13 @@ def run_converge(
                 "release_version": meta.release_version,
                 "projection_sha256": meta.projection_sha256,
                 "signals_forwarded": received_signal,
+                "staging_retained_for_surviving_pgroup": surviving_pgroup,
             }
             return rc, report
           finally:
             try:
-                if run_policy_outer is not None:
+                # R30 M1: Defer staging removal when surviving consumers remain in the launched child's process group!
+                if run_policy_outer is not None and not (proc is not None and _pgroup_alive(proc.pid)):
                     shutil.rmtree(os.fspath(run_policy_outer), ignore_errors=True)
             finally:
                 if run_lock_fd is not None:
@@ -15604,7 +16179,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument(
         "--verified-policy-env",
         action="store_true",
-        help="Explicitly declare that the child reads its verified policy tree from TENDCF_VERIFIED_POLICY_DIR",
+        help=(
+            "Explicitly declare that the child reads its private verified inputs from "
+            "TENDCF_VERIFIED_WORKDIR / TENDCF_VERIFIED_POLICY_DIR / TENDCF_VERIFIED_PROJECTION_FILE"
+        ),
     )
     p_run.add_argument("--rollback-anchor", type=Path, default=None)
     p_run.add_argument("--timeout", type=float, default=300.0)
