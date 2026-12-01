@@ -4,10 +4,12 @@ Harnesses and committed records for two checks in the
 [implementation queue](https://github.com/frdminc/tendcf/issues/137#issuecomment-7266179727):
 
 - **Observation 1 (second run, drift, missing/unreadable inventory, scheduled `cf-execd`)**
-  now has both an unprivileged same-machine fixture (`obs1_apply_drift.py`) and
-  a live disposable macOS state-1 VM runner (`vm_obs1_apply_drift.py`) that runs
-  the pinned CFEngine fork build as `root` against real `launchd` and
-  `cf-execd` with a host-side read-only observer over pinned SSH.
+  now has an unprivileged same-machine fixture (`obs1_apply_drift.py`), a live
+  disposable macOS state-1 VM runner (`vm_obs1_apply_drift.py`, real `launchd`),
+  and a live disposable Linux `systemd` root VM runner
+  (`linux_vm_obs1_apply_drift.py`, real PID 1 `systemd`), both running the
+  pinned CFEngine fork build as `root` against real service managers and
+  `cf-execd` with independent read-only observers.
 - **Observation 2 (interrupted accept/refuse)** (`obs2_interrupt.py`) remains a
   same-machine fixture only: no VM, Android device or human reader took part,
   and its queue box remains open pending Step 9.
@@ -17,6 +19,9 @@ Nothing in `obs1_apply_drift.py`, `obs2_interrupt.py`, `smoke.py` or
 `vm_obs1_apply_drift.py` is operator-invoked only; it never runs in CI and
 operates exclusively on a fresh disposable `tart` clone of `state1-golden`
 (stopped and deleted in `finally:`) via `deploy/darwin/state1-vm/state1_vm.py`.
+`linux_vm_obs1_apply_drift.py` runs only on disposable Linux `systemd` VMs
+(requiring explicit `--allow-system-mutation` plus clean-state pre-flight
+refusals) and executes on the `ubuntu-24.04` VM leg of `.github/workflows/linux.yml`.
 
 ## Run
 
@@ -28,16 +33,28 @@ python3 -I -B tests/evidence/device/selftest.py    # harness safety: driver deat
 python3 -I -B tests/evidence/device/obs1_apply_drift.py --bindir ~/opt/cfengine-dev/bin --out OUT1.json
 python3 -I -B tests/evidence/device/obs2_interrupt.py --out OUT2.json
 python3 -I -B tests/evidence/device/vm_obs1_apply_drift.py --artifact-run <RUN_ID> --out OUT1_VM.json
+python3 -I -B tests/evidence/device/linux_vm_obs1_apply_drift.py --allow-system-mutation --reset-workdir --out OUT1_LINUX_VM.json
 ```
 
-On the project Mac, put `~/ops/site-private/bin/bgrun` in front of each.
+On the project Mac, put `~/ops/site-private/bin/bgrun` in front of the macOS and
+same-machine runners (`linux_vm_obs1_apply_drift.py` skips with exit `3` on
+macOS).
 `vm_obs1_apply_drift.py` requires an existing `state1-golden` VM prepared per
 `deploy/darwin/state1-vm/README.md` and a `macos-fork-build.yml` workflow run ID
-(or `--tarball` + `--sha256`). Hermetic unit tests for the VM runner live in
+(or `--tarball` + `--sha256`). Hermetic unit tests for the macOS VM runner live in
 `tests/darwin/test_vm_obs1_apply_drift.py` and run without Tart, VMs, or
-network access.
+network access. `linux_vm_obs1_apply_drift.py` requires a disposable Linux host
+booted by `systemd` (PID 1) with the pinned CFEngine fork build installed at
+root-owned `/opt/tendcf` and passwordless `sudo -n` (pass `--reset-workdir` to
+clear a prior `/opt/tendcf/var/*` workdir on a reused CI VM); its hermetic unit
+tests live in `tests/deploy/test_linux_vm_obs1_apply_drift.py` and run without
+root, `systemd`, or network access.
 Exit 0: every check held. Exit 1: a check failed (it is kept in the record).
-Exit 3 (observation 1): skipped, because there is no macOS or no `cf-agent`.
+Exit 2 (VM runners): pre-flight refusal before mutating state (for example,
+missing `--allow-system-mutation` or failed clean-state checks on Linux).
+Exit 3 (observation 1): skipped, because the host lacks the required platform
+or tool (macOS / `cf-agent` for the macOS runners; Linux booted by `systemd`
+for `linux_vm_obs1_apply_drift.py`).
 `--keep` leaves the scratch directory; otherwise each run removes the one it
 made, and only if that directory carries its sentinel. A run killed from
 outside leaves a `tendcf-evidence-*` directory under `$TMPDIR`; remove it by
@@ -51,12 +68,12 @@ it exits after `--block-limit` seconds (default 120).
 
 ## What is real
 
-| | Observation 1 (local fixture) | Observation 1 (disposable macOS state-1 VM) | Observation 2: interrupted accept/refuse (local fixture) |
-| --- | --- | --- | --- |
-| Real | `cf-agent` (local dev build), `policy/tendcf_services.cf`, `tools/projector.py` | disposable macOS 27.2 VM (`state1-golden` clone), pinned CFEngine fork build (`b1d8b36522`), `deploy/darwin/tendcf-install.sh`, `policy/tendcf_services.cf`, real `root` `/bin/launchctl` (system domain), real `/opt/tendcf/bin/cf-execd --once` and `org.tendcf.execd` | `tools/approval_enforce.py`, `tools/projector.py`, process `SIGKILL` |
-| Stand-in | logging `launchctl` stub, scratch LaunchDaemons directory, direct call of `tendcf_services_apply` | none for Observation 1 (canary command is `/bin/sleep 86400`) | apply step and reload counter, owner signing with public test seeds, ordinary-file rollback anchor, the caller that decides `applied_on_device` |
-| Managed file | the rendered plist in scratch | `/Library/LaunchDaemons/com.tendcf.canary.main.plist` (`root:wheel 0644`) | the projected `host_specific.json` |
-| Reload counter | stub `bootstrap`/`bootout` calls | host-side observation of `launchctl print system/com.tendcf.canary.main` (`loaded`, `state`, `pid`, `runs`) across SSH | lines appended by a separate shim process |
+| | Observation 1 (local fixture) | Observation 1 (disposable macOS state-1 VM) | Observation 1 (disposable Linux `systemd` VM) | Observation 2: interrupted accept/refuse (local fixture) |
+| --- | --- | --- | --- | --- |
+| Real | `cf-agent` (local dev build), `policy/tendcf_services.cf`, `tools/projector.py` | disposable macOS 27.2 VM (`state1-golden` clone), pinned CFEngine fork build (`b1d8b36522`), `deploy/darwin/tendcf-install.sh`, `policy/tendcf_services.cf`, real `root` `/bin/launchctl` (system domain), real `/opt/tendcf/bin/cf-execd --once` and `org.tendcf.execd` | disposable Ubuntu 24.04.5 LTS VM (PID 1 `systemd 255`), pinned CFEngine fork build (`b1d8b36522`) at root-owned `/opt/tendcf`, `deploy/linux/tendcf-install.sh`, `policy/tendcf_services.cf`, real `root` `/usr/bin/systemctl` & `/usr/bin/systemd-analyze`, real `/opt/tendcf/bin/cf-execd --once` and `tendcf-execd.service` | `tools/approval_enforce.py`, `tools/projector.py`, process `SIGKILL` |
+| Stand-in | logging `launchctl` stub, scratch LaunchDaemons directory, direct call of `tendcf_services_apply` | none for Observation 1 (canary command is `/bin/sleep 86400`) | none for Observation 1 (canary command is `/usr/bin/sleep infinity`) | apply step and reload counter, owner signing with public test seeds, ordinary-file rollback anchor, the caller that decides `applied_on_device` |
+| Managed file | the rendered plist in scratch | `/Library/LaunchDaemons/com.tendcf.canary.main.plist` (`root:wheel 0644`) | `/etc/systemd/system/tendcf.canary.service` (`root:root 0644`) | the projected `host_specific.json` |
+| Reload / restart counter | stub `bootstrap`/`bootout` calls | host-side observation of `launchctl print system/com.tendcf.canary.main` (`loaded`, `state`, `pid`, `runs`) across SSH | independent read-only subprocess observing `systemctl show tendcf.canary.service` (`ActiveState`, `SubState`, `MainPID`, `InvocationID`, `ExecMainStartTimestampMonotonic`) | lines appended by a separate shim process |
 
 Observer:
 - For the same-machine fixtures: `observe.py`, a separate process that imports
@@ -73,6 +90,18 @@ Observer:
   `host_specific.json` metadata, and `launchctl print` for both
   `com.tendcf.canary.main` and `org.tendcf.execd`, recording `agent_report`,
   `observation`, and `reload_observation` separately at every step.
+- For the disposable Linux `systemd` VM runner (`linux_vm_obs1_apply_drift.py`):
+  the driver invokes a pure-stdlib read-only observer subprocess (`python3 -I -S -B`)
+  independent of `tendcf-install.sh` and `cf-agent`. It reads
+  `/etc/systemd/system/tendcf.canary.service` (hash, inode, mtime, mode,
+  uid/gid, INI parse, `systemd-analyze verify`), `host_specific.json` metadata,
+  and `systemctl show` properties (`LoadState`, `ActiveState`, `SubState`,
+  `Result`, `UnitFileState`, `MainPID`, `InvocationID`,
+  `ExecMainStartTimestampMonotonic`, `User`, `Restart`, `NeedDaemonReload`,
+  `ControlGroup`) for both `tendcf.canary.service` and `tendcf-execd.service`,
+  recording `agent_report`, `observation`, and `reload_observation` separately
+  at every step. It runs inside the disposable VM, so it is independent of the
+  agent's code, not of the guest kernel.
 
 Interruption: the actor stops at a named boundary and the driver sends
 `SIGKILL` to its process group. The boundaries use `approval_enforce.py`'s test
@@ -103,6 +132,7 @@ Committed record sets:
 | `2026-11-30-macos-local` | same-machine fixture | `88bc2dd`, committed at `fb3d1f5` | 22, 70 | original, before the Astra R1 fixes; kept unchanged |
 | `2026-11-30-macos-local-after-r1` | same-machine fixture | `a4d3054` | 29, 74 | local fixture rerun after Astra R1 fixes |
 | `2026-11-30-macos-state1-vm` | disposable macOS 27.2 state-1 VM (`state1-golden` clone, pinned fork `b1d8b36522` from `macos-fork-build.yml` run `46329395667`) | `05e6887` (`dirty_paths: []`) | 54 (0 failed), n/a | live disposable VM Observation 1 evidence (companion baseline: `state1_vm.py check --artifact-run 46329395667` passed 25/25 on `4e4543de`) |
+| `2026-12-01-linux-systemd-vm` | disposable Ubuntu 24.04.5 LTS VM (PID 1 `systemd 255`, pinned fork `b1d8b36522` built at `/opt/tendcf` in `linux.yml` `workflow_dispatch` run `46759174377`) | `19a2874` (`dirty_paths: []`, tree `872691f`) | 59 (0 failed), n/a | live disposable Linux `systemd` root VM Observation 1 evidence |
 
 ## Results and limits
 
@@ -181,8 +211,85 @@ Observation 1 (disposable macOS 27.2 state-1 VM, `vm_obs1_apply_drift.py`,
   stopped and deleted the disposable Tart clone and verified it no longer
   appeared in `tart list` (`vm_cleanup.removed: true`, separate from
   `Recorder`'s host scratch directory `cleanup: "removed"`).
-- **Scope limit:** real-VM Observation 1 here covers macOS `launchd` only;
-  Linux `systemd` still needs a root Linux VM run.
+- **Scope limit:** real-VM Observation 1 above covers macOS `launchd`; Linux
+  `systemd` is covered directly below (`records/2026-12-01-linux-systemd-vm/obs1.json`).
+
+Observation 1 (disposable Linux `systemd` root VM, `linux_vm_obs1_apply_drift.py`,
+`records/2026-12-01-linux-systemd-vm/obs1.json`, `linux.yml` `workflow_dispatch`
+run `46759174377` on commit `19a2874`, pinned fork build
+`CFEngine Core 3.30.0a.b1d8b3652`, Ubuntu 24.04.5 LTS with PID 1
+`systemd 255 (255.4-1ubuntu8.19)`, 59/59 checks passed across 10 scenarios):
+
+- **First apply and unchanged second apply:** rendered
+  `/etc/systemd/system/tendcf.canary.service` (`root:root 0o644`,
+  `systemd-analyze verify` passed, parsed fields matching `deploy/linux/canary/host_specific.json`),
+  started and enabled `tendcf.canary.service` as `User=nobody` with
+  `Restart=on-failure` and `NeedDaemonReload=no`, and left both the unit file
+  (same inode and mtime) and live `MainPID` / `InvocationID` unchanged on the
+  second run.
+- **Content drift, deleted-file drift, and service-state drift:** content edits
+  and file deletion re-rendered the golden unit, ran `systemctl daemon-reload`,
+  and replaced the live `MainPID` and `InvocationID`, followed by a converged
+  no-op run; `systemctl stop` while keeping the unit file started the service
+  again **without rewriting the unit file** (same inode and mtime) while
+  keeping `UnitFileState=enabled`.
+- **Malformed inventory (`{bad`):** `cf-agent` emitted
+  `CMDB cross-check failed: refusing to actuate anything`, exited `0`, and left
+  both the drifted unit file (same inode and mtime) and the live `MainPID` /
+  `InvocationID` untouched; restoring valid `host_specific.json` repaired and
+  restarted on the next apply.
+- **Real `systemd` `StartLimitBurst=5/10s` observation ([issue #153](https://github.com/frdminc/tendcf/issues/153)):**
+  during an earlier live PR run (`46755380632`, merge commit `f4d6c7f`, before
+  the `Result` property was added), six rapid consecutive canary starts fell
+  within 8 seconds (`22:14:34Z` through `22:14:42Z`), consistent with
+  `systemd`'s default `StartLimitBurst=5` / `StartLimitIntervalSec=10s`
+  (`start-limit-hit`): `systemctl restart` returned `1` and left
+  `ActiveState=failed` while `cf-agent` exited `0` after logging the command
+  error. The committed record explicitly resets the unit's rate-limit bucket
+  (`systemctl reset-failed tendcf.canary.service`, recorded as a harness action
+  without stopping the service) before Scenarios 7 and 9 so rapid synthetic
+  test cadence does not trip the burst limit; operational handling of
+  `start-limit-hit` is tracked in [issue #153](https://github.com/frdminc/tendcf/issues/153).
+- **Mode `000` inventory as `root` (real Linux `CAP_DAC_OVERRIDE`):** matching
+  the macOS root VM (and contrasting with the unprivileged local fixture), real
+  `root` `cf-agent` on Linux bypasses POSIX `000` DAC bits, reads
+  `host_specific.json`, repairs the drifted unit, and restarts `tendcf.canary.service`.
+- **Missing inventory (wrapper vs. direct `cf-agent`):**
+  - `tendcf-install.sh run-once` fails closed before invoking `cf-agent` with
+    exit `1` (`tendcf-install: no CMDB data: run install --data FILE or data FILE first`)
+    and leaves the drifted unit and `MainPID` / `InvocationID` untouched.
+  - Direct `/opt/tendcf/bin/cf-agent --no-augments -K -I -f .../inputs/promises.cf`
+    (locks ignored, without wrapper preflight) exits `0` with **zero output lines**,
+    leaving the drifted unit (same inode and mtime) and `MainPID` / `InvocationID`
+    untouched. Restoring the file recovers and restarts on the next apply.
+- **Scheduled `cf-execd --once` and `ifelapsed` (issue 127):**
+  - First `cf-execd --once` repaired a drifted unit and restarted `tendcf.canary.service`
+    (`MainPID 116513 -> 116618`, new `InvocationID`).
+  - Second `cf-execd --once` ran 0.195 s later following a fresh drift and
+    exited `0` while leaving the drifted unit and `MainPID` / `InvocationID`
+    untouched (`restarted: false`, strict check passing) — observed behavior
+    consistent with CFEngine's default 1-minute `ifelapsed` lock suppression
+    (neither `cf-execd` nor `cf-agent` emits a lock diagnostic line).
+  - Third `cf-execd --once` after a 65-second wait repaired the drifted unit
+    and restarted `tendcf.canary.service` (`MainPID 116618 -> 116761`, new
+    `InvocationID`).
+  - No `<workdir>/outputs/` file was kept for any of the three `cf-execd --once`
+    runs (`execd_output_file: null`; `cf-execd` unlinks empty output files), so
+    the output refusal/error scan had nothing to read and zero output is itself
+    the signal (distinguishing empty output from an inspector failure is
+    tracked in [issue #153](https://github.com/frdminc/tendcf/issues/153)).
+  - `tendcf-install.sh enable` started and enabled `tendcf-execd.service`
+    running as `root`.
+- **Disable, cgroup v2 drain, tombstone teardown, and verified cleanup:**
+  pre-disable inspection observed `/sys/fs/cgroup/system.slice/tendcf-execd.service/cgroup.procs`
+  (`[117010]`, `0` non-main children in flight at disable time because `cf-execd`
+  fires on 5-minute boundaries), `tendcf-install.sh disable` removed
+  `tendcf-execd.service`, and post-disable drain completed in `mode: "cgroup"`.
+  Installing `host_specific-absent.json` and running `tendcf-install.sh run-once`
+  (exit `0`, zero service failures) removed `/etc/systemd/system/tendcf.canary.service`,
+  stopped the canary, and left `LoadState=not-found`. Final cleanup ran
+  `tendcf-install.sh uninstall --purge-spool` and verified both units absent
+  (`system_cleanup.canary_removed: true`, `system_cleanup.execd_removed: true`).
 
 Observation 2:
 
@@ -270,10 +377,11 @@ Observation 2:
    a reserved disposable VM with a real reboot or power-off as the interruption
    and host-side SSH observation (plus hardware/separate-domain rollback anchor
    validation beyond ordinary power-loss durability).
-4. Observation 1 on a disposable macOS VM is covered above (`vm_obs1_apply_drift.py`,
-   `records/2026-11-30-macos-state1-vm/obs1.json`) with the pinned fork build,
-   real `launchd`, and `cf-execd` scheduling. The Linux `systemd` Observation 1
-   path still needs a root Linux VM run.
+4. Observation 1 is now covered on live disposable root VMs for both macOS
+   `launchd` (`vm_obs1_apply_drift.py`, `records/2026-11-30-macos-state1-vm/obs1.json`)
+   and Linux `systemd` (`linux_vm_obs1_apply_drift.py`,
+   `records/2026-12-01-linux-systemd-vm/obs1.json`), each running the pinned
+   fork build, real service manager, and `cf-execd` scheduling.
 
 `approval_actor.py` marks the stand-in: replace `actuate()` and the `deliver`
 command. The observer and the expectations stay.

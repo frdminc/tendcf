@@ -78,6 +78,27 @@ jobs:
           sudo chown root:root /opt && sudo chmod 0755 /opt
           sudo chown -R root:root /opt/tendcf && sudo chmod -R a-s,go-w /opt/tendcf
           tests/deploy/linux-install.sh
+      # Issue #137 Linux systemd root VM Observation 1: 10 scenarios covering
+      # apply, drift, blind/missing inventory, scheduled cf-execd --once +
+      # ifelapsed lock window, and tombstone teardown with an independent
+      # pure-stdlib read-only observer. Runs on ubuntu-24.04 only so the matrix
+      # wall-clock remains bounded by ubuntu-26.04.
+      - name: "Linux systemd root VM Observation 1 (issue #137)"
+        if: matrix.runner == 'ubuntu-24.04'
+        timeout-minutes: 15
+        env:
+          TENDCF_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -I -B tests/evidence/device/linux_vm_obs1_apply_drift.py \
+            --allow-system-mutation \
+            --reset-workdir \
+            --out "${{ runner.temp }}/linux-obs1.json"
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.runner == 'ubuntu-24.04'
+        with:
+          name: linux-obs1-${{ matrix.runner }}
+          path: ${{ runner.temp }}/linux-obs1.json
+          retention-days: 14
 
   # Upstream cfengine/core and libntech at the overlay bases plus the overlay
   # (docs/architecture/upstream-overlay.md §4, §7), not the pinned fork. It is
