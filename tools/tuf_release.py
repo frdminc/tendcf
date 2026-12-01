@@ -208,8 +208,13 @@ def parse_canonical_json_bytes(raw: bytes, *, label: str) -> dict[str, Any]:
 
 
 def read_regular_file_nofollow(path: Path, *, max_bytes: int, label: str) -> bytes:
-    """Read a regular non-symlink file with bounded size via `O_NOFOLLOW`."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    """Read a regular non-symlink file with bounded size via `O_NOFOLLOW | O_NONBLOCK`."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
         fd = os.open(os.fspath(path), flags)
     except OSError as exc:
@@ -242,7 +247,12 @@ def read_regular_file_nofollow(path: Path, *, max_bytes: int, label: str) -> byt
 def read_file_in_dir_nofollow(root_dir: Path, rel_parts: Sequence[str], *, max_bytes: int, label: str) -> bytes:
     """Open `rel_parts` strictly beneath `root_dir` via step-by-step `O_NOFOLLOW` dir-fds."""
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    file_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     if not rel_parts:
         raise TufReleaseError(f"REFUSED: empty path for {label}")
     for part in rel_parts:

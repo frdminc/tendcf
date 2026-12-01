@@ -9070,6 +9070,647 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         ret_ann = _DV._verify_candidate_generation_dir.__annotations__["return"]
         self.assertEqual(ret_ann, "tuple[GenerationMeta, dict[str, Any], bytes, bytes, bytes | None]")
 
+    def test_r12_h1_transient_witness_read_error_preserves_pinned_owners_challenge_and_sidecars(self) -> None:
+        st, anc = self._init_consented_device("state_r12_h1")
+        proj_out = self.td / "r12_h1_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r12_h1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        # Delete store version file so we can issue a genuine pending recovery challenge under pinned owner!
+        w_gen = json.loads(anc.read_text(encoding="utf-8"))["store_generation"]
+        (st / "approval" / "replay-store" / f"replay-store.v{w_gen}.json").unlink()
+        t2 = NOW + datetime.timedelta(minutes=5)
+        orig_ch = _DV.issue_recovery_nonce_for_device(st, allow_same_fs_anchor=True, now=t2)
+        witness_before = anc.read_bytes()
+        anc_dir_before = sorted(p.name for p in anc.parent.iterdir())
+        alt_owner_key = "ed25519:" + "7" * 64
+
+        # 1. Transient OS I/O error (`EIO`) on first `read_witness` call followed by healthy read on call 2:
+        #    MUST refuse (`anchor_unreadable`) with `--reestablish-anchor --recovery-owner-key <alt>`,
+        #    preserving pinned owners, existing challenge, and sidecars!
+        orig_read_at = _DV._AE._read_regular_file_at
+        eio_calls = [0]
+
+        def _eio_first_anchor_read(dir_fd, name, *args, **kwargs):
+            if name == anc.name and eio_calls[0] == 0:
+                eio_calls[0] += 1
+                raise OSError(errno.EIO, "simulated transient EIO reading rollback anchor")
+            return orig_read_at(dir_fd, name, *args, **kwargs)
+
+        _DV._AE._read_regular_file_at = _eio_first_anchor_read
+        try:
+            with self.assertRaises(_DV.DeviceValidateError) as cm_eio:
+                _DV.issue_recovery_nonce_for_device(
+                    st,
+                    reestablish_anchor=True,
+                    recovery_owner_keys=[alt_owner_key],
+                    allow_same_fs_anchor=True,
+                    now=t2,
+                )
+            self.assertEqual(cm_eio.exception.code, "anchor_unreadable")
+        finally:
+            _DV._AE._read_regular_file_at = orig_read_at
+
+        self.assertEqual(anc.read_bytes(), witness_before)
+        self.assertEqual(sorted(p.name for p in anc.parent.iterdir()), anc_dir_before)
+        self.assertEqual(json.loads(anc.read_text(encoding="utf-8"))["pinned_owners"], [self.owner_key])
+        self.assertEqual(json.loads(anc.read_text(encoding="utf-8"))["recovery_challenge"]["nonce"], orig_ch["nonce"])
+
+        # 2. Inner-read state change guard: even if outer read saw `anchor_corrupt` and inner read sees healthy witness,
+        #    issuance MUST refuse (`anchor_state_changed`) BEFORE displacing the challenge or writing sidecars!
+        orig_rw = _DV._StrictFileRollbackAnchor.read_witness
+        rw_calls = [0]
+
+        def _corrupt_then_healthy(self_anc):
+            rw_calls[0] += 1
+            if rw_calls[0] == 1:
+                raise _DV._AE.StoreRollbackError("anchor_corrupt", "simulated first-read corruption")
+            return orig_rw(self_anc)
+
+        _DV._StrictFileRollbackAnchor.read_witness = _corrupt_then_healthy
+        try:
+            with self.assertRaises(_DV.DeviceValidateError) as cm_chg:
+                _DV.issue_recovery_nonce_for_device(
+                    st,
+                    reestablish_anchor=True,
+                    recovery_owner_keys=[alt_owner_key],
+                    allow_same_fs_anchor=True,
+                    now=t2,
+                )
+            self.assertEqual(cm_chg.exception.code, "anchor_state_changed")
+        finally:
+            _DV._StrictFileRollbackAnchor.read_witness = orig_rw
+
+        self.assertEqual(anc.read_bytes(), witness_before)
+        self.assertEqual(sorted(p.name for p in anc.parent.iterdir()), anc_dir_before)
+
+        # 3. Transient `anchor_unreadable` on delivery (`recover_approval_store` with `reestablish_anchor=True`)
+        #    MUST also fail closed (`anchor_unreadable`) instead of treating it as corrupt!
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": orig_ch["nonce"],
+                "proposed_sha256": orig_ch["baseline_sha256"],
+                "briefing_sha256": orig_ch["recovery_action_sha256"],
+            },
+        )
+        eio_calls[0] = 0
+        _DV._AE._read_regular_file_at = _eio_first_anchor_read
+        try:
+            with self.assertRaises(_DV.DeviceValidateError) as cm_del_eio:
+                _DV.recover_approval_store(
+                    st,
+                    record_bytes=rec,
+                    recovery_epoch=orig_ch["recovery_epoch"],
+                    reestablish_anchor=True,
+                    recovery_owner_keys=[alt_owner_key],
+                    allow_same_fs_anchor=True,
+                    now=t2,
+                )
+            self.assertEqual(cm_del_eio.exception.code, "anchor_unreadable")
+        finally:
+            _DV._AE._read_regular_file_at = orig_read_at
+        self.assertEqual(anc.read_bytes(), witness_before)
+
+    def test_r12_h2_repair_preserves_complete_65_entry_union_across_supersession_interruption_and_store_loss(self) -> None:
+        st, anc = self._init_consented_device("state_r12_h2")
+        proj_out = self.td / "r12_h2_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r12_h2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        w_init = raw_anc.read_witness()
+        # Corrupt BOTH anchor and consumed-nonces ledger; seed a 64-entry R9 `.reestablish-challenge` sidecar
+        # PLUS 1 distinct interrupted `.reestablish-tx` nonce = 65 distinct nonces!
+        corrupt_anchor_bytes = b"{corrupt-r12-h2-anchor"
+        anc.write_bytes(corrupt_anchor_bytes)
+        os.chmod(os.fspath(anc), 0o600)
+        raw_anc.consumed_nonces_path.write_bytes(b"{corrupt-r12-h2-ledger")
+        os.chmod(os.fspath(raw_anc.consumed_nonces_path), 0o600)
+
+        nonces_64 = [f"{1000 + i:064x}" for i in range(1, 65)]
+        tx_nonce_65 = f"{2065:064x}"
+        all_65 = [*nonces_64, tx_nonce_65]
+        sc_doc = {
+            "host_key": HOST_KEY,
+            "epoch": 10,
+            "nonce": f"{2000:064x}",
+            "baseline_sha256": w_init["pinned_baseline_sha256"],
+            "hwm_sha256": _AE.canonical_sha256(w_init["pinned_hwm"]),
+            "recovery_owners_sha256": _AE.canonical_sha256([self.owner_key]),
+            "target_anchor_sha256": "sha256:" + hashlib.sha256(corrupt_anchor_bytes).hexdigest(),
+            "reserved_store_generation": 0,
+            "repair_consumed_ledger": True,
+            "target_ledger_sha256": "sha256:" + hashlib.sha256(b"{corrupt-r12-h2-ledger").hexdigest(),
+            "superseded_nonces": nonces_64,
+            "issued_at": "2026-11-12T00:00:00Z",
+        }
+        tx_doc = {
+            "host_key": HOST_KEY,
+            "nonce": tx_nonce_65,
+            "epoch": 11,
+            "target_anchor_sha256": "sha256:" + hashlib.sha256(corrupt_anchor_bytes).hexdigest(),
+            "store_generation": 0,
+            "store_sha256": "0" * 64,
+            "recovery_action_sha256": "sha256:" + "a" * 64,
+        }
+        raw_anc.reestablish_challenge_path.write_bytes(_AE.jcs_dumps(sc_doc))
+        os.chmod(os.fspath(raw_anc.reestablish_challenge_path), 0o600)
+        raw_anc.reestablish_tx_path.write_bytes(_AE.jcs_dumps(tx_doc))
+        os.chmod(os.fspath(raw_anc.reestablish_tx_path), 0o600)
+
+        # 1. Supersede under corrupt ledger -> MUST retain ALL 65 entries in the new sidecar!
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch1 = _DV.issue_recovery_nonce_for_device(
+            st,
+            reestablish_anchor=True,
+            repair_consumed_ledger=True,
+            recovery_owner_keys=[self.owner_key],
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        new_sc = raw_anc.read_reestablish_challenge(allow_legacy_for_supersession=False)
+        self.assertEqual(len(new_sc["superseded_nonces"]), 65)
+        self.assertEqual(set(new_sc["superseded_nonces"]), set(all_65))
+
+        # 2. Deliver repair with power cut between witness write and ledger write!
+        rec1 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch1["nonce"],
+                "proposed_sha256": ch1["baseline_sha256"],
+                "briefing_sha256": ch1["recovery_action_sha256"],
+            },
+        )
+
+        def _cut_before_ledger() -> None:
+            raise RuntimeError("simulated power cut between witness and ledger write")
+
+        with self.assertRaises(RuntimeError):
+            _DV.recover_approval_store(
+                st,
+                record_bytes=rec1,
+                recovery_epoch=ch1["recovery_epoch"],
+                reestablish_anchor=True,
+                repair_consumed_ledger=True,
+                recovery_owner_keys=[self.owner_key],
+                allow_same_fs_anchor=True,
+                now=t2,
+                between_witness_and_ledger_hook=_cut_before_ledger,
+            )
+
+        # Witness receipt MUST preserve ALL 65 entries even though the ledger is still corrupt!
+        w_after_cut = raw_anc.read_witness()
+        self.assertEqual(set(w_after_cut["last_consumed_recovery"]["superseded_nonces"]), set(all_65))
+
+        # 3. Make the entire rollbackable approval store UNAVAILABLE (`rmtree`), then run fresh repair!
+        shutil.rmtree(st / "approval")
+        t3 = NOW + datetime.timedelta(minutes=10)
+        ch2 = _DV.issue_recovery_nonce_for_device(
+            st,
+            repair_consumed_ledger=True,
+            allow_same_fs_anchor=True,
+            now=t3,
+        )
+        rec2 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch2["nonce"],
+                "proposed_sha256": ch2["baseline_sha256"],
+                "briefing_sha256": ch2["recovery_action_sha256"],
+            },
+        )
+        ok2 = _DV.recover_approval_store(
+            st,
+            record_bytes=rec2,
+            recovery_epoch=ch2["recovery_epoch"],
+            repair_consumed_ledger=True,
+            allow_same_fs_anchor=True,
+            now=t3,
+        )
+        self.assertEqual(ok2["status"], "recovered")
+        persisted = set(raw_anc.read_consumed_nonces())
+        for n in [*all_65, ch1["nonce"], ch2["nonce"]]:
+            self.assertIn(n, persisted, msg=f"nonce {n} dropped during repair across interruption + store loss")
+
+        # 4. Capacity overflow (> 128 entries) refuses BEFORE writing any sidecar or unlinking `.reestablish-tx`!
+        anc.write_bytes(corrupt_anchor_bytes)
+        os.chmod(os.fspath(anc), 0o600)
+        raw_anc.consumed_nonces_path.write_bytes(b"{corrupt-r12-h2-overflow")
+        os.chmod(os.fspath(raw_anc.consumed_nonces_path), 0o600)
+        sc_128 = dict(sc_doc)
+        sc_128["superseded_nonces"] = [f"{5000 + i:064x}" for i in range(1, 128)]
+        tx_128 = dict(tx_doc)
+        tx_128["nonce"] = f"{6128:064x}"
+        sc_128_raw = _AE.jcs_dumps(sc_128)
+        tx_128_raw = _AE.jcs_dumps(tx_128)
+        raw_anc.reestablish_challenge_path.write_bytes(sc_128_raw)
+        os.chmod(os.fspath(raw_anc.reestablish_challenge_path), 0o600)
+        raw_anc.reestablish_tx_path.write_bytes(tx_128_raw)
+        os.chmod(os.fspath(raw_anc.reestablish_tx_path), 0o600)
+        with self.assertRaises(_DV.DeviceValidateError) as cm_ovf:
+            _DV.issue_recovery_nonce_for_device(
+                st,
+                reestablish_anchor=True,
+                repair_consumed_ledger=True,
+                recovery_owner_keys=[self.owner_key],
+                allow_same_fs_anchor=True,
+                now=t3,
+            )
+        self.assertEqual(cm_ovf.exception.code, "consumed_ledger_capacity_exceeded")
+        self.assertEqual(raw_anc.reestablish_challenge_path.read_bytes(), sc_128_raw)
+        self.assertEqual(raw_anc.reestablish_tx_path.read_bytes(), tx_128_raw)
+
+    def test_r12_m1_full_ledger_batch_prioritizes_overlapping_migrated_entries(self) -> None:
+        st, anc = self._init_consented_device("state_r12_m1")
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        existing_128 = [f"{7000 + i:064x}" for i in range(128)]
+        raw_anc._write_consumed_nonces_doc(existing_128)
+        self.assertEqual(len(raw_anc.read_consumed_nonces()), 128)
+
+        oldest = existing_128[0]
+        brand_new = f"{9999:064x}"
+        raw_anc.record_consumed_nonces_batch([oldest, brand_new])
+        persisted = raw_anc.read_consumed_nonces()
+        self.assertEqual(len(persisted), 128)
+        self.assertIn(oldest, persisted)
+        self.assertIn(brand_new, persisted)
+        self.assertNotIn(existing_128[1], persisted)
+
+        # Batch exceeding ledger capacity refuses BEFORE modifying the ledger!
+        before_raw = raw_anc.consumed_nonces_path.read_bytes()
+        with self.assertRaises(_DV._AE.StoreRollbackError) as cm_cap:
+            raw_anc.record_consumed_nonces_batch([f"{8000 + i:064x}" for i in range(129)])
+        self.assertEqual(cm_cap.exception.code, "consumed_ledger_capacity_exceeded")
+        self.assertEqual(raw_anc.consumed_nonces_path.read_bytes(), before_raw)
+
+    def test_r12_m2_witness_size_preflight_budgets_64_entry_repair_and_preserves_existing_device_migration(self) -> None:
+        st, anc = self._init_consented_device("state_r12_m2")
+        proj_out = self.td / "r12_m2_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r12_m2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        cfg = _DV._load_device_config(st)
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+
+        def _make_owners(n: int) -> list[str]:
+            return [self.owner_key, *[f"ed25519:{i:064x}" for i in range(1, n)]]
+
+        # 1. Binary-search max newly admitted owner count under `_validate_anchor_witness_size_budget` and assert
+        #    a full witness carrying 64 long (128-char) historical nonces in BOTH challenge & receipt fits <= 65,536 bytes!
+        lo, hi = 1, 1000
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            try:
+                _DV._validate_anchor_witness_size_budget(cfg, owners=_make_owners(mid), anchor=raw_anc)
+                lo = mid
+            except _DV.DeviceValidateError as exc:
+                self.assertEqual(exc.code, "anchor_size_cap_exceeded")
+                hi = mid - 1
+        max_new_owners = _make_owners(lo)
+        long_nonces_64 = [f"{i:0128x}" for i in range(1, 65)]
+        full_hwm = {
+            "schema_version": 1,
+            "root_version": _AE.MAX_SAFE_INT,
+            "root_sha256": "a" * 64,
+            "timestamp_version": _AE.MAX_SAFE_INT,
+            "timestamp_sha256": "b" * 64,
+            "snapshot_version": _AE.MAX_SAFE_INT,
+            "snapshot_sha256": "c" * 64,
+            "targets_version": _AE.MAX_SAFE_INT,
+            "targets_sha256": "d" * 64,
+        }
+        full_64_doc = {
+            "store_generation": _AE.MAX_SAFE_INT,
+            "store_sha256": "e" * 64,
+            "host_key": HOST_KEY,
+            "enrolled": True,
+            "provisioning_pending": False,
+            "pinned_baseline_sha256": "sha256:" + "1" * 64,
+            "pinned_owners": sorted(max_new_owners),
+            "pinned_hwm": full_hwm,
+            "recovery_epoch": _AE.MAX_SAFE_INT,
+            "recovery_challenge": {
+                "epoch": _AE.MAX_SAFE_INT,
+                "nonce": "f" * 128,
+                "baseline_sha256": "sha256:" + "2" * 64,
+                "hwm_sha256": "sha256:" + "3" * 64,
+                "recovery_owners_sha256": "sha256:" + "4" * 64,
+                "repair_consumed_ledger": True,
+                "target_ledger_sha256": "sha256:" + "5" * 64,
+                "preserve_store": True,
+                "expected_store_generation": _AE.MAX_SAFE_INT,
+                "expected_store_sha256": "6" * 64,
+                "superseded_nonces": long_nonces_64,
+                "issued_at": "2099-12-31T23:59:59Z",
+            },
+            "last_consumed_recovery_nonce": "9" * 128,
+            "last_consumed_recovery": {
+                "nonce": "9" * 128,
+                "epoch": _AE.MAX_SAFE_INT,
+                "reestablish": True,
+                "baseline_sha256": "sha256:" + "7" * 64,
+                "hwm_sha256": "sha256:" + "8" * 64,
+                "recovery_owners_sha256": "sha256:" + "9" * 64,
+                "recovery_action_sha256": "sha256:" + "a" * 64,
+                "repair_consumed_ledger": True,
+                "target_ledger_sha256": "sha256:" + "b" * 64,
+                "store_preserved": True,
+                "recovered_at": "2099-12-31T23:59:59Z",
+                "superseded_nonces": long_nonces_64,
+                "signer": "ed25519:" + "c" * 64,
+            },
+        }
+        self.assertLessEqual(len(_AE.jcs_dumps(full_64_doc)), _AE.MAX_ANCHOR_FILE_BYTES)
+
+        # 2. Existing R10 device with 780 already-enrolled owners (above new 64+64 budget, fits original 16+16 witness):
+        #    - Refused as a NEW owner set,
+        #    - Allowed to migrate/recover cleanly when keeping unchanged existing owners with small history,
+        #    - Refuses with `anchor_size_cap_exceeded` BEFORE creating backup hardlink or candidate `replay-store.v<next_gen>.json`
+        #      if a corrupt-ledger repair's exact serialized witness would exceed 65,536 bytes!
+        legacy_780_owners = sorted(_make_owners(780))
+        with self.assertRaises(_DV.DeviceValidateError) as cm_new:
+            _DV._validate_anchor_witness_size_budget(cfg, owners=legacy_780_owners, anchor=raw_anc)
+        self.assertEqual(cm_new.exception.code, "anchor_size_cap_exceeded")
+
+        w_doc = raw_anc.read_witness()
+        w_doc["pinned_owners"] = legacy_780_owners
+        anc.write_bytes(_AE.jcs_dumps(w_doc))
+        os.chmod(os.fspath(anc), 0o600)
+        w_gen = w_doc["store_generation"]
+        store_dir = st / "approval" / "replay-store"
+        (store_dir / f"replay-store.v{w_gen}.json").unlink()
+
+        # Existing 780-owner device recovers cleanly with ordinary (small) history!
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch_ok = _DV.issue_recovery_nonce_for_device(st, allow_same_fs_anchor=True, now=t2)
+        rec_ok = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch_ok["nonce"],
+                "proposed_sha256": ch_ok["baseline_sha256"],
+                "briefing_sha256": ch_ok["recovery_action_sha256"],
+            },
+        )
+        res_ok = _DV.recover_approval_store(
+            st,
+            record_bytes=rec_ok,
+            recovery_epoch=ch_ok["recovery_epoch"],
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        self.assertEqual(res_ok["status"], "recovered")
+
+        # Now corrupt ledger, seed 64 long 128-char nonces into a disk store file + delete anchored store version,
+        # so exact repair witness would exceed 65,536 bytes -> MUST refuse BEFORE creating backup or candidate vfile!
+        w_gen2 = raw_anc.read_witness()["store_generation"]
+        (store_dir / f"replay-store.v{w_gen2}.json").unlink()
+        raw_anc.consumed_nonces_path.write_bytes(b"{corrupt-r12-m2-ledger")
+        os.chmod(os.fspath(raw_anc.consumed_nonces_path), 0o600)
+        t3 = NOW + datetime.timedelta(minutes=10)
+        ch_ovf = _DV.issue_recovery_nonce_for_device(st, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t3)
+        rec_ovf = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch_ovf["nonce"],
+                "proposed_sha256": ch_ovf["baseline_sha256"],
+                "briefing_sha256": ch_ovf["recovery_action_sha256"],
+            },
+        )
+        # Write a prior-generation disk store carrying 64 long 128-char consumed nonces so repair merges them!
+        hist_store = _AE._fresh_store_state(
+            HOST_KEY,
+            store_generation=0,
+            consumed_recovery_nonces=long_nonces_64,
+        )
+        (store_dir / "replay-store.v0.json").write_bytes(_AE.jcs_dumps(hist_store))
+        os.chmod(os.fspath(store_dir / "replay-store.v0.json"), 0o600)
+        anc_dir_before = sorted(p.name for p in anc.parent.iterdir())
+        store_dir_before = sorted(p.name for p in store_dir.iterdir())
+        with self.assertRaises(_DV.DeviceValidateError) as cm_ovf:
+            _DV.recover_approval_store(
+                st,
+                record_bytes=rec_ovf,
+                recovery_epoch=ch_ovf["recovery_epoch"],
+                repair_consumed_ledger=True,
+                allow_same_fs_anchor=True,
+                now=t3,
+            )
+        self.assertEqual(cm_ovf.exception.code, "anchor_size_cap_exceeded")
+        self.assertEqual(sorted(p.name for p in anc.parent.iterdir()), anc_dir_before)
+        self.assertEqual(sorted(p.name for p in store_dir.iterdir()), store_dir_before)
+        self.assertFalse((store_dir / f"replay-store.v{w_gen2 + 1}.json").exists())
+
+    def test_r12_m3_preservation_bound_repair_never_creates_lock_on_missing_lock_or_second_read_fault(self) -> None:
+        st, anc = self._init_consented_device("state_r12_m3")
+        proj_out = self.td / "r12_m3_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r12_m3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        def _tree_snapshot(root: Path) -> dict[str, tuple[str, int, bytes | str | None]]:
+            snap: dict[str, tuple[str, int, bytes | str | None]] = {}
+            for dirpath, dirnames, filenames in os.walk(os.fspath(root)):
+                dirnames.sort()
+                filenames.sort()
+                dp = Path(dirpath)
+                rel_d = os.path.relpath(os.fspath(dp), os.fspath(root))
+                st_d = os.lstat(os.fspath(dp))
+                snap[rel_d] = ("dir", stat.S_IMODE(st_d.st_mode), None)
+                for name in filenames:
+                    fp = dp / name
+                    rel_f = os.path.relpath(os.fspath(fp), os.fspath(root))
+                    st_f = os.lstat(os.fspath(fp))
+                    if stat.S_ISLNK(st_f.st_mode):
+                        snap[rel_f] = ("lnk", stat.S_IMODE(st_f.st_mode), os.readlink(os.fspath(fp)))
+                    else:
+                        snap[rel_f] = ("file", stat.S_IMODE(st_f.st_mode), fp.read_bytes())
+            return snap
+
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        raw_anc.consumed_nonces_path.write_bytes(b"{corrupt-r12-m3-ledger")
+        os.chmod(os.fspath(raw_anc.consumed_nonces_path), 0o600)
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch = _DV.issue_recovery_nonce_for_device(st, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
+        self.assertTrue(ch["preserve_store"])
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+
+        # Subcase A: `replay-store.lock` is absent while version file is intact!
+        # Delivery MUST refuse (`preserved_store_unverifiable`) WITHOUT creating `replay-store.lock` or ledger backup!
+        lock_file = st / "approval" / "replay-store" / "replay-store.lock"
+        if lock_file.exists():
+            lock_file.unlink()
+        state_before_a = _tree_snapshot(st)
+        anc_before_a = _tree_snapshot(anc.parent)
+        with self.assertRaises(_DV.DeviceValidateError) as cm_a:
+            _DV.recover_approval_store(
+                st,
+                record_bytes=rec,
+                recovery_epoch=ch["recovery_epoch"],
+                repair_consumed_ledger=True,
+                allow_same_fs_anchor=True,
+                now=t2,
+            )
+        self.assertEqual(cm_a.exception.code, "preserved_store_unverifiable")
+        self.assertFalse(lock_file.exists())
+        self.assertEqual(_tree_snapshot(st), state_before_a)
+        self.assertEqual(_tree_snapshot(anc.parent), anc_before_a)
+
+        # Subcase B: Existing `replay-store.lock` present, fault limited to SECOND inspection inside `store.locked()`:
+        # Delivery MUST refuse (`preserved_store_unverifiable`) leaving BOTH trees bit-for-bit unchanged!
+        lock_file.write_bytes(b"")
+        os.chmod(os.fspath(lock_file), 0o600)
+        state_before_b = _tree_snapshot(st)
+        anc_before_b = _tree_snapshot(anc.parent)
+        orig_inspect = _DV._AE.ReplayStore.inspect_readonly
+        calls = [0]
+
+        def _fail_second_inspect(self_s, *args, **kwargs):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise OSError(errno.EIO, "simulated transient EIO on second preservation check")
+            return orig_inspect(self_s, *args, **kwargs)
+
+        _DV._AE.ReplayStore.inspect_readonly = _fail_second_inspect
+        try:
+            with self.assertRaises(_DV.DeviceValidateError) as cm_b:
+                _DV.recover_approval_store(
+                    st,
+                    record_bytes=rec,
+                    recovery_epoch=ch["recovery_epoch"],
+                    repair_consumed_ledger=True,
+                    allow_same_fs_anchor=True,
+                    now=t2,
+                )
+            self.assertEqual(cm_b.exception.code, "preserved_store_unverifiable")
+        finally:
+            _DV._AE.ReplayStore.inspect_readonly = orig_inspect
+        self.assertEqual(calls[0], 2)
+        self.assertEqual(_tree_snapshot(st), state_before_b)
+        self.assertEqual(_tree_snapshot(anc.parent), anc_before_b)
+
+    def test_r12_m4_reconcile_baseline_projection_fifo_fails_promptly_and_releases_device_lock(self) -> None:
+        st, _anc = self._init_consented_device("state_r12_m4")
+        proj_out = self.td / "r12_m4_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r12_m4_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        # Interrupt v2 BEFORE actuation so `pending_actuation` enters the baseline branch on reconcile!
+        t2 = NOW + datetime.timedelta(minutes=5)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r12_m4_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=t2)
+        p2 = _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        rec2 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 2,
+                "verdict": "accept",
+                "ceremony_class": p2["ceremony_class"],
+                "nonce": p2["nonce"],
+                "baseline_sha256": p2["baseline_sha256"],
+                "proposed_sha256": p2["proposed_sha256"],
+                "briefing_sha256": p2["briefing_sha256"],
+            },
+        )
+
+        def _crash_before_apply() -> None:
+            raise RuntimeError("simulated power cut before apply")
+
+        with self.assertRaises(RuntimeError):
+            _DV.accept_release(
+                st,
+                release_source=r2,
+                record_bytes=rec2,
+                projection_out=proj_out,
+                allow_same_fs_anchor=True,
+                now=t2,
+                before_apply_hook=_crash_before_apply,
+            )
+
+        # Replace promised projection output with a FIFO with NO writer!
+        proj_out.unlink()
+        os.mkfifo(os.fspath(proj_out), 0o600)
+        t0 = time.monotonic()
+        with self.assertRaises(_DV.DeviceValidateError) as cm_fifo:
+            _DV.reconcile_device_actuation(
+                st,
+                applied="auto",
+                projection_out=proj_out,
+                allow_same_fs_anchor=True,
+                lock_timeout=1.0,
+            )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 3.0)
+        self.assertEqual(cm_fifo.exception.code, "reconcile_ambiguous")
+
+        # Subsequent validator operation MUST immediately acquire the device lock!
+        with _DV._acquire_state_lock(st, nonblocking=True) as got_lock:
+            self.assertTrue(got_lock)
+
 
 if __name__ == "__main__":
     unittest.main()

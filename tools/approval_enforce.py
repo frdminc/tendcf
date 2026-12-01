@@ -1327,9 +1327,9 @@ class ReplayStore:
         return self.version_path(anchor_state.store_generation)
 
     @contextmanager
-    def locked(self) -> Iterator[None]:
+    def locked(self, *, create_if_missing: bool = True) -> Iterator[None]:
         """Re-entrant in-process RLock + cross-process advisory flock (zero self-deadlock)."""
-        if not os.path.lexists(os.fspath(self.store_dir)):
+        if create_if_missing and not os.path.lexists(os.fspath(self.store_dir)):
             self.store_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         with self._thread_lock:
             if self._lock_depth == 0:
@@ -1342,14 +1342,22 @@ class ReplayStore:
                         "store_lock_unsafe", f"store_dir unsafe before lock: {exc}"
                     ) from exc
                 lock_flags = (
-                    os.O_CREAT
+                    (os.O_CREAT if create_if_missing else 0)
                     | os.O_RDWR
                     | getattr(os, "O_NOFOLLOW", 0)
                     | getattr(os, "O_NONBLOCK", 0)
                     | getattr(os, "O_CLOEXEC", 0)
                 )
                 try:
-                    lock_fd = os.open("replay-store.lock", lock_flags, 0o600, dir_fd=dfd)
+                    lock_fd = (
+                        os.open("replay-store.lock", lock_flags, 0o600, dir_fd=dfd)
+                        if create_if_missing
+                        else os.open("replay-store.lock", lock_flags, dir_fd=dfd)
+                    )
+                except FileNotFoundError as exc:
+                    raise StoreRollbackError(
+                        "store_lock_missing", f"replay-store.lock missing: {exc}"
+                    ) from exc
                 except OSError as exc:
                     raise StoreRollbackError(
                         "store_lock_unsafe", f"cannot safely open replay-store.lock: {exc}"
@@ -1368,7 +1376,8 @@ class ReplayStore:
                             "store_lock_unsafe",
                             f"replay-store.lock has unsafe permissions 0o{stat.S_IMODE(st.st_mode):o}",
                         )
-                    os.fchmod(lock_fd, 0o600)
+                    if create_if_missing:
+                        os.fchmod(lock_fd, 0o600)
                     fcntl.flock(lock_fd, fcntl.LOCK_EX)
                 except BaseException:
                     os.close(lock_fd)

@@ -2828,6 +2828,7 @@ def _validate_anchor_path_and_parent_nonmutating(
 
 MAX_WITNESS_SUPERSEDED_NONCES = 16
 LEGACY_MAX_WITNESS_SUPERSEDED_NONCES = 64
+MAX_CONSUMED_NONCES_LEDGER_ENTRIES = 128
 _VERIFIED_STORE_LOSS_OR_CORRUPT_CODES = frozenset(
     {
         "store_missing_rollback",
@@ -3177,9 +3178,14 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             if isinstance(n, str) and _AE.NONCE_RE.match(n) and n not in seen:
                 seen.add(n)
                 cleaned.append(n)
+        if len(cleaned) > MAX_CONSUMED_NONCES_LEDGER_ENTRIES:
+            raise _AE.StoreRollbackError(
+                "consumed_ledger_capacity_exceeded",
+                f"required consumed recovery nonce history ({len(cleaned)} entries) exceeds ledger capacity ({MAX_CONSUMED_NONCES_LEDGER_ENTRIES})",
+            )
         doc = {
             "host_key": self.expected_host_key,
-            "consumed_nonces": cleaned[-128:],
+            "consumed_nonces": cleaned,
         }
         try:
             self._write_witness_doc(doc, target=self.consumed_nonces_path)
@@ -3190,16 +3196,30 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             ) from exc
 
     def record_consumed_nonces_batch(self, nonces: Sequence[str]) -> None:
-        """Atomically record a batch of consumed/superseded recovery nonces in the independent ledger (R11 H2)."""
-        valid = [n for n in nonces if isinstance(n, str) and _AE.NONCE_RE.match(n)]
-        if not valid:
+        """Atomically record a batch of consumed/superseded recovery nonces with priority retention & postcondition check (R12 M1 + R11 H2)."""
+        req = list(dict.fromkeys(n for n in nonces if isinstance(n, str) and _AE.NONCE_RE.match(n)))
+        if not req:
             return
+        if len(req) > MAX_CONSUMED_NONCES_LEDGER_ENTRIES:
+            raise _AE.StoreRollbackError(
+                "consumed_ledger_capacity_exceeded",
+                f"required consumed recovery nonce batch ({len(req)} entries) exceeds ledger capacity ({MAX_CONSUMED_NONCES_LEDGER_ENTRIES})",
+            )
         existing = self.read_consumed_nonces()
-        existing_set = set(existing)
-        missing = [n for n in valid if n not in existing_set]
-        if not missing:
-            return
-        self._write_consumed_nonces_doc([*existing, *missing])
+        req_set = set(req)
+        # R12 M1: Give ALL required batch entries highest retention priority at the tail so a full ledger NEVER evicts
+        # an overlapping older entry that the caller just promised to migrate durably!
+        keep_existing = [n for n in existing if n not in req_set]
+        budget_old = MAX_CONSUMED_NONCES_LEDGER_ENTRIES - len(req)
+        retained = (keep_existing[-budget_old:] if budget_old > 0 else []) + req
+        if retained != existing:
+            self._write_consumed_nonces_doc(retained)
+        persisted = self.read_consumed_nonces()
+        if not req_set.issubset(persisted):
+            raise _AE.StoreRollbackError(
+                "recovery_ledger_finalize_failed",
+                "persisted consumed-nonces ledger missing required migrated entries after write",
+            )
 
     def record_consumed_nonce(self, nonce: str) -> None:
         """Atomically record a consumed recovery nonce in the independent anchor-domain ledger (R8 M2 + R7 H4)."""
@@ -3269,13 +3289,29 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         expected_target_ledger_sha256: str | None,
         seed_nonces: Sequence[str] = (),
     ) -> str | None:
-        """Preserve corrupt ledger bytes and atomically write a clean host-bound ledger (R8 M4)."""
+        """Preserve corrupt ledger bytes and atomically write a clean host-bound ledger without silent eviction (R12 H2 + R8 M4)."""
+        all_entries = list(
+            dict.fromkeys(
+                n for n in [*seed_nonces, consumed_nonce] if isinstance(n, str) and _AE.NONCE_RE.match(n)
+            )
+        )
+        if len(all_entries) > MAX_CONSUMED_NONCES_LEDGER_ENTRIES:
+            raise _AE.StoreRollbackError(
+                "consumed_ledger_capacity_exceeded",
+                f"required repaired consumed-nonces history ({len(all_entries)} entries) exceeds ledger capacity ({MAX_CONSUMED_NONCES_LEDGER_ENTRIES})",
+            )
         preserved = self._preflight_consumed_ledger_repair(
             consumed_nonce=consumed_nonce,
             expected_target_ledger_sha256=expected_target_ledger_sha256,
             create_backup=True,
         )
-        self._write_consumed_nonces_doc([*seed_nonces, consumed_nonce])
+        self._write_consumed_nonces_doc(all_entries)
+        persisted = self.read_consumed_nonces()
+        if not set(all_entries).issubset(persisted):
+            raise _AE.StoreRollbackError(
+                "recovery_ledger_finalize_failed",
+                "persisted repaired consumed-nonces ledger missing required entries after write",
+            )
         return preserved
 
     def _check_foreign_host_in_raw(self, raw: bytes) -> None:
@@ -3291,13 +3327,22 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     raise _AE.StoreRollbackError("anchor_host_mismatch", "rollback anchor belongs to a different host")
 
     def read_witness(self) -> dict[str, Any] | None:
-        """Read full host-bound anchor witness (returns None iff absent; raises StoreRollbackError on any corruption)."""
+        """Read full host-bound anchor witness (returns None iff absent; distinguishes anchor_unreadable vs anchor_corrupt — R12 H1)."""
         parent = self.path.parent
-        if not os.path.lexists(os.fspath(parent)):
+        try:
+            os.lstat(os.fspath(parent))
+        except FileNotFoundError:
             return None
+        except OSError as exc:
+            if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                raise _AE.StoreRollbackError("anchor_unreadable", f"rollback anchor dir unreadable: {exc}") from exc
+            raise _AE.StoreRollbackError("anchor_corrupt", f"rollback anchor dir invalid: {exc}") from exc
         try:
             pfd = _open_owned_dir_fd(parent, label="rollback anchor dir", require_private=True)
         except DeviceValidateError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, OSError) and cause.errno is not None and cause.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                raise _AE.StoreRollbackError("anchor_unreadable", str(exc)) from exc
             raise _AE.StoreRollbackError("anchor_corrupt", str(exc)) from exc
         try:
             try:
@@ -3312,7 +3357,9 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             except FileNotFoundError:
                 return None
             except OSError as exc:
-                raise _AE.StoreRollbackError("anchor_corrupt", f"rollback anchor unreadable/unsafe: {exc}") from exc
+                if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                    raise _AE.StoreRollbackError("anchor_unreadable", f"rollback anchor unreadable (I/O error): {exc}") from exc
+                raise _AE.StoreRollbackError("anchor_corrupt", f"rollback anchor unsafe/corrupt: {exc}") from exc
         finally:
             os.close(pfd)
         self._check_foreign_host_in_raw(raw)
@@ -3406,7 +3453,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     "superseded_nonces" in lcr
                     and (
                         not isinstance(lcr["superseded_nonces"], list)
-                        or len(lcr["superseded_nonces"]) > LEGACY_MAX_WITNESS_SUPERSEDED_NONCES
+                        or len(lcr["superseded_nonces"]) > MAX_CONSUMED_NONCES_LEDGER_ENTRIES
                         or not all(isinstance(x, str) and _AE.NONCE_RE.match(x) for x in lcr["superseded_nonces"])
                     )
                 )
@@ -3507,7 +3554,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     "superseded_nonces" in rc
                     and (
                         not isinstance(rc["superseded_nonces"], list)
-                        or len(rc["superseded_nonces"]) > LEGACY_MAX_WITNESS_SUPERSEDED_NONCES
+                        or len(rc["superseded_nonces"]) > MAX_CONSUMED_NONCES_LEDGER_ENTRIES
                         or not all(isinstance(x, str) and _AE.NONCE_RE.match(x) for x in rc["superseded_nonces"])
                     )
                 )
@@ -3799,7 +3846,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             sn = doc["superseded_nonces"]
             if (
                 not isinstance(sn, list)
-                or len(sn) > LEGACY_MAX_WITNESS_SUPERSEDED_NONCES
+                or len(sn) > MAX_CONSUMED_NONCES_LEDGER_ENTRIES
                 or not all(isinstance(x, str) and _AE.NONCE_RE.match(x) for x in sn)
             ):
                 raise _AE.StoreRollbackError("anchor_corrupt", "invalid superseded_nonces in reestablish challenge")
@@ -3823,21 +3870,35 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         expected_store_generation: int | None = None,
         expected_store_sha256: str | None = None,
         reserved_store_generation: int | None = None,
+        expected_prior_witness: dict[str, Any] | None = None,
+        expected_anchor_damaged: bool | None = None,
         before_supersede_challenge_write_hook: Any | None = None,
         between_challenge_and_tx_unlink_hook: Any | None = None,
     ) -> tuple[int, bool]:
-        """Atomically record single-use recovery challenge while preserving `.reestablish-tx` until supersession is durable (R10 H1/H2/M2 + R9)."""
+        """Atomically record single-use recovery challenge using one verified witness identity & complete repair union (R12 H1/H2/M2)."""
         prior: dict[str, Any] | None = None
         anchor_damaged = False
         try:
             prior = self.read_witness()
         except _AE.StoreRollbackError as exc:
-            # R4 H5: NEVER catch or overwrite another host's witness!
-            if exc.code == "anchor_host_mismatch":
-                raise
-            if not reestablish:
+            # R12 H1 + R4 H5: NEVER catch anchor_host_mismatch or transient anchor_unreadable as verified corruption!
+            if exc.code != "anchor_corrupt" or not reestablish:
                 raise
             anchor_damaged = True
+
+        # R12 H1: Enforce single verified witness identity between outer authority selection and inner issuance!
+        actual_damaged = anchor_damaged or (prior is None)
+        if expected_anchor_damaged is not None:
+            if actual_damaged != expected_anchor_damaged:
+                raise _AE.StoreRollbackError(
+                    "anchor_state_changed",
+                    "rollback anchor state changed between authority verification and challenge issuance; retry",
+                )
+            if not actual_damaged and expected_prior_witness is not None and not _AE.jcs_equal(prior, expected_prior_witness):
+                raise _AE.StoreRollbackError(
+                    "anchor_state_changed",
+                    "rollback anchor witness changed between authority verification and challenge issuance; retry",
+                )
 
         if prior is None and not anchor_damaged:
             if not reestablish:
@@ -3847,8 +3908,8 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 )
             anchor_damaged = True
 
-        # R9 H3 + R10 M2: Inspect prior sidecar challenge & interrupted missing-target tx to compute strictly monotonic epoch
-        # and accumulate invalidated nonces bounded to `MAX_WITNESS_SUPERSEDED_NONCES`. NEVER unlink `.reestablish-tx` BEFORE supersession is durable!
+        # R12 H2 + R9 H3 + R10 M2: Inspect prior sidecar challenge & interrupted missing-target tx to compute strictly monotonic epoch
+        # and accumulate ALL invalidated nonces. NEVER unlink `.reestablish-tx` BEFORE supersession is durable!
         prev_ch = self.read_reestablish_challenge(allow_legacy_for_supersession=True)
         prev_tx = self.read_reestablish_tx()
         prev_epoch = 0
@@ -3871,10 +3932,12 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         if isinstance(prev_tx, dict):
             prev_epoch = max(prev_epoch, int(prev_tx["epoch"]))
             carried_superseded.append(prev_tx["nonce"])
-        # R11 H2: If the independent ledger is healthy (`not repair_consumed_ledger`), durably migrate ALL
-        # historical superseded nonces (including up to 64-entry R9 witnesses/sidecars!) into `<anchor>.consumed-nonces`
-        # BEFORE emitting the shorter R10 format! If the ledger is corrupt (`repair_consumed_ledger=True`), retain
-        # up to `LEGACY_MAX_WITNESS_SUPERSEDED_NONCES` until ledger repair commits them durably!
+        # R12 H2 + M1 + R11 H2:
+        # - Healthy ledger (`not repair_consumed_ledger`): durably migrate ALL historical nonces with priority retention &
+        #   postcondition verification BEFORE shortening the witness/sidecar to `MAX_WITNESS_SUPERSEDED_NONCES`.
+        # - Corrupt ledger (`repair_consumed_ledger=True`): NEVER silently truncate! Preserve the COMPLETE deduplicated
+        #   union (including 64+1=65 entries) or refuse BEFORE writing any file or unlinking `.reestablish-tx` if
+        #   the required union + new nonce exceeds `MAX_CONSUMED_NONCES_LEDGER_ENTRIES`!
         dedup_all_superseded = list(dict.fromkeys(carried_superseded))
         if not repair_consumed_ledger:
             migrate_nonces = list(dict.fromkeys([*dedup_all_superseded, *prior_lcr_nonces]))
@@ -3890,7 +3953,14 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     -MAX_WITNESS_SUPERSEDED_NONCES:
                 ]
         else:
-            dedup_superseded = dedup_all_superseded[-LEGACY_MAX_WITNESS_SUPERSEDED_NONCES:]
+            complete_repair_union = list(dict.fromkeys([*prior_lcr_nonces, *dedup_all_superseded, nonce]))
+            if len(complete_repair_union) > MAX_CONSUMED_NONCES_LEDGER_ENTRIES:
+                raise _AE.StoreRollbackError(
+                    "consumed_ledger_capacity_exceeded",
+                    f"complete recovery nonce history ({len(complete_repair_union)} entries including new challenge) "
+                    f"exceeds independent ledger capacity ({MAX_CONSUMED_NONCES_LEDGER_ENTRIES}); refusing to drop replay evidence",
+                )
+            dedup_superseded = dedup_all_superseded
 
         if anchor_damaged or (reestablish and allow_legacy_unpinned_reestablish):
             if reserved_store_generation is None or not _AE._is_exact_int(reserved_store_generation) or reserved_store_generation < 0 or reserved_store_generation >= _AE.MAX_SAFE_INT:
@@ -3926,6 +3996,13 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 ch_doc["target_ledger_sha256"] = target_ledger_sha256
             if dedup_superseded:
                 ch_doc["superseded_nonces"] = dedup_superseded
+            # R12 M2: Preflight exact serialized sidecar size BEFORE writing or unlinking `.reestablish-tx`!
+            ch_raw = _AE.jcs_dumps(ch_doc)
+            if len(ch_raw) > _AE.MAX_ANCHOR_FILE_BYTES:
+                raise _AE.StoreRollbackError(
+                    "anchor_size_cap_exceeded",
+                    f"serialized re-establishment challenge ({len(ch_raw)} bytes) exceeds {_AE.MAX_ANCHOR_FILE_BYTES}-byte cap",
+                )
             if before_supersede_challenge_write_hook is not None:
                 before_supersede_challenge_write_hook()
             # Write replacement challenge atomically FIRST; ONLY THEN unlink `.reestablish-tx`!
@@ -3973,6 +4050,13 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         if prior.get("store_generation") is not None:
             doc["store_generation"] = prior["store_generation"]
             doc["store_sha256"] = prior["store_sha256"]
+        # R12 M2: Preflight exact serialized witness size BEFORE mutating witness or retiring sidecars!
+        doc_raw = _AE.jcs_dumps(doc)
+        if len(doc_raw) > _AE.MAX_ANCHOR_FILE_BYTES:
+            raise _AE.StoreRollbackError(
+                "anchor_size_cap_exceeded",
+                f"serialized rollback anchor witness ({len(doc_raw)} bytes) exceeds {_AE.MAX_ANCHOR_FILE_BYTES}-byte cap",
+            )
         if before_supersede_challenge_write_hook is not None:
             before_supersede_challenge_write_hook()
         self._write_witness_doc(doc)
@@ -4095,6 +4179,84 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             )
         return preserved_anchor_path, preserved_ledger_path, current_target_sha
 
+    def build_recovery_witness_doc(
+        self,
+        state: Any,
+        *,
+        expected_epoch: int,
+        consumed_nonce: str,
+        pinned_baseline_sha256: str | None,
+        pinned_owners: Sequence[str],
+        pinned_hwm: dict[str, Any] | None,
+        hwm_sha256: str | None,
+        recovery_owners_sha256: str,
+        recovery_action_sha256: str,
+        signer: str,
+        recovered_at: str | None = None,
+        store_preserved: bool = False,
+        reestablish: bool = False,
+        repair_consumed_ledger: bool = False,
+        expected_target_ledger_sha256: str | None = None,
+        seed_consumed_nonces: Sequence[str] = (),
+    ) -> tuple[int, dict[str, Any], list[str]]:
+        """Build & size-validate the exact recovery witness document and complete repair ledger entries BEFORE mutation (R12 H2 + M2)."""
+        dedup_seeds = list(
+            dict.fromkeys(
+                n for n in seed_consumed_nonces if isinstance(n, str) and _AE.NONCE_RE.match(n) and n != consumed_nonce
+            )
+        )
+        ledger_entries = [*dedup_seeds, consumed_nonce]
+        if repair_consumed_ledger and len(ledger_entries) > MAX_CONSUMED_NONCES_LEDGER_ENTRIES:
+            raise _AE.StoreRollbackError(
+                "consumed_ledger_capacity_exceeded",
+                f"complete repaired consumed-nonces history ({len(ledger_entries)} entries) exceeds ledger capacity ({MAX_CONSUMED_NONCES_LEDGER_ENTRIES})",
+            )
+        last_rec_meta: dict[str, Any] = {
+            "nonce": consumed_nonce,
+            "epoch": expected_epoch,
+            "reestablish": bool(reestablish),
+            "baseline_sha256": pinned_baseline_sha256,
+            "hwm_sha256": hwm_sha256,
+            "recovery_owners_sha256": recovery_owners_sha256,
+            "recovery_action_sha256": recovery_action_sha256,
+            "signer": signer,
+        }
+        if recovered_at is not None:
+            last_rec_meta["recovered_at"] = recovered_at
+        if store_preserved:
+            last_rec_meta["store_preserved"] = True
+        if repair_consumed_ledger:
+            last_rec_meta["repair_consumed_ledger"] = True
+            last_rec_meta["target_ledger_sha256"] = expected_target_ledger_sha256
+            if dedup_seeds:
+                # R12 H2: Preserve the COMPLETE deduplicated repair seed set in the receipt until the repaired
+                # independent ledger commits durably (no silent truncation; trimmed to MAX_WITNESS_SUPERSEDED_NONCES on next write).
+                last_rec_meta["superseded_nonces"] = dedup_seeds
+
+        new_epoch = expected_epoch + 1
+        doc: dict[str, Any] = {
+            "store_generation": state.store_generation,
+            "store_sha256": state.store_sha256,
+            "enrolled": True,
+            "provisioning_pending": False,
+            "pinned_baseline_sha256": pinned_baseline_sha256,
+            "pinned_owners": sorted(set(pinned_owners)),
+            "pinned_hwm": dict(pinned_hwm) if isinstance(pinned_hwm, dict) else None,
+            "recovery_epoch": new_epoch,
+            "recovery_challenge": None,
+            "last_consumed_recovery_nonce": consumed_nonce,
+            "last_consumed_recovery": last_rec_meta,
+        }
+        if self.expected_host_key is not None:
+            doc["host_key"] = self.expected_host_key
+        raw_doc = _AE.jcs_dumps(doc)
+        if len(raw_doc) > _AE.MAX_ANCHOR_FILE_BYTES:
+            raise _AE.StoreRollbackError(
+                "anchor_size_cap_exceeded",
+                f"serialized recovery witness ({len(raw_doc)} bytes) exceeds {_AE.MAX_ANCHOR_FILE_BYTES}-byte cap",
+            )
+        return new_epoch, doc, ledger_entries
+
     def complete_recovery_commit(
         self,
         state: Any,
@@ -4119,7 +4281,25 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         between_witness_and_ledger_hook: Any | None = None,
         after_witness_write_hook: Any | None = None,
     ) -> tuple[int, str | None, str | None]:
-        """Atomically verify preflight, persist durable missing-target tx record, pin witness, & finalize independent ledger (R9 H1/H3/L1 + R8)."""
+        """Atomically verify preflight, persist durable missing-target tx record, pin witness, & finalize independent ledger (R12 H2/M2 + R9/R8)."""
+        new_epoch, doc, ledger_entries = self.build_recovery_witness_doc(
+            state,
+            expected_epoch=expected_epoch,
+            consumed_nonce=consumed_nonce,
+            pinned_baseline_sha256=pinned_baseline_sha256,
+            pinned_owners=pinned_owners,
+            pinned_hwm=pinned_hwm,
+            hwm_sha256=hwm_sha256,
+            recovery_owners_sha256=recovery_owners_sha256,
+            recovery_action_sha256=recovery_action_sha256,
+            signer=signer,
+            recovered_at=recovered_at,
+            store_preserved=store_preserved,
+            reestablish=reestablish,
+            repair_consumed_ledger=repair_consumed_ledger,
+            expected_target_ledger_sha256=expected_target_ledger_sha256,
+            seed_consumed_nonces=seed_consumed_nonces,
+        )
         preserved_anchor_path, preserved_ledger_path, cur_target_sha = self.preflight_recovery_commit(
             expected_epoch=expected_epoch,
             consumed_nonce=consumed_nonce,
@@ -4129,46 +4309,6 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             expected_target_ledger_sha256=expected_target_ledger_sha256,
             create_backups=True,
         )
-        last_rec_meta: dict[str, Any] = {
-            "nonce": consumed_nonce,
-            "epoch": expected_epoch,
-            "reestablish": bool(reestablish),
-            "baseline_sha256": pinned_baseline_sha256,
-            "hwm_sha256": hwm_sha256,
-            "recovery_owners_sha256": recovery_owners_sha256,
-            "recovery_action_sha256": recovery_action_sha256,
-            "signer": signer,
-        }
-        if recovered_at is not None:
-            last_rec_meta["recovered_at"] = recovered_at
-        if store_preserved:
-            last_rec_meta["store_preserved"] = True
-        if repair_consumed_ledger:
-            last_rec_meta["repair_consumed_ledger"] = True
-            last_rec_meta["target_ledger_sha256"] = expected_target_ledger_sha256
-            if seed_consumed_nonces:
-                dedup_seeds = list(dict.fromkeys(seed_consumed_nonces))
-                # R11 H2: Preserve up to LEGACY_MAX_WITNESS_SUPERSEDED_NONCES in the repair receipt until the
-                # repaired independent ledger commits durably so an interruption between witness & ledger writes
-                # never drops historical R9 replay evidence (trimmed to MAX_WITNESS_SUPERSEDED_NONCES on next write).
-                last_rec_meta["superseded_nonces"] = dedup_seeds[-LEGACY_MAX_WITNESS_SUPERSEDED_NONCES:]
-
-        new_epoch = expected_epoch + 1
-        doc: dict[str, Any] = {
-            "store_generation": state.store_generation,
-            "store_sha256": state.store_sha256,
-            "enrolled": True,
-            "provisioning_pending": False,
-            "pinned_baseline_sha256": pinned_baseline_sha256,
-            "pinned_owners": sorted(set(pinned_owners)),
-            "pinned_hwm": dict(pinned_hwm) if isinstance(pinned_hwm, dict) else None,
-            "recovery_epoch": new_epoch,
-            "recovery_challenge": None,
-            "last_consumed_recovery_nonce": consumed_nonce,
-            "last_consumed_recovery": last_rec_meta,
-        }
-        if self.expected_host_key is not None:
-            doc["host_key"] = self.expected_host_key
 
         if before_witness_write_hook is not None:
             before_witness_write_hook()
@@ -4192,11 +4332,17 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         if between_witness_and_ledger_hook is not None:
             between_witness_and_ledger_hook()
 
-        # R8 M2 + M4: Durably finalize independent consumed-nonces ledger BEFORE retiring sidecars!
+        # R12 H2 + M1 + R8 M2/M4: Durably finalize independent consumed-nonces ledger BEFORE retiring sidecars!
         if repair_consumed_ledger:
-            self._write_consumed_nonces_doc([*seed_consumed_nonces, consumed_nonce])
+            self._write_consumed_nonces_doc(ledger_entries)
+            persisted = self.read_consumed_nonces()
+            if not set(ledger_entries).issubset(persisted):
+                raise _AE.StoreRollbackError(
+                    "recovery_ledger_finalize_failed",
+                    "persisted repaired consumed-nonces ledger missing required entries after write",
+                )
         else:
-            self.record_consumed_nonce(consumed_nonce)
+            self.record_consumed_nonces_batch(ledger_entries)
 
         if after_witness_write_hook is not None:
             after_witness_write_hook()
@@ -4211,11 +4357,25 @@ def _validate_anchor_witness_size_budget(
     *,
     owners: Sequence[str],
     anchor: Any | None = None,
+    existing_witness: dict[str, Any] | None = None,
 ) -> None:
-    """Preflight worst-case serialized `_StrictFileRollbackAnchor` witness size BEFORE reservation/activation (R7 H3 + R6 M4)."""
+    """Preflight worst-case serialized `_StrictFileRollbackAnchor` witness size BEFORE reservation/activation (R12 M2 + R7 H3 + R6 M4).
+
+    Newly admitted owner sets MUST fit the full historical 64+64 superseded-nonce repair budget.
+    Already-enrolled devices keeping their existing `pinned_owners` retain their original 16+16 migration
+    budget (with exact repair documents separately size-checked before mutation).
+    """
     # R6 M4: Only enforce file-anchor 65,536-byte witness cap when the selected backend is file-backed!
     if anchor is not None and not isinstance(anchor, _StrictFileRollbackAnchor):
         return
+    sorted_owners = sorted(set(owners))
+    unchanged_existing = (
+        isinstance(existing_witness, dict)
+        and isinstance(existing_witness.get("pinned_owners"), list)
+        and bool(existing_witness["pinned_owners"])
+        and sorted(set(existing_witness["pinned_owners"])) == sorted_owners
+    )
+    history_budget = MAX_WITNESS_SUPERSEDED_NONCES if unchanged_existing else LEGACY_MAX_WITNESS_SUPERSEDED_NONCES
     worst_case_hwm = {
         "schema_version": 1,
         "root_version": _AE.MAX_SAFE_INT,
@@ -4234,7 +4394,7 @@ def _validate_anchor_witness_size_budget(
         "enrolled": True,
         "provisioning_pending": False,
         "pinned_baseline_sha256": "sha256:" + "f" * 64,
-        "pinned_owners": sorted(set(owners)),
+        "pinned_owners": sorted_owners,
         "pinned_hwm": worst_case_hwm,
         "recovery_epoch": _AE.MAX_SAFE_INT,
         "recovery_challenge": {
@@ -4248,7 +4408,7 @@ def _validate_anchor_witness_size_budget(
             "preserve_store": True,
             "expected_store_generation": _AE.MAX_SAFE_INT,
             "expected_store_sha256": "f" * 64,
-            "superseded_nonces": ["f" * 128] * MAX_WITNESS_SUPERSEDED_NONCES,
+            "superseded_nonces": ["f" * 128] * history_budget,
             "issued_at": "2099-12-31T23:59:59Z",
         },
         "last_consumed_recovery_nonce": "f" * 128,
@@ -4264,14 +4424,14 @@ def _validate_anchor_witness_size_budget(
             "target_ledger_sha256": "sha256:" + "f" * 64,
             "store_preserved": True,
             "recovered_at": "2099-12-31T23:59:59Z",
-            "superseded_nonces": ["f" * 128] * MAX_WITNESS_SUPERSEDED_NONCES,
+            "superseded_nonces": ["f" * 128] * history_budget,
             "signer": "ed25519:" + "f" * 64,
         },
     }
     raw = _AE.jcs_dumps(worst_case_doc)
     if len(raw) > _AE.MAX_ANCHOR_FILE_BYTES:
         raise DeviceValidateError(
-            f"REFUSED: owner set ({len(set(owners))} keys) would cause rollback anchor witness ({len(raw)} bytes) "
+            f"REFUSED: owner set ({len(sorted_owners)} keys) would cause rollback anchor witness ({len(raw)} bytes) "
             f"to exceed {_AE.MAX_ANCHOR_FILE_BYTES}-byte cap",
             code="anchor_size_cap_exceeded",
         )
@@ -6114,11 +6274,13 @@ def propose_release(
                         "proposed_sha256": proposed_sha,
                         "requires_consent": _goal_requires_local_consent(vc.goal_doc),
                     }
-                # R7 M5 + R6 M4: Preflight file-anchor witness size ONLY for selected file backend before nonce reservation!
+                # R12 M2 + R7 M5 + R6 M4: Preflight file-anchor witness size ONLY for selected file backend before nonce reservation!
+                cur_w_prop = store.anchor.read_witness() if isinstance(store.anchor, _StrictFileRollbackAnchor) else None
                 _validate_anchor_witness_size_budget(
                     vc.cfg,
                     owners=_extract_owners_for_authority_pin(vc.cfg, vc.goal_doc),
                     anchor=store.anchor,
+                    existing_witness=cur_w_prop,
                 )
             else:
                 if host_content_identical:
@@ -6519,16 +6681,16 @@ def accept_release(
                         )
                     standing_display_binding = _build_hold_display_binding(vc, briefing_sha256=exp_st_brief_sha)
 
-                # R6 M4 + R5 M5: Preflight serialized anchor witness size ONLY for file-backed anchor BEFORE reservation!
+                # R12 M2 + R6 M4 + R5 M5: Preflight serialized anchor witness size ONLY for file-backed anchor BEFORE reservation!
                 owners_for_budget = _extract_owners_for_authority_pin(vc.cfg, vc.goal_doc)
-                if not update_pinned_owners and isinstance(store.anchor, _StrictFileRollbackAnchor):
-                    cur_w = store.anchor.read_witness()
-                    if isinstance(cur_w, dict) and isinstance(cur_w.get("pinned_owners"), list):
-                        owners_for_budget = list(cur_w["pinned_owners"])
+                cur_w_acc = store.anchor.read_witness() if isinstance(store.anchor, _StrictFileRollbackAnchor) else None
+                if not update_pinned_owners and isinstance(cur_w_acc, dict) and isinstance(cur_w_acc.get("pinned_owners"), list):
+                    owners_for_budget = list(cur_w_acc["pinned_owners"])
                 _validate_anchor_witness_size_budget(
                     vc.cfg,
                     owners=owners_for_budget,
                     anchor=store.anchor,
+                    existing_witness=cur_w_acc,
                 )
 
                 # H6 + M2 + M6 + R8 H2: Embed authenticated transaction metadata & owner-update policy in anchored pending_actuation!
@@ -7138,16 +7300,16 @@ def complete_hold_for_device(
                         )
                         if _AE.jcs_equal(stored_db, {**cand_r8, "hold_id": stored_hid}):
                             expected_display_binding = cand_r8
-                # R8 H2: Standing hold completion NEVER performs an owner transition; preserve independent witness `pinned_owners`!
+                # R12 M2 + R8 H2: Standing hold completion NEVER performs an owner transition; preserve independent witness `pinned_owners`!
                 hold_owners_budget = _extract_owners_for_authority_pin(vc.cfg, vc.goal_doc)
-                if isinstance(store.anchor, _StrictFileRollbackAnchor):
-                    cur_w = store.anchor.read_witness()
-                    if isinstance(cur_w, dict) and isinstance(cur_w.get("pinned_owners"), list):
-                        hold_owners_budget = list(cur_w["pinned_owners"])
+                cur_w_hold = store.anchor.read_witness() if isinstance(store.anchor, _StrictFileRollbackAnchor) else None
+                if isinstance(cur_w_hold, dict) and isinstance(cur_w_hold.get("pinned_owners"), list):
+                    hold_owners_budget = list(cur_w_hold["pinned_owners"])
                 _validate_anchor_witness_size_budget(
                     vc.cfg,
                     owners=hold_owners_budget,
                     anchor=store.anchor,
+                    existing_witness=cur_w_hold,
                 )
                 device_tx = _build_device_tx(
                     vc,
@@ -7618,7 +7780,7 @@ def _collect_disk_store_recovery_history(
                     consumed.append(n)
     finally:
         os.close(sfd)
-    return consumed[-64:], max_gen
+    return consumed[-MAX_CONSUMED_NONCES_LEDGER_ENTRIES:], max_gen
 
 
 def _resolve_recovery_owners(
@@ -7757,13 +7919,14 @@ def issue_recovery_nonce_for_device(
             except _AE.EnforcementError as exc:
                 raise _map_enforcement_error(exc) from exc
 
-        # R5 H5: Always inspect witness first; NEVER catch anchor_host_mismatch!
+        # R12 H1 + R5 H5: Always inspect witness first; ONLY verified `anchor_corrupt` enters re-establishment!
+        # NEVER treat `anchor_host_mismatch` or transient `anchor_unreadable` I/O errors as corruption!
         witness: dict[str, Any] | None = None
         anchor_corrupt = False
         try:
             witness = anchor.read_witness()
         except _AE.StoreRollbackError as exc:
-            if exc.code == "anchor_host_mismatch" or not reestablish_anchor:
+            if exc.code != "anchor_corrupt" or not reestablish_anchor:
                 raise _map_enforcement_error(exc) from exc
             anchor_corrupt = True
         except _AE.EnforcementError as exc:
@@ -7857,7 +8020,12 @@ def issue_recovery_nonce_for_device(
         )
         sorted_owners = sorted(eligible_owners)
         owners_sha = _AE.canonical_sha256(sorted_owners)
-        _validate_anchor_witness_size_budget(cfg, owners=sorted_owners, anchor=anchor)
+        _validate_anchor_witness_size_budget(
+            cfg,
+            owners=sorted_owners,
+            anchor=anchor,
+            existing_witness=(witness if (isinstance(witness, dict) and not anchor_corrupt) else None),
+        )
 
         # If re-establishing a missing anchor dir, ensure parent dir exists only now that eligibility passed.
         if reestablish_anchor and not os.path.lexists(os.fspath(anchor.path.parent)):
@@ -7904,6 +8072,8 @@ def issue_recovery_nonce_for_device(
                 expected_store_generation=expected_store_gen,
                 expected_store_sha256=expected_store_sha,
                 reserved_store_generation=reserved_gen,
+                expected_prior_witness=(witness if (isinstance(witness, dict) and not anchor_corrupt) else None),
+                expected_anchor_damaged=(anchor_corrupt or witness is None),
                 before_supersede_challenge_write_hook=before_supersede_challenge_write_hook,
                 between_challenge_and_tx_unlink_hook=between_challenge_and_tx_unlink_hook,
             )
@@ -8016,13 +8186,14 @@ def recover_approval_store(
         hwm_dict = hwm.to_dict() if hwm is not None else None
         expected_hwm_sha = _AE.canonical_sha256(hwm_dict) if hwm_dict is not None else None
 
-        # R5 H1: ALWAYS inspect healthy witness FIRST (authoritative over any leftover `.reestablish-challenge`!).
+        # R12 H1 + R5 H1: ALWAYS inspect healthy witness FIRST; ONLY verified `anchor_corrupt` enters re-establishment!
+        # NEVER treat `anchor_host_mismatch` or transient `anchor_unreadable` I/O errors as corruption!
         witness: dict[str, Any] | None = None
         witness_corrupt = False
         try:
             witness = anchor.read_witness()
         except _AE.StoreRollbackError as exc:
-            if exc.code == "anchor_host_mismatch" or not reestablish_anchor:
+            if exc.code != "anchor_corrupt" or not reestablish_anchor:
                 raise _map_enforcement_error(exc) from exc
             witness_corrupt = True
         except _AE.EnforcementError as exc:
@@ -8325,10 +8496,16 @@ def recover_approval_store(
                 "REFUSED: recovery record signer is not an authorized owner for this device",
                 code="signer_not_owner",
             )
-        _validate_anchor_witness_size_budget(cfg, owners=sorted_owners, anchor=anchor)
+        _validate_anchor_witness_size_budget(
+            cfg,
+            owners=sorted_owners,
+            anchor=anchor,
+            existing_witness=(witness if (isinstance(witness, dict) and not witness_corrupt) else None),
+        )
 
-        # R11 M1 + H1 + R8 M3/H1/M4: Run ALL strictly non-mutating preflight & store-eligibility checks BEFORE
-        # creating ANY backup hardlinks (`create_backups=True`), approval directories, or `.replay-store.lock`!
+        # R12 H2/M2/M3 + R11 M1/H1 + R8 M3/H1/M4: Run ALL strictly non-mutating preflight, store-eligibility,
+        # complete-history capacity, AND exact serialized witness size checks BEFORE creating ANY backup hardlinks,
+        # approval directories, `.replay-store.lock`, or candidate `replay-store.v<next_gen>.json`!
         expected_target_sha = challenge.get("target_anchor_sha256") if reestablish_anchor else None
         try:
             anchor.preflight_recovery_commit(
@@ -8346,6 +8523,24 @@ def recover_approval_store(
         approval_root, store_dir = _approval_paths(abs_state)
         prior_gen = witness.get("store_generation") if isinstance(witness, dict) else None
         store = _AE.ReplayStore(store_dir, cfg.host_key, anchor=anchor, require_private=True)
+        recovered_at_str = _TUF.format_utc_timestamp(current_time)
+        superseded_from_ch = list(challenge.get("superseded_nonces") or [])
+        witness_prev_consumed: list[str] = []
+        if isinstance(witness, dict):
+            if isinstance(witness.get("last_consumed_recovery_nonce"), str):
+                witness_prev_consumed.append(witness["last_consumed_recovery_nonce"])
+            w_lcr = witness.get("last_consumed_recovery")
+            if isinstance(w_lcr, dict) and isinstance(w_lcr.get("superseded_nonces"), list):
+                witness_prev_consumed.extend(w_lcr["superseded_nonces"])
+        all_prior_consumed = list(
+            dict.fromkeys([*anchor_consumed_nonces, *prior_consumed_nonces, *witness_prev_consumed, *superseded_from_ch])
+        )
+        # R12 H2: When repairing a corrupt ledger, NEVER silently drop historical nonces! Preserve the complete union
+        # (and fail closed if complete union + consumed_nonce exceeds ledger capacity).
+        if repair_consumed_ledger:
+            merged_prior_consumed = all_prior_consumed
+        else:
+            merged_prior_consumed = all_prior_consumed[-MAX_CONSUMED_NONCES_LEDGER_ENTRIES:]
 
         def _verify_preserved_store_nonmutating() -> None:
             cur_w = witness
@@ -8404,8 +8599,12 @@ def recover_approval_store(
                     code="approval_hwm_mismatch",
                 )
 
+        preview_gen: int
+        preview_sha: str
         if preserve_store_bound:
             _verify_preserved_store_nonmutating()
+            preview_gen = int(expected_store_gen)
+            preview_sha = str(expected_store_sha)
         else:
             if prior_gen is not None and not reestablish_anchor:
                 existing_pre = _inspect_store_for_recovery(store_dir, cfg.host_key, anchor=anchor)
@@ -8425,6 +8624,7 @@ def recover_approval_store(
                         "REFUSED: rollback anchor store_generation is invalid or exhausted",
                         code="store_generation_exhausted",
                     )
+                preview_gen = int(prior_gen) + 1
             else:
                 res_gen_pre = challenge.get("reserved_store_generation")
                 if not _AE._is_exact_int(res_gen_pre) or res_gen_pre < 0 or res_gen_pre >= _AE.MAX_SAFE_INT:
@@ -8437,6 +8637,32 @@ def recover_approval_store(
                         f"REFUSED: reserved_store_generation {res_gen_pre} disagrees with healthy witness successor {int(prior_gen) + 1}",
                         code="recovery_epoch_conflict",
                     )
+                preview_gen = int(res_gen_pre)
+            preview_sha = "0" * 64
+
+        # R12 H2 + M2: Size-check & capacity-check the EXACT serialized recovery witness BEFORE ANY backup hardlink,
+        # directory setup, lock file, or candidate store file write!
+        try:
+            anchor.build_recovery_witness_doc(
+                _AE.AnchorState(store_generation=preview_gen, store_sha256=preview_sha),
+                expected_epoch=active_epoch,
+                consumed_nonce=expected_nonce,
+                pinned_baseline_sha256=expected_baseline_sha,
+                pinned_owners=sorted_owners,
+                pinned_hwm=hwm_dict,
+                hwm_sha256=expected_hwm_sha,
+                recovery_owners_sha256=chal_owners_sha,
+                recovery_action_sha256=recovery_action_sha,
+                signer=record["signer"],
+                recovered_at=recovered_at_str,
+                store_preserved=preserve_store_bound,
+                reestablish=reestablish_anchor,
+                repair_consumed_ledger=repair_consumed_ledger,
+                expected_target_ledger_sha256=expected_target_ledger_sha,
+                seed_consumed_nonces=merged_prior_consumed,
+            )
+        except _AE.EnforcementError as exc:
+            raise _map_enforcement_error(exc) from exc
 
         # All non-mutating checks passed! Only create missing approval directories on a store-reset recovery
         # (a preservation-bound repair already verified both existing directories above).
@@ -8447,21 +8673,10 @@ def recover_approval_store(
         preserved_anchor_path: str | None = None
         preserved_ledger_path: str | None = None
         store_preserved = False
-        recovered_at_str = _TUF.format_utc_timestamp(current_time)
-        superseded_from_ch = list(challenge.get("superseded_nonces") or [])
         try:
-            with store.locked():
-                witness_prev_consumed: list[str] = []
-                if isinstance(witness, dict):
-                    if isinstance(witness.get("last_consumed_recovery_nonce"), str):
-                        witness_prev_consumed.append(witness["last_consumed_recovery_nonce"])
-                    w_lcr = witness.get("last_consumed_recovery")
-                    if isinstance(w_lcr, dict) and isinstance(w_lcr.get("superseded_nonces"), list):
-                        witness_prev_consumed.extend(w_lcr["superseded_nonces"])
-                merged_prior_consumed = list(
-                    dict.fromkeys([*anchor_consumed_nonces, *prior_consumed_nonces, *witness_prev_consumed, *superseded_from_ch])
-                )[-LEGACY_MAX_WITNESS_SUPERSEDED_NONCES:]
-
+            # R12 M3: Preservation-bound repair MUST acquire ONLY an existing `replay-store.lock` (`create_if_missing=False`)
+            # so a refusal (missing lock or transient second-read failure) NEVER creates a lock file!
+            with store.locked(create_if_missing=not preserve_store_bound):
                 # R11 M1 + R10 H1: Revalidate under `store.locked()` BEFORE creating backups or committing!
                 if preserve_store_bound:
                     _verify_preserved_store_nonmutating()
@@ -8584,6 +8799,14 @@ def recover_approval_store(
                         after_witness_write_hook=after_witness_write_hook,
                     )
                     store._cleanup_old_generations_unlocked(next_gen)
+        except _AE.StoreRollbackError as exc:
+            if preserve_store_bound and exc.code == "store_lock_missing":
+                raise DeviceValidateError(
+                    f"REFUSED: signed ledger repair is bound to preserving the intact replay store, but the store lock "
+                    f"is missing (refusing to create a lock file on a preservation-bound repair): {exc}",
+                    code="preserved_store_unverifiable",
+                ) from exc
+            raise _map_enforcement_error(exc) from exc
         except _AE.EnforcementError as exc:
             raise _map_enforcement_error(exc) from exc
 
