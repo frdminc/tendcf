@@ -2850,9 +2850,11 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         expected_host_key: str | None = None,
         pinned_baseline_sha256: str | None = None,
         pinned_owners: Sequence[str] | None = None,
+        store_dir: Path | str | None = None,
     ) -> None:
         self.path = Path(path)
         self.expected_host_key = expected_host_key
+        self.store_dir: Path | None = Path(store_dir) if store_dir is not None else None
         self._next_baseline_sha256: str | None = pinned_baseline_sha256
         self._has_next_baseline: bool = pinned_baseline_sha256 is not None
         self._next_owners: list[str] | None = sorted(set(pinned_owners)) if pinned_owners is not None else None
@@ -3009,6 +3011,10 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
     @property
     def consumed_nonces_path(self) -> Path:
         return self.path.parent / f"{self.path.name}.consumed-nonces"
+
+    @property
+    def pending_ledger_path(self) -> Path:
+        return self.path.parent / f"{self.path.name}.pending-ledger"
 
     def read_reestablish_tx(self) -> dict[str, Any] | None:
         """Read durable in-flight anchor re-establishment transaction record (R8 H1)."""
@@ -3170,6 +3176,200 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             return False
         return hmac.compare_digest(_AE.canonical_sha256(cur_ledger), committed_sha)
 
+    def _retire_pending_ledger(self, *, ignore_errors: bool = True) -> None:
+        """Durably retire `<anchor>.pending-ledger` once the recovery witness is finalized (R17 H1)."""
+        try:
+            if os.path.lexists(os.fspath(self.pending_ledger_path)):
+                self.pending_ledger_path.unlink(missing_ok=True)
+                _fsync_dir_strict(self.path.parent)
+        except OSError:
+            if not ignore_errors:
+                raise
+
+    def _read_verified_pending_ledger(self, prior_witness: dict[str, Any]) -> list[str] | None:
+        """Read and cryptographically verify `<anchor>.pending-ledger` against `prior_witness` (R17 H1).
+
+        Returns the exact ordered `ledger_entries` list iff `<anchor>.pending-ledger` exists, belongs to
+        this host, matches `(nonce, epoch, store_generation, store_sha256, committed_ledger_sha256)`, and
+        hashes to `committed_ledger_sha256`. Raises `consumed_ledger_unreadable` on transient I/O errors
+        or `anchor_host_mismatch` on foreign host. Returns `None` iff absent or mismatched/corrupt.
+        """
+        lcr = prior_witness.get("last_consumed_recovery")
+        if not isinstance(lcr, dict):
+            return None
+        committed_sha = lcr.get("committed_ledger_sha256")
+        if not isinstance(committed_sha, str) or not _AE.SHA256_RE.match(committed_sha):
+            return None
+        w_nonce = prior_witness.get("last_consumed_recovery_nonce")
+        w_gen = prior_witness.get("store_generation")
+        w_sha = prior_witness.get("store_sha256")
+        if (
+            not isinstance(w_nonce, str)
+            or not hmac.compare_digest(w_nonce, str(lcr.get("nonce", "")))
+            or not _AE._is_exact_int(w_gen)
+            or not isinstance(w_sha, str)
+        ):
+            return None
+        ppath = self.pending_ledger_path
+        try:
+            os.lstat(os.fspath(ppath.parent))
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                raise _AE.StoreRollbackError("consumed_ledger_unreadable", f"rollback anchor dir unreadable: {exc}") from exc
+            return None
+        try:
+            pfd = _open_owned_dir_fd(ppath.parent, label="rollback anchor dir", require_private=True)
+        except DeviceValidateError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, OSError) and cause.errno is not None and cause.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                raise _AE.StoreRollbackError("consumed_ledger_unreadable", str(exc)) from exc
+            return None
+        try:
+            try:
+                raw = _AE._read_regular_file_at(
+                    pfd,
+                    ppath.name,
+                    max_bytes=_AE.MAX_ANCHOR_FILE_BYTES,
+                    label="pending consumed-nonces ledger",
+                    require_owned=True,
+                    require_private=True,
+                )
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                    raise _AE.StoreRollbackError(
+                        "consumed_ledger_unreadable", f"pending consumed-nonces ledger unreadable (I/O error): {exc}"
+                    ) from exc
+                return None
+            except _AE.StoreRollbackError:
+                return None
+        finally:
+            os.close(pfd)
+        self._check_foreign_host_in_raw(raw)
+        try:
+            doc = _AE.parse_strict_json(raw)
+        except _AE.MalformedRecordError:
+            return None
+        req_keys = {
+            "host_key",
+            "nonce",
+            "epoch",
+            "store_generation",
+            "store_sha256",
+            "committed_ledger_sha256",
+            "ledger_entries",
+        }
+        if not isinstance(doc, dict) or set(doc) != req_keys:
+            return None
+        if self.expected_host_key is not None and (
+            not isinstance(doc["host_key"], str) or not hmac.compare_digest(doc["host_key"], self.expected_host_key)
+        ):
+            raise _AE.StoreRollbackError("anchor_host_mismatch", "pending consumed-nonces ledger belongs to a different host")
+        if (
+            not isinstance(doc["nonce"], str)
+            or not hmac.compare_digest(doc["nonce"], w_nonce)
+            or not _AE._is_exact_int(doc["epoch"])
+            or doc["epoch"] != lcr.get("epoch")
+            or not _AE._is_exact_int(doc["store_generation"])
+            or doc["store_generation"] != w_gen
+            or not isinstance(doc["store_sha256"], str)
+            or not hmac.compare_digest(doc["store_sha256"], w_sha)
+            or not isinstance(doc["committed_ledger_sha256"], str)
+            or not hmac.compare_digest(doc["committed_ledger_sha256"], committed_sha)
+        ):
+            return None
+        entries = doc["ledger_entries"]
+        if (
+            not isinstance(entries, list)
+            or not entries
+            or len(entries) > MAX_CONSUMED_NONCES_LEDGER_ENTRIES
+            or not all(isinstance(x, str) and _AE.NONCE_RE.match(x) for x in entries)
+            or len(set(entries)) != len(entries)
+            or w_nonce not in entries
+            or not hmac.compare_digest(_AE.canonical_sha256(entries), committed_sha)
+        ):
+            return None
+        return list(entries)
+
+    def _read_witness_verified_store_consumed_nonces(self, prior_witness: dict[str, Any]) -> list[str] | None:
+        """Read `consumed_recovery_nonces` strictly from the replay store file verified by `prior_witness` (R17 H2).
+
+        Returns the verified list of valid nonces iff `self.store_dir` holds `replay-store.v<store_generation>.json`
+        whose SHA-256 matches `prior_witness['store_sha256']`. Raises `store_unreadable` on transient I/O errors
+        and returns `None` iff the witness-verified store is missing, mismatched, or unverifiable.
+        """
+        if self.store_dir is None:
+            return None
+        w_gen = prior_witness.get("store_generation")
+        w_sha = prior_witness.get("store_sha256")
+        if not _AE._is_exact_int(w_gen) or w_gen < 0 or not isinstance(w_sha, str) or not _AE.RAW_SHA256_HEX_RE.match(w_sha):
+            return None
+        try:
+            os.lstat(os.fspath(self.store_dir))
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                raise _AE.StoreRollbackError("store_unreadable", f"replay-store dir unreadable: {exc}") from exc
+            return None
+        try:
+            sfd = _open_owned_dir_fd(self.store_dir, label="approval replay-store", require_private=True)
+        except DeviceValidateError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, FileNotFoundError):
+                return None
+            if isinstance(cause, OSError) and cause.errno is not None and cause.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                raise _AE.StoreRollbackError("store_unreadable", str(exc)) from exc
+            return None
+        vname = f"replay-store.v{w_gen}.json"
+        try:
+            try:
+                raw = _AE._read_regular_file_at(
+                    sfd,
+                    vname,
+                    max_bytes=_AE.MAX_STORE_FILE_BYTES,
+                    label=f"replay store {vname}",
+                    require_owned=True,
+                    require_private=True,
+                )
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                    raise _AE.StoreRollbackError("store_unreadable", f"replay store {vname} unreadable (I/O error): {exc}") from exc
+                return None
+            except _AE.StoreRollbackError:
+                return None
+        finally:
+            os.close(sfd)
+        if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), w_sha):
+            return None
+        try:
+            doc = _AE._validate_store_shape(_AE.parse_strict_json(raw), self.expected_host_key or "")
+        except _AE.EnforcementError:
+            return None
+        return [n for n in doc.get("consumed_recovery_nonces", ()) if isinstance(n, str) and _AE.NONCE_RE.match(n)]
+
+    def _is_incomplete_ledger_unrecoverable(self, prior_witness: dict[str, Any] | None) -> bool:
+        """Return True iff `prior_witness` has unfinalized or untagged-legacy ordinary recovery history that cannot be verified from ledger, pending sidecar, or witness-verified store (R17 H1/H2)."""
+        if not isinstance(prior_witness, dict):
+            return False
+        lcr = prior_witness.get("last_consumed_recovery")
+        if not isinstance(lcr, dict):
+            return False
+        if lcr.get("ledger_finalized") is False:
+            if self._is_pending_recovery_ledger_already_durable(prior_witness):
+                return False
+            if self._read_verified_pending_ledger(prior_witness) is not None:
+                return False
+            return self._read_witness_verified_store_consumed_nonces(prior_witness) is None
+        if "ledger_finalized" not in lcr and not lcr.get("repair_consumed_ledger", False):
+            return self._read_witness_verified_store_consumed_nonces(prior_witness) is None
+        return False
+
     def read_recoverable_duplicate_ledger_nonces(
         self,
         *,
@@ -3241,9 +3441,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 f"consumed recovery nonces ledger has {len(nonces)} entries exceeding {MAX_CONSUMED_NONCES_LEDGER_ENTRIES}-entry capacity",
             )
         dedup = list(dict.fromkeys(nonces))
-        if len(dedup) < len(nonces):
-            return dedup
-        return []
+        return dedup
 
     def _parse_and_validate_consumed_ledger_raw(self, raw: bytes) -> list[str]:
         """Parse and strictly validate `<anchor>.consumed-nonces` bytes (enforcing host, uniqueness, & 128-entry cap — R14 M3)."""
@@ -3489,8 +3687,9 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         consumed_nonce: str,
         expected_target_ledger_sha256: str | None,
         create_backup: bool,
+        allow_healthy_target: bool = False,
     ) -> str | None:
-        """Verify & preserve a corrupt consumed-nonces ledger via pinned dir_fd before replacement (R8 M4)."""
+        """Verify & preserve a corrupt or unrecoverable-incomplete consumed-nonces ledger via pinned dir_fd before replacement (R17 H1 + R8 M4)."""
         lpath = self.consumed_nonces_path
         backup_name = f"{lpath.name}.preserved-{consumed_nonce[:16]}"
         try:
@@ -3498,7 +3697,9 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         except DeviceValidateError as exc:
             raise _AE.StoreRollbackError("anchor_corrupt", str(exc)) from exc
         try:
-            lexists, cur_ledger_sha = self._inspect_existing_consumed_ledger_for_repair(pfd)
+            lexists, cur_ledger_sha = self._inspect_existing_consumed_ledger_for_repair(
+                pfd, require_corrupt=not allow_healthy_target
+            )
             if expected_target_ledger_sha256 is not None and not hmac.compare_digest(
                 cur_ledger_sha, expected_target_ledger_sha256
             ):
@@ -3546,11 +3747,18 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         consumed_nonce: str,
         expected_target_ledger_sha256: str | None,
         seed_nonces: Sequence[str] = (),
+        expected_committed_ledger_sha256: str | None = None,
+        allow_healthy_target: bool = False,
     ) -> str | None:
-        """Preserve corrupt ledger bytes and atomically write a clean host-bound ledger without silent eviction (R12 H2 + R8 M4)."""
+        """Preserve target ledger bytes and atomically write the exact ordered host-bound ledger matching `committed_ledger_sha256` (R17 M1 + R12 H2 + R8 M4)."""
+        # R17 M1: Match planner (`build_recovery_witness_doc`) last-occurrence deduplication order exactly!
         all_entries = list(
-            dict.fromkeys(
-                n for n in [*seed_nonces, consumed_nonce] if isinstance(n, str) and _AE.NONCE_RE.match(n)
+            reversed(
+                dict.fromkeys(
+                    reversed(
+                        [n for n in [*seed_nonces, consumed_nonce] if isinstance(n, str) and _AE.NONCE_RE.match(n)]
+                    )
+                )
             )
         )
         if len(all_entries) > MAX_CONSUMED_NONCES_LEDGER_ENTRIES:
@@ -3558,17 +3766,28 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 "consumed_ledger_capacity_exceeded",
                 f"required repaired consumed-nonces history ({len(all_entries)} entries) exceeds ledger capacity ({MAX_CONSUMED_NONCES_LEDGER_ENTRIES})",
             )
+        if expected_committed_ledger_sha256 is not None and not hmac.compare_digest(
+            _AE.canonical_sha256(all_entries), expected_committed_ledger_sha256
+        ):
+            raise _AE.StoreRollbackError(
+                "recovery_ledger_finalize_failed",
+                "reconstructed repaired consumed-nonces sequence disagrees with committed_ledger_sha256",
+            )
         preserved = self._preflight_consumed_ledger_repair(
             consumed_nonce=consumed_nonce,
             expected_target_ledger_sha256=expected_target_ledger_sha256,
             create_backup=True,
+            allow_healthy_target=allow_healthy_target,
         )
         self._write_consumed_nonces_doc(all_entries)
-        persisted = self.read_consumed_nonces()
-        if not set(all_entries).issubset(persisted):
+        persisted = self.read_consumed_nonces(require_if_established=False)
+        if persisted != all_entries or (
+            expected_committed_ledger_sha256 is not None
+            and not hmac.compare_digest(_AE.canonical_sha256(persisted), expected_committed_ledger_sha256)
+        ):
             raise _AE.StoreRollbackError(
                 "recovery_ledger_finalize_failed",
-                "persisted repaired consumed-nonces ledger missing required entries after write",
+                "persisted repaired consumed-nonces ledger disagrees with committed sequence/digest after write",
             )
         return preserved
 
@@ -3993,9 +4212,11 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         )
         last_consumed = prior.get("last_consumed_recovery_nonce")
         last_consumed_rec = copy.deepcopy(prior.get("last_consumed_recovery"))
-        # R16 H1/H2 + R15 H2: NEVER advance the witness while an interrupted recovery's committed ledger update is
-        # unfinalized (neither explicit R15+ `ledger_finalized: False` nor legacy R14 ordinary receipt missing from
-        # the independent ledger)! If `committed_ledger_sha256` already matches the durable ledger, promote to finalized.
+        # R17 H2 + R16 H1/H2 + R15 H2: NEVER advance the witness while an interrupted recovery's committed ledger
+        # update is unfinalized! For untagged legacy R14 ordinary receipts (where R14's ordinary writer could have
+        # copied only `last_consumed` without store-retained history), recover the complete retention set from the
+        # witness-verified store, durably migrate it to the independent ledger, and record `ledger_finalized = True`!
+        legacy_store_nonces: list[str] = []
         if isinstance(last_consumed_rec, dict):
             if last_consumed_rec.get("ledger_finalized") is False:
                 if self._is_pending_recovery_ledger_already_durable(prior):
@@ -4006,8 +4227,6 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                         "previous recovery has not yet finalized its independent consumed-nonces ledger; retry `recover` with the signed recovery record to finalize before advancing state",
                     )
             elif "ledger_finalized" not in last_consumed_rec and not last_consumed_rec.get("repair_consumed_ledger", False):
-                # Legacy R14 ordinary recovery receipt: verify `last_consumed` actually reached the independent ledger
-                # before advancing; if absent, an interrupted R14 ordinary recovery has unfinalized store-only history!
                 cur_leg_ledger = self.read_consumed_nonces(prior_witness=prior)
                 if isinstance(last_consumed, str) and last_consumed not in cur_leg_ledger:
                     raise _AE.StoreRollbackError(
@@ -4015,7 +4234,18 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                         "legacy ordinary recovery receipt has not finalized its independent consumed-nonces ledger; "
                         "retry `recover` with the signed recovery record to finalize before advancing state",
                     )
+                verified_store_nonces = self._read_witness_verified_store_consumed_nonces(prior)
+                if verified_store_nonces is None:
+                    raise _AE.StoreRollbackError(
+                        "recovery_ledger_finalize_failed",
+                        "legacy ordinary recovery receipt cannot verify store-retained consumed-nonces history before advancing state; "
+                        "run authenticated recovery (`recover-nonce --repair-consumed-ledger`)",
+                    )
+                legacy_store_nonces = verified_store_nonces
+                last_consumed_rec["ledger_finalized"] = True
         prior_hist_nonces: list[str] = []
+        if legacy_store_nonces:
+            prior_hist_nonces.extend(legacy_store_nonces)
         if isinstance(last_consumed, str) and _AE.NONCE_RE.match(last_consumed):
             prior_hist_nonces.append(last_consumed)
         if isinstance(last_consumed_rec, dict) and isinstance(last_consumed_rec.get("superseded_nonces"), list):
@@ -4023,11 +4253,14 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         prior_rc = prior.get("recovery_challenge")
         if isinstance(prior_rc, dict) and isinstance(prior_rc.get("superseded_nonces"), list):
             prior_hist_nonces.extend(prior_rc["superseded_nonces"])
-        # R14 M1 + R11 H2 + R9 M1: Verify established ledger still exists AND durably migrate ANY pending
-        # consumed/historical superseded nonces into the independent ledger BEFORE advancing the witness!
+        # R17 H2 + R14 M1 + R11 H2 + R9 M1: Verify established ledger still exists AND durably migrate ANY pending
+        # consumed/historical/legacy-store nonces into the independent ledger BEFORE advancing the witness!
         ledger_est = bool(prior.get("consumed_ledger_established", False))
         if prior_hist_nonces:
-            self.record_consumed_nonces_batch(prior_hist_nonces, prior_witness=prior)
+            ordered_hist = list(
+                reversed(dict.fromkeys(reversed(prior_hist_nonces)))
+            )[-MAX_CONSUMED_NONCES_LEDGER_ENTRIES:]
+            self.record_consumed_nonces_batch(ordered_hist, prior_witness=prior)
             ledger_est = True
             if (
                 isinstance(last_consumed_rec, dict)
@@ -4059,6 +4292,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         elif "host_key" in prior:
             doc["host_key"] = prior["host_key"]
         self._write_witness_doc(doc)
+        self._retire_pending_ledger(ignore_errors=True)
         self._retire_reestablish_sidecars(ignore_errors=True)
 
     def read_reestablish_challenge(self, *, allow_legacy_for_supersession: bool = False) -> dict[str, Any] | None:
@@ -4247,19 +4481,49 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         #   the required union + new nonce exceeds `MAX_CONSUMED_NONCES_LEDGER_ENTRIES`!
         dedup_all_superseded = list(dict.fromkeys(carried_superseded))
         migrated_to_ledger = False
+        pending_ledger_finalized_exact: list[str] | None = None
+        legacy_verified_store_nonces: list[str] = []
         if not repair_consumed_ledger:
-            # R16 H1/H2 + R15 H2: Handle unfinalized recovery receipts cleanly without stranding after store loss!
-            # - If `committed_ledger_sha256` already matches the durable independent ledger (power cut right before
-            #   final witness write): promote `prior_lcr["ledger_finalized"] = True` and proceed cleanly!
-            # - Else if the recovered store is verified lost (`allow_supersede_pending_after_store_loss=True`),
-            #   flush all surviving independent nonces into the ledger and supersede with a fresh owner-signed challenge!
-            # - Else (store still intact): refuse so the operator redelivers the original signed record first!
+            # R17 H1/H2 + R16 H1/H2 + R15 H2:
+            # - If `ledger_finalized is False`:
+            #   1. If `committed_ledger_sha256` already matches the durable ledger -> promote `ledger_finalized = True`!
+            #   2. Else if the recovered store is verified lost (`allow_supersede_pending_after_store_loss=True`):
+            #      - If `<anchor>.pending-ledger` holds the exact verified committed ledger -> durably finalize it
+            #        into `<anchor>.consumed-nonces` (preserving store-only nonces!) and ONLY THEN mark `ledger_finalized = True`!
+            #      - Else (genuinely unrecoverable pending history): REFUSE (`consumed_ledger_incomplete`) and require
+            #        an explicit owner-signed `--repair-consumed-ledger` ceremony; NEVER falsely mark finalized!
+            #   3. Else (store intact): REFUSE (`recovery_ledger_finalize_failed`) so operator redelivers the signed record!
+            # - If untagged legacy R14 ordinary receipt (`"ledger_finalized" not in prior_lcr` and not repair):
+            #   - If witness-verified store is present AND `last_consumed` is in ledger -> migrate full store-retained
+            #     history and mark `ledger_finalized = True`!
+            #   - If witness-verified store is present AND `last_consumed` is absent -> REFUSE (`recovery_ledger_finalize_failed`)!
+            #   - If witness-verified store is lost (ambiguous store loss) -> REFUSE (`consumed_ledger_incomplete`),
+            #     requiring an explicit owner-signed `--repair-consumed-ledger` ceremony!
             if isinstance(prior_lcr, dict) and prior_lcr.get("ledger_finalized") is False:
                 if isinstance(prior, dict) and self._is_pending_recovery_ledger_already_durable(prior):
                     prior_lcr["ledger_finalized"] = True
                     migrated_to_ledger = True
-                elif allow_supersede_pending_after_store_loss:
-                    prior_lcr["ledger_finalized"] = True
+                elif allow_supersede_pending_after_store_loss and isinstance(prior, dict):
+                    pending_entries = self._read_verified_pending_ledger(prior)
+                    if pending_entries is not None:
+                        self._write_consumed_nonces_doc(pending_entries)
+                        persisted_p = self.read_consumed_nonces(require_if_established=False)
+                        if persisted_p != pending_entries or not hmac.compare_digest(
+                            _AE.canonical_sha256(persisted_p), str(prior_lcr.get("committed_ledger_sha256", ""))
+                        ):
+                            raise _AE.StoreRollbackError(
+                                "recovery_ledger_finalize_failed",
+                                "failed to durably finalize pending independent consumed-nonces ledger before supersession",
+                            )
+                        pending_ledger_finalized_exact = pending_entries
+                        prior_lcr["ledger_finalized"] = True
+                        migrated_to_ledger = True
+                    else:
+                        raise _AE.StoreRollbackError(
+                            "consumed_ledger_incomplete",
+                            "previous recovery's pending consumed-nonces ledger update was interrupted and its pending history "
+                            "is unrecoverable after store loss; pass --repair-consumed-ledger to authorize an owner-signed recovery explicitly covering the ledger history loss",
+                        )
                 else:
                     raise _AE.StoreRollbackError(
                         "recovery_ledger_finalize_failed",
@@ -4273,15 +4537,35 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             ):
                 cur_leg_led = self.read_consumed_nonces(prior_witness=prior)
                 prior_lcn = prior.get("last_consumed_recovery_nonce")
-                if isinstance(prior_lcn, str) and prior_lcn not in cur_leg_led and not allow_supersede_pending_after_store_loss:
+                verified_store_nonces = self._read_witness_verified_store_consumed_nonces(prior)
+                if verified_store_nonces is None:
+                    raise _AE.StoreRollbackError(
+                        "consumed_ledger_incomplete",
+                        "legacy ordinary recovery receipt lacks finalization metadata and its witness-verified store is unavailable; "
+                        "pass --repair-consumed-ledger to authorize an owner-signed recovery explicitly covering potential ledger history loss",
+                    )
+                if isinstance(prior_lcn, str) and prior_lcn not in cur_leg_led:
                     raise _AE.StoreRollbackError(
                         "recovery_ledger_finalize_failed",
                         "legacy ordinary recovery receipt has not finalized its independent consumed-nonces ledger; retry `recover` with the signed recovery record first",
                     )
-            migrate_nonces = list(dict.fromkeys([*dedup_all_superseded, *prior_lcr_nonces]))
-            if migrate_nonces:
-                self.record_consumed_nonces_batch(migrate_nonces, prior_witness=prior)
-                migrated_to_ledger = True
+                legacy_verified_store_nonces = verified_store_nonces
+                prior_lcr["ledger_finalized"] = True
+            if pending_ledger_finalized_exact is not None:
+                extra_sup = [n for n in dedup_all_superseded if n not in set(pending_ledger_finalized_exact)]
+                if extra_sup:
+                    self.record_consumed_nonces_batch(extra_sup, prior_witness=prior)
+            else:
+                migrate_nonces = list(
+                    reversed(
+                        dict.fromkeys(
+                            reversed([*legacy_verified_store_nonces, *dedup_all_superseded, *prior_lcr_nonces])
+                        )
+                    )
+                )[-MAX_CONSUMED_NONCES_LEDGER_ENTRIES:]
+                if migrate_nonces:
+                    self.record_consumed_nonces_batch(migrate_nonces, prior_witness=prior)
+                    migrated_to_ledger = True
             dedup_superseded = dedup_all_superseded[-MAX_WITNESS_SUPERSEDED_NONCES:]
             if (
                 isinstance(prior_lcr, dict)
@@ -4292,6 +4576,16 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     -MAX_WITNESS_SUPERSEDED_NONCES:
                 ]
         else:
+            # R17 H1: When issuing a `--repair-consumed-ledger` challenge over an unfinalized recovery, include any
+            # verified `.pending-ledger` entries in the repair union and NEVER mark `prior_lcr["ledger_finalized"] = True`
+            # before the owner actually signs and executes the repair!
+            pending_for_repair = (
+                self._read_verified_pending_ledger(prior)
+                if isinstance(prior, dict) and isinstance(prior_lcr, dict) and prior_lcr.get("ledger_finalized") is False
+                else None
+            )
+            if pending_for_repair:
+                dedup_all_superseded = list(dict.fromkeys([*pending_for_repair, *dedup_all_superseded]))
             complete_repair_union = list(dict.fromkeys([*prior_lcr_nonces, *dedup_all_superseded, nonce]))
             if len(complete_repair_union) > MAX_CONSUMED_NONCES_LEDGER_ENTRIES:
                 raise _AE.StoreRollbackError(
@@ -4401,6 +4695,8 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         if before_supersede_challenge_write_hook is not None:
             before_supersede_challenge_write_hook()
         self._write_witness_doc(doc)
+        if not (isinstance(prior_lcr, dict) and prior_lcr.get("ledger_finalized") is False):
+            self._retire_pending_ledger(ignore_errors=True)
         # R10 H2: Durably retire `.reestablish-challenge` + fsync BEFORE removing `.reestablish-tx`!
         self._retire_reestablish_sidecars(
             between_challenge_and_tx_unlink_hook=between_challenge_and_tx_unlink_hook,
@@ -4418,6 +4714,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         repair_consumed_ledger: bool = False,
         expected_target_ledger_sha256: str | None = None,
         create_backups: bool = True,
+        allow_healthy_target: bool = False,
     ) -> tuple[str | None, str | None, str]:
         """Run deterministic refusal & preservation checks BEFORE writing any candidate store (R8 H1 + M3 + M4).
 
@@ -4427,12 +4724,13 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         preserved_ledger_path: str | None = None
         current_target_sha = "missing"
 
-        # 1. Check independent consumed-nonces ledger (or verify + preserve corrupt ledger for authenticated repair).
+        # 1. Check independent consumed-nonces ledger (or verify + preserve corrupt/incomplete ledger for authenticated repair).
         if repair_consumed_ledger:
             preserved_ledger_path = self._preflight_consumed_ledger_repair(
                 consumed_nonce=consumed_nonce,
                 expected_target_ledger_sha256=expected_target_ledger_sha256,
                 create_backup=create_backups,
+                allow_healthy_target=allow_healthy_target,
             )
         else:
             if consumed_nonce in self.read_consumed_nonces():
@@ -4638,13 +4936,14 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         expected_target_anchor_sha256: str | None = None,
         repair_consumed_ledger: bool = False,
         expected_target_ledger_sha256: str | None = None,
+        allow_healthy_target: bool = False,
         seed_consumed_nonces: Sequence[str] = (),
         before_witness_write_hook: Any | None = None,
         between_witness_and_ledger_hook: Any | None = None,
         between_ledger_and_final_witness_hook: Any | None = None,
         after_witness_write_hook: Any | None = None,
     ) -> tuple[int, str | None, str | None]:
-        """Atomically verify preflight, persist durable missing-target tx record, pin witness, & finalize independent ledger (R14 H1/H2/M1 + R12/R9/R8)."""
+        """Atomically verify preflight, persist durable pending ledger & missing-target tx record, pin witness, & identity-finalize ledger (R17 H1/M1/M2)."""
         prior_w_est: dict[str, Any] | None = None
         try:
             prior_w_est = self.read_witness()
@@ -4679,10 +4978,26 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             repair_consumed_ledger=repair_consumed_ledger,
             expected_target_ledger_sha256=expected_target_ledger_sha256,
             create_backups=True,
+            allow_healthy_target=allow_healthy_target,
         )
 
         if before_witness_write_hook is not None:
             before_witness_write_hook()
+
+        # R17 H1: Durably persist the EXACT bounded pending ledger on the independent anchor volume BEFORE
+        # publishing the recovery witness so even a power cut before ledger write followed by state-volume
+        # loss can finalize the exact committed replay history (including store-only nonces)!
+        committed_ledger_sha = doc["last_consumed_recovery"]["committed_ledger_sha256"]
+        pending_doc = {
+            "host_key": self.expected_host_key,
+            "nonce": consumed_nonce,
+            "epoch": expected_epoch,
+            "store_generation": state.store_generation,
+            "store_sha256": state.store_sha256,
+            "committed_ledger_sha256": committed_ledger_sha,
+            "ledger_entries": list(ledger_entries),
+        }
+        self._write_witness_doc(pending_doc, target=self.pending_ledger_path)
 
         # R8 H1: Persist durable point-of-no-return transaction record BEFORE publishing the new witness
         # so an initially absent anchor CANNOT be replayed if power cuts between witness write and ledger write!
@@ -4703,30 +5018,46 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         if between_witness_and_ledger_hook is not None:
             between_witness_and_ledger_hook()
 
-        # R14 H1/M1 + R12 H2/M1 + R8 M2/M4: Durably finalize independent consumed-nonces ledger BEFORE retiring sidecars!
+        # R17 M1 + R14 H1/M1 + R12 H2/M1: Durably finalize exact ordered independent consumed-nonces ledger
+        # and verify its persisted canonical digest BEFORE marking the witness finalized or retiring sidecars!
         if repair_consumed_ledger:
             self._write_consumed_nonces_doc(ledger_entries)
             persisted = self.read_consumed_nonces(require_if_established=False)
-            if not set(ledger_entries).issubset(persisted):
+            if persisted != ledger_entries or not hmac.compare_digest(
+                _AE.canonical_sha256(persisted), committed_ledger_sha
+            ):
                 raise _AE.StoreRollbackError(
                     "recovery_ledger_finalize_failed",
-                    "persisted repaired consumed-nonces ledger missing required entries after write",
+                    "persisted repaired consumed-nonces ledger disagrees with committed sequence/digest after write",
                 )
         else:
             self.record_consumed_nonces_batch(ledger_entries, prior_witness=doc)
+            persisted = self.read_consumed_nonces(require_if_established=False)
+            if persisted != ledger_entries or not hmac.compare_digest(
+                _AE.canonical_sha256(persisted), committed_ledger_sha
+            ):
+                raise _AE.StoreRollbackError(
+                    "recovery_ledger_finalize_failed",
+                    "persisted consumed-nonces ledger disagrees with committed sequence/digest after write",
+                )
 
         if between_ledger_and_final_witness_hook is not None:
             between_ledger_and_final_witness_hook()
 
-        # R15 H1/H2 + R14 M1: Mark independent ledger durably established AND this recovery's ledger update
-        # finalized on the independent witness once `<anchor>.consumed-nonces` is durably persisted!
-        doc["consumed_ledger_established"] = True
-        doc["last_consumed_recovery"]["ledger_finalized"] = True
-        self._write_witness_doc(doc)
+        # R17 M2 + R16 M1: Use the SAME identity-checked finalizer on first delivery as on redelivery so a
+        # disappearing or concurrently replaced witness is NEVER recreated or overwritten, and sidecars survive refusal!
+        self.mark_consumed_ledger_established(
+            mark_recovery_finalized=True,
+            expected_recovery_nonce=consumed_nonce,
+            expected_recovery_epoch=expected_epoch,
+            expected_store_generation=state.store_generation,
+            expected_store_sha256=state.store_sha256,
+        )
 
         if after_witness_write_hook is not None:
             after_witness_write_hook()
 
+        self._retire_pending_ledger(ignore_errors=True)
         if reestablish:
             self._retire_reestablish_sidecars(ignore_errors=True)
         return new_epoch, preserved_anchor_path, preserved_ledger_path
@@ -4995,7 +5326,11 @@ def _resolve_rollback_anchor(
                 allow_same_fs_anchor=allow_same_fs_anchor,
                 create_leaf_dir=create_parent,
             )
-            return _StrictFileRollbackAnchor(resolved, expected_host_key=cfg.host_key)
+            return _StrictFileRollbackAnchor(
+                resolved,
+                expected_host_key=cfg.host_key,
+                store_dir=_approval_paths(abs_state)[1],
+            )
         # R5 M1: Non-file (hardware) backend MUST NOT coexist with conflicting file-based pins!
         if pinned_sources:
             src_name, sp = pinned_sources[0]
@@ -5029,7 +5364,11 @@ def _resolve_rollback_anchor(
         allow_same_fs_anchor=allow_same_fs_anchor,
         create_leaf_dir=create_parent,
     )
-    return _StrictFileRollbackAnchor(resolved, expected_host_key=cfg.host_key)
+    return _StrictFileRollbackAnchor(
+        resolved,
+        expected_host_key=cfg.host_key,
+        store_dir=_approval_paths(abs_state)[1],
+    )
 
 
 def _inspect_independent_witness_state(
@@ -8379,11 +8718,19 @@ def issue_recovery_nonce_for_device(
         except _AE.EnforcementError as exc:
             raise _map_enforcement_error(exc) from exc
 
-        # R14 M1 + R13 H2 + R8 M4: Validate independent consumed-nonces ledger BEFORE asking the owner to sign!
+        # R17 H1/H2 + R14 M1 + R13 H2 + R8 M4: Validate independent consumed-nonces ledger BEFORE asking the owner to sign!
         # Derive BOTH the corruption/loss decision AND target digest from ONE single read so a transient read error
         # followed by a healthy read can NEVER authorize replacing a healthy ledger!
+        # If an unfinalized or untagged-legacy ordinary recovery has unrecoverable pending history after store loss,
+        # `--repair-consumed-ledger` explicitly binds the incomplete ledger's exact digest for owner authorization.
         target_ledger_sha: str | None = None
         if repair_consumed_ledger:
+            allow_incomplete_ledger_repair = False
+            if isinstance(witness, dict) and not anchor_corrupt:
+                try:
+                    allow_incomplete_ledger_repair = anchor._is_incomplete_ledger_unrecoverable(witness)
+                except _AE.EnforcementError as exc:
+                    raise _map_enforcement_error(exc) from exc
             try:
                 os.lstat(os.fspath(anchor.path.parent))
             except FileNotFoundError as exc:
@@ -8411,7 +8758,9 @@ def issue_recovery_nonce_for_device(
             try:
                 try:
                     _lex, target_ledger_sha = anchor._inspect_existing_consumed_ledger_for_repair(
-                        pfd_l, require_corrupt=True, prior_witness=(witness if not anchor_corrupt else None)
+                        pfd_l,
+                        require_corrupt=not allow_incomplete_ledger_repair,
+                        prior_witness=(witness if not anchor_corrupt else None),
                     )
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
@@ -8795,71 +9144,148 @@ def recover_approval_store(
                     # until the independent consumed-nonces ledger entry is durably persisted!
                     preserved_ledger_retry: str | None = None
                     try:
+                        expected_committed_sha = lcr.get("committed_ledger_sha256")
+                        pending_entries = (
+                            anchor._read_verified_pending_ledger(witness)
+                            if lcr.get("ledger_finalized") is False
+                            else None
+                        )
                         if repair_consumed_ledger:
                             need_repair = False
+                            allow_healthy_retry = False
                             lcr_superseded = list(lcr.get("superseded_nonces") or [])
-                            required_receipt = list(dict.fromkeys([*lcr_superseded, record["nonce"]]))
-                            # R16 H1 + L1 + R15 H1:
+                            required_receipt = list(
+                                reversed(dict.fromkeys(reversed([*lcr_superseded, record["nonce"]])))
+                            )
+                            # R17 M1 + R16 H1 + L1 + R15 H1:
                             # - `ledger_finalized is True`: repair already finalized -> refuse verified loss/corruption
-                            #   requiring a fresh owner-signed ceremony; instruct retry on transient I/O errors (`consumed_ledger_unreadable`)!
-                            # - `ledger_finalized` absent (legacy R14 receipt): treat as distinct legacy state!
-                            #   Ambiguous missing-target (`consumed_ledger_missing`) MUST require a fresh owner-signed ceremony;
-                            #   exact digest-bound non-missing corruption (`consumed_ledger_corrupt`) may still complete!
-                            # - `ledger_finalized is False`: explicitly pending R15+ repair -> eligible to complete!
+                            #   requiring a fresh owner-signed ceremony; instruct retry on transient I/O errors!
+                            # - `ledger_finalized` absent (legacy R14 receipt): refuse ambiguous missing-target;
+                            #   exact digest-bound corruption may still complete with last-occurrence order!
+                            # - `ledger_finalized is False`: explicitly pending R15+ repair -> if durable ledger already
+                            #   matches `committed_ledger_sha256`, finalize immediately; else replay the exact ordered
+                            #   sequence recorded in `.pending-ledger` / `lcr["superseded_nonces"]` and verify canonical digest!
                             already_finalized = lcr.get("ledger_finalized") is True
                             legacy_no_flag = "ledger_finalized" not in lcr
-                            try:
-                                # R13 M1: Pass the COMPLETE receipt set (not just missing entries) so a full ledger
-                                # prioritizes & verifies EVERY required receipt entry before returning `already_recovered`!
-                                anchor.record_consumed_nonces_batch(required_receipt, prior_witness=witness)
-                            except _AE.StoreRollbackError as lex:
-                                if lex.code not in ("consumed_ledger_corrupt", "consumed_ledger_missing"):
-                                    raise DeviceValidateError(
-                                        f"REFUSED: independent consumed-nonces ledger could not be verified ({lex.code}: {lex}); "
-                                        "retry with the same signed recovery record once storage is readable",
-                                        code=lex.code,
-                                    ) from lex
-                                if already_finalized:
+                            if (
+                                not already_finalized
+                                and isinstance(expected_committed_sha, str)
+                                and anchor._is_pending_recovery_ledger_already_durable(witness)
+                            ):
+                                pass
+                            elif not already_finalized:
+                                try:
+                                    cur_led_retry = anchor.read_consumed_nonces(prior_witness=witness)
+                                except _AE.StoreRollbackError as lex:
+                                    if lex.code not in ("consumed_ledger_corrupt", "consumed_ledger_missing"):
+                                        raise DeviceValidateError(
+                                            f"REFUSED: independent consumed-nonces ledger could not be verified ({lex.code}: {lex}); "
+                                            "retry with the same signed recovery record once storage is readable",
+                                            code=lex.code,
+                                        ) from lex
+                                    if legacy_no_flag and lex.code == "consumed_ledger_missing":
+                                        raise DeviceValidateError(
+                                            "REFUSED: legacy repair receipt lacks finalization state for a missing ledger; "
+                                            "issue a fresh owner-signed `recover-nonce --repair-consumed-ledger` ceremony",
+                                            code="consumed_ledger_missing",
+                                        ) from lex
+                                    need_repair = True
+                                else:
+                                    if isinstance(expected_committed_sha, str):
+                                        if not hmac.compare_digest(_AE.canonical_sha256(cur_led_retry), expected_committed_sha):
+                                            # Syntactically valid ledger disagrees with `committed_ledger_sha256`:
+                                            # either an interrupted incomplete-valid-ledger repair (target still matches)
+                                            # or unexpected divergence (refused by `complete_consumed_ledger_repair`).
+                                            need_repair = True
+                                            allow_healthy_retry = True
+                                    else:
+                                        anchor.record_consumed_nonces_batch(required_receipt, prior_witness=witness)
+                            else:
+                                try:
+                                    # R13 M1: Pass the COMPLETE receipt set so a full ledger prioritizes & verifies EVERY
+                                    # required receipt entry before returning `already_recovered`!
+                                    anchor.record_consumed_nonces_batch(required_receipt, prior_witness=witness)
+                                except _AE.StoreRollbackError as lex:
+                                    if lex.code not in ("consumed_ledger_corrupt", "consumed_ledger_missing"):
+                                        raise DeviceValidateError(
+                                            f"REFUSED: independent consumed-nonces ledger could not be verified ({lex.code}: {lex}); "
+                                            "retry with the same signed recovery record once storage is readable",
+                                            code=lex.code,
+                                        ) from lex
                                     raise DeviceValidateError(
                                         f"REFUSED: completed repair receipt was already finalized; subsequent ledger {lex.code} "
                                         "requires a fresh owner-signed `recover-nonce --repair-consumed-ledger` ceremony",
                                         code=lex.code,
                                     ) from lex
-                                if legacy_no_flag and lex.code == "consumed_ledger_missing":
-                                    raise DeviceValidateError(
-                                        "REFUSED: legacy repair receipt lacks finalization state for a missing ledger; "
-                                        "issue a fresh owner-signed `recover-nonce --repair-consumed-ledger` ceremony",
-                                        code="consumed_ledger_missing",
-                                    ) from lex
-                                need_repair = True
                             if need_repair:
-                                disk_consumed, _ = _collect_disk_store_recovery_history(abs_state, cfg)
-                                dup_recoverable = anchor.read_recoverable_duplicate_ledger_nonces(
-                                    expected_target_ledger_sha256=lcr.get("target_ledger_sha256")
-                                )
+                                if pending_entries is not None:
+                                    repair_seeds = [n for n in pending_entries if n != record["nonce"]]
+                                elif isinstance(expected_committed_sha, str) and hmac.compare_digest(
+                                    _AE.canonical_sha256([*lcr_superseded, record["nonce"]]), expected_committed_sha
+                                ):
+                                    repair_seeds = list(lcr_superseded)
+                                else:
+                                    disk_consumed, _ = _collect_disk_store_recovery_history(abs_state, cfg)
+                                    dup_recoverable = anchor.read_recoverable_duplicate_ledger_nonces(
+                                        expected_target_ledger_sha256=lcr.get("target_ledger_sha256")
+                                    )
+                                    repair_seeds = [*disk_consumed, *dup_recoverable, *lcr_superseded]
                                 preserved_ledger_retry = anchor.complete_consumed_ledger_repair(
                                     consumed_nonce=record["nonce"],
                                     expected_target_ledger_sha256=lcr.get("target_ledger_sha256"),
-                                    seed_nonces=[*disk_consumed, *dup_recoverable, *lcr_superseded],
+                                    seed_nonces=repair_seeds,
+                                    expected_committed_ledger_sha256=(
+                                        expected_committed_sha if isinstance(expected_committed_sha, str) else None
+                                    ),
+                                    allow_healthy_target=allow_healthy_retry,
                                 )
                         else:
-                            # R14 H1: Reconstruct the EXACT committed ledger retention set from the witness-verified
-                            # recovery store (`store_snap["consumed_recovery_nonces"]`) + receipt so interrupted ordinary
-                            # recovery finalizes the EXACT SAME ledger as uninterrupted completion!
-                            lcr_superseded = list(lcr.get("superseded_nonces") or [])
-                            store_committed = [
-                                n
-                                for n in (store_snap.get("consumed_recovery_nonces") or [])
-                                if isinstance(n, str) and _AE.NONCE_RE.match(n)
-                            ]
-                            committed_ordered = list(
-                                reversed(
-                                    dict.fromkeys(
-                                        reversed([*store_committed, *lcr_superseded, record["nonce"]])
+                            # R17 H1/M1 + R14 H1: Finalize the EXACT committed ledger retention set (preferring
+                            # already-durable ledger or verified `.pending-ledger`, else witness-verified store + receipt)
+                            # and verify canonical digest when `committed_ledger_sha256` is present!
+                            if (
+                                lcr.get("ledger_finalized") is False
+                                and isinstance(expected_committed_sha, str)
+                                and anchor._is_pending_recovery_ledger_already_durable(witness)
+                            ):
+                                pass
+                            elif pending_entries is not None:
+                                anchor._write_consumed_nonces_doc(pending_entries)
+                                persisted_ord = anchor.read_consumed_nonces(require_if_established=False)
+                                if persisted_ord != pending_entries or (
+                                    isinstance(expected_committed_sha, str)
+                                    and not hmac.compare_digest(
+                                        _AE.canonical_sha256(persisted_ord), expected_committed_sha
                                     )
-                                )
-                            )[-MAX_CONSUMED_NONCES_LEDGER_ENTRIES:]
-                            anchor.record_consumed_nonces_batch(committed_ordered, prior_witness=witness)
+                                ):
+                                    raise _AE.StoreRollbackError(
+                                        "recovery_ledger_finalize_failed",
+                                        "persisted consumed-nonces ledger disagrees with committed sequence/digest after write",
+                                    )
+                            else:
+                                lcr_superseded = list(lcr.get("superseded_nonces") or [])
+                                store_committed = [
+                                    n
+                                    for n in (store_snap.get("consumed_recovery_nonces") or [])
+                                    if isinstance(n, str) and _AE.NONCE_RE.match(n)
+                                ]
+                                committed_ordered = list(
+                                    reversed(
+                                        dict.fromkeys(
+                                            reversed([*store_committed, *lcr_superseded, record["nonce"]])
+                                        )
+                                    )
+                                )[-MAX_CONSUMED_NONCES_LEDGER_ENTRIES:]
+                                anchor.record_consumed_nonces_batch(committed_ordered, prior_witness=witness)
+                                if lcr.get("ledger_finalized") is False and isinstance(expected_committed_sha, str):
+                                    persisted_ord = anchor.read_consumed_nonces(require_if_established=False)
+                                    if not hmac.compare_digest(
+                                        _AE.canonical_sha256(persisted_ord), expected_committed_sha
+                                    ):
+                                        raise _AE.StoreRollbackError(
+                                            "recovery_ledger_finalize_failed",
+                                            "persisted consumed-nonces ledger disagrees with committed_ledger_sha256 after retry",
+                                        )
                         # R16 M1: Verify the exact expected witness identity before marking finalized or retiring sidecars!
                         anchor.mark_consumed_ledger_established(
                             mark_recovery_finalized=True,
@@ -8885,6 +9311,7 @@ def recover_approval_store(
                             code="recovery_ledger_finalize_failed",
                         ) from exc
                     # Only AFTER the required ledger receipt is durable, retire sidecars (challenge BEFORE tx!) & finish store housekeeping!
+                    anchor._retire_pending_ledger(ignore_errors=True)
                     anchor._retire_reestablish_sidecars(ignore_errors=True)
                     _approval_root, _store_dir = _approval_paths(abs_state)
                     w_gen = witness.get("store_generation")
@@ -9075,10 +9502,16 @@ def recover_approval_store(
             existing_witness=(witness if (isinstance(witness, dict) and not witness_corrupt) else None),
         )
 
-        # R12 H2/M2/M3 + R11 M1/H1 + R8 M3/H1/M4: Run ALL strictly non-mutating preflight, store-eligibility,
+        # R17 H1/H2 + R12 H2/M2/M3 + R11 M1/H1 + R8 M3/H1/M4: Run ALL strictly non-mutating preflight, store-eligibility,
         # complete-history capacity, AND exact serialized witness size checks BEFORE creating ANY backup hardlinks,
         # approval directories, `.replay-store.lock`, or candidate `replay-store.v<next_gen>.json`!
         expected_target_sha = challenge.get("target_anchor_sha256") if reestablish_anchor else None
+        allow_incomplete_ledger_repair = False
+        if repair_consumed_ledger and isinstance(witness, dict) and not witness_corrupt:
+            try:
+                allow_incomplete_ledger_repair = anchor._is_incomplete_ledger_unrecoverable(witness)
+            except _AE.EnforcementError as exc:
+                raise _map_enforcement_error(exc) from exc
         try:
             anchor.preflight_recovery_commit(
                 expected_epoch=active_epoch,
@@ -9088,6 +9521,7 @@ def recover_approval_store(
                 repair_consumed_ledger=repair_consumed_ledger,
                 expected_target_ledger_sha256=expected_target_ledger_sha,
                 create_backups=False,
+                allow_healthy_target=allow_incomplete_ledger_repair,
             )
         except _AE.EnforcementError as exc:
             raise _map_enforcement_error(exc) from exc
@@ -9344,6 +9778,7 @@ def recover_approval_store(
                         repair_consumed_ledger=repair_consumed_ledger,
                         expected_target_ledger_sha256=expected_target_ledger_sha,
                         create_backups=True,
+                        allow_healthy_target=allow_incomplete_ledger_repair,
                     )
 
                     # Single atomic prepared artifact at `replay-store.v<next_gen>.json`: reuse in place if already identical!
@@ -9387,6 +9822,7 @@ def recover_approval_store(
                         expected_target_anchor_sha256=expected_target_sha,
                         repair_consumed_ledger=repair_consumed_ledger,
                         expected_target_ledger_sha256=expected_target_ledger_sha,
+                        allow_healthy_target=allow_incomplete_ledger_repair,
                         seed_consumed_nonces=merged_prior_consumed,
                         before_witness_write_hook=before_witness_write_hook,
                         between_witness_and_ledger_hook=between_witness_and_ledger_hook,
