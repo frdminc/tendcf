@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import dataclasses
 import datetime
 import errno
@@ -2826,6 +2827,16 @@ def _validate_anchor_path_and_parent_nonmutating(
 
 
 MAX_WITNESS_SUPERSEDED_NONCES = 16
+LEGACY_MAX_WITNESS_SUPERSEDED_NONCES = 64
+_VERIFIED_STORE_LOSS_OR_CORRUPT_CODES = frozenset(
+    {
+        "store_missing_rollback",
+        "store_unprovisioned",
+        "store_rollback_detected",
+        "store_corrupt",
+        "store_voided",
+    }
+)
 
 
 class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
@@ -3178,14 +3189,21 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 f"failed to durably persist independent consumed-nonces ledger: {exc}",
             ) from exc
 
-    def record_consumed_nonce(self, nonce: str) -> None:
-        """Atomically record a consumed recovery nonce in the independent anchor-domain ledger (R8 M2 + R7 H4)."""
-        if not isinstance(nonce, str) or not _AE.NONCE_RE.match(nonce):
+    def record_consumed_nonces_batch(self, nonces: Sequence[str]) -> None:
+        """Atomically record a batch of consumed/superseded recovery nonces in the independent ledger (R11 H2)."""
+        valid = [n for n in nonces if isinstance(n, str) and _AE.NONCE_RE.match(n)]
+        if not valid:
             return
         existing = self.read_consumed_nonces()
-        if nonce in existing:
+        existing_set = set(existing)
+        missing = [n for n in valid if n not in existing_set]
+        if not missing:
             return
-        self._write_consumed_nonces_doc([*existing, nonce])
+        self._write_consumed_nonces_doc([*existing, *missing])
+
+    def record_consumed_nonce(self, nonce: str) -> None:
+        """Atomically record a consumed recovery nonce in the independent anchor-domain ledger (R8 M2 + R7 H4)."""
+        self.record_consumed_nonces_batch([nonce])
 
     def _preflight_consumed_ledger_repair(
         self,
@@ -3388,7 +3406,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     "superseded_nonces" in lcr
                     and (
                         not isinstance(lcr["superseded_nonces"], list)
-                        or len(lcr["superseded_nonces"]) > MAX_WITNESS_SUPERSEDED_NONCES
+                        or len(lcr["superseded_nonces"]) > LEGACY_MAX_WITNESS_SUPERSEDED_NONCES
                         or not all(isinstance(x, str) and _AE.NONCE_RE.match(x) for x in lcr["superseded_nonces"])
                     )
                 )
@@ -3489,7 +3507,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     "superseded_nonces" in rc
                     and (
                         not isinstance(rc["superseded_nonces"], list)
-                        or len(rc["superseded_nonces"]) > MAX_WITNESS_SUPERSEDED_NONCES
+                        or len(rc["superseded_nonces"]) > LEGACY_MAX_WITNESS_SUPERSEDED_NONCES
                         or not all(isinstance(x, str) and _AE.NONCE_RE.match(x) for x in rc["superseded_nonces"])
                     )
                 )
@@ -3650,7 +3668,27 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             else (None if self._has_next_hwm else prior.get("pinned_hwm"))
         )
         last_consumed = prior.get("last_consumed_recovery_nonce")
-        last_consumed_rec = prior.get("last_consumed_recovery")
+        last_consumed_rec = copy.deepcopy(prior.get("last_consumed_recovery"))
+        prior_hist_nonces: list[str] = []
+        if isinstance(last_consumed, str) and _AE.NONCE_RE.match(last_consumed):
+            prior_hist_nonces.append(last_consumed)
+        if isinstance(last_consumed_rec, dict) and isinstance(last_consumed_rec.get("superseded_nonces"), list):
+            prior_hist_nonces.extend(last_consumed_rec["superseded_nonces"])
+        prior_rc = prior.get("recovery_challenge")
+        if isinstance(prior_rc, dict) and isinstance(prior_rc.get("superseded_nonces"), list):
+            prior_hist_nonces.extend(prior_rc["superseded_nonces"])
+        # R11 H2 + R9 M1: Durably migrate ANY pending consumed/historical superseded nonces into the independent
+        # ledger BEFORE advancing the witness; once durable in the ledger, shorten any oversized R9 superseded list!
+        if prior_hist_nonces:
+            self.record_consumed_nonces_batch(prior_hist_nonces)
+            if (
+                isinstance(last_consumed_rec, dict)
+                and isinstance(last_consumed_rec.get("superseded_nonces"), list)
+                and len(last_consumed_rec["superseded_nonces"]) > MAX_WITNESS_SUPERSEDED_NONCES
+            ):
+                last_consumed_rec["superseded_nonces"] = list(last_consumed_rec["superseded_nonces"])[
+                    -MAX_WITNESS_SUPERSEDED_NONCES:
+                ]
         doc: dict[str, Any] = {
             "store_generation": state.store_generation,
             "store_sha256": state.store_sha256,
@@ -3668,11 +3706,6 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             doc["host_key"] = self.expected_host_key
         elif "host_key" in prior:
             doc["host_key"] = prior["host_key"]
-        # R9 M1: Finalize any pending consumed-recovery receipt in the independent ledger BEFORE advancing the anchor!
-        # That way `_write_witness_doc(doc)` remains the true atomic commit point of ReplayStore: if the ledger is
-        # corrupt or unwritable, an ordinary store mutation fails cleanly WITHOUT committing the new generation!
-        if isinstance(last_consumed, str) and _AE.NONCE_RE.match(last_consumed):
-            self.record_consumed_nonce(last_consumed)
         self._write_witness_doc(doc)
         self._retire_reestablish_sidecars(ignore_errors=True)
 
@@ -3766,7 +3799,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             sn = doc["superseded_nonces"]
             if (
                 not isinstance(sn, list)
-                or len(sn) > MAX_WITNESS_SUPERSEDED_NONCES
+                or len(sn) > LEGACY_MAX_WITNESS_SUPERSEDED_NONCES
                 or not all(isinstance(x, str) and _AE.NONCE_RE.match(x) for x in sn)
             ):
                 raise _AE.StoreRollbackError("anchor_corrupt", "invalid superseded_nonces in reestablish challenge")
@@ -3820,11 +3853,17 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         prev_tx = self.read_reestablish_tx()
         prev_epoch = 0
         carried_superseded: list[str] = []
+        prior_lcr = copy.deepcopy(prior.get("last_consumed_recovery")) if isinstance(prior, dict) else None
+        prior_lcr_nonces: list[str] = []
         if isinstance(prior, dict):
             prev_epoch = max(prev_epoch, int(prior.get("recovery_epoch", 0)))
             prior_rc = prior.get("recovery_challenge")
             if isinstance(prior_rc, dict) and isinstance(prior_rc.get("superseded_nonces"), list):
                 carried_superseded.extend(prior_rc["superseded_nonces"])
+            if isinstance(prior.get("last_consumed_recovery_nonce"), str):
+                prior_lcr_nonces.append(prior["last_consumed_recovery_nonce"])
+            if isinstance(prior_lcr, dict) and isinstance(prior_lcr.get("superseded_nonces"), list):
+                prior_lcr_nonces.extend(prior_lcr["superseded_nonces"])
         if isinstance(prev_ch, dict):
             prev_epoch = max(prev_epoch, int(prev_ch["epoch"]))
             if isinstance(prev_ch.get("superseded_nonces"), list):
@@ -3832,9 +3871,26 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         if isinstance(prev_tx, dict):
             prev_epoch = max(prev_epoch, int(prev_tx["epoch"]))
             carried_superseded.append(prev_tx["nonce"])
-            if not repair_consumed_ledger:
-                self.record_consumed_nonce(prev_tx["nonce"])
-        dedup_superseded = list(dict.fromkeys(carried_superseded))[-MAX_WITNESS_SUPERSEDED_NONCES:]
+        # R11 H2: If the independent ledger is healthy (`not repair_consumed_ledger`), durably migrate ALL
+        # historical superseded nonces (including up to 64-entry R9 witnesses/sidecars!) into `<anchor>.consumed-nonces`
+        # BEFORE emitting the shorter R10 format! If the ledger is corrupt (`repair_consumed_ledger=True`), retain
+        # up to `LEGACY_MAX_WITNESS_SUPERSEDED_NONCES` until ledger repair commits them durably!
+        dedup_all_superseded = list(dict.fromkeys(carried_superseded))
+        if not repair_consumed_ledger:
+            migrate_nonces = list(dict.fromkeys([*dedup_all_superseded, *prior_lcr_nonces]))
+            if migrate_nonces:
+                self.record_consumed_nonces_batch(migrate_nonces)
+            dedup_superseded = dedup_all_superseded[-MAX_WITNESS_SUPERSEDED_NONCES:]
+            if (
+                isinstance(prior_lcr, dict)
+                and isinstance(prior_lcr.get("superseded_nonces"), list)
+                and len(prior_lcr["superseded_nonces"]) > MAX_WITNESS_SUPERSEDED_NONCES
+            ):
+                prior_lcr["superseded_nonces"] = list(prior_lcr["superseded_nonces"])[
+                    -MAX_WITNESS_SUPERSEDED_NONCES:
+                ]
+        else:
+            dedup_superseded = dedup_all_superseded[-LEGACY_MAX_WITNESS_SUPERSEDED_NONCES:]
 
         if anchor_damaged or (reestablish and allow_legacy_unpinned_reestablish):
             if reserved_store_generation is None or not _AE._is_exact_int(reserved_store_generation) or reserved_store_generation < 0 or reserved_store_generation >= _AE.MAX_SAFE_INT:
@@ -3910,7 +3966,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             "recovery_epoch": next_epoch,
             "recovery_challenge": rc_doc,
             "last_consumed_recovery_nonce": prior.get("last_consumed_recovery_nonce"),
-            "last_consumed_recovery": prior.get("last_consumed_recovery"),
+            "last_consumed_recovery": prior_lcr,
         }
         if self.expected_host_key is not None:
             doc["host_key"] = self.expected_host_key
@@ -4091,7 +4147,11 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             last_rec_meta["repair_consumed_ledger"] = True
             last_rec_meta["target_ledger_sha256"] = expected_target_ledger_sha256
             if seed_consumed_nonces:
-                last_rec_meta["superseded_nonces"] = list(dict.fromkeys(seed_consumed_nonces))[-MAX_WITNESS_SUPERSEDED_NONCES:]
+                dedup_seeds = list(dict.fromkeys(seed_consumed_nonces))
+                # R11 H2: Preserve up to LEGACY_MAX_WITNESS_SUPERSEDED_NONCES in the repair receipt until the
+                # repaired independent ledger commits durably so an interruption between witness & ledger writes
+                # never drops historical R9 replay evidence (trimmed to MAX_WITNESS_SUPERSEDED_NONCES on next write).
+                last_rec_meta["superseded_nonces"] = dedup_seeds[-LEGACY_MAX_WITNESS_SUPERSEDED_NONCES:]
 
         new_epoch = expected_epoch + 1
         doc: dict[str, Any] = {
@@ -6226,8 +6286,9 @@ def _build_hold_display_binding(
     *,
     briefing_sha256: str,
     briefing_format_version: int = 2,
+    include_format_version: bool | None = None,
 ) -> dict[str, Any]:
-    """Bind a hold display acknowledgment to the exact release identity, briefing format version, and digest (R10 M4 + R4 H4)."""
+    """Bind a hold display acknowledgment to the exact release identity, briefing format version, and digest (R11 M2 + R10 M4 + R4 H4)."""
     binding: dict[str, Any] = {
         "targets_version": vc.rel_ver,
         "targets_sha256": vc.tgt_sha,
@@ -6235,7 +6296,8 @@ def _build_hold_display_binding(
         "goal_sha256": vc.goal_sha,
         "briefing_sha256": briefing_sha256,
     }
-    if briefing_format_version >= 2:
+    emit_tag = (briefing_format_version >= 2) if include_format_version is None else bool(include_format_version)
+    if emit_tag:
         binding["briefing_format_version"] = briefing_format_version
     return binding
 
@@ -7032,27 +7094,50 @@ def complete_hold_for_device(
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
                 proposed_sha = _AE.canonical_sha256(vc.goal_doc)
-                # R10 M4: Inspect stored hold display_binding format version so holds confirmed under R8 (v1, no format version)
-                # verify cleanly against the exact R8 briefing digest after an in-place upgrade without stranding!
+                # R11 M2 + R10 M4: Both R8 (v1 digest) and R9 (v2 digest) serialized hold display_binding without
+                # a `briefing_format_version` tag; R10+ tags `briefing_format_version: 2`.
+                # For untagged historical bindings, match the exact stored binding against BOTH historical encodings
+                # (preserving original confirmation & elapsed time only on an exact match).
                 hold_entry = snap_hold.get("pending_holds", {}).get(proposed_sha)
                 stored_db = hold_entry.get("display_binding") if isinstance(hold_entry, dict) else None
-                hold_briefing_ver = (
-                    int(stored_db["briefing_format_version"])
-                    if isinstance(stored_db, dict) and _AE._is_exact_int(stored_db.get("briefing_format_version"))
-                    else (1 if isinstance(stored_db, dict) else 2)
-                )
-                _exp_brief, expected_briefing_sha = render_change_briefing(
+                stored_hid = hold_entry.get("hold_id") if isinstance(hold_entry, dict) else None
+                _exp_brief_v2, expected_briefing_sha_v2 = render_change_briefing(
                     vc,
                     baseline_goal=vc.prior_goal_doc,
                     diff=authoritative_diff,
                     ceremony_class=ceremony_class,
-                    briefing_format_version=hold_briefing_ver,
+                    briefing_format_version=2,
                 )
                 expected_display_binding = _build_hold_display_binding(
                     vc,
-                    briefing_sha256=expected_briefing_sha,
-                    briefing_format_version=hold_briefing_ver,
+                    briefing_sha256=expected_briefing_sha_v2,
+                    briefing_format_version=2,
                 )
+                if isinstance(stored_db, dict) and "briefing_format_version" not in stored_db and isinstance(stored_hid, str):
+                    cand_r9 = _build_hold_display_binding(
+                        vc,
+                        briefing_sha256=expected_briefing_sha_v2,
+                        briefing_format_version=2,
+                        include_format_version=False,
+                    )
+                    if _AE.jcs_equal(stored_db, {**cand_r9, "hold_id": stored_hid}):
+                        expected_display_binding = cand_r9
+                    else:
+                        _exp_brief_v1, expected_briefing_sha_v1 = render_change_briefing(
+                            vc,
+                            baseline_goal=vc.prior_goal_doc,
+                            diff=authoritative_diff,
+                            ceremony_class=ceremony_class,
+                            briefing_format_version=1,
+                        )
+                        cand_r8 = _build_hold_display_binding(
+                            vc,
+                            briefing_sha256=expected_briefing_sha_v1,
+                            briefing_format_version=1,
+                            include_format_version=False,
+                        )
+                        if _AE.jcs_equal(stored_db, {**cand_r8, "hold_id": stored_hid}):
+                            expected_display_binding = cand_r8
                 # R8 H2: Standing hold completion NEVER performs an owner transition; preserve independent witness `pinned_owners`!
                 hold_owners_budget = _extract_owners_for_authority_pin(vc.cfg, vc.goal_doc)
                 if isinstance(store.anchor, _StrictFileRollbackAnchor):
@@ -7437,6 +7522,38 @@ def _parse_recovery_owner_keys(cfg: DeviceConfig, recovery_owner_keys: Sequence[
     return out
 
 
+def _inspect_store_for_recovery(
+    store_dir: Path,
+    host_key: str,
+    *,
+    anchor: Any,
+) -> dict[str, Any] | None:
+    """Strictly non-mutating store inspection for recovery eligibility (R11 H1).
+
+    Returns the verified store dict when readable (voided or intact), returns `None` ONLY when
+    store loss, corruption, rollback, or unprovisioned state is affirmatively verified, and raises
+    a retryable `store_inspection_inconclusive` error on transient I/O (`store_unreadable`, `OSError`)
+    or authority-read errors so an inconclusive read can NEVER authorize a destructive store reset.
+    """
+    chk_store = _AE.ReplayStore(store_dir, host_key, anchor=anchor, require_private=True)
+    try:
+        return chk_store.inspect_readonly(allow_voided=True, require_private=True)
+    except _AE.StoreRollbackError as exc:
+        if exc.code in _VERIFIED_STORE_LOSS_OR_CORRUPT_CODES:
+            return None
+        raise DeviceValidateError(
+            f"REFUSED: replay store inspection was inconclusive ({exc.code}: {exc}); "
+            "retry when readable — refusing to treat an unreadable store or authority error as verified loss",
+            code="store_inspection_inconclusive",
+        ) from exc
+    except (OSError, _AE.EnforcementError) as exc:
+        raise DeviceValidateError(
+            f"REFUSED: replay store inspection was inconclusive ({exc}); "
+            "retry when readable — refusing to treat an unreadable store or authority error as verified loss",
+            code="store_inspection_inconclusive",
+        ) from exc
+
+
 def _is_legacy_unpinned_witness(
     abs_state: Path,
     cfg: DeviceConfig,
@@ -7450,13 +7567,9 @@ def _is_legacy_unpinned_witness(
     pinned = witness.get("pinned_owners")
     if isinstance(pinned, list) and pinned:
         return False
-    if witness.get("store_generation") is not None and _is_approval_store_present(abs_state):
+    if witness.get("store_generation") is not None:
         _approval_root, store_dir = _approval_paths(abs_state)
-        try:
-            chk_store = _AE.ReplayStore(store_dir, cfg.host_key, anchor=anchor, require_private=True)
-            existing = chk_store.inspect_readonly(allow_voided=True, require_private=True)
-        except _AE.EnforcementError:
-            existing = None
+        existing = _inspect_store_for_recovery(store_dir, cfg.host_key, anchor=anchor)
         if isinstance(existing, dict) and existing.get("applied_baseline_goal") is not None:
             if _extract_owners_for_authority_pin(cfg, existing["applied_baseline_goal"]):
                 return False
@@ -7541,13 +7654,9 @@ def _resolve_recovery_owners(
         if isinstance(pinned, list) and pinned:
             return set(pinned)
         # Legacy healthy witness migration: ONLY trust owners from a still-verified anchored store!
-        if witness.get("store_generation") is not None and _is_approval_store_present(abs_state):
+        if witness.get("store_generation") is not None:
             _approval_root, store_dir = _approval_paths(abs_state)
-            try:
-                chk_store = _AE.ReplayStore(store_dir, cfg.host_key, anchor=anchor, require_private=True)
-                existing = chk_store.inspect_readonly(allow_voided=True, require_private=True)
-            except _AE.EnforcementError:
-                existing = None
+            existing = _inspect_store_for_recovery(store_dir, cfg.host_key, anchor=anchor)
             if isinstance(existing, dict) and existing.get("applied_baseline_goal") is not None:
                 migrated = _extract_owners_for_authority_pin(cfg, existing["applied_baseline_goal"])
                 if migrated:
@@ -7688,17 +7797,16 @@ def issue_recovery_nonce_for_device(
                     code="recovery_hwm_mismatch",
                 )
 
-        # R10 H1 + R8 M4: Inspect existing replay store & determine exact store-preservation commitment BEFORE issuance!
+        # R11 H1 + R10 H1 + R8 M4: Inspect existing replay store & determine exact store-preservation commitment BEFORE issuance!
+        # Distinguish verified loss/corruption/voiding from inconclusive read/authority errors (fail closed & retryable).
         preserve_store = False
         expected_store_gen: int | None = None
         expected_store_sha: str | None = None
-        if isinstance(witness, dict) and not anchor_corrupt and _is_approval_store_present(abs_state):
+        if isinstance(witness, dict) and not anchor_corrupt and (
+            witness.get("store_generation") is not None or _is_approval_store_present(abs_state)
+        ):
             _approval_root, store_dir = _approval_paths(abs_state)
-            try:
-                chk_store = _AE.ReplayStore(store_dir, cfg.host_key, anchor=anchor, require_private=True)
-                existing = chk_store.inspect_readonly(allow_voided=True, require_private=True)
-            except _AE.EnforcementError:
-                existing = None
+            existing = _inspect_store_for_recovery(store_dir, cfg.host_key, anchor=anchor)
             if isinstance(existing, dict):
                 if existing.get("pending_actuation") is not None:
                     raise DeviceValidateError(
@@ -8014,24 +8122,28 @@ def recover_approval_store(
                     try:
                         if repair_consumed_ledger:
                             need_repair = False
+                            lcr_superseded = list(lcr.get("superseded_nonces") or [])
                             try:
                                 cur_ledger = anchor.read_consumed_nonces()
-                                if record["nonce"] not in cur_ledger:
-                                    anchor.record_consumed_nonce(record["nonce"])
+                                missing_entries = [
+                                    n for n in [*lcr_superseded, record["nonce"]] if n not in cur_ledger
+                                ]
+                                if missing_entries:
+                                    anchor.record_consumed_nonces_batch(missing_entries)
                             except _AE.StoreRollbackError as lex:
                                 if lex.code != "consumed_ledger_corrupt":
                                     raise
                                 need_repair = True
                             if need_repair:
                                 disk_consumed, _ = _collect_disk_store_recovery_history(abs_state, cfg)
-                                lcr_superseded = list(lcr.get("superseded_nonces") or [])
                                 preserved_ledger_retry = anchor.complete_consumed_ledger_repair(
                                     consumed_nonce=record["nonce"],
                                     expected_target_ledger_sha256=lcr.get("target_ledger_sha256"),
                                     seed_nonces=[*disk_consumed, *lcr_superseded],
                                 )
                         else:
-                            anchor.record_consumed_nonce(record["nonce"])
+                            lcr_superseded = list(lcr.get("superseded_nonces") or [])
+                            anchor.record_consumed_nonces_batch([*lcr_superseded, record["nonce"]])
                     except _AE.EnforcementError as exc:
                         raise DeviceValidateError(
                             f"REFUSED: recovery witness is committed but independent consumed-nonces ledger could not be finalized "
@@ -8215,7 +8327,8 @@ def recover_approval_store(
             )
         _validate_anchor_witness_size_budget(cfg, owners=sorted_owners, anchor=anchor)
 
-        # R8 M3 + H1 + M4: Perform ALL deterministic refusal & preservation checks BEFORE creating/writing ANY candidate replay-store!
+        # R11 M1 + H1 + R8 M3/H1/M4: Run ALL strictly non-mutating preflight & store-eligibility checks BEFORE
+        # creating ANY backup hardlinks (`create_backups=True`), approval directories, or `.replay-store.lock`!
         expected_target_sha = challenge.get("target_anchor_sha256") if reestablish_anchor else None
         try:
             anchor.preflight_recovery_commit(
@@ -8225,17 +8338,112 @@ def recover_approval_store(
                 expected_target_anchor_sha256=expected_target_sha,
                 repair_consumed_ledger=repair_consumed_ledger,
                 expected_target_ledger_sha256=expected_target_ledger_sha,
-                create_backups=True,
+                create_backups=False,
             )
         except _AE.EnforcementError as exc:
             raise _map_enforcement_error(exc) from exc
 
         approval_root, store_dir = _approval_paths(abs_state)
-        _ensure_owned_private_dir(approval_root, mode=0o700, label="approval")
-        _ensure_owned_private_dir(store_dir, mode=0o700, label="approval replay-store")
-
         prior_gen = witness.get("store_generation") if isinstance(witness, dict) else None
         store = _AE.ReplayStore(store_dir, cfg.host_key, anchor=anchor, require_private=True)
+
+        def _verify_preserved_store_nonmutating() -> None:
+            cur_w = witness
+            if not reestablish_anchor:
+                try:
+                    cur_w = anchor.read_witness()
+                except _AE.EnforcementError as exc:
+                    raise DeviceValidateError(
+                        f"REFUSED: witness could not be verified for preservation-bound ledger repair: {exc}",
+                        code="preserved_store_unverifiable",
+                    ) from exc
+            if (
+                reestablish_anchor
+                or not isinstance(cur_w, dict)
+                or cur_w.get("store_generation") != expected_store_gen
+                or not isinstance(cur_w.get("store_sha256"), str)
+                or not isinstance(expected_store_sha, str)
+                or not hmac.compare_digest(cur_w["store_sha256"], expected_store_sha)
+            ):
+                raise DeviceValidateError(
+                    "REFUSED: witness store commitment changed since preservation-bound ledger repair was issued; "
+                    "issue a fresh recovery ceremony",
+                    code="preserved_store_unverifiable",
+                )
+            try:
+                afd = _open_owned_dir_fd(approval_root, label="approval", require_private=True)
+                os.close(afd)
+            except (OSError, DeviceValidateError) as exc:
+                raise DeviceValidateError(
+                    f"REFUSED: signed ledger repair is bound to preserving the intact replay store, but the approval "
+                    f"directory is missing or unverifiable: {exc}",
+                    code="preserved_store_unverifiable",
+                ) from exc
+            try:
+                existing_p = store.inspect_readonly(allow_voided=False, require_private=True)
+            except (OSError, _AE.EnforcementError) as exc:
+                raise DeviceValidateError(
+                    f"REFUSED: signed ledger repair is bound to preserving the intact replay store, but the store "
+                    f"could not be verified at delivery (retry when readable or issue a fresh recovery ceremony for a reset): {exc}",
+                    code="preserved_store_unverifiable",
+                ) from exc
+            if existing_p.get("pending_actuation") is not None:
+                raise DeviceValidateError(
+                    "REFUSED: cannot recover while pending_actuation is unreconciled; reconcile first",
+                    code="pending_actuation_unreconciled",
+                )
+            if existing_p.get("applied_baseline_sha256") != expected_baseline_sha:
+                raise DeviceValidateError(
+                    "REFUSED: intact approval store baseline disagrees with live current generation",
+                    code="approval_baseline_mismatch",
+                )
+            ex_hwm = existing_p.get("applied_hwm")
+            if ex_hwm is not None and not _hwm_matches_dict(hwm, ex_hwm):
+                raise DeviceValidateError(
+                    "REFUSED: intact approval store HWM disagrees with live hwm.json",
+                    code="approval_hwm_mismatch",
+                )
+
+        if preserve_store_bound:
+            _verify_preserved_store_nonmutating()
+        else:
+            if prior_gen is not None and not reestablish_anchor:
+                existing_pre = _inspect_store_for_recovery(store_dir, cfg.host_key, anchor=anchor)
+                if existing_pre is not None and existing_pre.get("pending_actuation") is not None:
+                    raise DeviceValidateError(
+                        "REFUSED: cannot recover while pending_actuation is unreconciled; reconcile first",
+                        code="pending_actuation_unreconciled",
+                    )
+                if existing_pre is not None and not existing_pre.get("voided"):
+                    raise DeviceValidateError(
+                        "REFUSED: approval store is intact and not voided; recovery reset is disallowed (issue a preservation-bound ledger repair)",
+                        code="store_not_voided",
+                    )
+            if not reestablish_anchor:
+                if prior_gen is None or not _AE._is_exact_int(prior_gen) or prior_gen < 0 or prior_gen >= _AE.MAX_SAFE_INT:
+                    raise DeviceValidateError(
+                        "REFUSED: rollback anchor store_generation is invalid or exhausted",
+                        code="store_generation_exhausted",
+                    )
+            else:
+                res_gen_pre = challenge.get("reserved_store_generation")
+                if not _AE._is_exact_int(res_gen_pre) or res_gen_pre < 0 or res_gen_pre >= _AE.MAX_SAFE_INT:
+                    raise DeviceValidateError(
+                        "REFUSED: re-establishment challenge lacks valid bounded reserved_store_generation",
+                        code="anchor_corrupt",
+                    )
+                if prior_gen is not None and res_gen_pre != int(prior_gen) + 1:
+                    raise DeviceValidateError(
+                        f"REFUSED: reserved_store_generation {res_gen_pre} disagrees with healthy witness successor {int(prior_gen) + 1}",
+                        code="recovery_epoch_conflict",
+                    )
+
+        # All non-mutating checks passed! Only create missing approval directories on a store-reset recovery
+        # (a preservation-bound repair already verified both existing directories above).
+        if not preserve_store_bound:
+            _ensure_owned_private_dir(approval_root, mode=0o700, label="approval")
+            _ensure_owned_private_dir(store_dir, mode=0o700, label="approval replay-store")
+
         preserved_anchor_path: str | None = None
         preserved_ledger_path: str | None = None
         store_preserved = False
@@ -8244,53 +8452,19 @@ def recover_approval_store(
         try:
             with store.locked():
                 witness_prev_consumed: list[str] = []
-                if isinstance(witness, dict) and isinstance(witness.get("last_consumed_recovery_nonce"), str):
-                    witness_prev_consumed.append(witness["last_consumed_recovery_nonce"])
+                if isinstance(witness, dict):
+                    if isinstance(witness.get("last_consumed_recovery_nonce"), str):
+                        witness_prev_consumed.append(witness["last_consumed_recovery_nonce"])
+                    w_lcr = witness.get("last_consumed_recovery")
+                    if isinstance(w_lcr, dict) and isinstance(w_lcr.get("superseded_nonces"), list):
+                        witness_prev_consumed.extend(w_lcr["superseded_nonces"])
                 merged_prior_consumed = list(
                     dict.fromkeys([*anchor_consumed_nonces, *prior_consumed_nonces, *witness_prev_consumed, *superseded_from_ch])
-                )[-64:]
+                )[-LEGACY_MAX_WITNESS_SUPERSEDED_NONCES:]
 
-                # R10 H1: Honor the owner-signed `preserve_store` commitment strictly!
-                # A preservation-bound ledger repair MUST verify the exact committed store (generation + sha256 + not voided);
-                # ANY read/verification error fails closed (`preserved_store_unverifiable`) BEFORE writing — NEVER falling through to a store reset!
+                # R11 M1 + R10 H1: Revalidate under `store.locked()` BEFORE creating backups or committing!
                 if preserve_store_bound:
-                    if (
-                        reestablish_anchor
-                        or not isinstance(witness, dict)
-                        or witness.get("store_generation") != expected_store_gen
-                        or not isinstance(witness.get("store_sha256"), str)
-                        or not isinstance(expected_store_sha, str)
-                        or not hmac.compare_digest(witness["store_sha256"], expected_store_sha)
-                    ):
-                        raise DeviceValidateError(
-                            "REFUSED: witness store commitment changed since preservation-bound ledger repair was issued; "
-                            "issue a fresh recovery ceremony",
-                            code="preserved_store_unverifiable",
-                        )
-                    try:
-                        existing = store.inspect_readonly(allow_voided=False, require_private=True)
-                    except (OSError, _AE.EnforcementError) as exc:
-                        raise DeviceValidateError(
-                            f"REFUSED: signed ledger repair is bound to preserving the intact replay store, but the store "
-                            f"could not be verified at delivery (retry when readable or issue a fresh recovery ceremony for a reset): {exc}",
-                            code="preserved_store_unverifiable",
-                        ) from exc
-                    if existing.get("pending_actuation") is not None:
-                        raise DeviceValidateError(
-                            "REFUSED: cannot recover while pending_actuation is unreconciled; reconcile first",
-                            code="pending_actuation_unreconciled",
-                        )
-                    if existing.get("applied_baseline_sha256") != expected_baseline_sha:
-                        raise DeviceValidateError(
-                            "REFUSED: intact approval store baseline disagrees with live current generation",
-                            code="approval_baseline_mismatch",
-                        )
-                    ex_hwm = existing.get("applied_hwm")
-                    if ex_hwm is not None and not _hwm_matches_dict(hwm, ex_hwm):
-                        raise DeviceValidateError(
-                            "REFUSED: intact approval store HWM disagrees with live hwm.json",
-                            code="approval_hwm_mismatch",
-                        )
+                    _verify_preserved_store_nonmutating()
                     store_preserved = True
                     new_epoch, preserved_anchor_path, preserved_ledger_path = anchor.complete_recovery_commit(
                         _AE.AnchorState(store_generation=int(expected_store_gen), store_sha256=str(expected_store_sha)),
@@ -8317,10 +8491,7 @@ def recover_approval_store(
                 else:
                     existing = None
                     if prior_gen is not None and not reestablish_anchor:
-                        try:
-                            existing = store.inspect_readonly(allow_voided=True, require_private=True)
-                        except _AE.StoreRollbackError:
-                            existing = None
+                        existing = _inspect_store_for_recovery(store_dir, cfg.host_key, anchor=anchor)
                         if existing is not None and existing.get("pending_actuation") is not None:
                             raise DeviceValidateError(
                                 "REFUSED: cannot recover while pending_actuation is unreconciled; reconcile first",
@@ -8335,25 +8506,9 @@ def recover_approval_store(
                     # - Healthy witness: strictly `prior_gen + 1`.
                     # - Re-establishment: strictly `challenge["reserved_store_generation"]` persisted on the independent anchor volume.
                     if not reestablish_anchor:
-                        if prior_gen is None or not _AE._is_exact_int(prior_gen) or prior_gen < 0 or prior_gen >= _AE.MAX_SAFE_INT:
-                            raise DeviceValidateError(
-                                "REFUSED: rollback anchor store_generation is invalid or exhausted",
-                                code="store_generation_exhausted",
-                            )
                         next_gen = int(prior_gen) + 1
                     else:
-                        res_gen = challenge.get("reserved_store_generation")
-                        if not _AE._is_exact_int(res_gen) or res_gen < 0 or res_gen >= _AE.MAX_SAFE_INT:
-                            raise DeviceValidateError(
-                                "REFUSED: re-establishment challenge lacks valid bounded reserved_store_generation",
-                                code="anchor_corrupt",
-                            )
-                        if prior_gen is not None and res_gen != int(prior_gen) + 1:
-                            raise DeviceValidateError(
-                                f"REFUSED: reserved_store_generation {res_gen} disagrees with healthy witness successor {int(prior_gen) + 1}",
-                                code="recovery_epoch_conflict",
-                            )
-                        next_gen = int(res_gen)
+                        next_gen = int(challenge["reserved_store_generation"])
 
                     recovered = _AE._fresh_store_state(
                         cfg.host_key,
@@ -8370,6 +8525,17 @@ def recover_approval_store(
                     if len(raw) > store.max_store_bytes:
                         raise DeviceValidateError("REFUSED: recovered store exceeds size cap", code="store_size_cap_exceeded")
                     digest = hashlib.sha256(raw).hexdigest()
+
+                    # Create durable backups & re-verify anchor preflight BEFORE writing `replay-store.v<next_gen>.json`!
+                    anchor.preflight_recovery_commit(
+                        expected_epoch=active_epoch,
+                        consumed_nonce=expected_nonce,
+                        reestablish=reestablish_anchor,
+                        expected_target_anchor_sha256=expected_target_sha,
+                        repair_consumed_ledger=repair_consumed_ledger,
+                        expected_target_ledger_sha256=expected_target_ledger_sha,
+                        create_backups=True,
+                    )
 
                     # Single atomic prepared artifact at `replay-store.v<next_gen>.json`: reuse in place if already identical!
                     vpath = store.version_path(next_gen)
@@ -8455,7 +8621,7 @@ def _verify_candidate_generation_dir(
     rel_dir_name: str,
     expected_gen_name: str,
     expected_proposed_sha: str,
-) -> tuple[GenerationMeta, dict[str, Any], bytes, bytes]:
+) -> tuple[GenerationMeta, dict[str, Any], bytes, bytes, bytes | None]:
     """Cryptographically verify a staged `.prepared-*` or committed `gen/<name>` dir against HWM & proposed goal (H5)."""
     eff_root = _load_effective_root_for_hwm(abs_state, hwm)
     cand_rel = ("gen", rel_dir_name)
@@ -8711,8 +8877,38 @@ def reconcile_device_actuation(
                 code="actuation_id_mismatch",
             )
         target_id = pa["actuation_id"]
-        # H6: Read transaction metadata & promised outputs STRICTLY from the anchored pending_actuation.device_tx!
-        device_tx = pa.get("device_tx") if isinstance(pa.get("device_tx"), dict) else None
+        # R11 M3 + H6: Read & strictly validate anchored `pending_actuation.device_tx` schema version BEFORE selecting ANY recovery branch!
+        raw_device_tx = pa.get("device_tx")
+        if raw_device_tx is not None and not isinstance(raw_device_tx, dict):
+            raise DeviceValidateError(
+                "REFUSED: anchored pending_actuation.device_tx has invalid type",
+                code="reconcile_ambiguous",
+            )
+        device_tx = raw_device_tx
+        tx_schema_ver: int | None = None
+        if device_tx is not None:
+            raw_sv = device_tx.get("schema_version")
+            if not _AE._is_exact_int(raw_sv) or raw_sv not in (1, 2):
+                raise DeviceValidateError(
+                    f"REFUSED: unsupported or missing anchored device_tx schema_version {raw_sv!r} (supported: 1, 2)",
+                    code="reconcile_ambiguous",
+                )
+            tx_schema_ver = int(raw_sv)
+            if tx_schema_ver == 2:
+                if "update_pinned_owners" not in device_tx or not _AE._is_exact_bool(
+                    device_tx["update_pinned_owners"]
+                ):
+                    raise DeviceValidateError(
+                        "REFUSED: anchored schema_version=2 device_tx requires explicit boolean update_pinned_owners",
+                        code="reconcile_ambiguous",
+                    )
+            elif "update_pinned_owners" in device_tx and not _AE._is_exact_bool(
+                device_tx["update_pinned_owners"]
+            ):
+                raise DeviceValidateError(
+                    "REFUSED: anchored device_tx has non-boolean update_pinned_owners",
+                    code="reconcile_ambiguous",
+                )
 
         proj_targets: list[tuple[Path, bool]] = []
         seen_proj: set[str] = set()
@@ -8847,19 +9043,18 @@ def reconcile_device_actuation(
                     "REFUSED: --applied=false contradicts verified on-device state (current already matches proposed release)",
                     code="reconcile_state_mismatch",
                 )
-            # R10 H3 + R9 H4: Resolve `update_pinned_owners` BEFORE ANY filesystem mutation (`current`, `gen/`, `trusted-root.json`, outputs)!
+            # R11 M3 + R10 H3 + R9 H4: Resolve `update_pinned_owners` strictly by validated `schema_version`
+            # BEFORE ANY filesystem mutation (`current`, `gen/`, `trusted-root.json`, outputs)!
             update_owners = False
             if isinstance(store.anchor, _StrictFileRollbackAnchor):
-                if "update_pinned_owners" in device_tx:
-                    if not _AE._is_exact_bool(device_tx["update_pinned_owners"]):
-                        raise DeviceValidateError(
-                            "REFUSED: anchored device_tx has non-boolean update_pinned_owners",
-                            code="reconcile_ambiguous",
-                        )
-                    update_owners = device_tx["update_pinned_owners"]
+                if tx_schema_ver == 2:
+                    update_owners = bool(device_tx["update_pinned_owners"])
+                elif "update_pinned_owners" in device_tx:
+                    update_owners = bool(device_tx["update_pinned_owners"])
                 elif device_tx.get("kind") == "metadata_refresh":
                     update_owners = False
                 else:
+                    # Documented historical schema_version == 1 inference / owner-authenticated resolution.
                     prior_goal = snap.get("applied_baseline_goal")
                     new_owners = _extract_owners_for_authority_pin(cfg, current[2])
                     if prior_goal is None:
@@ -9526,6 +9721,49 @@ def _parse_cli_boot_epoch(raw: str | None) -> str | None:
     return raw.strip()
 
 
+def _read_cli_input_file_nonblocking(path: Path, *, max_bytes: int, label: str) -> bytes:
+    """Read a CLI-supplied regular file non-blockingly with O_NOFOLLOW, fstat S_ISREG, and bounded reads (R11 M4)."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise DeviceValidateError(f"REFUSED: {label} {path} must not be a symlink", code="io_error") from exc
+        raise DeviceValidateError(f"REFUSED: cannot open {label} {path}: {exc}", code="io_error") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise DeviceValidateError(f"REFUSED: {label} {path} is not a regular file", code="io_error")
+        if st.st_size > max_bytes:
+            raise DeviceValidateError(
+                f"REFUSED: {label} {path} exceeds {max_bytes} byte limit", code="io_error"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise DeviceValidateError(
+                    f"REFUSED: {label} {path} exceeds {max_bytes} byte limit", code="io_error"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except DeviceValidateError:
+        raise
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot read {label} {path}: {exc}", code="io_error") from exc
+    finally:
+        os.close(fd)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     # Fable L7: refuse non-isolated interpreter execution so PYTHONPATH / site-packages / third-party
     # packages can never enter the device trust boundary.
@@ -9776,12 +10014,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         if args.cmd == "init":
-            try:
-                root_bytes = _TUF.read_regular_file_nofollow(
-                    args.bootstrap_root, max_bytes=_TUF.MAX_METADATA_BYTES, label="bootstrap root.json"
-                )
-            except _TUF.TufReleaseError as exc:
-                raise DeviceValidateError(str(exc), code="io_error") from exc
+            root_bytes = _read_cli_input_file_nonblocking(
+                args.bootstrap_root, max_bytes=_TUF.MAX_METADATA_BYTES, label="bootstrap root.json"
+            )
             rep = init_device_state(
                 args.state_dir,
                 bootstrap_root_bytes=root_bytes,
@@ -9848,12 +10083,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     now=_parse_cli_now(args.now),
                 )
             elif args.cmd == "accept":
-                try:
-                    rec_bytes = _TUF.read_regular_file_nofollow(
-                        args.record, max_bytes=MAX_APPROVAL_RECORD_BYTES, label="approval record"
-                    )
-                except _TUF.TufReleaseError as exc:
-                    raise DeviceValidateError(str(exc), code="io_error") from exc
+                rec_bytes = _read_cli_input_file_nonblocking(
+                    args.record, max_bytes=MAX_APPROVAL_RECORD_BYTES, label="approval record"
+                )
                 rep = accept_release(
                     args.state_dir,
                     release_source=source,
@@ -9948,12 +10180,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_OK
 
         if args.cmd == "enroll":
-            try:
-                rec_bytes = _TUF.read_regular_file_nofollow(
-                    args.record, max_bytes=MAX_APPROVAL_RECORD_BYTES, label="enrollment record"
-                )
-            except _TUF.TufReleaseError as exc:
-                raise DeviceValidateError(str(exc), code="io_error") from exc
+            rec_bytes = _read_cli_input_file_nonblocking(
+                args.record, max_bytes=MAX_APPROVAL_RECORD_BYTES, label="enrollment record"
+            )
             rep = enroll_standing_grant(
                 args.state_dir,
                 record_bytes=rec_bytes,
@@ -9991,12 +10220,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_OK
 
         if args.cmd == "recover":
-            try:
-                rec_bytes = _TUF.read_regular_file_nofollow(
-                    args.record, max_bytes=MAX_APPROVAL_RECORD_BYTES, label="recovery record"
-                )
-            except _TUF.TufReleaseError as exc:
-                raise DeviceValidateError(str(exc), code="io_error") from exc
+            rec_bytes = _read_cli_input_file_nonblocking(
+                args.record, max_bytes=MAX_APPROVAL_RECORD_BYTES, label="recovery record"
+            )
             rep = recover_approval_store(
                 args.state_dir,
                 record_bytes=rec_bytes,
@@ -10014,14 +10240,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "reconcile":
             res_rec_bytes: bytes | None = None
             if args.owner_resolution_record is not None:
-                try:
-                    res_rec_bytes = _TUF.read_regular_file_nofollow(
-                        args.owner_resolution_record,
-                        max_bytes=MAX_APPROVAL_RECORD_BYTES,
-                        label="owner resolution record",
-                    )
-                except _TUF.TufReleaseError as exc:
-                    raise DeviceValidateError(str(exc), code="io_error") from exc
+                res_rec_bytes = _read_cli_input_file_nonblocking(
+                    args.owner_resolution_record,
+                    max_bytes=MAX_APPROVAL_RECORD_BYTES,
+                    label="owner resolution record",
+                )
             dec_norm = args.legacy_owner_decision.replace("-", "_") if args.legacy_owner_decision is not None else None
             rep = reconcile_device_actuation(
                 args.state_dir,

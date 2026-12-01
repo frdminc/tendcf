@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import datetime
 import errno
 import hashlib
@@ -10,10 +11,12 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -8411,6 +8414,661 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             boot_epoch="boot-r8-upgrade",
         )
         self.assertEqual(done["decision"], "applied")
+
+    def test_r11_h1_inconclusive_store_read_refuses_reset_and_preserves_witness_store_and_challenge(self) -> None:
+        st, anc = self._init_consented_device("state_r11_h1")
+        proj_out = self.td / "r11_h1_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key, advisor_key=self.advisor_key)
+        r1 = _cut_release(self.td / "r11_h1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        # Enroll a standing grant so the intact store carries meaningful state that a destructive reset would wipe.
+        t2 = NOW + datetime.timedelta(minutes=5)
+        en = _DV.issue_enrollment_nonce_for_device(
+            st,
+            grant_id="g-r11-h1",
+            mode="hold-window",
+            covered_signers=[self.advisor_key],
+            grant_class="ordinary",
+            developer_mode=False,
+            ceremony_level="ordinary",
+            hold_seconds=60,
+            not_after="2027-01-01T00:00:00Z",
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        en_rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-enrollment",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "grant_id": "g-r11-h1",
+                "generation": 1,
+                "grant_state": "active",
+                "nonce": en["nonce"],
+                "mode": "hold-window",
+                "covered_signers": [self.advisor_key],
+                "class": "ordinary",
+                "developer_mode": False,
+                "hold_seconds": 60,
+                "not_after": "2027-01-01T00:00:00Z",
+            },
+        )
+        _DV.enroll_standing_grant(st, record_bytes=en_rec, allow_same_fs_anchor=True, now=t2)
+
+        w_before_issue = anc.read_bytes()
+        w_gen = json.loads(w_before_issue.decode("utf-8"))["store_generation"]
+        store_file = st / "approval" / "replay-store" / f"replay-store.v{w_gen}.json"
+        store_bytes_intact = store_file.read_bytes()
+
+        # 1. Transient `store_unreadable` at ISSUANCE MUST refuse (`store_inspection_inconclusive`) and leave witness untouched!
+        orig_inspect = _DV._AE.ReplayStore.inspect_readonly
+
+        def _fail_unreadable(_self, *args, **kwargs):
+            raise _DV._AE.StoreRollbackError("store_unreadable", "simulated transient EIO reading version file")
+
+        _DV._AE.ReplayStore.inspect_readonly = _fail_unreadable
+        try:
+            with self.assertRaises(_DV.DeviceValidateError) as cm_iss:
+                _DV.issue_recovery_nonce_for_device(st, allow_same_fs_anchor=True, now=t2)
+            self.assertEqual(cm_iss.exception.code, "store_inspection_inconclusive")
+        finally:
+            _DV._AE.ReplayStore.inspect_readonly = orig_inspect
+        self.assertEqual(anc.read_bytes(), w_before_issue)
+
+        # 2. Issue a genuine reset-bound recovery challenge while store is temporarily missing, then restore the intact store!
+        store_file.unlink()
+        t3 = NOW + datetime.timedelta(minutes=10)
+        ch = _DV.issue_recovery_nonce_for_device(st, allow_same_fs_anchor=True, now=t3)
+        self.assertFalse(ch["preserve_store"])
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+        # Restore the intact store before delivery!
+        store_file.write_bytes(store_bytes_intact)
+        os.chmod(os.fspath(store_file), 0o600)
+        w_with_challenge = anc.read_bytes()
+
+        # 3. Transient `store_unreadable` at DELIVERY MUST fail closed (`store_inspection_inconclusive`),
+        # preserving witness, store version file, and pending recovery challenge!
+        _DV._AE.ReplayStore.inspect_readonly = _fail_unreadable
+        try:
+            with self.assertRaises(_DV.DeviceValidateError) as cm_del:
+                _DV.recover_approval_store(
+                    st,
+                    record_bytes=rec,
+                    recovery_epoch=ch["recovery_epoch"],
+                    allow_same_fs_anchor=True,
+                    now=t3,
+                )
+            self.assertEqual(cm_del.exception.code, "store_inspection_inconclusive")
+        finally:
+            _DV._AE.ReplayStore.inspect_readonly = orig_inspect
+
+        self.assertEqual(anc.read_bytes(), w_with_challenge)
+        self.assertEqual(store_file.read_bytes(), store_bytes_intact)
+        self.assertEqual(json.loads(anc.read_text(encoding="utf-8"))["recovery_challenge"]["nonce"], ch["nonce"])
+        self.assertFalse((st / "approval" / "replay-store" / f"replay-store.v{w_gen + 1}.json").exists())
+
+        # 4. Once readable again, delivery detects the intact non-voided store and refuses reset (`store_not_voided`)!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_intact:
+            _DV.recover_approval_store(
+                st,
+                record_bytes=rec,
+                recovery_epoch=ch["recovery_epoch"],
+                allow_same_fs_anchor=True,
+                now=t3,
+            )
+        self.assertEqual(cm_intact.exception.code, "store_not_voided")
+        self.assertEqual(store_file.read_bytes(), store_bytes_intact)
+
+    def test_r11_h2_r9_superseded_nonce_history_17_and_64_migrates_durably_with_interruption_safety(self) -> None:
+        st, anc = self._init_consented_device("state_r11_h2")
+        proj_out = self.td / "r11_h2_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r11_h2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        ledger_path = raw_anc.consumed_nonces_path
+        sidecar_path = raw_anc.reestablish_challenge_path
+
+        def _make_r9_receipt(nonces: list[str]) -> dict:
+            return {
+                "nonce": f"{999:064x}",
+                "epoch": 2,
+                "reestablish": False,
+                "baseline_sha256": json.loads(anc.read_text(encoding="utf-8"))["pinned_baseline_sha256"],
+                "hwm_sha256": _AE.canonical_sha256(json.loads(anc.read_text(encoding="utf-8"))["pinned_hwm"]),
+                "recovery_owners_sha256": _AE.canonical_sha256([self.owner_key]),
+                "recovery_action_sha256": "sha256:" + "a" * 64,
+                "repair_consumed_ledger": True,
+                "target_ledger_sha256": None,
+                "superseded_nonces": list(nonces),
+                "signer": self.owner_key,
+            }
+
+        # 1. R9 witness with 17 superseded_nonces works on ordinary R11 operation and migrates durably to ledger!
+        nonces_17 = [f"{i:064x}" for i in range(1, 18)]
+        w_doc = json.loads(anc.read_text(encoding="utf-8"))
+        w_doc["recovery_epoch"] = 3
+        w_doc["last_consumed_recovery_nonce"] = f"{999:064x}"
+        w_doc["last_consumed_recovery"] = _make_r9_receipt(nonces_17)
+        anc.write_bytes(_AE.jcs_dumps(w_doc))
+        os.chmod(os.fspath(anc), 0o600)
+        if ledger_path.exists():
+            ledger_path.unlink()
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r11_h2_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=t2)
+        p2 = _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(p2["status"], "proposed")
+        ledger_after_17 = raw_anc.read_consumed_nonces()
+        for n in nonces_17:
+            self.assertIn(n, ledger_after_17)
+        w_after_17 = raw_anc.read_witness()
+        self.assertTrue(w_after_17["enrolled"])
+        self.assertEqual(w_after_17["pinned_owners"], [self.owner_key])
+        self.assertLessEqual(len(w_after_17["last_consumed_recovery"]["superseded_nonces"]), _DV.MAX_WITNESS_SUPERSEDED_NONCES)
+
+        # 2. R9 witness with 64 superseded_nonces + interrupted migration preserves enrolled authority & all 64 nonces!
+        nonces_64 = [f"{100 + i:064x}" for i in range(1, 65)]
+        w_doc2 = json.loads(anc.read_text(encoding="utf-8"))
+        w_doc2["last_consumed_recovery"] = _make_r9_receipt(nonces_64)
+        w_raw_64 = _AE.jcs_dumps(w_doc2)
+        anc.write_bytes(w_raw_64)
+        os.chmod(os.fspath(anc), 0o600)
+        if ledger_path.exists():
+            ledger_path.unlink()
+
+        orig_write_ledger = _DV._StrictFileRollbackAnchor._write_consumed_nonces_doc
+
+        def _interrupt_ledger(_self, _nonces):
+            raise _DV._AE.StoreRollbackError("recovery_ledger_finalize_failed", "simulated interruption during migration")
+
+        _DV._StrictFileRollbackAnchor._write_consumed_nonces_doc = _interrupt_ledger
+        try:
+            with self.assertRaises(_DV.DeviceValidateError) as cm_int:
+                _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+            self.assertEqual(cm_int.exception.code, "recovery_ledger_finalize_failed")
+        finally:
+            _DV._StrictFileRollbackAnchor._write_consumed_nonces_doc = orig_write_ledger
+
+        # After interrupted migration: witness retains enrolled authority & ALL 64 historical nonces!
+        w_post_int = raw_anc.read_witness()
+        self.assertTrue(w_post_int["enrolled"])
+        self.assertEqual(w_post_int["pinned_owners"], [self.owner_key])
+        self.assertEqual(w_post_int["last_consumed_recovery"]["superseded_nonces"], nonces_64)
+
+        # Retry succeeds: all 64 nonces durably written to independent ledger and witness trimmed to <= 16!
+        p2_ok = _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(p2_ok["status"], "proposed")
+        ledger_after_64 = raw_anc.read_consumed_nonces()
+        for n in nonces_64:
+            self.assertIn(n, ledger_after_64)
+        w_after_64 = raw_anc.read_witness()
+        self.assertTrue(w_after_64["enrolled"])
+        self.assertEqual(len(w_after_64["last_consumed_recovery"]["superseded_nonces"]), _DV.MAX_WITNESS_SUPERSEDED_NONCES)
+
+        # 3. R9 `.reestablish-challenge` sidecars at BOTH 17 and 64 entries supersede cleanly without `anchor_corrupt`!
+        anc.write_bytes(b"{corrupt-for-sidecar-test")
+        os.chmod(os.fspath(anc), 0o600)
+        for label_n, sidecar_nonces in ((17, [f"{200 + i:064x}" for i in range(1, 18)]), (64, [f"{300 + i:064x}" for i in range(1, 65)])):
+            if ledger_path.exists():
+                ledger_path.unlink()
+            sc_doc = {
+                "host_key": HOST_KEY,
+                "epoch": 5 + label_n,
+                "nonce": f"{900 + label_n:064x}",
+                "baseline_sha256": w_after_64["pinned_baseline_sha256"],
+                "hwm_sha256": _AE.canonical_sha256(w_after_64["pinned_hwm"]),
+                "recovery_owners_sha256": _AE.canonical_sha256([self.owner_key]),
+                "target_anchor_sha256": "sha256:" + hashlib.sha256(b"{corrupt-for-sidecar-test").hexdigest(),
+                "reserved_store_generation": 9,
+                "superseded_nonces": sidecar_nonces,
+                "issued_at": "2026-11-12T00:00:00Z",
+            }
+            sidecar_path.write_bytes(_AE.jcs_dumps(sc_doc))
+            os.chmod(os.fspath(sidecar_path), 0o600)
+            ch_rep = _DV.issue_recovery_nonce_for_device(
+                st,
+                reestablish_anchor=True,
+                recovery_owner_keys=[self.owner_key],
+                allow_same_fs_anchor=True,
+                now=t2,
+            )
+            self.assertEqual(ch_rep["status"], "issued")
+            led_sc = raw_anc.read_consumed_nonces()
+            for n in sidecar_nonces:
+                self.assertIn(n, led_sc, msg=f"sidecar ({label_n}) nonce {n} must migrate to ledger")
+            new_sc = raw_anc.read_reestablish_challenge(allow_legacy_for_supersession=False)
+            self.assertLessEqual(len(new_sc.get("superseded_nonces", [])), _DV.MAX_WITNESS_SUPERSEDED_NONCES)
+
+    def test_r11_m1_preservation_bound_refusal_leaves_both_storage_trees_bit_for_bit_unchanged(self) -> None:
+        st, anc = self._init_consented_device("state_r11_m1")
+        proj_out = self.td / "r11_m1_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r11_m1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        def _tree_snapshot(root: Path) -> dict[str, tuple[str, int, bytes | str | None]]:
+            snap: dict[str, tuple[str, int, bytes | str | None]] = {}
+            for dirpath, dirnames, filenames in os.walk(os.fspath(root)):
+                dirnames.sort()
+                filenames.sort()
+                dp = Path(dirpath)
+                rel_d = os.path.relpath(os.fspath(dp), os.fspath(root))
+                st_d = os.lstat(os.fspath(dp))
+                snap[rel_d] = ("dir", stat.S_IMODE(st_d.st_mode), None)
+                for name in filenames:
+                    fp = dp / name
+                    rel_f = os.path.relpath(os.fspath(fp), os.fspath(root))
+                    st_f = os.lstat(os.fspath(fp))
+                    if stat.S_ISLNK(st_f.st_mode):
+                        snap[rel_f] = ("lnk", stat.S_IMODE(st_f.st_mode), os.readlink(os.fspath(fp)))
+                    else:
+                        snap[rel_f] = ("file", stat.S_IMODE(st_f.st_mode), fp.read_bytes())
+            return snap
+
+        # Corrupt the independent consumed-nonces ledger and issue a preservation-bound repair challenge!
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        raw_anc.consumed_nonces_path.write_bytes(b"{corrupt-r11-m1-ledger")
+        os.chmod(os.fspath(raw_anc.consumed_nonces_path), 0o600)
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch = _DV.issue_recovery_nonce_for_device(st, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
+        self.assertTrue(ch["preserve_store"])
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+
+        # Subcase A: Store version file disappears before delivery -> refusal MUST leave BOTH directory trees unchanged!
+        w_gen = json.loads(anc.read_text(encoding="utf-8"))["store_generation"]
+        (st / "approval" / "replay-store" / f"replay-store.v{w_gen}.json").unlink()
+        state_before_a = _tree_snapshot(st)
+        anchor_before_a = _tree_snapshot(anc.parent)
+        with self.assertRaises(_DV.DeviceValidateError) as cm_a:
+            _DV.recover_approval_store(
+                st,
+                record_bytes=rec,
+                recovery_epoch=ch["recovery_epoch"],
+                repair_consumed_ledger=True,
+                allow_same_fs_anchor=True,
+                now=t2,
+            )
+        self.assertEqual(cm_a.exception.code, "preserved_store_unverifiable")
+        self.assertEqual(_tree_snapshot(st), state_before_a)
+        self.assertEqual(_tree_snapshot(anc.parent), anchor_before_a)
+
+        # Subcase B: Entire `approval/` directory disappears before delivery -> refusal MUST NOT create `approval/`,
+        # `.replay-store.lock`, OR any ledger backup hardlink in `anc.parent`!
+        shutil.rmtree(st / "approval")
+        state_before_b = _tree_snapshot(st)
+        anchor_before_b = _tree_snapshot(anc.parent)
+        with self.assertRaises(_DV.DeviceValidateError) as cm_b:
+            _DV.recover_approval_store(
+                st,
+                record_bytes=rec,
+                recovery_epoch=ch["recovery_epoch"],
+                repair_consumed_ledger=True,
+                allow_same_fs_anchor=True,
+                now=t2,
+            )
+        self.assertEqual(cm_b.exception.code, "preserved_store_unverifiable")
+        self.assertFalse((st / "approval").exists())
+        self.assertEqual(_tree_snapshot(st), state_before_b)
+        self.assertEqual(_tree_snapshot(anc.parent), anchor_before_b)
+
+    def test_r11_m2_r9_and_r8_untagged_holds_both_complete_on_same_boot(self) -> None:
+        st, anc = self._init_consented_device("state_r11_m2")
+        proj_out = self.td / "r11_m2_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key, advisor_key=self.advisor_key)
+        r1 = _cut_release(self.td / "r11_m2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        # Enroll a standing-hold grant (60s hold window).
+        t2 = NOW + datetime.timedelta(minutes=5)
+        en = _DV.issue_enrollment_nonce_for_device(
+            st,
+            grant_id="g-r11-m2",
+            mode="hold-window",
+            covered_signers=[self.advisor_key],
+            grant_class="ordinary",
+            developer_mode=False,
+            ceremony_level="ordinary",
+            hold_seconds=60,
+            not_after="2027-01-01T00:00:00Z",
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        en_rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-enrollment",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "grant_id": "g-r11-m2",
+                "generation": 1,
+                "grant_state": "active",
+                "nonce": en["nonce"],
+                "mode": "hold-window",
+                "covered_signers": [self.advisor_key],
+                "class": "ordinary",
+                "developer_mode": False,
+                "hold_seconds": 60,
+                "not_after": "2027-01-01T00:00:00Z",
+            },
+        )
+        _DV.enroll_standing_grant(st, record_bytes=en_rec, allow_same_fs_anchor=True, now=t2)
+
+        # Subcase A: Hold serialized by R9 (untagged `display_binding`, v2 briefing digest WITH `is_readoption`/`updates_recovery_owners`)!
+        t3 = NOW + datetime.timedelta(minutes=10)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key, advisor_key=self.advisor_key)
+        r2 = _cut_release(self.td / "r11_m2_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=t3)
+        p2_sha = _AE.canonical_sha256(json.loads(g2))
+        app2 = _sign_approval_record(
+            self.advisor_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-application",
+                "host": HOST_KEY,
+                "signer": self.advisor_key,
+                "sig_alg": "ed25519",
+                "grant_id": "g-r11-m2",
+                "generation": 1,
+                "enrollment_nonce": en["nonce"],
+                "application_seq": 1,
+                "ceremony_class": "ordinary",
+                "baseline_sha256": _AE.canonical_sha256(json.loads(g1)),
+                "proposed_sha256": p2_sha,
+            },
+        )
+        h2 = _DV.accept_release(st, release_source=r2, record_bytes=app2, projection_out=proj_out, allow_same_fs_anchor=True, now=t3)
+        self.assertEqual(h2["decision"], "held")
+        shown2 = _DV.render_hold_briefing_for_device(st, release_source=r2, allow_same_fs_anchor=True, now=t3)
+        _DV.confirm_hold_display_for_device(
+            st,
+            release_source=r2,
+            briefing_sha256=shown2["briefing_sha256"],
+            hold_id=shown2["hold_id"],
+            allow_same_fs_anchor=True,
+            now=t3,
+            now_mono=100.0,
+            boot_epoch="boot-r9-r8-same",
+        )
+        # Strip `briefing_format_version` while keeping the R9 v2 `briefing_sha256`!
+        w_doc = json.loads(anc.read_text(encoding="utf-8"))
+        sf2 = st / "approval" / "replay-store" / f"replay-store.v{w_doc['store_generation']}.json"
+        s_doc2 = json.loads(sf2.read_text(encoding="utf-8"))
+        s_doc2["pending_holds"][p2_sha]["display_binding"].pop("briefing_format_version", None)
+        new_s2 = _AE.jcs_dumps(s_doc2)
+        sf2.write_bytes(new_s2)
+        w_doc["store_sha256"] = hashlib.sha256(new_s2).hexdigest()
+        anc.write_bytes(_AE.jcs_dumps(w_doc))
+
+        t4 = t3 + datetime.timedelta(seconds=90)
+        done2 = _DV.complete_hold_for_device(
+            st,
+            release_source=r2,
+            hold_id=shown2["hold_id"],
+            projection_out=proj_out,
+            allow_same_fs_anchor=True,
+            now=t4,
+            now_mono=190.0,
+            boot_epoch="boot-r9-r8-same",
+        )
+        self.assertEqual(done2["decision"], "applied")
+
+        # Subcase B: Hold serialized by R8 (untagged `display_binding`, v1 briefing digest WITHOUT `is_readoption`/`updates_recovery_owners`)
+        # ALSO completes on the same boot!
+        t5 = t4 + datetime.timedelta(minutes=5)
+        g3 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v3"], owner_key=self.owner_key, advisor_key=self.advisor_key)
+        r3 = _cut_release(self.td / "r11_m2_r3", kr=self.kr, release_version=3, policy_tar_bytes=self.pt, goal_bytes=g3, now=t5)
+        p3_sha = _AE.canonical_sha256(json.loads(g3))
+        app3 = _sign_approval_record(
+            self.advisor_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-application",
+                "host": HOST_KEY,
+                "signer": self.advisor_key,
+                "sig_alg": "ed25519",
+                "grant_id": "g-r11-m2",
+                "generation": 1,
+                "enrollment_nonce": en["nonce"],
+                "application_seq": 2,
+                "ceremony_class": "ordinary",
+                "baseline_sha256": p2_sha,
+                "proposed_sha256": p3_sha,
+            },
+        )
+        h3 = _DV.accept_release(st, release_source=r3, record_bytes=app3, projection_out=proj_out, allow_same_fs_anchor=True, now=t5)
+        self.assertEqual(h3["decision"], "held")
+        shown3 = _DV.render_hold_briefing_for_device(st, release_source=r3, allow_same_fs_anchor=True, now=t5)
+        _DV.confirm_hold_display_for_device(
+            st,
+            release_source=r3,
+            briefing_sha256=shown3["briefing_sha256"],
+            hold_id=shown3["hold_id"],
+            allow_same_fs_anchor=True,
+            now=t5,
+            now_mono=300.0,
+            boot_epoch="boot-r9-r8-same",
+        )
+        r8_brief = {k: v for k, v in shown3["briefing"].items() if k not in ("is_readoption", "updates_recovery_owners")}
+        r8_brief_sha = _AE.canonical_sha256(r8_brief)
+
+        # First verify tampered untagged digest STILL refuses with `hold_display_mismatch`!
+        w_doc3 = json.loads(anc.read_text(encoding="utf-8"))
+        sf3 = st / "approval" / "replay-store" / f"replay-store.v{w_doc3['store_generation']}.json"
+        s_doc3 = json.loads(sf3.read_text(encoding="utf-8"))
+        s_doc3["pending_holds"][p3_sha]["display_binding"].pop("briefing_format_version", None)
+        s_doc3["pending_holds"][p3_sha]["display_binding"]["briefing_sha256"] = "sha256:" + "0" * 64
+        bad_s3 = _AE.jcs_dumps(s_doc3)
+        sf3.write_bytes(bad_s3)
+        w_doc3["store_sha256"] = hashlib.sha256(bad_s3).hexdigest()
+        anc.write_bytes(_AE.jcs_dumps(w_doc3))
+        t6 = t5 + datetime.timedelta(seconds=90)
+        with self.assertRaises(_DV.DeviceValidateError) as cm_bad:
+            _DV.complete_hold_for_device(
+                st,
+                release_source=r3,
+                hold_id=shown3["hold_id"],
+                projection_out=proj_out,
+                allow_same_fs_anchor=True,
+                now=t6,
+                now_mono=390.0,
+                boot_epoch="boot-r9-r8-same",
+            )
+        self.assertEqual(cm_bad.exception.code, "hold_display_mismatch")
+
+        # Now write the exact R8 v1 digest -> completes cleanly on the same boot!
+        s_doc3["pending_holds"][p3_sha]["display_binding"]["briefing_sha256"] = r8_brief_sha
+        good_s3 = _AE.jcs_dumps(s_doc3)
+        sf3.write_bytes(good_s3)
+        w_doc3["store_sha256"] = hashlib.sha256(good_s3).hexdigest()
+        anc.write_bytes(_AE.jcs_dumps(w_doc3))
+        done3 = _DV.complete_hold_for_device(
+            st,
+            release_source=r3,
+            hold_id=shown3["hold_id"],
+            projection_out=proj_out,
+            allow_same_fs_anchor=True,
+            now=t6,
+            now_mono=390.0,
+            boot_epoch="boot-r9-r8-same",
+        )
+        self.assertEqual(done3["decision"], "applied")
+
+    def test_r11_m3_reconcile_enforces_exact_device_tx_schema_version_and_v2_boolean(self) -> None:
+        st, anc = self._init_consented_device("state_r11_m3")
+        proj_out = self.td / "r11_m3_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r11_m3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        # Interrupt v2 activation right after `hwm.json` advances so `pending_actuation` has a roll-forward candidate!
+        t2 = NOW + datetime.timedelta(minutes=5)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r11_m3_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=t2)
+        p2 = _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        rec2 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 2,
+                "verdict": "accept",
+                "ceremony_class": p2["ceremony_class"],
+                "nonce": p2["nonce"],
+                "baseline_sha256": p2["baseline_sha256"],
+                "proposed_sha256": p2["proposed_sha256"],
+                "briefing_sha256": p2["briefing_sha256"],
+            },
+        )
+
+        def _crash_after_hwm() -> None:
+            raise RuntimeError("simulated power cut after hwm")
+
+        with self.assertRaises(RuntimeError):
+            _DV.accept_release(
+                st,
+                release_source=r2,
+                record_bytes=rec2,
+                projection_out=proj_out,
+                allow_same_fs_anchor=True,
+                now=t2,
+                after_hwm_hook=_crash_after_hwm,
+            )
+
+        w_doc = json.loads(anc.read_text(encoding="utf-8"))
+        sf = st / "approval" / "replay-store" / f"replay-store.v{w_doc['store_generation']}.json"
+        orig_sdoc = json.loads(sf.read_text(encoding="utf-8"))
+        self.assertEqual(orig_sdoc["pending_actuation"]["device_tx"]["schema_version"], 2)
+
+        def _state_invariants() -> tuple:
+            return (
+                (st / "trusted-root.json").read_bytes(),
+                sorted(p.name for p in (st / "gen").iterdir()),
+                os.readlink(os.fspath(st / "current")),
+                proj_out.read_bytes(),
+                anc.read_bytes(),
+            )
+
+        # Subcase A: v2 transaction MISSING `update_pinned_owners` MUST refuse (`reconcile_ambiguous`),
+        # NEVER entering v1 inference, and leave root, gen/, current, outputs, witness, & pending_actuation untouched!
+        sdoc_v2_missing = copy.deepcopy(orig_sdoc)
+        sdoc_v2_missing["pending_actuation"]["device_tx"].pop("update_pinned_owners", None)
+        raw_a = _AE.jcs_dumps(sdoc_v2_missing)
+        sf.write_bytes(raw_a)
+        w_doc["store_sha256"] = hashlib.sha256(raw_a).hexdigest()
+        anc.write_bytes(_AE.jcs_dumps(w_doc))
+        inv_a = _state_invariants()
+        with self.assertRaises(_DV.DeviceValidateError) as cm_a:
+            _DV.reconcile_device_actuation(st, applied="auto", allow_same_fs_anchor=True)
+        self.assertEqual(cm_a.exception.code, "reconcile_ambiguous")
+        self.assertEqual(_state_invariants(), inv_a)
+        self.assertIsNotNone(json.loads(sf.read_text(encoding="utf-8"))["pending_actuation"])
+
+        # Subcase B: Unknown future `schema_version=3` (even WITH boolean `update_pinned_owners`) MUST refuse
+        # (`reconcile_ambiguous`) and leave root, gen/, current, outputs, witness, & pending_actuation untouched!
+        sdoc_v3 = copy.deepcopy(orig_sdoc)
+        sdoc_v3["pending_actuation"]["device_tx"]["schema_version"] = 3
+        sdoc_v3["pending_actuation"]["device_tx"]["update_pinned_owners"] = True
+        raw_b = _AE.jcs_dumps(sdoc_v3)
+        sf.write_bytes(raw_b)
+        w_doc["store_sha256"] = hashlib.sha256(raw_b).hexdigest()
+        anc.write_bytes(_AE.jcs_dumps(w_doc))
+        inv_b = _state_invariants()
+        with self.assertRaises(_DV.DeviceValidateError) as cm_b:
+            _DV.reconcile_device_actuation(st, applied="auto", allow_same_fs_anchor=True)
+        self.assertEqual(cm_b.exception.code, "reconcile_ambiguous")
+        self.assertEqual(_state_invariants(), inv_b)
+        self.assertIsNotNone(json.loads(sf.read_text(encoding="utf-8"))["pending_actuation"])
+
+        # Restoring exact valid schema_version=2 transaction reconciles cleanly!
+        raw_ok = _AE.jcs_dumps(orig_sdoc)
+        sf.write_bytes(raw_ok)
+        w_doc["store_sha256"] = hashlib.sha256(raw_ok).hexdigest()
+        anc.write_bytes(_AE.jcs_dumps(w_doc))
+        rec_ok = _DV.reconcile_device_actuation(st, applied="auto", allow_same_fs_anchor=True)
+        self.assertEqual(rec_ok["status"], "promoted")
+        self.assertTrue(rec_ok["applied_on_device"])
+
+    def test_r11_m4_cli_owner_resolution_record_fifo_fails_promptly_without_blocking(self) -> None:
+        st, _anc = self._init_consented_device("state_r11_m4")
+        fifo_path = self.td / "r11_m4_no_writer.fifo"
+        os.mkfifo(os.fspath(fifo_path), 0o600)
+        env = dict(os.environ)
+        env["TENDCF_ALLOW_SIMULATED_ANCHOR"] = "1"
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-W",
+                "error",
+                str(REPO / "tools" / "tendcf_validate.py"),
+                "reconcile",
+                "--state-dir",
+                str(st),
+                "--lock-timeout",
+                "1",
+                "--legacy-owner-decision",
+                "keep-witness-owners",
+                "--owner-resolution-record",
+                str(fifo_path),
+            ],
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=5.0,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 4.0)
+        self.assertNotEqual(proc.returncode, 0)
+        err_doc = json.loads(proc.stderr)
+        self.assertEqual(err_doc["status"], "refused")
+        self.assertEqual(err_doc["code"], "io_error")
+
+    def test_r11_l1_verify_candidate_generation_dir_return_annotation_matches_five_tuple(self) -> None:
+        ret_ann = _DV._verify_candidate_generation_dir.__annotations__["return"]
+        self.assertEqual(ret_ann, "tuple[GenerationMeta, dict[str, Any], bytes, bytes, bytes | None]")
 
 
 if __name__ == "__main__":
