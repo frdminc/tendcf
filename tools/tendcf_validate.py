@@ -2711,18 +2711,15 @@ def _is_consent_enrolled(abs_state: Path) -> bool:
     return os.path.lexists(os.fspath(_consent_marker_path(abs_state)))
 
 
-def _verify_consent_enrolled_marker(abs_state: Path, cfg: DeviceConfig) -> dict[str, Any] | None:
-    """Validate `<state_dir>/consent-enrolled.json` if present (nofollow, owned, canonical JSON)."""
-    marker = _consent_marker_path(abs_state)
-    if not os.path.lexists(os.fspath(marker)):
-        return None
-    raw = _read_owned_state_file(abs_state, ("consent-enrolled.json",), max_bytes=65536, label="consent-enrolled.json")
+def _validate_consent_enrolled_marker_bytes(raw: bytes, cfg: DeviceConfig) -> dict[str, Any]:
+    """Unified canonical byte-level validator for `consent-enrolled.json` shared by path & dir-fd readers (R25 M4)."""
     try:
         doc = _TUF.parse_canonical_json_bytes(raw, label="consent-enrolled.json")
     except _TUF.TufReleaseError as exc:
         raise DeviceValidateError(str(exc), code="integrity_error") from exc
     if (
         not isinstance(doc, dict)
+        or not _AE._is_exact_int(doc.get("schema_version"))
         or doc.get("schema_version") != 1
         or doc.get("enrolled") is not True
         or doc.get("host_id") != cfg.host_id
@@ -2732,6 +2729,15 @@ def _verify_consent_enrolled_marker(abs_state: Path, cfg: DeviceConfig) -> dict[
     ):
         raise DeviceValidateError("REFUSED: consent-enrolled.json is corrupt or mismatches device identity", code="integrity_error")
     return doc
+
+
+def _verify_consent_enrolled_marker(abs_state: Path, cfg: DeviceConfig) -> dict[str, Any] | None:
+    """Validate `<state_dir>/consent-enrolled.json` if present (nofollow, owned, canonical JSON; R25 M4)."""
+    marker = _consent_marker_path(abs_state)
+    if not os.path.lexists(os.fspath(marker)):
+        return None
+    raw = _read_owned_state_file(abs_state, ("consent-enrolled.json",), max_bytes=65536, label="consent-enrolled.json")
+    return _validate_consent_enrolled_marker_bytes(raw, cfg)
 
 
 def _write_consent_enrolled_marker(
@@ -3059,50 +3065,117 @@ def _cleanup_old_store_generations_at_dfd(sfd: int, keep_generation: int) -> Non
             pass
 
 
-def _rmtree_at_dfd(parent_dfd: int, name: str, *, _depth: int = 0) -> None:
-    """Recursively remove a child file/symlink/directory strictly relative to pinned `parent_dfd` (R24 H4)."""
+def _read_linux_fd_mount_id(fd: int) -> int | None:
+    """Best-effort Linux `/proc/self/fdinfo/<fd>` `mnt_id` lookup to detect same-filesystem bind mounts (R25 H4)."""
+    if sys.platform != "linux":
+        return None
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", "r", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("mnt_id:"):
+                    return int(line.split(":", 1)[1].strip())
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _rmtree_at_dfd(
+    parent_dfd: int,
+    name: str,
+    *,
+    expected_dev: int | None = None,
+    expected_mnt_id: int | None = None,
+    _depth: int = 0,
+) -> bool:
+    """Recursively remove a child strictly within the staging filesystem & mount boundary (R25 H4 + R24 H4).
+
+    Declines traversal across any mount boundary (different `st_dev`, Linux `mnt_id` mismatch including
+    same-filesystem bind mounts, or parent `..` inode mismatch), leaving mount subtrees untouched.
+    Returns True iff `name` was removed (or already absent), False if skipped due to mount boundary or error.
+    """
     if _depth > 64 or not name or name in (".", "..") or "/" in name or "\x00" in name:
-        return
+        return False
+    try:
+        parent_st = os.fstat(parent_dfd)
+    except OSError:
+        return False
+    if expected_dev is None:
+        expected_dev = parent_st.st_dev
+    if expected_mnt_id is None:
+        expected_mnt_id = _read_linux_fd_mount_id(parent_dfd)
     try:
         st = os.lstat(name, dir_fd=parent_dfd)
+    except FileNotFoundError:
+        return True
     except OSError:
-        return
+        return False
     if not stat.S_ISDIR(st.st_mode):
         try:
             os.unlink(name, dir_fd=parent_dfd)
+            return True
         except OSError:
-            pass
-        return
+            return False
+    if st.st_dev != expected_dev:
+        return False
     dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         cfd = os.open(name, dflags, dir_fd=parent_dfd)
     except OSError:
-        return
+        return False
     try:
+        st_c = os.fstat(cfd)
+        if not stat.S_ISDIR(st_c.st_mode) or st_c.st_dev != expected_dev:
+            return False
+        if expected_mnt_id is not None:
+            child_mnt_id = _read_linux_fd_mount_id(cfd)
+            if child_mnt_id is None or child_mnt_id != expected_mnt_id:
+                return False
+        try:
+            dotdot_st = os.lstat("..", dir_fd=cfd)
+        except OSError:
+            return False
+        if dotdot_st.st_dev != parent_st.st_dev or dotdot_st.st_ino != parent_st.st_ino:
+            return False
         try:
             entries = list(os.listdir(cfd))
         except OSError:
-            entries = []
+            return False
+        all_removed = True
         for child in entries:
-            _rmtree_at_dfd(cfd, child, _depth=_depth + 1)
+            if not _rmtree_at_dfd(
+                cfd,
+                child,
+                expected_dev=expected_dev,
+                expected_mnt_id=expected_mnt_id,
+                _depth=_depth + 1,
+            ):
+                all_removed = False
     finally:
         os.close(cfd)
+    if not all_removed:
+        return False
     try:
         os.rmdir(name, dir_fd=parent_dfd)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _clear_prepared_generations_at_dfd(state_dfd: int, *, actuation_id: str | None = None) -> None:
-    """Remove `.prepared-*` staging directories strictly relative to pinned `state_dfd` (R24 H4)."""
+    """Remove `.prepared-*` staging directories strictly relative to pinned `state_dfd` within its mount (R25 H4 + R24 H4)."""
     dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
+        state_st = os.fstat(state_dfd)
+        state_mnt_id = _read_linux_fd_mount_id(state_dfd)
         gen_dfd = os.open("gen", dflags, dir_fd=state_dfd)
     except OSError:
         return
     try:
         st_g = os.fstat(gen_dfd)
-        if not stat.S_ISDIR(st_g.st_mode) or st_g.st_uid != os.geteuid():
+        if not stat.S_ISDIR(st_g.st_mode) or st_g.st_uid != os.geteuid() or st_g.st_dev != state_st.st_dev:
+            return
+        gen_mnt_id = _read_linux_fd_mount_id(gen_dfd)
+        if state_mnt_id is not None and (gen_mnt_id is None or gen_mnt_id != state_mnt_id):
             return
         try:
             names = list(os.listdir(gen_dfd))
@@ -3111,20 +3184,20 @@ def _clear_prepared_generations_at_dfd(state_dfd: int, *, actuation_id: str | No
         for name in names:
             if actuation_id is not None:
                 if name == f".prepared-{actuation_id}":
-                    _rmtree_at_dfd(gen_dfd, name)
+                    _rmtree_at_dfd(gen_dfd, name, expected_dev=st_g.st_dev, expected_mnt_id=gen_mnt_id)
             elif name.startswith(".prepared-"):
-                _rmtree_at_dfd(gen_dfd, name)
+                _rmtree_at_dfd(gen_dfd, name, expected_dev=st_g.st_dev, expected_mnt_id=gen_mnt_id)
     finally:
         os.close(gen_dfd)
 
 
 def _verify_consent_enrolled_marker_at_dfd(state_dfd: int, cfg: DeviceConfig) -> dict[str, Any] | None:
-    """Strictly verify `consent-enrolled.json` via pinned `state_dfd` (R24 H4)."""
+    """Strictly verify `consent-enrolled.json` via pinned `state_dfd` using unified canonical validator (R25 M4)."""
     try:
         raw = _AE._read_regular_file_at(
             state_dfd,
             "consent-enrolled.json",
-            max_bytes=4096,
+            max_bytes=65536,
             label="consent-enrolled.json",
             require_owned=True,
             require_private=True,
@@ -3133,22 +3206,7 @@ def _verify_consent_enrolled_marker_at_dfd(state_dfd: int, cfg: DeviceConfig) ->
         return None
     except (OSError, _AE.EnforcementError) as exc:
         raise DeviceValidateError(f"REFUSED: consent-enrolled.json unsafe or unreadable: {exc}", code="integrity_error") from exc
-    try:
-        doc = _AE.parse_strict_json(raw)
-    except _AE.EnforcementError as exc:
-        raise DeviceValidateError(f"REFUSED: corrupt consent-enrolled.json: {exc}", code="integrity_error") from exc
-    if (
-        not isinstance(doc, dict)
-        or set(doc) != {"schema_version", "enrolled", "host_id", "host_key", "enrolled_at"}
-        or not _AE._is_exact_int(doc["schema_version"])
-        or doc["schema_version"] != 1
-        or doc["enrolled"] is not True
-        or doc["host_id"] != cfg.host_id
-        or doc["host_key"] != cfg.host_key
-        or not isinstance(doc["enrolled_at"], str)
-    ):
-        raise DeviceValidateError("REFUSED: consent-enrolled.json does not match device identity", code="integrity_error")
-    return doc
+    return _validate_consent_enrolled_marker_bytes(raw, cfg)
 
 
 def _ensure_consent_enrolled_marker_preserving_existing_at_dfd(
@@ -5683,19 +5741,111 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         self._write_locked(state, allow_unpinned_void=True)
 
     @_anchor_locked
-    def record_directory_loss_void(self, *, host_key: str) -> bool:
-        """Idempotently record authorized whole-directory loss on the independent anchor without cancelling an active recovery challenge (R24 M1).
+    def is_directory_loss_void_active(self) -> bool:
+        """True iff the independent witness currently records `directory_loss_void: True` (R25 M1)."""
+        try:
+            prior = self.read_witness()
+        except _AE.StoreRollbackError:
+            return False
+        return isinstance(prior, dict) and prior.get("directory_loss_void") is True
 
+    @_anchor_locked
+    def record_directory_loss_void(self, *, host_key: str, state_dfd: int) -> bool:
+        """Idempotently record authorized whole-directory or empty-store loss strictly verified on `state_dfd` under `anchor.locked()` (R25 H2 + M1).
+
+        Verifies caller authority AND confirms absence of version files on that EXACT pinned `state_dfd` under `anchor.locked()`.
         Returns True iff the caller is authorized (either newly voiding `N -> N+1` with `directory_loss_void: True` or
-        confirming an already-recorded `directory_loss_void`), and False if the caller is NOT authorized (local refusal only).
+        confirming an already-recorded `directory_loss_void` without cancelling any active recovery challenge),
+        and False if the caller is NOT authorized (local refusal only).
         """
         prior = self.read_witness()
         if not isinstance(prior, dict) or not (prior.get("enrolled") is True or prior.get("store_generation") is not None):
             return False
-        if not self._caller_matches_available_pins(prior, strict=True):
+        if not self._has_any_authority_pin(prior):
             return False
+        ps = prior.get("pinned_store_dir_sha256")
+        if isinstance(ps, str) and _AE.SHA256_RE.match(ps) is not None:
+            my_sdir = self._store_dir_sha256()
+            if my_sdir is None or not hmac.compare_digest(ps, my_sdir):
+                return False
+        pi = prior.get("pinned_state_instance_sha256")
+        if isinstance(pi, str) and _AE.SHA256_RE.match(pi) is not None:
+            toks = _read_state_authority_tokens_at_dfd(state_dfd, expected_host_key=self.expected_host_key)
+            cands = (
+                (_state_instance_sha256(toks[0]), _state_instance_sha256(toks[1]))
+                if (toks is not None and toks[1] is not None)
+                else ((_state_instance_sha256(toks[0]),) if toks is not None else ())
+            )
+            if not any(hmac.compare_digest(pi, c) for c in cands):
+                return False
+
+        # R25 H2: Re-confirm absence of replay-store version files directly through `state_dfd` under `anchor.locked()`!
+        try:
+            st_app = os.lstat("approval", dir_fd=state_dfd)
+            app_exists = True
+            if stat.S_ISLNK(st_app.st_mode) or not stat.S_ISDIR(st_app.st_mode):
+                raise _AE.StoreRollbackError("store_corrupt", "approval path on pinned state_dir is not a directory")
+        except FileNotFoundError:
+            app_exists = False
+        except OSError as exc:
+            if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                raise _AE.StoreRollbackError(
+                    "store_unreadable", f"inconclusive lookup of approval dir under anchor lock: {exc}"
+                ) from exc
+            raise _AE.StoreRollbackError("store_corrupt", f"unsafe approval dir metadata under anchor lock: {exc}") from exc
+        if app_exists:
+            try:
+                app_dfd = _open_owned_subdir_at(
+                    state_dfd, "approval", label="approval", require_private=True, create_if_missing=False
+                )
+            except DeviceValidateError as exc:
+                cause = exc.__cause__
+                if isinstance(cause, OSError) and cause.errno is not None and cause.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                    raise _AE.StoreRollbackError("store_unreadable", str(exc)) from exc
+                raise _AE.StoreRollbackError("store_corrupt", str(exc)) from exc
+            try:
+                try:
+                    st_rs = os.lstat("replay-store", dir_fd=app_dfd)
+                    rs_exists = True
+                    if stat.S_ISLNK(st_rs.st_mode) or not stat.S_ISDIR(st_rs.st_mode):
+                        raise _AE.StoreRollbackError("store_corrupt", "replay-store path on pinned state_dir is not a directory")
+                except FileNotFoundError:
+                    rs_exists = False
+                except OSError as exc:
+                    if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                        raise _AE.StoreRollbackError(
+                            "store_unreadable", f"inconclusive lookup of replay-store under anchor lock: {exc}"
+                        ) from exc
+                    raise _AE.StoreRollbackError("store_corrupt", f"unsafe replay-store metadata under anchor lock: {exc}") from exc
+                if rs_exists:
+                    try:
+                        rs_dfd = _open_owned_subdir_at(
+                            app_dfd, "replay-store", label="approval replay-store", require_private=True, create_if_missing=False
+                        )
+                    except DeviceValidateError as exc:
+                        cause = exc.__cause__
+                        if isinstance(cause, OSError) and cause.errno is not None and cause.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                            raise _AE.StoreRollbackError("store_unreadable", str(exc)) from exc
+                        raise _AE.StoreRollbackError("store_corrupt", str(exc)) from exc
+                    try:
+                        try:
+                            for name in os.listdir(rs_dfd):
+                                if _AE.STORE_VERSION_FILE_RE.match(name):
+                                    raise _AE.StoreRollbackError(
+                                        "anchor_state_changed",
+                                        "replay-store version files are present on pinned state_dir under anchor lock; refusing directory-loss void",
+                                    )
+                        except OSError as exc:
+                            raise _AE.StoreRollbackError(
+                                "store_unreadable", f"inconclusive listing of replay-store under anchor lock: {exc}"
+                            ) from exc
+                    finally:
+                        os.close(rs_dfd)
+            finally:
+                os.close(app_dfd)
+
         if prior.get("directory_loss_void") is True:
-            # Already durably recorded — do NOT bump generation or clear any outstanding recovery challenge!
+            # R25 M1: Already durably recorded — do NOT bump generation or clear any outstanding recovery challenge!
             return True
         prior_gen = prior.get("store_generation")
         next_gen = max(0, int(prior_gen)) + 1 if isinstance(prior_gen, int) else 1
@@ -5707,6 +5857,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             _AE.AnchorState(store_generation=next_gen, store_sha256=voided_sha),
             allow_unpinned_void=True,
             directory_loss_void=True,
+            caller_state_dfd=state_dfd,
         )
         return True
 
@@ -5716,6 +5867,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         *,
         allow_unpinned_void: bool = False,
         directory_loss_void: bool = False,
+        caller_state_dfd: int | None = None,
     ) -> None:
         if (
             not _AE._is_exact_int(state.store_generation)
@@ -5845,10 +5997,15 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         prior_pinned = self._is_witness_authority_pinned(prior)
 
         pinned_state_dfd: int | None = None
+        owns_pinned_state_dfd = False
         pinned_state_st: os.stat_result | None = None
-        if self.state_dir is not None:
+        if caller_state_dfd is not None:
+            pinned_state_dfd = caller_state_dfd
+            pinned_state_st = os.fstat(pinned_state_dfd)
+        elif self.state_dir is not None:
             try:
                 pinned_state_dfd = _open_owned_dir_fd(self.state_dir, label="state_dir", require_private=True)
+                owns_pinned_state_dfd = True
                 pinned_state_st = os.fstat(pinned_state_dfd)
             except DeviceValidateError as exc:
                 cause = exc.__cause__
@@ -6112,7 +6269,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             self._retire_pending_ledger(ignore_errors=True)
             self._retire_reestablish_sidecars(ignore_errors=True)
         finally:
-            if pinned_state_dfd is not None:
+            if owns_pinned_state_dfd and pinned_state_dfd is not None:
                 os.close(pinned_state_dfd)
 
     def read_reestablish_challenge(self, *, allow_legacy_for_supersession: bool = False) -> dict[str, Any] | None:
@@ -7675,187 +7832,198 @@ def _open_approval_store(
         create_parent=(create_if_missing and not enrolled and not read_only and not pinned_external),
     )
 
-    # R24 H1: Inspect `approval` and `approval/replay-store` strictly through a pinned `state_dfd` parent!
-    # NEVER use `os.path.lexists(store_dir)`, which silently turns transient `EIO`/`EACCES` lookup errors into
-    # False and could permanently void a healthy store. Only confirmed `FileNotFoundError` counts as absent.
+    # R25 H2 + R24 H1: Open ONE state-lock-matched `st_parent_dfd` and retain it through BOTH directory-absence
+    # observation AND any `record_directory_loss_void(..., state_dfd=st_parent_dfd)` decision!
+    # NEVER use `os.path.lexists(store_dir)`, which turns transient `EIO`/`EACCES` into False.
     store_dir_exists = False
     has_version_files = False
     try:
-        st_parent_dfd = _open_owned_dir_fd(abs_state, label="state_dir", require_private=True)
+        if read_only:
+            st_parent_dfd = _open_owned_dir_fd(abs_state, label="state_dir", require_private=True)
+        else:
+            st_parent_dfd, _st_parent_stat = _open_state_dir_matching_lock(abs_state)
     except DeviceValidateError as exc:
         cause = exc.__cause__
         if isinstance(cause, OSError) and cause.errno is not None and cause.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
             raise DeviceValidateError(f"REFUSED: state_dir unreadable while inspecting approval store: {exc}", code="store_unreadable") from exc
         raise
     try:
-        approval_dir_exists = False
-        try:
-            st_app_l = os.lstat("approval", dir_fd=st_parent_dfd)
-            if stat.S_ISLNK(st_app_l.st_mode) or not stat.S_ISDIR(st_app_l.st_mode):
-                raise DeviceValidateError("REFUSED: approval path is not a directory", code="integrity_error")
-            approval_dir_exists = True
-        except FileNotFoundError:
-            approval_dir_exists = False
-        except OSError as exc:
-            if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
-                raise DeviceValidateError(
-                    f"REFUSED: inconclusive lookup of approval directory ({exc}); refusing to treat as store loss",
-                    code="store_unreadable",
-                ) from exc
-            raise DeviceValidateError(f"REFUSED: unsafe approval directory metadata: {exc}", code="integrity_error") from exc
-        if approval_dir_exists:
-            try:
-                app_dfd = _open_owned_subdir_at(
-                    st_parent_dfd, "approval", label="approval", require_private=True, create_if_missing=False
-                )
-            except DeviceValidateError as exc:
-                cause = exc.__cause__
-                if isinstance(cause, OSError) and cause.errno is not None and cause.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
-                    raise DeviceValidateError(
-                        f"REFUSED: inconclusive open of approval directory ({exc}); refusing to treat as store loss",
-                        code="store_unreadable",
-                    ) from exc
-                raise
-            try:
-                try:
-                    st_rs_l = os.lstat("replay-store", dir_fd=app_dfd)
-                    if stat.S_ISLNK(st_rs_l.st_mode) or not stat.S_ISDIR(st_rs_l.st_mode):
-                        raise DeviceValidateError("REFUSED: approval replay-store path is not a directory", code="integrity_error")
-                    store_dir_exists = True
-                except FileNotFoundError:
-                    store_dir_exists = False
-                except OSError as exc:
-                    if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
-                        raise DeviceValidateError(
-                            f"REFUSED: inconclusive lookup of approval replay-store directory ({exc}); refusing to treat as store loss",
-                            code="store_unreadable",
-                        ) from exc
-                    raise DeviceValidateError(f"REFUSED: unsafe approval replay-store metadata: {exc}", code="integrity_error") from exc
-                if store_dir_exists:
-                    try:
-                        sfd = _open_owned_subdir_at(
-                            app_dfd,
-                            "replay-store",
-                            label="approval replay-store",
-                            require_private=True,
-                            create_if_missing=False,
-                        )
-                    except DeviceValidateError as exc:
-                        cause = exc.__cause__
-                        if isinstance(cause, OSError) and cause.errno is not None and cause.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
-                            raise DeviceValidateError(
-                                f"REFUSED: inconclusive open of approval replay-store directory ({exc}); refusing to treat as store loss",
-                                code="store_unreadable",
-                            ) from exc
-                        raise
-                    try:
-                        try:
-                            for name in os.listdir(sfd):
-                                if _AE.STORE_VERSION_FILE_RE.match(name):
-                                    has_version_files = True
-                                    break
-                        except OSError as exc:
-                            raise DeviceValidateError(
-                                f"REFUSED: inconclusive listing of approval replay-store ({exc}); refusing to treat as store loss",
-                                code="store_unreadable",
-                            ) from exc
-                    finally:
-                        os.close(sfd)
-            finally:
-                os.close(app_dfd)
+      approval_dir_exists = False
+      try:
+          st_app_l = os.lstat("approval", dir_fd=st_parent_dfd)
+          if stat.S_ISLNK(st_app_l.st_mode) or not stat.S_ISDIR(st_app_l.st_mode):
+              raise DeviceValidateError("REFUSED: approval path is not a directory", code="integrity_error")
+          approval_dir_exists = True
+      except FileNotFoundError:
+          approval_dir_exists = False
+      except OSError as exc:
+          if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+              raise DeviceValidateError(
+                  f"REFUSED: inconclusive lookup of approval directory ({exc}); refusing to treat as store loss",
+                  code="store_unreadable",
+              ) from exc
+          raise DeviceValidateError(f"REFUSED: unsafe approval directory metadata: {exc}", code="integrity_error") from exc
+      if approval_dir_exists:
+          try:
+              app_dfd = _open_owned_subdir_at(
+                  st_parent_dfd, "approval", label="approval", require_private=True, create_if_missing=False
+              )
+          except DeviceValidateError as exc:
+              cause = exc.__cause__
+              if isinstance(cause, OSError) and cause.errno is not None and cause.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                  raise DeviceValidateError(
+                      f"REFUSED: inconclusive open of approval directory ({exc}); refusing to treat as store loss",
+                      code="store_unreadable",
+                  ) from exc
+              raise
+          try:
+              try:
+                  st_rs_l = os.lstat("replay-store", dir_fd=app_dfd)
+                  if stat.S_ISLNK(st_rs_l.st_mode) or not stat.S_ISDIR(st_rs_l.st_mode):
+                      raise DeviceValidateError("REFUSED: approval replay-store path is not a directory", code="integrity_error")
+                  store_dir_exists = True
+              except FileNotFoundError:
+                  store_dir_exists = False
+              except OSError as exc:
+                  if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                      raise DeviceValidateError(
+                          f"REFUSED: inconclusive lookup of approval replay-store directory ({exc}); refusing to treat as store loss",
+                          code="store_unreadable",
+                      ) from exc
+                  raise DeviceValidateError(f"REFUSED: unsafe approval replay-store metadata: {exc}", code="integrity_error") from exc
+              if store_dir_exists:
+                  try:
+                      sfd = _open_owned_subdir_at(
+                          app_dfd,
+                          "replay-store",
+                          label="approval replay-store",
+                          require_private=True,
+                          create_if_missing=False,
+                      )
+                  except DeviceValidateError as exc:
+                      cause = exc.__cause__
+                      if isinstance(cause, OSError) and cause.errno is not None and cause.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                          raise DeviceValidateError(
+                              f"REFUSED: inconclusive open of approval replay-store directory ({exc}); refusing to treat as store loss",
+                              code="store_unreadable",
+                          ) from exc
+                      raise
+                  try:
+                      try:
+                          for name in os.listdir(sfd):
+                              if _AE.STORE_VERSION_FILE_RE.match(name):
+                                  has_version_files = True
+                                  break
+                      except OSError as exc:
+                          raise DeviceValidateError(
+                              f"REFUSED: inconclusive listing of approval replay-store ({exc}); refusing to treat as store loss",
+                              code="store_unreadable",
+                          ) from exc
+                  finally:
+                      os.close(sfd)
+          finally:
+              os.close(app_dfd)
+
+      witness: dict[str, Any] | None = None
+      try:
+          if isinstance(anchor, _StrictFileRollbackAnchor):
+              witness = anchor.read_witness()
+          anchor_state = anchor.read()
+      except _AE.EnforcementError as exc:
+          raise _map_enforcement_error(exc) from exc
+
+      # R6 H4: Detect interrupted first provisioning (provisioning_pending=True, store_generation=None, not enrolled)
+      # BEFORE any load_verified_unlocked() call could void the store!
+      provisioning_pending = (
+          isinstance(anchor, _StrictFileRollbackAnchor)
+          and isinstance(witness, dict)
+          and witness.get("provisioning_pending") is True
+          and witness.get("store_generation") is None
+          and witness.get("enrolled") is not True
+      )
+
+      independent_enrolled = anchor_state is not None or (
+          isinstance(witness, dict) and witness.get("enrolled") is True
+      )
+
+      if has_version_files and anchor_state is None and provisioning_pending and not enrolled:
+          if read_only or not (create_if_missing or resume_provisioning):
+              raise DeviceValidateError(
+                  "REFUSED: Step 9 initial provisioning was interrupted before anchor commit; "
+                  "retry `propose` or `enroll-nonce` to complete provisioning",
+                  code="approval_provisioning_incomplete",
+              )
+          try:
+              return _try_resume_interrupted_initial_provisioning(
+                  abs_state,
+                  cfg,
+                  store_dir=store_dir,
+                  approval_root=approval_root,
+                  anchor=anchor,
+                  witness=witness,
+                  baseline_goal=baseline_goal,
+                  current_hwm=current_hwm,
+                  now=now,
+                  max_store_bytes=max_store_bytes,
+              )
+          except _AE.EnforcementError as exc:
+              raise _map_enforcement_error(exc) from exc
+
+      if (enrolled or independent_enrolled) and not has_version_files:
+          if anchor_state is not None:
+              if not read_only:
+                  # R25 H2 + M1: If directory is absent OR an interrupted recovery left an empty `replay-store/` dir
+                  # while `directory_loss_void: True` is active, handle idempotently through `record_directory_loss_void`
+                  # using the exact pinned `st_parent_dfd` so an active recovery challenge is NEVER cancelled!
+                  dir_loss_already = (
+                      isinstance(anchor, _StrictFileRollbackAnchor)
+                      and isinstance(witness, dict)
+                      and witness.get("directory_loss_void") is True
+                  )
+                  if store_dir_exists and not dir_loss_already:
+                      try:
+                          st_obj = _AE.ReplayStore(
+                              store_dir,
+                              cfg.host_key,
+                              anchor=anchor,
+                              require_private=True,
+                              max_store_bytes=max_store_bytes,
+                          )
+                          with st_obj.locked():
+                              st_obj.load_verified_unlocked(allow_voided=False)
+                      except _AE.EnforcementError as exc:
+                          raise _map_enforcement_error(exc) from exc
+                  elif isinstance(anchor, _StrictFileRollbackAnchor):
+                      try:
+                          recorded_void = anchor.record_directory_loss_void(
+                              host_key=cfg.host_key,
+                              state_dfd=st_parent_dfd,
+                          )
+                      except _AE.EnforcementError as exc:
+                          raise _map_enforcement_error(exc) from exc
+                      if recorded_void:
+                          raise DeviceValidateError(
+                              "REFUSED: Step 9 approval store directory missing while consent enrollment / rollback anchor exist; "
+                              "all standing grants and nonces voided on shared rollback anchor — explicit owner recovery (`recover-nonce` + `recover`) required",
+                              code="approval_store_lost",
+                          )
+                      raise DeviceValidateError(
+                          "REFUSED: Step 9 approval store directory missing (local refusal only: state directory is not "
+                          "the anchor's verified active authority; shared anchor was not voided — explicit owner resolution required)",
+                          code="approval_store_lost",
+                      )
+              raise DeviceValidateError(
+                  "REFUSED: Step 9 approval store files missing while consent enrollment / rollback anchor exist; "
+                  "explicit owner recovery (`recover-nonce` + `recover`) required",
+                  code="approval_store_lost",
+              )
+          raise DeviceValidateError(
+              "REFUSED: Step 9 approval store and rollback anchor were lost after consent enrollment; "
+              "explicit owner recovery (`recover-nonce` + `recover`) required",
+              code="approval_store_lost",
+          )
     finally:
         os.close(st_parent_dfd)
-
-    witness: dict[str, Any] | None = None
-    try:
-        if isinstance(anchor, _StrictFileRollbackAnchor):
-            witness = anchor.read_witness()
-        anchor_state = anchor.read()
-    except _AE.EnforcementError as exc:
-        raise _map_enforcement_error(exc) from exc
-
-    # R6 H4: Detect interrupted first provisioning (provisioning_pending=True, store_generation=None, not enrolled)
-    # BEFORE any load_verified_unlocked() call could void the store!
-    provisioning_pending = (
-        isinstance(anchor, _StrictFileRollbackAnchor)
-        and isinstance(witness, dict)
-        and witness.get("provisioning_pending") is True
-        and witness.get("store_generation") is None
-        and witness.get("enrolled") is not True
-    )
-
-    independent_enrolled = anchor_state is not None or (
-        isinstance(witness, dict) and witness.get("enrolled") is True
-    )
-
-    if has_version_files and anchor_state is None and provisioning_pending and not enrolled:
-        if read_only or not (create_if_missing or resume_provisioning):
-            raise DeviceValidateError(
-                "REFUSED: Step 9 initial provisioning was interrupted before anchor commit; "
-                "retry `propose` or `enroll-nonce` to complete provisioning",
-                code="approval_provisioning_incomplete",
-            )
-        try:
-            return _try_resume_interrupted_initial_provisioning(
-                abs_state,
-                cfg,
-                store_dir=store_dir,
-                approval_root=approval_root,
-                anchor=anchor,
-                witness=witness,
-                baseline_goal=baseline_goal,
-                current_hwm=current_hwm,
-                now=now,
-                max_store_bytes=max_store_bytes,
-            )
-        except _AE.EnforcementError as exc:
-            raise _map_enforcement_error(exc) from exc
-
-    if (enrolled or independent_enrolled) and not has_version_files:
-        if anchor_state is not None:
-            if not read_only:
-                if store_dir_exists:
-                    try:
-                        st_obj = _AE.ReplayStore(
-                            store_dir,
-                            cfg.host_key,
-                            anchor=anchor,
-                            require_private=True,
-                            max_store_bytes=max_store_bytes,
-                        )
-                        with st_obj.locked():
-                            st_obj.load_verified_unlocked(allow_voided=False)
-                    except _AE.EnforcementError as exc:
-                        raise _map_enforcement_error(exc) from exc
-                elif isinstance(anchor, _StrictFileRollbackAnchor):
-                    # R24 M1 + R23 H4: Even when the entire `approval/` or `approval/replay-store/` directory is absent,
-                    # an authorized source idempotently records `directory_loss_void: True` under `anchor.locked()`
-                    # (without creating local directories and without cancelling any outstanding recovery challenge!).
-                    try:
-                        recorded_void = anchor.record_directory_loss_void(host_key=cfg.host_key)
-                    except _AE.EnforcementError as exc:
-                        raise _map_enforcement_error(exc) from exc
-                    if recorded_void:
-                        raise DeviceValidateError(
-                            "REFUSED: Step 9 approval store directory missing while consent enrollment / rollback anchor exist; "
-                            "all standing grants and nonces voided on shared rollback anchor — explicit owner recovery (`recover-nonce` + `recover`) required",
-                            code="approval_store_lost",
-                        )
-                    raise DeviceValidateError(
-                        "REFUSED: Step 9 approval store directory missing (local refusal only: state directory is not "
-                        "the anchor's verified active authority; shared anchor was not voided — explicit owner resolution required)",
-                        code="approval_store_lost",
-                    )
-            raise DeviceValidateError(
-                "REFUSED: Step 9 approval store files missing while consent enrollment / rollback anchor exist; "
-                "explicit owner recovery (`recover-nonce` + `recover`) required",
-                code="approval_store_lost",
-            )
-        raise DeviceValidateError(
-            "REFUSED: Step 9 approval store and rollback anchor were lost after consent enrollment; "
-            "explicit owner recovery (`recover-nonce` + `recover`) required",
-            code="approval_store_lost",
-        )
 
     if enrolled and anchor_state is None:
         raise DeviceValidateError(
@@ -11463,6 +11631,8 @@ def recover_approval_store(
       try:
         current_time = now or datetime.datetime.now(datetime.timezone.utc)
         cfg = _load_device_config(abs_state)
+        # R25 M4: Verify any existing `consent-enrolled.json` BEFORE any irreversible recovery commit!
+        _verify_consent_enrolled_marker_at_dfd(state_dfd, cfg)
         anchor = _resolve_rollback_anchor(
             abs_state,
             cfg,
@@ -13474,37 +13644,50 @@ def get_device_status(
             )
             # M5 + R6 H1: Strictly non-mutating inspection checking baseline & full HWM parity!
             snap = _check_approval_parity(store, current_goal_doc, current_hwm=hwm, allow_pending=True, read_only=True)
-            # R24 M2: Strictly non-mutating caller-authority check so a losing clone or unmigrated legacy volume
-            # is NEVER reported as `status: "ok"`, `integrity_verified: True`, or carrying active usable grants!
+            # R25 M2 + R24 M2: Strictly non-mutating caller-authority check requiring an enrolled witness matching
+            # the exact inspected snapshot `(store_generation, store_sha256)`. Never default to `authorized` if
+            # the witness disappears or diverges between reads!
             authority_status = "authorized"
             if isinstance(store.anchor, _StrictFileRollbackAnchor):
                 try:
                     w_stat = store.anchor.read_witness()
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
-                if isinstance(w_stat, dict) and (w_stat.get("enrolled") is True or w_stat.get("store_generation") is not None):
-                    if not store.anchor._is_witness_authority_pinned(w_stat):
-                        try:
-                            if store.anchor._has_any_authority_pin(w_stat) and not store.anchor._caller_matches_available_pins(
-                                w_stat, strict=True
-                            ):
-                                authority_status = "mismatch"
-                                overall_status = "authority_mismatch"
-                                integrity_ok = False
-                            else:
-                                authority_status = "migration_required"
-                                overall_status = "migration_required"
-                                integrity_ok = False
-                        except _AE.EnforcementError as exc:
-                            raise _map_enforcement_error(exc) from exc
-                    else:
-                        try:
-                            if not store.anchor._caller_matches_pinned_authority_strict(w_stat):
-                                authority_status = "mismatch"
-                                overall_status = "authority_mismatch"
-                                integrity_ok = False
-                        except _AE.EnforcementError as exc:
-                            raise _map_enforcement_error(exc) from exc
+                snap_gen = snap.get("store_generation")
+                snap_sha = hashlib.sha256(_AE.jcs_dumps(snap)).hexdigest()
+                witness_matches_snap = (
+                    isinstance(w_stat, dict)
+                    and (w_stat.get("enrolled") is True or w_stat.get("store_generation") is not None)
+                    and w_stat.get("store_generation") == snap_gen
+                    and isinstance(w_stat.get("store_sha256"), str)
+                    and hmac.compare_digest(w_stat["store_sha256"], snap_sha)
+                )
+                if not witness_matches_snap:
+                    authority_status = "unverifiable"
+                    overall_status = "authority_unverifiable"
+                    integrity_ok = False
+                elif not store.anchor._is_witness_authority_pinned(w_stat):
+                    try:
+                        if store.anchor._has_any_authority_pin(w_stat) and not store.anchor._caller_matches_available_pins(
+                            w_stat, strict=True
+                        ):
+                            authority_status = "mismatch"
+                            overall_status = "authority_mismatch"
+                            integrity_ok = False
+                        else:
+                            authority_status = "migration_required"
+                            overall_status = "migration_required"
+                            integrity_ok = False
+                    except _AE.EnforcementError as exc:
+                        raise _map_enforcement_error(exc) from exc
+                else:
+                    try:
+                        if not store.anchor._caller_matches_pinned_authority_strict(w_stat):
+                            authority_status = "mismatch"
+                            overall_status = "authority_mismatch"
+                            integrity_ok = False
+                    except _AE.EnforcementError as exc:
+                        raise _map_enforcement_error(exc) from exc
             pa = snap.get("pending_actuation")
             active_live, tombstoned_cnt, total_grants = _count_live_grants(snap, now=current_time)
             approval_summary = {
@@ -13611,205 +13794,301 @@ def run_converge(
     with _acquire_state_lock(abs_state, nonblocking=True) as locked:
         if not locked:
             return EXIT_OK, {"status": "locked_skip", "reason": "state lock held by another run or apply"}
-        cfg = _load_device_config(abs_state)
-        hwm_path = abs_state / "hwm.json"
-        if not os.path.lexists(os.fspath(hwm_path)):
-            raise DeviceValidateError("REFUSED: missing durable hwm.json", code="integrity_error")
-        hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+        # R25 H5: Pin the state-lock-matched `run_state_dfd` from verification through launch!
+        run_state_dfd, run_state_st = _open_state_dir_matching_lock(abs_state)
+        run_policy_dir: Path | None = None
+        pol_pointed_to_run_dir = False
         try:
-            hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
-        except _TUF.TufReleaseError as exc:
-            raise DeviceValidateError(str(exc), code="integrity_error") from exc
+            cfg = _load_device_config(abs_state)
+            hwm_path = abs_state / "hwm.json"
+            if not os.path.lexists(os.fspath(hwm_path)):
+                raise DeviceValidateError("REFUSED: missing durable hwm.json", code="integrity_error")
+            hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+            try:
+                hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+            except _TUF.TufReleaseError as exc:
+                raise DeviceValidateError(str(exc), code="integrity_error") from exc
 
-        current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
-        if current is None:
-            raise DeviceValidateError("REFUSED: no active verified generation in state_dir/current", code="integrity_error")
-        gen_name, meta, goal_doc, _goal_bytes, projection_bytes = current
-        # Step 9 "approved equals applied" gate (R8 H3: classify ONE single validated witness snapshot!).
-        witness_state = _inspect_independent_witness_state(
-            abs_state,
-            cfg,
-            rollback_anchor=rollback_anchor,
-            rollback_anchor_path=rollback_anchor_path,
-            allow_same_fs_anchor=allow_same_fs_anchor,
-        )
-        prov_pending = (witness_state == "pending")
-        indep_enrolled = (witness_state == "enrolled")
-        consent_enrolled = (_verify_consent_enrolled_marker(abs_state, cfg) is not None) or indep_enrolled
-        approval_present = _is_approval_store_present(abs_state)
-        if prov_pending and not approval_present:
-            raise DeviceValidateError(
-                "REFUSED: Step 9 first provisioning is authorized (`provisioning_pending`) but not yet completed; "
-                "run `propose` or `enroll-nonce` to complete provisioning before running cf-agent",
-                code="approval_provisioning_incomplete",
-            )
-        if _goal_requires_local_consent(goal_doc) and not consent_enrolled and not approval_present:
-            raise DeviceValidateError(
-                "REFUSED: consented active generation requires a valid Step 9 approval store before running cf-agent",
-                code="consent_required",
-            )
-        store_for_launch: Any | None = None
-        if approval_present or consent_enrolled:
-            store_for_launch = _open_approval_store(
+            current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
+            if current is None:
+                raise DeviceValidateError("REFUSED: no active verified generation in state_dir/current", code="integrity_error")
+            gen_name, meta, goal_doc, _goal_bytes, projection_bytes = current
+
+            # R25 H5: When `policy_symlink` is requested, read the verified `policy-tree.tar` strictly through
+            # pinned `run_state_dfd -> gen -> <gen_name>` and materialize an immutable execution-scoped policy tree
+            # adjacent to `abs_pol.parent` (OUTSIDE `abs_state`) so replacing the mount at `abs_state` cannot alter
+            # the policy bytes observed by the launched child for its execution lifetime!
+            if abs_pol is not None:
+                gen_dfd_run = _open_owned_subdir_at(
+                    run_state_dfd, "gen", label="gen", require_private=False, create_if_missing=False
+                )
+                try:
+                    ver_dfd_run = _open_owned_subdir_at(
+                        gen_dfd_run, gen_name, label=f"gen/{gen_name}", require_private=False, create_if_missing=False
+                    )
+                    try:
+                        tar_bytes_run = _AE._read_regular_file_at(
+                            ver_dfd_run,
+                            "policy-tree.tar",
+                            max_bytes=MAX_POLICY_TAR_TOTAL_BYTES,
+                            label="policy-tree.tar",
+                            require_owned=True,
+                            require_private=False,
+                        )
+                    except (OSError, _AE.EnforcementError) as exc:
+                        raise DeviceValidateError(
+                            f"REFUSED: cannot read verified policy-tree.tar on pinned state_dir: {exc}",
+                            code="integrity_error",
+                        ) from exc
+                    finally:
+                        os.close(ver_dfd_run)
+                finally:
+                    os.close(gen_dfd_run)
+                if not hmac.compare_digest(_TUF.sha256_hex(tar_bytes_run), meta.policy_tar_sha256):
+                    raise DeviceValidateError(
+                        "REFUSED: policy-tree.tar digest on pinned state_dir disagrees with verified generation metadata",
+                        code="integrity_error",
+                    )
+                run_policy_dir = Path(
+                    tempfile.mkdtemp(prefix=f".{abs_pol.name}.run-policy-", dir=os.fspath(abs_pol.parent))
+                )
+                os.chmod(os.fspath(run_policy_dir), 0o700)
+                extract_verified_policy_tar_bytes(tar_bytes_run, run_policy_dir)
+                verify_extracted_policy_tree(run_policy_dir, tar_bytes_run)
+
+            # Step 9 "approved equals applied" gate (R8 H3: classify ONE single validated witness snapshot!).
+            witness_state = _inspect_independent_witness_state(
                 abs_state,
                 cfg,
-                create_if_missing=False,
                 rollback_anchor=rollback_anchor,
                 rollback_anchor_path=rollback_anchor_path,
                 allow_same_fs_anchor=allow_same_fs_anchor,
             )
-
-        # Astra M2 + Fable L2 + R24 H5: Install forwarding handlers BEFORE entering the launch critical section;
-        # when Step 9 consent is active, serialize final authority/parity verification, projection/symlink publication,
-        # AND `subprocess.Popen(command)` under `store.locked() -> anchor.locked()` (preserving the fixed lock DAG),
-        # defining process launch as the atomic ordering point against any authority transfer on the shared anchor!
-        fwd_sigs = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
-        received_signal: list[int] = []
-        early_signals: list[int] = []
-        child_pgid_box: list[int | None] = [None]
-
-        def _forward_sig(signum: int, _frame: Any) -> None:
-            pg = child_pgid_box[0]
-            if pg is not None:
-                received_signal.append(signum)
-                try:
-                    os.killpg(pg, signum)
-                except OSError:
-                    pass
-            else:
-                early_signals.append(signum)
-
-        prev_handlers: dict[int, Any] = {}
-        proc: subprocess.Popen[Any] | None = None
-        timed_out = False
-        try:
-            for sig in fwd_sigs:
-                prev_handlers[sig] = signal.getsignal(sig)
-                signal.signal(sig, _forward_sig)
-            if store_for_launch is not None:
-                anchor_launch_lock = (
-                    store_for_launch.anchor.locked()
-                    if hasattr(store_for_launch.anchor, "locked")
-                    else contextlib.nullcontext()
+            prov_pending = (witness_state == "pending")
+            indep_enrolled = (witness_state == "enrolled")
+            consent_enrolled = (_verify_consent_enrolled_marker(abs_state, cfg) is not None) or indep_enrolled
+            approval_present = _is_approval_store_present(abs_state)
+            if prov_pending and not approval_present:
+                raise DeviceValidateError(
+                    "REFUSED: Step 9 first provisioning is authorized (`provisioning_pending`) but not yet completed; "
+                    "run `propose` or `enroll-nonce` to complete provisioning before running cf-agent",
+                    code="approval_provisioning_incomplete",
                 )
+            if _goal_requires_local_consent(goal_doc) and not consent_enrolled and not approval_present:
+                raise DeviceValidateError(
+                    "REFUSED: consented active generation requires a valid Step 9 approval store before running cf-agent",
+                    code="consent_required",
+                )
+            store_for_launch: Any | None = None
+            if approval_present or consent_enrolled:
+                store_for_launch = _open_approval_store(
+                    abs_state,
+                    cfg,
+                    create_if_missing=False,
+                    rollback_anchor=rollback_anchor,
+                    rollback_anchor_path=rollback_anchor_path,
+                    allow_same_fs_anchor=allow_same_fs_anchor,
+                )
+
+            # Astra M2 + Fable L2 + R25 H5/M3 + R24 H5:
+            # - Acquire `store.locked(create_if_missing=False, nonblocking=True)` and `anchor.locked(timeout_seconds=0.0)`
+            #   BEFORE installing child signal-forwarding handlers so lock contention returns `locked_skip` immediately
+            #   without blocking, ignoring SIGTERM, publishing outputs, or launching a child!
+            # - Install forwarding handlers immediately before `subprocess.Popen(command)` under the held locks, defining
+            #   process launch as the atomic ordering point against authority transfer on the shared anchor!
+            fwd_sigs = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+            received_signal: list[int] = []
+            early_signals: list[int] = []
+            child_pgid_box: list[int | None] = [None]
+
+            def _forward_sig(signum: int, _frame: Any) -> None:
+                pg = child_pgid_box[0]
+                if pg is not None:
+                    received_signal.append(signum)
+                    try:
+                        os.killpg(pg, signum)
+                    except OSError:
+                        pass
+                else:
+                    early_signals.append(signum)
+
+            prev_handlers: dict[int, Any] = {}
+            proc: subprocess.Popen[Any] | None = None
+            timed_out = False
+
+            def _install_fwd_handlers() -> None:
+                for sig in fwd_sigs:
+                    prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _forward_sig)
+
+            def _assert_run_mount_unchanged() -> None:
                 try:
-                    with store_for_launch.locked(create_if_missing=False), anchor_launch_lock:
-                        if isinstance(store_for_launch.anchor, _StrictFileRollbackAnchor):
-                            w_launch = store_for_launch.anchor.read_witness()
-                            if not isinstance(w_launch, dict) or not store_for_launch.anchor._is_witness_authority_pinned(
-                                w_launch
-                            ):
+                    live_st = os.stat(os.fspath(abs_state))
+                except OSError as exc:
+                    raise DeviceValidateError(
+                        f"REFUSED: state_dir unavailable before launch: {exc}",
+                        code="anchor_authority_mismatch",
+                    ) from exc
+                if live_st.st_dev != run_state_st.st_dev or live_st.st_ino != run_state_st.st_ino:
+                    raise DeviceValidateError(
+                        "REFUSED: local refusal only: state_dir volume changed before launch; shared anchor was not voided",
+                        code="anchor_authority_mismatch",
+                    )
+
+            try:
+                if store_for_launch is not None:
+                    anchor_launch_lock = (
+                        store_for_launch.anchor.locked(timeout_seconds=0.0)
+                        if hasattr(store_for_launch.anchor, "locked")
+                        else contextlib.nullcontext()
+                    )
+                    try:
+                        with store_for_launch.locked(create_if_missing=False, nonblocking=True), anchor_launch_lock:
+                            _assert_run_mount_unchanged()
+                            if isinstance(store_for_launch.anchor, _StrictFileRollbackAnchor):
+                                w_launch = store_for_launch.anchor.read_witness()
+                                if not isinstance(w_launch, dict) or not store_for_launch.anchor._is_witness_authority_pinned(
+                                    w_launch
+                                ):
+                                    raise DeviceValidateError(
+                                        "REFUSED: enrolled rollback anchor lacks state-directory authority pin",
+                                        code="anchor_authority_unpinned",
+                                    )
+                                if not store_for_launch.anchor._caller_matches_pinned_authority_strict(w_launch):
+                                    raise DeviceValidateError(
+                                        "REFUSED: local refusal only: rollback anchor authority transferred to a different "
+                                        "active state directory or volume instance before launch; shared anchor was not voided",
+                                        code="anchor_authority_mismatch",
+                                    )
+                            snap_launch = store_for_launch.load_verified_unlocked(allow_voided=False)
+                            if snap_launch.get("pending_actuation") is not None:
                                 raise DeviceValidateError(
-                                    "REFUSED: enrolled rollback anchor lacks state-directory authority pin",
-                                    code="anchor_authority_unpinned",
+                                    "REFUSED: unreconciled pending_actuation exists; run `tendcf-validate reconcile` first",
+                                    code="pending_actuation_unreconciled",
                                 )
-                            if not store_for_launch.anchor._caller_matches_pinned_authority_strict(w_launch):
+                            expected_sha_l = _AE.canonical_sha256(goal_doc)
+                            stored_sha_l = snap_launch.get("applied_baseline_sha256")
+                            if expected_sha_l != stored_sha_l:
                                 raise DeviceValidateError(
-                                    "REFUSED: local refusal only: rollback anchor authority transferred to a different "
-                                    "active state directory or volume instance before launch; shared anchor was not voided",
-                                    code="anchor_authority_mismatch",
+                                    f"REFUSED: approval store baseline ({stored_sha_l}) disagrees with verified current generation ({expected_sha_l})",
+                                    code="approval_baseline_mismatch",
                                 )
-                        snap_launch = store_for_launch.load_verified_unlocked(allow_voided=False)
-                        if snap_launch.get("pending_actuation") is not None:
-                            raise DeviceValidateError(
-                                "REFUSED: unreconciled pending_actuation exists; run `tendcf-validate reconcile` first",
-                                code="pending_actuation_unreconciled",
-                            )
-                        expected_sha_l = _AE.canonical_sha256(goal_doc)
-                        stored_sha_l = snap_launch.get("applied_baseline_sha256")
-                        if expected_sha_l != stored_sha_l:
-                            raise DeviceValidateError(
-                                f"REFUSED: approval store baseline ({stored_sha_l}) disagrees with verified current generation ({expected_sha_l})",
-                                code="approval_baseline_mismatch",
-                            )
-                        stored_hwm_l = snap_launch.get("applied_hwm")
-                        if stored_hwm_l is not None and not _hwm_matches_dict(hwm, stored_hwm_l):
-                            raise DeviceValidateError(
-                                "REFUSED: verified on-device HWM disagrees with anchored approval-store HWM commitment",
-                                code="approval_hwm_mismatch",
-                            )
-                        _atomic_write_file_strict(abs_proj, projection_bytes, mode=0o600, check_parent_owner=False)
-                        if abs_pol is not None:
+                            stored_hwm_l = snap_launch.get("applied_hwm")
+                            if stored_hwm_l is not None and not _hwm_matches_dict(hwm, stored_hwm_l):
+                                raise DeviceValidateError(
+                                    "REFUSED: verified on-device HWM disagrees with anchored approval-store HWM commitment",
+                                    code="approval_hwm_mismatch",
+                                )
+                            _atomic_write_file_strict(abs_proj, projection_bytes, mode=0o600, check_parent_owner=False)
+                            if abs_pol is not None:
+                                assert run_policy_dir is not None
+                                _atomic_replace_symlink(
+                                    abs_pol,
+                                    str(run_policy_dir),
+                                    check_parent_owner=False,
+                                )
+                                pol_pointed_to_run_dir = True
+                            _install_fwd_handlers()
+                            try:
+                                proc = subprocess.Popen(
+                                    list(command),
+                                    start_new_session=True,
+                                    close_fds=True,
+                                )
+                            except OSError as exc:
+                                raise DeviceValidateError(f"REFUSED: failed to launch child command: {exc}", code="io_error") from exc
+                            child_pgid_box[0] = proc.pid
+                    except _AE.StoreRollbackError as exc:
+                        if exc.code in ("store_lock_busy", "anchor_lock_timeout"):
+                            return EXIT_OK, {
+                                "status": "locked_skip",
+                                "reason": f"approval store or rollback anchor lock held by another operation ({exc.code})",
+                            }
+                        raise _map_enforcement_error(exc) from exc
+                    except _AE.EnforcementError as exc:
+                        raise _map_enforcement_error(exc) from exc
+                else:
+                    _assert_run_mount_unchanged()
+                    _atomic_write_file_strict(abs_proj, projection_bytes, mode=0o600, check_parent_owner=False)
+                    if abs_pol is not None:
+                        assert run_policy_dir is not None
+                        _atomic_replace_symlink(
+                            abs_pol,
+                            str(run_policy_dir),
+                            check_parent_owner=False,
+                        )
+                        pol_pointed_to_run_dir = True
+                    _install_fwd_handlers()
+                    try:
+                        proc = subprocess.Popen(
+                            list(command),
+                            start_new_session=True,
+                            close_fds=True,
+                        )
+                    except OSError as exc:
+                        raise DeviceValidateError(f"REFUSED: failed to launch child command: {exc}", code="io_error") from exc
+                    child_pgid_box[0] = proc.pid
+                while early_signals:
+                    sig = early_signals.pop(0)
+                    received_signal.append(sig)
+                    try:
+                        os.killpg(proc.pid, sig)
+                    except OSError:
+                        pass
+                try:
+                    raw_rc = proc.wait(timeout=timeout_seconds)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    _terminate_process_group(proc.pid, proc)
+                    raw_rc = EXIT_TIMEOUT
+                else:
+                    # Astra M4: clean up surviving process-group members whenever a signal was forwarded OR
+                    # the child leader died directly from a signal (raw_rc < 0)!
+                    if (received_signal or raw_rc < 0) and _pgroup_alive(proc.pid):
+                        _terminate_process_group(proc.pid, proc)
+            except BaseException:
+                if proc is not None:
+                    _terminate_process_group(proc.pid, proc)
+                raise
+            finally:
+                for sig, prev in prev_handlers.items():
+                    try:
+                        signal.signal(sig, prev)
+                    except OSError:
+                        pass
+
+            # Fable L2: map POSIX negative signal exit `-sig` to standard `128 + sig`.
+            if timed_out:
+                rc = EXIT_TIMEOUT
+            elif raw_rc < 0:
+                rc = 128 + (-raw_rc)
+            else:
+                rc = raw_rc
+
+            report = {
+                "status": "timeout" if timed_out else ("ok" if rc == 0 else "child_failed"),
+                "complete": (not timed_out) and (not received_signal) and (raw_rc >= 0),
+                "exit_code": rc,
+                "generation": gen_name,
+                "release_version": meta.release_version,
+                "projection_sha256": meta.projection_sha256,
+                "signals_forwarded": received_signal,
+            }
+            return rc, report
+        finally:
+            if abs_pol is not None and run_policy_dir is not None:
+                if pol_pointed_to_run_dir:
+                    try:
+                        if os.path.islink(os.fspath(abs_pol)) and os.readlink(os.fspath(abs_pol)) == str(run_policy_dir):
                             _atomic_replace_symlink(
                                 abs_pol,
                                 str(abs_state / "current" / "policy"),
                                 check_parent_owner=False,
                             )
-                        try:
-                            proc = subprocess.Popen(
-                                list(command),
-                                start_new_session=True,
-                                close_fds=True,
-                            )
-                        except OSError as exc:
-                            raise DeviceValidateError(f"REFUSED: failed to launch child command: {exc}", code="io_error") from exc
-                        child_pgid_box[0] = proc.pid
-                except _AE.EnforcementError as exc:
-                    raise _map_enforcement_error(exc) from exc
-            else:
-                _atomic_write_file_strict(abs_proj, projection_bytes, mode=0o600, check_parent_owner=False)
-                if abs_pol is not None:
-                    _atomic_replace_symlink(
-                        abs_pol,
-                        str(abs_state / "current" / "policy"),
-                        check_parent_owner=False,
-                    )
-                try:
-                    proc = subprocess.Popen(
-                        list(command),
-                        start_new_session=True,
-                        close_fds=True,
-                    )
-                except OSError as exc:
-                    raise DeviceValidateError(f"REFUSED: failed to launch child command: {exc}", code="io_error") from exc
-                child_pgid_box[0] = proc.pid
-            while early_signals:
-                sig = early_signals.pop(0)
-                received_signal.append(sig)
-                try:
-                    os.killpg(proc.pid, sig)
-                except OSError:
-                    pass
-            try:
-                raw_rc = proc.wait(timeout=timeout_seconds)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _terminate_process_group(proc.pid, proc)
-                raw_rc = EXIT_TIMEOUT
-            else:
-                # Astra M4: clean up surviving process-group members whenever a signal was forwarded OR
-                # the child leader died directly from a signal (raw_rc < 0)!
-                if (received_signal or raw_rc < 0) and _pgroup_alive(proc.pid):
-                    _terminate_process_group(proc.pid, proc)
-        except BaseException:
-            if proc is not None:
-                _terminate_process_group(proc.pid, proc)
-            raise
-        finally:
-            for sig, prev in prev_handlers.items():
-                try:
-                    signal.signal(sig, prev)
-                except OSError:
-                    pass
-
-        # Fable L2: map POSIX negative signal exit `-sig` to standard `128 + sig`.
-        if timed_out:
-            rc = EXIT_TIMEOUT
-        elif raw_rc < 0:
-            rc = 128 + (-raw_rc)
-        else:
-            rc = raw_rc
-
-        report = {
-            "status": "timeout" if timed_out else ("ok" if rc == 0 else "child_failed"),
-            "complete": (not timed_out) and (not received_signal) and (raw_rc >= 0),
-            "exit_code": rc,
-            "generation": gen_name,
-            "release_version": meta.release_version,
-            "projection_sha256": meta.projection_sha256,
-            "signals_forwarded": received_signal,
-        }
-        return rc, report
+                    except (OSError, DeviceValidateError):
+                        pass
+                shutil.rmtree(os.fspath(run_policy_dir), ignore_errors=True)
+            os.close(run_state_dfd)
 
 
 # ---------------------------------------------------------------------------

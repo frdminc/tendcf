@@ -34,6 +34,7 @@ import base64
 import copy
 import dataclasses
 import datetime
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -928,6 +929,44 @@ def _atomic_write_file(
         raise
 
 
+def _atomic_write_file_at_dfd(
+    dir_fd: int,
+    fname: str,
+    data: bytes,
+    *,
+    mode: int = 0o600,
+    before_replace_hook: Callable[[], None] | None = None,
+) -> None:
+    """Atomically write all bytes strictly relative to pinned `dir_fd` (`O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync`, `os.replace`, dir `fsync`; R25 H3)."""
+    if not fname or fname in (".", "..") or "/" in fname or "\x00" in fname:
+        raise ValueError(f"invalid target filename: {fname!r}")
+    tmp_name = f".{fname}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
+    wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(tmp_name, wflags, mode, dir_fd=dir_fd)
+    try:
+        try:
+            os.fchmod(fd, mode)
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if before_replace_hook is not None:
+            before_replace_hook()
+        os.replace(tmp_name, fname, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+
+
 MAX_ANCHOR_FILE_BYTES = 65536
 MAX_STORE_FILE_BYTES = 16 * 1024 * 1024
 MAX_OUTSTANDING_NONCES = 256
@@ -1327,8 +1366,8 @@ class ReplayStore:
         return self.version_path(anchor_state.store_generation)
 
     @contextmanager
-    def locked(self, *, create_if_missing: bool = True) -> Iterator[None]:
-        """Re-entrant in-process RLock + cross-process advisory flock (zero self-deadlock)."""
+    def locked(self, *, create_if_missing: bool = True, nonblocking: bool = False) -> Iterator[None]:
+        """Re-entrant in-process RLock + cross-process advisory flock (zero self-deadlock; supports nonblocking R25 M3)."""
         if create_if_missing and not os.path.lexists(os.fspath(self.store_dir)):
             self.store_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         with self._thread_lock:
@@ -1378,7 +1417,23 @@ class ReplayStore:
                         )
                     if create_if_missing:
                         os.fchmod(lock_fd, 0o600)
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    if nonblocking:
+                        try:
+                            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError as exc:
+                            raise StoreRollbackError(
+                                "store_lock_busy", "replay-store.lock is held by another operation"
+                            ) from exc
+                        except OSError as exc:
+                            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                                raise StoreRollbackError(
+                                    "store_lock_busy", "replay-store.lock is held by another operation"
+                                ) from exc
+                            raise StoreRollbackError(
+                                "store_lock_unsafe", f"flock failed on replay-store.lock: {exc}"
+                            ) from exc
+                    else:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX)
                 except BaseException:
                     os.close(lock_fd)
                     raise
@@ -1445,22 +1500,11 @@ class ReplayStore:
                 "replay store is not provisioned (missing both anchor and store files)",
             )
 
+        # R25 H1 + M1: Read the anchored generation leaf ONCE relative to its verified directory fd.
+        # Reserve durable voiding for confirmed absence (`FileNotFoundError`) or metadata/integrity errors;
+        # transient OS I/O errors (`EIO`, `EACCES`, etc.) MUST NOT void healthy grants, and an already-recorded
+        # `directory_loss_void` MUST NOT be overwritten with a second void (which would cancel an active challenge)!
         target_path = self.version_path(anchor_state.store_generation)
-        if not os.path.lexists(os.fspath(target_path)):
-            if self._should_publish_fail_closed_void():
-                self._fail_closed_void_unlocked(
-                    "store file missing for anchored generation (store loss or directory rollback)",
-                    anchor_gen=anchor_state.store_generation,
-                )
-                raise StoreRollbackError(
-                    "store_missing_rollback",
-                    "anchored replay store file missing; all standing grants and nonces voided",
-                )
-            raise StoreRollbackError(
-                "store_missing_rollback",
-                "anchored replay store file missing (local refusal only: state directory is not the anchor's active authority; shared anchor was not voided)",
-            )
-
         try:
             dfd = _open_dir_fd_nofollow(
                 self.store_dir, require_owned=True, require_private=self.require_private
@@ -1476,7 +1520,38 @@ class ReplayStore:
                 )
             finally:
                 os.close(dfd)
+        except FileNotFoundError as exc:
+            dir_loss_fn = getattr(self.anchor, "is_directory_loss_void_active", None)
+            if callable(dir_loss_fn) and bool(dir_loss_fn()):
+                raise StoreRollbackError(
+                    "store_missing_rollback",
+                    "anchored replay store already recorded directory-loss void; complete owner recovery without re-voiding",
+                ) from exc
+            if self._should_publish_fail_closed_void():
+                self._fail_closed_void_unlocked(
+                    "store file missing for anchored generation (store loss or directory rollback)",
+                    anchor_gen=anchor_state.store_generation,
+                )
+                raise StoreRollbackError(
+                    "store_missing_rollback",
+                    "anchored replay store file missing; all standing grants and nonces voided",
+                ) from exc
+            raise StoreRollbackError(
+                "store_missing_rollback",
+                "anchored replay store file missing (local refusal only: state directory is not the anchor's active authority; shared anchor was not voided)",
+            ) from exc
         except OSError as exc:
+            is_transient_io = exc.errno is not None and exc.errno not in (
+                errno.ENOENT,
+                errno.ELOOP,
+                errno.EISDIR,
+                errno.ENOTDIR,
+            )
+            if is_transient_io:
+                raise StoreRollbackError(
+                    "store_unreadable",
+                    f"transient I/O error reading {target_path.name}: {exc} (shared anchor was not voided)",
+                ) from exc
             if self._should_publish_fail_closed_void():
                 self._fail_closed_void_unlocked(
                     f"store unreadable: {exc}", anchor_gen=anchor_state.store_generation
@@ -1546,14 +1621,38 @@ class ReplayStore:
 
         return doc
 
-    def _cleanup_old_generations_unlocked(self, keep_generation: int) -> None:
+    def _cleanup_old_generations_at_dfd(self, dfd: int, keep_generation: int) -> None:
+        """Unlink older `replay-store.v*.json` files strictly relative to pinned `dfd` (R25 H3)."""
         keep_name = self.version_path(keep_generation).name
-        for path in self._list_version_files():
-            if path.name != keep_name:
+        try:
+            names = list(os.listdir(dfd))
+        except OSError:
+            return
+        removed = False
+        for name in names:
+            if name != keep_name and STORE_VERSION_FILE_RE.match(name):
                 try:
-                    path.unlink(missing_ok=True)
+                    os.unlink(name, dir_fd=dfd)
+                    removed = True
                 except OSError:
                     pass
+        if removed:
+            try:
+                os.fsync(dfd)
+            except OSError:
+                pass
+
+    def _cleanup_old_generations_unlocked(self, keep_generation: int) -> None:
+        try:
+            dfd = _open_dir_fd_nofollow(
+                self.store_dir, require_owned=True, require_private=self.require_private
+            )
+        except OSError:
+            return
+        try:
+            self._cleanup_old_generations_at_dfd(dfd, keep_generation)
+        finally:
+            os.close(dfd)
 
     def _two_phase_commit_unlocked(
         self,
@@ -1565,13 +1664,11 @@ class ReplayStore:
         count_write: bool = True,
         is_void: bool = False,
     ) -> None:
-        """Crash-safe two-phase commit:
+        """Crash-safe two-phase commit holding ONE pinned `store_dir` fd from candidate write through cleanup (R25 H3).
 
-        Phase 1: Atomically write & fsync immutable `replay-store.v<gen>.json`
-                 (leaving `v<gen-1>` completely untouched).
-        Phase 2: Advance independent `RollbackAnchor` to `(gen, sha256)` — this
-                 is the single atomic commit point.
-        Cleanup: Best-effort unlink of older `v<old>.json` files.
+        Phase 1: Atomically write & fsync immutable `replay-store.v<gen>.json` relative to pinned `sfd`.
+        Phase 2: Advance independent `RollbackAnchor` to `(gen, sha256)` — this is the single atomic commit point.
+        Cleanup: Best-effort dir-fd-relative unlink of older `v<old>.json` files on that same `sfd`.
         """
         raw = jcs_dumps(state)
         if len(raw) > self.max_store_bytes:
@@ -1583,19 +1680,35 @@ class ReplayStore:
         gen = state["store_generation"]
         target = self.version_path(gen)
 
-        _atomic_write_file(target, raw, before_replace_hook=before_replace_hook)
-        if before_anchor_hook is not None:
-            before_anchor_hook()
-        anchor_state = AnchorState(store_generation=gen, store_sha256=digest)
-        if is_void and callable(getattr(self.anchor, "write_void", None)):
-            self.anchor.write_void(anchor_state)
-        else:
-            self.anchor.write(anchor_state)
-        if count_write:
-            self.write_count += 1
-        if after_commit_hook is not None:
-            after_commit_hook()
-        self._cleanup_old_generations_unlocked(gen)
+        self.store_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            sfd = _open_dir_fd_nofollow(
+                self.store_dir, require_owned=True, require_private=self.require_private
+            )
+        except OSError as exc:
+            raise StoreRollbackError("store_unreadable", f"store_dir unsafe for commit: {exc}") from exc
+        try:
+            _atomic_write_file_at_dfd(
+                sfd,
+                target.name,
+                raw,
+                mode=0o600,
+                before_replace_hook=before_replace_hook,
+            )
+            if before_anchor_hook is not None:
+                before_anchor_hook()
+            anchor_state = AnchorState(store_generation=gen, store_sha256=digest)
+            if is_void and callable(getattr(self.anchor, "write_void", None)):
+                self.anchor.write_void(anchor_state)
+            else:
+                self.anchor.write(anchor_state)
+            if count_write:
+                self.write_count += 1
+            if after_commit_hook is not None:
+                after_commit_hook()
+            self._cleanup_old_generations_at_dfd(sfd, gen)
+        finally:
+            os.close(sfd)
 
     def commit_unlocked(
         self,
