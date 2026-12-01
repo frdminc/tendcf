@@ -33,21 +33,28 @@ python3 -I -B tests/evidence/device/selftest.py    # harness safety: driver deat
 python3 -I -B tests/evidence/device/obs1_apply_drift.py --bindir ~/opt/cfengine-dev/bin --out OUT1.json
 python3 -I -B tests/evidence/device/obs2_interrupt.py --out OUT2.json
 python3 -I -B tests/evidence/device/vm_obs1_apply_drift.py --artifact-run <RUN_ID> --out OUT1_VM.json
-python3 -I -B tests/evidence/device/linux_vm_obs1_apply_drift.py --allow-system-mutation --out OUT1_LINUX_VM.json
+python3 -I -B tests/evidence/device/linux_vm_obs1_apply_drift.py --allow-system-mutation --reset-workdir --out OUT1_LINUX_VM.json
 ```
 
-On the project Mac, put `~/ops/site-private/bin/bgrun` in front of each.
+On the project Mac, put `~/ops/site-private/bin/bgrun` in front of the macOS and
+same-machine runners (`linux_vm_obs1_apply_drift.py` skips with exit `3` on
+macOS).
 `vm_obs1_apply_drift.py` requires an existing `state1-golden` VM prepared per
 `deploy/darwin/state1-vm/README.md` and a `macos-fork-build.yml` workflow run ID
 (or `--tarball` + `--sha256`). Hermetic unit tests for the macOS VM runner live in
 `tests/darwin/test_vm_obs1_apply_drift.py` and run without Tart, VMs, or
 network access. `linux_vm_obs1_apply_drift.py` requires a disposable Linux host
 booted by `systemd` (PID 1) with the pinned CFEngine fork build installed at
-root-owned `/opt/tendcf` and passwordless `sudo -n`; its hermetic unit tests
-live in `tests/deploy/test_linux_vm_obs1_apply_drift.py` and run without root,
-`systemd`, or network access.
+root-owned `/opt/tendcf` and passwordless `sudo -n` (pass `--reset-workdir` to
+clear a prior `/opt/tendcf/var/*` workdir on a reused CI VM); its hermetic unit
+tests live in `tests/deploy/test_linux_vm_obs1_apply_drift.py` and run without
+root, `systemd`, or network access.
 Exit 0: every check held. Exit 1: a check failed (it is kept in the record).
-Exit 3 (observation 1): skipped, because there is no macOS or no `cf-agent`.
+Exit 2 (VM runners): pre-flight refusal before mutating state (for example,
+missing `--allow-system-mutation` or failed clean-state checks on Linux).
+Exit 3 (observation 1): skipped, because the host lacks the required platform
+or tool (macOS / `cf-agent` for the macOS runners; Linux booted by `systemd`
+for `linux_vm_obs1_apply_drift.py`).
 `--keep` leaves the scratch directory; otherwise each run removes the one it
 made, and only if that directory carries its sentinel. A run killed from
 outside leaves a `tendcf-evidence-*` directory under `$TMPDIR`; remove it by
@@ -232,15 +239,17 @@ run `46759174377` on commit `19a2874`, pinned fork build
   `InvocationID` untouched; restoring valid `host_specific.json` repaired and
   restarted on the next apply.
 - **Real `systemd` `StartLimitBurst=5/10s` observation ([issue #153](https://github.com/frdminc/tendcf/issues/153)):**
-  during an earlier live run (`46755380632`), six rapid consecutive scenario
-  starts/restarts inside 10 seconds hit `systemd`'s default `StartLimitBurst=5`
-  within `StartLimitIntervalSec=10s`, causing `systemctl restart` to fail with
-  `start-limit-hit` (`ActiveState=failed`) while `cf-agent` exited `0` after
-  logging the command error. The committed record explicitly resets the unit's
-  rate-limit bucket (`systemctl reset-failed tendcf.canary.service`, recorded as
-  a harness action without stopping the service) before Scenarios 7 and 9 so
-  rapid synthetic test cadence does not trip the burst limit; operational
-  handling of `start-limit-hit` is tracked in [issue #153](https://github.com/frdminc/tendcf/issues/153).
+  during an earlier live PR run (`46755380632`, merge commit `f4d6c7f`, before
+  the `Result` property was added), six rapid consecutive canary starts fell
+  within 8 seconds (`22:14:34Z` through `22:14:42Z`), consistent with
+  `systemd`'s default `StartLimitBurst=5` / `StartLimitIntervalSec=10s`
+  (`start-limit-hit`): `systemctl restart` returned `1` and left
+  `ActiveState=failed` while `cf-agent` exited `0` after logging the command
+  error. The committed record explicitly resets the unit's rate-limit bucket
+  (`systemctl reset-failed tendcf.canary.service`, recorded as a harness action
+  without stopping the service) before Scenarios 7 and 9 so rapid synthetic
+  test cadence does not trip the burst limit; operational handling of
+  `start-limit-hit` is tracked in [issue #153](https://github.com/frdminc/tendcf/issues/153).
 - **Mode `000` inventory as `root` (real Linux `CAP_DAC_OVERRIDE`):** matching
   the macOS root VM (and contrasting with the unprivileged local fixture), real
   `root` `cf-agent` on Linux bypasses POSIX `000` DAC bits, reads
@@ -258,11 +267,17 @@ run `46759174377` on commit `19a2874`, pinned fork build
     (`MainPID 116513 -> 116618`, new `InvocationID`).
   - Second `cf-execd --once` ran 0.195 s later following a fresh drift and
     exited `0` while leaving the drifted unit and `MainPID` / `InvocationID`
-    untouched (`restarted: false`, strict check passing), confirming
-    CFEngine's 1-minute `ifelapsed` lock suppression on Linux `systemd`.
+    untouched (`restarted: false`, strict check passing) — observed behavior
+    consistent with CFEngine's default 1-minute `ifelapsed` lock suppression
+    (neither `cf-execd` nor `cf-agent` emits a lock diagnostic line).
   - Third `cf-execd --once` after a 65-second wait repaired the drifted unit
     and restarted `tendcf.canary.service` (`MainPID 116618 -> 116761`, new
     `InvocationID`).
+  - No `<workdir>/outputs/` file was kept for any of the three `cf-execd --once`
+    runs (`execd_output_file: null`; `cf-execd` unlinks empty output files), so
+    the output refusal/error scan had nothing to read and zero output is itself
+    the signal (distinguishing empty output from an inspector failure is
+    tracked in [issue #153](https://github.com/frdminc/tendcf/issues/153)).
   - `tendcf-install.sh enable` started and enabled `tendcf-execd.service`
     running as `root`.
 - **Disable, cgroup v2 drain, tombstone teardown, and verified cleanup:**
