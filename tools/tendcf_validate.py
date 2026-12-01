@@ -17283,6 +17283,22 @@ def _spawn_pin_reaper(pin_pid: int) -> bool:
     return _CHILD_REAPER.accept(pin_pid=pin_pid)
 
 
+def _reap_pid_sync(pid: int) -> bool:
+    """Synchronously wait for `pid`; return True ONLY on confirmed exit status or definitive `ECHILD`, False on inconclusive OSError (R41 M2)."""
+    while True:
+        try:
+            wpid, _ = os.waitpid(pid, 0)
+            return wpid == pid
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            return True
+        except OSError as exc:
+            if exc.errno == errno.ECHILD:
+                return True
+            return False
+
+
 def run_converge(
     state_dir: Path,
     *,
@@ -17309,10 +17325,12 @@ def run_converge(
          admission fails at teardown, the worker's input pin is STILL preserved and the report explicitly sets
          `pin_helper_reaper_assigned: False` and `pin_helper_reaper_owner: "caller"`, indicating that an embedded
          caller owns reaping `pin_helper_pid` (`os.waitpid(report["pin_helper_pid"], ...)`) after the worker exits.
-      3. Short-lived CLI (`tendcf-validate run`) exiting while a surviving worker pgroup remains alive: both the
-         surviving worker and the detached `pin_helper_pid` (reported in the JSON status report) are adopted by
-         the hosting supervisor/subreaper or PID 1 (`systemd`/`init`), which owns reaping adopted descendants once
-         the surviving pgroup exits (the pin helper exits cleanly with status 0 on `ESRCH`).
+      3. Short-lived CLI (`tendcf-validate run`) exiting while a surviving worker pgroup (or pending cleanup) remains:
+         the CLI boundary preserves `pin_helper_reaper_assigned` (or `details.reaper_assigned`) to record whether
+         in-process admission succeeded, and sets `pin_helper_reaper_owner` (or `details.reaper_owner`) to
+         `"adopting_supervisor"` because the CLI's daemon thread exits with the CLI and the hosting
+         supervisor/subreaper or PID 1 (`systemd`/`init`) owns reaping adopted descendants once they exit (the pin
+         helper exits cleanly with status 0 on `ESRCH`).
     - Staging pins `run_ns_dfd -> run_dfd`, persists expected `.cfkey-init` scratch inode in `.tendcf-run-v2.json`
       when allocated, and removes only on definitive `ESRCH` via pinned `run_ns_dfd` + inode + mount-boundary checks.
     """
@@ -18294,15 +18312,18 @@ def run_converge(
                                         os.kill(pin_pid, signal.SIGKILL)
                                     except OSError:
                                         pass
-                                while True:
+                                if _reap_pid_sync(pin_pid):
+                                    pin_pid = None
+                                else:
+                                    # R41 M2: Synchronous wait returned a non-terminal error (e.g., transient EAGAIN);
+                                    # NEVER discard `pin_pid` — transfer to `_CHILD_REAPER` (or report caller ownership)!
+                                    unreaped_sync_pin = pin_pid
+                                    pin_pid = None
+                                    handed_off_pin_pid = unreaped_sync_pin
                                     try:
-                                        os.waitpid(pin_pid, 0)
-                                        break
-                                    except InterruptedError:
-                                        continue
-                                    except (ChildProcessError, OSError):
-                                        break
-                                pin_pid = None
+                                        pin_helper_reaper_assigned = _CHILD_REAPER.accept(pin_pid=unreaped_sync_pin)
+                                    except Exception:
+                                        pin_helper_reaper_assigned = False
                         else:
                             # R39 H1 + M2 + R38 M4: Pin helper already holds `proc.pid` from pre-exec handshake.
                             # Detach pipes and transfer `pin_pid` to `handed_off_pin_pid` BEFORE invoking the
@@ -18369,15 +18390,16 @@ def run_converge(
                             os.kill(pin_pid, signal.SIGKILL)
                         except OSError:
                             pass
-                        while True:
+                        if _reap_pid_sync(pin_pid):
+                            pin_pid = None
+                        else:
+                            unreaped_fb_pin = pin_pid
+                            pin_pid = None
+                            handed_off_pin_pid = unreaped_fb_pin
                             try:
-                                os.waitpid(pin_pid, 0)
-                                break
-                            except InterruptedError:
-                                continue
-                            except (ChildProcessError, OSError):
-                                break
-                        pin_pid = None
+                                pin_helper_reaper_assigned = _CHILD_REAPER.accept(pin_pid=unreaped_fb_pin)
+                            except Exception:
+                                pin_helper_reaper_assigned = False
                 # R34 M2 + R33 M2 + R32 M4 + R31 H6/M3 + R30 M1: Remove staging ONLY when child never started OR pgroup
                 # is definitively `dead` (`ESRCH`): clear ordinary children in place (keeping registration on mount block),
                 # then atomically retire into `.retired/` + fsync both parents before unlinking registration and `rmdir`!
@@ -18396,15 +18418,30 @@ def run_converge(
                         expected_root_ino=run_dir_ino,
                         expected_cfkey_scratch_ino=run_cfkey_scratch_ino,
                     )
-                # R40 M3: If teardown resolved an initially inconclusive cancellation (reaped the command, stopped
-                # `pin_helper`, and cleaned staging), update the in-flight exception to match the FINAL disposition
-                # so no supervisor receives a stale `cancellation_pending=True` request!
+                # R41 M2 + R40 M3: Reconcile `unconfirmed_cancel_exc` against the FINAL teardown disposition:
+                # - If BOTH command and `pin_helper` were definitively reaped, clear stale pending details.
+                # - If command died and staging was cleaned, BUT synchronous `pin_helper` wait was inconclusive,
+                #   retain structured `pin_helper_reap_pending` ownership details for the caller/supervisor!
                 if pgroup_dead and unconfirmed_cancel_exc is not None:
-                    unconfirmed_cancel_exc.details = None
-                    if unconfirmed_cancel_base_msg is not None:
-                        unconfirmed_cancel_exc.args = (
-                            f"{unconfirmed_cancel_base_msg}; process group terminated and reaped during teardown",
-                        )
+                    if handed_off_pin_pid is None:
+                        unconfirmed_cancel_exc.details = None
+                        if unconfirmed_cancel_base_msg is not None:
+                            unconfirmed_cancel_exc.args = (
+                                f"{unconfirmed_cancel_base_msg}; process group terminated and reaped during teardown",
+                            )
+                    else:
+                        unconfirmed_cancel_exc.details = {
+                            "cancellation_pending": False,
+                            "command_reaped": True,
+                            "pin_helper_reap_pending": True,
+                            "pin_helper_pid": handed_off_pin_pid,
+                            "reaper_assigned": pin_helper_reaper_assigned,
+                            "reaper_owner": "tendcf_reaper" if pin_helper_reaper_assigned else "caller",
+                        }
+                        if unconfirmed_cancel_base_msg is not None:
+                            unconfirmed_cancel_exc.args = (
+                                f"{unconfirmed_cancel_base_msg}; command reaped during teardown, pin helper {handed_off_pin_pid} reap pending",
+                            )
             finally:
                 if run_dfd is not None:
                     try:
@@ -19123,7 +19160,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rollback_anchor_path=args.rollback_anchor,
                 timeout_seconds=args.timeout,
             )
-            print(json.dumps(rep, sort_keys=True), file=sys.stderr)
+            # R41 M1: At the CLI boundary the process exits immediately (ending its daemon reaper thread), so any
+            # surviving detached helper becomes owned by the adopting subreaper / PID 1, distinct from whether
+            # in-process admission (`pin_helper_reaper_assigned`) succeeded!
+            cli_rep = dict(rep)
+            if cli_rep.get("pin_helper_pid") is not None:
+                cli_rep["pin_helper_reaper_owner"] = "adopting_supervisor"
+            print(json.dumps(cli_rep, sort_keys=True), file=sys.stderr)
             return rc
 
         if args.cmd == "status":
@@ -19171,7 +19214,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except DeviceValidateError as exc:
         err_doc: dict[str, Any] = {"status": "refused", "code": exc.code, "error": str(exc)}
         if exc.details:
-            err_doc["details"] = exc.details
+            # R41 M1: At the CLI boundary the process exits immediately, so report post-exit owner as
+            # `adopting_supervisor` while preserving `reaper_assigned` (in-process admission result)!
+            cli_details = dict(exc.details)
+            if cli_details.get("cancellation_pending") or cli_details.get("pin_helper_pid") is not None:
+                cli_details["reaper_owner"] = "adopting_supervisor"
+            err_doc["details"] = cli_details
         print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
         return exc.exit_code
     except Exception as exc:

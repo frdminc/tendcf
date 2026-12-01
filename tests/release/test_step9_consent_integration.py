@@ -23245,6 +23245,8 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     f"r_surv = subprocess.run([sys.executable, '-I', '-S', '-W', 'error', val, 'run', '--state-dir', st, '--projection-out', proj, '--verified-policy-env', '--', sys.executable, '-I', '-S', '-c', {sub_launcher!r}], capture_output=True, text=True, timeout=15.0, check=True)\n"
                     "rep = json.loads(r_surv.stderr)\n"
                     "assert rep['staging_retained_for_surviving_pgroup'] is True\n"
+                    "assert rep['pin_helper_reaper_assigned'] is True, f'expected in-process admission True, got {rep}'\n"
+                    "assert rep['pin_helper_reaper_owner'] == 'adopting_supervisor', f'CLI must report adopting_supervisor, got {rep}'\n"
                     "pin_p = rep['pin_helper_pid']\n"
                     "assert isinstance(pin_p, int) and pin_p > 1\n"
                     f"end = time.monotonic() + 5.0\n"
@@ -24143,13 +24145,18 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     if b"\n" in ready_data:
                         break
                 if extra_inheritable_w is not None and extra_inheritable_r is not None and expect_ready:
-                    # R40 L1: Verify EOF on `extra_inheritable_r` AFTER READY and BEFORE sending DONE, while
-                    # confirming `pid_h` is STILL ALIVE both before and after the EOF read!
+                    # R41 L1 + R40 L1: Verify EOF on `extra_inheritable_r` AFTER READY and BEFORE sending DONE, while
+                    # confirming `pid_h` is STILL ALIVE both before and after the EOF read — recording `reaped = True`
+                    # immediately if either probe consumes the child status so `finally` NEVER signals a reaped PID!
                     wp_before, _ = os.waitpid(pid_h, os.WNOHANG)
+                    if wp_before == pid_h:
+                        reaped = True
                     self.assertEqual(wp_before, 0, "helper must still be alive before EOF check!")
                     os.close(extra_inheritable_w)
                     if _DV._poll_fd_readable(extra_inheritable_r, 2.0) and os.read(extra_inheritable_r, 1) == b"":
                         wp_after, _ = os.waitpid(pid_h, os.WNOHANG)
+                        if wp_after == pid_h:
+                            reaped = True
                         self.assertEqual(wp_after, 0, "helper must still be alive after observing EOF!")
                         live_eof_observed = True
                 if expect_ready and ctrl_w >= 0:
@@ -24278,6 +24285,40 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         finally:
             os.close(pw_e2)
             os.close(pr_e2)
+
+        # Subcase F (R41 L1): If a helper exits early before the liveness check, `_run_helper_script_bounded`
+        # records `reaped = True` immediately upon consuming the exit status and NEVER calls `os.kill` in `finally`!
+        pr_f, pw_f0 = os.pipe()
+        pw_f = fcntl.fcntl(pw_f0, fcntl.F_DUPFD, 27)
+        os.close(pw_f0)
+        os.set_inheritable(pw_f, True)
+        try:
+            early_exit_script = "import os\nos.write(5, b'READY\\n')\nos._exit(0)\n"
+            orig_poll_f = _DV._poll_fd_readable
+            poll_f_calls = [0]
+
+            def _poll_then_let_early_exit_become_zombie(fd: int, timeout_s: float) -> bool:
+                ok_p = orig_poll_f(fd, timeout_s)
+                poll_f_calls[0] += 1
+                if poll_f_calls[0] == 1 and ok_p:
+                    time.sleep(0.15)
+                return ok_p
+
+            with (
+                mock.patch.object(_DV, "_poll_fd_readable", side_effect=_poll_then_let_early_exit_become_zombie),
+                mock.patch.object(os, "kill", side_effect=AssertionError("cleanup must not signal already-reaped PID")),
+                self.assertRaises(AssertionError) as cm_f,
+            ):
+                _run_helper_script_bounded(
+                    early_exit_script, expect_ready=True, extra_inheritable_r=pr_f, extra_inheritable_w=pw_f
+                )
+            self.assertIn("helper must still be alive", str(cm_f.exception))
+        finally:
+            try:
+                os.close(pw_f)
+            except OSError:
+                pass
+            os.close(pr_f)
 
     def test_r38_h2_retired_cleanup_nonrecursive_preserves_late_arriving_sentinel(self) -> None:
         from unittest import mock
@@ -25023,6 +25064,178 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             os.waitpid(spawned_pins[0], os.WNOHANG)
         ns_dir = stg_root / f"{_DV._RUN_STAGING_NS_PREFIX}{os.geteuid()}"
         self.assertEqual([p for p in ns_dir.iterdir() if p.name.startswith("run-")], [])
+
+    def test_r41_m1_cli_boundary_reports_adopting_supervisor_for_success_and_cancel_pending(self) -> None:
+        import types
+        from unittest import mock
+
+        # R41 M1: At the CLI boundary (`main()`), both successful surviving-worker reports AND
+        # cancellation-pending error responses MUST report `adopting_supervisor` as the post-exit owner
+        # while preserving the in-process admission boolean (`pin_helper_reaper_assigned` / `reaper_assigned`)!
+        fake_state = self.td / "r41_m1_state"
+        fake_proj = self.td / "r41_m1_proj.json"
+        iso_flags = types.SimpleNamespace(isolated=1, no_site=1)
+
+        # 1. Success response with surviving worker & detached helper:
+        embedded_rep = {
+            "status": "ok",
+            "complete": True,
+            "exit_code": 0,
+            "generation": "v1",
+            "release_version": 1,
+            "projection_sha256": "0" * 64,
+            "signals_forwarded": [],
+            "staging_retained_for_surviving_pgroup": True,
+            "pin_helper_pid": 4242,
+            "pin_helper_reaper_assigned": True,
+            "pin_helper_reaper_owner": "tendcf_reaper",
+        }
+        buf_ok = io.StringIO()
+        sys_ok = types.SimpleNamespace(flags=iso_flags, stderr=buf_ok, stdout=sys.stdout, platform=sys.platform)
+        with (
+            mock.patch.object(_DV, "sys", sys_ok),
+            mock.patch.object(_DV, "run_converge", return_value=(0, embedded_rep)),
+        ):
+            rc_cli = _DV.main(["run", "--state-dir", str(fake_state), "--projection-out", str(fake_proj), "--", "/bin/true"])
+        self.assertEqual(rc_cli, 0)
+        cli_doc = json.loads(buf_ok.getvalue())
+        self.assertTrue(cli_doc["pin_helper_reaper_assigned"])
+        self.assertEqual(cli_doc["pin_helper_reaper_owner"], "adopting_supervisor")
+        # Original dict returned to embedded callers was not mutated!
+        self.assertEqual(embedded_rep["pin_helper_reaper_owner"], "tendcf_reaper")
+
+        # 2. Cancellation-pending error response:
+        cancel_details = {
+            "cancellation_pending": True,
+            "command_pgid": 5151,
+            "command_pid": 5151,
+            "pin_helper_pid": 5252,
+            "staging_dir": "/run/tendcf/run-x",
+            "reaper_assigned": True,
+            "reaper_owner": "tendcf_reaper",
+        }
+        cancel_exc = _DV.DeviceValidateError(
+            "REFUSED: child launcher did not confirm exec before deadline; cancellation pending for unreaped process group 5151",
+            code="timeout",
+            exit_code=_DV.EXIT_TIMEOUT,
+            details=cancel_details,
+        )
+        buf_err = io.StringIO()
+        sys_err = types.SimpleNamespace(flags=iso_flags, stderr=buf_err, stdout=sys.stdout, platform=sys.platform)
+        with (
+            mock.patch.object(_DV, "sys", sys_err),
+            mock.patch.object(_DV, "run_converge", side_effect=cancel_exc),
+        ):
+            rc_err = _DV.main(["run", "--state-dir", str(fake_state), "--projection-out", str(fake_proj), "--", "/bin/true"])
+        self.assertEqual(rc_err, _DV.EXIT_TIMEOUT)
+        err_doc = json.loads(buf_err.getvalue())
+        self.assertEqual(err_doc["code"], "timeout")
+        self.assertTrue(err_doc["details"]["cancellation_pending"])
+        self.assertTrue(err_doc["details"]["reaper_assigned"])
+        self.assertEqual(err_doc["details"]["reaper_owner"], "adopting_supervisor")
+        # Original exception details were not mutated!
+        self.assertEqual(cancel_details["reaper_owner"], "tendcf_reaper")
+
+    def test_r41_m2_linux_inconclusive_sync_helper_wait_transfers_to_reaper_and_preserves_result(self) -> None:
+        from unittest import mock
+
+        if sys.platform != "linux":
+            self.skipTest("Linux synchronous pin_helper wait retry transfer test is Linux-specific")
+
+        st, _ = self._init_consented_device("state_r41_m2")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r41_m2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r41_m2_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        # Subcase A: Synchronous `os.waitpid(pin_pid, 0)` returns inconclusive `EAGAIN` once -> teardown MUST
+        # transfer `pin_pid` to `_CHILD_REAPER` (which retries and reaps it!) while preserving exact command result (rc=7)!
+        orig_waitpid = _DV.os.waitpid
+        orig_spawn = _DV.os.posix_spawn
+        spawned_a: list[int] = []
+        sync_eagain_a = [False]
+
+        def _track_spawn_a(*args: Any, **kwargs: Any) -> int:
+            pid = orig_spawn(*args, **kwargs)
+            spawned_a.append(pid)
+            return pid
+
+        def _fail_sync_wait_once(pid: int, options: int) -> tuple[int, int]:
+            if options == 0 and spawned_a and pid == spawned_a[0] and not sync_eagain_a[0]:
+                sync_eagain_a[0] = True
+                raise OSError(errno.EAGAIN, "inconclusive sync waitpid")
+            return orig_waitpid(pid, options)
+
+        with (
+            mock.patch.object(_DV.os, "posix_spawn", side_effect=_track_spawn_a),
+            mock.patch.object(_DV.os, "waitpid", side_effect=_fail_sync_wait_once),
+        ):
+            rc_a, rep_a = _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", "import sys; sys.exit(7)"],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertEqual(rc_a, 7, "original child exit code must be preserved!")
+        self.assertEqual(rep_a["status"], "child_failed")
+        self.assertFalse(rep_a["staging_retained_for_surviving_pgroup"])
+        self.assertTrue(sync_eagain_a[0])
+        self.assertEqual(len(spawned_a), 1)
+        self.assertEqual(rep_a["pin_helper_pid"], spawned_a[0])
+        self.assertTrue(rep_a["pin_helper_reaper_assigned"])
+        self.assertEqual(rep_a["pin_helper_reaper_owner"], "tendcf_reaper")
+        # Persistent reaper retries and reaps `spawned_a[0]` cleanly (wait on reaper queue, never stealing waitpid)!
+        dl_a = time.monotonic() + 5.0
+        reaped_a = False
+        while time.monotonic() < dl_a:
+            with _DV._CHILD_REAPER._lock:
+                still_queued = spawned_a[0] in _DV._CHILD_REAPER._pids
+            if not still_queued:
+                reaped_a = True
+                break
+            time.sleep(0.02)
+        self.assertTrue(reaped_a, "persistent reaper must reap pin_helper transferred after inconclusive sync wait!")
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(spawned_a[0], os.WNOHANG)
+
+        # Subcase B: Same inconclusive sync wait AND `_CHILD_REAPER.accept` fails -> MUST report caller ownership!
+        spawned_b: list[int] = []
+        sync_eagain_b = [False]
+
+        def _track_spawn_b(*args: Any, **kwargs: Any) -> int:
+            pid = orig_spawn(*args, **kwargs)
+            spawned_b.append(pid)
+            return pid
+
+        def _fail_sync_wait_once_b(pid: int, options: int) -> tuple[int, int]:
+            if options == 0 and spawned_b and pid == spawned_b[0] and not sync_eagain_b[0]:
+                sync_eagain_b[0] = True
+                raise OSError(errno.EAGAIN, "inconclusive sync waitpid")
+            return orig_waitpid(pid, options)
+
+        with (
+            mock.patch.object(_DV.os, "posix_spawn", side_effect=_track_spawn_b),
+            mock.patch.object(_DV.os, "waitpid", side_effect=_fail_sync_wait_once_b),
+            mock.patch.object(_DV._CHILD_REAPER, "accept", side_effect=RuntimeError("reaper admission failed")),
+        ):
+            rc_b, rep_b = _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", "import sys; sys.exit(7)"],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertEqual(rc_b, 7)
+        self.assertEqual(rep_b["pin_helper_pid"], spawned_b[0])
+        self.assertFalse(rep_b["pin_helper_reaper_assigned"])
+        self.assertEqual(rep_b["pin_helper_reaper_owner"], "caller")
+        # Caller exercises documented ownership and reaps `spawned_b[0]` cleanly!
+        wp_b, st_b = os.waitpid(spawned_b[0], 0)
+        self.assertEqual(wp_b, spawned_b[0])
+        self.assertEqual(os.waitstatus_to_exitcode(st_b), 0)
 
     def test_r37_m2_linux_partial_descriptor_allocation_emfile_leaks_zero_fds(self) -> None:
         from unittest import mock
