@@ -885,6 +885,8 @@ class RollbackAnchor:
         """Optional nonblocking lock context manager (R26 M4); raises StoreRollbackError('anchor_lock_timeout', ...) if contended."""
         raise NotImplementedError
 
+    try_locked._is_abstract_rollback_anchor_try_locked = True  # type: ignore[attr-defined]
+
 
 class InMemoryRollbackAnchor(RollbackAnchor):
     """In-memory hardware-counter/Keystore stand-in for hermetic tests."""
@@ -1261,7 +1263,10 @@ class ReplayStore:
     ) -> None:
         if not isinstance(host, str) or not KEY_ID_RE.match(host):
             raise ValueError(f"invalid host key_id: {host!r}")
-        if not isinstance(anchor, RollbackAnchor):
+        if not (
+            isinstance(anchor, RollbackAnchor)
+            or (callable(getattr(anchor, "read", None)) and callable(getattr(anchor, "write", None)))
+        ):
             raise TypeError(
                 "ReplayStore requires an explicit RollbackAnchor from an independent rollback domain"
             )
