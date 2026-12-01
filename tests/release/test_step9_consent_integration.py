@@ -684,6 +684,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 "proposed_sha256": rn["baseline_sha256"],
                 "nonce": rn["nonce"],
                 "approval_seq": 1,
+                "briefing_sha256": rn["recovery_action_sha256"],
                 "verdict": "accept",
                 "ceremony_class": "baseline",
             },
@@ -703,6 +704,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 "proposed_sha256": rn["baseline_sha256"],
                 "nonce": rn["nonce"],
                 "approval_seq": 1,
+                "briefing_sha256": rn["recovery_action_sha256"],
                 "verdict": "accept",
                 "ceremony_class": "baseline",
             },
@@ -1947,15 +1949,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual(cm_corrupt.exception.code, "anchor_corrupt")
 
         rn2 = _DV.issue_recovery_nonce_for_device(st, allow_same_fs_anchor=True, reestablish_anchor=True, now=t2)
-        action_sha2 = _AE.canonical_sha256(
-            {
-                "action": "owner_store_recovery",
-                "host": HOST_KEY,
-                "recovery_epoch": rn2["recovery_epoch"],
-                "nonce": rn2["nonce"],
-                "baseline_sha256": rn2["baseline_sha256"],
-            }
-        )
+        self.assertTrue(rn2["reestablish_anchor"])
         owner_recov2 = _sign_approval_record(
             self.owner_seed,
             {
@@ -1967,13 +1961,16 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 "proposed_sha256": rn2["baseline_sha256"],
                 "nonce": rn2["nonce"],
                 "approval_seq": 1,
-                "briefing_sha256": action_sha2,
+                "briefing_sha256": rn2["recovery_action_sha256"],
                 "verdict": "accept",
                 "ceremony_class": "baseline",
             },
         )
-        recov_out2 = _DV.recover_approval_store(st, record_bytes=owner_recov2, allow_same_fs_anchor=True, now=t2)
+        recov_out2 = _DV.recover_approval_store(
+            st, record_bytes=owner_recov2, reestablish_anchor=True, allow_same_fs_anchor=True, now=t2
+        )
         self.assertEqual(recov_out2["status"], "recovered")
+        self.assertIsNotNone(recov_out2["preserved_corrupt_anchor"])
 
     def test_r3_h5_and_m1_nonmutating_anchor_parent_and_injected_file_anchor_safeguards(self) -> None:
         # H5: Existing 0o755 anchor parent directory MUST NEVER be chmodded on refusal!
@@ -2479,6 +2476,1001 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             _DV.get_device_status(st, allow_same_fs_anchor=True, now=expiry + datetime.timedelta(seconds=1))["approval_store"]["active_grants"],
             0,
         )
+
+    def test_r4_h1_pinned_locator_discovers_witness_on_ordinary_invocation_and_refuses_conflict(self) -> None:
+        st, _ = self._init_consented_device("state_r4_h1", with_anchor=False, bootstrap_owner_keys=())
+        proj_out = self.td / "r4_h1_proj.json"
+        g1 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--op1"],
+            tier="operator",
+            local_yes_required=False,
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r1 = _cut_release(self.td / "r4_h1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        _DV.verify_and_apply_release(st, release_source=r1, projection_out=proj_out, now=NOW)
+
+        # Snapshot pre-enrollment state volume (no approval/, no anchor in device-config.json).
+        pre_vol = self.td / "r4_h1_pre_vol"
+        shutil.copytree(st, pre_vol, symlinks=True)
+
+        anc_dir = self.td / "r4_h1_anc_domain"
+        anc_dir.mkdir(mode=0o700)
+        os.chmod(os.fspath(anc_dir), 0o700)
+        anc_path = anc_dir / "anchor.json"
+
+        # Pin independent locator file strictly outside state_dir!
+        loc_file = self.td / "rollback-anchor.path"
+        loc_file.write_text(str(anc_path) + "\n", encoding="utf-8")
+        os.chmod(os.fspath(loc_file), 0o600)
+
+        old_loc = os.environ.get("TENDCF_ANCHOR_LOCATOR_FILE")
+        os.environ["TENDCF_ANCHOR_LOCATOR_FILE"] = str(loc_file)
+        try:
+            _DV.configure_device_consent(st, rollback_anchor_path=anc_path)
+            t2 = NOW + datetime.timedelta(minutes=5)
+            en = _DV.issue_enrollment_nonce_for_device(
+                st,
+                grant_id="g-r4-h1",
+                mode="standing-approval",
+                covered_signers=[self.advisor_key],
+                grant_class="ordinary",
+                developer_mode=False,
+                ceremony_level="ordinary",
+                not_after="2027-01-01T00:00:00Z",
+                allow_same_fs_anchor=True,
+                now=t2,
+            )
+            en_rec = _sign_approval_record(
+                self.owner_seed,
+                {
+                    "schema_version": 9,
+                    "record_kind": "standing-enrollment",
+                    "host": HOST_KEY,
+                    "signer": self.owner_key,
+                    "sig_alg": "ed25519",
+                    "grant_id": "g-r4-h1",
+                    "generation": 1,
+                    "grant_state": "active",
+                    "nonce": en["nonce"],
+                    "mode": "standing-approval",
+                    "covered_signers": [self.advisor_key],
+                    "class": "ordinary",
+                    "developer_mode": False,
+                    "not_after": "2027-01-01T00:00:00Z",
+                },
+            )
+            _DV.enroll_standing_grant(st, record_bytes=en_rec, allow_same_fs_anchor=True, now=t2)
+
+            # Restore ENTIRE pre-enrollment state volume (device-config has NO anchor!).
+            shutil.rmtree(st)
+            shutil.copytree(pre_vol, st, symlinks=True)
+            os.chmod(os.fspath(st), 0o700)
+
+            t3 = t2 + datetime.timedelta(minutes=5)
+            g2 = _goal_bytes(
+                policy_tar_bytes=self.pt,
+                service_cmd=["/usr/bin/demo", "--op2"],
+                tier="operator",
+                local_yes_required=False,
+                owner_key=self.owner_key,
+                advisor_key=self.advisor_key,
+            )
+            r2 = _cut_release(self.td / "r4_h1_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=t3)
+
+            # Ordinary invocation with NO rollback_anchor_path arg STILL discovers witness via pinned locator!
+            with self.assertRaises(_DV.DeviceValidateError) as cm_apply:
+                _DV.verify_and_apply_release(st, release_source=r2, projection_out=proj_out, allow_same_fs_anchor=True, now=t3)
+            self.assertEqual(cm_apply.exception.code, "consent_required")
+
+            with self.assertRaises(_DV.DeviceValidateError) as cm_st:
+                _DV.get_device_status(st, allow_same_fs_anchor=True, now=t3)
+            self.assertEqual(cm_st.exception.code, "approval_store_lost")
+
+            with self.assertRaises(_DV.DeviceValidateError) as cm_rn:
+                _DV.run_converge(
+                    st,
+                    projection_out=proj_out,
+                    command=[sys.executable, "-I", "-S", "-c", "pass"],
+                    allow_same_fs_anchor=True,
+                )
+            self.assertEqual(cm_rn.exception.code, "approval_store_lost")
+
+            # Conflicting caller argument pointing to an empty path MUST refuse (`rollback_anchor_conflict`)!
+            decoy_dir = self.td / "r4_h1_decoy_anc"
+            decoy_dir.mkdir(mode=0o700)
+            os.chmod(os.fspath(decoy_dir), 0o700)
+            with self.assertRaises(_DV.DeviceValidateError) as cm_conf:
+                _DV.verify_and_apply_release(
+                    st,
+                    release_source=r2,
+                    projection_out=proj_out,
+                    rollback_anchor_path=decoy_dir / "empty.json",
+                    allow_same_fs_anchor=True,
+                    now=t3,
+                )
+            self.assertEqual(cm_conf.exception.code, "rollback_anchor_conflict")
+        finally:
+            if old_loc is None:
+                os.environ.pop("TENDCF_ANCHOR_LOCATOR_FILE", None)
+            else:
+                os.environ["TENDCF_ANCHOR_LOCATOR_FILE"] = old_loc
+
+        # Deliberate legacy push-only device with NO pinned locator & NO configured anchor STILL works!
+        st_leg, _ = self._init_consented_device("state_r4_h1_legacy", with_anchor=False, bootstrap_owner_keys=())
+        leg_proj = self.td / "r4_h1_leg_proj.json"
+        res_leg = _DV.verify_and_apply_release(st_leg, release_source=r1, projection_out=leg_proj, now=NOW)
+        self.assertEqual(res_leg["status"], "applied")
+
+    def test_r4_h2_retired_owner_cannot_recover_after_state_volume_rollback_across_owner_rotation(self) -> None:
+        st, anc = self._init_consented_device("state_r4_h2")
+        assert anc is not None
+        proj_out = self.td / "r4_h2_proj.json"
+
+        # v1 owned by Owner A (self.owner_key).
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r4_h2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        # Snapshot entire v1 state volume BEFORE rotating owner to Owner B!
+        v1_state_backup = self.td / "r4_h2_v1_backup"
+        shutil.copytree(st, v1_state_backup, symlinks=True)
+
+        # v2 rotates owner from Owner A -> Owner B (self.other_key), signed by Owner A!
+        t2 = NOW + datetime.timedelta(minutes=5)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.other_key)
+        r2 = _cut_release(self.td / "r4_h2_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=t2)
+        p2 = _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        rec2 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "baseline_sha256": p2["baseline_sha256"],
+                "proposed_sha256": p2["proposed_sha256"],
+                "nonce": p2["nonce"],
+                "approval_seq": 2,
+                "briefing_sha256": p2["briefing_sha256"],
+                "verdict": "accept",
+                "ceremony_class": p2["ceremony_class"],
+            },
+        )
+        _DV.accept_release(st, release_source=r2, record_bytes=rec2, projection_out=proj_out, allow_same_fs_anchor=True, now=t2)
+        v2_state_backup = self.td / "r4_h2_v2_backup"
+        shutil.copytree(st, v2_state_backup, symlinks=True)
+
+        # Verify anchor pinned Owner B and v2 baseline!
+        anc_doc = json.loads(anc.read_text(encoding="utf-8"))
+        self.assertEqual(anc_doc["pinned_owners"], [self.other_key])
+        self.assertEqual(anc_doc["pinned_baseline_sha256"], p2["proposed_sha256"])
+
+        # Roll back ENTIRE state volume to v1 (where retired Owner A was in current/goal.json!).
+        shutil.rmtree(st)
+        shutil.copytree(v1_state_backup, st, symlinks=True)
+        os.chmod(os.fspath(st), 0o700)
+
+        t3 = t2 + datetime.timedelta(minutes=5)
+        with self.assertRaises(_DV.DeviceValidateError) as cm_rb:
+            _DV.issue_recovery_nonce_for_device(st, allow_same_fs_anchor=True, now=t3)
+        self.assertEqual(cm_rb.exception.code, "recovery_baseline_rollback")
+
+        # Restore v2 state volume (matching pinned baseline) with approval store lost:
+        shutil.rmtree(st)
+        shutil.copytree(v2_state_backup, st, symlinks=True)
+        os.chmod(os.fspath(st), 0o700)
+        shutil.rmtree(st / "approval")
+
+        rn = _DV.issue_recovery_nonce_for_device(st, allow_same_fs_anchor=True, now=t3)
+        # Retired Owner A MUST be refused (`signer_not_owner`)!
+        retired_rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "proposed_sha256": rn["baseline_sha256"],
+                "nonce": rn["nonce"],
+                "approval_seq": 1,
+                "briefing_sha256": rn["recovery_action_sha256"],
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+            },
+        )
+        with self.assertRaises(_DV.DeviceValidateError) as cm_ret:
+            _DV.recover_approval_store(st, record_bytes=retired_rec, allow_same_fs_anchor=True, now=t3)
+        self.assertEqual(cm_ret.exception.code, "signer_not_owner")
+
+        # Current Owner B SUCCEEDS!
+        cur_rec = _sign_approval_record(
+            self.other_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.other_key,
+                "sig_alg": "ed25519",
+                "proposed_sha256": rn["baseline_sha256"],
+                "nonce": rn["nonce"],
+                "approval_seq": 1,
+                "briefing_sha256": rn["recovery_action_sha256"],
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+            },
+        )
+        recov = _DV.recover_approval_store(st, record_bytes=cur_rec, allow_same_fs_anchor=True, now=t3)
+        self.assertEqual(recov["status"], "recovered")
+        self.assertEqual(recov["signer"], self.other_key)
+
+    def test_r4_h3_output_path_preserves_original_walk_and_rejects_untrusted_ancestor(self) -> None:
+        real_dst = self.td / "r4_h3_real_dst"
+        real_dst.mkdir(mode=0o700)
+        untrusted = self.td / "r4_h3_untrusted_0777"
+        untrusted.mkdir(mode=0o755)
+        os.chmod(os.fspath(untrusted), 0o777)
+        link_parent = untrusted / "escape_link"
+        os.symlink(os.fspath(real_dst), os.fspath(link_parent))
+
+        # 1. Symlink final parent MUST be refused (never silently resolved via realpath)!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_sym:
+            _DV._resolve_output_abs_path(link_parent / "proj.json", label="projection_out")
+        self.assertEqual(cm_sym.exception.code, "integrity_error")
+
+        # 2. Nested subdir beneath symlink in untrusted world-writable ancestor (root euid=0 simulation) MUST refuse!
+        sub_real = real_dst / "sub"
+        sub_real.mkdir(mode=0o700)
+        orig_geteuid = os.geteuid
+        try:
+            os.geteuid = lambda: 0  # type: ignore[assignment]
+            with self.assertRaises(_DV.DeviceValidateError) as cm_root:
+                _DV._resolve_output_abs_path(link_parent / "sub" / "proj.json", label="projection_out")
+            self.assertEqual(cm_root.exception.code, "integrity_error")
+        finally:
+            os.geteuid = orig_geteuid  # type: ignore[assignment]
+
+    def test_r4_h4_hold_display_binding_blocks_unconfirmed_accept_replacement_hold_and_alternate_release(self) -> None:
+        st, _anc = self._init_consented_device("state_r4_h4")
+        proj_out = self.td / "r4_h4_proj.json"
+        g1 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--v1"],
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r1 = _cut_release(self.td / "r4_h4_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        p1 = self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        en = _DV.issue_enrollment_nonce_for_device(
+            st,
+            grant_id="hw-r4",
+            mode="hold-window",
+            covered_signers=[self.advisor_key],
+            grant_class="ordinary",
+            developer_mode=False,
+            ceremony_level="ordinary",
+            hold_seconds=30,
+            not_after="2027-01-01T00:00:00Z",
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        en_rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-enrollment",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "grant_id": "hw-r4",
+                "generation": 1,
+                "grant_state": "active",
+                "nonce": en["nonce"],
+                "mode": "hold-window",
+                "covered_signers": [self.advisor_key],
+                "class": "ordinary",
+                "developer_mode": False,
+                "hold_seconds": 30,
+                "not_after": "2027-01-01T00:00:00Z",
+            },
+        )
+        _DV.enroll_standing_grant(st, record_bytes=en_rec, allow_same_fs_anchor=True, now=t2)
+
+        # Two valid releases (r2 v2, r2_alt v3) with IDENTICAL host goal & policy, DIFFERENT targets metadata!
+        t3 = t2 + datetime.timedelta(minutes=5)
+        g2 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--v2-hold"],
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r2 = _cut_release(self.td / "r4_h4_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=t3)
+        r2_alt = _cut_release(
+            self.td / "r4_h4_r2_alt",
+            kr=self.kr,
+            release_version=3,
+            policy_tar_bytes=self.pt,
+            goal_bytes=g2,
+            extra_targets={"targets/other.goal.json": b'{"other":3}'},
+            now=t3,
+        )
+        g2_sha = _AE.canonical_sha256(json.loads(g2.decode("utf-8")))
+        app1 = _sign_approval_record(
+            self.advisor_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-application",
+                "host": HOST_KEY,
+                "signer": self.advisor_key,
+                "sig_alg": "ed25519",
+                "grant_id": "hw-r4",
+                "generation": 1,
+                "application_seq": 1,
+                "enrollment_nonce": en["nonce"],
+                "baseline_sha256": p1["proposed_sha256"],
+                "proposed_sha256": g2_sha,
+                "ceremony_class": "ordinary",
+            },
+        )
+        # 1. accept --display-confirmed WITHOUT briefing_sha256 MUST refuse!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_nodig:
+            _DV.accept_release(
+                st,
+                release_source=r2,
+                record_bytes=app1,
+                projection_out=proj_out,
+                display_confirmed=True,
+                now_mono=10.0,
+                boot_epoch="boot-1",
+                allow_same_fs_anchor=True,
+                now=t3,
+            )
+        self.assertEqual(cm_nodig.exception.code, "usage_error")
+
+        # 2. Create hold_1, show it, then replace hold via revoke+re-enroll (new grant) -> replacement hold_2!
+        h1 = _DV.accept_release(st, release_source=r2, record_bytes=app1, projection_out=proj_out, allow_same_fs_anchor=True, now=t3)
+        show1 = _DV.render_hold_briefing_for_device(st, release_source=r2, allow_same_fs_anchor=True, now=t3)
+        old_hold_id = show1["hold_id"]
+        self.assertEqual(old_hold_id, h1["hold_id"])
+
+        # Revoke hw-r4 (cancels hold_1 without adding persisted_reject) and enroll hw-r4-b to create replacement hold_2!
+        rev1 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-enrollment",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "grant_id": "hw-r4",
+                "generation": 2,
+                "grant_state": "revoked",
+            },
+        )
+        _DV.enroll_standing_grant(st, record_bytes=rev1, allow_same_fs_anchor=True, now=t3)
+        en2 = _DV.issue_enrollment_nonce_for_device(
+            st,
+            grant_id="hw-r4-b",
+            mode="hold-window",
+            covered_signers=[self.advisor_key],
+            grant_class="ordinary",
+            developer_mode=False,
+            ceremony_level="ordinary",
+            hold_seconds=30,
+            not_after="2027-01-01T00:00:00Z",
+            allow_same_fs_anchor=True,
+            now=t3,
+        )
+        en2_rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-enrollment",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "grant_id": "hw-r4-b",
+                "generation": 1,
+                "grant_state": "active",
+                "nonce": en2["nonce"],
+                "mode": "hold-window",
+                "covered_signers": [self.advisor_key],
+                "class": "ordinary",
+                "developer_mode": False,
+                "hold_seconds": 30,
+                "not_after": "2027-01-01T00:00:00Z",
+            },
+        )
+        _DV.enroll_standing_grant(st, record_bytes=en2_rec, allow_same_fs_anchor=True, now=t3)
+        app2 = _sign_approval_record(
+            self.advisor_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-application",
+                "host": HOST_KEY,
+                "signer": self.advisor_key,
+                "sig_alg": "ed25519",
+                "grant_id": "hw-r4-b",
+                "generation": 1,
+                "application_seq": 1,
+                "enrollment_nonce": en2["nonce"],
+                "baseline_sha256": p1["proposed_sha256"],
+                "proposed_sha256": g2_sha,
+                "ceremony_class": "ordinary",
+            },
+        )
+        h2 = _DV.accept_release(st, release_source=r2, record_bytes=app2, projection_out=proj_out, allow_same_fs_anchor=True, now=t3)
+        self.assertNotEqual(h2["hold_id"], old_hold_id)
+
+        # Delayed hold-confirm referencing old_hold_id MUST refuse (`hold_id_mismatch`)!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_hid:
+            _DV.confirm_hold_display_for_device(
+                st,
+                release_source=r2,
+                briefing_sha256=show1["briefing_sha256"],
+                hold_id=old_hold_id,
+                now_mono=100.0,
+                boot_epoch="boot-1",
+                allow_same_fs_anchor=True,
+                now=t3,
+            )
+        self.assertEqual(cm_hid.exception.code, "hold_id_mismatch")
+
+        # Confirm replacement hold_2 against r2!
+        show2 = _DV.render_hold_briefing_for_device(st, release_source=r2, allow_same_fs_anchor=True, now=t3)
+        _DV.confirm_hold_display_for_device(
+            st,
+            release_source=r2,
+            briefing_sha256=show2["briefing_sha256"],
+            hold_id=h2["hold_id"],
+            now_mono=100.0,
+            boot_epoch="boot-1",
+            allow_same_fs_anchor=True,
+            now=t3,
+        )
+
+        # 3. Completing hold_2 with alternate valid release r2_alt (same goal, different targets) MUST refuse (`hold_display_mismatch`)!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_alt:
+            _DV.complete_hold_for_device(
+                st,
+                release_source=r2_alt,
+                hold_id=h2["hold_id"],
+                projection_out=proj_out,
+                now_mono=135.0,
+                boot_epoch="boot-1",
+                allow_same_fs_anchor=True,
+                now=t3,
+            )
+        self.assertEqual(cm_alt.exception.code, "hold_display_mismatch")
+
+        # Completing with exact displayed release r2 + hold_id SUCCEEDS!
+        done = _DV.complete_hold_for_device(
+            st,
+            release_source=r2,
+            hold_id=h2["hold_id"],
+            projection_out=proj_out,
+            now_mono=135.0,
+            boot_epoch="boot-1",
+            allow_same_fs_anchor=True,
+            now=t3,
+        )
+        self.assertEqual(done["status"], "applied")
+
+    def test_r4_h5_reestablish_never_overwrites_foreign_witness_and_preserves_corrupt_anchor(self) -> None:
+        st, anc = self._init_consented_device("state_r4_h5")
+        assert anc is not None
+        proj_out = self.td / "r4_h5_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r4_h5_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        # Replace anchor with a healthy witness belonging to a DIFFERENT host!
+        foreign_host_key = "ed25519:" + "f" * 64
+        foreign_doc = {
+            "host_key": foreign_host_key,
+            "enrolled": True,
+            "pinned_baseline_sha256": None,
+            "pinned_owners": [self.other_key],
+            "recovery_epoch": 0,
+            "recovery_challenge": None,
+            "store_generation": 7,
+            "store_sha256": "b" * 64,
+        }
+        foreign_bytes = _AE.jcs_dumps(foreign_doc)
+        anc.write_bytes(foreign_bytes)
+        os.chmod(os.fspath(anc), 0o600)
+
+        # Re-establish MUST ALWAYS refuse anchor_host_mismatch and leave foreign witness byte-identical!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_for:
+            _DV.issue_recovery_nonce_for_device(st, reestablish_anchor=True, allow_same_fs_anchor=True, now=NOW)
+        self.assertEqual(cm_for.exception.code, "anchor_host_mismatch")
+        self.assertEqual(anc.read_bytes(), foreign_bytes)
+        self.assertFalse((anc.parent / f"{anc.name}.reestablish-challenge").exists())
+
+        # Now replace with corrupt non-foreign bytes; recover-nonce --reestablish-anchor preserves corrupt file untouched!
+        corrupt_bytes = b"{corrupt-anchor-evidence"
+        anc.write_bytes(corrupt_bytes)
+        os.chmod(os.fspath(anc), 0o600)
+        shutil.rmtree(st / "approval")
+
+        rn = _DV.issue_recovery_nonce_for_device(st, reestablish_anchor=True, allow_same_fs_anchor=True, now=NOW)
+        self.assertEqual(anc.read_bytes(), corrupt_bytes)
+
+        # Owner-signed re-establish recovery preserves corrupt bytes at backup path and writes healthy witness!
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "proposed_sha256": rn["baseline_sha256"],
+                "nonce": rn["nonce"],
+                "approval_seq": 1,
+                "briefing_sha256": rn["recovery_action_sha256"],
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+            },
+        )
+        out = _DV.recover_approval_store(st, record_bytes=rec, reestablish_anchor=True, allow_same_fs_anchor=True, now=NOW)
+        self.assertEqual(out["status"], "recovered")
+        self.assertIsNotNone(out["preserved_corrupt_anchor"])
+        self.assertEqual(Path(out["preserved_corrupt_anchor"]).read_bytes(), corrupt_bytes)
+
+    def test_r4_m1_recovery_refuses_ordinary_baseline_acceptance_without_action_digest(self) -> None:
+        st, _anc = self._init_consented_device("state_r4_m1")
+        proj_out = self.td / "r4_m1_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r4_m1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+        shutil.rmtree(st / "approval")
+
+        rn = _DV.issue_recovery_nonce_for_device(st, allow_same_fs_anchor=True, now=NOW)
+        # Ordinary baseline accept OMITTING briefing_sha256 MUST refuse (`missing_recovery_binding`)!
+        plain_accept = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "proposed_sha256": rn["baseline_sha256"],
+                "nonce": rn["nonce"],
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+            },
+        )
+        with self.assertRaises(_DV.DeviceValidateError) as cm_miss:
+            _DV.recover_approval_store(st, record_bytes=plain_accept, allow_same_fs_anchor=True, now=NOW)
+        self.assertEqual(cm_miss.exception.code, "missing_recovery_binding")
+
+    def test_r4_m2_recover_nonce_on_never_enrolled_push_device_leaves_mode_and_anchor_unchanged(self) -> None:
+        st, anc = self._init_consented_device("state_r4_m2")
+        assert anc is not None
+        proj_out = self.td / "r4_m2_proj.json"
+        g1 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--op1"],
+            tier="operator",
+            local_yes_required=False,
+            owner_key=None,
+        )
+        r1 = _cut_release(self.td / "r4_m2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        _DV.verify_and_apply_release(st, release_source=r1, projection_out=proj_out, allow_same_fs_anchor=True, now=NOW)
+
+        with self.assertRaises(_DV.DeviceValidateError) as cm_ne:
+            _DV.issue_recovery_nonce_for_device(st, allow_same_fs_anchor=True, now=NOW)
+        self.assertEqual(cm_ne.exception.code, "not_enrolled")
+        self.assertFalse(anc.exists())
+
+        # Push-only apply and run STILL succeed unchanged!
+        t2 = NOW + datetime.timedelta(minutes=5)
+        g2 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--op2"],
+            tier="operator",
+            local_yes_required=False,
+            owner_key=None,
+        )
+        r2 = _cut_release(self.td / "r4_m2_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=t2)
+        res2 = _DV.verify_and_apply_release(st, release_source=r2, projection_out=proj_out, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(res2["status"], "applied")
+        rc, _ = _DV.run_converge(
+            st, projection_out=proj_out, command=[sys.executable, "-I", "-S", "-c", "pass"], allow_same_fs_anchor=True
+        )
+        self.assertEqual(rc, 0)
+
+    def test_r4_m3_abandoned_nonces_expire_and_invalidate_safely_unblocking_issuance(self) -> None:
+        st, _anc = self._init_consented_device("state_r4_m3")
+        proj_out = self.td / "r4_m3_proj.json"
+        g1 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--v1"],
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r1 = _cut_release(self.td / "r4_m3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        p1 = self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        g2 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--v2"],
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r2 = _cut_release(self.td / "r4_m3_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=NOW)
+        cfg = _DV._load_device_config(st)
+        store = _DV._open_approval_store(st, cfg, create_if_missing=False, allow_same_fs_anchor=True)
+        enforcer = _AE.ApprovalEnforcer(HOST_KEY, store)
+        prop_sha = _AE.canonical_sha256(json.loads(g2.decode("utf-8")))
+
+        # Fill table to 256 at NOW.
+        first_nonce = enforcer.issue_per_change_nonce(proposed_sha256=prop_sha, ceremony_class="ordinary", now_utc=NOW)
+        for _ in range(_AE.MAX_OUTSTANDING_NONCES - 1):
+            enforcer.issue_per_change_nonce(proposed_sha256=prop_sha, ceremony_class="ordinary", now_utc=NOW)
+        with self.assertRaises(_AE.EnforcementError) as cm_full:
+            enforcer.issue_per_change_nonce(proposed_sha256=prop_sha, ceremony_class="ordinary", now_utc=NOW)
+        self.assertEqual(cm_full.exception.code, "too_many_outstanding_nonces")
+
+        # 1. Explicit safe invalidation unblocks issuance immediately AND invalidated old nonce stays dead!
+        pruned = _DV.invalidate_nonces_for_device(st, all_nonces=True, allow_same_fs_anchor=True, now=NOW)
+        self.assertEqual(pruned["removed"], _AE.MAX_OUTSTANDING_NONCES)
+        stale_rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "baseline_sha256": p1["proposed_sha256"],
+                "proposed_sha256": prop_sha,
+                "nonce": first_nonce,
+                "approval_seq": 2,
+                "verdict": "accept",
+                "ceremony_class": "ordinary",
+            },
+        )
+        with self.assertRaises(_DV.DeviceValidateError) as cm_dead:
+            _DV.accept_release(st, release_source=r2, record_bytes=stale_rec, projection_out=proj_out, allow_same_fs_anchor=True, now=NOW)
+        self.assertEqual(cm_dead.exception.code, "unknown_or_consumed_nonce")
+
+        # 2. Fill to 256 again -> advancing clock past TTL automatically prunes expired nonces on new issuance!
+        for _ in range(_AE.MAX_OUTSTANDING_NONCES):
+            enforcer.issue_per_change_nonce(proposed_sha256=prop_sha, ceremony_class="ordinary", now_utc=NOW)
+        after_ttl = NOW + datetime.timedelta(seconds=_AE.DEFAULT_NONCE_TTL_SECONDS + 1)
+        fresh_en = _DV.issue_enrollment_nonce_for_device(
+            st,
+            grant_id="g-after-ttl",
+            mode="standing-approval",
+            covered_signers=[self.advisor_key],
+            grant_class="ordinary",
+            developer_mode=False,
+            ceremony_level="ordinary",
+            not_after="2027-01-01T00:00:00Z",
+            allow_same_fs_anchor=True,
+            now=after_ttl,
+        )
+        self.assertEqual(fresh_en["status"], "issued")
+
+    def test_r4_m4_enrollment_preflight_refuses_expired_not_after_without_provisioning(self) -> None:
+        st, anc = self._init_consented_device("state_r4_m4")
+        assert anc is not None
+        proj_out = self.td / "r4_m4_proj.json"
+        g1 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--op1"],
+            tier="operator",
+            local_yes_required=False,
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r1 = _cut_release(self.td / "r4_m4_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        _DV.verify_and_apply_release(st, release_source=r1, projection_out=proj_out, allow_same_fs_anchor=True, now=NOW)
+
+        past_not_after = _TUF.format_utc_timestamp(NOW - datetime.timedelta(seconds=5))
+        with self.assertRaises(_DV.DeviceValidateError) as cm_exp:
+            _DV.issue_enrollment_nonce_for_device(
+                st,
+                grant_id="g-past",
+                mode="standing-approval",
+                covered_signers=[self.advisor_key],
+                grant_class="ordinary",
+                developer_mode=False,
+                ceremony_level="ordinary",
+                not_after=past_not_after,
+                allow_same_fs_anchor=True,
+                now=NOW,
+            )
+        self.assertEqual(cm_exp.exception.code, "enrollment_expired")
+        self.assertFalse((st / "approval").exists())
+        self.assertFalse((st / "consent-enrolled.json").exists())
+        self.assertFalse(anc.exists())
+
+        # Legacy push-only mode remains completely intact!
+        t2 = NOW + datetime.timedelta(minutes=5)
+        g2 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--op2"],
+            tier="operator",
+            local_yes_required=False,
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r2 = _cut_release(self.td / "r4_m4_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=t2)
+        res2 = _DV.verify_and_apply_release(st, release_source=r2, projection_out=proj_out, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(res2["status"], "applied")
+
+    def test_r4_m5_clock_crossing_grant_expiry_during_verification_refused_at_decision(self) -> None:
+        st, _anc = self._init_consented_device("state_r4_m5")
+        proj_out = self.td / "r4_m5_proj.json"
+        g1 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--v1"],
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r1 = _cut_release(self.td / "r4_m5_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        p1 = self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        t_exp = NOW + datetime.timedelta(minutes=10)
+        t_exp_s = _TUF.format_utc_timestamp(t_exp)
+        en = _DV.issue_enrollment_nonce_for_device(
+            st,
+            grant_id="g-boundary",
+            mode="standing-approval",
+            covered_signers=[self.advisor_key],
+            grant_class="ordinary",
+            developer_mode=False,
+            ceremony_level="ordinary",
+            not_after=t_exp_s,
+            allow_same_fs_anchor=True,
+            now=NOW,
+        )
+        en_rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-enrollment",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "grant_id": "g-boundary",
+                "generation": 1,
+                "grant_state": "active",
+                "nonce": en["nonce"],
+                "mode": "standing-approval",
+                "covered_signers": [self.advisor_key],
+                "class": "ordinary",
+                "developer_mode": False,
+                "not_after": t_exp_s,
+            },
+        )
+        _DV.enroll_standing_grant(st, record_bytes=en_rec, allow_same_fs_anchor=True, now=NOW)
+
+        g2 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--v2"],
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r2 = _cut_release(self.td / "r4_m5_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=NOW)
+        app_rec = _sign_approval_record(
+            self.advisor_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-application",
+                "host": HOST_KEY,
+                "signer": self.advisor_key,
+                "sig_alg": "ed25519",
+                "grant_id": "g-boundary",
+                "generation": 1,
+                "application_seq": 1,
+                "enrollment_nonce": en["nonce"],
+                "baseline_sha256": p1["proposed_sha256"],
+                "proposed_sha256": _AE.canonical_sha256(json.loads(g2.decode("utf-8"))),
+                "ceremony_class": "ordinary",
+            },
+        )
+        # Clock returns t_exp - 1s at verify entry, then t_exp + 1s immediately before locked grant decision!
+        ticks = iter([t_exp - datetime.timedelta(seconds=1), t_exp + datetime.timedelta(seconds=1)])
+        with self.assertRaises(_DV.DeviceValidateError) as cm_exp:
+            _DV.accept_release(
+                st,
+                release_source=r2,
+                record_bytes=app_rec,
+                projection_out=proj_out,
+                allow_same_fs_anchor=True,
+                clock_fn=lambda: next(ticks),
+            )
+        self.assertEqual(cm_exp.exception.code, "grant_expired")
+
+    def test_r4_m6_reconcile_ordinary_activation_refuses_same_goal_from_different_release(self) -> None:
+        st, _anc = self._init_consented_device("state_r4_m6")
+        proj_out = self.td / "r4_m6_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r4_m6_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        # Cut TWO valid releases (r2 v2, r3 v3) with IDENTICAL laptop1 goal & policy!
+        t2 = NOW + datetime.timedelta(minutes=5)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r4_m6_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=t2)
+        r3 = _cut_release(
+            self.td / "r4_m6_r3",
+            kr=self.kr,
+            release_version=3,
+            policy_tar_bytes=self.pt,
+            goal_bytes=g2,
+            extra_targets={"targets/other.goal.json": b'{"other":3}'},
+            now=t2,
+        )
+
+        # Build an internally valid on-device generation + HWM for r3 in a separate shadow device to transplant!
+        st_shadow, _ = self._init_consented_device("state_r4_m6_shadow")
+        self._adopt_v1(st_shadow, rel_dir=r1, proj_out=self.td / "sh_proj.json")
+        p_sh = _DV.propose_release(st_shadow, release_source=r3, allow_same_fs_anchor=True, now=t2)
+        rec_sh = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "baseline_sha256": p_sh["baseline_sha256"],
+                "proposed_sha256": p_sh["proposed_sha256"],
+                "nonce": p_sh["nonce"],
+                "approval_seq": 2,
+                "briefing_sha256": p_sh["briefing_sha256"],
+                "verdict": "accept",
+                "ceremony_class": "ordinary",
+            },
+        )
+        _DV.accept_release(
+            st_shadow, release_source=r3, record_bytes=rec_sh, projection_out=self.td / "sh_proj.json", allow_same_fs_anchor=True, now=t2
+        )
+
+        # On real device, start accept for r2 and interrupt before apply!
+        p2 = _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        rec2 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "baseline_sha256": p2["baseline_sha256"],
+                "proposed_sha256": p2["proposed_sha256"],
+                "nonce": p2["nonce"],
+                "approval_seq": 2,
+                "briefing_sha256": p2["briefing_sha256"],
+                "verdict": "accept",
+                "ceremony_class": "ordinary",
+            },
+        )
+        with self.assertRaises(RuntimeError):
+            _DV.accept_release(
+                st,
+                release_source=r2,
+                record_bytes=rec2,
+                projection_out=proj_out,
+                allow_same_fs_anchor=True,
+                now=t2,
+                before_apply_hook=lambda: (_ for _ in ()).throw(RuntimeError("cut before apply")),
+            )
+
+        # Transplant internally valid r3 gen + current + hwm.json (same goal hash as r2, different release v3!).
+        shutil.rmtree(st / "gen")
+        shutil.copytree(st_shadow / "gen", st / "gen", symlinks=True)
+        (st / "current").unlink()
+        os.symlink(os.readlink(os.fspath(st_shadow / "current")), os.fspath(st / "current"))
+        (st / "hwm.json").write_bytes((st_shadow / "hwm.json").read_bytes())
+
+        # Reconcile MUST refuse (`reconcile_ambiguous`) and keep pending_actuation intact!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_amb:
+            _DV.reconcile_device_actuation(st, applied="auto", allow_same_fs_anchor=True)
+        self.assertEqual(cm_amb.exception.code, "reconcile_ambiguous")
+        st_still = _DV.get_device_status(st, allow_same_fs_anchor=True, now=t2)
+        self.assertIsNotNone(st_still["approval_store"]["pending_actuation_id"])
+
+    def test_r4_l1_hold_show_is_strictly_non_mutating_on_state_lock(self) -> None:
+        st, _anc = self._init_consented_device("state_r4_l1")
+        proj_out = self.td / "r4_l1_proj.json"
+        g1 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--v1"],
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r1 = _cut_release(self.td / "r4_l1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        p1 = self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        en = _DV.issue_enrollment_nonce_for_device(
+            st,
+            grant_id="hw-l1",
+            mode="hold-window",
+            covered_signers=[self.advisor_key],
+            grant_class="ordinary",
+            developer_mode=False,
+            ceremony_level="ordinary",
+            hold_seconds=30,
+            not_after="2027-01-01T00:00:00Z",
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        en_rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-enrollment",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "grant_id": "hw-l1",
+                "generation": 1,
+                "grant_state": "active",
+                "nonce": en["nonce"],
+                "mode": "hold-window",
+                "covered_signers": [self.advisor_key],
+                "class": "ordinary",
+                "developer_mode": False,
+                "hold_seconds": 30,
+                "not_after": "2027-01-01T00:00:00Z",
+            },
+        )
+        _DV.enroll_standing_grant(st, record_bytes=en_rec, allow_same_fs_anchor=True, now=t2)
+        g2 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--v2"],
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r2 = _cut_release(self.td / "r4_l1_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=t2)
+        app = _sign_approval_record(
+            self.advisor_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-application",
+                "host": HOST_KEY,
+                "signer": self.advisor_key,
+                "sig_alg": "ed25519",
+                "grant_id": "hw-l1",
+                "generation": 1,
+                "application_seq": 1,
+                "enrollment_nonce": en["nonce"],
+                "baseline_sha256": p1["proposed_sha256"],
+                "proposed_sha256": _AE.canonical_sha256(json.loads(g2.decode("utf-8"))),
+                "ceremony_class": "ordinary",
+            },
+        )
+        _DV.accept_release(st, release_source=r2, record_bytes=app, projection_out=proj_out, allow_same_fs_anchor=True, now=t2)
+
+        # 1. Permissive lock mode (0o644) MUST remain unchanged after hold-show!
+        lock_file = st / "lock"
+        os.chmod(os.fspath(lock_file), 0o644)
+        entries_before = sorted(os.listdir(os.fspath(st)))
+        show = _DV.render_hold_briefing_for_device(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(show["status"], "hold_briefing")
+        self.assertEqual(os.stat(os.fspath(lock_file)).st_mode & 0o777, 0o644)
+        self.assertEqual(sorted(os.listdir(os.fspath(st))), entries_before)
+
+        # 2. Missing lock MUST fail closed (`integrity_error`) WITHOUT recreating lock!
+        lock_file.unlink()
+        with self.assertRaises(_DV.DeviceValidateError) as cm_ml:
+            _DV.render_hold_briefing_for_device(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_ml.exception.code, "integrity_error")
+        self.assertFalse(lock_file.exists())
 
 
 if __name__ == "__main__":

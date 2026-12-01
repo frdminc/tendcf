@@ -931,6 +931,7 @@ def _atomic_write_file(
 MAX_ANCHOR_FILE_BYTES = 65536
 MAX_STORE_FILE_BYTES = 16 * 1024 * 1024
 MAX_OUTSTANDING_NONCES = 256
+DEFAULT_NONCE_TTL_SECONDS = 86400
 
 
 def _open_dir_fd_nofollow(directory: Path, *, require_owned: bool = True, require_private: bool = False) -> int:
@@ -2378,7 +2379,8 @@ class ApprovalEnforcer:
         self._check_utc_clock_monotonic(state, now_dt)
         state["last_seen_utc"] = format_utc_timestamp(now_dt)
 
-    def _is_expired(self, not_after_str: str | None, now_dt: datetime.datetime) -> bool:
+    @staticmethod
+    def _is_expired(not_after_str: str | None, now_dt: datetime.datetime) -> bool:
         if not_after_str is None:
             return False
         expiry_dt = parse_utc_timestamp(not_after_str, field="not_after")
@@ -2569,6 +2571,7 @@ class ApprovalEnforcer:
         hold_seconds: int | None = None,
         not_after: str | None = None,
         baseline_goal: dict[str, Any] | None = None,
+        now_utc: datetime.datetime | str | None = None,
     ) -> None:
         """Validate standing-enrollment scope & ceremony parameters BEFORE any state mutation/provisioning (M7)."""
         if not isinstance(grant_id, str) or not GRANT_ID_RE.match(grant_id):
@@ -2608,6 +2611,8 @@ class ApprovalEnforcer:
             raise TrustRootError("host_key_in_covered_signers", "device host key may never be a covered signer")
         if not_after is not None:
             parse_utc_timestamp(not_after, field="not_after")
+            if now_utc is not None and ApprovalEnforcer._is_expired(not_after, _coerce_utc(now_utc)):
+                raise ScopeError("enrollment_expired", f"requested not_after {not_after!r} is already expired")
         if mode in ("standing-approval", "hold-window") and not_after is None:
             raise ScopeError("missing_not_after", f"mode {mode!r} requires not_after (R4)")
         if developer_mode:
@@ -2634,6 +2639,94 @@ class ApprovalEnforcer:
                         f"non-developer covered signer {cs!r} must have role 'covered-signer' in baseline",
                     )
 
+    @staticmethod
+    def _is_nonce_expired(
+        entry: dict[str, Any],
+        now_dt: datetime.datetime,
+        *,
+        ttl_seconds: int = DEFAULT_NONCE_TTL_SECONDS,
+    ) -> bool:
+        issued_raw = entry.get("issued_at")
+        if not isinstance(issued_raw, str):
+            return False
+        try:
+            issued_dt = _parse_internal_utc_timestamp(issued_raw, field="issued_at")
+        except MalformedRecordError:
+            return True
+        return now_dt > (issued_dt + datetime.timedelta(seconds=ttl_seconds))
+
+    @classmethod
+    def _prune_expired_nonces_unlocked(
+        cls,
+        state: dict[str, Any],
+        now_dt: datetime.datetime,
+        *,
+        ttl_seconds: int = DEFAULT_NONCE_TTL_SECONDS,
+    ) -> int:
+        out = state["outstanding_nonces"]
+        expired_keys = [
+            k
+            for k, v in out.items()
+            if isinstance(v, dict) and cls._is_nonce_expired(v, now_dt, ttl_seconds=ttl_seconds)
+        ]
+        for k in expired_keys:
+            del out[k]
+        return len(expired_keys)
+
+    def invalidate_outstanding_nonces(
+        self,
+        *,
+        nonce: str | None = None,
+        before_utc: datetime.datetime | str | None = None,
+        all_nonces: bool = False,
+        now_utc: datetime.datetime | str | None = None,
+        ttl_seconds: int = DEFAULT_NONCE_TTL_SECONDS,
+    ) -> int:
+        """Safely invalidate abandoned outstanding nonces so they can never be used again (R4 M3)."""
+        if not all_nonces and nonce is None and before_utc is None and now_utc is None:
+            raise MalformedRecordError(
+                "invalid_prune_request",
+                "invalidate_outstanding_nonces requires nonce, before_utc, now_utc, or all_nonces=True",
+            )
+        before_dt = _coerce_utc(before_utc) if before_utc is not None else None
+        now_dt = _coerce_utc(now_utc) if now_utc is not None else None
+        with self.store.locked():
+            state = self.store.load_verified_unlocked()
+            self._ensure_no_pending_actuation(state)
+            if now_dt is not None:
+                self._check_utc_clock_monotonic(state, now_dt)
+            out = state["outstanding_nonces"]
+            removed = 0
+            if all_nonces:
+                removed = len(out)
+                out.clear()
+            else:
+                if nonce is not None:
+                    for k in list(out.keys()):
+                        if hmac.compare_digest(k.encode("utf-8"), nonce.encode("utf-8")):
+                            del out[k]
+                            removed += 1
+                            break
+                if before_dt is not None:
+                    for k in list(out.keys()):
+                        entry = out.get(k)
+                        issued_raw = entry.get("issued_at") if isinstance(entry, dict) else None
+                        if isinstance(issued_raw, str):
+                            try:
+                                if _parse_internal_utc_timestamp(issued_raw, field="issued_at") < before_dt:
+                                    del out[k]
+                                    removed += 1
+                            except MalformedRecordError:
+                                del out[k]
+                                removed += 1
+                if now_dt is not None:
+                    removed += self._prune_expired_nonces_unlocked(state, now_dt, ttl_seconds=ttl_seconds)
+            if removed > 0:
+                if now_dt is not None:
+                    self._advance_utc_clock(state, now_dt)
+                self.store.commit_unlocked(state)
+            return removed
+
     def issue_enrollment_nonce(
         self,
         *,
@@ -2646,6 +2739,7 @@ class ApprovalEnforcer:
         hold_seconds: int | None = None,
         not_after: str | None = None,
         now_utc: datetime.datetime | str | None = None,
+        nonce_ttl_seconds: int = DEFAULT_NONCE_TTL_SECONDS,
     ) -> str:
         """Issue and durably bind a >=128-bit single-use nonce for an owner enrollment ceremony."""
         if not isinstance(grant_id, str) or not GRANT_ID_RE.match(grant_id):
@@ -2687,18 +2781,22 @@ class ApprovalEnforcer:
         with self.store.locked():
             state = self.store.load_verified_unlocked()
             self._ensure_no_pending_actuation(state)
+            now_dt = _coerce_utc(now_utc) if now_utc is not None else None
+            if now_dt is not None:
+                self._check_utc_clock_monotonic(state, now_dt)
+                self._prune_expired_nonces_unlocked(state, now_dt, ttl_seconds=nonce_ttl_seconds)
             if len(state["outstanding_nonces"]) >= MAX_OUTSTANDING_NONCES:
                 raise ReplayError(
                     "too_many_outstanding_nonces",
                     f"outstanding_nonces reached cap {MAX_OUTSTANDING_NONCES}; consume or prune before issuing new nonces",
                 )
-            if now_utc is not None:
-                self._advance_utc_clock(state, _coerce_utc(now_utc))
+            if now_dt is not None:
+                self._advance_utc_clock(state, now_dt)
             nonce = generate_device_nonce()
             while nonce in state["outstanding_nonces"] or nonce in self.store._seen_nonces_memory:
                 nonce = generate_device_nonce()
             self.store._seen_nonces_memory.add(nonce)
-            state["outstanding_nonces"][nonce] = {
+            entry: dict[str, Any] = {
                 "record_kind": "standing-enrollment",
                 "host": self.host,
                 "grant_id": grant_id,
@@ -2710,6 +2808,9 @@ class ApprovalEnforcer:
                 "not_after": not_after,
                 "ceremony_level": ceremony_level,
             }
+            if now_dt is not None:
+                entry["issued_at"] = format_utc_timestamp(now_dt)
+            state["outstanding_nonces"][nonce] = entry
             self.store.commit_unlocked(state)
             return nonce
 
@@ -2720,6 +2821,7 @@ class ApprovalEnforcer:
         ceremony_class: str,
         now_utc: datetime.datetime | str | None = None,
         release_binding: dict[str, Any] | None = None,
+        nonce_ttl_seconds: int = DEFAULT_NONCE_TTL_SECONDS,
     ) -> str:
         """Issue and durably bind a >=128-bit single-use nonce for a per-change ceremony."""
         if not isinstance(proposed_sha256, str) or not SHA256_RE.match(proposed_sha256):
@@ -2732,13 +2834,17 @@ class ApprovalEnforcer:
         with self.store.locked():
             state = self.store.load_verified_unlocked()
             self._ensure_no_pending_actuation(state)
+            now_dt = _coerce_utc(now_utc) if now_utc is not None else None
+            if now_dt is not None:
+                self._check_utc_clock_monotonic(state, now_dt)
+                self._prune_expired_nonces_unlocked(state, now_dt, ttl_seconds=nonce_ttl_seconds)
             if len(state["outstanding_nonces"]) >= MAX_OUTSTANDING_NONCES:
                 raise ReplayError(
                     "too_many_outstanding_nonces",
                     f"outstanding_nonces reached cap {MAX_OUTSTANDING_NONCES}; consume or prune before issuing new nonces",
                 )
-            if now_utc is not None:
-                self._advance_utc_clock(state, _coerce_utc(now_utc))
+            if now_dt is not None:
+                self._advance_utc_clock(state, now_dt)
             nonce = generate_device_nonce()
             while nonce in state["outstanding_nonces"] or nonce in self.store._seen_nonces_memory:
                 nonce = generate_device_nonce()
@@ -2749,6 +2855,8 @@ class ApprovalEnforcer:
                 "proposed_sha256": proposed_sha256,
                 "ceremony_class": ceremony_class,
             }
+            if now_dt is not None:
+                entry["issued_at"] = format_utc_timestamp(now_dt)
             if release_binding is not None:
                 entry["release_binding"] = copy.deepcopy(release_binding)
             state["outstanding_nonces"][nonce] = entry
@@ -2992,6 +3100,11 @@ class ApprovalEnforcer:
                 )
 
             bound = state["outstanding_nonces"][matched_nonce_key]
+            if isinstance(bound, dict) and self._is_nonce_expired(bound, now_dt):
+                del state["outstanding_nonces"][matched_nonce_key]
+                self._advance_utc_clock(state, now_dt)
+                self.store.commit_unlocked(state)
+                raise NonceError("nonce_expired", "enrollment ceremony nonce has expired")
             if bound.get("record_kind") != "standing-enrollment" or bound.get("host") != self.host:
                 raise NonceError(
                     "nonce_scope_mismatch",
@@ -3145,6 +3258,7 @@ class ApprovalEnforcer:
         migrate_fn: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
         device_trust_comparable: bool = False,
         device_tx: dict[str, Any] | None = None,
+        display_binding: dict[str, Any] | None = None,
         before_replace_hook: Callable[[], None] | None = None,
         before_anchor_hook: Callable[[], None] | None = None,
         before_apply_hook: Callable[[], None] | None = None,
@@ -3381,7 +3495,7 @@ class ApprovalEnforcer:
             if effective_mode == "hold-window":
                 assert effective_hold_seconds is not None
                 hold_id = f"{grant_id}:{generation}:{app_seq}"
-                state["pending_holds"][actual_proposed_hash] = {
+                hold_entry: dict[str, Any] = {
                     "hold_id": hold_id,
                     "grant_id": grant_id,
                     "generation": generation,
@@ -3396,6 +3510,11 @@ class ApprovalEnforcer:
                     "hold_seconds": effective_hold_seconds,
                     "application_seq": app_seq,
                 }
+                if display_confirmed and display_binding is not None:
+                    bound_copy = copy.deepcopy(display_binding)
+                    bound_copy["hold_id"] = hold_id
+                    hold_entry["display_binding"] = bound_copy
+                state["pending_holds"][actual_proposed_hash] = hold_entry
                 self.store.commit_unlocked(
                     state,
                     before_replace_hook=before_replace_hook,
@@ -3448,10 +3567,14 @@ class ApprovalEnforcer:
         *,
         now_mono: float,
         boot_epoch: str,
-    ) -> None:
-        """Record trusted UI display confirmation to start a hold window's monotonic timer (Codex #6)."""
+        expected_hold_id: str | None = None,
+        display_binding: dict[str, Any] | None = None,
+    ) -> str:
+        """Record trusted UI display confirmation to start a hold window's monotonic timer (Codex #6 + R4 H4)."""
         mono = _coerce_mono(now_mono)
         epoch = _validate_boot_epoch(boot_epoch)
+        if display_binding is not None and not isinstance(display_binding, dict):
+            raise MalformedRecordError("invalid_display_binding", "display_binding must be a dict")
         with self.store.locked():
             state = self.store.load_verified_unlocked()
             self._ensure_no_pending_actuation(state)
@@ -3460,6 +3583,11 @@ class ApprovalEnforcer:
                 raise ReplayError(
                     "no_pending_hold",
                     f"no pending hold exists for {proposed_sha256!r}",
+                )
+            if expected_hold_id is not None and hold.get("hold_id") != expected_hold_id:
+                raise ReplayError(
+                    "hold_id_mismatch",
+                    f"pending hold_id {hold.get('hold_id')!r} != expected {expected_hold_id!r}",
                 )
             # Allow re-display after a reboot (boot_epoch change), refuse duplicate confirm on same epoch.
             if hold.get("displayed") is True and hold.get("boot_epoch") == epoch:
@@ -3470,8 +3598,15 @@ class ApprovalEnforcer:
             hold["displayed"] = True
             hold["first_shown_mono"] = mono
             hold["boot_epoch"] = epoch
+            if display_binding is not None:
+                bound_copy = copy.deepcopy(display_binding)
+                bound_copy["hold_id"] = hold["hold_id"]
+                hold["display_binding"] = bound_copy
+            else:
+                hold.pop("display_binding", None)
             self.store.commit_unlocked(state)
             self.prompt_count += 1
+            return str(hold["hold_id"])
 
     def complete_hold_window(
         self,
@@ -3486,6 +3621,8 @@ class ApprovalEnforcer:
         migrate_fn: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
         device_trust_comparable: bool = False,
         device_tx: dict[str, Any] | None = None,
+        expected_hold_id: str | None = None,
+        expected_display_binding: dict[str, Any] | None = None,
         before_apply_hook: Callable[[], None] | None = None,
         before_publish_hook: Callable[[], None] | None = None,
     ) -> ApplicationResult:
@@ -3508,6 +3645,11 @@ class ApprovalEnforcer:
                 raise ReplayError(
                     "no_pending_hold",
                     f"no pending hold exists for {proposed_sha256!r} (cancelled, revoked, or absent)",
+                )
+            if expected_hold_id is not None and hold.get("hold_id") != expected_hold_id:
+                raise ReplayError(
+                    "hold_id_mismatch",
+                    f"pending hold_id {hold.get('hold_id')!r} != expected {expected_hold_id!r}",
                 )
 
             def prune_dead_hold_and_commit() -> None:
@@ -3532,12 +3674,23 @@ class ApprovalEnforcer:
                 hold["displayed"] = False
                 hold["first_shown_mono"] = None
                 hold["boot_epoch"] = None
+                hold.pop("display_binding", None)
                 self._advance_utc_clock(state, now_dt)
                 self.store.commit_unlocked(state)
                 raise ClockRollbackError(
                     "monotonic_boot_epoch_mismatch",
                     f"boot_epoch changed during hold ({prev_epoch!r} -> {epoch!r}); display reset, re-show required",
                 )
+
+            if expected_display_binding is not None:
+                stored_binding = hold.get("display_binding")
+                exp_bound = copy.deepcopy(expected_display_binding)
+                exp_bound["hold_id"] = hold["hold_id"]
+                if not isinstance(stored_binding, dict) or not jcs_equal(stored_binding, exp_bound):
+                    raise ScopeError(
+                        "hold_display_mismatch",
+                        "held release identity or briefing digest does not match the displayed hold acknowledgment",
+                    )
 
             first_shown = _coerce_mono(hold["first_shown_mono"])
             if mono < first_shown:
@@ -4008,6 +4161,11 @@ class ApprovalEnforcer:
                     "per-change nonce is not an outstanding device-issued nonce",
                 )
             bound = state["outstanding_nonces"][matched_nonce_key]
+            if isinstance(bound, dict) and self._is_nonce_expired(bound, now_dt):
+                del state["outstanding_nonces"][matched_nonce_key]
+                self._advance_utc_clock(state, now_dt)
+                self.store.commit_unlocked(state)
+                raise NonceError("nonce_expired", "per-change ceremony nonce has expired")
             if (
                 bound.get("record_kind") != "per-change"
                 or bound.get("host") != self.host

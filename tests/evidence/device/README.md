@@ -220,23 +220,28 @@ Observation 2:
    refuse `consented` / `local_yes_required: true` goals (`consent_required`).
 2. Step 9 wires `tools/approval_enforce.py` directly into `tools/tendcf_validate.py`
    (`init --bootstrap-owner-key --rollback-anchor`, `configure-consent`, `propose`,
-   `accept`, `hold-show`, `hold-confirm --briefing-sha256`, `hold-complete`,
-   `refresh`, `enroll-nonce`, `enroll`, `reconcile --applied auto|true|false`,
-   `recover-nonce [--reestablish-anchor]`, `recover [--recovery-epoch]`, plus
-   strictly non-mutating `status` and `run` approval-store integrity, independent
-   enrollment witness, and baseline parity checks). Proposal release bindings live
-   inside the anchored `outstanding_nonces` entry, promised output destinations
-   (`projection_out`, `policy_symlink` resolved to canonical-parent absolute paths)
-   and transaction metadata live inside the anchored `pending_actuation.device_tx`
-   payload, and epoch-bound recovery challenges live inside the independent
-   rollback anchor itself — leaving zero unanchored sidecars on the state volume.
+   `accept`, `hold-show`, `hold-confirm --briefing-sha256 [--hold-id]`,
+   `hold-complete`, `refresh`, `enroll-nonce`, `enroll`, `prune-nonces`,
+   `reconcile --applied auto|true|false`, `recover-nonce [--reestablish-anchor]`,
+   `recover [--recovery-epoch] [--reestablish-anchor]`, plus strictly
+   non-mutating `status`, `hold-show`, and `run` approval-store integrity,
+   independent enrollment witness, and baseline parity checks). Proposal release
+   bindings live inside the anchored `outstanding_nonces` entry (with bounded
+   expiry and safe invalidation), promised output destinations (`projection_out`,
+   `policy_symlink` validated along their original ancestor walk without
+   `realpath` collapse) and full release/prior-release transaction metadata live
+   inside the anchored `pending_actuation.device_tx` payload, hold display
+   acknowledgments bind `(hold_id, targets_version, targets_sha256,
+   policy_tar_sha256, briefing_sha256)`, and epoch-bound recovery challenges plus
+   pinned baseline/owner authority live inside the independent rollback anchor
+   itself — leaving zero unanchored sidecars on the state volume.
    `reconcile --applied auto` inspects verified `hwm.json`, `current`, anchored
-   `pending_actuation.device_tx`, and all promised or supplied `projection_out` /
-   `policy_symlink` targets (idempotently rolling forward verified prepared
-   generations for both release activations and fleet-only metadata refreshes if
-   interrupted after HWM advance, refusing missing or divergent outputs on the
-   baseline branch, and failing closed with `reconcile_ambiguous` or
-   `reconcile_state_mismatch` otherwise).
+   `pending_actuation.device_tx` (verifying exact release identity and HWM on
+   both ordinary activations and fleet-only metadata refreshes), and all promised
+   or supplied `projection_out` / `policy_symlink` targets (idempotently rolling
+   forward verified prepared generations if interrupted after HWM advance,
+   refusing missing or divergent outputs on the baseline branch, and failing
+   closed with `reconcile_ambiguous` or `reconcile_state_mismatch` otherwise).
    Ordinary power-loss durability (fsynced directories, atomic swaps, and
    anchored roll-forward) is distinct from rollback resistance: Step 9 refuses
    same-filesystem file anchors (including injected `FileRollbackAnchor`
@@ -246,12 +251,17 @@ Observation 2:
    filesystem `st_dev` alone does not prove independent snapshot or backup
    policy, operators using a file-backed anchor must additionally ensure the
    anchor volume is excluded from state-volume snapshots/restores (or use a
-   hardware monotonic counter/TPM NV anchor) and supply `--rollback-anchor` in
-   daemon/wrapper invocations so even a full state-volume restore to a
-   pre-enrollment snapshot cannot bypass the anchor's enrollment witness. Loss
-   of an established approval store requires explicit owner-authenticated
-   recovery bound to the independent anchor's recovery epoch (`recover-nonce` +
-   `recover`) and never silently re-provisions.
+   hardware monotonic counter/TPM NV anchor) and pin the anchor locator outside
+   the state volume via `TENDCF_ROLLBACK_ANCHOR` or
+   `/etc/tendcf/rollback-anchor.path` (refusing any conflict with caller args or
+   `device-config.json`) so ordinary CLI invocations still discover the
+   independent witness even after a full state-volume restore. Loss of an
+   established approval store requires explicit owner-authenticated recovery
+   bound to the independent anchor's pinned owner authority, baseline commitment,
+   and recovery epoch (`recover-nonce` + `recover` with mandatory domain-specific
+   recovery digest), never overwrites a foreign host's witness, preserves any
+   corrupt file during explicit `--reestablish-anchor`, and never silently
+   re-provisions.
 3. What remains open for Observation 2 on the device path: running Observation 2
    through `tools/tendcf_validate.py` (`propose`/`accept`/`reconcile`/`run`) on
    a reserved disposable VM with a real reboot or power-off as the interruption
