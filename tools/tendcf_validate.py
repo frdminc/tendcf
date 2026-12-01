@@ -18280,10 +18280,12 @@ def run_converge(
             raise
           finally:
             try:
-                # R38 H1 + M4: Sample process-group liveness ONCE in teardown (requiring BOTH confirmed leader reap
-                # `proc.poll() is not None` AND definitive `ESRCH`!) and derive report fields from this exact decision.
+                # R44 M1 + R38 H1 + M4: Sample leader exit (`proc.poll()`) and process-group liveness ONCE at the
+                # teardown decision point and use that exact snapshot consistently for reaper handoff and reporting!
+                leader_rc = None if proc is None else proc.poll()
+                leader_reaped = command_started and (proc is None or leader_rc is not None)
                 pgroup_dead = proc is None or (
-                    proc.poll() is not None and _pgroup_liveness_state(proc.pid) == "dead"
+                    leader_rc is not None and _pgroup_liveness_state(proc.pid) == "dead"
                 )
                 staging_retained = not pgroup_dead
                 # R38 M2: Make closing `pin_ctrl_w` / `pin_ack_r` and reaping `pin_pid` unconditional even if the
@@ -18359,7 +18361,7 @@ def run_converge(
                             reaper_accepted = False
                             try:
                                 reaper_accepted = _CHILD_REAPER.accept(
-                                    proc=proc if (proc is not None and proc.poll() is None) else None,
+                                    proc=proc if (proc is not None and not leader_reaped) else None,
                                     pin_pid=handed_off_pin_pid,
                                 )
                             except Exception:
@@ -18370,7 +18372,7 @@ def run_converge(
                                     unconfirmed_cancel_details["pin_helper_pid"] = handed_off_pin_pid
                                 unconfirmed_cancel_details["reaper_assigned"] = reaper_accepted
                                 unconfirmed_cancel_details["reaper_owner"] = "tendcf_reaper" if reaper_accepted else "caller"
-                    elif not pgroup_dead and proc is not None and proc.poll() is None:
+                    elif not pgroup_dead and proc is not None and not leader_reaped:
                         try:
                             _CHILD_REAPER.ensure_started()
                             reaper_ok_nonlinux = _CHILD_REAPER.accept(proc=proc)
@@ -18425,8 +18427,9 @@ def run_converge(
                         expected_root_ino=run_dir_ino,
                         expected_cfkey_scratch_ino=run_cfkey_scratch_ino,
                     )
-                # R43 M1 + R42 M1 + R41 M2 + R40 M3: Build cleanup details strictly from the FINAL command, group,
-                # and helper states (stripping obsolete cleanup keys while preserving any unrelated error details!).
+                # R44 M1 + R43 M1 + R42 M1 + R41 M2 + R40 M3: Build cleanup details strictly from the single teardown
+                # snapshot (`leader_reaped`, `pgroup_dead`, `handed_off_pin_pid`), stripping obsolete cleanup keys
+                # while preserving any unrelated error details!
                 _cleanup_keys = (
                     "cancellation_pending",
                     "command_started",
@@ -18439,7 +18442,6 @@ def run_converge(
                     "reaper_assigned",
                     "reaper_owner",
                 )
-                leader_reaped = command_started and (proc is None or proc.returncode is not None)
                 if pgroup_dead and unconfirmed_cancel_exc is not None and handed_off_pin_pid is None:
                     if isinstance(unconfirmed_cancel_exc.details, dict):
                         cleaned_d = {k: v for k, v in unconfirmed_cancel_exc.details.items() if k not in _cleanup_keys}

@@ -25582,6 +25582,118 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             while not worker_exited_b.exists() and time.monotonic() < end_b:
                 time.sleep(0.02)
 
+        # Subcase C (R44 M1): Lone leader (no workers) still alive at teardown's single `proc.poll()`, then exits
+        # BEFORE `_CHILD_REAPER.accept(...)` runs -> teardown MUST NOT call `proc.poll()` a second time, MUST pass
+        # the command handle to `_CHILD_REAPER`, MUST report consistent `command_reaped=False` + `command_pid` +
+        # `cancellation_pending=True`, and `_CHILD_REAPER` then reaps both the leader and `pin_helper` cleanly!
+        stg_root_c = self.td / "r44_m1_stg_c"
+        stg_root_c.mkdir(mode=0o700)
+        stop_c = self.td / "r44_m1_c_stop"
+        lone_cmd_c = (
+            "import pathlib, time\n"
+            f"stop = pathlib.Path({str(stop_c)!r})\n"
+            "end = time.monotonic() + 15.0\n"
+            "while not stop.exists() and time.monotonic() < end: time.sleep(0.01)\n"
+        )
+        poll_calls_c = [0]
+        orig_write_c = _DV.os.write
+        leader_pid_box: list[int] = []
+        teardown_poll_count = [0]
+
+        def _timeout_exec_c(fd: int, timeout_s: float) -> bool:
+            poll_calls_c[0] += 1
+            if poll_calls_c[0] == 3:
+                return False
+            return orig_poll(fd, timeout_s)
+
+        def _keep_alive_and_count_polls_c(pgid: int, proc: subprocess.Popen[Any]) -> bool:
+            leader_pid_box.append(proc.pid)
+            orig_proc_poll = proc.poll
+
+            def _counted_poll() -> int | None:
+                if threading.current_thread().name != "tendcf-child-reaper":
+                    teardown_poll_count[0] += 1
+                return orig_proc_poll()
+
+            proc.poll = _counted_poll  # type: ignore[method-assign]
+            return False
+
+        def _exit_lone_leader_on_detach_c(fd: int, data: bytes) -> int:
+            n = orig_write_c(fd, data)
+            if data == b"DETACH\n" and leader_pid_box:
+                # Leader was alive at the single teardown poll; now let it exit into zombie BEFORE accept()!
+                stop_c.write_text("1", encoding="ascii")
+                dl_z = time.monotonic() + 3.0
+                while time.monotonic() < dl_z:
+                    try:
+                        st_txt = Path(f"/proc/{leader_pid_box[0]}/stat").read_text(encoding="ascii", errors="ignore")
+                        rp = st_txt.rfind(")")
+                        if rp != -1 and st_txt[rp + 2 : rp + 3] == "Z":
+                            break
+                    except OSError:
+                        break
+                    time.sleep(0.01)
+            return n
+
+        try:
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(stg_root_c)}),
+                mock.patch.object(_DV, "_poll_fd_readable", side_effect=_timeout_exec_c),
+                mock.patch.object(_DV, "_terminate_process_group", side_effect=_keep_alive_and_count_polls_c),
+                mock.patch.object(_DV.os, "write", side_effect=_exit_lone_leader_on_detach_c),
+                self.assertRaises(_DV.DeviceValidateError) as cm_c,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    command=[sys.executable, "-I", "-S", "-c", lone_cmd_c],
+                    verified_policy_env_contract=True,
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            exc_c = cm_c.exception
+            self.assertEqual(exc_c.code, "timeout")
+            self.assertEqual(len(leader_pid_box), 1)
+            leader_pid_c = leader_pid_box[0]
+            self.assertIsInstance(exc_c.details, dict)
+            assert exc_c.details is not None
+            self.assertTrue(exc_c.details["cancellation_pending"])
+            self.assertTrue(exc_c.details["command_started"])
+            self.assertFalse(exc_c.details["command_reaped"], "must reflect single teardown snapshot, not a 2nd poll!")
+            self.assertEqual(exc_c.details["command_pid"], leader_pid_c)
+            self.assertEqual(exc_c.details["command_pgid"], leader_pid_c)
+            self.assertTrue(exc_c.details["pin_helper_reap_pending"])
+            self.assertTrue(exc_c.details["reaper_assigned"])
+            self.assertEqual(exc_c.details["reaper_owner"], "tendcf_reaper")
+            pin_pid_c = exc_c.details["pin_helper_pid"]
+            stg_dir_c = Path(exc_c.details["staging_dir"])
+            # Wait for `_CHILD_REAPER` to reap both the lone leader and `pin_helper`!
+            dl_c = time.monotonic() + 5.0
+            pg_gone_c = False
+            pin_gone_c = False
+            while time.monotonic() < dl_c:
+                if not pg_gone_c:
+                    try:
+                        os.killpg(leader_pid_c, 0)
+                    except ProcessLookupError:
+                        pg_gone_c = True
+                if not pin_gone_c:
+                    try:
+                        os.kill(pin_pid_c, 0)
+                    except ProcessLookupError:
+                        pin_gone_c = True
+                if pg_gone_c and pin_gone_c:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(pg_gone_c, "persistent reaper must reap exited lone leader!")
+            self.assertTrue(pin_gone_c, "persistent reaper must reap pin_helper once lone leader is reaped!")
+            self.assertEqual(teardown_poll_count[0], 1, "caller teardown must call proc.poll() exactly once!")
+            ns_c = stg_root_c / f"{_DV._RUN_STAGING_NS_PREFIX}{os.geteuid()}"
+            _DV._reclaim_abandoned_run_staging_dirs(ns_c)
+            self.assertFalse(stg_dir_c.exists())
+        finally:
+            stop_c.write_text("1", encoding="ascii")
+
     def test_r37_m2_linux_partial_descriptor_allocation_emfile_leaks_zero_fds(self) -> None:
         from unittest import mock
 
