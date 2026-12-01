@@ -2811,6 +2811,124 @@ def _prune_old_generations(gen_root: Path, *, keep_active: str, max_retained: in
         _clear_gen_entry_mount_safe(abs_state, old_name)
 
 
+def _verify_generation_at_dfd(
+    gen_leaf_dfd: int,
+    *,
+    policy_dir_label: Path,
+    cfg: DeviceConfig,
+    eff_root: Any,
+    hwm: Any,
+    expected_gen_name: str,
+    require_hwm_match: bool = True,
+    err_code: str = "integrity_error",
+) -> tuple[GenerationMeta, dict[str, Any], bytes, bytes]:
+    """Shared descriptor-based cryptographic & content verifier for ordinary `current`, fast refresh, and roll-forward recovery (R33 H1/H2)."""
+    try:
+        meta_raw = _read_owned_regular_file_at_dfd(gen_leaf_dfd, "release-meta.json", max_bytes=262144, label="release-meta.json")
+        targets_bytes = _read_owned_regular_file_at_dfd(
+            gen_leaf_dfd, "targets.json", max_bytes=_TUF.MAX_METADATA_BYTES, label="targets.json"
+        )
+        goal_bytes = _read_owned_regular_file_at_dfd(gen_leaf_dfd, "goal.json", max_bytes=MAX_GOAL_FILE_BYTES, label="goal.json")
+        tar_bytes = _read_owned_regular_file_at_dfd(
+            gen_leaf_dfd, "policy-tree.tar", max_bytes=MAX_POLICY_TAR_TOTAL_BYTES, label="policy-tree.tar"
+        )
+    except DeviceValidateError as exc:
+        if err_code != exc.code:
+            raise DeviceValidateError(str(exc), code=err_code) from exc
+        raise
+
+    try:
+        tgt_doc = _TUF.parse_canonical_json_bytes(targets_bytes, label="generation targets.json")
+        tgt_signed, tgt_sigs = _TUF._validate_envelope(tgt_doc, expected_type="targets", label="generation targets.json")
+        _TUF.verify_role_signatures(
+            "targets",
+            tgt_signed,
+            tgt_sigs,
+            keys=eff_root.keys,
+            role_spec=eff_root.roles["targets"],
+            label="generation targets.json",
+        )
+    except _TUF.TufReleaseError as exc:
+        raise DeviceValidateError(str(exc), code=err_code) from exc
+
+    tgt_custom = tgt_signed.get("custom")
+    if not isinstance(tgt_custom, dict):
+        raise DeviceValidateError("REFUSED: generation targets.json missing custom object", code=err_code)
+    try:
+        meta = GenerationMeta.from_bytes(meta_raw, custom=tgt_custom)
+    except DeviceValidateError as exc:
+        if err_code != exc.code:
+            raise DeviceValidateError(str(exc), code=err_code) from exc
+        raise
+    derived_gen_name = f"{meta.release_version}-{meta.targets_sha256[:16]}"
+    if expected_gen_name != derived_gen_name:
+        raise DeviceValidateError(
+            f"REFUSED: generation name {expected_gen_name!r} != release-meta identity {derived_gen_name!r}",
+            code=err_code,
+        )
+    if meta.host_id != cfg.host_id or not hmac.compare_digest(meta.host_key, cfg.host_key):
+        raise DeviceValidateError("REFUSED: generation host identity mismatches device-config.json", code=err_code)
+
+    actual_targets_sha = _TUF.sha256_hex(targets_bytes)
+    if not hmac.compare_digest(actual_targets_sha, meta.targets_sha256):
+        raise DeviceValidateError("REFUSED: generation targets.json SHA-256 mismatches release-meta.json", code=err_code)
+    if require_hwm_match:
+        if meta.release_version != hwm.targets_version or not hmac.compare_digest(actual_targets_sha, hwm.targets_sha256):
+            raise DeviceValidateError(
+                f"REFUSED: current generation v{meta.release_version} mismatches durable HWM v{hwm.targets_version}",
+                code=err_code,
+            )
+
+    if tgt_signed.get("version") != meta.release_version:
+        raise DeviceValidateError("REFUSED: generation targets.json version mismatches release-meta.json", code=err_code)
+    signed_targets = tgt_signed.get("targets")
+    if not isinstance(signed_targets, dict):
+        raise DeviceValidateError("REFUSED: generation targets.json missing targets map", code=err_code)
+    pol_entry = signed_targets.get("targets/policy-tree.tar")
+    goal_entry = signed_targets.get(f"targets/{cfg.host_id}.goal.json")
+    if not isinstance(pol_entry, dict) or not isinstance(goal_entry, dict):
+        raise DeviceValidateError("REFUSED: generation targets.json missing policy-tree or host goal entry", code=err_code)
+    pol_exp_len = pol_entry.get("length")
+    pol_exp_sha = pol_entry.get("hashes", {}).get("sha256") if isinstance(pol_entry.get("hashes"), dict) else None
+    goal_exp_len = goal_entry.get("length")
+    goal_exp_sha = goal_entry.get("hashes", {}).get("sha256") if isinstance(goal_entry.get("hashes"), dict) else None
+    if (
+        len(tar_bytes) != pol_exp_len
+        or not isinstance(pol_exp_sha, str)
+        or not hmac.compare_digest(_TUF.sha256_hex(tar_bytes), pol_exp_sha)
+        or not hmac.compare_digest(_TUF.sha256_hex(tar_bytes), meta.policy_tar_sha256)
+    ):
+        raise DeviceValidateError("REFUSED: generation policy-tree.tar mismatches signed targets.json or release-meta.json", code=err_code)
+    if (
+        len(goal_bytes) != goal_exp_len
+        or not isinstance(goal_exp_sha, str)
+        or not hmac.compare_digest(_TUF.sha256_hex(goal_bytes), goal_exp_sha)
+        or not hmac.compare_digest(_TUF.sha256_hex(goal_bytes), meta.goal_sha256)
+    ):
+        raise DeviceValidateError("REFUSED: generation goal.json mismatches signed targets.json or release-meta.json", code=err_code)
+
+    goal_doc, projection_bytes = validate_device_goal_file(
+        goal_bytes,
+        expected_host_key=cfg.host_key,
+        policy_tar_bytes=tar_bytes,
+        max_schema_version=cfg.max_schema_version,
+        expected_supervisor=cfg.expected_supervisor,
+        enforce_push_only_consent=False,
+    )
+    if not hmac.compare_digest(_TUF.sha256_hex(projection_bytes), meta.projection_sha256):
+        raise DeviceValidateError("REFUSED: re-projected host_specific.json SHA-256 mismatches release-meta.json", code=err_code)
+    if meta.schema_version != int(goal_doc["schema_version"]):
+        raise DeviceValidateError("REFUSED: release-meta.json schema_version mismatches goal.json", code=err_code)
+
+    try:
+        verify_extracted_policy_tree(policy_dir_label, tar_bytes, parent_dfd=gen_leaf_dfd, subdir_name="policy")
+    except DeviceValidateError as exc:
+        if err_code != exc.code:
+            raise DeviceValidateError(str(exc), code=err_code) from exc
+        raise
+    return meta, goal_doc, goal_bytes, projection_bytes
+
+
 def verify_current_generation(
     state_dir: Path,
     *,
@@ -2818,17 +2936,7 @@ def verify_current_generation(
     hwm: Any | None = None,
     require_hwm_match: bool = True,
 ) -> tuple[str, GenerationMeta, dict[str, Any], bytes, bytes] | None:
-    """Cryptographically verify active `current` generation from `hwm.json -> targets.json -> goal & tar -> policy/`.
-
-    Enforces:
-      - Missing `hwm.json` while `current` (or any committed generation) exists -> FAIL CLOSED (Astra H3 / Fable M2).
-      - Durable `hwm.json` without `current` symlink (incomplete promotion) -> FAIL CLOSED when `require_hwm_match` (Astra L1).
-      - Persisted `targets.json` SHA-256 == `hwm.targets_sha256` AND valid TUF `targets` signature against verified root (Astra H4).
-      - `goal.json` and `policy-tree.tar` match signed `targets.json` length + SHA-256 entries AND `release-meta.json`.
-      - Derives `meta.custom` from authenticated `targets.json` (so `release-meta.json` stays bounded; Astra M3).
-      - Full v9 goal-file validation (with `enforce_push_only_consent=False` so an existing signed consented baseline
-        authenticates cleanly for the downgrade check; Astra H4) + projection SHA-256 + strict `verify_extracted_policy_tree`.
-    """
+    """Cryptographically verify active `current` generation from `hwm.json -> targets.json -> goal & tar -> policy/`."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
     cfg = config or _load_device_config(abs_state)
     gen_name = _resolve_current_gen_name(abs_state)
@@ -2851,94 +2959,28 @@ def verify_current_generation(
         )
 
     eff_root = _load_effective_root_for_hwm(abs_state, hwm)
-    gen_rel = ("gen", gen_name)
-    meta_raw = _read_owned_state_file(abs_state, (*gen_rel, "release-meta.json"), max_bytes=262144, label="release-meta.json")
-    targets_bytes = _read_owned_state_file(
-        abs_state, (*gen_rel, "targets.json"), max_bytes=_TUF.MAX_METADATA_BYTES, label="targets.json"
-    )
-    goal_bytes = _read_owned_state_file(abs_state, (*gen_rel, "goal.json"), max_bytes=MAX_GOAL_FILE_BYTES, label="goal.json")
-    tar_bytes = _read_owned_state_file(
-        abs_state, (*gen_rel, "policy-tree.tar"), max_bytes=MAX_POLICY_TAR_TOTAL_BYTES, label="policy-tree.tar"
-    )
-
+    state_dfd = _open_owned_dir_fd(abs_state, label="state_dir")
     try:
-        tgt_doc = _TUF.parse_canonical_json_bytes(targets_bytes, label="generation targets.json")
-        tgt_signed, tgt_sigs = _TUF._validate_envelope(tgt_doc, expected_type="targets", label="generation targets.json")
-        _TUF.verify_role_signatures(
-            "targets",
-            tgt_signed,
-            tgt_sigs,
-            keys=eff_root.keys,
-            role_spec=eff_root.roles["targets"],
-            label="generation targets.json",
-        )
-    except _TUF.TufReleaseError as exc:
-        raise DeviceValidateError(str(exc), code="integrity_error") from exc
-
-    tgt_custom = tgt_signed.get("custom")
-    if not isinstance(tgt_custom, dict):
-        raise DeviceValidateError("REFUSED: generation targets.json missing custom object", code="integrity_error")
-    meta = GenerationMeta.from_bytes(meta_raw, custom=tgt_custom)
-    expected_gen_name = f"{meta.release_version}-{meta.targets_sha256[:16]}"
-    if gen_name != expected_gen_name:
-        raise DeviceValidateError(
-            f"REFUSED: current generation name {gen_name!r} != release-meta identity {expected_gen_name!r}",
-            code="integrity_error",
-        )
-    if meta.host_id != cfg.host_id or not hmac.compare_digest(meta.host_key, cfg.host_key):
-        raise DeviceValidateError("REFUSED: current generation host identity mismatches device-config.json", code="integrity_error")
-
-    # Authenticate persisted targets.json against HWM and release-meta.json (Astra H4)!
-    actual_targets_sha = _TUF.sha256_hex(targets_bytes)
-    if not hmac.compare_digest(actual_targets_sha, meta.targets_sha256):
-        raise DeviceValidateError("REFUSED: current generation targets.json SHA-256 mismatches release-meta.json", code="integrity_error")
-    if require_hwm_match:
-        if meta.release_version != hwm.targets_version or not hmac.compare_digest(actual_targets_sha, hwm.targets_sha256):
-            raise DeviceValidateError(
-                f"REFUSED: current generation v{meta.release_version} mismatches durable HWM v{hwm.targets_version}",
-                code="integrity_error",
-            )
-
-    if tgt_signed.get("version") != meta.release_version:
-        raise DeviceValidateError("REFUSED: generation targets.json version mismatches release-meta.json", code="integrity_error")
-    signed_targets = tgt_signed.get("targets")
-    if not isinstance(signed_targets, dict):
-        raise DeviceValidateError("REFUSED: generation targets.json missing targets map", code="integrity_error")
-    pol_entry = signed_targets.get("targets/policy-tree.tar")
-    goal_entry = signed_targets.get(f"targets/{cfg.host_id}.goal.json")
-    if not isinstance(pol_entry, dict) or not isinstance(goal_entry, dict):
-        raise DeviceValidateError("REFUSED: generation targets.json missing policy-tree or host goal entry", code="integrity_error")
-    pol_exp_len = pol_entry.get("length")
-    pol_exp_sha = pol_entry.get("hashes", {}).get("sha256") if isinstance(pol_entry.get("hashes"), dict) else None
-    goal_exp_len = goal_entry.get("length")
-    goal_exp_sha = goal_entry.get("hashes", {}).get("sha256") if isinstance(goal_entry.get("hashes"), dict) else None
-    if (
-        len(tar_bytes) != pol_exp_len
-        or not isinstance(pol_exp_sha, str)
-        or not hmac.compare_digest(_TUF.sha256_hex(tar_bytes), pol_exp_sha)
-        or not hmac.compare_digest(_TUF.sha256_hex(tar_bytes), meta.policy_tar_sha256)
-    ):
-        raise DeviceValidateError("REFUSED: current generation policy-tree.tar mismatches signed targets.json", code="integrity_error")
-    if (
-        len(goal_bytes) != goal_exp_len
-        or not isinstance(goal_exp_sha, str)
-        or not hmac.compare_digest(_TUF.sha256_hex(goal_bytes), goal_exp_sha)
-        or not hmac.compare_digest(_TUF.sha256_hex(goal_bytes), meta.goal_sha256)
-    ):
-        raise DeviceValidateError("REFUSED: current generation goal.json mismatches signed targets.json", code="integrity_error")
-
-    goal_doc, projection_bytes = validate_device_goal_file(
-        goal_bytes,
-        expected_host_key=cfg.host_key,
-        policy_tar_bytes=tar_bytes,
-        max_schema_version=cfg.max_schema_version,
-        expected_supervisor=cfg.expected_supervisor,
-        enforce_push_only_consent=False,
-    )
-    if not hmac.compare_digest(_TUF.sha256_hex(projection_bytes), meta.projection_sha256):
-        raise DeviceValidateError("REFUSED: re-projected host_specific.json SHA-256 mismatches release-meta.json", code="integrity_error")
-
-    verify_extracted_policy_tree(abs_state / "gen" / gen_name / "policy", tar_bytes)
+        gen_dfd = _open_owned_subdir_at(state_dfd, "gen", label="gen", require_private=False, create_if_missing=False)
+        try:
+            leaf_dfd = _open_owned_subdir_at(gen_dfd, gen_name, label=f"gen/{gen_name}", require_private=False, create_if_missing=False)
+            try:
+                meta, goal_doc, goal_bytes, projection_bytes = _verify_generation_at_dfd(
+                    leaf_dfd,
+                    policy_dir_label=abs_state / "gen" / gen_name / "policy",
+                    cfg=cfg,
+                    eff_root=eff_root,
+                    hwm=hwm,
+                    expected_gen_name=gen_name,
+                    require_hwm_match=require_hwm_match,
+                    err_code="integrity_error",
+                )
+            finally:
+                os.close(leaf_dfd)
+        finally:
+            os.close(gen_dfd)
+    finally:
+        os.close(state_dfd)
     return gen_name, meta, goal_doc, goal_bytes, projection_bytes
 
 
@@ -9653,6 +9695,30 @@ def _commit_verified_generation_locked(
                     code="integrity_error",
                 )
             _assert_child_dir_same_mount(gen_dfd, stage_dfd, label=f"state_dir/gen/{vc.gen_name}")
+            # R33 H1: Cryptographically verify the CONTENTS of the newly pinned `stage_dfd` BEFORE advancing HWM!
+            # (Defends against replacing `gen/<vc.gen_name>` between `_verify_release_under_lock` and fast-path open.)
+            ref_meta, _ref_goal_doc, ref_goal_bytes, ref_proj_bytes = _verify_generation_at_dfd(
+                stage_dfd,
+                policy_dir_label=abs_state / "gen" / vc.gen_name / "policy",
+                cfg=vc.cfg,
+                eff_root=vc.verified.root,
+                hwm=vc.verified.next_high_water_mark,
+                expected_gen_name=vc.gen_name,
+                require_hwm_match=True,
+                err_code="integrity_error",
+            )
+            if (
+                not hmac.compare_digest(ref_meta.targets_sha256, vc.tgt_sha)
+                or not hmac.compare_digest(ref_meta.goal_sha256, vc.goal_sha)
+                or not hmac.compare_digest(ref_meta.policy_tar_sha256, vc.policy_sha)
+                or not hmac.compare_digest(ref_meta.projection_sha256, vc.proj_sha)
+                or not hmac.compare_digest(ref_goal_bytes, vc.goal_bytes)
+                or not hmac.compare_digest(ref_proj_bytes, vc.projection_bytes)
+            ):
+                raise DeviceValidateError(
+                    "REFUSED: pinned active generation contents diverged from verified release before HWM refresh",
+                    code="integrity_error",
+                )
 
             def _assert_fast_refresh_identity(*, phase: str) -> None:
                 _assert_state_identity_unchanged(abs_state, state_st, phase=phase)
@@ -13835,81 +13901,36 @@ def _verify_candidate_generation_dir(
     expected_proposed_sha: str,
     cand_dfd: int | None = None,
 ) -> tuple[GenerationMeta, dict[str, Any], bytes, bytes, bytes | None]:
-    """Cryptographically verify a staged `.prepared-*` or committed `gen/<name>` dir against HWM & proposed goal (R32 H3 + R31 H3 + H5)."""
+    """Cryptographically verify a staged `.prepared-*` or committed `gen/<name>` dir using the shared verifier (R33 H2 + R32 H3)."""
     eff_root = _load_effective_root_for_hwm(abs_state, hwm)
-    if cand_dfd is not None:
-        meta_raw = _read_owned_regular_file_at_dfd(cand_dfd, "release-meta.json", max_bytes=262144, label="release-meta.json")
-        targets_bytes = _read_owned_regular_file_at_dfd(
-            cand_dfd, "targets.json", max_bytes=_TUF.MAX_METADATA_BYTES, label="targets.json"
-        )
-        goal_bytes = _read_owned_regular_file_at_dfd(cand_dfd, "goal.json", max_bytes=MAX_GOAL_FILE_BYTES, label="goal.json")
-        tar_bytes = _read_owned_regular_file_at_dfd(
-            cand_dfd, "policy-tree.tar", max_bytes=MAX_POLICY_TAR_TOTAL_BYTES, label="policy-tree.tar"
-        )
-    else:
-        cand_rel = ("gen", rel_dir_name)
-        meta_raw = _read_owned_state_file(abs_state, (*cand_rel, "release-meta.json"), max_bytes=262144, label="release-meta.json")
-        targets_bytes = _read_owned_state_file(
-            abs_state, (*cand_rel, "targets.json"), max_bytes=_TUF.MAX_METADATA_BYTES, label="targets.json"
-        )
-        goal_bytes = _read_owned_state_file(abs_state, (*cand_rel, "goal.json"), max_bytes=MAX_GOAL_FILE_BYTES, label="goal.json")
-        tar_bytes = _read_owned_state_file(
-            abs_state, (*cand_rel, "policy-tree.tar"), max_bytes=MAX_POLICY_TAR_TOTAL_BYTES, label="policy-tree.tar"
-        )
+    owns_dfd = False
+    if cand_dfd is None:
+        state_dfd = _open_owned_dir_fd(abs_state, label="state_dir")
+        try:
+            gen_dfd = _open_owned_subdir_at(state_dfd, "gen", label="gen", require_private=False, create_if_missing=False)
+            try:
+                cand_dfd = _open_owned_subdir_at(gen_dfd, rel_dir_name, label=f"gen/{rel_dir_name}", require_private=False, create_if_missing=False)
+                owns_dfd = True
+            finally:
+                os.close(gen_dfd)
+        finally:
+            os.close(state_dfd)
     try:
-        tgt_doc = _TUF.parse_canonical_json_bytes(targets_bytes, label="candidate targets.json")
-        tgt_signed, tgt_sigs = _TUF._validate_envelope(tgt_doc, expected_type="targets", label="candidate targets.json")
-        _TUF.verify_role_signatures(
-            "targets",
-            tgt_signed,
-            tgt_sigs,
-            keys=eff_root.keys,
-            role_spec=eff_root.roles["targets"],
-            label="candidate targets.json",
+        meta, goal_doc, goal_bytes, projection_bytes = _verify_generation_at_dfd(
+            cand_dfd,
+            policy_dir_label=abs_state / "gen" / rel_dir_name / "policy",
+            cfg=cfg,
+            eff_root=eff_root,
+            hwm=hwm,
+            expected_gen_name=expected_gen_name,
+            require_hwm_match=True,
+            err_code="reconcile_ambiguous",
         )
-    except _TUF.TufReleaseError as exc:
-        raise DeviceValidateError(str(exc), code="reconcile_ambiguous") from exc
-
-    tgt_custom = tgt_signed.get("custom")
-    if not isinstance(tgt_custom, dict):
-        raise DeviceValidateError("REFUSED: candidate targets.json missing custom", code="reconcile_ambiguous")
-    meta = GenerationMeta.from_bytes(meta_raw, custom=tgt_custom)
-    actual_targets_sha = _TUF.sha256_hex(targets_bytes)
-    if (
-        meta.release_version != hwm.targets_version
-        or not hmac.compare_digest(actual_targets_sha, hwm.targets_sha256)
-        or not hmac.compare_digest(actual_targets_sha, meta.targets_sha256)
-        or f"{meta.release_version}-{meta.targets_sha256[:16]}" != expected_gen_name
-    ):
-        raise DeviceValidateError("REFUSED: candidate generation mismatches durable HWM", code="reconcile_ambiguous")
-    signed_targets = tgt_signed.get("targets")
-    if not isinstance(signed_targets, dict):
-        raise DeviceValidateError("REFUSED: candidate targets.json missing targets map", code="reconcile_ambiguous")
-    pol_entry = signed_targets.get("targets/policy-tree.tar")
-    goal_entry = signed_targets.get(f"targets/{cfg.host_id}.goal.json")
-    if not isinstance(pol_entry, dict) or not isinstance(goal_entry, dict):
-        raise DeviceValidateError("REFUSED: candidate targets.json missing host entries", code="reconcile_ambiguous")
-    if (
-        len(tar_bytes) != pol_entry.get("length")
-        or not hmac.compare_digest(_TUF.sha256_hex(tar_bytes), str(pol_entry.get("hashes", {}).get("sha256", "")))
-        or len(goal_bytes) != goal_entry.get("length")
-        or not hmac.compare_digest(_TUF.sha256_hex(goal_bytes), str(goal_entry.get("hashes", {}).get("sha256", "")))
-    ):
-        raise DeviceValidateError("REFUSED: candidate generation files mismatch signed targets.json", code="reconcile_ambiguous")
-    goal_doc, projection_bytes = validate_device_goal_file(
-        goal_bytes,
-        expected_host_key=cfg.host_key,
-        policy_tar_bytes=tar_bytes,
-        max_schema_version=cfg.max_schema_version,
-        expected_supervisor=cfg.expected_supervisor,
-        enforce_push_only_consent=False,
-    )
+    finally:
+        if owns_dfd:
+            os.close(cand_dfd)
     if not hmac.compare_digest(_AE.canonical_sha256(goal_doc), expected_proposed_sha):
         raise DeviceValidateError("REFUSED: candidate generation goal mismatches pending_actuation.proposed_sha256", code="reconcile_ambiguous")
-    if cand_dfd is not None:
-        verify_extracted_policy_tree(abs_state / "gen" / rel_dir_name / "policy", tar_bytes, parent_dfd=cand_dfd, subdir_name="policy")
-    else:
-        verify_extracted_policy_tree(abs_state / "gen" / rel_dir_name / "policy", tar_bytes)
     trusted_bytes = _load_trusted_root_bytes(abs_state)
     _rs, _rsig, cur_root = _TUF._parse_root_structure(trusted_bytes, label="trusted-root.json")
     root_update_bytes: bytes | None = eff_root.raw_bytes if cur_root.version < hwm.root_version else None
@@ -15230,6 +15251,8 @@ def _pick_private_run_temp_root(
 _RUN_STAGING_NS_PREFIX = "tendcf-run-v2-uid"
 _RUN_STAGING_META_NAME = ".tendcf-run-v2.json"
 _RUN_STAGING_META_KIND = "tendcf_run_staging_v2"
+_RUN_STAGING_RETIRED_DIR = ".retired"
+_RUN_STAGING_REG_FILES: frozenset[str] = frozenset({".run.lock", _RUN_STAGING_META_NAME})
 _CFENGINE_STD_BINDIRS: tuple[Path, ...] = (
     Path("/var/cfengine/bin"),
     Path("/opt/tendcf/bin"),
@@ -15287,17 +15310,189 @@ def _ensure_versioned_run_staging_ns(staging_root: Path) -> Path:
     return Path(os.path.realpath(os.fspath(ns_path)))
 
 
-def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> None:
-    """Reclaim abandoned v2 `run-*` dirs inside our dedicated versioned namespace once their child pgroup exits (R31 M3 + R30 H5/H6/M3).
+def _open_retired_staging_dfd(
+    ns_dfd: int,
+    *,
+    expected_dev: int,
+    expected_mnt_id: int | None,
+    create: bool,
+) -> int | None:
+    """Open (optionally creating) the private `.retired` cleanup directory strictly inside `ns_dfd`'s mount (R33 M2)."""
+    euid = os.geteuid()
+    require_mnt_id = sys.platform == "linux"
+    if require_mnt_id and expected_mnt_id is None:
+        return None
+    try:
+        ns_st = os.fstat(ns_dfd)
+    except OSError:
+        return None
+    if create:
+        try:
+            os.mkdir(_RUN_STAGING_RETIRED_DIR, 0o700, dir_fd=ns_dfd)
+        except FileExistsError:
+            pass
+        except OSError:
+            return None
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        rfd = os.open(_RUN_STAGING_RETIRED_DIR, dflags, dir_fd=ns_dfd)
+    except OSError:
+        return None
+    try:
+        rst = os.fstat(rfd)
+        if (
+            not stat.S_ISDIR(rst.st_mode)
+            or rst.st_uid != euid
+            or (rst.st_mode & 0o077) != 0
+            or rst.st_dev != expected_dev
+        ):
+            os.close(rfd)
+            return None
+        if require_mnt_id or expected_mnt_id is not None:
+            r_mnt_id = _read_linux_fd_mount_id(rfd)
+            if expected_mnt_id is None or r_mnt_id is None or r_mnt_id != expected_mnt_id:
+                os.close(rfd)
+                return None
+        dotdot_st = os.lstat("..", dir_fd=rfd)
+        if dotdot_st.st_dev != ns_st.st_dev or dotdot_st.st_ino != ns_st.st_ino:
+            os.close(rfd)
+            return None
+        return rfd
+    except OSError:
+        os.close(rfd)
+        return None
 
-    NEVER deletes by prefix+age, NEVER touches legacy `tendcf-run-policy-*` dirs, NEVER deletes when boot identity
-    is unavailable or syntactically invalid or when metadata/liveness is inconclusive, and preserves ambiguous
-    same-boot `launching` runs for the rest of the boot.
+
+def _try_rmdir_empty_retired_dir(ns_dfd: int) -> None:
+    try:
+        os.rmdir(_RUN_STAGING_RETIRED_DIR, dir_fd=ns_dfd)
+    except OSError:
+        pass
+
+
+def _retire_and_remove_run_dir_at_dfd(
+    ns_dfd: int,
+    name: str,
+    *,
+    expected_dev: int,
+    expected_mnt_id: int | None,
+    expected_root_ino: int,
+) -> bool:
+    """Safely remove an identified `run-*` dir: clear non-registration children first, then atomically rename into
+    `.retired/` BEFORE dismantling `.run.lock`, `.tendcf-run-v2.json`, and `rmdir` (R33 M2 + R32 M4).
+
+    - If a nested mount blocks ordinary child removal, returns False immediately with BOTH registration files
+      intact in `ns_dfd` so a subsequent retry still recognizes the directory.
+    - Once only registration files remain, atomically renames `name` into private `.retired/` before touching
+      registration files, so any failure/interruption between registration unlinks or `rmdir` remains durably
+      reclaimable by `_reclaim_abandoned_run_staging_dirs`.
     """
-    # R31 M1/M3 + R30 M3: Acquire validated boot UUID BEFORE opening `ns_dfd`; skip reclamation gracefully if unavailable!
-    cur_boot = _get_device_boot_epoch_optional()
-    if cur_boot is None or not _is_valid_boot_epoch(cur_boot):
-        return
+    if not name or name in (".", "..") or "/" in name or "\x00" in name:
+        return False
+    require_mnt_id = sys.platform == "linux"
+    if require_mnt_id and expected_mnt_id is None:
+        return False
+    try:
+        ns_st = os.fstat(ns_dfd)
+        st0 = os.lstat(name, dir_fd=ns_dfd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st0.st_mode) or st0.st_dev != expected_dev or st0.st_ino != expected_root_ino:
+        return False
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        cfd = os.open(name, dflags, dir_fd=ns_dfd)
+    except OSError:
+        return False
+    try:
+        st_c = os.fstat(cfd)
+        if not stat.S_ISDIR(st_c.st_mode) or st_c.st_dev != expected_dev or st_c.st_ino != expected_root_ino:
+            return False
+        if require_mnt_id or expected_mnt_id is not None:
+            c_mnt_id = _read_linux_fd_mount_id(cfd)
+            if expected_mnt_id is None or c_mnt_id is None or c_mnt_id != expected_mnt_id:
+                return False
+        try:
+            dotdot_st = os.lstat("..", dir_fd=cfd)
+            entries = list(os.listdir(cfd))
+        except OSError:
+            return False
+        if dotdot_st.st_dev != ns_st.st_dev or dotdot_st.st_ino != ns_st.st_ino:
+            return False
+        # Phase 1: remove non-registration children strictly in place; if ANY fails (e.g., nested mount),
+        # keep BOTH `.run.lock` and `.tendcf-run-v2.json` completely untouched for retry!
+        all_non_reg_removed = True
+        for child in entries:
+            if child in _RUN_STAGING_REG_FILES:
+                continue
+            if not _rmtree_at_dfd(
+                cfd,
+                child,
+                expected_dev=expected_dev,
+                expected_mnt_id=expected_mnt_id,
+                _depth=1,
+            ):
+                all_non_reg_removed = False
+    finally:
+        os.close(cfd)
+    if not all_non_reg_removed:
+        return False
+
+    # Phase 2: atomically retire `name` into private `.retired/` BEFORE unlinking registration files!
+    ret_dfd = _open_retired_staging_dfd(
+        ns_dfd,
+        expected_dev=expected_dev,
+        expected_mnt_id=expected_mnt_id,
+        create=True,
+    )
+    if ret_dfd is None:
+        return False
+    try:
+        try:
+            cur_st = os.lstat(name, dir_fd=ns_dfd)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if not stat.S_ISDIR(cur_st.st_mode) or cur_st.st_dev != expected_dev or cur_st.st_ino != expected_root_ino:
+            return False
+        ret_name = f"{name}-{secrets.token_hex(4)}"
+        try:
+            os.rename(name, ret_name, src_dir_fd=ns_dfd, dst_dir_fd=ret_dfd)
+        except OSError:
+            return False
+        try:
+            os.fsync(ret_dfd)
+        except OSError:
+            pass
+        try:
+            os.fsync(ns_dfd)
+        except OSError:
+            pass
+        # Phase 3: dismantle registration files and `rmdir` inside `.retired/`.
+        ok = _rmtree_at_dfd(
+            ret_dfd,
+            ret_name,
+            expected_dev=expected_dev,
+            expected_mnt_id=expected_mnt_id,
+            expected_root_ino=expected_root_ino,
+        )
+    finally:
+        os.close(ret_dfd)
+    if ok:
+        _try_rmdir_empty_retired_dir(ns_dfd)
+    return ok
+
+
+def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> None:
+    """Reclaim abandoned v2 `run-*` dirs and finish any interrupted `.retired/run-*` removals (R33 M2 + R31 M3 + R30 H5/H6/M3).
+
+    NEVER deletes by prefix+age, NEVER touches legacy `tendcf-run-policy-*` dirs, NEVER deletes active `run-*`
+    when boot identity is unavailable or syntactically invalid or when metadata/liveness is inconclusive, and
+    preserves ambiguous same-boot `launching` runs for the rest of the boot.
+    """
     try:
         ns_dfd = _open_dir_walk_fd(
             staging_ns,
@@ -15315,6 +15510,45 @@ def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> None:
         lflags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
         ns_st = os.fstat(ns_dfd)
         ns_mnt_id = _read_linux_fd_mount_id(ns_dfd)
+
+        # R33 M2: Always finish cleaning previously retired directories in `.retired/` (within `ns_dfd`'s mount),
+        # even if a prior cleanup failed between registration unlinks or before final `rmdir`!
+        ret_dfd = _open_retired_staging_dfd(
+            ns_dfd,
+            expected_dev=ns_st.st_dev,
+            expected_mnt_id=ns_mnt_id,
+            create=False,
+        )
+        if ret_dfd is not None:
+            try:
+                try:
+                    ret_names = list(os.listdir(ret_dfd))
+                except OSError:
+                    ret_names = []
+                for rname in ret_names:
+                    if not rname.startswith("run-"):
+                        continue
+                    try:
+                        rst = os.lstat(rname, dir_fd=ret_dfd)
+                    except OSError:
+                        continue
+                    if not stat.S_ISDIR(rst.st_mode) or stat.S_ISLNK(rst.st_mode) or rst.st_uid != euid or rst.st_dev != ns_st.st_dev:
+                        continue
+                    _rmtree_at_dfd(
+                        ret_dfd,
+                        rname,
+                        expected_dev=ns_st.st_dev,
+                        expected_mnt_id=ns_mnt_id,
+                        expected_root_ino=rst.st_ino,
+                    )
+            finally:
+                os.close(ret_dfd)
+            _try_rmdir_empty_retired_dir(ns_dfd)
+
+        # R31 M1/M3 + R30 M3: Acquire validated boot UUID BEFORE inspecting active `run-*` dirs; skip gracefully if unavailable!
+        cur_boot = _get_device_boot_epoch_optional()
+        if cur_boot is None or not _is_valid_boot_epoch(cur_boot):
+            return
         try:
             names = list(os.listdir(ns_dfd))
         except OSError:
@@ -15392,13 +15626,12 @@ def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> None:
             finally:
                 os.close(dfd)
             if reclaim:
-                _rmtree_at_dfd(
+                _retire_and_remove_run_dir_at_dfd(
                     ns_dfd,
                     name,
                     expected_dev=ns_st.st_dev,
                     expected_mnt_id=ns_mnt_id,
                     expected_root_ino=st.st_ino,
-                    preserve_on_partial=frozenset({".run.lock", _RUN_STAGING_META_NAME}),
                 )
     finally:
         os.close(ns_dfd)
@@ -15784,12 +16017,18 @@ def _stage_cfengine_runtime(
                         code="integrity_error",
                     )
             else:
+                # R33 H5: Bind `cf-key` strictly to pinned `run_dfd` via `fchdir` + relative `-f ppkeys/localhost`
+                # (and `/proc/self/cwd` workdir override on Linux) so a replacement tree at `outer` receives ZERO writes!
                 key_env = dict(os.environ)
-                key_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(outer)
+                if sys.platform == "linux":
+                    key_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = "/proc/self/cwd"
+                else:
+                    key_env.pop("CFENGINE_TEST_OVERRIDE_WORKDIR", None)
                 try:
                     res_key = subprocess.run(
-                        [os.fspath(cf_key_bin)],
+                        [os.fspath(cf_key_bin), "-f", "ppkeys/localhost"],
                         env=key_env,
+                        preexec_fn=lambda: os.fchdir(run_dfd),
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=15.0,
@@ -15804,13 +16043,16 @@ def _stage_cfengine_runtime(
                         ) from exc
                 else:
                     priv_ok = False
+                    pub_ok = False
                     try:
                         priv_ok = stat.S_ISREG(os.lstat("localhost.priv", dir_fd=ppkeys_dfd).st_mode)
+                        pub_ok = stat.S_ISREG(os.lstat("localhost.pub", dir_fd=ppkeys_dfd).st_mode)
                     except OSError:
                         priv_ok = False
-                    if is_cf_agent and (res_key.returncode != 0 or not priv_ok):
+                        pub_ok = False
+                    if is_cf_agent and (res_key.returncode != 0 or not priv_ok or not pub_ok):
                         raise DeviceValidateError(
-                            "REFUSED: cf-key did not initialize private workdir ppkeys/localhost.priv",
+                            "REFUSED: cf-key did not initialize private workdir ppkeys/localhost.{priv,pub}",
                             code="integrity_error",
                         )
     finally:
@@ -15909,28 +16151,44 @@ def _rewrite_run_command_args(
             return None
         return rel
 
-    def _match_pol(val: str, *, allow_root_dir: bool) -> str | None:
+    def _match_pol_with_rel(val: str, *, allow_root_dir: bool) -> tuple[str, str | None] | None:
         if "\x00" in val:
             return None
         v_strip = val.rstrip("/")
         for pref in pol_prefixes:
             if v_strip == pref and val.count("/") == pref.count("/") + (1 if val.endswith("/") else 0):
-                return pol_target if allow_root_dir else None
+                return (pol_target, None) if allow_root_dir else None
             if val.startswith(pref + "/"):
                 rel = _validate_manifest_rel(val[len(pref) + 1 :])
                 if rel is not None:
-                    return f"{pol_target}/{rel}"
+                    return f"{pol_target}/{rel}", rel
                 return None
         for wd in workdir_exact:
             inp = f"{wd}/inputs"
             if v_strip == inp and val.count("/") == inp.count("/") + (1 if val.endswith("/") else 0):
-                return f"{wd_target}/inputs" if allow_root_dir else None
+                return (f"{wd_target}/inputs", None) if allow_root_dir else None
             if val.startswith(inp + "/"):
                 rel = _validate_manifest_rel(val[len(inp) + 1 :])
                 if rel is not None:
-                    return f"{wd_target}/inputs/{rel}"
+                    return f"{wd_target}/inputs/{rel}", rel
                 return None
         return None
+
+    def _match_pol(val: str, *, allow_root_dir: bool) -> str | None:
+        res = _match_pol_with_rel(val, allow_root_dir=allow_root_dir)
+        return res[0] if res is not None else None
+
+    def _has_recognized_policy_prefix(val: str) -> bool:
+        """True when `val` references a recognized policy root (`policy_symlink` or `<workdir>/inputs`), even if invalid/uncontained (R33 H4)."""
+        v_strip = val.rstrip("/")
+        for pref in pol_prefixes:
+            if v_strip == pref or val.startswith(pref + "/"):
+                return True
+        for wd in workdir_exact:
+            inp = f"{wd}/inputs"
+            if v_strip == inp or val.startswith(inp + "/"):
+                return True
+        return False
 
     def _match_wd(val: str) -> str | None:
         v = val.rstrip("/")
@@ -15959,21 +16217,43 @@ def _rewrite_run_command_args(
         if env_wd and _match_wd(env_wd) is None:
             conflicting_workdir = True
         norm_flags: list[str] = []
-        eff_policy_file: str | None = None
+        opt_policy_rel: str | None = None
+        opt_policy_path: str | None = None
+        pos_policy_rel: str | None = None
+        pos_policy_path: str | None = None
         positional_count = 0
         invalid_opt = False
+
+        def _record_opt_policy(val: str | None) -> None:
+            nonlocal opt_policy_rel, opt_policy_path, pol_bound, conflicting_policy
+            matched = _match_pol_with_rel(val, allow_root_dir=False) if val is not None else None
+            if matched is None:
+                conflicting_policy = True
+                return
+            mp, rel = matched
+            if opt_policy_rel is not None and opt_policy_rel != rel:
+                conflicting_policy = True
+                return
+            opt_policy_rel = rel
+            opt_policy_path = mp
+            pol_bound = True
+
+        def _record_pos_policy(val: str) -> None:
+            nonlocal positional_count, pos_policy_rel, pos_policy_path, pol_bound, conflicting_policy
+            positional_count += 1
+            matched = _match_pol_with_rel(val, allow_root_dir=False)
+            if matched is not None and positional_count == 1:
+                pos_policy_path, pos_policy_rel = matched
+                pol_bound = True
+            else:
+                conflicting_policy = True
+
         i = 1
         after_dd = False
         while i < len(command):
             arg = command[i]
             if after_dd:
-                positional_count += 1
-                mp = _match_pol(arg, allow_root_dir=False)
-                if mp is not None and positional_count == 1:
-                    eff_policy_file = mp
-                    pol_bound = True
-                else:
-                    conflicting_policy = True
+                _record_pos_policy(arg)
                 i += 1
                 continue
             if arg == "--":
@@ -15990,12 +16270,7 @@ def _rewrite_run_command_args(
                         else:
                             conflicting_workdir = True
                     elif opt == "--file":
-                        mp = _match_pol(val, allow_root_dir=False)
-                        if mp is not None:
-                            eff_policy_file = mp
-                            pol_bound = True
-                        else:
-                            conflicting_policy = True
+                        _record_opt_policy(val)
                     elif opt in _CF_AGENT_VAL_LONG or opt in _CF_AGENT_OPTVAL_LONG:
                         norm_flags.append(f"{opt}={val}")
                     else:
@@ -16012,12 +16287,7 @@ def _rewrite_run_command_args(
                     continue
                 if arg == "--file":
                     if i + 1 < len(command):
-                        mp = _match_pol(command[i + 1], allow_root_dir=False)
-                        if mp is not None:
-                            eff_policy_file = mp
-                            pol_bound = True
-                        else:
-                            conflicting_policy = True
+                        _record_opt_policy(command[i + 1])
                         i += 2
                     else:
                         conflicting_policy = True
@@ -16066,12 +16336,7 @@ def _rewrite_run_command_args(
                         val = rem if rem else (command[i + 1] if i + 1 < len(command) else None)
                         if not rem and i + 1 < len(command):
                             i += 1
-                        mp = _match_pol(val, allow_root_dir=False) if val is not None else None
-                        if mp is not None:
-                            eff_policy_file = mp
-                            pol_bound = True
-                        else:
-                            conflicting_policy = True
+                        _record_opt_policy(val)
                         break
                     if ch in _CF_AGENT_VAL_SHORT:
                         val = rem if rem else (command[i + 1] if i + 1 < len(command) else None)
@@ -16086,27 +16351,36 @@ def _rewrite_run_command_args(
                     break
                 i += 1
                 continue
-            # Positional FILE argument overrides `-f`/`--file`!
-            positional_count += 1
-            mp = _match_pol(arg, allow_root_dir=False)
-            if mp is not None and positional_count == 1:
-                eff_policy_file = mp
-                pol_bound = True
-            else:
-                conflicting_policy = True
+            _record_pos_policy(arg)
             i += 1
 
         if invalid_opt:
             conflicting_workdir = True
+        # R33 M1: Refuse contradictory policy selectors (`-f`/`--file` vs positional `FILE`, or distinct `-f` values).
+        if opt_policy_rel is not None and pos_policy_rel is not None and opt_policy_rel != pos_policy_rel:
+            conflicting_policy = True
+        eff_policy_file = pos_policy_path if pos_policy_path is not None else opt_policy_path
+        # R33 H3: Resolve cf-agent's implicit default `inputs/promises.cf` against the verified manifest;
+        # require an explicit verified entry point if `promises.cf` is absent (preventing failsafe fallback)!
+        if eff_policy_file is None and not conflicting_policy:
+            if "promises.cf" in verified_policy_files:
+                eff_policy_file = f"{pol_target}/promises.cf"
+                pol_bound = True
+            else:
+                conflicting_policy = True
         canonical_cmd: list[str] = [command[0], "--workdir", wd_target, *norm_flags]
         if eff_policy_file is not None:
             canonical_cmd.extend(["-f", eff_policy_file])
         return canonical_cmd, pol_bound, proj_bound, conflicting_workdir, conflicting_policy
 
     # Opaque (non-cf-agent) wrapper: NEVER infer binding from arbitrary `--opt=<val>` or `--opt <val>` flags!
-    # R32 H6: Rewrite any recognized matching `--workdir` value to private `wd_target` (NEVER passing shared `orig_wd`!).
+    # R33 H4 + R32 H6: Rewrite any recognized matching `--workdir` value to private `wd_target`, AND refuse ANY
+    # recognized-policy-prefix argument/option value that fails containment/manifest validation regardless of other bindings!
     out: list[str] = []
     for idx, arg in enumerate(command):
+        if idx == 0:
+            out.append(arg)
+            continue
         if arg == "--workdir":
             out.append(arg)
             continue
@@ -16128,13 +16402,30 @@ def _rewrite_run_command_args(
             else:
                 out.append(mw)
             continue
-        if arg.startswith("-") or prev.startswith("-"):
+        if arg.startswith("-"):
+            if "=" in arg:
+                _opt, val = arg.split("=", 1)
+                if _has_recognized_policy_prefix(val) and _match_pol(val, allow_root_dir=True) is None:
+                    conflicting_policy = True
+            elif not arg.startswith("--") and len(arg) > 2:
+                val = arg[2:]
+                if _has_recognized_policy_prefix(val) and _match_pol(val, allow_root_dir=True) is None:
+                    conflicting_policy = True
+            out.append(arg)
+            continue
+        if prev.startswith("-"):
+            if _has_recognized_policy_prefix(arg) and _match_pol(arg, allow_root_dir=True) is None:
+                conflicting_policy = True
             out.append(arg)
             continue
         mp = _match_pol(arg, allow_root_dir=True)
         if mp is not None:
             out.append(mp)
             pol_bound = True
+            continue
+        if _has_recognized_policy_prefix(arg):
+            conflicting_policy = True
+            out.append(arg)
             continue
         mpr = _match_proj(arg)
         if mpr is not None:
@@ -16465,12 +16756,12 @@ def run_converge(
                         "REFUSED: child command or environment specifies an unsupported option or conflicting workdir override",
                         code="unverified_policy_consumer",
                     )
+                if conflict_pol:
+                    raise DeviceValidateError(
+                        "REFUSED: child command specifies an unverified, uncontained, missing-default, or conflicting policy reference",
+                        code="unverified_policy_consumer",
+                    )
                 if is_cf_agent:
-                    if conflict_pol:
-                        raise DeviceValidateError(
-                            "REFUSED: cf-agent specifies an unverified, uncontained, or conflicting policy file argument",
-                            code="unverified_policy_consumer",
-                        )
                     if not (proj_argv_bound or bool(verified_policy_env_contract)):
                         raise DeviceValidateError(
                             "REFUSED: cf-agent launch requires --workdir <workdir> (or explicit --verified-policy-env to use CFENGINE_TEST_OVERRIDE_WORKDIR)",
@@ -16522,33 +16813,52 @@ def run_converge(
                             durable_pol_target,
                             check_parent_owner=False,
                         )
+                # R33 H6: Retain pinned `run_dfd` directory identity across the child & surviving worker lifetime!
+                # - Every child inherits `cwd == run_dfd` (`fchdir`) AND read-only `O_DIRECTORY` `run_dfd` via
+                #   `pass_fds=(run_dfd,)` + `TENDCF_VERIFIED_WORKDIR_FD` (NEVER any lock fd!).
+                # - On Linux, `/proc/self/cwd` resolves directly through the kernel-pinned `cwd` dentry (surviving
+                #   `close_fds=True`, `cf-agent -> cf-promises`, staging rename, and volume remount!), so argv and
+                #   env paths bind to `/proc/self/cwd/...`.
+                assert run_dfd is not None
+                if sys.platform == "linux":
+                    child_wd_view = Path("/proc/self/cwd")
+                    child_pol_view = Path("/proc/self/cwd/policy")
+                    child_proj_view = Path("/proc/self/cwd/data/host_specific.json")
+                else:
+                    child_wd_view = run_workdir
+                    child_pol_view = run_policy_tree
+                    child_proj_view = run_proj_file
                 child_cmd, _, _, _, _ = _rewrite_run_command_args(
                     command,
                     policy_symlink=policy_symlink,
                     abs_pol=abs_pol,
-                    run_policy_tree=run_policy_tree,
+                    run_policy_tree=child_pol_view,
                     projection_out=projection_out,
                     abs_proj=abs_proj,
-                    run_projection_file=run_proj_file,
-                    run_workdir=run_workdir,
+                    run_projection_file=child_proj_view,
+                    run_workdir=child_wd_view,
                     verified_policy_files=verified_policy_files,
                 )
                 child_env = dict(os.environ)
-                child_env["TENDCF_VERIFIED_WORKDIR"] = os.fspath(run_workdir)
-                child_env["TENDCF_VERIFIED_POLICY_DIR"] = os.fspath(run_policy_tree)
-                child_env["TENDCF_VERIFIED_PROJECTION_FILE"] = os.fspath(run_proj_file)
+                child_env["TENDCF_VERIFIED_WORKDIR"] = os.fspath(child_wd_view)
+                child_env["TENDCF_VERIFIED_POLICY_DIR"] = os.fspath(child_pol_view)
+                child_env["TENDCF_VERIFIED_PROJECTION_FILE"] = os.fspath(child_proj_view)
+                child_env["TENDCF_VERIFIED_WORKDIR_FD"] = str(run_dfd)
                 if is_cf_agent:
-                    # R31 H4: Pin libntech's effective workdir env var for direct cf-agent!
-                    child_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(run_workdir)
+                    # R33 H6 + R31 H4: Pin libntech's effective workdir env var for direct cf-agent!
+                    child_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(child_wd_view)
                 # R32 H7: Final namespace & run-dir identity verification immediately before Popen!
                 _assert_run_staging_identity_unchanged()
                 _install_fwd_handlers()
+                _pinned_run_dfd = run_dfd
                 try:
                     proc = subprocess.Popen(
                         child_cmd,
                         env=child_env,
                         start_new_session=True,
                         close_fds=True,
+                        pass_fds=(_pinned_run_dfd,),
+                        preexec_fn=lambda: os.fchdir(_pinned_run_dfd),
                     )
                 except OSError as exc:
                     raise DeviceValidateError(f"REFUSED: failed to launch child command: {exc}", code="io_error") from exc
@@ -16665,21 +16975,22 @@ def run_converge(
             return rc, report
           finally:
             try:
-                # R32 M4 + R31 H6/M3 + R30 M1: Remove staging ONLY when child never started OR pgroup is definitively
-                # `dead` (`ESRCH`), preserving `.run.lock` & `.tendcf-run-v2.json` if a nested mount blocks full cleanup!
+                # R33 M2 + R32 M4 + R31 H6/M3 + R30 M1: Remove staging ONLY when child never started OR pgroup is
+                # definitively `dead` (`ESRCH`): clear ordinary children in place (keeping registration on mount block),
+                # then atomically retire into `.retired/` before unlinking registration files and `rmdir`!
                 if (
                     run_ns_dfd is not None
                     and run_dir_name is not None
                     and run_dir_ino is not None
+                    and run_ns_dev is not None
                     and (proc is None or _pgroup_liveness_state(proc.pid) == "dead")
                 ):
-                    _rmtree_at_dfd(
+                    _retire_and_remove_run_dir_at_dfd(
                         run_ns_dfd,
                         run_dir_name,
                         expected_dev=run_ns_dev,
                         expected_mnt_id=run_ns_mnt_id,
                         expected_root_ino=run_dir_ino,
-                        preserve_on_partial=frozenset({".run.lock", _RUN_STAGING_META_NAME}),
                     )
             finally:
                 if run_dfd is not None:
