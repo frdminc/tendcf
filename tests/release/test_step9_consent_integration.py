@@ -8572,8 +8572,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         w_doc["last_consumed_recovery"] = _make_r9_receipt(nonces_17)
         anc.write_bytes(_AE.jcs_dumps(w_doc))
         os.chmod(os.fspath(anc), 0o600)
-        if ledger_path.exists():
-            ledger_path.unlink()
+        raw_anc._write_consumed_nonces_doc([])
 
         t2 = NOW + datetime.timedelta(minutes=5)
         g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
@@ -8596,8 +8595,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         w_raw_64 = _AE.jcs_dumps(w_doc2)
         anc.write_bytes(w_raw_64)
         os.chmod(os.fspath(anc), 0o600)
-        if ledger_path.exists():
-            ledger_path.unlink()
+        raw_anc._write_consumed_nonces_doc([])
 
         orig_write_ledger = _DV._StrictFileRollbackAnchor._write_consumed_nonces_doc
 
@@ -10222,13 +10220,26 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 now=t2,
                 between_witness_and_ledger_hook=lambda: (_ for _ in ()).throw(RuntimeError("cut before ledger")),
             )
-        # Old v0 removed before redelivery; verified recovery store still carries committed ledger entries!
+        # Old v0 removed before redelivery; FIRST try an ordinary mutation (`propose_release`) post-reboot (R15 H2):
+        # MUST refuse (`recovery_ledger_finalize_failed`) until recovery finalizes its committed ledger!
         (st_b / "approval" / "replay-store" / "replay-store.v0.json").unlink()
+        w_b_before_prop = _anc_b.read_bytes()
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r14_h1_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=t2)
+        with self.assertRaises(_DV.DeviceValidateError) as cm_prop_cut:
+            _DV.propose_release(st_b, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_prop_cut.exception.code, "recovery_ledger_finalize_failed")
+        self.assertEqual(_anc_b.read_bytes(), w_b_before_prop)
+
         ok_b = _DV.recover_approval_store(st_b, record_bytes=rec_b, recovery_epoch=ch_b["recovery_epoch"], allow_same_fs_anchor=True, now=t2)
         self.assertEqual(ok_b["status"], "already_recovered")
         led_b = raw_b.read_consumed_nonces()
         self.assertEqual(led_b, [n_store_only, n_ledger_only, ch_b["nonce"]])
         self.assertEqual(led_b[:-1], led_a[:-1])
+
+        # Once finalized, ordinary mutation succeeds cleanly!
+        p2_ok = _DV.propose_release(st_b, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(p2_ok["status"], "proposed")
 
     def test_r14_h2_full_healthy_ledger_never_displaced_by_disjoint_restored_store_history(self) -> None:
         st, anc = self._init_consented_device("state_r14_h2")
@@ -10485,8 +10496,11 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual(cm_rep.exception.code, "consumed_ledger_capacity_exceeded")
         self.assertEqual(raw_anc.consumed_nonces_path.read_bytes(), over_129)
 
-        # 2. Duplicate entry in ledger: rejected as `consumed_ledger_corrupt` (NOT healthy!) and routable to repair!
-        dup_raw = _AE.jcs_dumps({"host_key": HOST_KEY, "consumed_nonces": [f"{77001:064x}", f"{77001:064x}"]})
+        # 2. Duplicate-only corrupt ledger: rejected as `consumed_ledger_corrupt` (NOT healthy!), routable to repair,
+        #    AND signed repair delivery preserves valid ledger-only entries (deduplicated) in active replay protection (R15 M2)!
+        n_dup_led_only = f"{77000:064x}"
+        n_dup_repeated = f"{77001:064x}"
+        dup_raw = _AE.jcs_dumps({"host_key": HOST_KEY, "consumed_nonces": [n_dup_led_only, n_dup_repeated, n_dup_repeated]})
         raw_anc.consumed_nonces_path.write_bytes(dup_raw)
         os.chmod(os.fspath(raw_anc.consumed_nonces_path), 0o600)
         with self.assertRaises(_DV.DeviceValidateError) as cm_dup:
@@ -10494,6 +10508,36 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual(cm_dup.exception.code, "consumed_ledger_corrupt")
         ch_dup = _DV.issue_recovery_nonce_for_device(st, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
         self.assertEqual(ch_dup["status"], "issued")
+        rec_dup = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch_dup["nonce"],
+                "proposed_sha256": ch_dup["baseline_sha256"],
+                "briefing_sha256": ch_dup["recovery_action_sha256"],
+            },
+        )
+        ok_dup = _DV.recover_approval_store(
+            st,
+            record_bytes=rec_dup,
+            recovery_epoch=ch_dup["recovery_epoch"],
+            repair_consumed_ledger=True,
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        self.assertEqual(ok_dup["status"], "recovered")
+        repaired_nonces = raw_anc.read_consumed_nonces()
+        self.assertIn(n_dup_led_only, repaired_nonces)
+        self.assertIn(n_dup_repeated, repaired_nonces)
+        self.assertIn(ch_dup["nonce"], repaired_nonces)
+        self.assertEqual(len(repaired_nonces), len(set(repaired_nonces)))
 
         # 3. Foreign host in 129-entry file still refuses with `anchor_host_mismatch`!
         foreign_129 = _AE.jcs_dumps(
@@ -10504,6 +10548,242 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         with self.assertRaises(_DV.DeviceValidateError) as cm_fh:
             _DV.issue_recovery_nonce_for_device(st, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
         self.assertEqual(cm_fh.exception.code, "anchor_host_mismatch")
+
+    def test_r15_h1_completed_missing_ledger_repair_cannot_authorize_second_repair_while_interrupted_one_completes(self) -> None:
+        st, anc = self._init_consented_device("state_r15_h1")
+        proj_out = self.td / "r15_h1_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r15_h1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        raw_anc._write_consumed_nonces_doc([f"{81000:064x}"])
+        raw_anc.mark_consumed_ledger_established()
+
+        # Lose the established ledger and issue an authenticated missing-ledger repair!
+        raw_anc.consumed_nonces_path.unlink()
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch = _DV.issue_recovery_nonce_for_device(st, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(ch["target_ledger_sha256"], "missing")
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+
+        # 1. Cut between witness write and ledger write: receipt is pending (`ledger_finalized == False`)!
+        with self.assertRaises(RuntimeError):
+            _DV.recover_approval_store(
+                st,
+                record_bytes=rec,
+                recovery_epoch=ch["recovery_epoch"],
+                repair_consumed_ledger=True,
+                allow_same_fs_anchor=True,
+                now=t2,
+                between_witness_and_ledger_hook=lambda: (_ for _ in ()).throw(RuntimeError("cut before repair ledger")),
+            )
+        self.assertFalse(raw_anc.consumed_nonces_path.exists())
+        self.assertFalse(raw_anc.read_witness()["last_consumed_recovery"]["ledger_finalized"])
+
+        # Redelivering the SAME receipt completes the pending repair and marks it finalized!
+        done = _DV.recover_approval_store(
+            st,
+            record_bytes=rec,
+            recovery_epoch=ch["recovery_epoch"],
+            repair_consumed_ledger=True,
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        self.assertEqual(done["status"], "already_recovered")
+        self.assertTrue(raw_anc.consumed_nonces_path.exists())
+        self.assertTrue(raw_anc.read_witness()["last_consumed_recovery"]["ledger_finalized"])
+
+        # 2. Now lose the ledger a SECOND time AFTER finalization!
+        #    Redelivering the SAME completed `rec` MUST REFUSE (`consumed_ledger_missing`) and MUST NOT recreate the ledger!
+        raw_anc.consumed_nonces_path.unlink()
+        with self.assertRaises(_DV.DeviceValidateError) as cm_replay:
+            _DV.recover_approval_store(
+                st,
+                record_bytes=rec,
+                recovery_epoch=ch["recovery_epoch"],
+                repair_consumed_ledger=True,
+                allow_same_fs_anchor=True,
+                now=t2,
+            )
+        self.assertEqual(cm_replay.exception.code, "consumed_ledger_missing")
+        self.assertFalse(raw_anc.consumed_nonces_path.exists())
+
+        # Fresh owner-signed challenge is required and succeeds cleanly!
+        t3 = NOW + datetime.timedelta(minutes=10)
+        ch2 = _DV.issue_recovery_nonce_for_device(st, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t3)
+        rec2 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch2["nonce"],
+                "proposed_sha256": ch2["baseline_sha256"],
+                "briefing_sha256": ch2["recovery_action_sha256"],
+            },
+        )
+        ok2 = _DV.recover_approval_store(
+            st,
+            record_bytes=rec2,
+            recovery_epoch=ch2["recovery_epoch"],
+            repair_consumed_ledger=True,
+            allow_same_fs_anchor=True,
+            now=t3,
+        )
+        self.assertEqual(ok2["status"], "recovered")
+        self.assertTrue(raw_anc.consumed_nonces_path.exists())
+
+    def test_r15_m1_upgraded_r13_witness_validates_present_ledger_and_blocks_missing_ledger(self) -> None:
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r15_m1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        t2 = NOW + datetime.timedelta(minutes=5)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r15_m1_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=t2)
+
+        def _make_r13_upgraded_device(name: str, *, keep_ledger: bool) -> tuple[Path, Path, _DV._StrictFileRollbackAnchor, str]:
+            st, anc = self._init_consented_device(name)
+            proj_out = self.td / f"{name}_proj.json"
+            self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+            raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+            older_ledger_nonce = f"{82001:064x}"
+            latest_rec_nonce = f"{82002:064x}"
+            w = raw_anc.read_witness()
+            # Synthesize authentic R13 witness: completed recovery receipt, NO `consumed_ledger_established` or `ledger_finalized`!
+            w.pop("consumed_ledger_established", None)
+            w["recovery_epoch"] = 3
+            w["last_consumed_recovery_nonce"] = latest_rec_nonce
+            w["last_consumed_recovery"] = {
+                "nonce": latest_rec_nonce,
+                "epoch": 2,
+                "reestablish": False,
+                "baseline_sha256": w["pinned_baseline_sha256"],
+                "hwm_sha256": _AE.canonical_sha256(w["pinned_hwm"]),
+                "recovery_owners_sha256": _AE.canonical_sha256([self.owner_key]),
+                "recovery_action_sha256": "sha256:" + "b" * 64,
+                "signer": self.owner_key,
+            }
+            anc.write_bytes(_AE.jcs_dumps(w))
+            os.chmod(os.fspath(anc), 0o600)
+            if keep_ledger:
+                raw_anc._write_consumed_nonces_doc([older_ledger_nonce, latest_rec_nonce])
+            elif raw_anc.consumed_nonces_path.exists():
+                raw_anc.consumed_nonces_path.unlink()
+            return st, anc, raw_anc, older_ledger_nonce
+
+        # Case A: Upgraded R13 witness with PRESENT ledger -> validates ledger, preserves older entry, & marks established!
+        st_a, _anc_a, raw_a, old_a = _make_r13_upgraded_device("state_r15_m1_present", keep_ledger=True)
+        p_a = _DV.propose_release(st_a, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(p_a["status"], "proposed")
+        self.assertIn(old_a, raw_a.read_consumed_nonces())
+        self.assertTrue(raw_a.read_witness().get("consumed_ledger_established"))
+
+        # Case B: Upgraded R13 witness with MISSING ledger -> ordinary mutation MUST refuse (`consumed_ledger_missing`)
+        #         without recreating ledger, and explicit `--repair-consumed-ledger` routes through owner recovery!
+        st_b, _anc_b, raw_b, _old_b = _make_r13_upgraded_device("state_r15_m1_missing", keep_ledger=False)
+        with self.assertRaises(_DV.DeviceValidateError) as cm_miss:
+            _DV.propose_release(st_b, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_miss.exception.code, "consumed_ledger_missing")
+        self.assertFalse(raw_b.consumed_nonces_path.exists())
+
+        ch_b = _DV.issue_recovery_nonce_for_device(st_b, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(ch_b["target_ledger_sha256"], "missing")
+        rec_b = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch_b["nonce"],
+                "proposed_sha256": ch_b["baseline_sha256"],
+                "briefing_sha256": ch_b["recovery_action_sha256"],
+            },
+        )
+        ok_b = _DV.recover_approval_store(
+            st_b,
+            record_bytes=rec_b,
+            recovery_epoch=ch_b["recovery_epoch"],
+            repair_consumed_ledger=True,
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        self.assertEqual(ok_b["status"], "recovered")
+        self.assertTrue(raw_b.consumed_nonces_path.exists())
+        self.assertTrue(raw_b.read_witness().get("consumed_ledger_established"))
+
+    def test_r15_m3_grandfathered_781_unchanged_owners_admitted_while_new_sets_use_strict_budget(self) -> None:
+        st, anc = self._init_consented_device("state_r15_m3")
+        proj_out = self.td / "r15_m3_proj.json"
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r15_m3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+
+        cfg = _DV._load_device_config(st)
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        owners_781 = sorted([self.owner_key, *[f"ed25519:{85000 + i:064x}" for i in range(1, 781)]])
+        self.assertEqual(len(owners_781), 781)
+
+        # 1. As a NEW owner set (`existing_witness=None`), 781 keys MUST be rejected under the strict 64+64 budget!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_new:
+            _DV._validate_anchor_witness_size_budget(cfg, owners=owners_781, anchor=raw_anc)
+        self.assertEqual(cm_new.exception.code, "anchor_size_cap_exceeded")
+
+        # 2. As an EXISTING unchanged 781-key device (admitted under R10-R13), both the grandfathered budget check
+        #    AND an actual recovery whose serialized witness fits <= 65,536 bytes MUST succeed!
+        w_doc = raw_anc.read_witness()
+        w_doc["pinned_owners"] = owners_781
+        anc.write_bytes(_AE.jcs_dumps(w_doc))
+        os.chmod(os.fspath(anc), 0o600)
+        _DV._validate_anchor_witness_size_budget(cfg, owners=owners_781, anchor=raw_anc, existing_witness=w_doc)
+
+        store_dir = st / "approval" / "replay-store"
+        (store_dir / f"replay-store.v{w_doc['store_generation']}.json").unlink()
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch = _DV.issue_recovery_nonce_for_device(st, allow_same_fs_anchor=True, now=t2)
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+        ok = _DV.recover_approval_store(st, record_bytes=rec, recovery_epoch=ch["recovery_epoch"], allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(ok["status"], "recovered")
+        self.assertEqual(len(raw_anc.read_witness()["pinned_owners"]), 781)
 
 
 if __name__ == "__main__":
