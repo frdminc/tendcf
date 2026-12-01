@@ -2713,6 +2713,106 @@ def _write_consent_enrolled_marker(
     _atomic_write_file_strict(_consent_marker_path(abs_state), _TUF.jcs_bytes(doc), mode=0o600)
 
 
+def _atomic_write_file_at_dfd(
+    pfd: int,
+    fname: str,
+    data: bytes,
+    *,
+    mode: int = 0o600,
+    label: str = "",
+) -> None:
+    """Atomically write bytes inside an already-pinned directory fd (`O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync`, `rename`, parent `fsync`; R23 H5)."""
+    if not fname or fname in (".", "..") or "/" in fname or "\x00" in fname:
+        raise DeviceValidateError(f"REFUSED: invalid output filename {fname!r}", code="usage_error", exit_code=EXIT_USAGE)
+    desc = label or fname
+    tmp_name = f".{fname}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
+    wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(tmp_name, wflags, mode, dir_fd=pfd)
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot create temp file for {desc}: {exc}", code="io_error") from exc
+    try:
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(f"short write to {desc}")
+            written += n
+        _fsync_fd_strict(fd, label=desc)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(tmp_name, dir_fd=pfd)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
+        os.replace(tmp_name, fname, src_dir_fd=pfd, dst_dir_fd=pfd)
+    except OSError as exc:
+        try:
+            os.unlink(tmp_name, dir_fd=pfd)
+        except OSError:
+            pass
+        raise DeviceValidateError(f"REFUSED: atomic replace failed for {desc}: {exc}", code="io_error") from exc
+    _fsync_dir_fd_strict(pfd, label=f"parent of {desc}")
+
+
+def _open_owned_subdir_at(
+    pfd: int,
+    name: str,
+    *,
+    label: str,
+    require_private: bool = True,
+    create_if_missing: bool = False,
+    mode: int = 0o700,
+) -> int:
+    """Open (or privately create) a single child directory strictly relative to pinned `pfd` (`O_DIRECTORY|O_NOFOLLOW`; R23 H5)."""
+    if not name or name in (".", "..") or "/" in name or "\x00" in name:
+        raise DeviceValidateError(f"REFUSED: invalid subdirectory name {name!r}", code="usage_error", exit_code=EXIT_USAGE)
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    created = False
+    if create_if_missing:
+        try:
+            os.mkdir(name, mode, dir_fd=pfd)
+            created = True
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise DeviceValidateError(f"REFUSED: cannot create {label} directory: {exc}", code="io_error") from exc
+    try:
+        dfd = os.open(name, dflags, dir_fd=pfd)
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: unsafe or missing {label} directory: {exc}", code="integrity_error") from exc
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise DeviceValidateError(f"REFUSED: {label} is not a directory", code="integrity_error")
+        if st.st_uid != os.geteuid():
+            raise DeviceValidateError(
+                f"REFUSED: {label} owned by uid {st.st_uid} != expected uid {os.geteuid()}",
+                code="integrity_error",
+            )
+        if created:
+            os.fchmod(dfd, mode)
+            _fsync_dir_fd_strict(dfd, label=label)
+            _fsync_dir_fd_strict(pfd, label=f"parent of {label}")
+        elif require_private and (st.st_mode & 0o077):
+            raise DeviceValidateError(
+                f"REFUSED: {label} has unsafe permissions 0o{stat.S_IMODE(st.st_mode):o}",
+                code="integrity_error",
+            )
+    except BaseException:
+        os.close(dfd)
+        raise
+    return dfd
+
+
 def _state_authority_path(abs_state: Path) -> Path:
     return abs_state / "consent-authority.json"
 
@@ -2725,66 +2825,139 @@ def _state_instance_sha256(instance_id: str) -> str:
     return "sha256:" + hashlib.sha256(instance_id.encode("ascii")).hexdigest()
 
 
-def _read_state_authority_instance_id(
-    abs_state: Path,
+def _read_state_authority_tokens_at_dfd(
+    sfd: int,
     *,
     expected_host_key: str | None = None,
-) -> str | None:
-    """Strictly read `<state_dir>/consent-authority.json` without mutating; return `instance_id` or `None` (R22 M1)."""
-    p = _state_authority_path(abs_state)
-    if not os.path.lexists(os.fspath(p)):
-        return None
+) -> tuple[str, str | None] | None:
+    """Strictly read `<state_dir>/consent-authority.json` via pinned `sfd` (R23 M2 + H3 + H5).
+
+    Returns `None` ONLY on genuine `FileNotFoundError`. Propagates transient I/O errors as
+    `state_authority_unreadable` and corrupt/unsafe/mismatched metadata as `state_authority_corrupt`.
+    """
+    name = "consent-authority.json"
     try:
-        sfd = _open_owned_dir_fd(abs_state, label="state_dir", require_private=True)
-        try:
-            raw = _AE._read_regular_file_at(
-                sfd,
-                p.name,
-                max_bytes=4096,
-                label=p.name,
-                require_owned=True,
-                require_private=True,
-            )
-        finally:
-            os.close(sfd)
-        doc = _AE.parse_strict_json(raw)
-    except (DeviceValidateError, _AE.EnforcementError, OSError):
+        raw = _AE._read_regular_file_at(
+            sfd,
+            name,
+            max_bytes=4096,
+            label=name,
+            require_owned=True,
+            require_private=True,
+        )
+    except FileNotFoundError:
         return None
+    except OSError as exc:
+        if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+            raise _AE.StoreRollbackError(
+                "state_authority_unreadable",
+                f"state authority token unreadable (I/O error): {exc}",
+            ) from exc
+        raise _AE.StoreRollbackError(
+            "state_authority_corrupt",
+            f"state authority token unsafe or invalid: {exc}",
+        ) from exc
+    except _AE.EnforcementError as exc:
+        raise _AE.StoreRollbackError(
+            "state_authority_corrupt",
+            f"state authority token invalid: {exc}",
+        ) from exc
+
+    try:
+        doc = _AE.parse_strict_json(raw)
+    except _AE.EnforcementError as exc:
+        raise _AE.StoreRollbackError(
+            "state_authority_corrupt",
+            f"state authority token JSON corrupt: {exc}",
+        ) from exc
+
+    if not isinstance(doc, dict):
+        raise _AE.StoreRollbackError("state_authority_corrupt", "state authority token must be a JSON object")
+    req_keys = {"schema_version", "host_key", "instance_id"}
+    opt_keys = {"staged_instance_id"}
+    if not req_keys.issubset(doc) or not set(doc).issubset(req_keys | opt_keys):
+        raise _AE.StoreRollbackError("state_authority_corrupt", "state authority token has unexpected keys")
     if (
-        not isinstance(doc, dict)
-        or set(doc) != {"schema_version", "host_key", "instance_id"}
-        or not _AE._is_exact_int(doc["schema_version"])
+        not _AE._is_exact_int(doc["schema_version"])
         or doc["schema_version"] != 1
         or not isinstance(doc["host_key"], str)
         or not _AE.KEY_ID_RE.match(doc["host_key"])
         or not isinstance(doc["instance_id"], str)
         or not _AE.RAW_SHA256_HEX_RE.match(doc["instance_id"])
     ):
-        return None
+        raise _AE.StoreRollbackError("state_authority_corrupt", "state authority token has invalid fields")
+    staged = doc.get("staged_instance_id")
+    if staged is not None:
+        if not isinstance(staged, str) or not _AE.RAW_SHA256_HEX_RE.match(staged):
+            raise _AE.StoreRollbackError("state_authority_corrupt", "state authority staged_instance_id invalid")
     if expected_host_key is not None and not hmac.compare_digest(doc["host_key"], expected_host_key):
-        return None
-    return doc["instance_id"]
+        raise _AE.StoreRollbackError("state_authority_corrupt", "state authority token host_key mismatch")
+    return doc["instance_id"], staged
 
 
-def _write_state_authority_instance_id(abs_state: Path, host_key: str, instance_id: str) -> str:
-    """Atomically persist `<state_dir>/consent-authority.json` (mode 0600, fsynced) and return its SHA-256 pin."""
-    doc = {
+def _read_state_authority_tokens(
+    abs_state: Path,
+    *,
+    expected_host_key: str | None = None,
+) -> tuple[str, str | None] | None:
+    """Strictly read `(instance_id, staged_instance_id)` from `<state_dir>/consent-authority.json` (R23 M2 + H3)."""
+    try:
+        sfd = _open_owned_dir_fd(abs_state, label="state_dir", require_private=True)
+    except DeviceValidateError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, FileNotFoundError):
+            return None
+        if isinstance(cause, OSError) and cause.errno is not None and cause.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+            raise _AE.StoreRollbackError("state_authority_unreadable", f"state_dir unreadable: {exc}") from exc
+        raise _AE.StoreRollbackError("state_authority_corrupt", f"state_dir invalid: {exc}") from exc
+    try:
+        return _read_state_authority_tokens_at_dfd(sfd, expected_host_key=expected_host_key)
+    finally:
+        os.close(sfd)
+
+
+def _read_state_authority_instance_id(
+    abs_state: Path,
+    *,
+    expected_host_key: str | None = None,
+) -> str | None:
+    """Strictly read primary `instance_id` from `<state_dir>/consent-authority.json`; return `None` only when absent (R23 M2)."""
+    toks = _read_state_authority_tokens(abs_state, expected_host_key=expected_host_key)
+    return toks[0] if toks is not None else None
+
+
+def _write_state_authority_at_dfd(
+    sfd: int,
+    host_key: str,
+    instance_id: str,
+    *,
+    staged_instance_id: str | None = None,
+) -> str:
+    """Atomically persist `consent-authority.json` via pinned `sfd` (mode 0600, fsynced) and return active/staged SHA-256 (R23 H3 + H5)."""
+    doc: dict[str, Any] = {
         "schema_version": 1,
         "host_key": host_key,
         "instance_id": instance_id,
     }
-    _atomic_write_file_strict(_state_authority_path(abs_state), _TUF.jcs_bytes(doc), mode=0o600)
-    return _state_instance_sha256(instance_id)
+    if staged_instance_id is not None:
+        doc["staged_instance_id"] = staged_instance_id
+    _atomic_write_file_at_dfd(sfd, "consent-authority.json", _TUF.jcs_bytes(doc), mode=0o600, label="consent-authority.json")
+    return _state_instance_sha256(staged_instance_id if staged_instance_id is not None else instance_id)
 
 
-def _ensure_state_authority_instance_id(abs_state: Path, host_key: str) -> str:
-    """Return existing valid state-volume `instance_id` or atomically create a fresh 256-bit one."""
-    existing = _read_state_authority_instance_id(abs_state, expected_host_key=host_key)
-    if existing is not None:
-        return existing
-    new_id = secrets.token_hex(32)
-    _write_state_authority_instance_id(abs_state, host_key, new_id)
-    return new_id
+def _write_state_authority_instance_id(
+    abs_state: Path,
+    host_key: str,
+    instance_id: str,
+    *,
+    staged_instance_id: str | None = None,
+) -> str:
+    """Atomically persist `<state_dir>/consent-authority.json` (mode 0600, fsynced) and return its SHA-256 pin."""
+    sfd = _open_owned_dir_fd(abs_state, label="state_dir", require_private=True)
+    try:
+        return _write_state_authority_at_dfd(sfd, host_key, instance_id, staged_instance_id=staged_instance_id)
+    finally:
+        os.close(sfd)
 
 
 def _write_pending_state_authority(
@@ -2805,29 +2978,23 @@ def _write_pending_state_authority(
     return _state_instance_sha256(instance_id)
 
 
-def _read_pending_state_authority(
-    abs_state: Path,
+def _read_pending_state_authority_at_dfd(
+    sfd: int,
     *,
     host_key: str,
     expected_nonce: str,
 ) -> str | None:
-    """Strictly read `<state_dir>/consent-authority.pending.json` bound to `expected_nonce`."""
-    p = _pending_state_authority_path(abs_state)
-    if not os.path.lexists(os.fspath(p)):
-        return None
+    """Strictly read `consent-authority.pending.json` via pinned `sfd`, validating ASCII regexes before compare_digest (R23 H5 + L1)."""
+    name = "consent-authority.pending.json"
     try:
-        sfd = _open_owned_dir_fd(abs_state, label="state_dir", require_private=True)
-        try:
-            raw = _AE._read_regular_file_at(
-                sfd,
-                p.name,
-                max_bytes=4096,
-                label=p.name,
-                require_owned=True,
-                require_private=True,
-            )
-        finally:
-            os.close(sfd)
+        raw = _AE._read_regular_file_at(
+            sfd,
+            name,
+            max_bytes=4096,
+            label=name,
+            require_owned=True,
+            require_private=True,
+        )
         doc = _AE.parse_strict_json(raw)
     except (DeviceValidateError, _AE.EnforcementError, OSError):
         return None
@@ -2837,8 +3004,10 @@ def _read_pending_state_authority(
         or not _AE._is_exact_int(doc["schema_version"])
         or doc["schema_version"] != 1
         or not isinstance(doc["host_key"], str)
+        or not _AE.KEY_ID_RE.match(doc["host_key"])
         or not hmac.compare_digest(doc["host_key"], host_key)
         or not isinstance(doc["nonce"], str)
+        or not _AE.NONCE_RE.match(doc["nonce"])
         or not hmac.compare_digest(doc["nonce"], expected_nonce)
         or not isinstance(doc["instance_id"], str)
         or not _AE.RAW_SHA256_HEX_RE.match(doc["instance_id"])
@@ -2847,14 +3016,40 @@ def _read_pending_state_authority(
     return doc["instance_id"]
 
 
-def _retire_pending_state_authority(abs_state: Path) -> None:
-    p = _pending_state_authority_path(abs_state)
+def _read_pending_state_authority(
+    abs_state: Path,
+    *,
+    host_key: str,
+    expected_nonce: str,
+) -> str | None:
+    """Strictly read `<state_dir>/consent-authority.pending.json` bound to `expected_nonce` (R23 L1)."""
     try:
-        if os.path.lexists(os.fspath(p)):
-            p.unlink(missing_ok=True)
-            _fsync_dir_strict(abs_state)
-    except OSError:
+        sfd = _open_owned_dir_fd(abs_state, label="state_dir", require_private=True)
+    except (DeviceValidateError, OSError):
+        return None
+    try:
+        return _read_pending_state_authority_at_dfd(sfd, host_key=host_key, expected_nonce=expected_nonce)
+    finally:
+        os.close(sfd)
+
+
+def _retire_pending_state_authority_at_dfd(sfd: int) -> None:
+    try:
+        os.unlink("consent-authority.pending.json", dir_fd=sfd)
+        _fsync_dir_fd_strict(sfd, label="state_dir")
+    except (FileNotFoundError, OSError, DeviceValidateError):
         pass
+
+
+def _retire_pending_state_authority(abs_state: Path) -> None:
+    try:
+        sfd = _open_owned_dir_fd(abs_state, label="state_dir", require_private=True)
+    except (DeviceValidateError, OSError):
+        return
+    try:
+        _retire_pending_state_authority_at_dfd(sfd)
+    finally:
+        os.close(sfd)
 
 
 def _is_approval_store_present(abs_state: Path) -> bool:
@@ -3082,14 +3277,31 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             return None
         return "sha256:" + hashlib.sha256(os.fsencode(os.path.realpath(os.fspath(self.store_dir)))).hexdigest()
 
-    def _state_instance_sha256(self) -> str | None:
-        """Canonical SHA-256 of this state volume's `<state_dir>/consent-authority.json` instance token (R22 M1)."""
+    def _state_instance_sha256_candidates_strict(self) -> tuple[str, ...]:
+        """Return `(active_sha, [staged_sha])` for `<state_dir>/consent-authority.json`; propagate unreadable/corrupt errors (R23 H3 + M2)."""
         if self.state_dir is None:
-            return None
-        inst = _read_state_authority_instance_id(self.state_dir, expected_host_key=self.expected_host_key)
-        if inst is None:
-            return None
-        return _state_instance_sha256(inst)
+            return ()
+        toks = _read_state_authority_tokens(self.state_dir, expected_host_key=self.expected_host_key)
+        if toks is None:
+            return ()
+        primary, staged = toks
+        if staged is not None:
+            return (_state_instance_sha256(primary), _state_instance_sha256(staged))
+        return (_state_instance_sha256(primary),)
+
+    def _state_instance_sha256(self) -> str | None:
+        """Primary canonical SHA-256 of `<state_dir>/consent-authority.json`; return `None` only when absent (R23 M2)."""
+        cands = self._state_instance_sha256_candidates_strict()
+        return cands[0] if cands else None
+
+    @staticmethod
+    def _has_any_authority_pin(prior: Mapping[str, Any]) -> bool:
+        """True iff witness carries at least one authority pin (`pinned_store_dir_sha256` or `pinned_state_instance_sha256`; R23 H4)."""
+        ps = prior.get("pinned_store_dir_sha256")
+        pi = prior.get("pinned_state_instance_sha256")
+        return (isinstance(ps, str) and _AE.SHA256_RE.match(ps) is not None) or (
+            isinstance(pi, str) and _AE.SHA256_RE.match(pi) is not None
+        )
 
     @staticmethod
     def _is_witness_authority_pinned(prior: Mapping[str, Any]) -> bool:
@@ -3103,25 +3315,52 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             and _AE.SHA256_RE.match(pi) is not None
         )
 
-    def _caller_matches_pinned_authority(self, prior: Mapping[str, Any]) -> bool:
-        """True iff caller's live store realpath AND state-volume instance token BOTH match the witness pins (R22 M1)."""
+    def _caller_matches_available_pins(self, prior: Mapping[str, Any], *, strict: bool = False) -> bool:
+        """True iff witness carries >=1 pin AND caller satisfies EVERY pin present on `prior` (R23 H3 + H4 + M1 + M2).
+
+        - Zero-pin pre-R21 (R20) witness: returns `False` (legacy state cannot identify the authorized source).
+        - R21 witness (`pinned_store_dir_sha256` only): requires caller's store dir hash to match.
+        - R22/R23 witness (both pins): requires caller's store dir hash AND active/staged volume instance token to match.
+        """
+        if not self._has_any_authority_pin(prior):
+            return False
+        ps = prior.get("pinned_store_dir_sha256")
+        if isinstance(ps, str) and _AE.SHA256_RE.match(ps) is not None:
+            my_sdir = self._store_dir_sha256()
+            if my_sdir is None or not hmac.compare_digest(ps, my_sdir):
+                return False
+        pi = prior.get("pinned_state_instance_sha256")
+        if isinstance(pi, str) and _AE.SHA256_RE.match(pi) is not None:
+            try:
+                cands = self._state_instance_sha256_candidates_strict()
+            except _AE.StoreRollbackError:
+                if strict:
+                    raise
+                return False
+            if not any(hmac.compare_digest(pi, c) for c in cands):
+                return False
+        return True
+
+    def _caller_matches_pinned_authority_strict(self, prior: Mapping[str, Any]) -> bool:
+        """Strict check that witness is fully pinned and caller matches BOTH pins; propagates token I/O errors (R23 M1 + M2)."""
         if not self._is_witness_authority_pinned(prior):
             return False
-        my_sdir = self._store_dir_sha256()
-        my_inst = self._state_instance_sha256()
-        if my_sdir is None or my_inst is None:
+        return self._caller_matches_available_pins(prior, strict=True)
+
+    def _caller_matches_pinned_authority(self, prior: Mapping[str, Any]) -> bool:
+        """True iff witness is fully pinned and caller matches BOTH pins (non-throwing variant for void eligibility)."""
+        if not self._is_witness_authority_pinned(prior):
             return False
-        return hmac.compare_digest(prior["pinned_store_dir_sha256"], my_sdir) and hmac.compare_digest(
-            prior["pinned_state_instance_sha256"], my_inst
-        )
+        return self._caller_matches_available_pins(prior, strict=False)
 
     def allows_fail_closed_void(self) -> bool:
-        """Return True iff this caller may publish a durable fail-closed void to the independent anchor (R22 H2 + M1).
+        """Return True iff this caller may publish a durable fail-closed void to the independent anchor (R23 H3 + H4).
 
-        - Pinned witness: True ONLY when caller matches BOTH `pinned_store_dir_sha256` and `pinned_state_instance_sha256`
-          (stale clones — whether different path OR same path in another mount namespace — return False and fail closed locally).
-        - Unpinned enrolled legacy witness (pre-R21): True so loss detection is preserved durably across restoration via
-          `write_void()` (ordinary writes remain blocked by `anchor_authority_unpinned` until owner migration/recovery).
+        - R22/R23 fully pinned witness: True ONLY when caller matches BOTH `pinned_store_dir_sha256` and `pinned_state_instance_sha256`.
+        - R21 partially pinned witness (`pinned_store_dir_sha256` only): True ONLY when caller matches `pinned_store_dir_sha256`
+          (a wrong-path clone returns False and refuses locally without voiding the active store!).
+        - Pre-R21 zero-pin witness (neither pin): False — legacy state cannot identify the authorized source, so any loss
+          refuses locally without auto-voiding and explicit owner resolution is required.
         """
         try:
             prior = self.read_witness()
@@ -3129,9 +3368,9 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             return False
         if not isinstance(prior, dict):
             return False
-        if self._is_witness_authority_pinned(prior):
-            return self._caller_matches_pinned_authority(prior)
-        return bool(prior.get("enrolled") is True or prior.get("store_generation") is not None)
+        if not (prior.get("enrolled") is True or prior.get("store_generation") is not None):
+            return False
+        return self._caller_matches_available_pins(prior, strict=False)
 
     def set_authority_pin(
         self,
@@ -3158,11 +3397,11 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         pinned_hwm: dict[str, Any] | None = None,
         allow_empty_owner_migration: bool = False,
     ) -> bool:
-        """Durably persist IMMUTABLE positive host-bound provisioning intent BEFORE writing replay-store.v0.json (R9 M4 + R8 M1 + R7 H1).
+        """Durably persist IMMUTABLE positive host-bound provisioning intent BEFORE writing replay-store.v0.json (R23 M2 + R9 M4 + R8 M1 + R7 H1).
 
         Once written with non-empty owners, the pending intent (`pinned_owners`, `pinned_baseline_sha256`, `pinned_hwm`)
-        is ALWAYS strictly immutable. An explicit `allow_empty_owner_migration=True` migrates ONLY a never-enrolled legacy R7
-        empty-owner pending intent (`pinned_owners == []`) when baseline AND HWM match identically.
+        is ALWAYS strictly immutable. Propagates transient/corrupt token reads without overwriting `consent-authority.json`,
+        and creates a fresh token ONLY after confirming both genuine absence AND an intent that permits creation.
         Returns True iff a legacy empty-owner pending intent was migrated.
         """
         prior = self.read_witness()
@@ -3174,15 +3413,24 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             )
         want_hwm = dict(pinned_hwm) if isinstance(pinned_hwm, dict) else None
         my_sdir = self._store_dir_sha256()
+        if isinstance(prior, dict) and (prior.get("enrolled") is True or prior.get("store_generation") is not None):
+            raise _AE.StoreRollbackError(
+                "anchor_already_enrolled",
+                "rollback anchor already witnesses committed Step 9 enrollment; refusing re-provisioning",
+            )
+
+        # R23 M2: Strictly read existing `consent-authority.json` (propagating transient I/O or corrupt metadata!)
+        # BEFORE ever deciding whether to create a fresh token.
+        existing_tokens: tuple[str, str | None] | None = None
         if self.state_dir is not None and self.expected_host_key is not None:
-            _ensure_state_authority_instance_id(self.state_dir, self.expected_host_key)
-        my_inst = self._state_instance_sha256()
+            existing_tokens = _read_state_authority_tokens(self.state_dir, expected_host_key=self.expected_host_key)
+        existing_cands: tuple[str, ...] = (
+            (_state_instance_sha256(existing_tokens[0]), _state_instance_sha256(existing_tokens[1]))
+            if (existing_tokens is not None and existing_tokens[1] is not None)
+            else ((_state_instance_sha256(existing_tokens[0]),) if existing_tokens is not None else ())
+        )
+
         if isinstance(prior, dict):
-            if prior.get("enrolled") is True or prior.get("store_generation") is not None:
-                raise _AE.StoreRollbackError(
-                    "anchor_already_enrolled",
-                    "rollback anchor already witnesses committed Step 9 enrollment; refusing re-provisioning",
-                )
             if prior.get("provisioning_pending") is True:
                 prior_owners = list(prior.get("pinned_owners") or [])
                 prior_base = prior.get("pinned_baseline_sha256")
@@ -3196,8 +3444,10 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 )
                 inst_ok = (
                     prior_inst is None
-                    or my_inst is None
-                    or (isinstance(prior_inst, str) and hmac.compare_digest(prior_inst, my_inst))
+                    or (
+                        isinstance(prior_inst, str)
+                        and any(hmac.compare_digest(prior_inst, c) for c in existing_cands)
+                    )
                 )
                 if (
                     "pinned_owners" in prior
@@ -3209,6 +3459,10 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     and sdir_ok
                     and inst_ok
                 ):
+                    # Only create a token for a matching legacy pending intent that lacked `pinned_state_instance_sha256`
+                    # and has genuinely absent `consent-authority.json`.
+                    if prior_inst is None and existing_tokens is None and self.state_dir is not None and self.expected_host_key is not None:
+                        _write_state_authority_instance_id(self.state_dir, self.expected_host_key, secrets.token_hex(32))
                     return False
                 # R10 M3 + R9 M4: Explicit migration ONLY for an exact, host-bound, never-enrolled legacy R7
                 # empty-owner pending witness where EVERY commitment field is explicitly present and matches!
@@ -3252,6 +3506,14 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                             "provisioning_intent_mismatch",
                             "device baseline or HWM disagrees with legacy empty-owner provisioning intent; refusing migration",
                         )
+                    my_inst: str | None = None
+                    if self.state_dir is not None and self.expected_host_key is not None:
+                        if existing_tokens is None:
+                            my_inst = _write_state_authority_instance_id(
+                                self.state_dir, self.expected_host_key, secrets.token_hex(32)
+                            )
+                        else:
+                            my_inst = _state_instance_sha256(existing_tokens[0])
                     migrated_doc: dict[str, Any] = {
                         "host_key": prior["host_key"],
                         "enrolled": False,
@@ -3279,6 +3541,15 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 "anchor_corrupt",
                 "unexpected rollback anchor state prior to provisioning",
             )
+        # Fresh provisioning (`prior is None`): create token ONLY if genuinely absent; reuse existing valid token otherwise.
+        my_inst_new: str | None = None
+        if self.state_dir is not None and self.expected_host_key is not None:
+            if existing_tokens is None:
+                my_inst_new = _write_state_authority_instance_id(
+                    self.state_dir, self.expected_host_key, secrets.token_hex(32)
+                )
+            else:
+                my_inst_new = _state_instance_sha256(existing_tokens[0])
         doc = {
             "enrolled": False,
             "provisioning_pending": True,
@@ -3292,8 +3563,8 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         }
         if my_sdir is not None:
             doc["pinned_store_dir_sha256"] = my_sdir
-        if my_inst is not None:
-            doc["pinned_state_instance_sha256"] = my_inst
+        if my_inst_new is not None:
+            doc["pinned_state_instance_sha256"] = my_inst_new
         if self.expected_host_key is not None:
             doc["host_key"] = self.expected_host_key
         self._write_witness_doc(doc)
@@ -3357,42 +3628,50 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
 
         euid = os.geteuid()
         create_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        open_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        open_flags = (
+            os.O_RDWR
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         fd = -1
         created_new = False
         try:
+            # R23 M3: Hold `_ANCHOR_LOCK_FDS_LOCK` across open AND fd registration so no concurrent `os.fork()`
+            # can ever inherit an unregistered anchor-lock descriptor!
             for _attempt in range(2):
-                try:
-                    fd = os.open(self.lock_path.name, create_flags, 0o600, dir_fd=pfd)
-                    created_new = True
-                    break
-                except FileExistsError:
+                with _ANCHOR_LOCK_FDS_LOCK:
                     try:
-                        fd = os.open(self.lock_path.name, open_flags, dir_fd=pfd)
-                        created_new = False
+                        fd = os.open(self.lock_path.name, create_flags, 0o600, dir_fd=pfd)
+                        created_new = True
+                        _ANCHOR_LOCK_OPEN_FDS.add(fd)
                         break
-                    except FileNotFoundError:
-                        continue
+                    except FileExistsError:
+                        try:
+                            fd = os.open(self.lock_path.name, open_flags, dir_fd=pfd)
+                            created_new = False
+                            _ANCHOR_LOCK_OPEN_FDS.add(fd)
+                            break
+                        except FileNotFoundError:
+                            continue
+                        except OSError as exc:
+                            if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                                raise _AE.StoreRollbackError(
+                                    "anchor_unreadable", f"cannot open anchor lock {self.lock_path}: {exc}"
+                                ) from exc
+                            raise _AE.StoreRollbackError(
+                                "anchor_corrupt", f"cannot open anchor lock {self.lock_path}: {exc}"
+                            ) from exc
                     except OSError as exc:
                         if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
                             raise _AE.StoreRollbackError(
-                                "anchor_unreadable", f"cannot open anchor lock {self.lock_path}: {exc}"
+                                "anchor_unreadable", f"cannot create anchor lock {self.lock_path}: {exc}"
                             ) from exc
                         raise _AE.StoreRollbackError(
-                            "anchor_corrupt", f"cannot open anchor lock {self.lock_path}: {exc}"
+                            "anchor_corrupt", f"cannot create anchor lock {self.lock_path}: {exc}"
                         ) from exc
-                except OSError as exc:
-                    if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
-                        raise _AE.StoreRollbackError(
-                            "anchor_unreadable", f"cannot create anchor lock {self.lock_path}: {exc}"
-                        ) from exc
-                    raise _AE.StoreRollbackError(
-                        "anchor_corrupt", f"cannot create anchor lock {self.lock_path}: {exc}"
-                    ) from exc
             if fd < 0:
                 raise _AE.StoreRollbackError("anchor_unreadable", f"cannot open anchor lock {self.lock_path}")
-            with _ANCHOR_LOCK_FDS_LOCK:
-                _ANCHOR_LOCK_OPEN_FDS.add(fd)
         finally:
             os.close(pfd)
 
@@ -3428,8 +3707,8 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             if lock_key in held:
                 with _ANCHOR_LOCK_FDS_LOCK:
                     _ANCHOR_LOCK_OPEN_FDS.discard(fd)
-                os.close(fd)
-                fd = -1
+                    os.close(fd)
+                    fd = -1
                 held[lock_key] += 1
                 try:
                     yield
@@ -3479,7 +3758,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 if fd >= 0:
                     with _ANCHOR_LOCK_FDS_LOCK:
                         _ANCHOR_LOCK_OPEN_FDS.discard(fd)
-                    os.close(fd)
+                        os.close(fd)
 
     def read_reestablish_tx(self) -> dict[str, Any] | None:
         """Read durable in-flight anchor re-establishment transaction record (R20 M1 + R8 H1)."""
@@ -5316,23 +5595,25 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 "consumed_ledger_capacity_exceeded",
                 f"required recovery nonce history ({len(complete_required)} entries) exceeds independent ledger capacity ({MAX_CONSUMED_NONCES_LEDGER_ENTRIES}); refusing to drop replay evidence",
             )
-        # R22 H2 + M1 + R21 H2 + R20 H1: Under `anchor.locked()`:
+        # R23 H3 + H4 + M1 + M2 + R22 H2/M1 + R21 H2 + R20 H1: Under `anchor.locked()`:
         # - For an already-enrolled witness:
-        #   * If authority-pinned (`pinned_store_dir_sha256` + `pinned_state_instance_sha256`), caller MUST match BOTH.
-        #   * If unpinned (pre-R21 enrolled witness), ordinary writes are REFUSED (`anchor_authority_unpinned`) so
-        #     neither active nor clone can silently claim authority; ONLY `write_void()` may advance a durable void
-        #     (preserving unpinned state so restoration cannot re-enable grants and owner recovery is required).
+        #   * If fully authority-pinned (`pinned_store_dir_sha256` + `pinned_state_instance_sha256`), caller MUST match BOTH.
+        #   * If unpinned or partially pinned (pre-R22 enrolled witness), ordinary writes are REFUSED (`anchor_authority_unpinned`);
+        #     `write_void()` is permitted ONLY when `prior` carries at least one pin AND caller matches every present pin
+        #     (wrong-path R21 clones and zero-pin R20 callers CANNOT publish an unpinned void).
         # - For initial provisioning transition (`provisioning_pending: True` -> gen 0), verify any pins present on
         #   the pending intent and persist BOTH `pinned_store_dir_sha256` and `pinned_state_instance_sha256`.
+        # - On every authorized pinned write (and gen-0 provisioning), perform two-phase token rotation
+        #   (`instance_id: T_cur, staged_instance_id: T_next` -> witness commit `sha256(T_next)` -> promote `instance_id: T_next`)
+        #   so any same-path post-recovery snapshot carrying `T_cur` cannot void, write, or converge after this advance!
         my_sdir = self._store_dir_sha256()
-        my_inst = self._state_instance_sha256()
         prior_sdir = prior.get("pinned_store_dir_sha256")
         prior_inst = prior.get("pinned_state_instance_sha256")
         prior_enrolled = bool(prior.get("enrolled") is True or prior.get("store_generation") is not None)
         prior_pinned = self._is_witness_authority_pinned(prior)
         if prior_enrolled:
             if prior_pinned:
-                if self.store_dir is not None and not self._caller_matches_pinned_authority(prior):
+                if self.store_dir is not None and not self._caller_matches_pinned_authority_strict(prior):
                     raise _AE.StoreRollbackError(
                         "anchor_state_changed",
                         "rollback anchor is bound to a different active state directory or volume instance; refusing write from stale state directory",
@@ -5343,17 +5624,24 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     "enrolled rollback anchor lacks state-directory authority pin; run explicit owner-signed "
                     "`recover-nonce --migrate-authority-pin` + `recover` (or full recovery if store is lost/voided) before resuming ordinary writes",
                 )
+            elif self.store_dir is not None and not self._caller_matches_available_pins(prior, strict=True):
+                raise _AE.StoreRollbackError(
+                    "anchor_state_changed",
+                    "rollback anchor does not authorize this state directory to publish an unpinned void; refusing write",
+                )
         else:
             if my_sdir is not None and isinstance(prior_sdir, str) and not hmac.compare_digest(my_sdir, prior_sdir):
                 raise _AE.StoreRollbackError(
                     "anchor_state_changed",
                     "provisioning intent is bound to a different state directory; refusing write",
                 )
-            if my_inst is not None and isinstance(prior_inst, str) and not hmac.compare_digest(my_inst, prior_inst):
-                raise _AE.StoreRollbackError(
-                    "anchor_state_changed",
-                    "provisioning intent is bound to a different state volume instance; refusing write",
-                )
+            if self.state_dir is not None and isinstance(prior_inst, str):
+                prov_cands = self._state_instance_sha256_candidates_strict()
+                if not any(hmac.compare_digest(prior_inst, c) for c in prov_cands):
+                    raise _AE.StoreRollbackError(
+                        "anchor_state_changed",
+                        "provisioning intent is bound to a different state volume instance; refusing write",
+                    )
         prior_gen_w = prior.get("store_generation")
         prior_sha_w = prior.get("store_sha256")
         if isinstance(prior_gen_w, int) and (
@@ -5423,6 +5711,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             "last_consumed_recovery_nonce": last_consumed,
             "last_consumed_recovery": last_consumed_rec,
         }
+        rotated_next_token: str | None = None
         if prior_enrolled and not prior_pinned:
             # Unpinned void write MUST NOT silently claim authority pins; preserve any partial pin or stay unpinned.
             if isinstance(prior_sdir, str):
@@ -5431,7 +5720,33 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 doc["pinned_state_instance_sha256"] = prior_inst
         else:
             pinned_sdir_out = prior_sdir if isinstance(prior_sdir, str) else my_sdir
-            pinned_inst_out = prior_inst if isinstance(prior_inst, str) else my_inst
+            pinned_inst_out: str | None = None
+            if self.state_dir is not None and self.expected_host_key is not None:
+                toks = _read_state_authority_tokens(self.state_dir, expected_host_key=self.expected_host_key)
+                cur_active: str | None = None
+                if toks is not None:
+                    if isinstance(prior_inst, str):
+                        if hmac.compare_digest(_state_instance_sha256(toks[0]), prior_inst):
+                            cur_active = toks[0]
+                        elif toks[1] is not None and hmac.compare_digest(_state_instance_sha256(toks[1]), prior_inst):
+                            cur_active = toks[1]
+                    else:
+                        cur_active = toks[0]
+                elif not prior_enrolled:
+                    # Legacy unpinned provisioning intent without an existing token file.
+                    cur_active = secrets.token_hex(32)
+                if cur_active is not None:
+                    rotated_next_token = secrets.token_hex(32)
+                    # Phase 1: Stage `next_token` alongside `cur_active` BEFORE anchor commit so crash before
+                    # witness write preserves `cur_active`, while crash after witness write matches `staged_instance_id`!
+                    pinned_inst_out = _write_state_authority_instance_id(
+                        self.state_dir,
+                        self.expected_host_key,
+                        cur_active,
+                        staged_instance_id=rotated_next_token,
+                    )
+            if pinned_inst_out is None:
+                pinned_inst_out = prior_inst if isinstance(prior_inst, str) else self._state_instance_sha256()
             if pinned_sdir_out is not None:
                 doc["pinned_store_dir_sha256"] = pinned_sdir_out
             if pinned_inst_out is not None:
@@ -5442,7 +5757,11 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             doc["host_key"] = self.expected_host_key
         elif "host_key" in prior:
             doc["host_key"] = prior["host_key"]
+        # Phase 2: Commit new witness generation + rotated `pinned_state_instance_sha256` to independent anchor!
         self._write_witness_doc(doc)
+        # Phase 3: Promote `consent-authority.json` to `rotated_next_token` only, dropping the superseded token!
+        if rotated_next_token is not None and self.state_dir is not None and self.expected_host_key is not None:
+            _write_state_authority_instance_id(self.state_dir, self.expected_host_key, rotated_next_token)
         self._retire_pending_ledger(ignore_errors=True)
         self._retire_reestablish_sidecars(ignore_errors=True)
 
@@ -6171,6 +6490,8 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         recovery_action_sha256: str,
         signer: str,
         recovered_at: str | None = None,
+        receipt_baseline_sha256: str | None = None,
+        has_receipt_baseline: bool = False,
         store_preserved: bool = False,
         reestablish: bool = False,
         repair_consumed_ledger: bool = False,
@@ -6182,7 +6503,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         pinned_state_instance_sha256: str | None = None,
         migrate_authority_pin: bool = False,
     ) -> tuple[int, dict[str, Any], list[str]]:
-        """Build & size-validate the exact recovery witness document and complete repair ledger entries BEFORE mutation (R22 H1/H2/M1 + R14 H1/H2/M1 + R12 H2/M2)."""
+        """Build & size-validate the exact recovery witness document and complete repair ledger entries BEFORE mutation (R23 H2 + R22 H1/H2/M1 + R14 H1/H2/M1 + R12 H2/M2)."""
         dedup_seeds = list(
             reversed(
                 dict.fromkeys(
@@ -6214,7 +6535,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             "nonce": consumed_nonce,
             "epoch": expected_epoch,
             "reestablish": bool(reestablish),
-            "baseline_sha256": pinned_baseline_sha256,
+            "baseline_sha256": receipt_baseline_sha256 if has_receipt_baseline else pinned_baseline_sha256,
             "hwm_sha256": hwm_sha256,
             "recovery_owners_sha256": recovery_owners_sha256,
             "recovery_action_sha256": recovery_action_sha256,
@@ -6289,6 +6610,8 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         recovery_action_sha256: str,
         signer: str,
         recovered_at: str | None = None,
+        receipt_baseline_sha256: str | None = None,
+        has_receipt_baseline: bool = False,
         store_preserved: bool = False,
         reestablish: bool = False,
         expected_target_anchor_sha256: str | None = None,
@@ -6306,7 +6629,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         between_ledger_and_final_witness_hook: Any | None = None,
         after_witness_write_hook: Any | None = None,
     ) -> tuple[int, str | None, str | None]:
-        """Atomically verify preflight, persist durable pending ledger & missing-target tx record, pin witness, & guarded-finalize ledger (R22 H1/H2/M1 + R21 H1 + R19 H1/H2 + R17 H1/M1/M2)."""
+        """Atomically verify preflight, persist durable pending ledger & missing-target tx record, pin witness, & guarded-finalize ledger (R23 H2 + R22 H1/H2/M1 + R21 H1 + R19 H1/H2 + R17 H1/M1/M2)."""
         prior_w_est: dict[str, Any] | None = None
         try:
             prior_w_est = self.read_witness()
@@ -6332,6 +6655,8 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             recovery_action_sha256=recovery_action_sha256,
             signer=signer,
             recovered_at=recovered_at,
+            receipt_baseline_sha256=receipt_baseline_sha256,
+            has_receipt_baseline=has_receipt_baseline,
             store_preserved=store_preserved,
             reestablish=reestablish,
             repair_consumed_ledger=repair_consumed_ledger,
@@ -6862,7 +7187,10 @@ def _try_resume_interrupted_initial_provisioning(
     pinned_sdir = witness.get("pinned_store_dir_sha256")
     pinned_inst = witness.get("pinned_state_instance_sha256")
     live_sdir = anchor._store_dir_sha256()
-    live_inst = anchor._state_instance_sha256()
+    try:
+        live_inst_cands = anchor._state_instance_sha256_candidates_strict()
+    except _AE.EnforcementError as exc:
+        raise _map_enforcement_error(exc) from exc
     sdir_mismatch = (
         isinstance(pinned_sdir, str)
         and live_sdir is not None
@@ -6870,15 +7198,15 @@ def _try_resume_interrupted_initial_provisioning(
     )
     inst_mismatch = (
         isinstance(pinned_inst, str)
-        and (live_inst is None or not hmac.compare_digest(pinned_inst, live_inst))
+        and not any(hmac.compare_digest(pinned_inst, c) for c in live_inst_cands)
     )
     if pinned_base != expected_base_sha or pinned_owners != live_owners or pinned_hwm != live_hwm_dict or sdir_mismatch or inst_mismatch:
         raise DeviceValidateError(
             "REFUSED: live device state disagrees with immutable independent provisioning intent (owners, baseline, HWM, or store authority)",
             code="provisioning_intent_mismatch",
         )
-    if pinned_inst is None:
-        _ensure_state_authority_instance_id(abs_state, cfg.host_key)
+    if pinned_inst is None and not live_inst_cands:
+        _write_state_authority_instance_id(abs_state, cfg.host_key, secrets.token_hex(32))
     _validate_anchor_witness_size_budget(cfg, owners=pinned_owners, anchor=anchor, existing_witness=witness)
     anchor.set_authority_pin(
         baseline_sha256=pinned_base,
@@ -7055,19 +7383,46 @@ def _open_approval_store(
 
     if (enrolled or independent_enrolled) and not has_version_files:
         if anchor_state is not None:
-            if not read_only and store_dir_exists:
-                try:
-                    st_obj = _AE.ReplayStore(
-                        store_dir,
-                        cfg.host_key,
-                        anchor=anchor,
-                        require_private=True,
-                        max_store_bytes=max_store_bytes,
+            if not read_only:
+                if store_dir_exists:
+                    try:
+                        st_obj = _AE.ReplayStore(
+                            store_dir,
+                            cfg.host_key,
+                            anchor=anchor,
+                            require_private=True,
+                            max_store_bytes=max_store_bytes,
+                        )
+                        with st_obj.locked():
+                            st_obj.load_verified_unlocked(allow_voided=False)
+                    except _AE.EnforcementError as exc:
+                        raise _map_enforcement_error(exc) from exc
+                elif isinstance(anchor, _StrictFileRollbackAnchor):
+                    # R23 H4: Even when the entire `approval/` or `approval/replay-store/` directory is absent,
+                    # an authorized source MUST durably record the observed loss on the independent anchor
+                    # (without creating local directories!) so restoring old store files cannot retain pre-loss grants!
+                    if anchor.allows_fail_closed_void():
+                        next_gen = max(0, int(anchor_state.store_generation)) + 1
+                        voided_state = _AE._fresh_store_state(cfg.host_key, store_generation=next_gen)
+                        voided_state["voided"] = True
+                        voided_state["void_reason"] = (
+                            "approval replay-store directory missing while rollback anchor exists"
+                        )
+                        voided_sha = hashlib.sha256(_AE.jcs_dumps(voided_state)).hexdigest()
+                        try:
+                            anchor.write_void(_AE.AnchorState(store_generation=next_gen, store_sha256=voided_sha))
+                        except _AE.EnforcementError as exc:
+                            raise _map_enforcement_error(exc) from exc
+                        raise DeviceValidateError(
+                            "REFUSED: Step 9 approval store directory missing while consent enrollment / rollback anchor exist; "
+                            "all standing grants and nonces voided on shared rollback anchor — explicit owner recovery (`recover-nonce` + `recover`) required",
+                            code="approval_store_lost",
+                        )
+                    raise DeviceValidateError(
+                        "REFUSED: Step 9 approval store directory missing (local refusal only: state directory is not "
+                        "the anchor's verified active authority; shared anchor was not voided — explicit owner resolution required)",
+                        code="approval_store_lost",
                     )
-                    with st_obj.locked():
-                        st_obj.load_verified_unlocked(allow_voided=False)
-                except _AE.EnforcementError as exc:
-                    raise _map_enforcement_error(exc) from exc
             raise DeviceValidateError(
                 "REFUSED: Step 9 approval store files missing while consent enrollment / rollback anchor exist; "
                 "explicit owner recovery (`recover-nonce` + `recover`) required",
@@ -7164,27 +7519,50 @@ def _open_approval_store(
         )
     except _AE.EnforcementError as exc:
         raise _map_enforcement_error(exc) from exc
-    # R22 H2: An enrolled pre-R21 witness lacking `pinned_store_dir_sha256`/`pinned_state_instance_sha256` MUST NOT
-    # resume ordinary operations (or honor live grants) until explicit owner-signed authority migration or recovery.
-    # If store loss/rollback/corruption exists on the unpinned witness, verify & publish the durable void FIRST so
-    # restoring the prior store file cannot re-enable grants!
+    # R23 H4 + M1 + R22 H2: Enforce caller authority on EVERY non-readonly store open BEFORE any convergence (`run`) or write:
+    # - Unpinned / partially pinned witness:
+    #   * If witness has a partial pin (R21 `pinned_store_dir_sha256`) that contradicts this caller -> local refusal only (`anchor_authority_mismatch`).
+    #   * Otherwise (matching R21 path or zero-pin R20): verify store first (so matching R21 loss durably voids `anc`, while zero-pin R20 refuses locally),
+    #     then refuse intact stores with `anchor_authority_unpinned` until explicit owner-signed `--migrate-authority-pin` or full recovery.
+    # - Fully pinned witness (R22/R23):
+    #   * Refuse non-authoritative copies IMMEDIATELY (`anchor_authority_mismatch`, local refusal only) so a clone with an
+    #     intact matching store cannot project or converge in `run`!
     if (
         not read_only
         and isinstance(anchor, _StrictFileRollbackAnchor)
         and isinstance(witness, dict)
         and (witness.get("enrolled") is True or witness.get("store_generation") is not None)
-        and not anchor._is_witness_authority_pinned(witness)
     ):
+        if not anchor._is_witness_authority_pinned(witness):
+            try:
+                if anchor._has_any_authority_pin(witness) and not anchor._caller_matches_available_pins(witness, strict=True):
+                    raise DeviceValidateError(
+                        "REFUSED: local refusal only: rollback anchor is bound to a different active state directory; "
+                        "shared anchor was not voided",
+                        code="anchor_authority_mismatch",
+                    )
+            except _AE.EnforcementError as exc:
+                raise _map_enforcement_error(exc) from exc
+            try:
+                with store_obj.locked():
+                    store_obj.load_verified_unlocked(allow_voided=False)
+            except _AE.EnforcementError as exc:
+                raise _map_enforcement_error(exc) from exc
+            raise DeviceValidateError(
+                "REFUSED: enrolled rollback anchor lacks state-directory authority pin; run explicit owner-signed "
+                "`recover-nonce --migrate-authority-pin` + `recover` (or full recovery if store is lost/voided) before resuming ordinary operations",
+                code="anchor_authority_unpinned",
+            )
         try:
-            with store_obj.locked():
-                store_obj.load_verified_unlocked(allow_voided=False)
+            matches_auth = anchor._caller_matches_pinned_authority_strict(witness)
         except _AE.EnforcementError as exc:
             raise _map_enforcement_error(exc) from exc
-        raise DeviceValidateError(
-            "REFUSED: enrolled rollback anchor lacks state-directory authority pin; run explicit owner-signed "
-            "`recover-nonce --migrate-authority-pin` + `recover` (or full recovery if store is lost/voided) before resuming ordinary operations",
-            code="anchor_authority_unpinned",
-        )
+        if not matches_auth:
+            raise DeviceValidateError(
+                "REFUSED: local refusal only: rollback anchor is bound to a different active state directory or volume instance; "
+                "shared anchor was not voided",
+                code="anchor_authority_mismatch",
+            )
     return store_obj
 
 
@@ -10081,6 +10459,114 @@ def _resolve_recovery_owners(
     )
 
 
+def _load_live_state_for_recovery(
+    abs_state: Path,
+    cfg: DeviceConfig,
+    *,
+    anchor: Any,
+    allow_pending_rollforward: bool = False,
+) -> tuple[Any | None, str | None, dict[str, Any] | None, str | None, dict[str, Any] | None, str | None]:
+    """Verify live `hwm.json` and `current` generation (or staged roll-forward candidate for `--migrate-authority-pin`; R23 H2).
+
+    Returns `(hwm, current_gen_name, current_goal_doc, baseline_sha, hwm_dict, hwm_sha)`.
+    """
+    hwm_path = abs_state / "hwm.json"
+    hwm = None
+    if os.path.lexists(os.fspath(hwm_path)):
+        hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+        try:
+            hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+        except _TUF.TufReleaseError as exc:
+            raise DeviceValidateError(str(exc), code="integrity_error") from exc
+    hwm_dict = hwm.to_dict() if hwm is not None else None
+    hwm_sha = _AE.canonical_sha256(hwm_dict) if hwm_dict is not None else None
+    try:
+        current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
+    except DeviceValidateError as cur_exc:
+        if not allow_pending_rollforward or hwm is None:
+            raise
+        _approval_root, store_dir = _approval_paths(abs_state)
+        existing = _inspect_store_for_recovery(store_dir, cfg.host_key, anchor=anchor)
+        if not (
+            isinstance(existing, dict)
+            and not existing.get("voided")
+            and isinstance(existing.get("pending_actuation"), dict)
+        ):
+            raise cur_exc
+        pa = existing["pending_actuation"]
+        device_tx = pa.get("device_tx") if isinstance(pa.get("device_tx"), dict) else None
+        rf_cand = _inspect_rollforward_candidate_locked(abs_state, cfg=cfg, hwm=hwm, pa=pa, device_tx=device_tx)
+        if rf_cand is None:
+            raise cur_exc
+        rf_gen_name = rf_cand[1]
+        rf_goal_doc = rf_cand[3]
+        return hwm, rf_gen_name, rf_goal_doc, _AE.canonical_sha256(rf_goal_doc), hwm_dict, hwm_sha
+    current_gen_name = current[0] if current is not None else None
+    current_goal_doc = current[2] if current is not None else None
+    baseline_sha = _AE.canonical_sha256(current_goal_doc) if current_goal_doc is not None else None
+    return hwm, current_gen_name, current_goal_doc, baseline_sha, hwm_dict, hwm_sha
+
+
+def _verify_pending_actuation_migration_parity(
+    *,
+    abs_state: Path,
+    current_gen_name: str | None,
+    baseline_sha: str | None,
+    hwm: Any | None,
+    existing: Mapping[str, Any],
+    witness: Mapping[str, Any] | None,
+) -> None:
+    """Verify live device state matches EITHER pre-promotion baseline OR post-promotion target of an in-flight `pending_actuation` (R23 H2)."""
+    if isinstance(witness, Mapping):
+        w_base = witness.get("pinned_baseline_sha256")
+        if w_base is not None and existing.get("applied_baseline_sha256") != w_base:
+            raise DeviceValidateError(
+                f"REFUSED: intact approval store baseline ({existing.get('applied_baseline_sha256')}) disagrees with independent anchor's pinned baseline ({w_base})",
+                code="recovery_baseline_rollback",
+            )
+        w_hwm = witness.get("pinned_hwm")
+        ex_hwm = existing.get("applied_hwm")
+        if w_hwm is not None and ex_hwm is not None and ex_hwm != w_hwm:
+            raise DeviceValidateError(
+                "REFUSED: intact approval store HWM disagrees with independent anchor's pinned HWM",
+                code="recovery_hwm_mismatch",
+            )
+    pa = existing.get("pending_actuation")
+    assert isinstance(pa, Mapping)
+    device_tx = pa.get("device_tx") if isinstance(pa.get("device_tx"), Mapping) else None
+    ex_base = existing.get("applied_baseline_sha256")
+    ex_hwm = existing.get("applied_hwm")
+
+    # Cut 1: Interrupted BEFORE generation promotion / HWM advance (either uninitialized first adoption or prior baseline).
+    matches_pre_promotion = (
+        baseline_sha == ex_base
+        and (
+            (ex_hwm is None and (hwm is None if ex_base is None else True))
+            or (hwm is not None and ex_hwm is not None and _hwm_matches_dict(hwm, ex_hwm))
+        )
+        and (ex_base is not None or (hwm is None and not _has_any_committed_generation(abs_state)))
+    )
+
+    # Cut 2a / 2b: Interrupted AFTER HWM advance (either staged `.prepared-<id>` roll-forward or swapped `current`).
+    next_hwm = device_tx.get("next_hwm") if isinstance(device_tx, Mapping) else None
+    matches_post_promotion = (
+        isinstance(device_tx, Mapping)
+        and isinstance(next_hwm, Mapping)
+        and isinstance(baseline_sha, str)
+        and isinstance(pa.get("proposed_sha256"), str)
+        and hmac.compare_digest(baseline_sha, str(pa["proposed_sha256"]))
+        and hwm is not None
+        and _hwm_matches_dict(hwm, next_hwm)
+        and (current_gen_name is None or current_gen_name == device_tx.get("gen_name"))
+    )
+    if not (matches_pre_promotion or matches_post_promotion):
+        raise DeviceValidateError(
+            "REFUSED: live device state matches neither pre-actuation baseline/HWM nor anchored pending_actuation target; "
+            "refusing --migrate-authority-pin",
+            code="recovery_baseline_rollback",
+        )
+
+
 def issue_recovery_nonce_for_device(
     state_dir: Path,
     *,
@@ -10096,7 +10582,7 @@ def issue_recovery_nonce_for_device(
     before_supersede_challenge_write_hook: Any | None = None,
     between_challenge_and_tx_unlink_hook: Any | None = None,
 ) -> dict[str, Any]:
-    """Issue a single-use, epoch-bound recovery challenge binding owner set, HWM, destination volume, target entry, store disposition, & ledger repair (R22 H1/H2/M1 + R10 H1/H2/M1)."""
+    """Issue a single-use, epoch-bound recovery challenge binding owner set, HWM, destination volume, target entry, store disposition, & ledger repair (R23 H1/H2/H5 + R22 H1/H2/M1 + R10 H1/H2/M1)."""
     if migrate_authority_pin and reestablish_anchor:
         raise DeviceValidateError(
             "REFUSED: --migrate-authority-pin cannot be combined with --reestablish-anchor",
@@ -10107,20 +10593,6 @@ def issue_recovery_nonce_for_device(
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
         current_time = now or datetime.datetime.now(datetime.timezone.utc)
         cfg = _load_device_config(abs_state)
-        hwm_path = abs_state / "hwm.json"
-        hwm = None
-        if os.path.lexists(os.fspath(hwm_path)):
-            hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
-            try:
-                hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
-            except _TUF.TufReleaseError as exc:
-                raise DeviceValidateError(str(exc), code="integrity_error") from exc
-        current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
-        current_goal_doc = current[2] if current is not None else None
-        baseline_sha = _AE.canonical_sha256(current_goal_doc) if current_goal_doc is not None else None
-        hwm_dict = hwm.to_dict() if hwm is not None else None
-        hwm_sha = _AE.canonical_sha256(hwm_dict) if hwm_dict is not None else None
-
         # Resolve anchor WITHOUT creating parent until eligibility is proven!
         anchor = _resolve_rollback_anchor(
             abs_state,
@@ -10135,6 +10607,12 @@ def issue_recovery_nonce_for_device(
                 "REFUSED: rollback anchor backend does not support epoch-bound recovery challenges",
                 code="rollback_anchor_unsupported",
             )
+        hwm, current_gen_name, current_goal_doc, baseline_sha, hwm_dict, hwm_sha = _load_live_state_for_recovery(
+            abs_state,
+            cfg,
+            anchor=anchor,
+            allow_pending_rollforward=migrate_authority_pin,
+        )
 
         # R14 H1 + R12 H1 + R5 H5: Inspect witness FIRST (so transient `anchor_unreadable` is never masked by ledger checks
         # and `prior_witness` is reused for established-ledger detection without a redundant read)!
@@ -10244,25 +10722,9 @@ def issue_recovery_nonce_for_device(
                 code="not_enrolled",
             )
 
-        # R6 H1 + R4 H2: If healthy anchor pins baseline and/or full HWM, refuse recovery onto a rolled-back state volume!
-        if isinstance(witness, dict) and not anchor_corrupt:
-            pinned_base = witness.get("pinned_baseline_sha256")
-            if pinned_base is not None and pinned_base != baseline_sha:
-                raise DeviceValidateError(
-                    f"REFUSED: verified current baseline ({baseline_sha}) disagrees with independent anchor's pinned baseline ({pinned_base}); "
-                    "cannot recover onto a rolled-back state volume",
-                    code="recovery_baseline_rollback",
-                )
-            pinned_hwm = witness.get("pinned_hwm")
-            if pinned_hwm is not None and not _hwm_matches_dict(hwm, pinned_hwm):
-                raise DeviceValidateError(
-                    "REFUSED: verified on-device HWM disagrees with independent anchor's pinned HWM; "
-                    "cannot recover onto a rolled-back metadata floor",
-                    code="recovery_hwm_mismatch",
-                )
-
-        # R22 H2 + R11 H1 + R10 H1 + R8 M4: Inspect existing replay store & determine exact store-preservation commitment BEFORE issuance!
-        # Distinguish verified loss/corruption/voiding from inconclusive read/authority errors (fail closed & retryable).
+        # R23 H2 + R22 H2 + R11 H1 + R10 H1 + R8 M4: Inspect existing replay store & determine exact store-preservation
+        # commitment BEFORE baseline/HWM rollback checks so `--migrate-authority-pin` can validate an intact store with an
+        # in-flight `pending_actuation` on BOTH sides of generation promotion!
         if migrate_authority_pin:
             if not isinstance(witness, dict) or anchor_corrupt or witness.get("store_generation") is None:
                 raise DeviceValidateError(
@@ -10278,6 +10740,7 @@ def issue_recovery_nonce_for_device(
         expected_store_gen: int | None = None
         expected_store_sha: str | None = None
         store_verified_lost = False
+        pending_migration_active = False
         if isinstance(witness, dict) and not anchor_corrupt and (
             witness.get("store_generation") is not None or _is_approval_store_present(abs_state)
         ):
@@ -10291,17 +10754,31 @@ def issue_recovery_nonce_for_device(
                         code="store_not_intact_for_migration",
                     )
             if isinstance(existing, dict):
-                if existing.get("pending_actuation") is not None:
-                    raise DeviceValidateError(
-                        "REFUSED: cannot recover while pending_actuation is unreconciled; reconcile first",
-                        code="pending_actuation_unreconciled",
-                    )
                 if existing.get("voided") and migrate_authority_pin:
                     raise DeviceValidateError(
                         "REFUSED: approval store is voided; cannot preserve store for --migrate-authority-pin (run full owner recovery)",
                         code="store_not_intact_for_migration",
                     )
-                if not existing.get("voided"):
+                if existing.get("pending_actuation") is not None:
+                    if not migrate_authority_pin or existing.get("voided"):
+                        raise DeviceValidateError(
+                            "REFUSED: cannot recover while pending_actuation is unreconciled; reconcile first",
+                            code="pending_actuation_unreconciled",
+                        )
+                    _verify_pending_actuation_migration_parity(
+                        abs_state=abs_state,
+                        current_gen_name=current_gen_name,
+                        baseline_sha=baseline_sha,
+                        hwm=hwm,
+                        existing=existing,
+                        witness=witness,
+                    )
+                    pending_migration_active = True
+                    if witness.get("store_generation") is not None and isinstance(witness.get("store_sha256"), str):
+                        preserve_store = True
+                        expected_store_gen = int(witness["store_generation"])
+                        expected_store_sha = str(witness["store_sha256"])
+                elif not existing.get("voided"):
                     if not (repair_consumed_ledger or migrate_authority_pin):
                         raise DeviceValidateError(
                             "REFUSED: approval store is intact and not voided; recovery is unnecessary",
@@ -10322,6 +10799,24 @@ def issue_recovery_nonce_for_device(
                         preserve_store = True
                         expected_store_gen = int(witness["store_generation"])
                         expected_store_sha = str(witness["store_sha256"])
+
+        # R6 H1 + R4 H2: If healthy anchor pins baseline and/or full HWM, refuse recovery onto a rolled-back state volume!
+        # (Skipped only when `pending_migration_active` already verified exact pre- or post-promotion parity against witness + device_tx!)
+        if isinstance(witness, dict) and not anchor_corrupt and not pending_migration_active:
+            pinned_base = witness.get("pinned_baseline_sha256")
+            if pinned_base is not None and pinned_base != baseline_sha:
+                raise DeviceValidateError(
+                    f"REFUSED: verified current baseline ({baseline_sha}) disagrees with independent anchor's pinned baseline ({pinned_base}); "
+                    "cannot recover onto a rolled-back state volume",
+                    code="recovery_baseline_rollback",
+                )
+            pinned_hwm = witness.get("pinned_hwm")
+            if pinned_hwm is not None and not _hwm_matches_dict(hwm, pinned_hwm):
+                raise DeviceValidateError(
+                    "REFUSED: verified on-device HWM disagrees with independent anchor's pinned HWM; "
+                    "cannot recover onto a rolled-back metadata floor",
+                    code="recovery_hwm_mismatch",
+                )
 
         # R6 H4: Allow explicit `--reestablish-anchor --recovery-owner-key ...` for genuinely legacy unpinned witnesses!
         legacy_unpinned = (not anchor_corrupt) and _is_legacy_unpinned_witness(
@@ -10402,7 +10897,11 @@ def issue_recovery_nonce_for_device(
                         "to bind the active state directory under owner signature",
                         code="anchor_authority_unpinned",
                     )
-                if not anchor._caller_matches_pinned_authority(witness):
+                try:
+                    caller_ok = anchor._caller_matches_pinned_authority_strict(witness)
+                except _AE.EnforcementError as exc:
+                    raise _map_enforcement_error(exc) from exc
+                if not caller_ok:
                     raise DeviceValidateError(
                         "REFUSED: preservation-only ledger repair must run from the anchor's active state directory/volume",
                         code="recovery_destination_mismatch",
@@ -10517,6 +11016,9 @@ def recover_approval_store(
         )
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+      state_dfd = _open_owned_dir_fd(abs_state, label="state_dir", require_private=True)
+      pinned_state_st = os.fstat(state_dfd)
+      try:
         current_time = now or datetime.datetime.now(datetime.timezone.utc)
         cfg = _load_device_config(abs_state)
         anchor = _resolve_rollback_anchor(
@@ -10553,20 +11055,14 @@ def recover_approval_store(
                 code="missing_recovery_binding",
             )
 
-        # R6 M2: ALWAYS verify live `hwm.json` and `current` generation integrity BEFORE any recovery or idempotent receipt!
-        hwm_path = abs_state / "hwm.json"
-        hwm = None
-        if os.path.lexists(os.fspath(hwm_path)):
-            hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
-            try:
-                hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
-            except _TUF.TufReleaseError as exc:
-                raise DeviceValidateError(str(exc), code="integrity_error") from exc
-        current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
-        current_goal_doc = current[2] if current is not None else None
-        expected_baseline_sha = _AE.canonical_sha256(current_goal_doc) if current_goal_doc is not None else None
-        hwm_dict = hwm.to_dict() if hwm is not None else None
-        expected_hwm_sha = _AE.canonical_sha256(hwm_dict) if hwm_dict is not None else None
+        # R23 H2 + R6 M2: ALWAYS verify live `hwm.json` and `current` generation integrity (or staged roll-forward
+        # candidate for `--migrate-authority-pin` across an interrupted actuation) BEFORE any recovery or idempotent receipt!
+        hwm, current_gen_name, current_goal_doc, expected_baseline_sha, hwm_dict, expected_hwm_sha = _load_live_state_for_recovery(
+            abs_state,
+            cfg,
+            anchor=anchor,
+            allow_pending_rollforward=migrate_authority_pin,
+        )
 
         # R12 H1 + R5 H1: ALWAYS inspect healthy witness FIRST; ONLY verified `anchor_corrupt` enters re-establishment!
         # NEVER treat `anchor_host_mismatch` or transient `anchor_unreadable` I/O errors as corruption!
@@ -10617,18 +11113,28 @@ def recover_approval_store(
                             code="recovery_action_mismatch",
                         )
                     if isinstance(anchor, _StrictFileRollbackAnchor):
-                        lcr_sdir = lcr.get("target_store_dir_sha256")
-                        lcr_inst = lcr.get("target_state_instance_sha256")
+                        lcr_sdir = witness.get("pinned_store_dir_sha256") or lcr.get("target_store_dir_sha256")
+                        lcr_inst = witness.get("pinned_state_instance_sha256") or lcr.get("target_state_instance_sha256")
                         if isinstance(lcr_sdir, str) and not hmac.compare_digest(anchor._store_dir_sha256() or "", lcr_sdir):
                             raise DeviceValidateError(
                                 "REFUSED: retry destination state directory does not match completed recovery destination",
                                 code="recovery_destination_mismatch",
                             )
-                        if isinstance(lcr_inst, str) and not hmac.compare_digest(anchor._state_instance_sha256() or "", lcr_inst):
-                            raise DeviceValidateError(
-                                "REFUSED: retry state volume instance does not match completed recovery destination",
-                                code="recovery_destination_mismatch",
+                        if isinstance(lcr_inst, str):
+                            try:
+                                retry_toks = _read_state_authority_tokens_at_dfd(state_dfd, expected_host_key=cfg.host_key)
+                            except _AE.EnforcementError as exc:
+                                raise _map_enforcement_error(exc) from exc
+                            retry_cands = (
+                                (_state_instance_sha256(retry_toks[0]), _state_instance_sha256(retry_toks[1]))
+                                if (retry_toks is not None and retry_toks[1] is not None)
+                                else ((_state_instance_sha256(retry_toks[0]),) if retry_toks is not None else ())
                             )
+                            if not any(hmac.compare_digest(c, lcr_inst) for c in retry_cands):
+                                raise DeviceValidateError(
+                                    "REFUSED: retry state volume instance does not match completed recovery destination",
+                                    code="recovery_destination_mismatch",
+                                )
                     if reestablish_anchor:
                         oob = _parse_recovery_owner_keys(cfg, recovery_owner_keys)
                         if not oob or not hmac.compare_digest(_AE.canonical_sha256(sorted(oob)), lcr["recovery_owners_sha256"]):
@@ -10651,23 +11157,33 @@ def recover_approval_store(
                             "REFUSED: live on-device HWM disagrees with completed recovery HWM",
                             code="recovery_hwm_mismatch",
                         )
-                    if store_snap.get("applied_baseline_sha256") != expected_baseline_sha:
-                        raise DeviceValidateError(
-                            "REFUSED: approval store baseline disagrees with live current generation",
-                            code="approval_baseline_mismatch",
+                    if migrate_authority_pin and store_snap.get("pending_actuation") is not None:
+                        _verify_pending_actuation_migration_parity(
+                            abs_state=abs_state,
+                            current_gen_name=current_gen_name,
+                            baseline_sha=expected_baseline_sha,
+                            hwm=hwm,
+                            existing=store_snap,
+                            witness=witness,
                         )
-                    stored_hwm = store_snap.get("applied_hwm")
-                    if stored_hwm is not None and not _hwm_matches_dict(hwm, stored_hwm):
-                        raise DeviceValidateError(
-                            "REFUSED: live on-device HWM disagrees with anchored approval-store HWM",
-                            code="approval_hwm_mismatch",
-                        )
-                    pinned_hwm = witness.get("pinned_hwm")
-                    if pinned_hwm is not None and not _hwm_matches_dict(hwm, pinned_hwm):
-                        raise DeviceValidateError(
-                            "REFUSED: live on-device HWM disagrees with witness pinned HWM",
-                            code="recovery_hwm_mismatch",
-                        )
+                    else:
+                        if store_snap.get("applied_baseline_sha256") != expected_baseline_sha:
+                            raise DeviceValidateError(
+                                "REFUSED: approval store baseline disagrees with live current generation",
+                                code="approval_baseline_mismatch",
+                            )
+                        stored_hwm = store_snap.get("applied_hwm")
+                        if stored_hwm is not None and not _hwm_matches_dict(hwm, stored_hwm):
+                            raise DeviceValidateError(
+                                "REFUSED: live on-device HWM disagrees with anchored approval-store HWM",
+                                code="approval_hwm_mismatch",
+                            )
+                        pinned_hwm = witness.get("pinned_hwm")
+                        if pinned_hwm is not None and not _hwm_matches_dict(hwm, pinned_hwm):
+                            raise DeviceValidateError(
+                                "REFUSED: live on-device HWM disagrees with witness pinned HWM",
+                                code="recovery_hwm_mismatch",
+                            )
                     try:
                         _AE.verify_record_signature(record)
                     except _AE.EnforcementError as exc:
@@ -10928,8 +11444,21 @@ def recover_approval_store(
                         cfg,
                         fallback_timestamp=lcr.get("recovered_at") or current_time,
                     )
-                    _clear_prepared_generations(abs_state)
+                    if isinstance(anchor, _StrictFileRollbackAnchor):
+                        lcr_inst_fin = lcr.get("target_state_instance_sha256")
+                        if isinstance(lcr_inst_fin, str):
+                            try:
+                                fin_toks = _read_state_authority_tokens_at_dfd(state_dfd, expected_host_key=cfg.host_key)
+                                if fin_toks is not None and fin_toks[1] is not None and hmac.compare_digest(
+                                    _state_instance_sha256(fin_toks[1]), lcr_inst_fin
+                                ):
+                                    _write_state_authority_at_dfd(state_dfd, cfg.host_key, fin_toks[1])
+                            except (_AE.EnforcementError, DeviceValidateError, OSError):
+                                pass
+                        _retire_pending_state_authority_at_dfd(state_dfd)
                     was_preserved = bool(lcr.get("store_preserved", False))
+                    if not was_preserved:
+                        _clear_prepared_generations(abs_state)
                     return {
                         "status": "already_recovered",
                         "host_key": cfg.host_key,
@@ -11035,20 +11564,41 @@ def recover_approval_store(
                 code="recovery_hwm_mismatch",
             )
 
-        # R6 H1 + R4 H2: On normal recovery with healthy anchor, baseline AND HWM MUST match independently pinned values!
+        # R23 H2 + R6 H1 + R4 H2: On normal recovery with healthy anchor, baseline AND HWM MUST match independently pinned values!
+        # When `migrate_authority_pin` is preserving an intact store with an in-flight `pending_actuation`, verify exact
+        # pre- or post-promotion parity against witness + `device_tx` and preserve witness baseline/HWM pins verbatim for `reconcile`.
+        pending_migration_active = False
+        witness_pinned_baseline = expected_baseline_sha
+        witness_pinned_hwm = hwm_dict
         if isinstance(witness, dict) and not witness_corrupt and not reestablish_anchor:
-            pinned_base = witness.get("pinned_baseline_sha256")
-            if pinned_base is not None and pinned_base != expected_baseline_sha:
-                raise DeviceValidateError(
-                    f"REFUSED: verified current baseline ({expected_baseline_sha}) disagrees with independent anchor's pinned baseline ({pinned_base})",
-                    code="recovery_baseline_rollback",
-                )
-            pinned_hwm = witness.get("pinned_hwm")
-            if pinned_hwm is not None and not _hwm_matches_dict(hwm, pinned_hwm):
-                raise DeviceValidateError(
-                    "REFUSED: verified on-device HWM disagrees with independent anchor's pinned HWM",
-                    code="recovery_hwm_mismatch",
-                )
+            if migrate_authority_pin and preserve_store_bound:
+                _app_r_chk, _st_d_chk = _approval_paths(abs_state)
+                _ex_chk = _inspect_store_for_recovery(_st_d_chk, cfg.host_key, anchor=anchor)
+                if isinstance(_ex_chk, dict) and not _ex_chk.get("voided") and _ex_chk.get("pending_actuation") is not None:
+                    _verify_pending_actuation_migration_parity(
+                        abs_state=abs_state,
+                        current_gen_name=current_gen_name,
+                        baseline_sha=expected_baseline_sha,
+                        hwm=hwm,
+                        existing=_ex_chk,
+                        witness=witness,
+                    )
+                    pending_migration_active = True
+                    witness_pinned_baseline = witness.get("pinned_baseline_sha256")
+                    witness_pinned_hwm = witness.get("pinned_hwm")
+            if not pending_migration_active:
+                pinned_base = witness.get("pinned_baseline_sha256")
+                if pinned_base is not None and pinned_base != expected_baseline_sha:
+                    raise DeviceValidateError(
+                        f"REFUSED: verified current baseline ({expected_baseline_sha}) disagrees with independent anchor's pinned baseline ({pinned_base})",
+                        code="recovery_baseline_rollback",
+                    )
+                pinned_hwm = witness.get("pinned_hwm")
+                if pinned_hwm is not None and not _hwm_matches_dict(hwm, pinned_hwm):
+                    raise DeviceValidateError(
+                        "REFUSED: verified on-device HWM disagrees with independent anchor's pinned HWM",
+                        code="recovery_hwm_mismatch",
+                    )
 
         # R6 H2: Resolve authoritative owners AND verify exact match with challenge's `recovery_owners_sha256` BEFORE signature/store writes!
         authorized_owners = _resolve_recovery_owners(
@@ -11068,37 +11618,66 @@ def recover_approval_store(
                 code="recovery_owners_mismatch",
             )
 
-        # R22 H1 + M1: Verify this delivering `<state_dir>` matches the destination directory AND volume instance token
-        # bound into the recovery challenge BEFORE signature check, candidate preparation, or backup creation!
-        verified_pending_instance_id: str | None = None
+        # R23 H1 + H5 + R22 H1 + M1: Require BOTH signed destination pins for first delivery through a file anchor
+        # (refusing legacy pre-R22 challenges with `recovery_challenge_legacy` so fresh `recover-nonce` supersedes them),
+        # and verify this pinned `state_dfd` matches BOTH the destination directory AND volume instance token!
+        def _resolve_pinned_destination_token_at_dfd(
+            sfd: int,
+            *,
+            target_inst_sha: str,
+        ) -> tuple[str | None, str | None]:
+            """Verify pinned `sfd` holds active or nonce-bound pending authority matching `target_inst_sha` (R23 H5).
+
+            Returns `(promote_instance_id, prior_active_instance_id)`.
+            """
+            try:
+                cur_toks = _read_state_authority_tokens_at_dfd(sfd, expected_host_key=cfg.host_key)
+            except _AE.StoreRollbackError as exc:
+                if preserve_store_bound and not migrate_authority_pin:
+                    raise _map_enforcement_error(exc) from exc
+                cur_toks = None
+            cur_primary = cur_toks[0] if cur_toks is not None else None
+            cur_staged = cur_toks[1] if cur_toks is not None else None
+            if preserve_store_bound and not migrate_authority_pin:
+                if cur_primary is not None and hmac.compare_digest(_state_instance_sha256(cur_primary), target_inst_sha):
+                    return None, cur_primary
+                if cur_staged is not None and hmac.compare_digest(_state_instance_sha256(cur_staged), target_inst_sha):
+                    return cur_staged, cur_primary
+                raise DeviceValidateError(
+                    "REFUSED: preservation-only ledger repair is bound to a different state volume instance",
+                    code="recovery_destination_mismatch",
+                )
+            pend_id = _read_pending_state_authority_at_dfd(sfd, host_key=cfg.host_key, expected_nonce=expected_nonce)
+            if pend_id is not None and hmac.compare_digest(_state_instance_sha256(pend_id), target_inst_sha):
+                return pend_id, cur_primary
+            if cur_primary is not None and hmac.compare_digest(_state_instance_sha256(cur_primary), target_inst_sha):
+                return cur_primary, cur_primary
+            if cur_staged is not None and hmac.compare_digest(_state_instance_sha256(cur_staged), target_inst_sha):
+                return cur_staged, cur_primary
+            raise DeviceValidateError(
+                "REFUSED: recovery record is bound to a different target state volume instance (missing matching pending authority token)",
+                code="recovery_destination_mismatch",
+            )
+
         if isinstance(anchor, _StrictFileRollbackAnchor):
-            live_sdir_rec = anchor._store_dir_sha256()
-            if isinstance(chal_target_sdir, str) and (
-                live_sdir_rec is None or not hmac.compare_digest(live_sdir_rec, chal_target_sdir)
+            if not (
+                isinstance(chal_target_sdir, str)
+                and _AE.SHA256_RE.match(chal_target_sdir) is not None
+                and isinstance(chal_target_inst, str)
+                and _AE.SHA256_RE.match(chal_target_inst) is not None
             ):
+                raise DeviceValidateError(
+                    "REFUSED: active recovery challenge lacks destination directory and volume bindings (legacy pre-R22 challenge); "
+                    "run a fresh `recover-nonce` on the intended state directory to supersede it and sign a destination-bound recovery record",
+                    code="recovery_challenge_legacy",
+                )
+            live_sdir_rec = anchor._store_dir_sha256()
+            if live_sdir_rec is None or not hmac.compare_digest(live_sdir_rec, chal_target_sdir):
                 raise DeviceValidateError(
                     "REFUSED: recovery record is bound to a different target state directory",
                     code="recovery_destination_mismatch",
                 )
-            if isinstance(chal_target_inst, str):
-                if preserve_store_bound and not migrate_authority_pin:
-                    live_inst_rec = anchor._state_instance_sha256()
-                    if live_inst_rec is None or not hmac.compare_digest(live_inst_rec, chal_target_inst):
-                        raise DeviceValidateError(
-                            "REFUSED: preservation-only ledger repair is bound to a different state volume instance",
-                            code="recovery_destination_mismatch",
-                        )
-                else:
-                    pend_id = _read_pending_state_authority(abs_state, host_key=cfg.host_key, expected_nonce=expected_nonce)
-                    if pend_id is not None and hmac.compare_digest(_state_instance_sha256(pend_id), chal_target_inst):
-                        verified_pending_instance_id = pend_id
-                    else:
-                        live_inst_rec = anchor._state_instance_sha256()
-                        if live_inst_rec is None or not hmac.compare_digest(live_inst_rec, chal_target_inst):
-                            raise DeviceValidateError(
-                                "REFUSED: recovery record is bound to a different target state volume instance (missing matching pending authority token)",
-                                code="recovery_destination_mismatch",
-                            )
+            _resolve_pinned_destination_token_at_dfd(state_dfd, target_inst_sha=chal_target_inst)
 
         # Authenticate owner-signed recovery record (R8 M4 + R7 H3 + R6 H2: bind host, epoch, nonce, baseline, HWM, action, owners, & ledger repair!).
         try:
@@ -11254,21 +11833,31 @@ def recover_approval_store(
                     code="preserved_store_unverifiable",
                 ) from exc
             if existing_p.get("pending_actuation") is not None:
-                raise DeviceValidateError(
-                    "REFUSED: cannot recover while pending_actuation is unreconciled; reconcile first",
-                    code="pending_actuation_unreconciled",
+                if not migrate_authority_pin:
+                    raise DeviceValidateError(
+                        "REFUSED: cannot recover while pending_actuation is unreconciled; reconcile first",
+                        code="pending_actuation_unreconciled",
+                    )
+                _verify_pending_actuation_migration_parity(
+                    abs_state=abs_state,
+                    current_gen_name=current_gen_name,
+                    baseline_sha=expected_baseline_sha,
+                    hwm=hwm,
+                    existing=existing_p,
+                    witness=cur_w,
                 )
-            if existing_p.get("applied_baseline_sha256") != expected_baseline_sha:
-                raise DeviceValidateError(
-                    "REFUSED: intact approval store baseline disagrees with live current generation",
-                    code="approval_baseline_mismatch",
-                )
-            ex_hwm = existing_p.get("applied_hwm")
-            if ex_hwm is not None and not _hwm_matches_dict(hwm, ex_hwm):
-                raise DeviceValidateError(
-                    "REFUSED: intact approval store HWM disagrees with live hwm.json",
-                    code="approval_hwm_mismatch",
-                )
+            else:
+                if existing_p.get("applied_baseline_sha256") != expected_baseline_sha:
+                    raise DeviceValidateError(
+                        "REFUSED: intact approval store baseline disagrees with live current generation",
+                        code="approval_baseline_mismatch",
+                    )
+                ex_hwm = existing_p.get("applied_hwm")
+                if ex_hwm is not None and not _hwm_matches_dict(hwm, ex_hwm):
+                    raise DeviceValidateError(
+                        "REFUSED: intact approval store HWM disagrees with live hwm.json",
+                        code="approval_hwm_mismatch",
+                    )
 
         preview_gen: int
         preview_sha: str
@@ -11320,14 +11909,16 @@ def recover_approval_store(
                 _AE.AnchorState(store_generation=preview_gen, store_sha256=preview_sha),
                 expected_epoch=active_epoch,
                 consumed_nonce=expected_nonce,
-                pinned_baseline_sha256=expected_baseline_sha,
+                pinned_baseline_sha256=witness_pinned_baseline,
                 pinned_owners=sorted_owners,
-                pinned_hwm=hwm_dict,
+                pinned_hwm=witness_pinned_hwm,
                 hwm_sha256=expected_hwm_sha,
                 recovery_owners_sha256=chal_owners_sha,
                 recovery_action_sha256=recovery_action_sha,
                 signer=record["signer"],
                 recovered_at=recovered_at_str,
+                receipt_baseline_sha256=expected_baseline_sha,
+                has_receipt_baseline=True,
                 store_preserved=preserve_store_bound,
                 reestablish=reestablish_anchor,
                 repair_consumed_ledger=repair_consumed_ledger,
@@ -11341,11 +11932,38 @@ def recover_approval_store(
         except _AE.EnforcementError as exc:
             raise _map_enforcement_error(exc) from exc
 
-        # All non-mutating checks passed! Only create missing approval directories on a store-reset recovery
-        # (a preservation-bound repair already verified both existing directories above).
+        def _assert_state_dir_not_swapped() -> None:
+            try:
+                live_st = os.stat(os.fspath(abs_state))
+            except OSError as exc:
+                raise DeviceValidateError(
+                    f"REFUSED: target state directory unavailable before recovery commit: {exc}",
+                    code="recovery_destination_mismatch",
+                ) from exc
+            if live_st.st_dev != pinned_state_st.st_dev or live_st.st_ino != pinned_state_st.st_ino:
+                raise DeviceValidateError(
+                    "REFUSED: target state directory volume changed before recovery commit",
+                    code="recovery_destination_mismatch",
+                )
+
+        # R23 H5: Verify `abs_state` has not been swapped, then ensure missing approval dirs strictly through `state_dfd`!
+        _assert_state_dir_not_swapped()
         if not preserve_store_bound:
-            _ensure_owned_private_dir(approval_root, mode=0o700, label="approval")
-            _ensure_owned_private_dir(store_dir, mode=0o700, label="approval replay-store")
+            app_dfd_init = _open_owned_subdir_at(
+                state_dfd, "approval", label="approval", require_private=True, create_if_missing=True, mode=0o700
+            )
+            try:
+                st_dfd_init = _open_owned_subdir_at(
+                    app_dfd_init,
+                    "replay-store",
+                    label="approval replay-store",
+                    require_private=True,
+                    create_if_missing=True,
+                    mode=0o700,
+                )
+                os.close(st_dfd_init)
+            finally:
+                os.close(app_dfd_init)
 
         preserved_anchor_path: str | None = None
         preserved_ledger_path: str | None = None
@@ -11355,12 +11973,21 @@ def recover_approval_store(
             # Preservation-bound repair MUST acquire ONLY an existing `replay-store.lock` (`create_if_missing=False`).
             anchor_commit_lock = anchor.locked() if hasattr(anchor, "locked") else contextlib.nullcontext()
             with store.locked(create_if_missing=not preserve_store_bound), anchor_commit_lock:
-                # R22 H1 + R11 M1 + R10 H1: Revalidate destination & predecessor under `anchor.locked()` BEFORE creating backups or committing!
+                # R23 H5 + R22 H1 + R11 M1 + R10 H1: Under `anchor.locked()`, verify `abs_state` still resolves to the
+                # EXACT pinned `state_dfd` (st_dev, st_ino), re-verify `dest_sdir_pin`, AND re-read the active or
+                # nonce-bound pending authority token directly through `state_dfd` BEFORE any mutation!
+                _assert_state_dir_not_swapped()
+                locked_promote_id: str | None = None
+                locked_prior_active_id: str | None = None
                 if isinstance(anchor, _StrictFileRollbackAnchor):
                     if dest_sdir_pin is not None and not hmac.compare_digest(anchor._store_dir_sha256() or "", dest_sdir_pin):
                         raise DeviceValidateError(
                             "REFUSED: target state directory changed before recovery commit",
                             code="recovery_destination_mismatch",
+                        )
+                    if dest_inst_pin is not None:
+                        locked_promote_id, locked_prior_active_id = _resolve_pinned_destination_token_at_dfd(
+                            state_dfd, target_inst_sha=dest_inst_pin
                         )
                 if preserve_store_bound:
                     _verify_preserved_store_nonmutating()
@@ -11376,21 +12003,34 @@ def recover_approval_store(
                         create_backups=False,
                         allow_healthy_target=allow_incomplete_ledger_repair,
                     )
-                    if verified_pending_instance_id is not None:
-                        _write_state_authority_instance_id(abs_state, cfg.host_key, verified_pending_instance_id)
+                    if locked_promote_id is not None:
+                        # Stage new token through pinned `state_dfd` preserving prior active token until witness commits!
+                        if locked_prior_active_id is not None and not hmac.compare_digest(
+                            locked_prior_active_id, locked_promote_id
+                        ):
+                            _write_state_authority_at_dfd(
+                                state_dfd,
+                                cfg.host_key,
+                                locked_prior_active_id,
+                                staged_instance_id=locked_promote_id,
+                            )
+                        else:
+                            _write_state_authority_at_dfd(state_dfd, cfg.host_key, locked_promote_id)
                     store_preserved = True
                     new_epoch, preserved_anchor_path, preserved_ledger_path = anchor.complete_recovery_commit(
                         _AE.AnchorState(store_generation=int(expected_store_gen), store_sha256=str(expected_store_sha)),
                         expected_epoch=active_epoch,
                         consumed_nonce=expected_nonce,
-                        pinned_baseline_sha256=expected_baseline_sha,
+                        pinned_baseline_sha256=witness_pinned_baseline,
                         pinned_owners=sorted_owners,
-                        pinned_hwm=hwm_dict,
+                        pinned_hwm=witness_pinned_hwm,
                         hwm_sha256=expected_hwm_sha,
                         recovery_owners_sha256=chal_owners_sha,
                         recovery_action_sha256=recovery_action_sha,
                         signer=record["signer"],
                         recovered_at=recovered_at_str,
+                        receipt_baseline_sha256=expected_baseline_sha,
+                        has_receipt_baseline=True,
                         store_preserved=True,
                         reestablish=False,
                         expected_target_anchor_sha256=None,
@@ -11408,6 +12048,8 @@ def recover_approval_store(
                         between_ledger_and_final_witness_hook=between_ledger_and_final_witness_hook,
                         after_witness_write_hook=after_witness_write_hook,
                     )
+                    if locked_promote_id is not None:
+                        _write_state_authority_at_dfd(state_dfd, cfg.host_key, locked_promote_id)
                 else:
                     # R21 H1: Re-verify exact predecessor witness & active challenge UNDER `anchor.locked()`
                     # BEFORE preparing the candidate store or creating ANY backups!
@@ -11476,32 +12118,55 @@ def recover_approval_store(
                         create_backups=True,
                         allow_healthy_target=allow_incomplete_ledger_repair,
                     )
-                    if verified_pending_instance_id is not None:
-                        _write_state_authority_instance_id(abs_state, cfg.host_key, verified_pending_instance_id)
+                    if locked_promote_id is not None:
+                        if locked_prior_active_id is not None and not hmac.compare_digest(
+                            locked_prior_active_id, locked_promote_id
+                        ):
+                            _write_state_authority_at_dfd(
+                                state_dfd,
+                                cfg.host_key,
+                                locked_prior_active_id,
+                                staged_instance_id=locked_promote_id,
+                            )
+                        else:
+                            _write_state_authority_at_dfd(state_dfd, cfg.host_key, locked_promote_id)
 
-                    # Single atomic prepared artifact at `replay-store.v<next_gen>.json`: reuse in place if already identical!
+                    # R23 H5: Perform candidate read & atomic write STRICTLY through `state_dfd`-anchored directory handles!
                     vpath = store.version_path(next_gen)
                     need_write_vfile = True
-                    sfd_c = _open_owned_dir_fd(store_dir, label="approval replay-store", require_private=True)
+                    app_dfd_c = _open_owned_subdir_at(
+                        state_dfd, "approval", label="approval", require_private=True, create_if_missing=False
+                    )
                     try:
+                        sfd_c = _open_owned_subdir_at(
+                            app_dfd_c,
+                            "replay-store",
+                            label="approval replay-store",
+                            require_private=True,
+                            create_if_missing=False,
+                        )
                         try:
-                            existing_vraw = _AE._read_regular_file_at(
-                                sfd_c,
-                                vpath.name,
-                                max_bytes=store.max_store_bytes,
-                                label=f"candidate {vpath.name}",
-                                require_owned=True,
-                                require_private=True,
-                            )
-                            if hmac.compare_digest(existing_vraw, raw):
-                                need_write_vfile = False
-                        except (FileNotFoundError, OSError, _AE.StoreRollbackError):
-                            need_write_vfile = True
+                            try:
+                                existing_vraw = _AE._read_regular_file_at(
+                                    sfd_c,
+                                    vpath.name,
+                                    max_bytes=store.max_store_bytes,
+                                    label=f"candidate {vpath.name}",
+                                    require_owned=True,
+                                    require_private=True,
+                                )
+                                if hmac.compare_digest(existing_vraw, raw):
+                                    need_write_vfile = False
+                            except (FileNotFoundError, OSError, _AE.StoreRollbackError):
+                                need_write_vfile = True
+                            if need_write_vfile:
+                                _atomic_write_file_at_dfd(
+                                    sfd_c, vpath.name, raw, mode=0o600, label=f"candidate {vpath.name}"
+                                )
+                        finally:
+                            os.close(sfd_c)
                     finally:
-                        os.close(sfd_c)
-                    if need_write_vfile:
-                        _AE._atomic_write_file(vpath, raw)
-                        _fsync_dir_strict(store_dir)
+                        os.close(app_dfd_c)
 
                     new_epoch, preserved_anchor_path, preserved_ledger_path = anchor.complete_recovery_commit(
                         _AE.AnchorState(store_generation=next_gen, store_sha256=digest),
@@ -11515,6 +12180,8 @@ def recover_approval_store(
                         recovery_action_sha256=recovery_action_sha,
                         signer=record["signer"],
                         recovered_at=recovered_at_str,
+                        receipt_baseline_sha256=expected_baseline_sha,
+                        has_receipt_baseline=True,
                         store_preserved=False,
                         reestablish=reestablish_anchor,
                         expected_target_anchor_sha256=expected_target_sha,
@@ -11532,8 +12199,10 @@ def recover_approval_store(
                         between_ledger_and_final_witness_hook=between_ledger_and_final_witness_hook,
                         after_witness_write_hook=after_witness_write_hook,
                     )
+                    if locked_promote_id is not None:
+                        _write_state_authority_at_dfd(state_dfd, cfg.host_key, locked_promote_id)
                     store._cleanup_old_generations_unlocked(next_gen)
-                _retire_pending_state_authority(abs_state)
+                _retire_pending_state_authority_at_dfd(state_dfd)
         except _AE.StoreRollbackError as exc:
             if preserve_store_bound and exc.code == "store_lock_missing":
                 raise DeviceValidateError(
@@ -11545,16 +12214,30 @@ def recover_approval_store(
         except _AE.EnforcementError as exc:
             raise _map_enforcement_error(exc) from exc
 
-        os.chmod(os.fspath(store_dir), 0o700)
-        _fsync_dir_strict(store_dir)
-        _fsync_dir_strict(approval_root)
+        app_dfd_fin = _open_owned_subdir_at(
+            state_dfd, "approval", label="approval", require_private=True, create_if_missing=False
+        )
+        try:
+            st_dfd_fin = _open_owned_subdir_at(
+                app_dfd_fin, "replay-store", label="approval replay-store", require_private=True, create_if_missing=False
+            )
+            try:
+                os.fchmod(st_dfd_fin, 0o700)
+                _fsync_dir_fd_strict(st_dfd_fin, label="approval replay-store")
+            finally:
+                os.close(st_dfd_fin)
+            _fsync_dir_fd_strict(app_dfd_fin, label="approval")
+        finally:
+            os.close(app_dfd_fin)
         # R9 L1: Preserve any valid existing `consent-enrolled.json`; write only when missing!
         _ensure_consent_enrolled_marker_preserving_existing(
             abs_state,
             cfg,
             fallback_timestamp=recovered_at_str,
         )
-        _clear_prepared_generations(abs_state)
+        # R23 H2: Preserve `.prepared-<actuation_id>` during preservation recovery/migration so pending roll-forward succeeds!
+        if not store_preserved:
+            _clear_prepared_generations(abs_state)
         return {
             "status": "recovered",
             "host_key": cfg.host_key,
@@ -11569,6 +12252,8 @@ def recover_approval_store(
             "recovery_owners": sorted_owners,
             "grants_voided": not store_preserved,
         }
+      finally:
+        os.close(state_dfd)
 
 
 def _verify_candidate_generation_dir(
@@ -12466,12 +13151,12 @@ def run_converge(
                 "run `propose` or `enroll-nonce` to complete provisioning before running cf-agent",
                 code="approval_provisioning_incomplete",
             )
-        if (_goal_requires_local_consent(goal_doc) or consent_enrolled) and not approval_present:
+        if _goal_requires_local_consent(goal_doc) and not consent_enrolled and not approval_present:
             raise DeviceValidateError(
-                "REFUSED: consented/enrolled active generation requires a valid Step 9 approval store before running cf-agent",
-                code="approval_store_lost" if consent_enrolled else "consent_required",
+                "REFUSED: consented active generation requires a valid Step 9 approval store before running cf-agent",
+                code="consent_required",
             )
-        if approval_present:
+        if approval_present or consent_enrolled:
             store = _open_approval_store(
                 abs_state,
                 cfg,
