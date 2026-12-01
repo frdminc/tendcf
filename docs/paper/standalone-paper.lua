@@ -2,9 +2,34 @@
 -- Supports explicit `-M paper_rev=<40-hex>` or `PAPER_REV=<40-hex>` (and optional
 -- `-M paper_base_dir=<relpath>`) for detached source packets outside a git checkout.
 local dir = pandoc.path.directory(PANDOC_SCRIPT_FILE)
+local script_name = pandoc.path.filename(PANDOC_SCRIPT_FILE)
 
 local function trim(s)
   return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function extract_scalar_meta(val, name)
+  local t = pandoc.utils.type(val)
+  if t == "string" then
+    return val
+  end
+  if t == "boolean" then
+    return val and "true" or "false"
+  end
+  if t == "Inlines" then
+    local parts = {}
+    for _, inl in ipairs(val) do
+      if inl.t == "Str" then
+        parts[#parts + 1] = inl.text
+      elseif inl.t == "Space" then
+        parts[#parts + 1] = " "
+      else
+        error("Metadata '" .. name .. "' must be a plain scalar string (found formatted inline " .. tostring(inl.t) .. ")")
+      end
+    end
+    return table.concat(parts)
+  end
+  error("Metadata '" .. name .. "' must be a scalar string (found " .. tostring(t) .. ")")
 end
 
 local function validate_sha(raw, source)
@@ -32,23 +57,53 @@ local function file_exists(path)
   return false
 end
 
+local function has_tendcf_remote(toplevel)
+  local remotes = git_pipe({"-C", toplevel, "remote", "-v"})
+  if not remotes or remotes == "" then
+    return false
+  end
+  for line in remotes:gmatch("[^\r\n]+") do
+    local url = line:match("^%S+%s+(%S+)")
+    if url then
+      local lower = url:lower()
+      if lower:match("github%.com[:/]frdminc/tendcf%.?g?i?t?$")
+          or lower:match("github%.com[:/]frdminc/tendcf%.git$")
+          or lower:match("github%.com[:/]djbclark/tendcf%.git$")
+          or lower:match("github%.com[:/]djbclark/tendcf$") then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 local function probe_tendcf_git()
   local toplevel = git_pipe({"-C", dir, "rev-parse", "--show-toplevel"})
   if not toplevel or toplevel == "" then
     return nil, nil
   end
-  -- Refuse to inherit HEAD from an unrelated enclosing git repository when a
-  -- detached source packet is unpacked inside another checkout.
+  -- Refuse to inherit HEAD from an unrelated enclosing git repository (even one that
+  -- happens to contain a similarly named file): require sentinel, tracked filter, and
+  -- a recognized tendcf remote.
   if not file_exists(pandoc.path.join({toplevel, "policy", "tendcf_services.cf"})) then
     return nil, nil
   end
-  local prefix = git_pipe({"-C", dir, "rev-parse", "--show-prefix"})
-  return toplevel, prefix
+  if not git_pipe({"-C", dir, "ls-files", "--error-unmatch", script_name}) then
+    return nil, nil
+  end
+  if not has_tendcf_remote(toplevel) then
+    return nil, nil
+  end
+  local ok_p, raw_prefix = pcall(pandoc.pipe, "git", {"-C", dir, "rev-parse", "--show-prefix"}, "")
+  if not ok_p then
+    return nil, nil
+  end
+  return toplevel, trim(raw_prefix)
 end
 
 local function resolve_rev(meta, toplevel)
   if meta.paper_rev ~= nil then
-    return validate_sha(pandoc.utils.stringify(meta.paper_rev), "metadata paper_rev")
+    return validate_sha(extract_scalar_meta(meta.paper_rev, "paper_rev"), "metadata paper_rev")
   end
   local env_rev = os.getenv("PAPER_REV")
   if env_rev ~= nil and env_rev ~= "" then
@@ -64,25 +119,55 @@ local function resolve_rev(meta, toplevel)
   if not rev then
     error("git rev-parse HEAD failed in " .. dir .. "; pass -M paper_rev=<40-hex> or set PAPER_REV")
   end
-  local dirty = git_pipe({"-C", toplevel, "status", "--porcelain", "--untracked-files=no"})
-  if dirty and dirty ~= "" then
-    if meta.strict_clean and pandoc.utils.stringify(meta.strict_clean) == "true" then
-      error("Refusing git fallback on dirty working tree (strict_clean=true); pass -M paper_rev=<40-hex>")
+  local strict = false
+  if meta.strict_clean ~= nil then
+    strict = trim(extract_scalar_meta(meta.strict_clean, "strict_clean")) == "true"
+  end
+  local ok_st, raw_dirty = pcall(pandoc.pipe, "git", {"-C", toplevel, "status", "--porcelain"}, "")
+  if not ok_st then
+    if strict then
+      error("git status failed under strict_clean=true; pass -M paper_rev=<40-hex>")
     end
-    io.stderr:write("standalone-paper.lua: warning: working tree has uncommitted changes; permalinks point to HEAD " .. rev .. "\n")
+    io.stderr:write("standalone-paper.lua: warning: git status probe failed; permalinks point to HEAD " .. rev .. "\n")
+  else
+    local dirty = trim(raw_dirty)
+    if dirty ~= "" then
+      if strict then
+        error("Refusing git fallback on dirty or untracked working tree (strict_clean=true); pass -M paper_rev=<40-hex>")
+      end
+      io.stderr:write("standalone-paper.lua: warning: working tree has uncommitted or untracked changes; permalinks point to HEAD " .. rev .. "\n")
+    end
   end
   return validate_sha(rev, "git rev-parse HEAD")
 end
 
+local function check_safe_rel_chars(raw, label, original)
+  if raw:match("^/") or raw:match("^[%a]:[/\\]") or raw:find("\\", 1, true) or raw:find("\0", 1, true) then
+    error("Unsupported absolute, drive-qualified, or non-POSIX path in " .. label .. ": '" .. original .. "'")
+  end
+  local lower = raw:lower()
+  if lower:find("%2e", 1, true) or lower:find("%2f", 1, true) or lower:find("%5c", 1, true) then
+    error("Encoded path traversal or separator in " .. label .. ": '" .. original .. "'")
+  end
+end
+
 local function validate_rel_dir(raw, source)
-  local cleaned = trim(raw or ""):gsub("/+$", "")
-  if cleaned:match("^/") or cleaned:find("\\", 1, true) or cleaned:find("\0", 1, true) then
-    error("Invalid base directory from " .. source .. ": '" .. cleaned .. "'")
+  local trimmed = trim(raw or "")
+  if trimmed == "" then
+    return ""
+  end
+  if trimmed:find("?", 1, true) or trimmed:find("#", 1, true) then
+    error("URL query/fragment delimiter forbidden in base directory from " .. source .. ": '" .. trimmed .. "'")
+  end
+  check_safe_rel_chars(trimmed, "base directory (" .. source .. ")", trimmed)
+  local cleaned = trimmed:gsub("/+$", "")
+  if cleaned == "" then
+    error("Invalid base directory from " .. source .. ": '" .. trimmed .. "'")
   end
   local segs = {}
   for seg in cleaned:gmatch("[^/]+") do
     if seg == "." or seg == ".." then
-      error("Invalid segment '" .. seg .. "' in base directory from " .. source .. ": '" .. cleaned .. "'")
+      error("Invalid segment '" .. seg .. "' in base directory from " .. source .. ": '" .. trimmed .. "'")
     end
     segs[#segs + 1] = seg
   end
@@ -91,9 +176,9 @@ end
 
 local function resolve_base_dir(meta, git_prefix)
   if meta.paper_base_dir ~= nil then
-    return validate_rel_dir(pandoc.utils.stringify(meta.paper_base_dir), "metadata paper_base_dir")
+    return validate_rel_dir(extract_scalar_meta(meta.paper_base_dir, "paper_base_dir"), "metadata paper_base_dir")
   end
-  if git_prefix ~= nil and git_prefix ~= "" then
+  if git_prefix ~= nil then
     return validate_rel_dir(git_prefix, "git rev-parse --show-prefix")
   end
   return "docs/paper"
@@ -104,17 +189,13 @@ local function normalize_repo_path(base_dir, target)
   if not path_part or path_part == "" then
     error("Relative link has empty path: " .. target)
   end
-  if path_part:match("^/") or path_part:find("\\", 1, true) or path_part:find("\0", 1, true) then
-    error("Unsupported absolute or non-POSIX relative link target: " .. target)
-  end
-  local lower = path_part:lower()
-  if lower:find("%2e", 1, true) or lower:find("%2f", 1, true) or lower:find("%5c", 1, true) then
-    error("Encoded path traversal or separator in relative link target: " .. target)
-  end
+  check_safe_rel_chars(path_part, "relative link target", target)
 
   local stack = {}
-  for seg in base_dir:gmatch("[^/]+") do
-    stack[#stack + 1] = seg
+  if base_dir ~= "" then
+    for seg in base_dir:gmatch("[^/]+") do
+      stack[#stack + 1] = seg
+    end
   end
   for seg in path_part:gmatch("[^/]+") do
     if seg == "" or seg == "." then
@@ -134,6 +215,24 @@ local function normalize_repo_path(base_dir, target)
   return table.concat(stack, "/") .. (suffix or "")
 end
 
+local function block_lines(block)
+  local lines = {}
+  local cur = {}
+  local function flush()
+    lines[#lines + 1] = trim(table.concat(cur))
+    cur = {}
+  end
+  pandoc.walk_block(block, {
+    SoftBreak = function() flush() end,
+    LineBreak = function() flush() end,
+    Space = function() cur[#cur + 1] = " " end,
+    Str = function(el) cur[#cur + 1] = el.text end,
+    Code = function(el) cur[#cur + 1] = el.text end,
+  })
+  flush()
+  return lines
+end
+
 local function check_citations(blocks, max_ref)
   local strip_code = {
     Code = function() return {} end,
@@ -148,16 +247,18 @@ local function check_citations(blocks, max_ref)
     if block.t ~= "CodeBlock" then
       local cleaned = pandoc.walk_block(block, strip_code)
       local text = pandoc.utils.stringify(cleaned)
-      for bracket in text:gmatch("%[[^%]]+%]") do
-        local single = bracket:match("^%[(%d+)%]$")
+      for bracket in text:gmatch("%[[^%[%]]+%]") do
+        -- Normalize complete 3-byte UTF-8 en-dash (U+2013) to ASCII hyphen before range matching.
+        local norm = bracket:gsub("\226\128\147", "-")
+        local single = norm:match("^%[(%d+)%]$")
         if single then
           verify_num(tonumber(single), bracket)
         else
-          local with_sec = bracket:match("^%[(%d+),%s*§")
+          local with_sec = norm:match("^%[(%d+),%s*§")
           if with_sec then
             verify_num(tonumber(with_sec), bracket)
           else
-            local lo, hi = bracket:match("^%[(%d+)%s*[–-]%s*(%d+)%]$")
+            local lo, hi = norm:match("^%[(%d+)%s*%-%s*(%d+)%]$")
             if lo and hi then
               local a, b = tonumber(lo), tonumber(hi)
               if a > b then
@@ -165,8 +266,8 @@ local function check_citations(blocks, max_ref)
               end
               verify_num(a, bracket)
               verify_num(b, bracket)
-            elseif bracket:match("^%[%d+%s*,%s*%d+[%d%s,]*%]$") then
-              for num in bracket:gmatch("%d+") do
+            elseif norm:match("^%[%d+%s*,%s*%d+[%d%s,]*%]$") then
+              for num in norm:gmatch("%d+") do
                 verify_num(tonumber(num), bracket)
               end
             end
@@ -191,10 +292,19 @@ function Pandoc(paper)
       if in_references then break end
       in_references = pandoc.utils.stringify(block.content) == "References"
     elseif in_references then
-      local text = trim(pandoc.utils.stringify(block))
-      local num_str = text:match("^%[(%d+)%]")
+      local lines = block_lines(block)
+      local first_line = lines[1] or ""
+      local num_str = first_line:match("^%[(%d+)%]")
       if not num_str then
-        error("Non-numbered block in References section of tendcf-references.md: " .. text:sub(1, 80))
+        error("Non-numbered block in References section of tendcf-references.md: " .. first_line:sub(1, 80))
+      end
+      for idx = 2, #lines do
+        if lines[idx]:match("^%[%d+%]") then
+          error(
+            "Multiple bibliography entries in one paragraph of tendcf-references.md (missing blank line before '"
+              .. lines[idx]:sub(1, 40) .. "')"
+          )
+        end
       end
       local num = tonumber(num_str)
       entry_count = entry_count + 1
@@ -221,8 +331,12 @@ function Pandoc(paper)
   local base_dir = resolve_base_dir(paper.meta, git_prefix)
 
   local function permalink(link)
-    if not link.target:match("^[%a][%w+.-]*:") and not link.target:match("^#") and not link.target:match("^//") then
-      local rel_path = normalize_repo_path(base_dir, link.target)
+    local t = link.target
+    if t:match("^[%a]:[/\\]") then
+      error("Drive-qualified link target is not portable: " .. t)
+    end
+    if not t:match("^[%a][%w+.-]*:") and not t:match("^#") and not t:match("^//") then
+      local rel_path = normalize_repo_path(base_dir, t)
       link.target = "https://github.com/frdminc/tendcf/blob/" .. rev .. "/" .. rel_path
     end
     return link
