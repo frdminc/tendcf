@@ -16865,9 +16865,10 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         # Subcase A: Check effective permissions of outer staging dir during child execution AND cleanup after exit!
         info_out = self.td / "r26_m1_info.json"
         script = (
-            "import json, os, pathlib, stat\n"
-            "inner = pathlib.Path(os.path.realpath(os.environ['TENDCF_VERIFIED_POLICY_DIR']))\n"
-            "outer = inner.parent\n"
+            "import fcntl, json, os, pathlib, stat\n"
+            "wd_real = (fcntl.fcntl(int(os.environ['TENDCF_VERIFIED_WORKDIR_FD']), fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode() if hasattr(fcntl, 'F_GETPATH') else os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR']))\n"
+            "outer = pathlib.Path(wd_real)\n"
+            "inner = outer / 'policy'\n"
             "doc = {\n"
             "  'inner': str(inner),\n"
             "  'outer': str(outer),\n"
@@ -17216,8 +17217,9 @@ class TestStep9ConsentIntegration(unittest.TestCase):
 
         obs_pol_dir = self.td / "r27_h1_obs_pol_dir.txt"
         child_script = (
-            "import os, pathlib\n"
-            "p = pathlib.Path(os.path.realpath(os.environ['TENDCF_VERIFIED_POLICY_DIR']))\n"
+            "import fcntl, os, pathlib\n"
+            "wd_real = (fcntl.fcntl(int(os.environ['TENDCF_VERIFIED_WORKDIR_FD']), fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode() if hasattr(fcntl, 'F_GETPATH') else os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR']))\n"
+            "p = pathlib.Path(wd_real) / 'policy'\n"
             "assert (p / 'tendcf_services.cf').is_file()\n"
             f"pathlib.Path({str(obs_pol_dir)!r}).write_text(str(p), encoding='utf-8')\n"
         )
@@ -18813,8 +18815,9 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         child_wd_file = self.td / "r29_m3_child.wd"
         release_child = self.td / "r29_m3_release"
         child_code = (
-            "import os, pathlib, time\n"
-            f"pathlib.Path({str(child_wd_file)!r}).write_text(os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR']), encoding='utf-8')\n"
+            "import fcntl, os, pathlib, time\n"
+            "wd_real = (fcntl.fcntl(int(os.environ['TENDCF_VERIFIED_WORKDIR_FD']), fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode() if hasattr(fcntl, 'F_GETPATH') else os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR']))\n"
+            f"pathlib.Path({str(child_wd_file)!r}).write_text(wd_real, encoding='utf-8')\n"
             f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
             f"rel = pathlib.Path({str(release_child)!r})\n"
             "end = time.monotonic() + 10.0\n"
@@ -19545,8 +19548,13 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         worker_wd_file = self.td / "r30_h5_wd.txt"
         worker_pid_file = self.td / "r30_h5_wpid.txt"
         worker_code = (
-            "import os, pathlib, time\n"
-            f"pathlib.Path({str(worker_wd_file)!r}).write_text(os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR']), encoding='utf-8')\n"
+            "import fcntl, os, pathlib, time\n"
+            "def _phys(p):\n"
+            "    if not hasattr(fcntl, 'F_GETPATH'): return os.path.realpath(p)\n"
+            "    fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY)\n"
+            "    try: return fcntl.fcntl(fd, fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode()\n"
+            "    finally: os.close(fd)\n"
+            f"pathlib.Path({str(worker_wd_file)!r}).write_text(_phys(os.environ['TENDCF_VERIFIED_WORKDIR']), encoding='utf-8')\n"
             f"pathlib.Path({str(worker_pid_file)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
             f"stop = pathlib.Path({str(worker_stop)!r})\n"
             "end = time.monotonic() + 10.0\n"
@@ -19699,8 +19707,13 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         obs_proj = self.td / "r30_m1_obs_proj.json"
         obs_pol = self.td / "r30_m1_obs_pol.bin"
         worker_code = (
-            "import os, pathlib, time\n"
-            f"pathlib.Path({str(worker_wd_file)!r}).write_text(os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR']), encoding='utf-8')\n"
+            "import fcntl, os, pathlib, time\n"
+            "def _phys(p):\n"
+            "    if not hasattr(fcntl, 'F_GETPATH'): return os.path.realpath(p)\n"
+            "    fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY)\n"
+            "    try: return fcntl.fcntl(fd, fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode()\n"
+            "    finally: os.close(fd)\n"
+            f"pathlib.Path({str(worker_wd_file)!r}).write_text(_phys(os.environ['TENDCF_VERIFIED_WORKDIR']), encoding='utf-8')\n"
             f"pathlib.Path({str(worker_pid_file)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
             f"go = pathlib.Path({str(go_flag)!r})\n"
             "end = time.monotonic() + 10.0\n"
@@ -20380,7 +20393,11 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         env_obs = self.td / "r31_h4_cf_env.txt"
         fake_cfa = fake_bin / "cf-agent"
         fake_cfa.write_text(
-            f"#!/bin/sh\nprintf '%s|%s' \"$CFENGINE_TEST_OVERRIDE_WORKDIR\" \"$TENDCF_VERIFIED_WORKDIR\" > {os.fspath(env_obs)}\n",
+            f"#!{sys.executable}\n"
+            "import os, pathlib\n"
+            "a = os.stat(os.environ['CFENGINE_TEST_OVERRIDE_WORKDIR'])\n"
+            "b = os.stat(os.environ['TENDCF_VERIFIED_WORKDIR'])\n"
+            f"pathlib.Path({str(env_obs)!r}).write_text(f'{{a.st_dev}}:{{a.st_ino}}|{{b.st_dev}}:{{b.st_ino}}', encoding='ascii')\n",
             encoding="ascii",
         )
         os.chmod(os.fspath(fake_cfa), 0o755)
@@ -20473,8 +20490,9 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         # Subcase A: Child leaves a mounted subtree inside its runtime workdir -> normal teardown MUST NOT delete mounted files!
         mnt_path_file = self.td / "r31_h6_mnt_path.txt"
         child_mnt = (
-            "import os, pathlib\n"
-            "m = pathlib.Path(os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR'])) / 'mounted_sub'\n"
+            "import fcntl, os, pathlib\n"
+            "wd_real = (fcntl.fcntl(int(os.environ['TENDCF_VERIFIED_WORKDIR_FD']), fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode() if hasattr(fcntl, 'F_GETPATH') else os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR']))\n"
+            "m = pathlib.Path(wd_real) / 'mounted_sub'\n"
             "m.mkdir(mode=0o700)\n"
             "(m / 'precious.txt').write_bytes(b'do-not-delete-mount')\n"
             f"pathlib.Path({str(mnt_path_file)!r}).write_text(str(m), encoding='utf-8')\n"
@@ -20510,8 +20528,9 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         repl_path_file = self.td / "r31_h6_repl_path.txt"
         aside_dir = self.td / "r31_h6_aside_run"
         child_swap = (
-            "import os, pathlib\n"
-            "wd = pathlib.Path(os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR']))\n"
+            "import fcntl, os, pathlib\n"
+            "wd_real = (fcntl.fcntl(int(os.environ['TENDCF_VERIFIED_WORKDIR_FD']), fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode() if hasattr(fcntl, 'F_GETPATH') else os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR']))\n"
+            "wd = pathlib.Path(wd_real)\n"
             f"wd.rename({str(aside_dir)!r})\n"
             "wd.mkdir(mode=0o700)\n"
             "(wd / 'replacement_sentinel.txt').write_bytes(b'preserve-me')\n"
@@ -20753,7 +20772,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     "-I",
                     "-S",
                     "-c",
-                    f"import os, pathlib; pathlib.Path({str(wd_obs)!r}).write_text(os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR']), encoding='utf-8')",
+                    f"import fcntl, os, pathlib; wd_real = (fcntl.fcntl(int(os.environ['TENDCF_VERIFIED_WORKDIR_FD']), fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode() if hasattr(fcntl, 'F_GETPATH') else os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR'])); pathlib.Path({str(wd_obs)!r}).write_text(wd_real, encoding='utf-8')",
                 ],
                 verified_policy_env_contract=True,
                 allow_same_fs_anchor=True,
@@ -21002,59 +21021,6 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertIn("-t", got_args)
         self.assertEqual(got_args[-2], "-f")
         self.assertTrue(got_args[-1].endswith("/policy/tendcf_services.cf"))
-
-        # 1b. Also exercise grouped `-KIt -g info -w<wd> <policy_file>` against REAL `cf-agent` when a trusted
-        #     installation is available (R33 M3: NEVER copy untrusted binaries; fail when mandatory, skip when optional)!
-        env_bindir = os.environ.get("TENDCF_CFENGINE_BINDIR", "").strip()
-        real_cfa = str(Path(env_bindir) / "cf-agent") if env_bindir else shutil.which("cf-agent")
-        real_cfp = str(Path(env_bindir) / "cf-promises") if env_bindir else shutil.which("cf-promises")
-        require_real = os.environ.get("TENDCF_REQUIRE_REAL_CF_AGENT") == "1"
-        has_real_bins = bool(real_cfa and Path(real_cfa).is_file() and real_cfp and Path(real_cfp).is_file())
-        real_trusted = (
-            has_real_bins
-            and _DV._validate_trusted_cfengine_executable(Path(real_cfp)) is not None
-            and _DV._validate_trusted_cfengine_executable(Path(real_cfa)) is not None
-        )
-        if require_real and not real_trusted:
-            self.fail(
-                f"TENDCF_REQUIRE_REAL_CF_AGENT=1 but real cf-agent/cf-promises missing or untrusted "
-                f"(cf_agent={real_cfa!r}, cf_promises={real_cfp!r})"
-            )
-        if real_trusted:
-            assert real_cfa is not None and real_cfp is not None
-            eff_bd = Path(real_cfp).parent
-            eff_cfa = real_cfa
-            st_real, _ = self._init_consented_device("state_r32_h4_real")
-            marker = self.td / "r32_h4_real_marker.txt"
-            entry_cf = (
-                'body common control { bundlesequence => { "r32_h4_real_b" }; }\n'
-                'bundle agent r32_h4_real_b {\n'
-                '  vars:\n'
-                '    "d" data => readjson("$(sys.workdir)/data/host_specific.json", 65536);\n'
-                '    "s" string => format("%S", "d");\n'
-                '  commands:\n'
-                f'    "/bin/sh -c \'printf \\"%s\\" \\"$1\\" > {os.fspath(marker)}\' _ \'$(sys.workdir)|$(s)\'" contain => r32_sh;\n'
-                '}\n'
-                'body contain r32_sh { useshell => "useshell"; }\n'
-            ).encode("utf-8")
-            pt_r = _policy_tar(entry_cf)
-            gr = _goal_bytes(policy_tar_bytes=pt_r, service_cmd=["/usr/bin/demo", "--r32-h4-real"], owner_key=self.owner_key)
-            rr = _cut_release(self.td / "r32_h4_rr", kr=self.kr, release_version=1, policy_tar_bytes=pt_r, goal_bytes=gr)
-            wd_r = self.td / "r32_h4_wd_real"
-            (wd_r / "data").mkdir(parents=True, mode=0o700)
-            self._adopt_v1(st_real, rel_dir=rr, proj_out=wd_r / "data" / "host_specific.json", pol_link=wd_r / "inputs")
-            with mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(eff_bd)}, clear=False):
-                rc_r, _ = _DV.run_converge(
-                    st_real,
-                    projection_out=wd_r / "data" / "host_specific.json",
-                    policy_symlink=wd_r / "inputs",
-                    command=[eff_cfa, "-KIt", "-g", "info", f"-w{wd_r}", str(wd_r / "inputs" / "tendcf_services.cf")],
-                    allow_same_fs_anchor=True,
-                    timeout_seconds=20.0,
-                )
-            self.assertEqual(rc_r, 0)
-            self.assertTrue(marker.is_file())
-            self.assertIn("--r32-h4-real", marker.read_text(encoding="utf-8"))
 
         # 2. Unsupported/dangerous cf-agent options (`--no-host-specific-data`, unknown `--evil`, grouped `-Kw/evil`) -> REFUSED!
         for bad_args in (
@@ -21343,8 +21309,9 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         os.chmod(os.fspath(staging_root), 0o700)
         mnt_path_file = self.td / "r32_m4_mnt.txt"
         child_mnt = (
-            "import os, pathlib\n"
-            "m = pathlib.Path(os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR'])) / 'mounted_sub'\n"
+            "import fcntl, os, pathlib\n"
+            "wd_real = (fcntl.fcntl(int(os.environ['TENDCF_VERIFIED_WORKDIR_FD']), fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode() if hasattr(fcntl, 'F_GETPATH') else os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR']))\n"
+            "m = pathlib.Path(wd_real) / 'mounted_sub'\n"
             "m.mkdir(mode=0o700)\n"
             "(m / 'precious.txt').write_bytes(b'mount-active')\n"
             f"pathlib.Path({str(mnt_path_file)!r}).write_text(str(m), encoding='utf-8')\n"
@@ -21800,27 +21767,32 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         worker_obs = self.td / "r33_h6_obs.json"
 
         worker_code = (
-            "import json, os, pathlib, sys, time\n"
-            f"pathlib.Path({str(worker_wd_file)!r}).write_text(os.path.realpath(os.environ['TENDCF_VERIFIED_WORKDIR']), encoding='utf-8')\n"
+            "import fcntl, json, os, pathlib, subprocess, sys, time\n"
+            "def _phys(p):\n"
+            "    if not hasattr(fcntl, 'F_GETPATH'): return os.path.realpath(p)\n"
+            "    fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY)\n"
+            "    try: return fcntl.fcntl(fd, fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode()\n"
+            "    finally: os.close(fd)\n"
+            f"pathlib.Path({str(worker_wd_file)!r}).write_text(_phys(os.environ['TENDCF_VERIFIED_WORKDIR']), encoding='utf-8')\n"
             f"pathlib.Path({str(worker_pid_file)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
             f"pathlib.Path({str(worker_ready)!r}).write_text('1', encoding='ascii')\n"
             f"go = pathlib.Path({str(worker_go)!r})\n"
             "end = time.monotonic() + 10.0\n"
             "while not go.exists() and time.monotonic() < end:\n"
             "    time.sleep(0.02)\n"
-            "# Reopen inputs AFTER the staging directory was renamed and replaced!\n"
-            "cwd_proj = pathlib.Path('data/host_specific.json').read_text(encoding='utf-8')\n"
-            "cwd_pol = pathlib.Path('policy/tendcf_services.cf').read_text(encoding='utf-8')\n"
-            "wdfd = int(os.environ['TENDCF_VERIFIED_WORKDIR_FD'])\n"
-            "linux_env_proj = pathlib.Path(os.environ['TENDCF_VERIFIED_PROJECTION_FILE']).read_text(encoding='utf-8') if sys.platform == 'linux' else None\n"
+            "# Change cwd to `/` AND reopen public env paths + helper exec (`close_fds=True`) + dir-fd AFTER staging rename!\n"
             "os.chdir('/')\n"
+            "env_proj = pathlib.Path(os.environ['TENDCF_VERIFIED_PROJECTION_FILE']).read_text(encoding='utf-8')\n"
+            "env_pol = (pathlib.Path(os.environ['TENDCF_VERIFIED_POLICY_DIR']) / 'tendcf_services.cf').read_text(encoding='utf-8')\n"
+            "helper = subprocess.run(['/bin/cat', os.environ['TENDCF_VERIFIED_PROJECTION_FILE']], close_fds=True, capture_output=True, text=True, check=True)\n"
+            "wdfd = int(os.environ['TENDCF_VERIFIED_WORKDIR_FD'])\n"
             "fd_p = os.open('data/host_specific.json', os.O_RDONLY, dir_fd=wdfd)\n"
             "with os.fdopen(fd_p, 'r', encoding='utf-8') as f:\n"
             "    fd_proj = f.read()\n"
             "fd_c = os.open('policy/tendcf_services.cf', os.O_RDONLY, dir_fd=wdfd)\n"
             "with os.fdopen(fd_c, 'r', encoding='utf-8') as f:\n"
             "    fd_pol = f.read()\n"
-            f"pathlib.Path({str(worker_obs)!r}).write_text(json.dumps({{'cwd_proj': cwd_proj, 'cwd_pol': cwd_pol, 'fd_proj': fd_proj, 'fd_pol': fd_pol, 'linux_env_proj': linux_env_proj}}), encoding='utf-8')\n"
+            f"pathlib.Path({str(worker_obs)!r}).write_text(json.dumps({{'env_proj': env_proj, 'env_pol': env_pol, 'helper_proj': helper.stdout, 'fd_proj': fd_proj, 'fd_pol': fd_pol}}), encoding='utf-8')\n"
         )
         # Launcher spawns surviving worker in same pgroup (inheriting both `cwd` AND `TENDCF_VERIFIED_WORKDIR_FD`) and exits!
         launcher_code = (
@@ -21861,12 +21833,11 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 time.sleep(0.02)
             self.assertTrue(worker_obs.exists())
             obs = json.loads(worker_obs.read_text(encoding="utf-8"))
-            self.assertIn("--r33-h6-verified", obs["cwd_proj"])
-            self.assertEqual(obs["cwd_pol"], "# r33-h6 verified policy bytes\n")
+            self.assertIn("--r33-h6-verified", obs["env_proj"])
+            self.assertEqual(obs["env_pol"], "# r33-h6 verified policy bytes\n")
+            self.assertIn("--r33-h6-verified", obs["helper_proj"])
             self.assertIn("--r33-h6-verified", obs["fd_proj"])
             self.assertEqual(obs["fd_pol"], "# r33-h6 verified policy bytes\n")
-            if sys.platform == "linux":
-                self.assertIn("--r33-h6-verified", obs["linux_env_proj"])
         finally:
             if wpid is not None:
                 try:
@@ -21995,6 +21966,512 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         # Subsequent reclamation finishes removing the interrupted `.retired/` entry AND cleans empty `.retired/`!
         _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
         self.assertEqual(list(ns_dir.iterdir()), [])
+
+    def test_r34_h1_public_env_and_argv_paths_survive_chdir_staging_rename_and_helper_exec(self) -> None:
+        from unittest import mock
+
+        st, _ = self._init_consented_device("state_r34_h1")
+        pt_v1 = _policy_tar(b"# r34-h1 verified policy\n")
+        g1 = _goal_bytes(policy_tar_bytes=pt_v1, service_cmd=["/usr/bin/demo", "--r34-h1-verified"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r34_h1_r1", kr=self.kr, release_version=1, policy_tar_bytes=pt_v1, goal_bytes=g1)
+        orig_wd = self.td / "r34_h1_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700)
+        proj = orig_wd / "data" / "host_specific.json"
+        pol_link = orig_wd / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        staging_root = self.td / "r34_h1_staging"
+        staging_root.mkdir(mode=0o700)
+        os.chmod(os.fspath(staging_root), 0o700)
+        ready = self.td / "r34_h1_ready"
+        go = self.td / "r34_h1_go"
+        phys_wd_file = self.td / "r34_h1_phys_wd"
+        obs_file = self.td / "r34_h1_obs.json"
+        other_cwd = self.td / "r34_h1_other_cwd"
+        other_cwd.mkdir(mode=0o700)
+        # Put poisoned files in `other_cwd` too so any cwd-relative / `/proc/self/cwd` path would be caught!
+        (other_cwd / "data").mkdir(mode=0o700)
+        (other_cwd / "policy").mkdir(mode=0o700)
+        (other_cwd / "data" / "host_specific.json").write_text('{"cwd_poisoned": true}', encoding="utf-8")
+        (other_cwd / "policy" / "tendcf_services.cf").write_text("# CWD POISONED\n", encoding="utf-8")
+
+        child_code = (
+            "import fcntl, json, os, pathlib, subprocess, sys, time\n"
+            "def _phys(p):\n"
+            "    if not hasattr(fcntl, 'F_GETPATH'): return os.path.realpath(p)\n"
+            "    fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY)\n"
+            "    try: return fcntl.fcntl(fd, fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode()\n"
+            "    finally: os.close(fd)\n"
+            f"pathlib.Path({str(phys_wd_file)!r}).write_text(_phys(os.environ['TENDCF_VERIFIED_WORKDIR']), encoding='utf-8')\n"
+            f"pathlib.Path({str(ready)!r}).write_text('1', encoding='ascii')\n"
+            f"go = pathlib.Path({str(go)!r})\n"
+            "end = time.monotonic() + 10.0\n"
+            "while not go.exists() and time.monotonic() < end:\n"
+            "    time.sleep(0.02)\n"
+            "# Change cwd to `other_cwd` AFTER staging dir was renamed/replaced!\n"
+            f"os.chdir({str(other_cwd)!r})\n"
+            "env_wd_proj = (pathlib.Path(os.environ['TENDCF_VERIFIED_WORKDIR']) / 'data' / 'host_specific.json').read_text(encoding='utf-8')\n"
+            "env_proj = pathlib.Path(os.environ['TENDCF_VERIFIED_PROJECTION_FILE']).read_text(encoding='utf-8')\n"
+            "env_pol = (pathlib.Path(os.environ['TENDCF_VERIFIED_POLICY_DIR']) / 'tendcf_services.cf').read_text(encoding='utf-8')\n"
+            "argv_proj = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')\n"
+            "argv_pol = pathlib.Path(sys.argv[2]).read_text(encoding='utf-8')\n"
+            "# Also exec an ordinary helper (`close_fds=True`) passing the PUBLIC env & argv paths!\n"
+            "cat_proj = subprocess.run(['/bin/cat', os.environ['TENDCF_VERIFIED_PROJECTION_FILE']], close_fds=True, capture_output=True, text=True, check=True).stdout\n"
+            "cat_pol = subprocess.run(['/bin/cat', sys.argv[2]], close_fds=True, capture_output=True, text=True, check=True).stdout\n"
+            f"pathlib.Path({str(obs_file)!r}).write_text(json.dumps({{'env_wd_proj': env_wd_proj, 'env_proj': env_proj, 'env_pol': env_pol, 'argv_proj': argv_proj, 'argv_pol': argv_pol, 'cat_proj': cat_proj, 'cat_pol': cat_pol}}), encoding='utf-8')\n"
+        )
+
+        moved_aside = self.td / "r34_h1_moved_aside"
+        env = dict(os.environ)
+        env["TENDCF_ALLOW_SIMULATED_ANCHOR"] = "1"
+        env["TENDCF_RUN_STAGING_ROOT"] = os.fspath(staging_root)
+        wrapper = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-W",
+                "error",
+                str(REPO / "tools" / "tendcf_validate.py"),
+                "run",
+                "--state-dir",
+                str(st),
+                "--projection-out",
+                str(proj),
+                "--policy-symlink",
+                str(pol_link),
+                "--",
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                child_code,
+                str(proj),
+                str(pol_link / "tendcf_services.cf"),
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            end = time.monotonic() + 10.0
+            while not ready.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists(), "child did not reach ready barrier")
+            real_wd = Path(phys_wd_file.read_text(encoding="utf-8"))
+            real_wd.rename(moved_aside)
+            (real_wd / "data").mkdir(parents=True, mode=0o700)
+            (real_wd / "policy").mkdir(parents=True, mode=0o700)
+            (real_wd / "data" / "host_specific.json").write_text('{"rename_poisoned": true}', encoding="utf-8")
+            (real_wd / "policy" / "tendcf_services.cf").write_text("# RENAME POISONED\n", encoding="utf-8")
+            go.write_text("1", encoding="ascii")
+            out, err = wrapper.communicate(timeout=15.0)
+            self.assertEqual(wrapper.returncode, 0, f"wrapper failed: out={out!r} err={err!r}")
+        finally:
+            if wrapper.poll() is None:
+                wrapper.kill()
+                wrapper.wait()
+        obs = json.loads(obs_file.read_text(encoding="utf-8"))
+        for k in ("env_wd_proj", "env_proj", "argv_proj", "cat_proj"):
+            self.assertIn("--r34-h1-verified", obs[k], f"{k} did not read verified projection: {obs[k]!r}")
+        for k in ("env_pol", "argv_pol", "cat_pol"):
+            self.assertEqual(obs[k], "# r34-h1 verified policy\n", f"{k} did not read verified policy: {obs[k]!r}")
+
+    def test_r34_h2_opaque_wrapper_rewrites_valid_option_values_and_survives_shared_link_advance(self) -> None:
+        import signal
+        from unittest import mock
+
+        st, _ = self._init_consented_device("state_r34_h2")
+        pt_v1 = _policy_tar(b"# r34-h2 V1 policy\n")
+        g1 = _goal_bytes(policy_tar_bytes=pt_v1, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r34_h2_r1", kr=self.kr, release_version=1, policy_tar_bytes=pt_v1, goal_bytes=g1)
+        orig_wd = self.td / "r34_h2_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700)
+        proj = orig_wd / "data" / "host_specific.json"
+        pol_link = orig_wd / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        # Wrapper script accepting `-f <path>`, `--file=<path>`, `-f<path>` plus positional workdir binding,
+        # spawning a surviving worker that reopens ALL three option paths AFTER `pol_link` advances to V2!
+        wrapper_bin = self.td / "r34_h2_wrapper.py"
+        worker_ready = self.td / "r34_h2_ready"
+        worker_go = self.td / "r34_h2_go"
+        worker_pid_file = self.td / "r34_h2_pid"
+        worker_obs = self.td / "r34_h2_obs.json"
+        wrapper_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, subprocess, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "if args and args[0] == '--worker':\n"
+            f"    pathlib.Path({str(worker_pid_file)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
+            f"    pathlib.Path({str(worker_ready)!r}).write_text('1', encoding='ascii')\n"
+            f"    go = pathlib.Path({str(worker_go)!r})\n"
+            "    end = time.monotonic() + 10.0\n"
+            "    while not go.exists() and time.monotonic() < end:\n"
+            "        time.sleep(0.02)\n"
+            "    out = [pathlib.Path(p).read_text(encoding='utf-8') for p in args[1:]]\n"
+            f"    pathlib.Path({str(worker_obs)!r}).write_text(json.dumps({{'paths': args[1:], 'contents': out}}), encoding='utf-8')\n"
+            "    raise SystemExit(0)\n"
+            "p_sep = args[args.index('-f') + 1]\n"
+            "p_eq = [a.split('=', 1)[1] for a in args if a.startswith('--file=')][0]\n"
+            "p_att = [a[2:] for a in args if a.startswith('-p') and len(a) > 2][0]\n"
+            "subprocess.Popen([sys.executable, '-I', '-S', __file__, '--worker', p_sep, p_eq, p_att])\n",
+            encoding="utf-8",
+        )
+        os.chmod(os.fspath(wrapper_bin), 0o755)
+
+        staging_root = self.td / "r34_h2_staging"
+        staging_root.mkdir(mode=0o700)
+        os.chmod(os.fspath(staging_root), 0o700)
+        wpid: int | None = None
+        try:
+            with mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(staging_root)}, clear=False):
+                rc, rep = _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[
+                        os.fspath(wrapper_bin),
+                        str(orig_wd),
+                        str(pol_link),
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                        f"--file={pol_link / 'tendcf_services.cf'}",
+                        f"-p{pol_link / 'tendcf_services.cf'}",
+                    ],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(rep["staging_retained_for_surviving_pgroup"])
+            end = time.monotonic() + 5.0
+            while not worker_ready.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            self.assertTrue(worker_ready.exists())
+            wpid = int(worker_pid_file.read_text(encoding="ascii").strip())
+
+            # Advance the shared `pol_link` to a V2 directory while the surviving worker is still alive!
+            v2_dir = self.td / "r34_h2_v2_policy"
+            v2_dir.mkdir(mode=0o700)
+            (v2_dir / "tendcf_services.cf").write_text("# r34-h2 V2 NEXT RELEASE\n", encoding="utf-8")
+            os.unlink(os.fspath(pol_link))
+            os.symlink(os.fspath(v2_dir), os.fspath(pol_link))
+
+            worker_go.write_text("1", encoding="ascii")
+            end = time.monotonic() + 5.0
+            while not worker_obs.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            self.assertTrue(worker_obs.exists())
+            obs = json.loads(worker_obs.read_text(encoding="utf-8"))
+            self.assertEqual(obs["contents"], ["# r34-h2 V1 policy\n"] * 3)
+            for p in obs["paths"]:
+                self.assertNotIn(os.fspath(pol_link), p)
+        finally:
+            if wpid is not None:
+                try:
+                    os.kill(wpid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        # Unrewritable compound option embedding a recognized policy root MUST be refused!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_comp:
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                policy_symlink=pol_link,
+                command=[
+                    os.fspath(wrapper_bin),
+                    str(orig_wd),
+                    str(pol_link),
+                    f"--files={pol_link / 'tendcf_services.cf'},{pol_link / 'other.cf'}",
+                ],
+                allow_same_fs_anchor=True,
+            )
+        self.assertEqual(cm_comp.exception.code, "unverified_policy_consumer")
+
+    def test_r34_h3_keyless_cf_key_uses_private_workdir_leaving_default_dir_untouched(self) -> None:
+        from unittest import mock
+
+        st, _ = self._init_consented_device("state_r34_h3")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r34_h3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        orig_wd = self.td / "r34_h3_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700)
+        proj = orig_wd / "data" / "host_specific.json"
+        pol_link = orig_wd / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        isolated_home = self.td / "r34_h3_isolated_home"
+        isolated_home.mkdir(mode=0o700)
+        obs_key_wd = self.td / "r34_h3_cfkey_wd.txt"
+        fake_bin = self.td / "r34_h3_bin"
+        fake_bin.mkdir(mode=0o755)
+        os.chmod(os.fspath(fake_bin), 0o755)
+        for name in ("cf-promises", "cf-agent"):
+            (fake_bin / name).write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            os.chmod(os.fspath(fake_bin / name), 0o755)
+        # Simulate real `cf-key`'s `GenericAgentDiscoverContext` -> `GetWorkDir()`: if `CFENGINE_TEST_OVERRIDE_WORKDIR`
+        # is unset, it would create `$HOME/.cfagent/state`; when set, it initializes strictly inside the override!
+        (fake_bin / "cf-key").write_text(
+            "#!/bin/sh\n"
+            "wd=\"${CFENGINE_TEST_OVERRIDE_WORKDIR:-$HOME/.cfagent}\"\n"
+            f"printf '%s' \"$wd\" > {os.fspath(obs_key_wd)}\n"
+            "mkdir -p \"$wd/state\"\n"
+            "printf 'PRIV' > ppkeys/localhost.priv\n"
+            "printf 'PUB' > ppkeys/localhost.pub\n",
+            encoding="ascii",
+        )
+        os.chmod(os.fspath(fake_bin / "cf-key"), 0o755)
+
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": os.fspath(isolated_home), "TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)},
+            clear=False,
+        ):
+            rc, _ = _DV.run_converge(
+                st,
+                projection_out=proj,
+                policy_symlink=pol_link,
+                command=[os.fspath(fake_bin / "cf-agent"), "--workdir", str(orig_wd), "-f", str(pol_link / "tendcf_services.cf")],
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertEqual(rc, 0)
+        # Isolated default `$HOME/.cfagent` directory MUST remain completely untouched!
+        self.assertEqual(list(isolated_home.iterdir()), [])
+        used_wd = obs_key_wd.read_text(encoding="utf-8")
+        self.assertTrue(used_wd)
+        self.assertNotIn(os.fspath(isolated_home), used_wd)
+        # Ephemeral non-Linux scratch workdir is also cleaned up after `cf-key` finishes!
+        if sys.platform != "linux":
+            self.assertFalse(Path(used_wd).exists())
+
+    def test_r34_m1_verify_current_generation_rejects_writable_gen_and_leaf_dirs(self) -> None:
+        st, _ = self._init_consented_device("state_r34_m1")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r34_m1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r34_m1_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        cfg = _DV._load_device_config(st)
+        hwm = _TUF.HighWaterMarkState.from_bytes((st / "hwm.json").read_bytes())
+        gen_dir = st / "gen"
+        gen_name = os.readlink(os.fspath(st / "current")).split("/", 1)[1]
+        leaf_dir = gen_dir / gen_name
+        orig_gen_mode = stat.S_IMODE(os.lstat(os.fspath(gen_dir)).st_mode)
+        orig_leaf_mode = stat.S_IMODE(os.lstat(os.fspath(leaf_dir)).st_mode)
+        try:
+            # 1. Supported read-only modes (`0500` / `0555`) remain accepted!
+            os.chmod(os.fspath(leaf_dir), 0o500)
+            self.assertIsNotNone(_DV.verify_current_generation(st, config=cfg, hwm=hwm, require_hwm_match=True))
+            os.chmod(os.fspath(leaf_dir), 0o555)
+            self.assertIsNotNone(_DV.verify_current_generation(st, config=cfg, hwm=hwm, require_hwm_match=True))
+
+            # 2. Group-writable and world-writable `gen/` MUST be rejected independently!
+            os.chmod(os.fspath(leaf_dir), 0o500)
+            for bad_mode in (0o775, 0o757):
+                os.chmod(os.fspath(gen_dir), bad_mode)
+                with self.assertRaises(_DV.DeviceValidateError) as cm_g:
+                    _DV.verify_current_generation(st, config=cfg, hwm=hwm, require_hwm_match=True)
+                self.assertEqual(cm_g.exception.code, "integrity_error")
+            os.chmod(os.fspath(gen_dir), orig_gen_mode)
+
+            # 3. Group-writable and world-writable `gen/<leaf>` MUST be rejected independently!
+            for bad_mode in (0o775, 0o557):
+                os.chmod(os.fspath(leaf_dir), bad_mode)
+                with self.assertRaises(_DV.DeviceValidateError) as cm_l:
+                    _DV.verify_current_generation(st, config=cfg, hwm=hwm, require_hwm_match=True)
+                self.assertEqual(cm_l.exception.code, "integrity_error")
+        finally:
+            os.chmod(os.fspath(gen_dir), 0o700)
+            os.chmod(os.fspath(leaf_dir), orig_leaf_mode)
+            os.chmod(os.fspath(gen_dir), orig_gen_mode)
+
+    def test_r34_m2_cleanup_preserves_registration_on_fsync_failure_of_either_parent(self) -> None:
+        from unittest import mock
+
+        staging_root = self.td / "r34_m2_staging"
+        staging_root.mkdir(mode=0o700)
+        os.chmod(os.fspath(staging_root), 0o700)
+        ns_dir = _DV._ensure_versioned_run_staging_ns(staging_root)
+
+        def _make_retired_eligible(name: str) -> Path:
+            d = ns_dir / name
+            d.mkdir(mode=0o700)
+            (d / "payload.txt").write_bytes(b"data")
+            (d / ".run.lock").write_bytes(b"")
+            os.chmod(os.fspath(d / ".run.lock"), 0o600)
+            (d / _DV._RUN_STAGING_META_NAME).write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "kind": _DV._RUN_STAGING_META_KIND,
+                        "state": "exited",
+                        "wrapper_pid": 999999,
+                        "child_pgid": 999999,
+                        "boot_epoch": "00000000-0000-4000-8000-000000000000",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(os.fspath(d / _DV._RUN_STAGING_META_NAME), 0o600)
+            return d
+
+        ns_ino = os.stat(os.fspath(ns_dir)).st_ino
+        orig_fsync = _DV.os.fsync
+
+        # Case A: `fsync(ret_dfd)` fails -> BOTH registration files stay intact inside `.retired/`!
+        _make_retired_eligible("run-999991-aaaa0001")
+        retired_root = ns_dir / _DV._RUN_STAGING_RETIRED_DIR
+
+        def _fail_ret_fsync(fd: int) -> None:
+            if os.fstat(fd).st_ino != ns_ino:
+                raise OSError(errno.EIO, "simulated ret_dfd fsync failure")
+            return orig_fsync(fd)
+
+        with mock.patch.object(_DV.os, "fsync", side_effect=_fail_ret_fsync):
+            _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
+        ret_entries_a = [p for p in retired_root.iterdir() if p.name.startswith("run-")]
+        self.assertEqual(len(ret_entries_a), 1)
+        self.assertTrue((ret_entries_a[0] / ".run.lock").is_file())
+        self.assertTrue((ret_entries_a[0] / _DV._RUN_STAGING_META_NAME).is_file())
+
+        # Retry sweep while `fsync(ns_dfd)` fails -> sweep MUST STILL keep registration files untouched!
+        def _fail_ns_fsync(fd: int) -> None:
+            if os.fstat(fd).st_ino == ns_ino:
+                raise OSError(errno.EIO, "simulated ns_dfd fsync failure")
+            return orig_fsync(fd)
+
+        with mock.patch.object(_DV.os, "fsync", side_effect=_fail_ns_fsync):
+            _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
+        self.assertTrue((ret_entries_a[0] / ".run.lock").is_file())
+        self.assertTrue((ret_entries_a[0] / _DV._RUN_STAGING_META_NAME).is_file())
+
+        # Case B: `fsync(ns_dfd)` fails during fresh retirement -> registration files stay intact!
+        _make_retired_eligible("run-999992-bbbb0002")
+        with mock.patch.object(_DV.os, "fsync", side_effect=_fail_ns_fsync):
+            _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
+        ret_entries_b = sorted(p for p in retired_root.iterdir() if p.name.startswith("run-"))
+        self.assertEqual(len(ret_entries_b), 2)
+        for p in ret_entries_b:
+            self.assertTrue((p / ".run.lock").is_file())
+            self.assertTrue((p / _DV._RUN_STAGING_META_NAME).is_file())
+
+        # Once both parent fsyncs succeed, sweep finishes removing all retired entries and empty `.retired/`!
+        _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
+        self.assertEqual(list(ns_dir.iterdir()), [])
+
+    def test_r34_m3_run_preserves_caller_cwd_for_relative_executable_and_relative_config(self) -> None:
+        st, _ = self._init_consented_device("state_r34_m3")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--r34-m3-verified"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r34_m3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r34_m3_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        caller_dir = self.td / "r34_m3_caller_cwd"
+        (caller_dir / "bin").mkdir(parents=True, mode=0o755)
+        (caller_dir / "local.conf").write_text("caller-relative-config-ok", encoding="utf-8")
+        obs_out = self.td / "r34_m3_obs.json"
+        rel_exec = caller_dir / "bin" / "check"
+        rel_exec.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys\n"
+            "cfg_txt = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')\n"
+            "proj_txt = pathlib.Path(os.environ['TENDCF_VERIFIED_PROJECTION_FILE']).read_text(encoding='utf-8')\n"
+            f"pathlib.Path({str(obs_out)!r}).write_text(json.dumps({{'cwd': os.getcwd(), 'cfg': cfg_txt, 'proj': proj_txt}}), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        os.chmod(os.fspath(rel_exec), 0o755)
+
+        env = dict(os.environ)
+        env["TENDCF_ALLOW_SIMULATED_ANCHOR"] = "1"
+        cli = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-W",
+                "error",
+                str(REPO / "tools" / "tendcf_validate.py"),
+                "run",
+                "--state-dir",
+                str(st),
+                "--projection-out",
+                str(proj),
+                "--verified-policy-env",
+                "--",
+                "./bin/check",
+                "./local.conf",
+            ],
+            cwd=os.fspath(caller_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        self.assertEqual(cli.returncode, 0, f"relative executable run failed: out={cli.stdout!r} err={cli.stderr!r}")
+        obs = json.loads(obs_out.read_text(encoding="utf-8"))
+        self.assertEqual(os.path.realpath(obs["cwd"]), os.path.realpath(os.fspath(caller_dir)))
+        self.assertEqual(obs["cfg"], "caller-relative-config-ok")
+        self.assertIn("--r34-m3-verified", obs["proj"])
+
+    def test_r34_l1_real_cf_agent_closed_cli_parser_matches_getopt_long(self) -> None:
+        from unittest import mock
+
+        env_bindir = os.environ.get("TENDCF_CFENGINE_BINDIR", "").strip()
+        real_cfa = str(Path(env_bindir) / "cf-agent") if env_bindir else shutil.which("cf-agent")
+        real_cfp = str(Path(env_bindir) / "cf-promises") if env_bindir else shutil.which("cf-promises")
+        require_real = os.environ.get("TENDCF_REQUIRE_REAL_CF_AGENT") == "1"
+        has_real_bins = bool(real_cfa and Path(real_cfa).is_file() and real_cfp and Path(real_cfp).is_file())
+        if not has_real_bins:
+            msg = f"real cf-agent/cf-promises binary not installed (cf_agent={real_cfa!r}, cf_promises={real_cfp!r})"
+            if require_real:
+                self.fail(msg)
+            self.skipTest(msg)
+        assert real_cfa is not None and real_cfp is not None
+        if (
+            _DV._validate_trusted_cfengine_executable(Path(real_cfp)) is None
+            or _DV._validate_trusted_cfengine_executable(Path(real_cfa)) is None
+        ):
+            msg = f"installed cf-agent/cf-promises failed strict helper provenance/authority check ({real_cfp!r})"
+            if require_real:
+                self.fail(msg)
+            self.skipTest(msg)
+
+        eff_bd = Path(real_cfp).parent
+        st_real, _ = self._init_consented_device("state_r34_l1_real")
+        marker = self.td / "r34_l1_real_marker.txt"
+        entry_cf = (
+            'body common control { bundlesequence => { "r34_l1_real_b" }; }\n'
+            'bundle agent r34_l1_real_b {\n'
+            '  vars:\n'
+            '    "d" data => readjson("$(sys.workdir)/data/host_specific.json", 65536);\n'
+            '    "s" string => format("%S", "d");\n'
+            '  commands:\n'
+            f'    "/bin/sh -c \'printf \\"%s\\" \\"$1\\" > {os.fspath(marker)}\' _ \'$(sys.workdir)|$(s)\'" contain => r34_sh;\n'
+            '}\n'
+            'body contain r34_sh { useshell => "useshell"; }\n'
+        ).encode("utf-8")
+        pt_r = _policy_tar(entry_cf)
+        gr = _goal_bytes(policy_tar_bytes=pt_r, service_cmd=["/usr/bin/demo", "--r34-l1-real"], owner_key=self.owner_key)
+        rr = _cut_release(self.td / "r34_l1_rr", kr=self.kr, release_version=1, policy_tar_bytes=pt_r, goal_bytes=gr)
+        wd_r = self.td / "r34_l1_wd_real"
+        (wd_r / "data").mkdir(parents=True, mode=0o700)
+        self._adopt_v1(st_real, rel_dir=rr, proj_out=wd_r / "data" / "host_specific.json", pol_link=wd_r / "inputs")
+        with mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(eff_bd)}, clear=False):
+            rc_r, _ = _DV.run_converge(
+                st_real,
+                projection_out=wd_r / "data" / "host_specific.json",
+                policy_symlink=wd_r / "inputs",
+                command=[real_cfa, "-KIt", "-g", "info", f"-w{wd_r}", str(wd_r / "inputs" / "tendcf_services.cf")],
+                allow_same_fs_anchor=True,
+                timeout_seconds=20.0,
+            )
+        self.assertEqual(rc_r, 0)
+        self.assertTrue(marker.is_file())
+        self.assertIn("--r34-l1-real", marker.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

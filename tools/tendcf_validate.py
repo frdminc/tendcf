@@ -3156,6 +3156,11 @@ def _open_owned_subdir_at(
                 f"REFUSED: {label} has unsafe permissions 0o{stat.S_IMODE(st.st_mode):o}",
                 code="integrity_error",
             )
+        elif not require_private and (st.st_mode & 0o022):
+            raise DeviceValidateError(
+                f"REFUSED: {label} has unsafe group/world-writable permissions 0o{stat.S_IMODE(st.st_mode):o}",
+                code="integrity_error",
+            )
     except BaseException:
         os.close(dfd)
         raise
@@ -15463,14 +15468,13 @@ def _retire_and_remove_run_dir_at_dfd(
             os.rename(name, ret_name, src_dir_fd=ns_dfd, dst_dir_fd=ret_dfd)
         except OSError:
             return False
+        # R34 M2: Require BOTH parent directories to synchronize durably BEFORE dismantling registration files!
+        # If either fsync fails, return False immediately with `.run.lock` and `.tendcf-run-v2.json` intact.
         try:
             os.fsync(ret_dfd)
-        except OSError:
-            pass
-        try:
             os.fsync(ns_dfd)
         except OSError:
-            pass
+            return False
         # Phase 3: dismantle registration files and `rmdir` inside `.retired/`.
         ok = _rmtree_at_dfd(
             ret_dfd,
@@ -15511,8 +15515,8 @@ def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> None:
         ns_st = os.fstat(ns_dfd)
         ns_mnt_id = _read_linux_fd_mount_id(ns_dfd)
 
-        # R33 M2: Always finish cleaning previously retired directories in `.retired/` (within `ns_dfd`'s mount),
-        # even if a prior cleanup failed between registration unlinks or before final `rmdir`!
+        # R34 M2 + R33 M2: Finish cleaning previously retired directories in `.retired/` (within `ns_dfd`'s mount),
+        # FIRST establishing durable synchronization of both `.retired` and `ns_dfd` before removing any registration!
         ret_dfd = _open_retired_staging_dfd(
             ns_dfd,
             expected_dev=ns_st.st_dev,
@@ -15520,30 +15524,42 @@ def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> None:
             create=False,
         )
         if ret_dfd is not None:
+            ret_synced = False
             try:
                 try:
                     ret_names = list(os.listdir(ret_dfd))
                 except OSError:
                     ret_names = []
-                for rname in ret_names:
-                    if not rname.startswith("run-"):
-                        continue
+                if ret_names:
                     try:
-                        rst = os.lstat(rname, dir_fd=ret_dfd)
+                        os.fsync(ret_dfd)
+                        os.fsync(ns_dfd)
+                        ret_synced = True
                     except OSError:
-                        continue
-                    if not stat.S_ISDIR(rst.st_mode) or stat.S_ISLNK(rst.st_mode) or rst.st_uid != euid or rst.st_dev != ns_st.st_dev:
-                        continue
-                    _rmtree_at_dfd(
-                        ret_dfd,
-                        rname,
-                        expected_dev=ns_st.st_dev,
-                        expected_mnt_id=ns_mnt_id,
-                        expected_root_ino=rst.st_ino,
-                    )
+                        ret_synced = False
+                else:
+                    ret_synced = True
+                if ret_synced:
+                    for rname in ret_names:
+                        if not rname.startswith("run-"):
+                            continue
+                        try:
+                            rst = os.lstat(rname, dir_fd=ret_dfd)
+                        except OSError:
+                            continue
+                        if not stat.S_ISDIR(rst.st_mode) or stat.S_ISLNK(rst.st_mode) or rst.st_uid != euid or rst.st_dev != ns_st.st_dev:
+                            continue
+                        _rmtree_at_dfd(
+                            ret_dfd,
+                            rname,
+                            expected_dev=ns_st.st_dev,
+                            expected_mnt_id=ns_mnt_id,
+                            expected_root_ino=rst.st_ino,
+                        )
             finally:
                 os.close(ret_dfd)
-            _try_rmdir_empty_retired_dir(ns_dfd)
+            if ret_synced:
+                _try_rmdir_empty_retired_dir(ns_dfd)
 
         # R31 M1/M3 + R30 M3: Acquire validated boot UUID BEFORE inspecting active `run-*` dirs; skip gracefully if unavailable!
         cur_boot = _get_device_boot_epoch_optional()
@@ -16017,44 +16033,53 @@ def _stage_cfengine_runtime(
                         code="integrity_error",
                     )
             else:
-                # R33 H5: Bind `cf-key` strictly to pinned `run_dfd` via `fchdir` + relative `-f ppkeys/localhost`
-                # (and `/proc/self/cwd` workdir override on Linux) so a replacement tree at `outer` receives ZERO writes!
+                # R34 H3 + R33 H5: Bind `cf-key` key output strictly to pinned `run_dfd` via `fchdir(run_dfd)` +
+                # relative `-f ppkeys/localhost` (zero writes to any replacement at `outer`), AND give `cf-key`
+                # a private `CFENGINE_TEST_OVERRIDE_WORKDIR` for `GenericAgentDiscoverContext` initialization so it
+                # NEVER touches `/var/cfengine` or `$HOME/.cfagent` on either Linux or macOS!
                 key_env = dict(os.environ)
+                cfkey_scratch: str | None = None
                 if sys.platform == "linux":
-                    key_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = "/proc/self/cwd"
+                    key_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = f"/proc/{os.getpid()}/fd/{run_dfd}"
                 else:
-                    key_env.pop("CFENGINE_TEST_OVERRIDE_WORKDIR", None)
+                    cfkey_scratch = tempfile.mkdtemp(prefix="tendcf-cfkey-init-")
+                    os.chmod(cfkey_scratch, 0o700)
+                    key_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = cfkey_scratch
                 try:
-                    res_key = subprocess.run(
-                        [os.fspath(cf_key_bin), "-f", "ppkeys/localhost"],
-                        env=key_env,
-                        preexec_fn=lambda: os.fchdir(run_dfd),
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=15.0,
-                        close_fds=True,
-                        check=False,
-                    )
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    if is_cf_agent:
-                        raise DeviceValidateError(
-                            f"REFUSED: cf-key failed while initializing private workdir ppkeys: {exc}",
-                            code="integrity_error",
-                        ) from exc
-                else:
-                    priv_ok = False
-                    pub_ok = False
                     try:
-                        priv_ok = stat.S_ISREG(os.lstat("localhost.priv", dir_fd=ppkeys_dfd).st_mode)
-                        pub_ok = stat.S_ISREG(os.lstat("localhost.pub", dir_fd=ppkeys_dfd).st_mode)
-                    except OSError:
+                        res_key = subprocess.run(
+                            [os.fspath(cf_key_bin), "-f", "ppkeys/localhost"],
+                            env=key_env,
+                            preexec_fn=lambda: os.fchdir(run_dfd),
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=15.0,
+                            close_fds=True,
+                            check=False,
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        if is_cf_agent:
+                            raise DeviceValidateError(
+                                f"REFUSED: cf-key failed while initializing private workdir ppkeys: {exc}",
+                                code="integrity_error",
+                            ) from exc
+                    else:
                         priv_ok = False
                         pub_ok = False
-                    if is_cf_agent and (res_key.returncode != 0 or not priv_ok or not pub_ok):
-                        raise DeviceValidateError(
-                            "REFUSED: cf-key did not initialize private workdir ppkeys/localhost.{priv,pub}",
-                            code="integrity_error",
-                        )
+                        try:
+                            priv_ok = stat.S_ISREG(os.lstat("localhost.priv", dir_fd=ppkeys_dfd).st_mode)
+                            pub_ok = stat.S_ISREG(os.lstat("localhost.pub", dir_fd=ppkeys_dfd).st_mode)
+                        except OSError:
+                            priv_ok = False
+                            pub_ok = False
+                        if is_cf_agent and (res_key.returncode != 0 or not priv_ok or not pub_ok):
+                            raise DeviceValidateError(
+                                "REFUSED: cf-key did not initialize private workdir ppkeys/localhost.{priv,pub}",
+                                code="integrity_error",
+                            )
+                finally:
+                    if cfkey_scratch is not None:
+                        shutil.rmtree(cfkey_scratch, ignore_errors=True)
     finally:
         os.close(ppkeys_dfd)
 
@@ -16373,9 +16398,33 @@ def _rewrite_run_command_args(
             canonical_cmd.extend(["-f", eff_policy_file])
         return canonical_cmd, pol_bound, proj_bound, conflicting_workdir, conflicting_policy
 
-    # Opaque (non-cf-agent) wrapper: NEVER infer binding from arbitrary `--opt=<val>` or `--opt <val>` flags!
-    # R33 H4 + R32 H6: Rewrite any recognized matching `--workdir` value to private `wd_target`, AND refuse ANY
-    # recognized-policy-prefix argument/option value that fails containment/manifest validation regardless of other bindings!
+    # Opaque (non-cf-agent) wrapper: NEVER infer binding from arbitrary `--opt=<val>` or `--opt <val>` flags (R31 H4),
+    # while STILL rewriting recognized valid policy/projection/workdir values inside option forms to the private verified
+    # tree (preserving option spelling — R34 H2) and refusing ANY recognized policy reference that fails containment or
+    # manifest validation or cannot be safely rewritten (R34 H2 + R33 H4 + R32 H6)!
+    def _rewrite_wrapper_opt_val(val: str) -> tuple[str, bool]:
+        """Return `(rewritten_val, ok)`; `ok=False` marks a rejected/unrewritable recognized policy reference."""
+        if _has_recognized_policy_prefix(val):
+            mp = _match_pol(val, allow_root_dir=True)
+            if mp is not None:
+                return mp, True
+            return val, False
+        mpr = _match_proj(val)
+        if mpr is not None:
+            return mpr, True
+        mw = _match_wd(val)
+        if mw is not None:
+            return mw, True
+        # Check for unrewritable compound option values containing a recognized policy root (e.g. comma/colon lists).
+        for pref in pol_prefixes:
+            if (pref + "/") in val or val.endswith(pref):
+                return val, False
+        for wd in workdir_exact:
+            inp = f"{wd}/inputs"
+            if (inp + "/") in val or val.endswith(inp):
+                return val, False
+        return val, True
+
     out: list[str] = []
     for idx, arg in enumerate(command):
         if idx == 0:
@@ -16404,18 +16453,42 @@ def _rewrite_run_command_args(
             continue
         if arg.startswith("-"):
             if "=" in arg:
-                _opt, val = arg.split("=", 1)
-                if _has_recognized_policy_prefix(val) and _match_pol(val, allow_root_dir=True) is None:
+                opt, val = arg.split("=", 1)
+                new_val, ok = _rewrite_wrapper_opt_val(val)
+                if not ok:
                     conflicting_policy = True
-            elif not arg.startswith("--") and len(arg) > 2:
-                val = arg[2:]
-                if _has_recognized_policy_prefix(val) and _match_pol(val, allow_root_dir=True) is None:
+                    out.append(arg)
+                else:
+                    out.append(f"{opt}={new_val}")
+                continue
+            if not arg.startswith("--") and len(arg) > 2:
+                # Attached short option value (e.g. `-f/path/to/pol/file.cf` or `-Kf/path/to/pol/file.cf`).
+                split_at = arg.index("/", 2) if "/" in arg[2:] else 2
+                prefix_opt, val = arg[:split_at], arg[split_at:]
+                new_val, ok = _rewrite_wrapper_opt_val(val)
+                if not ok:
                     conflicting_policy = True
+                    out.append(arg)
+                else:
+                    out.append(f"{prefix_opt}{new_val}")
+                continue
             out.append(arg)
             continue
         if prev.startswith("-"):
-            if _has_recognized_policy_prefix(arg) and _match_pol(arg, allow_root_dir=True) is None:
-                conflicting_policy = True
+            # Skip script-code payloads ONLY for `-c` on shell/Python interpreters (`python3 -c "..."`, `sh -c "..."`),
+            # while rewriting/validating path-like separate option values (`-f <path>`, `--file <path>`, `-c <path>`).
+            cmd0_name = Path(command[0]).name if command else ""
+            is_code_c = prev == "-c" and (
+                cmd0_name.startswith("python") or cmd0_name in ("sh", "bash", "zsh", "dash", "ksh", "ash")
+            )
+            if not is_code_c:
+                new_val, ok = _rewrite_wrapper_opt_val(arg)
+                if not ok:
+                    conflicting_policy = True
+                    out.append(arg)
+                else:
+                    out.append(new_val)
+                continue
             out.append(arg)
             continue
         mp = _match_pol(arg, allow_root_dir=True)
@@ -16494,6 +16567,7 @@ def run_converge(
           run_policy_outer: Path | None = None
           run_lock_fd: int | None = None
           proc: subprocess.Popen[Any] | None = None
+          pin_proc: subprocess.Popen[Any] | None = None
           try:
             cfg = _load_device_config(abs_state)
             hwm_path = abs_state / "hwm.json"
@@ -16737,7 +16811,7 @@ def run_converge(
                 return outer, inner, run_proj_file
 
             def _publish_durable_outputs_and_launch() -> None:
-                nonlocal proc
+                nonlocal proc, pin_proc
                 is_cf_agent = bool(command) and Path(command[0]).name == "cf-agent"
                 # R32 H4/H5/H6 + R31 H4 + R30 H2: Verify effective input binding BEFORE staging or launching!
                 _, pol_argv_bound, proj_argv_bound, conflict_wd, conflict_pol = _rewrite_run_command_args(
@@ -16813,44 +16887,139 @@ def run_converge(
                             durable_pol_target,
                             check_parent_owner=False,
                         )
-                # R33 H6: Retain pinned `run_dfd` directory identity across the child & surviving worker lifetime!
-                # - Every child inherits `cwd == run_dfd` (`fchdir`) AND read-only `O_DIRECTORY` `run_dfd` via
-                #   `pass_fds=(run_dfd,)` + `TENDCF_VERIFIED_WORKDIR_FD` (NEVER any lock fd!).
-                # - On Linux, `/proc/self/cwd` resolves directly through the kernel-pinned `cwd` dentry (surviving
-                #   `close_fds=True`, `cf-agent -> cf-promises`, staging rename, and volume remount!), so argv and
-                #   env paths bind to `/proc/self/cwd/...`.
-                assert run_dfd is not None
+                # R34 H1 + M3: Bind argv & env paths to a directory identity independent of BOTH caller cwd AND the
+                # staging pathname (preserving caller cwd for relative executables and relative config arguments!),
+                # and keep it accessible to ordinary helper execs (`close_fds=True`), `cf-agent -> cf-promises`, and
+                # surviving pgroup workers:
+                # - Linux: dedicated lightweight fd-pin helper holding ONLY read-only `run_dfd`, exposing
+                #   `/proc/<pin_pid>/fd/<run_dfd>` across `chdir`, `close_fds=True`, `cf-agent -> cf-promises`,
+                #   staging rename/remount, and surviving workers (exiting automatically once child pgroup dies).
+                # - macOS: kernel volfs inode path `/.vol/<dev>/<ino>` (survives `chdir`, `close_fds=True`, helper
+                #   execs, staging rename, and surviving workers with zero helper process; direct `cf-agent` still
+                #   receives `run_workdir` on macOS because CFEngine's component-walking `safe_open` rejects `/.vol`).
+                # - All OSes: also pass read-only `O_DIRECTORY` `run_dfd` via `pass_fds=(run_dfd,)` + `TENDCF_VERIFIED_WORKDIR_FD`.
+                assert run_dfd is not None and run_ns_dev is not None and run_dir_ino is not None
+                _pinned_run_dfd = run_dfd
+                # R32 H7: Final namespace & run-dir identity verification immediately before launching pin/child!
+                _assert_run_staging_identity_unchanged()
                 if sys.platform == "linux":
-                    child_wd_view = Path("/proc/self/cwd")
-                    child_pol_view = Path("/proc/self/cwd/policy")
-                    child_proj_view = Path("/proc/self/cwd/data/host_specific.json")
+                    _pin_script = (
+                        "import json, os, sys, time\n"
+                        "dfd = int(sys.argv[1])\n"
+                        "msg = sys.stdin.read().strip()\n"
+                        "if msg == 'done':\n"
+                        "    raise SystemExit(0)\n"
+                        "pgid = int(msg) if msg.isdigit() else None\n"
+                        "if pgid is None:\n"
+                        "    try:\n"
+                        "        fd = os.open('.tendcf-run-v2.json', os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=dfd)\n"
+                        "        with os.fdopen(fd, 'rb') as f:\n"
+                        "            doc = json.loads(f.read(4096).decode('utf-8'))\n"
+                        "        if doc.get('state') == 'running' and isinstance(doc.get('child_pgid'), int):\n"
+                        "            pgid = doc['child_pgid']\n"
+                        "    except Exception:\n"
+                        "        pgid = None\n"
+                        "if pgid is not None and pgid > 1:\n"
+                        "    while True:\n"
+                        "        try:\n"
+                        "            os.killpg(pgid, 0)\n"
+                        "        except ProcessLookupError:\n"
+                        "            break\n"
+                        "        except PermissionError:\n"
+                        "            pass\n"
+                        "        except OSError:\n"
+                        "            break\n"
+                        "        time.sleep(0.1)\n"
+                    )
+                    try:
+                        pin_proc = subprocess.Popen(
+                            [sys.executable, "-I", "-S", "-c", _pin_script, str(_pinned_run_dfd)],
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                            close_fds=True,
+                            pass_fds=(_pinned_run_dfd,),
+                        )
+                    except OSError as exc:
+                        raise DeviceValidateError(
+                            f"REFUSED: failed to start Linux verified-workdir pin helper: {exc}",
+                            code="io_error",
+                        ) from exc
+                    pin_cand = Path(f"/proc/{pin_proc.pid}/fd/{_pinned_run_dfd}")
+                    try:
+                        pin_st = os.stat(os.fspath(pin_cand))
+                    except OSError as exc:
+                        raise DeviceValidateError(
+                            f"REFUSED: pinned workdir descriptor unavailable at {pin_cand}: {exc}",
+                            code="integrity_error",
+                        ) from exc
+                    if not stat.S_ISDIR(pin_st.st_mode) or pin_st.st_dev != run_ns_dev or pin_st.st_ino != run_dir_ino:
+                        raise DeviceValidateError(
+                            f"REFUSED: pinned workdir descriptor identity mismatch at {pin_cand}",
+                            code="integrity_error",
+                        )
+                    child_wd_view = pin_cand
+                    child_pol_view = pin_cand / "policy"
+                    child_proj_view = pin_cand / "data" / "host_specific.json"
+                    argv_wd_view = child_wd_view
+                    argv_pol_view = child_pol_view
+                    argv_proj_view = child_proj_view
+                elif sys.platform == "darwin":
+                    vol_cand = Path(f"/.vol/{run_ns_dev}/{run_dir_ino}")
+                    vol_ok = False
+                    try:
+                        vol_st = os.stat(os.fspath(vol_cand))
+                        vol_ok = (
+                            stat.S_ISDIR(vol_st.st_mode)
+                            and vol_st.st_dev == run_ns_dev
+                            and vol_st.st_ino == run_dir_ino
+                        )
+                    except OSError:
+                        vol_ok = False
+                    if vol_ok:
+                        child_wd_view = vol_cand
+                        child_pol_view = vol_cand / "policy"
+                        child_proj_view = vol_cand / "data" / "host_specific.json"
+                    else:
+                        child_wd_view = run_workdir
+                        child_pol_view = run_policy_tree
+                        child_proj_view = run_proj_file
+                    if is_cf_agent:
+                        argv_wd_view = run_workdir
+                        argv_pol_view = run_policy_tree
+                        argv_proj_view = run_proj_file
+                    else:
+                        argv_wd_view = child_wd_view
+                        argv_pol_view = child_pol_view
+                        argv_proj_view = child_proj_view
                 else:
                     child_wd_view = run_workdir
                     child_pol_view = run_policy_tree
                     child_proj_view = run_proj_file
+                    argv_wd_view = run_workdir
+                    argv_pol_view = run_policy_tree
+                    argv_proj_view = run_proj_file
                 child_cmd, _, _, _, _ = _rewrite_run_command_args(
                     command,
                     policy_symlink=policy_symlink,
                     abs_pol=abs_pol,
-                    run_policy_tree=child_pol_view,
+                    run_policy_tree=argv_pol_view,
                     projection_out=projection_out,
                     abs_proj=abs_proj,
-                    run_projection_file=child_proj_view,
-                    run_workdir=child_wd_view,
+                    run_projection_file=argv_proj_view,
+                    run_workdir=argv_wd_view,
                     verified_policy_files=verified_policy_files,
                 )
                 child_env = dict(os.environ)
                 child_env["TENDCF_VERIFIED_WORKDIR"] = os.fspath(child_wd_view)
                 child_env["TENDCF_VERIFIED_POLICY_DIR"] = os.fspath(child_pol_view)
                 child_env["TENDCF_VERIFIED_PROJECTION_FILE"] = os.fspath(child_proj_view)
-                child_env["TENDCF_VERIFIED_WORKDIR_FD"] = str(run_dfd)
+                child_env["TENDCF_VERIFIED_WORKDIR_FD"] = str(_pinned_run_dfd)
                 if is_cf_agent:
-                    # R33 H6 + R31 H4: Pin libntech's effective workdir env var for direct cf-agent!
-                    child_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(child_wd_view)
-                # R32 H7: Final namespace & run-dir identity verification immediately before Popen!
-                _assert_run_staging_identity_unchanged()
+                    # R34 H1 + R31 H4: Pin libntech's effective workdir env var for direct cf-agent!
+                    child_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(argv_wd_view)
                 _install_fwd_handlers()
-                _pinned_run_dfd = run_dfd
                 try:
                     proc = subprocess.Popen(
                         child_cmd,
@@ -16858,7 +17027,6 @@ def run_converge(
                         start_new_session=True,
                         close_fds=True,
                         pass_fds=(_pinned_run_dfd,),
-                        preexec_fn=lambda: os.fchdir(_pinned_run_dfd),
                     )
                 except OSError as exc:
                     raise DeviceValidateError(f"REFUSED: failed to launch child command: {exc}", code="io_error") from exc
@@ -16975,15 +17143,47 @@ def run_converge(
             return rc, report
           finally:
             try:
-                # R33 M2 + R32 M4 + R31 H6/M3 + R30 M1: Remove staging ONLY when child never started OR pgroup is
-                # definitively `dead` (`ESRCH`): clear ordinary children in place (keeping registration on mount block),
-                # then atomically retire into `.retired/` before unlinking registration files and `rmdir`!
+                pgroup_dead = proc is None or _pgroup_liveness_state(proc.pid) == "dead"
+                if pin_proc is not None:
+                    if pgroup_dead:
+                        try:
+                            if pin_proc.stdin is not None:
+                                pin_proc.stdin.write(b"done\n")
+                                pin_proc.stdin.flush()
+                                pin_proc.stdin.close()
+                        except OSError:
+                            pass
+                        try:
+                            pin_proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                pin_proc.kill()
+                            except OSError:
+                                pass
+                            try:
+                                pin_proc.wait(timeout=5.0)
+                            except subprocess.TimeoutExpired:
+                                pass
+                    else:
+                        # Hand surviving child pgroup to `pin_proc` so `/proc/<pin_pid>/fd/<run_dfd>` stays live
+                        # until the surviving pgroup exits!
+                        assert proc is not None
+                        try:
+                            if pin_proc.stdin is not None:
+                                pin_proc.stdin.write(f"{proc.pid}\n".encode("ascii"))
+                                pin_proc.stdin.flush()
+                                pin_proc.stdin.close()
+                        except OSError:
+                            pass
+                # R34 M2 + R33 M2 + R32 M4 + R31 H6/M3 + R30 M1: Remove staging ONLY when child never started OR pgroup
+                # is definitively `dead` (`ESRCH`): clear ordinary children in place (keeping registration on mount block),
+                # then atomically retire into `.retired/` + fsync both parents before unlinking registration and `rmdir`!
                 if (
                     run_ns_dfd is not None
                     and run_dir_name is not None
                     and run_dir_ino is not None
                     and run_ns_dev is not None
-                    and (proc is None or _pgroup_liveness_state(proc.pid) == "dead")
+                    and pgroup_dead
                 ):
                     _retire_and_remove_run_dir_at_dfd(
                         run_ns_dfd,
