@@ -220,10 +220,11 @@ Observation 2:
    refuse `consented` / `local_yes_required: true` goals (`consent_required`).
 2. Step 9 wires `tools/approval_enforce.py` directly into `tools/tendcf_validate.py`
    (`init --bootstrap-owner-key --rollback-anchor`, `configure-consent`, `propose`,
-   `accept`, `hold-show`, `hold-confirm --briefing-sha256 [--hold-id]`,
+   `accept`, `hold-show`, `hold-confirm --hold-id <hold_id> --briefing-sha256 <briefing_sha256>`,
    `hold-complete`, `refresh`, `enroll-nonce`, `enroll`, `prune-nonces`,
-   `reconcile --applied auto|true|false`, `recover-nonce [--reestablish-anchor]`,
-   `recover [--recovery-epoch] [--reestablish-anchor]`, plus strictly
+   `reconcile --applied auto|true|false`,
+   `recover-nonce [--reestablish-anchor --recovery-owner-key <key>]`,
+   `recover [--recovery-epoch] [--reestablish-anchor --recovery-owner-key <key>]`, plus strictly
    non-mutating `status`, `hold-show`, and `run` approval-store integrity,
    independent enrollment witness, and baseline parity checks). Proposal release
    bindings live inside the anchored `outstanding_nonces` entry (with bounded

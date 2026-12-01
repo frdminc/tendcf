@@ -1067,10 +1067,12 @@ def _fresh_store_state(
     *,
     store_generation: int = 0,
     applied_baseline_goal: dict[str, Any] | None = None,
+    applied_hwm: dict[str, Any] | None = None,
+    consumed_recovery_nonces: Collection[str] = (),
 ) -> dict[str, Any]:
     base_copy = copy.deepcopy(applied_baseline_goal) if applied_baseline_goal is not None else None
     base_sha = canonical_sha256(base_copy) if base_copy is not None else None
-    return {
+    doc: dict[str, Any] = {
         "store_version": 2,
         "host": host,
         "store_generation": store_generation,
@@ -1086,6 +1088,11 @@ def _fresh_store_state(
         "grants": {},
         "pending_holds": {},
     }
+    if applied_hwm is not None:
+        doc["applied_hwm"] = copy.deepcopy(applied_hwm)
+    if consumed_recovery_nonces:
+        doc["consumed_recovery_nonces"] = list(consumed_recovery_nonces)
+    return doc
 
 
 def _validate_store_shape(doc: Any, expected_host: str) -> dict[str, Any]:
@@ -1107,11 +1114,18 @@ def _validate_store_shape(doc: Any, expected_host: str) -> dict[str, Any]:
         "grants",
         "pending_holds",
     }
-    if set(doc) != required:
+    optional = {"applied_hwm", "consumed_recovery_nonces"}
+    if not required.issubset(set(doc)) or not set(doc).issubset(required | optional):
         raise StoreRollbackError(
             "store_corrupt",
-            f"replay store keys mismatch: missing={sorted(required - set(doc))}, extra={sorted(set(doc) - required)}",
+            f"replay store keys mismatch: missing={sorted(required - set(doc))}, extra={sorted(set(doc) - (required | optional))}",
         )
+    if "applied_hwm" in doc and doc["applied_hwm"] is not None and not isinstance(doc["applied_hwm"], dict):
+        raise StoreRollbackError("store_corrupt", "invalid applied_hwm")
+    if "consumed_recovery_nonces" in doc:
+        crn = doc["consumed_recovery_nonces"]
+        if not isinstance(crn, list) or not all(isinstance(x, str) and NONCE_RE.match(x) for x in crn):
+            raise StoreRollbackError("store_corrupt", "invalid consumed_recovery_nonces")
     if not _is_exact_int(doc["store_version"]) or doc["store_version"] != 2:
         raise StoreRollbackError(
             "store_corrupt", f"unsupported store_version {doc['store_version']!r}"
@@ -1237,8 +1251,10 @@ class ReplayStore:
         *,
         anchor: RollbackAnchor,
         baseline_goal: dict[str, Any] | None = None,
+        applied_hwm: dict[str, Any] | None = None,
         require_private: bool = False,
         max_store_bytes: int = MAX_STORE_FILE_BYTES,
+        before_anchor_hook: Callable[[], None] | None = None,
     ) -> "ReplayStore":
         """Explicitly provision a brand-new replay store and anchor."""
         baseline_snap = copy.deepcopy(baseline_goal) if baseline_goal is not None else None
@@ -1263,9 +1279,16 @@ class ReplayStore:
                     "cannot provision store while versioned store files already exist",
                 )
             initial = _fresh_store_state(
-                host, store_generation=0, applied_baseline_goal=baseline_snap
+                host,
+                store_generation=0,
+                applied_baseline_goal=baseline_snap,
+                applied_hwm=applied_hwm,
             )
-            store._two_phase_commit_unlocked(initial, count_write=False)
+            store._two_phase_commit_unlocked(
+                initial,
+                before_anchor_hook=before_anchor_hook,
+                count_write=False,
+            )
         return store
 
     def version_path(self, generation: int) -> Path:
@@ -2346,6 +2369,7 @@ class ApprovalEnforcer:
         store: ReplayStore,
         *,
         apply_callback: Callable[[dict[str, Any]], None] | None = None,
+        clock_fn: Callable[[], datetime.datetime] | None = None,
     ) -> None:
         if not isinstance(host, str) or not KEY_ID_RE.match(host):
             raise ValueError(f"invalid host key_id: {host!r}")
@@ -2354,6 +2378,7 @@ class ApprovalEnforcer:
         self.host = host
         self.store = store
         self._apply_callback = apply_callback
+        self._clock_fn = clock_fn or (lambda: datetime.datetime.now(datetime.timezone.utc))
         # Diagnostic counters (used by tests to assert Option B zero side effects).
         self.prompt_count: int = 0
         self.actuation_count: int = 0
@@ -2498,8 +2523,15 @@ class ApprovalEnforcer:
         finally:
             self.store._in_actuation_tx = False
 
-        # Reload fresh state after callback, publish confirmed baseline, clear pending_actuation.
+        # Reload fresh state after callback, publish confirmed baseline (+ full HWM commitment if present), clear pending_actuation.
         fresh = self.store.load_verified_unlocked()
+        pa_cur = fresh.get("pending_actuation")
+        if (
+            isinstance(pa_cur, dict)
+            and isinstance(pa_cur.get("device_tx"), dict)
+            and isinstance(pa_cur["device_tx"].get("next_hwm"), dict)
+        ):
+            fresh["applied_hwm"] = copy.deepcopy(pa_cur["device_tx"]["next_hwm"])
         fresh["applied_baseline_goal"] = copy.deepcopy(proposed_goal)
         fresh["applied_baseline_sha256"] = proposed_sha256
         fresh["pending_actuation"] = None
@@ -2535,6 +2567,11 @@ class ApprovalEnforcer:
                     "reconciliation actuation_id does not match current pending_actuation intent",
                 )
             if applied_on_device:
+                if (
+                    isinstance(pa.get("device_tx"), dict)
+                    and isinstance(pa["device_tx"].get("next_hwm"), dict)
+                ):
+                    state["applied_hwm"] = copy.deepcopy(pa["device_tx"]["next_hwm"])
                 state["applied_baseline_goal"] = copy.deepcopy(pa["proposed_goal"])
                 state["applied_baseline_sha256"] = pa["proposed_sha256"]
                 state["pending_holds"].pop(pa["proposed_sha256"], None)
@@ -2782,22 +2819,16 @@ class ApprovalEnforcer:
         with self.store.locked():
             state = self.store.load_verified_unlocked()
             self._ensure_no_pending_actuation(state)
-            now_dt = _coerce_utc(now_utc) if now_utc is not None else None
-            if now_dt is not None:
-                self._check_utc_clock_monotonic(state, now_dt)
-                effective_dt = now_dt
-            elif state.get("last_seen_utc") is not None:
-                effective_dt = _parse_internal_utc_timestamp(state["last_seen_utc"], field="last_seen_utc")
-            else:
-                effective_dt = datetime.datetime.now(datetime.timezone.utc)
+            # R6 M3: Sample trusted clock on default calls, check monotonic floor, prune expired nonces, and persist floor!
+            effective_dt = _coerce_utc(now_utc) if now_utc is not None else _coerce_utc(self._clock_fn())
+            self._check_utc_clock_monotonic(state, effective_dt)
             self._prune_expired_nonces_unlocked(state, effective_dt, ttl_seconds=nonce_ttl_seconds)
             if len(state["outstanding_nonces"]) >= MAX_OUTSTANDING_NONCES:
                 raise ReplayError(
                     "too_many_outstanding_nonces",
                     f"outstanding_nonces reached cap {MAX_OUTSTANDING_NONCES}; consume or prune before issuing new nonces",
                 )
-            if now_dt is not None:
-                self._advance_utc_clock(state, now_dt)
+            self._advance_utc_clock(state, effective_dt)
             nonce = generate_device_nonce()
             while nonce in state["outstanding_nonces"] or nonce in self.store._seen_nonces_memory:
                 nonce = generate_device_nonce()
@@ -2839,22 +2870,16 @@ class ApprovalEnforcer:
         with self.store.locked():
             state = self.store.load_verified_unlocked()
             self._ensure_no_pending_actuation(state)
-            now_dt = _coerce_utc(now_utc) if now_utc is not None else None
-            if now_dt is not None:
-                self._check_utc_clock_monotonic(state, now_dt)
-                effective_dt = now_dt
-            elif state.get("last_seen_utc") is not None:
-                effective_dt = _parse_internal_utc_timestamp(state["last_seen_utc"], field="last_seen_utc")
-            else:
-                effective_dt = datetime.datetime.now(datetime.timezone.utc)
+            # R6 M3: Sample trusted clock on default calls, check monotonic floor, prune expired nonces, and persist floor!
+            effective_dt = _coerce_utc(now_utc) if now_utc is not None else _coerce_utc(self._clock_fn())
+            self._check_utc_clock_monotonic(state, effective_dt)
             self._prune_expired_nonces_unlocked(state, effective_dt, ttl_seconds=nonce_ttl_seconds)
             if len(state["outstanding_nonces"]) >= MAX_OUTSTANDING_NONCES:
                 raise ReplayError(
                     "too_many_outstanding_nonces",
                     f"outstanding_nonces reached cap {MAX_OUTSTANDING_NONCES}; consume or prune before issuing new nonces",
                 )
-            if now_dt is not None:
-                self._advance_utc_clock(state, now_dt)
+            self._advance_utc_clock(state, effective_dt)
             nonce = generate_device_nonce()
             while nonce in state["outstanding_nonces"] or nonce in self.store._seen_nonces_memory:
                 nonce = generate_device_nonce()
