@@ -15051,8 +15051,42 @@ def _pgroup_alive(pgid: int) -> bool:
     return _pgroup_liveness_state(pgid) != "dead"
 
 
-def _terminate_process_group(pgid: int, proc: subprocess.Popen[Any]) -> None:
-    """Escalate SIGINT -> SIGTERM -> SIGKILL across the ENTIRE process group (tracking group liveness, not just leader!)."""
+def _poll_fd_readable(fd: int, timeout_s: float) -> bool:
+    """Wait up to `timeout_s` seconds for `fd` readability/EOF/error without `select.select` FD_SETSIZE limits (R38 H1 + M2)."""
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR | select.POLLNVAL)
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return bool(poller.poll(0))
+            ms = max(1, int(rem * 1000.0 + 0.999))
+            try:
+                events = poller.poll(ms)
+            except InterruptedError:
+                continue
+            if events:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            rlist, _, _ = select.select([fd], [], [], 0.0)
+            return bool(rlist)
+        try:
+            rlist, _, _ = select.select([fd], [], [], rem)
+        except InterruptedError:
+            continue
+        if rlist:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+
+
+def _terminate_process_group(pgid: int, proc: subprocess.Popen[Any]) -> bool:
+    """Escalate SIGINT -> SIGTERM -> SIGKILL across the ENTIRE process group; return True ONLY on confirmed reap AND dead pgroup (R38 H1)."""
     for sig, wait_s in ((signal.SIGINT, 1.0), (signal.SIGTERM, 5.0), (signal.SIGKILL, 5.0)):
         try:
             os.killpg(pgid, sig)
@@ -15067,17 +15101,18 @@ def _terminate_process_group(pgid: int, proc: subprocess.Popen[Any]) -> None:
                     proc.wait(timeout=min(0.05, max(0.005, deadline - time.monotonic())))
                 except subprocess.TimeoutExpired:
                     pass
-            elif not _pgroup_alive(pgid):
-                return
+            elif _pgroup_liveness_state(pgid) == "dead":
+                return True
             else:
                 time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
-        if proc.poll() is not None and not _pgroup_alive(pgid):
-            return
+        if proc.poll() is not None and _pgroup_liveness_state(pgid) == "dead":
+            return True
     if proc.poll() is None:
         try:
             proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
             pass
+    return proc.poll() is not None and _pgroup_liveness_state(pgid) == "dead"
 
 
 _PRIVILEGED_RUN_STAGING_PARENTS: tuple[Path, ...] = (Path("/run"), Path("/var/run"))
@@ -15258,7 +15293,111 @@ _RUN_STAGING_NS_PREFIX = "tendcf-run-v2-uid"
 _RUN_STAGING_META_NAME = ".tendcf-run-v2.json"
 _RUN_STAGING_META_KIND = "tendcf_run_staging_v2"
 _RUN_STAGING_RETIRED_DIR = ".retired"
+_CFKEY_SCRATCH_PREP_PREFIX = ".cfkey-init-prep-"
+_LINUX_PIN_PROC_FD_DIR = "/proc/self/fd"
 _RUN_STAGING_REG_FILES: frozenset[str] = frozenset({".run.lock", _RUN_STAGING_META_NAME})
+
+
+def _build_linux_pin_helper_script(proc_fd_dir: str = _LINUX_PIN_PROC_FD_DIR) -> str:
+    """Build the isolated Linux pin-helper script with full descriptor isolation (procfs scan -> kernel close_range -> refuse readiness; R38 M1)."""
+    return (
+        "import ctypes, os, time\n"
+        "os.setsid()\n"
+        "dfd, ctrl_r, ack_w = 3, 4, 5\n"
+        "isolated = False\n"
+        "try:\n"
+        f"    for _e in os.listdir({proc_fd_dir!r}):\n"
+        "        if _e.isdigit():\n"
+        "            _fd = int(_e)\n"
+        "            if _fd >= 6:\n"
+        "                try:\n"
+        "                    os.close(_fd)\n"
+        "                except OSError:\n"
+        "                    pass\n"
+        "    isolated = True\n"
+        "except OSError:\n"
+        "    try:\n"
+        "        _libc = ctypes.CDLL(None, use_errno=True)\n"
+        "        _cr = getattr(_libc, 'close_range', None)\n"
+        "        if _cr is not None:\n"
+        "            _cr.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]\n"
+        "            _cr.restype = ctypes.c_int\n"
+        "            if _cr(6, 0xFFFFFFFF, 0) == 0:\n"
+        "                isolated = True\n"
+        "        if not isolated:\n"
+        "            _sc = getattr(_libc, 'syscall', None)\n"
+        "            if _sc is not None:\n"
+        "                _sc.restype = ctypes.c_long\n"
+        "                if _sc(ctypes.c_long(436), ctypes.c_uint(6), ctypes.c_uint(0xFFFFFFFF), ctypes.c_uint(0)) == 0:\n"
+        "                    isolated = True\n"
+        "    except Exception:\n"
+        "        isolated = False\n"
+        "if not isolated:\n"
+        "    try:\n"
+        "        os.close(ack_w)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    os._exit(125)\n"
+        "os.write(ack_w, b'READY\\n')\n"
+        "pgid = None\n"
+        "buf = b''\n"
+        "detached = False\n"
+        "while True:\n"
+        "    chunk = os.read(ctrl_r, 256)\n"
+        "    if not chunk:\n"
+        "        break\n"
+        "    buf += chunk\n"
+        "    while b'\\n' in buf:\n"
+        "        line, buf = buf.split(b'\\n', 1)\n"
+        "        cmd = line.decode('ascii', 'ignore').strip()\n"
+        "        if cmd.startswith('PGID '):\n"
+        "            val = cmd[5:].strip()\n"
+        "            if val.isdigit():\n"
+        "                pgid = int(val)\n"
+        "            try:\n"
+        "                os.write(ack_w, b'ACK\\n')\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "        elif cmd == 'DONE':\n"
+        "            try:\n"
+        "                os.close(dfd)\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "            try:\n"
+        "                os.write(ack_w, b'BYE\\n')\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "            os._exit(0)\n"
+        "        elif cmd == 'DETACH':\n"
+        "            detached = True\n"
+        "            break\n"
+        "    if detached:\n"
+        "        break\n"
+        "try:\n"
+        "    os.close(ctrl_r)\n"
+        "except OSError:\n"
+        "    pass\n"
+        "try:\n"
+        "    os.close(ack_w)\n"
+        "except OSError:\n"
+        "    pass\n"
+        "if pgid is not None and pgid > 1:\n"
+        "    while True:\n"
+        "        try:\n"
+        "            os.killpg(pgid, 0)\n"
+        "        except ProcessLookupError:\n"
+        "            break\n"
+        "        except PermissionError:\n"
+        "            pass\n"
+        "        except OSError:\n"
+        "            break\n"
+        "        time.sleep(0.05)\n"
+        "try:\n"
+        "    os.close(dfd)\n"
+        "except OSError:\n"
+        "    pass\n"
+        "os._exit(0)\n"
+    )
 _CFENGINE_STD_BINDIRS: tuple[Path, ...] = (
     Path("/var/cfengine/bin"),
     Path("/opt/tendcf/bin"),
@@ -15376,6 +15515,107 @@ def _try_rmdir_empty_retired_dir(ns_dfd: int) -> None:
         pass
 
 
+def _finalize_retired_run_dir_at_dfd(
+    ret_dfd: int,
+    name: str,
+    *,
+    expected_dev: int,
+    expected_mnt_id: int | None,
+    expected_root_ino: int,
+) -> bool:
+    """Finalize an already-retired `run-*` dir inside `.retired/` strictly WITHOUT recursive deletion (R38 H2).
+
+    Verifies directory identity, ownership, mount id, and `..` parentage, confirms ONLY known registration files
+    (`_RUN_STAGING_REG_FILES`) are present, unlinks only regular registration files, and performs a non-recursive
+    `os.rmdir(name, dir_fd=ret_dfd)`. Any late-arriving or unexpected entry (including `.cfkey-init` or unknown
+    subtrees) is left completely intact and causes this function to return False.
+    """
+    if not name or name in (".", "..") or "/" in name or "\x00" in name:
+        return False
+    require_mnt_id = sys.platform == "linux"
+    if require_mnt_id and expected_mnt_id is None:
+        return False
+    euid = os.geteuid()
+    try:
+        ret_st = os.fstat(ret_dfd)
+        st0 = os.lstat(name, dir_fd=ret_dfd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if (
+        not stat.S_ISDIR(st0.st_mode)
+        or stat.S_ISLNK(st0.st_mode)
+        or st0.st_uid != euid
+        or st0.st_dev != expected_dev
+        or st0.st_ino != expected_root_ino
+    ):
+        return False
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        cfd = os.open(name, dflags, dir_fd=ret_dfd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        st_c = os.fstat(cfd)
+        if (
+            not stat.S_ISDIR(st_c.st_mode)
+            or st_c.st_uid != euid
+            or st_c.st_dev != expected_dev
+            or st_c.st_ino != expected_root_ino
+        ):
+            return False
+        if require_mnt_id or expected_mnt_id is not None:
+            c_mnt_id = _read_linux_fd_mount_id(cfd)
+            if expected_mnt_id is None or c_mnt_id is None or c_mnt_id != expected_mnt_id:
+                return False
+        try:
+            dotdot_st = os.lstat("..", dir_fd=cfd)
+            entries = list(os.listdir(cfd))
+        except OSError:
+            return False
+        if dotdot_st.st_dev != ret_st.st_dev or dotdot_st.st_ino != ret_st.st_ino:
+            return False
+        # R38 H2: Refuse immediately if ANY entry outside known registration files is present!
+        if any(e not in _RUN_STAGING_REG_FILES for e in entries):
+            return False
+        for reg_name in sorted(entries):
+            try:
+                rst = os.lstat(reg_name, dir_fd=cfd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            if not stat.S_ISREG(rst.st_mode) or stat.S_ISLNK(rst.st_mode) or rst.st_uid != euid:
+                return False
+            try:
+                os.unlink(reg_name, dir_fd=cfd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+    finally:
+        os.close(cfd)
+    try:
+        st_post = os.lstat(name, dir_fd=ret_dfd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st_post.st_mode) or st_post.st_dev != expected_dev or st_post.st_ino != expected_root_ino:
+        return False
+    try:
+        os.rmdir(name, dir_fd=ret_dfd)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        # Non-empty (e.g., late-arriving entry raced in) or other failure: leave intact!
+        return False
+
+
 def _retire_and_remove_run_dir_at_dfd(
     ns_dfd: int,
     name: str,
@@ -15386,13 +15626,13 @@ def _retire_and_remove_run_dir_at_dfd(
     expected_cfkey_scratch_ino: int | None = None,
 ) -> bool:
     """Safely remove an identified `run-*` dir: clear non-registration children first, then atomically rename into
-    `.retired/` BEFORE dismantling `.run.lock`, `.tendcf-run-v2.json`, and `rmdir` (R37 H2 + R33 M2 + R32 M4).
+    `.retired/` BEFORE dismantling `.run.lock`, `.tendcf-run-v2.json`, and non-recursive `rmdir` (R38 H2 + R37 H2 + R33 M2 + R32 M4).
 
-    - If a nested mount OR a replaced `.cfkey-init` scratch entry blocks ordinary child removal, returns False
-      immediately with BOTH registration files intact in `ns_dfd` so a subsequent retry still recognizes the dir
+    - If a nested mount OR a replaced/unidentified `.cfkey-init` scratch entry blocks ordinary child removal, returns
+      False immediately with BOTH registration files intact in `ns_dfd` so a subsequent retry still recognizes the dir
       and never deletes a replacement `.cfkey-init` directory.
-    - Once only registration files remain, atomically renames `name` into private `.retired/` and durably fsyncs
-      both parents before touching registration files.
+    - Once only registration files remain, atomically renames `name` into private `.retired/`, durably fsyncs both
+      parents, and calls non-recursive `_finalize_retired_run_dir_at_dfd` so late-arriving entries are NEVER deleted.
     """
     if not name or name in (".", "..") or "/" in name or "\x00" in name:
         return False
@@ -15450,6 +15690,7 @@ def _retire_and_remove_run_dir_at_dfd(
         # Phase 1: remove non-registration children strictly in place; if ANY fails (e.g., nested mount or replaced
         # `.cfkey-init`), keep BOTH `.run.lock` and `.tendcf-run-v2.json` completely untouched!
         all_non_reg_removed = True
+        euid = os.geteuid()
         for child in entries:
             if child in _RUN_STAGING_REG_FILES:
                 continue
@@ -15465,6 +15706,35 @@ def _retire_and_remove_run_dir_at_dfd(
                     expected_root_ino=eff_scratch_ino,
                     _depth=0,
                 ):
+                    all_non_reg_removed = False
+                continue
+            if child.startswith(_CFKEY_SCRATCH_PREP_PREFIX):
+                # R38 M3: Pre-publish prep dir is ALWAYS empty (never used by cf-key); remove ONLY via non-recursive
+                # `rmdir` after verifying ownership/mount — NEVER recursively delete a populated directory!
+                try:
+                    pst = os.lstat(child, dir_fd=cfd)
+                    if (
+                        not stat.S_ISDIR(pst.st_mode)
+                        or stat.S_ISLNK(pst.st_mode)
+                        or pst.st_uid != euid
+                        or (pst.st_mode & 0o077) != 0
+                        or pst.st_dev != expected_dev
+                    ):
+                        all_non_reg_removed = False
+                        continue
+                    if require_mnt_id or expected_mnt_id is not None:
+                        pfd = os.open(child, dflags, dir_fd=cfd)
+                        try:
+                            pmnt = _read_linux_fd_mount_id(pfd)
+                        finally:
+                            os.close(pfd)
+                        if expected_mnt_id is None or pmnt is None or pmnt != expected_mnt_id:
+                            all_non_reg_removed = False
+                            continue
+                    os.rmdir(child, dir_fd=cfd)
+                except FileNotFoundError:
+                    pass
+                except OSError:
                     all_non_reg_removed = False
                 continue
             if not _rmtree_at_dfd(
@@ -15510,8 +15780,8 @@ def _retire_and_remove_run_dir_at_dfd(
             os.fsync(ns_dfd)
         except OSError:
             return False
-        # Phase 3: dismantle registration files and `rmdir` inside `.retired/`.
-        ok = _rmtree_at_dfd(
+        # Phase 3 (R38 H2): Non-recursively unlink ONLY known registration files and `rmdir` inside `.retired/`!
+        ok = _finalize_retired_run_dir_at_dfd(
             ret_dfd,
             ret_name,
             expected_dev=expected_dev,
@@ -15525,13 +15795,18 @@ def _retire_and_remove_run_dir_at_dfd(
     return ok
 
 
-def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> None:
-    """Reclaim abandoned v2 `run-*` dirs and finish any interrupted `.retired/run-*` removals (R33 M2 + R31 M3 + R30 H5/H6/M3).
+def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> list[dict[str, Any]]:
+    """Reclaim abandoned v2 `run-*` dirs and finish any interrupted `.retired/run-*` removals (R38 H2/M3 + R33 M2 + R31 M3 + R30 H5/H6/M3).
 
     NEVER deletes by prefix+age, NEVER touches legacy `tendcf-run-policy-*` dirs, NEVER deletes active `run-*`
     when boot identity is unavailable or syntactically invalid or when metadata/liveness is inconclusive, and
     preserves ambiguous same-boot `launching` runs for the rest of the boot.
+
+    Returns a list of visible preservation notices (`{"path", "reason", "hint"}`) for any abandoned or retired
+    directory whose cleanup was deferred to protect unidentified/unexpected entries (e.g., an unrecorded
+    `.cfkey-init` from an interrupted legacy run or a late-arriving entry inside `.retired/`).
     """
+    preserved: list[dict[str, Any]] = []
     try:
         ns_dfd = _open_dir_walk_fd(
             staging_ns,
@@ -15542,7 +15817,7 @@ def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> None:
             allow_final_symlink=False,
         )
     except (DeviceValidateError, OSError):
-        return
+        return preserved
     try:
         euid = os.geteuid()
         dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -15550,8 +15825,8 @@ def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> None:
         ns_st = os.fstat(ns_dfd)
         ns_mnt_id = _read_linux_fd_mount_id(ns_dfd)
 
-        # R34 M2 + R33 M2: Finish cleaning previously retired directories in `.retired/` (within `ns_dfd`'s mount),
-        # FIRST establishing durable synchronization of both `.retired` and `ns_dfd` before removing any registration!
+        # R38 H2 + R34 M2 + R33 M2: Finish cleaning previously retired directories in `.retired/` (within `ns_dfd`'s
+        # mount) strictly via non-recursive `_finalize_retired_run_dir_at_dfd` after synchronizing both parents!
         ret_dfd = _open_retired_staging_dfd(
             ns_dfd,
             expected_dev=ns_st.st_dev,
@@ -15584,13 +15859,20 @@ def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> None:
                             continue
                         if not stat.S_ISDIR(rst.st_mode) or stat.S_ISLNK(rst.st_mode) or rst.st_uid != euid or rst.st_dev != ns_st.st_dev:
                             continue
-                        _rmtree_at_dfd(
+                        if not _finalize_retired_run_dir_at_dfd(
                             ret_dfd,
                             rname,
                             expected_dev=ns_st.st_dev,
                             expected_mnt_id=ns_mnt_id,
                             expected_root_ino=rst.st_ino,
-                        )
+                        ):
+                            preserved.append(
+                                {
+                                    "path": os.fspath(staging_ns / _RUN_STAGING_RETIRED_DIR / rname),
+                                    "reason": "unexpected_retired_entry",
+                                    "hint": "inspect preserved retired staging directory and remove manually once verified safe",
+                                }
+                            )
             finally:
                 os.close(ret_dfd)
             if ret_synced:
@@ -15599,11 +15881,11 @@ def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> None:
         # R31 M1/M3 + R30 M3: Acquire validated boot UUID BEFORE inspecting active `run-*` dirs; skip gracefully if unavailable!
         cur_boot = _get_device_boot_epoch_optional()
         if cur_boot is None or not _is_valid_boot_epoch(cur_boot):
-            return
+            return preserved
         try:
             names = list(os.listdir(ns_dfd))
         except OSError:
-            return
+            return preserved
         for name in names:
             if not name.startswith("run-"):
                 continue
@@ -15677,15 +15959,33 @@ def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> None:
             finally:
                 os.close(dfd)
             if reclaim:
-                _retire_and_remove_run_dir_at_dfd(
+                if not _retire_and_remove_run_dir_at_dfd(
                     ns_dfd,
                     name,
                     expected_dev=ns_st.st_dev,
                     expected_mnt_id=ns_mnt_id,
                     expected_root_ino=st.st_ino,
-                )
+                ):
+                    reason = "staging_cleanup_deferred"
+                    try:
+                        rem_dfd = os.open(name, dflags, dir_fd=ns_dfd)
+                        try:
+                            if ".cfkey-init" in os.listdir(rem_dfd):
+                                reason = "unidentified_or_mismatched_cfkey_scratch"
+                        finally:
+                            os.close(rem_dfd)
+                    except OSError:
+                        pass
+                    preserved.append(
+                        {
+                            "path": os.fspath(staging_ns / name),
+                            "reason": reason,
+                            "hint": "inspect preserved staging directory and remove manually once verified safe",
+                        }
+                    )
     finally:
         os.close(ns_dfd)
+    return preserved
 
 
 def _open_trusted_exec_dir_fd(path: Path, *, allow_final_symlink: bool = False) -> int:
@@ -16090,16 +16390,22 @@ def _stage_cfengine_runtime(
                 if sys.platform == "linux":
                     key_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = f"/proc/{os.getpid()}/fd/{run_dfd}"
                 elif sys.platform == "darwin":
+                    # R38 M3: Power-cut-safe preparation -> registration -> atomic publish sequence!
+                    # Create an empty private `.cfkey-init-prep-<hex>` dir, durably persist its inode in
+                    # `.tendcf-run-v2.json` BEFORE publishing `.cfkey-init`, then atomically rename into
+                    # `.cfkey-init` and fsync `run_dfd` so no crash can strand an unrecorded `.cfkey-init`.
                     scratch_name = ".cfkey-init"
+                    prep_name = f"{_CFKEY_SCRATCH_PREP_PREFIX}{secrets.token_hex(8)}"
+                    scratch_published = False
                     try:
-                        os.mkdir(scratch_name, 0o700, dir_fd=run_dfd)
+                        os.mkdir(prep_name, 0o700, dir_fd=run_dfd)
                     except OSError as exc:
                         raise DeviceValidateError(
-                            f"REFUSED: cannot allocate private cf-key scratch dir inside registered run_dfd: {exc}",
+                            f"REFUSED: cannot allocate private cf-key scratch prep dir inside registered run_dfd: {exc}",
                             code="io_error",
                         ) from exc
                     try:
-                        scratch_dfd = os.open(scratch_name, dflags, dir_fd=run_dfd)
+                        scratch_dfd = os.open(prep_name, dflags, dir_fd=run_dfd)
                         scratch_st = os.fstat(scratch_dfd)
                         if (
                             not stat.S_ISDIR(scratch_st.st_mode)
@@ -16107,16 +16413,18 @@ def _stage_cfengine_runtime(
                             or scratch_st.st_dev != run_dev
                         ):
                             raise DeviceValidateError(
-                                "REFUSED: cf-key scratch dir changed identity before use",
+                                "REFUSED: cf-key scratch prep dir changed identity before use",
                                 code="integrity_error",
                             )
-                        _assert_child_dir_same_mount(run_dfd, scratch_dfd, label=f"cf-key scratch dir {scratch_name}")
+                        _assert_child_dir_same_mount(run_dfd, scratch_dfd, label=f"cf-key scratch dir {prep_name}")
                         os.fchmod(scratch_dfd, 0o700)
                         scratch_ino = scratch_st.st_ino
-                        # R37 H2: Durably persist expected `.cfkey-init` inode in `.tendcf-run-v2.json` BEFORE invoking
-                        # `cf-key` so outer teardown and collector passes preserve any replacement directory!
+                        # Durably register `cfkey_scratch_ino` in `.tendcf-run-v2.json` BEFORE publishing `.cfkey-init`!
                         if on_scratch_ino is not None:
                             on_scratch_ino(scratch_ino)
+                        os.rename(prep_name, scratch_name, src_dir_fd=run_dfd, dst_dir_fd=run_dfd)
+                        scratch_published = True
+                        _fsync_dir_fd_strict(run_dfd, label=f"parent of {scratch_name}")
                         vol_scratch = Path(f"/.vol/{scratch_st.st_dev}/{scratch_ino}")
                         vol_ok = False
                         try:
@@ -16141,14 +16449,40 @@ def _stage_cfengine_runtime(
                             except OSError:
                                 pass
                             scratch_dfd = None
-                        if scratch_ino is not None:
-                            _rmtree_at_dfd(
+                        if scratch_published and scratch_ino is not None:
+                            removed_pub = _rmtree_at_dfd(
                                 run_dfd,
                                 scratch_name,
                                 expected_dev=run_dev,
                                 expected_mnt_id=run_ns_mnt_id,
                                 expected_root_ino=scratch_ino,
                             )
+                            if removed_pub and on_scratch_ino is not None:
+                                try:
+                                    on_scratch_ino(None)
+                                except (OSError, DeviceValidateError):
+                                    pass
+                        else:
+                            removed_prep = False
+                            try:
+                                pst = os.lstat(prep_name, dir_fd=run_dfd)
+                                if (
+                                    stat.S_ISDIR(pst.st_mode)
+                                    and not stat.S_ISLNK(pst.st_mode)
+                                    and pst.st_dev == run_dev
+                                    and (scratch_ino is None or pst.st_ino == scratch_ino)
+                                ):
+                                    os.rmdir(prep_name, dir_fd=run_dfd)
+                                    removed_prep = True
+                            except FileNotFoundError:
+                                removed_prep = True
+                            except OSError:
+                                removed_prep = False
+                            if removed_prep and scratch_ino is not None and on_scratch_ino is not None:
+                                try:
+                                    on_scratch_ino(None)
+                                except (OSError, DeviceValidateError):
+                                    pass
                         raise
                 else:
                     raise DeviceValidateError(
@@ -16794,10 +17128,14 @@ def run_converge(
           run_policy_outer: Path | None = None
           run_lock_fd: int | None = None
           run_cfkey_scratch_ino: int | None = None
+          preserved_ambiguous_staging: list[dict[str, Any]] = []
           proc: subprocess.Popen[Any] | None = None
           pin_pid: int | None = None
           pin_ctrl_w: int | None = None
           pin_ack_r: int | None = None
+          launch_cancel_attempted = False
+          handed_off_pin_pid: int | None = None
+          staging_retained = False
           try:
             cfg = _load_device_config(abs_state)
             hwm_path = abs_state / "hwm.json"
@@ -16981,11 +17319,11 @@ def run_converge(
                 _atomic_write_file_at_dfd(r_dfd, _RUN_STAGING_META_NAME, meta_bytes, mode=0o600, label=_RUN_STAGING_META_NAME)
 
             def _stage_private_inputs() -> tuple[Path, Path, Path, dict[str, Path]]:
-                nonlocal run_ns_path, run_ns_dfd, run_ns_st, run_ns_dev, run_ns_mnt_id, run_dfd, run_dir_name, run_dir_ino, run_policy_outer, run_lock_fd, run_cfkey_scratch_ino
+                nonlocal run_ns_path, run_ns_dfd, run_ns_st, run_ns_dev, run_ns_mnt_id, run_dfd, run_dir_name, run_dir_ino, run_policy_outer, run_lock_fd, run_cfkey_scratch_ino, preserved_ambiguous_staging
                 tmp_root = _pick_private_run_temp_root(abs_state, abs_proj=abs_proj, abs_pol=abs_pol)
                 # R32 H7 + R31 H6: Pin dedicated versioned namespace fd AND created `run_dfd` across ALL staging!
                 staging_ns = _ensure_versioned_run_staging_ns(tmp_root)
-                _reclaim_abandoned_run_staging_dirs(staging_ns)
+                preserved_ambiguous_staging = _reclaim_abandoned_run_staging_dirs(staging_ns)
                 run_ns_path = staging_ns
                 run_ns_dfd = _open_dir_walk_fd(
                     staging_ns,
@@ -17064,7 +17402,7 @@ def run_converge(
                 return outer, inner, run_proj_file, cf_bins
 
             def _publish_durable_outputs_and_launch() -> None:
-                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r
+                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r, launch_cancel_attempted
                 is_cf_agent = bool(command) and Path(command[0]).name == "cf-agent"
                 # R32 H4/H5/H6 + R31 H4 + R30 H2: Verify effective input binding BEFORE staging or launching!
                 _, pol_argv_bound, proj_argv_bound, conflict_wd, conflict_pol = _rewrite_run_command_args(
@@ -17124,84 +17462,11 @@ def run_converge(
                 assert run_dfd is not None and run_ns_dev is not None and run_dir_ino is not None
                 _pinned_run_dfd = run_dfd
                 if sys.platform == "linux":
-                    # R37 M1 + M2 + R36 H1 + M3: Spawn direct-child pin helper via `os.posix_spawn` (DUP2 to slots
-                    # 3/4/5, closing ALL unrelated inheritable descriptors >= 6 both in spawn `file_actions` and inside
-                    # the helper before READY, tracking every allocated fd immediately so EMFILE leaks zero fds!).
-                    _pin_helper_script = (
-                        "import os, time\n"
-                        "os.setsid()\n"
-                        "dfd, ctrl_r, ack_w = 3, 4, 5\n"
-                        "try:\n"
-                        "    for _e in os.listdir('/proc/self/fd'):\n"
-                        "        if _e.isdigit():\n"
-                        "            _fd = int(_e)\n"
-                        "            if _fd >= 6:\n"
-                        "                try:\n"
-                        "                    os.close(_fd)\n"
-                        "                except OSError:\n"
-                        "                    pass\n"
-                        "except OSError:\n"
-                        "    os.closerange(6, 4096)\n"
-                        "os.write(ack_w, b'READY\\n')\n"
-                        "pgid = None\n"
-                        "buf = b''\n"
-                        "detached = False\n"
-                        "while True:\n"
-                        "    chunk = os.read(ctrl_r, 256)\n"
-                        "    if not chunk:\n"
-                        "        break\n"
-                        "    buf += chunk\n"
-                        "    while b'\\n' in buf:\n"
-                        "        line, buf = buf.split(b'\\n', 1)\n"
-                        "        cmd = line.decode('ascii', 'ignore').strip()\n"
-                        "        if cmd.startswith('PGID '):\n"
-                        "            val = cmd[5:].strip()\n"
-                        "            if val.isdigit():\n"
-                        "                pgid = int(val)\n"
-                        "            try:\n"
-                        "                os.write(ack_w, b'ACK\\n')\n"
-                        "            except OSError:\n"
-                        "                pass\n"
-                        "        elif cmd == 'DONE':\n"
-                        "            try:\n"
-                        "                os.close(dfd)\n"
-                        "            except OSError:\n"
-                        "                pass\n"
-                        "            try:\n"
-                        "                os.write(ack_w, b'BYE\\n')\n"
-                        "            except OSError:\n"
-                        "                pass\n"
-                        "            os._exit(0)\n"
-                        "        elif cmd == 'DETACH':\n"
-                        "            detached = True\n"
-                        "            break\n"
-                        "    if detached:\n"
-                        "        break\n"
-                        "try:\n"
-                        "    os.close(ctrl_r)\n"
-                        "except OSError:\n"
-                        "    pass\n"
-                        "try:\n"
-                        "    os.close(ack_w)\n"
-                        "except OSError:\n"
-                        "    pass\n"
-                        "if pgid is not None and pgid > 1:\n"
-                        "    while True:\n"
-                        "        try:\n"
-                        "            os.killpg(pgid, 0)\n"
-                        "        except ProcessLookupError:\n"
-                        "            break\n"
-                        "        except PermissionError:\n"
-                        "            pass\n"
-                        "        except OSError:\n"
-                        "            break\n"
-                        "        time.sleep(0.05)\n"
-                        "try:\n"
-                        "    os.close(dfd)\n"
-                        "except OSError:\n"
-                        "    pass\n"
-                        "os._exit(0)\n"
-                    )
+                    # R38 M1 + M2 + R37 M1 + M2 + R36 H1 + M3: Spawn direct-child pin helper via `os.posix_spawn`
+                    # (DUP2 to slots 3/4/5, closing ALL unrelated inheritable descriptors >= 6 in spawn `file_actions`
+                    # and inside the helper via procfs scan -> kernel `close_range(6, UINT_MAX, 0)` -> fail-closed
+                    # readiness refusal; poll `pin_ack_r` via `_poll_fd_readable` without FD_SETSIZE limits!).
+                    _pin_helper_script = _build_linux_pin_helper_script(_LINUX_PIN_PROC_FD_DIR)
                     pin_owned_fds: list[int] = []
                     try:
                         try:
@@ -17238,7 +17503,7 @@ def run_converge(
                         ]
                         # R37 M1: Explicitly close every unrelated inheritable fd >= 6 in `posix_spawn` file_actions!
                         try:
-                            for _fd_name in os.listdir("/proc/self/fd"):
+                            for _fd_name in os.listdir(_LINUX_PIN_PROC_FD_DIR):
                                 if not _fd_name.isdigit():
                                     continue
                                 _ofd = int(_fd_name)
@@ -17270,16 +17535,22 @@ def run_converge(
                             except OSError:
                                 pass
                     ready_raw = b""
-                    while len(ready_raw) < 32:
-                        rlist, _, _ = select.select([pin_ack_r], [], [], 5.0)
-                        if not rlist:
-                            break
-                        ch = os.read(pin_ack_r, 32 - len(ready_raw))
-                        if not ch:
-                            break
-                        ready_raw += ch
-                        if b"\n" in ready_raw:
-                            break
+                    ready_deadline = time.monotonic() + 5.0
+                    try:
+                        while len(ready_raw) < 32:
+                            rem_r = ready_deadline - time.monotonic()
+                            if rem_r <= 0:
+                                break
+                            if not _poll_fd_readable(pin_ack_r, rem_r):
+                                break
+                            ch = os.read(pin_ack_r, 32 - len(ready_raw))
+                            if not ch:
+                                break
+                            ready_raw += ch
+                            if b"\n" in ready_raw:
+                                break
+                    except (OSError, ValueError):
+                        ready_raw = b""
                     if ready_raw.strip() != b"READY":
                         raise DeviceValidateError(
                             "REFUSED: Linux verified-workdir pin helper failed startup readiness handshake",
@@ -17487,74 +17758,95 @@ def run_converge(
                                         os.close(_cfd)
                                     except OSError:
                                         pass
-                        ack_ok = False
+                        # R38 H1: Keep the ENTIRE post-Popen handshake (`PGID` ACK, gate release `"G"`, and
+                        # close-on-exec confirmation on `exec_err_r`) inside a single locked cancellation scope!
+                        # ANY failure or timeout cancels the child group WHILE STILL HOLDING ALL AUTHORITY LOCKS,
+                        # and clears `proc` ONLY on confirmed reap (otherwise preserving `proc` & staging for
+                        # supervised cleanup!).
                         try:
-                            os.write(pin_ctrl_w, f"PGID {proc.pid}\n".encode("ascii"))
-                            ack_buf = b""
-                            ack_deadline = time.monotonic() + 5.0
-                            while len(ack_buf) < 16:
-                                rem_a = ack_deadline - time.monotonic()
-                                if rem_a <= 0:
-                                    break
-                                rlist, _, _ = select.select([pin_ack_r], [], [], rem_a)
-                                if not rlist:
-                                    break
-                                ch = os.read(pin_ack_r, 16 - len(ack_buf))
-                                if not ch:
-                                    break
-                                ack_buf += ch
-                                if b"\n" in ack_buf:
-                                    break
-                            ack_ok = ack_buf.strip() == b"ACK"
-                        except OSError:
                             ack_ok = False
-                        if not ack_ok:
+                            try:
+                                os.write(pin_ctrl_w, f"PGID {proc.pid}\n".encode("ascii"))
+                                ack_buf = b""
+                                ack_deadline = time.monotonic() + 5.0
+                                while len(ack_buf) < 16:
+                                    rem_a = ack_deadline - time.monotonic()
+                                    if rem_a <= 0:
+                                        break
+                                    if not _poll_fd_readable(pin_ack_r, rem_a):
+                                        break
+                                    ch = os.read(pin_ack_r, 16 - len(ack_buf))
+                                    if not ch:
+                                        break
+                                    ack_buf += ch
+                                    if b"\n" in ack_buf:
+                                        break
+                                ack_ok = ack_buf.strip() == b"ACK"
+                            except (OSError, ValueError):
+                                ack_ok = False
+                            if not ack_ok:
+                                raise DeviceValidateError(
+                                    "REFUSED: Linux verified-workdir pin helper failed launch ownership handshake",
+                                    code="integrity_error",
+                                )
+                            os.write(gate_w, b"G")
+                            gate_owned_fds.remove(gate_w)
+                            os.close(gate_w)
+                            exec_err_chunks: list[bytes] = []
+                            exec_eof = False
+                            exec_deadline = time.monotonic() + 5.0
+                            while True:
+                                rem_e = exec_deadline - time.monotonic()
+                                if rem_e <= 0:
+                                    break
+                                if not _poll_fd_readable(exec_err_r, rem_e):
+                                    break
+                                ch = os.read(exec_err_r, 256)
+                                if not ch:
+                                    exec_eof = True
+                                    break
+                                exec_err_chunks.append(ch)
+                            if not exec_eof or exec_err_chunks:
+                                if exec_err_chunks:
+                                    err_msg = b"".join(exec_err_chunks).decode("utf-8", "replace")
+                                    raise DeviceValidateError(
+                                        f"REFUSED: failed to launch child command: {err_msg}",
+                                        code="io_error",
+                                    )
+                                raise DeviceValidateError(
+                                    "REFUSED: child launcher did not confirm exec before deadline; process group terminated under authority locks",
+                                    code="timeout",
+                                    exit_code=EXIT_TIMEOUT,
+                                )
+                        except BaseException as exc:
                             if gate_w in gate_owned_fds:
                                 gate_owned_fds.remove(gate_w)
                                 try:
                                     os.close(gate_w)
                                 except OSError:
                                     pass
-                            _terminate_process_group(proc.pid, proc)
-                            proc = None
-                            raise DeviceValidateError(
-                                "REFUSED: Linux verified-workdir pin helper failed launch ownership handshake",
-                                code="integrity_error",
-                            )
-                        os.write(gate_w, b"G")
-                        gate_owned_fds.remove(gate_w)
-                        os.close(gate_w)
-                        exec_err_chunks: list[bytes] = []
-                        exec_eof = False
-                        exec_deadline = time.monotonic() + 5.0
-                        while True:
-                            rem_e = exec_deadline - time.monotonic()
-                            if rem_e <= 0:
-                                break
-                            rlist, _, _ = select.select([exec_err_r], [], [], rem_e)
-                            if not rlist:
-                                break
-                            ch = os.read(exec_err_r, 256)
-                            if not ch:
-                                exec_eof = True
-                                break
-                            exec_err_chunks.append(ch)
-                        if not exec_eof or exec_err_chunks:
-                            # R37 H1: Unconfirmed exec (timeout before close-on-exec EOF) or exec error MUST
-                            # terminate & reap the process group WHILE STILL HOLDING ALL AUTHORITY LOCKS!
-                            _terminate_process_group(proc.pid, proc)
-                            proc = None
-                            if exec_err_chunks:
-                                err_msg = b"".join(exec_err_chunks).decode("utf-8", "replace")
+                            if proc is not None:
+                                launch_cancel_attempted = True
+                                reaped_dead = _terminate_process_group(proc.pid, proc)
+                                if reaped_dead:
+                                    proc = None
+                                else:
+                                    # Confirmed reap failed: preserve `proc` and record `state="running"` so outer
+                                    # teardown detaches `pin_pid` and retains staging for supervised cleanup!
+                                    child_pgid_box[0] = proc.pid
+                                    assert run_dfd is not None
+                                    try:
+                                        _write_run_meta_at_dfd(run_dfd, state="running", child_pgid=proc.pid)
+                                    except (OSError, DeviceValidateError, subprocess.SubprocessError, UnicodeError):
+                                        pass
+                            if isinstance(exc, DeviceValidateError):
+                                raise
+                            if isinstance(exc, (OSError, ValueError)):
                                 raise DeviceValidateError(
-                                    f"REFUSED: failed to launch child command: {err_msg}",
+                                    f"REFUSED: child exec-confirmation channel failed under authority locks: {exc}",
                                     code="io_error",
-                                )
-                            raise DeviceValidateError(
-                                "REFUSED: child launcher did not confirm exec before deadline; process group terminated under authority locks",
-                                code="timeout",
-                                exit_code=EXIT_TIMEOUT,
-                            )
+                                ) from exc
+                            raise
                     finally:
                         for _gfd in gate_owned_fds:
                             try:
@@ -17656,7 +17948,7 @@ def run_converge(
                     if (received_signal or raw_rc < 0) and _pgroup_alive(proc.pid):
                         _terminate_process_group(proc.pid, proc)
             except BaseException:
-                if proc is not None:
+                if proc is not None and not launch_cancel_attempted:
                     _terminate_process_group(proc.pid, proc)
                 raise
             finally:
@@ -17673,101 +17965,106 @@ def run_converge(
                 rc = 128 + (-raw_rc)
             else:
                 rc = raw_rc
-
-            surviving_pgroup = proc is not None and _pgroup_liveness_state(proc.pid) != "dead"
-            report: dict[str, Any] = {
-                "status": "timeout" if timed_out else ("ok" if rc == 0 else "child_failed"),
-                "complete": (not timed_out) and (not received_signal) and (raw_rc >= 0),
-                "exit_code": rc,
-                "generation": gen_name,
-                "release_version": meta.release_version,
-                "projection_sha256": meta.projection_sha256,
-                "signals_forwarded": received_signal,
-                "staging_retained_for_surviving_pgroup": surviving_pgroup,
-            }
-            if surviving_pgroup and pin_pid is not None:
-                report["pin_helper_pid"] = pin_pid
-            return rc, report
           finally:
             try:
-                pgroup_dead = proc is None or _pgroup_liveness_state(proc.pid) == "dead"
-                if pin_ctrl_w is not None:
-                    if pgroup_dead:
-                        got_bye = False
-                        try:
-                            os.write(pin_ctrl_w, b"DONE\n")
-                        except OSError:
-                            pass
-                        try:
-                            os.close(pin_ctrl_w)
-                        except OSError:
-                            pass
-                        pin_ctrl_w = None
-                        if pin_ack_r is not None:
+                # R38 H1 + M4: Sample process-group liveness ONCE in teardown (requiring BOTH confirmed leader reap
+                # `proc.poll() is not None` AND definitive `ESRCH`!) and derive report fields from this exact decision.
+                pgroup_dead = proc is None or (
+                    proc.poll() is not None and _pgroup_liveness_state(proc.pid) == "dead"
+                )
+                staging_retained = not pgroup_dead
+                # R38 M2: Make closing `pin_ctrl_w` / `pin_ack_r` and reaping `pin_pid` unconditional even if the
+                # `BYE` wait raises any error, and use `_poll_fd_readable` so high-numbered descriptors never fail!
+                try:
+                    if pin_ctrl_w is not None:
+                        if pgroup_dead:
+                            got_bye = False
                             try:
-                                rlist, _, _ = select.select([pin_ack_r], [], [], 2.0)
-                                if rlist:
-                                    got_bye = os.read(pin_ack_r, 16).strip() == b"BYE"
+                                os.write(pin_ctrl_w, b"DONE\n")
                             except OSError:
                                 pass
                             try:
-                                os.close(pin_ack_r)
+                                os.close(pin_ctrl_w)
                             except OSError:
                                 pass
-                            pin_ack_r = None
-                        if pin_pid is not None:
-                            if not got_bye:
+                            pin_ctrl_w = None
+                            if pin_ack_r is not None:
                                 try:
-                                    os.kill(pin_pid, signal.SIGKILL)
+                                    if _poll_fd_readable(pin_ack_r, 2.0):
+                                        got_bye = os.read(pin_ack_r, 16).strip() == b"BYE"
+                                except (OSError, ValueError):
+                                    got_bye = False
+                                finally:
+                                    try:
+                                        os.close(pin_ack_r)
+                                    except OSError:
+                                        pass
+                                    pin_ack_r = None
+                            if pin_pid is not None:
+                                if not got_bye:
+                                    try:
+                                        os.kill(pin_pid, signal.SIGKILL)
+                                    except OSError:
+                                        pass
+                                while True:
+                                    try:
+                                        os.waitpid(pin_pid, 0)
+                                        break
+                                    except InterruptedError:
+                                        continue
+                                    except (ChildProcessError, OSError):
+                                        break
+                                pin_pid = None
+                        else:
+                            # R38 M4 + R36 M3: Pin helper already holds `proc.pid` from pre-exec handshake; detach
+                            # pipes, hand `pin_pid` to background reaper thread, and record `handed_off_pin_pid`
+                            # ONLY when the helper was actually handed off for adoption!
+                            try:
+                                os.write(pin_ctrl_w, b"DETACH\n")
+                            except OSError:
+                                pass
+                            try:
+                                os.close(pin_ctrl_w)
+                            except OSError:
+                                pass
+                            pin_ctrl_w = None
+                            if pin_ack_r is not None:
+                                try:
+                                    os.close(pin_ack_r)
                                 except OSError:
                                     pass
-                            while True:
-                                try:
-                                    os.waitpid(pin_pid, 0)
-                                    break
-                                except InterruptedError:
-                                    continue
-                                except (ChildProcessError, OSError):
-                                    break
-                            pin_pid = None
-                    else:
-                        # R36 M3: Pin helper already holds `proc.pid` from pre-exec handshake; detach pipes and hand
-                        # `pin_pid` to background reaper thread so it is ALWAYS reaped (zero zombies under a subreaper,
-                        # zero ResourceWarning under `-W error`)!
-                        try:
-                            os.write(pin_ctrl_w, b"DETACH\n")
-                        except OSError:
-                            pass
+                                pin_ack_r = None
+                            if pin_pid is not None:
+                                handed_off_pin_pid = pin_pid
+                                _spawn_pin_reaper(pin_pid)
+                                pin_pid = None
+                finally:
+                    if pin_ctrl_w is not None:
                         try:
                             os.close(pin_ctrl_w)
                         except OSError:
                             pass
                         pin_ctrl_w = None
-                        if pin_ack_r is not None:
+                    if pin_ack_r is not None:
+                        try:
+                            os.close(pin_ack_r)
+                        except OSError:
+                            pass
+                        pin_ack_r = None
+                    if pin_pid is not None:
+                        try:
+                            os.kill(pin_pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                        while True:
                             try:
-                                os.close(pin_ack_r)
-                            except OSError:
-                                pass
-                            pin_ack_r = None
-                        if pin_pid is not None:
-                            _spawn_pin_reaper(pin_pid)
-                            pin_pid = None
-                elif pin_ack_r is not None:
-                    try:
-                        os.close(pin_ack_r)
-                    except OSError:
-                        pass
-                    pin_ack_r = None
-                if pin_pid is not None:
-                    try:
-                        os.kill(pin_pid, signal.SIGKILL)
-                    except OSError:
-                        pass
-                    try:
-                        os.waitpid(pin_pid, 0)
-                    except OSError:
-                        pass
-                    pin_pid = None
+                                os.waitpid(pin_pid, 0)
+                                break
+                            except InterruptedError:
+                                continue
+                            except (ChildProcessError, OSError):
+                                break
+                        pin_pid = None
                 # R34 M2 + R33 M2 + R32 M4 + R31 H6/M3 + R30 M1: Remove staging ONLY when child never started OR pgroup
                 # is definitively `dead` (`ESRCH`): clear ordinary children in place (keeping registration on mount block),
                 # then atomically retire into `.retired/` + fsync both parents before unlinking registration and `rmdir`!
@@ -17807,6 +18104,23 @@ def run_converge(
                     except OSError:
                         pass
                 os.close(run_state_dfd)
+
+          # R38 M4: Construct the report strictly from the exact teardown disposition decided in `finally`!
+          report: dict[str, Any] = {
+              "status": "timeout" if timed_out else ("ok" if rc == 0 else "child_failed"),
+              "complete": (not timed_out) and (not received_signal) and (raw_rc >= 0),
+              "exit_code": rc,
+              "generation": gen_name,
+              "release_version": meta.release_version,
+              "projection_sha256": meta.projection_sha256,
+              "signals_forwarded": received_signal,
+              "staging_retained_for_surviving_pgroup": staging_retained,
+          }
+          if handed_off_pin_pid is not None:
+              report["pin_helper_pid"] = handed_off_pin_pid
+          if preserved_ambiguous_staging:
+              report["preserved_ambiguous_staging"] = preserved_ambiguous_staging
+          return rc, report
 
 
 # ---------------------------------------------------------------------------
