@@ -260,8 +260,10 @@ Observation 2:
    bound to the independent anchor's pinned owner authority, baseline commitment,
    and recovery epoch (`recover-nonce` + `recover` with mandatory domain-specific
    recovery digest), never overwrites a foreign host's witness, preserves any
-   corrupt file during explicit `--reestablish-anchor`, and never silently
-   re-provisions.
+   corrupt file during explicit `--reestablish-anchor`, requires explicit
+   out-of-band `--recovery-owner-key` authority (rather than trusting
+   state-volume `current/goal.json`) whenever the independent witness itself is
+   missing or corrupt, and never silently re-provisions.
 3. What remains open for Observation 2 on the device path: running Observation 2
    through `tools/tendcf_validate.py` (`propose`/`accept`/`reconcile`/`run`) on
    a reserved disposable VM with a real reboot or power-off as the interruption

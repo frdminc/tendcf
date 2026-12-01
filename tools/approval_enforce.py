@@ -2647,8 +2647,9 @@ class ApprovalEnforcer:
         ttl_seconds: int = DEFAULT_NONCE_TTL_SECONDS,
     ) -> bool:
         issued_raw = entry.get("issued_at")
+        # R5 M3: Undated legacy nonce entries are treated as expired so they can never wedge or bypass expiry!
         if not isinstance(issued_raw, str):
-            return False
+            return True
         try:
             issued_dt = _parse_internal_utc_timestamp(issued_raw, field="issued_at")
         except MalformedRecordError:
@@ -2784,7 +2785,12 @@ class ApprovalEnforcer:
             now_dt = _coerce_utc(now_utc) if now_utc is not None else None
             if now_dt is not None:
                 self._check_utc_clock_monotonic(state, now_dt)
-                self._prune_expired_nonces_unlocked(state, now_dt, ttl_seconds=nonce_ttl_seconds)
+                effective_dt = now_dt
+            elif state.get("last_seen_utc") is not None:
+                effective_dt = _parse_internal_utc_timestamp(state["last_seen_utc"], field="last_seen_utc")
+            else:
+                effective_dt = datetime.datetime.now(datetime.timezone.utc)
+            self._prune_expired_nonces_unlocked(state, effective_dt, ttl_seconds=nonce_ttl_seconds)
             if len(state["outstanding_nonces"]) >= MAX_OUTSTANDING_NONCES:
                 raise ReplayError(
                     "too_many_outstanding_nonces",
@@ -2807,9 +2813,8 @@ class ApprovalEnforcer:
                 "hold_seconds": hold_seconds,
                 "not_after": not_after,
                 "ceremony_level": ceremony_level,
+                "issued_at": format_utc_timestamp(effective_dt),
             }
-            if now_dt is not None:
-                entry["issued_at"] = format_utc_timestamp(now_dt)
             state["outstanding_nonces"][nonce] = entry
             self.store.commit_unlocked(state)
             return nonce
@@ -2837,7 +2842,12 @@ class ApprovalEnforcer:
             now_dt = _coerce_utc(now_utc) if now_utc is not None else None
             if now_dt is not None:
                 self._check_utc_clock_monotonic(state, now_dt)
-                self._prune_expired_nonces_unlocked(state, now_dt, ttl_seconds=nonce_ttl_seconds)
+                effective_dt = now_dt
+            elif state.get("last_seen_utc") is not None:
+                effective_dt = _parse_internal_utc_timestamp(state["last_seen_utc"], field="last_seen_utc")
+            else:
+                effective_dt = datetime.datetime.now(datetime.timezone.utc)
+            self._prune_expired_nonces_unlocked(state, effective_dt, ttl_seconds=nonce_ttl_seconds)
             if len(state["outstanding_nonces"]) >= MAX_OUTSTANDING_NONCES:
                 raise ReplayError(
                     "too_many_outstanding_nonces",
@@ -2854,9 +2864,8 @@ class ApprovalEnforcer:
                 "host": self.host,
                 "proposed_sha256": proposed_sha256,
                 "ceremony_class": ceremony_class,
+                "issued_at": format_utc_timestamp(effective_dt),
             }
-            if now_dt is not None:
-                entry["issued_at"] = format_utc_timestamp(now_dt)
             if release_binding is not None:
                 entry["release_binding"] = copy.deepcopy(release_binding)
             state["outstanding_nonces"][nonce] = entry
@@ -3573,8 +3582,14 @@ class ApprovalEnforcer:
         """Record trusted UI display confirmation to start a hold window's monotonic timer (Codex #6 + R4 H4)."""
         mono = _coerce_mono(now_mono)
         epoch = _validate_boot_epoch(boot_epoch)
-        if display_binding is not None and not isinstance(display_binding, dict):
-            raise MalformedRecordError("invalid_display_binding", "display_binding must be a dict")
+        if display_binding is not None:
+            if not isinstance(display_binding, dict):
+                raise MalformedRecordError("invalid_display_binding", "display_binding must be a dict")
+            if not isinstance(expected_hold_id, str) or not expected_hold_id:
+                raise MalformedRecordError(
+                    "missing_hold_id",
+                    "display_binding requires explicit expected_hold_id to prevent replacement-hold confusion",
+                )
         with self.store.locked():
             state = self.store.load_verified_unlocked()
             self._ensure_no_pending_actuation(state)
