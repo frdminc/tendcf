@@ -16880,6 +16880,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             st,
             projection_out=proj,
             policy_symlink=pol_link,
+            verified_policy_env_contract=True,
             command=[sys.executable, "-I", "-S", "-c", script],
             allow_same_fs_anchor=True,
             timeout_seconds=10.0,
@@ -17244,11 +17245,11 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             )
         self.assertEqual(rc, 0)
         self.assertEqual(rep["status"], "ok")
-        # 01777 `fake_tmp` MUST remain untouched; staging happened under `fake_run/tendcf` (0700) and per-run dir cleaned!
+        # 01777 `fake_tmp` MUST remain untouched; staging happened under dedicated `fake_run/tendcf-run-staging` (0700) and per-run dir cleaned!
         self.assertEqual(list(fake_tmp.iterdir()), [])
         used_pol = Path(obs_pol_dir.read_text(encoding="utf-8"))
-        self.assertTrue(used_pol.is_relative_to((fake_run / "tendcf").resolve()))
-        self.assertEqual(stat.S_IMODE(orig_lstat(os.fspath(fake_run / "tendcf")).st_mode), 0o700)
+        self.assertTrue(used_pol.is_relative_to((fake_run / "tendcf-run-staging").resolve()))
+        self.assertEqual(stat.S_IMODE(orig_lstat(os.fspath(fake_run / "tendcf-run-staging")).st_mode), 0o700)
         self.assertFalse(used_pol.parent.exists())
 
         # 2. When ONLY 01777 world-writable parents exist under euid==0, refuse cleanly BEFORE creating anything!
@@ -17663,7 +17664,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             @contextlib.contextmanager
             def try_locked(self):
                 if self.busy:
-                    raise _DV._AE.StoreRollbackError("anchor_lock_timeout", "foreign busy")
+                    raise _AE.StoreRollbackError("anchor_lock_timeout", "foreign busy")
                 yield
 
         rc_fb, rep_fb = _DV.run_converge(
@@ -17683,6 +17684,632 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         )
         self.assertEqual(rc_ff, 0)
         self.assertEqual(rep_ff["status"], "ok")
+
+    def test_r28_h1_plain_reconcile_locks_journal_promised_outputs_while_other_child_runs(self) -> None:
+        import threading
+
+        state_a, _anc_a = self._init_consented_device("state_r28_h1_a")
+        state_b, _anc_b = self._init_consented_device("state_r28_h1_b")
+        pt_a1 = _policy_tar(b"# r28-h1 a1\n")
+        pt_a2 = _policy_tar(b"# r28-h1 a2\n")
+        pt_b1 = _policy_tar(b"# r28-h1 b1\n")
+        g_a1 = _goal_bytes(policy_tar_bytes=pt_a1, service_cmd=["/usr/bin/svc-a", "--a1"], owner_key=self.owner_key)
+        g_a2 = _goal_bytes(policy_tar_bytes=pt_a2, service_cmd=["/usr/bin/svc-a", "--a2"], owner_key=self.owner_key)
+        g_b1 = _goal_bytes(policy_tar_bytes=pt_b1, service_cmd=["/usr/bin/svc-b", "--b1"], owner_key=self.owner_key)
+        r_a1 = _cut_release(self.td / "r28_h1_ra1", kr=self.kr, release_version=1, policy_tar_bytes=pt_a1, goal_bytes=g_a1)
+        r_a2 = _cut_release(self.td / "r28_h1_ra2", kr=self.kr, release_version=2, policy_tar_bytes=pt_a2, goal_bytes=g_a2)
+        r_b1 = _cut_release(self.td / "r28_h1_rb1", kr=self.kr, release_version=1, policy_tar_bytes=pt_b1, goal_bytes=g_b1)
+
+        shared_proj = self.td / "r28_h1_shared_proj.json"
+        self._adopt_v1(state_a, rel_dir=r_a1, proj_out=shared_proj)
+        self._adopt_v1(state_b, rel_dir=r_b1, proj_out=self.td / "r28_h1_init_b.json")
+
+        # Interrupt state A's v2 activation AFTER HWM advance so plain `reconcile --applied auto` will roll forward
+        # and publish `device_tx.promised_projection_out = shared_proj`!
+        t2 = NOW + datetime.timedelta(minutes=5)
+        prop_a2 = _DV.propose_release(state_a, release_source=r_a2, allow_same_fs_anchor=True, now=t2)
+        acc_a2 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 2,
+                "verdict": "accept",
+                "ceremony_class": prop_a2["ceremony_class"],
+                "nonce": prop_a2["nonce"],
+                "baseline_sha256": prop_a2["baseline_sha256"],
+                "proposed_sha256": prop_a2["proposed_sha256"],
+                "briefing_sha256": prop_a2["briefing_sha256"],
+            },
+        )
+        with self.assertRaises(RuntimeError):
+            _DV.accept_release(
+                state_a,
+                release_source=r_a2,
+                record_bytes=acc_a2,
+                projection_out=shared_proj,
+                allow_same_fs_anchor=True,
+                now=t2,
+                after_hwm_hook=lambda: (_ for _ in ()).throw(RuntimeError("crash after HWM before publish")),
+            )
+
+        # Now run state B holding `shared_proj`'s output lock; while B's child is paused, invoke PLAIN reconcile on state A
+        # (with NO `--projection-out` CLI arg!) -> MUST wait/timeout on the journal-promised `shared_proj` lock!
+        ready_b = self.td / "r28_h1_ready_b"
+        go_b = self.td / "r28_h1_go_b"
+        obs_b = self.td / "r28_h1_obs_b.json"
+        script_b = (
+            "import pathlib, time\n"
+            f"pathlib.Path({str(ready_b)!r}).write_text('1', encoding='ascii')\n"
+            f"go = pathlib.Path({str(go_b)!r})\n"
+            "end = time.monotonic() + 5.0\n"
+            "while not go.exists() and time.monotonic() < end:\n"
+            "    time.sleep(0.01)\n"
+            f"pathlib.Path({str(obs_b)!r}).write_bytes(pathlib.Path({str(shared_proj)!r}).read_bytes())\n"
+        )
+        rec_res: list[tuple[int, str]] = []
+
+        def _plain_reconcile_a() -> None:
+            end = time.monotonic() + 5.0
+            while not ready_b.exists() and time.monotonic() < end:
+                time.sleep(0.01)
+            if ready_b.exists():
+                env_a = dict(os.environ)
+                env_a["TENDCF_ALLOW_SIMULATED_ANCHOR"] = "1"
+                p = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-S",
+                        "-W",
+                        "error",
+                        str(REPO / "tools" / "tendcf_validate.py"),
+                        "reconcile",
+                        "--state-dir",
+                        str(state_a),
+                        "--applied",
+                        "auto",
+                        "--lock-timeout",
+                        "0.3",
+                    ],
+                    env=env_a,
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                rec_res.append((p.returncode, p.stderr))
+                go_b.write_text("1", encoding="ascii")
+
+        ta = threading.Thread(target=_plain_reconcile_a)
+        ta.start()
+        rc_b, rep_b = _DV.run_converge(
+            state_b,
+            projection_out=shared_proj,
+            command=[sys.executable, "-I", "-S", "-c", script_b],
+            allow_same_fs_anchor=True,
+            timeout_seconds=10.0,
+        )
+        ta.join(timeout=5.0)
+        self.assertEqual(rc_b, 0)
+        self.assertEqual(rep_b["status"], "ok")
+        self.assertEqual(len(rec_res), 1)
+        self.assertNotEqual(rec_res[0][0], 0)
+        self.assertEqual(json.loads(rec_res[0][1])["code"], "lock_timeout")
+        # B's child MUST have observed strictly B's projection (never A's v2)!
+        self.assertIn("--b1", obs_b.read_text(encoding="utf-8"))
+        self.assertNotIn("--a2", obs_b.read_text(encoding="utf-8"))
+
+        # After B finishes, plain reconcile on A succeeds cleanly and publishes A's v2 projection!
+        rec_ok = _DV.reconcile_device_actuation(state_a, applied="auto", allow_same_fs_anchor=True)
+        self.assertEqual(rec_ok["status"], "promoted")
+        self.assertIn("--a2", shared_proj.read_text(encoding="utf-8"))
+
+    def test_r28_h2_incidental_mention_of_verified_policy_env_name_still_refused(self) -> None:
+        st, _anc = self._init_consented_device("state_r28_h2")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r28_h2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r28_h2_proj.json"
+        pol_link = self.td / "r28_h2_pol"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        ran_flag = self.td / "r28_h2_ran"
+        # Incidental mention of TENDCF_VERIFIED_POLICY_DIR in a comment/diagnostic while still reading `pol_link` directly!
+        incidental_script = (
+            "# diagnostic: TENDCF_VERIFIED_POLICY_DIR ignored\n"
+            "import pathlib\n"
+            f"pathlib.Path({str(ran_flag)!r}).write_bytes((pathlib.Path({str(pol_link)!r}) / 'tendcf_services.cf').read_bytes())\n"
+        )
+        with self.assertRaises(_DV.DeviceValidateError) as cm:
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                policy_symlink=pol_link,
+                command=[sys.executable, "-I", "-S", "-c", incidental_script],
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertEqual(cm.exception.code, "unverified_policy_consumer")
+        self.assertFalse(ran_flag.exists())
+
+    def test_r28_h3_output_parent_replacement_between_lock_and_publication_refused(self) -> None:
+        from unittest import mock
+
+        st, _anc = self._init_consented_device("state_r28_h3")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r28_h3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        out_dir = self.td / "r28_h3_out_dir"
+        out_dir.mkdir(mode=0o700, exist_ok=True)
+        out_dir_saved = self.td / "r28_h3_out_saved"
+        out_dir_new = self.td / "r28_h3_out_new"
+        out_dir_new.mkdir(mode=0o700, exist_ok=True)
+        proj = out_dir / "host_specific.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        # Swap `out_dir` -> `out_dir_new` AFTER `_acquire_output_locks` acquires the lock and BEFORE publication!
+        orig_open = _DV._open_approval_store
+        swapped = [False]
+
+        def _swap_out_parent(*args: Any, **kwargs: Any) -> Any:
+            res = orig_open(*args, **kwargs)
+            if not swapped[0]:
+                swapped[0] = True
+                out_dir.rename(out_dir_saved)
+                out_dir_new.rename(out_dir)
+            return res
+
+        try:
+            with mock.patch.object(_DV, "_open_approval_store", side_effect=_swap_out_parent):
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    _DV.run_converge(
+                        st,
+                        projection_out=proj,
+                        command=[sys.executable, "-I", "-S", "-c", "pass"],
+                        allow_same_fs_anchor=True,
+                        timeout_seconds=10.0,
+                    )
+            self.assertTrue(swapped[0])
+            self.assertEqual(cm.exception.code, "output_parent_changed")
+            # Nothing written into the replacement output directory!
+            self.assertFalse((out_dir / "host_specific.json").exists())
+        finally:
+            if swapped[0]:
+                out_dir.rename(out_dir_new)
+                out_dir_saved.rename(out_dir)
+
+    def test_r28_h4_preserved_nested_mount_in_old_generation_survives_next_activation_and_pruning(self) -> None:
+        from unittest import mock
+
+        st, _anc = self._init_consented_device("state_r28_h4")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r28_h4_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r28_h4_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        g3 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v3"], owner_key=self.owner_key)
+        r3 = _cut_release(self.td / "r28_h4_r3", kr=self.kr, release_version=3, policy_tar_bytes=self.pt, goal_bytes=g3)
+        proj = self.td / "r28_h4_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        # Plant nested mounts inside BOTH an `.old-*` dir (swept by `_cleanup_stale_tmp_generations`) AND the v1
+        # committed generation dir (pruned by `_prune_old_generations` on v3 activation)!
+        old_tmp = st / "gen" / ".old-1-deadbeef-1234"
+        mnt_old = old_tmp / "nested_old_mnt"
+        mnt_old.mkdir(parents=True, mode=0o700, exist_ok=True)
+        keep_old = mnt_old / "keep_old.txt"
+        keep_old.write_bytes(b"survive-stale-sweep")
+        (old_tmp / "regular.txt").write_bytes(b"sweep-me")
+
+        v1_gen = [p for p in (st / "gen").iterdir() if p.name.startswith("1-")][0]
+        mnt_v1 = v1_gen / "nested_v1_mnt"
+        mnt_v1.mkdir(mode=0o700, exist_ok=True)
+        keep_v1 = mnt_v1 / "keep_v1.txt"
+        keep_v1.write_bytes(b"survive-gen-prune")
+
+        protected_inos = {os.stat(os.fspath(mnt_old)).st_ino, os.stat(os.fspath(mnt_v1)).st_ino}
+
+        def _fake_mnt(fd: int) -> int:
+            return 555 if os.fstat(fd).st_ino in protected_inos else 111
+
+        with mock.patch.object(_DV, "_read_linux_fd_mount_id", side_effect=_fake_mnt):
+            # Activate v2 (triggers `_cleanup_stale_tmp_generations`), then v3 (triggers `_prune_old_generations` on v1)!
+            t2 = NOW + datetime.timedelta(minutes=5)
+            p2 = _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+            rec2 = _sign_approval_record(
+                self.owner_seed,
+                {
+                    "schema_version": 9,
+                    "record_kind": "per-change",
+                    "host": HOST_KEY,
+                    "signer": self.owner_key,
+                    "sig_alg": "ed25519",
+                    "approval_seq": 2,
+                    "verdict": "accept",
+                    "ceremony_class": "ordinary",
+                    "nonce": p2["nonce"],
+                    "baseline_sha256": p2["baseline_sha256"],
+                    "proposed_sha256": p2["proposed_sha256"],
+                    "briefing_sha256": p2["briefing_sha256"],
+                },
+            )
+            _DV.accept_release(st, release_source=r2, record_bytes=rec2, projection_out=proj, allow_same_fs_anchor=True, now=t2)
+
+            t3 = NOW + datetime.timedelta(minutes=10)
+            p3 = _DV.propose_release(st, release_source=r3, allow_same_fs_anchor=True, now=t3)
+            rec3 = _sign_approval_record(
+                self.owner_seed,
+                {
+                    "schema_version": 9,
+                    "record_kind": "per-change",
+                    "host": HOST_KEY,
+                    "signer": self.owner_key,
+                    "sig_alg": "ed25519",
+                    "approval_seq": 3,
+                    "verdict": "accept",
+                    "ceremony_class": "ordinary",
+                    "nonce": p3["nonce"],
+                    "baseline_sha256": p3["baseline_sha256"],
+                    "proposed_sha256": p3["proposed_sha256"],
+                    "briefing_sha256": p3["briefing_sha256"],
+                },
+            )
+            _DV.accept_release(st, release_source=r3, record_bytes=rec3, projection_out=proj, allow_same_fs_anchor=True, now=t3)
+
+        # Both nested mount files MUST survive; sibling non-mounted file was cleaned!
+        self.assertTrue(keep_old.exists())
+        self.assertEqual(keep_old.read_bytes(), b"survive-stale-sweep")
+        self.assertFalse((old_tmp / "regular.txt").exists())
+        self.assertTrue(keep_v1.exists())
+        self.assertEqual(keep_v1.read_bytes(), b"survive-gen-prune")
+
+    def test_r28_h5_abrupt_wrapper_sigkill_preserves_output_lock_until_surviving_child_exits(self) -> None:
+        import signal
+
+        state_a, _anc_a = self._init_consented_device("state_r28_h5_a")
+        state_b, _anc_b = self._init_consented_device("state_r28_h5_b")
+        g_a = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/svc-a", "--a-live"], owner_key=self.owner_key)
+        g_b = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/svc-b", "--b-later"], owner_key=self.owner_key)
+        r_a = _cut_release(self.td / "r28_h5_ra", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g_a)
+        r_b = _cut_release(self.td / "r28_h5_rb", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g_b)
+        shared_proj = self.td / "r28_h5_shared_proj.json"
+        self._adopt_v1(state_a, rel_dir=r_a, proj_out=shared_proj)
+        self._adopt_v1(state_b, rel_dir=r_b, proj_out=self.td / "r28_h5_init_b.json")
+
+        child_pid_file = self.td / "r28_h5_child.pid"
+        release_child_flag = self.td / "r28_h5_release_child"
+        child_obs = self.td / "r28_h5_child_obs.json"
+        child_script = (
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
+            f"rel = pathlib.Path({str(release_child_flag)!r})\n"
+            "end = time.monotonic() + 10.0\n"
+            "while not rel.exists() and time.monotonic() < end:\n"
+            "    time.sleep(0.02)\n"
+            f"pathlib.Path({str(child_obs)!r}).write_bytes(pathlib.Path({str(shared_proj)!r}).read_bytes())\n"
+        )
+        env = dict(os.environ)
+        env["TENDCF_ALLOW_SIMULATED_ANCHOR"] = "1"
+        wrapper = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-W",
+                "error",
+                str(REPO / "tools" / "tendcf_validate.py"),
+                "run",
+                "--state-dir",
+                str(state_a),
+                "--projection-out",
+                str(shared_proj),
+                "--",
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                child_script,
+            ],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        child_pid: int | None = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while not child_pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(child_pid_file.exists())
+            child_pid = int(child_pid_file.read_text(encoding="ascii").strip())
+
+            # Abruptly kill the wrapper with SIGKILL while child A continues running!
+            os.kill(wrapper.pid, signal.SIGKILL)
+            wrapper.wait(timeout=5.0)
+
+            # Second publisher (state B) targeting `shared_proj` MUST STILL see the output lock held (`locked_skip`)!
+            rc_b1, rep_b1 = _DV.run_converge(
+                state_b,
+                projection_out=shared_proj,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+            self.assertEqual(rc_b1, 0)
+            self.assertEqual(rep_b1["status"], "locked_skip")
+            self.assertIn("--a-live", shared_proj.read_text(encoding="utf-8"))
+
+            # Let surviving child A finish reading `shared_proj` and exit!
+            release_child_flag.write_text("go", encoding="ascii")
+            deadline2 = time.monotonic() + 5.0
+            while time.monotonic() < deadline2:
+                try:
+                    os.kill(child_pid, 0)
+                    time.sleep(0.02)
+                except ProcessLookupError:
+                    break
+            self.assertIn("--a-live", child_obs.read_text(encoding="utf-8"))
+
+            # Now that surviving child A has exited, state B succeeds cleanly and publishes B's projection!
+            rc_b2, rep_b2 = _DV.run_converge(
+                state_b,
+                projection_out=shared_proj,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+            self.assertEqual(rc_b2, 0)
+            self.assertEqual(rep_b2["status"], "ok")
+            self.assertIn("--b-later", shared_proj.read_text(encoding="utf-8"))
+        finally:
+            if wrapper.poll() is None:
+                os.kill(wrapper.pid, signal.SIGKILL)
+                wrapper.wait(timeout=5.0)
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_r28_m1_foreign_anchor_raising_native_store_rollback_error_yields_locked_skip(self) -> None:
+        import contextlib
+
+        self.assertIsNot(_AE.StoreRollbackError, _DV._AE.StoreRollbackError)
+        st, _ = self._init_consented_device("state_r28_m1", with_anchor=False)
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r28_m1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r28_m1_proj.json"
+
+        class _NativeForeignContendedAnchor(_AE.InMemoryRollbackAnchor):
+            supports_nonblocking_lock = True
+
+            def __init__(self, initial: Any = None, *, busy: bool = False) -> None:
+                super().__init__(initial)
+                self.busy = busy
+
+            @contextlib.contextmanager
+            def try_locked(self):
+                if self.busy:
+                    # Raise NATIVE `_AE.StoreRollbackError`, NOT `_DV._AE.StoreRollbackError`!
+                    raise _AE.StoreRollbackError("anchor_lock_timeout", "native foreign anchor busy")
+                yield
+
+        anc_init = _NativeForeignContendedAnchor(busy=False)
+        prop1 = _DV.propose_release(st, release_source=r1, confirmed_domains=DEFAULT_DOMAINS, rollback_anchor=anc_init, now=NOW)
+        rec1 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": prop1["nonce"],
+                "proposed_sha256": prop1["proposed_sha256"],
+                "briefing_sha256": prop1["briefing_sha256"],
+            },
+        )
+        _DV.accept_release(
+            st,
+            release_source=r1,
+            record_bytes=rec1,
+            projection_out=proj,
+            confirmed_domains=DEFAULT_DOMAINS,
+            rollback_anchor=anc_init,
+            now=NOW,
+        )
+        busy_anc = _NativeForeignContendedAnchor(anc_init.read(), busy=True)
+        rc, rep = _DV.run_converge(
+            st,
+            projection_out=proj,
+            command=[sys.executable, "-I", "-S", "-c", "pass"],
+            rollback_anchor=busy_anc,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["status"], "locked_skip")
+
+    def test_r28_m2_existing_output_lock_rejects_hardlink_and_unsafe_mode_without_chmod(self) -> None:
+        st, _anc = self._init_consented_device("state_r28_m2")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r28_m2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        out_dir = self.td / "r28_m2_out"
+        out_dir.mkdir(mode=0o700, exist_ok=True)
+        proj = out_dir / "host_specific.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+        lock_file = out_dir / ".host_specific.json.tendcf-output.lock"
+
+        # Subcase A: Pre-existing hard-linked lock file with mode 0o644 -> refused WITHOUT chmodding target!
+        if lock_file.exists():
+            lock_file.unlink()
+        other_name = out_dir / "unrelated_0644.txt"
+        other_name.write_bytes(b"unrelated")
+        os.chmod(os.fspath(other_name), 0o644)
+        os.link(os.fspath(other_name), os.fspath(lock_file))
+        with self.assertRaises(_DV.DeviceValidateError) as cm_hl:
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                allow_same_fs_anchor=True,
+            )
+        self.assertEqual(cm_hl.exception.code, "integrity_error")
+        self.assertEqual(stat.S_IMODE(os.lstat(os.fspath(other_name)).st_mode), 0o644)
+
+        # Subcase B: Single-link existing lock file with unsafe mode 0o644 -> refused WITHOUT chmodding!
+        lock_file.unlink()
+        lock_file.write_bytes(b"")
+        os.chmod(os.fspath(lock_file), 0o644)
+        with self.assertRaises(_DV.DeviceValidateError) as cm_mode:
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                allow_same_fs_anchor=True,
+            )
+        self.assertEqual(cm_mode.exception.code, "integrity_error")
+        self.assertEqual(stat.S_IMODE(os.lstat(os.fspath(lock_file)).st_mode), 0o644)
+
+    def test_r28_m3_preexisting_0755_service_dir_retains_mode_under_privileged_staging(self) -> None:
+        from unittest import mock
+
+        st, _anc = self._init_consented_device("state_r28_m3")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r28_m3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        out_dir = self.td / "r28_m3_out"
+        out_dir.mkdir(mode=0o755, exist_ok=True)
+        proj = out_dir / "host_specific.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        fake_tmp = self.td / "r28_m3_fake_tmp"
+        fake_tmp.mkdir(mode=0o755, exist_ok=True)
+        os.chmod(os.fspath(fake_tmp), 0o1777)
+        fake_run = self.td / "r28_m3_fake_run"
+        svc_dir = fake_run / "tendcf"
+        svc_dir.mkdir(parents=True, mode=0o755, exist_ok=True)
+        os.chmod(os.fspath(svc_dir), 0o755)
+
+        orig_fstat = os.fstat
+        orig_lstat = os.lstat
+        orig_stat = os.stat
+        my_uid = os.geteuid()
+        fake_tmp_ino = orig_stat(os.fspath(fake_tmp)).st_ino
+
+        def _root_st(st_res: os.stat_result) -> os.stat_result:
+            vals = list(st_res)
+            if vals[4] == my_uid:
+                vals[4] = 0
+            if stat.S_ISDIR(vals[0]) and st_res.st_ino != fake_tmp_ino:
+                vals[0] = (vals[0] & ~0o022)
+            return os.stat_result(vals)
+
+        with (
+            mock.patch.object(_DV, "_PRIVILEGED_RUN_STAGING_PARENTS", (fake_run,)),
+            mock.patch.object(_DV.tempfile, "gettempdir", return_value=os.fspath(fake_tmp)),
+            mock.patch.object(_DV.os, "geteuid", return_value=0),
+            mock.patch.object(_DV.os, "fstat", side_effect=lambda fd: _root_st(orig_fstat(fd))),
+            mock.patch.object(_DV.os, "lstat", side_effect=lambda *a, **kw: _root_st(orig_lstat(*a, **kw))),
+            mock.patch.object(_DV.os, "stat", side_effect=lambda *a, **kw: _root_st(orig_stat(*a, **kw))),
+            mock.patch.object(_DV._AE.os, "geteuid", return_value=0),
+            mock.patch.object(_DV._AE.os, "fstat", side_effect=lambda fd: _root_st(orig_fstat(fd))),
+            mock.patch.object(_DV._AE.os, "lstat", side_effect=lambda *a, **kw: _root_st(orig_lstat(*a, **kw))),
+            mock.patch.object(_DV._AE.os, "stat", side_effect=lambda *a, **kw: _root_st(orig_stat(*a, **kw))),
+        ):
+            rc, rep = _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["status"], "ok")
+        # Pre-existing 0755 service directory MUST retain its mode untouched; dedicated child `.run-staging` is 0700!
+        self.assertEqual(stat.S_IMODE(orig_lstat(os.fspath(svc_dir)).st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(orig_lstat(os.fspath(svc_dir / ".run-staging")).st_mode), 0o700)
+
+    def test_r28_m4_reserved_output_lock_filename_rejected_as_output_destination(self) -> None:
+        st, _anc = self._init_consented_device("state_r28_m4")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r28_m4_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        out_dir = self.td / "r28_m4_out"
+        out_dir.mkdir(mode=0o700, exist_ok=True)
+        real_proj = out_dir / "host_specific.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=real_proj)
+        lock_path = out_dir / ".host_specific.json.tendcf-output.lock"
+        lock_ino_before = os.lstat(os.fspath(lock_path)).st_ino
+
+        # Attempting to publish to the reserved lock filename MUST be refused with `usage_error`!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_run:
+            _DV.run_converge(
+                st,
+                projection_out=lock_path,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                allow_same_fs_anchor=True,
+            )
+        self.assertEqual(cm_run.exception.code, "usage_error")
+        with self.assertRaises(_DV.DeviceValidateError) as cm_pol:
+            _DV.run_converge(
+                st,
+                projection_out=real_proj,
+                policy_symlink=lock_path,
+                verified_policy_env_contract=True,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                allow_same_fs_anchor=True,
+            )
+        self.assertEqual(cm_pol.exception.code, "usage_error")
+        self.assertEqual(os.lstat(os.fspath(lock_path)).st_ino, lock_ino_before)
+
+    def test_r28_m5_inconclusive_prepared_lookup_refuses_staging_into_preserved_dir(self) -> None:
+        from unittest import mock
+
+        st, _anc = self._init_consented_device("state_r28_m5")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r28_m5_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r28_m5_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        proj = self.td / "r28_m5_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        cfg = _DV._load_device_config(st)
+        act_id = "act-r28-m5-eio"
+        prep_name = f".prepared-{act_id}"
+        prep_dir = st / "gen" / prep_name
+        prep_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        (prep_dir / "preserved.txt").write_bytes(b"untouched")
+
+        orig_lstat = os.lstat
+
+        def _eio_on_prepared(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if path == prep_name:
+                raise OSError(errno.EIO, "simulated inconclusive lstat on prepared dir")
+            return orig_lstat(path, *args, **kwargs)
+
+        with _DV._acquire_state_lock(st, nonblocking=False):
+            vc = _DV._verify_release_under_lock(
+                st,
+                cfg_pre=cfg,
+                release_dir=r2,
+                revoked_versions=(),
+                current_time=t2,
+                enforce_push_only_consent=False,
+            )
+            with mock.patch.object(_DV.os, "lstat", side_effect=_eio_on_prepared):
+                with self.assertRaises(_DV.DeviceValidateError) as cm_eio:
+                    _DV._commit_verified_generation_locked(
+                        st,
+                        vc,
+                        projection_out=proj,
+                        policy_symlink=None,
+                        current_time=t2,
+                        actuation_id=act_id,
+                    )
+            self.assertEqual(cm_eio.exception.code, "integrity_error")
+        self.assertTrue((prep_dir / "preserved.txt").exists())
+        self.assertFalse((prep_dir / "goal.json").exists())
 
 
 if __name__ == "__main__":
