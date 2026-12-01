@@ -19547,7 +19547,8 @@ class TestStep9ConsentIntegration(unittest.TestCase):
 
         worker_stop = self.td / "r30_h5_stop"
         worker_wd_file = self.td / "r30_h5_wd.txt"
-        worker_pid_file = self.td / "r30_h5_wpid.txt"
+        worker_wd_tmp = self.td / "r30_h5_wd.txt.tmp"
+        worker_exited = self.td / "r30_h5_exited"
         worker_code = (
             "import fcntl, os, pathlib, time\n"
             "def _phys(p):\n"
@@ -19555,19 +19556,19 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             "    fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY)\n"
             "    try: return fcntl.fcntl(fd, fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode()\n"
             "    finally: os.close(fd)\n"
-            f"pathlib.Path({str(worker_wd_file)!r}).write_text(_phys(os.environ['TENDCF_VERIFIED_WORKDIR']), encoding='utf-8')\n"
-            f"pathlib.Path({str(worker_pid_file)!r}).write_text(str(os.getpid()), encoding='ascii')\n"
+            f"pathlib.Path({str(worker_wd_tmp)!r}).write_text(_phys(os.environ['TENDCF_VERIFIED_WORKDIR']), encoding='utf-8')\n"
+            f"os.replace({str(worker_wd_tmp)!r}, {str(worker_wd_file)!r})\n"
             f"stop = pathlib.Path({str(worker_stop)!r})\n"
             "end = time.monotonic() + 10.0\n"
             "while not stop.exists() and time.monotonic() < end:\n"
             "    time.sleep(0.02)\n"
+            f"pathlib.Path({str(worker_exited)!r}).write_text('1', encoding='ascii')\n"
         )
         # Launcher spawns same-pgroup worker and exits immediately so staging is retained!
         launcher_code = (
             "import subprocess, sys\n"
             f"subprocess.Popen([sys.executable, '-I', '-S', '-c', {worker_code!r}])\n"
         )
-        wpid: int | None = None
         try:
             with (
                 mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(staging_root)}, clear=False),
@@ -19584,30 +19585,19 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(meta_writes[0], 2)
             end = time.monotonic() + 5.0
-            wpid_txt = ""
-            wdir_txt = ""
-            while time.monotonic() < end:
-                if worker_pid_file.exists() and worker_wd_file.exists():
-                    wpid_txt = worker_pid_file.read_text(encoding="ascii").strip()
-                    wdir_txt = worker_wd_file.read_text(encoding="utf-8").strip()
-                    if wpid_txt.isdigit() and wdir_txt:
-                        break
+            while not worker_wd_file.exists() and time.monotonic() < end:
                 time.sleep(0.02)
-            wpid = int(wpid_txt)
-            wdir = Path(wdir_txt)
+            self.assertTrue(worker_wd_file.is_file())
+            wdir = Path(worker_wd_file.read_text(encoding="utf-8").strip())
             self.assertEqual(json.loads((wdir / _DV._RUN_STAGING_META_NAME).read_text(encoding="utf-8"))["state"], "launching")
             # Collector on same boot preserves `wdir` even though `child_pgid` was never published!
             _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
             self.assertTrue(wdir.is_dir())
             worker_stop.write_text("1", encoding="ascii")
             end2 = time.monotonic() + 5.0
-            while time.monotonic() < end2:
-                try:
-                    os.kill(wpid, 0)
-                    time.sleep(0.02)
-                except ProcessLookupError:
-                    wpid = None
-                    break
+            while not worker_exited.exists() and time.monotonic() < end2:
+                time.sleep(0.02)
+            self.assertTrue(worker_exited.is_file())
             # Once a NEW boot arrives, ambiguous `launching` dirs from the old boot ARE reclaimed!
             with mock.patch.object(_DV, "_get_device_boot_epoch", return_value="11111111-1111-4111-8111-111111111111"):
                 _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
@@ -19615,11 +19605,9 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertFalse(wdir.exists())
         finally:
             worker_stop.write_text("1", encoding="ascii")
-            if wpid is not None:
-                try:
-                    os.kill(wpid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            end_fin = time.monotonic() + 3.0
+            while not worker_exited.exists() and time.monotonic() < end_fin:
+                time.sleep(0.02)
 
     def test_r30_h6_versioned_namespace_and_positive_registration_preserve_legacy_and_unregistered_dirs(self) -> None:
         from unittest import mock
@@ -24108,18 +24096,32 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             extra_inheritable_r: int | None = None,
             extra_inheritable_w: int | None = None,
         ) -> tuple[bytes, int, bool]:
-            """Spawn pin-helper script with bounded readiness wait, sole ownership of `extra_inheritable_w`, live-EOF check before DONE, and guaranteed reap (R42 L1 + R41 L1 + R40 L1)."""
+            """Spawn pin-helper script with guarded sole ownership of EVERY acquired fd on entry, live-EOF check before DONE, and guaranteed reap (R43 L1 + R42 L1 + R41 L1)."""
+            owned_fds: set[int] = set()
+            if extra_inheritable_w is not None:
+                owned_fds.add(extra_inheritable_w)
             owned_extra_w: int | None = extra_inheritable_w
-            ctrl_r, ctrl_w = os.pipe()
-            ack_r, ack_w = os.pipe()
-            dfd_tmp = os.open(os.fspath(self.td), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_CLOEXEC)
             pid_h: int | None = None
             reaped = False
             live_eof_observed = False
+
+            def _close_owned(fd: int) -> None:
+                owned_fds.discard(fd)
+                os.close(fd)
+
             try:
+                ctrl_r, ctrl_w = os.pipe()
+                owned_fds.update((ctrl_r, ctrl_w))
+                ack_r, ack_w = os.pipe()
+                owned_fds.update((ack_r, ack_w))
+                dfd_tmp = os.open(os.fspath(self.td), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_CLOEXEC)
+                owned_fds.add(dfd_tmp)
                 src_dfd = fcntl.fcntl(dfd_tmp, fcntl.F_DUPFD_CLOEXEC, 10)
+                owned_fds.add(src_dfd)
                 src_cr = fcntl.fcntl(ctrl_r, fcntl.F_DUPFD_CLOEXEC, 11)
+                owned_fds.add(src_cr)
                 src_aw = fcntl.fcntl(ack_w, fcntl.F_DUPFD_CLOEXEC, 12)
+                owned_fds.add(src_aw)
                 try:
                     pid_h = os.posix_spawn(
                         sys.executable,
@@ -24136,11 +24138,11 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     )
                 finally:
                     for fd_x in (src_dfd, src_cr, src_aw, ctrl_r, ack_w):
-                        os.close(fd_x)
-                if not expect_ready:
+                        if fd_x in owned_fds:
+                            _close_owned(fd_x)
+                if not expect_ready and ctrl_w in owned_fds:
                     # R39 L1: Close ctrl_w immediately so a buggy helper can NEVER deadlock waitpid!
-                    os.close(ctrl_w)
-                    ctrl_w = -1
+                    _close_owned(ctrl_w)
                 ready_data = b""
                 dl_r = time.monotonic() + 5.0
                 while len(ready_data) < 32 and time.monotonic() < dl_r:
@@ -24154,8 +24156,8 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     if b"\n" in ready_data:
                         break
                 if owned_extra_w is not None and extra_inheritable_r is not None and expect_ready:
-                    # R42 L1 + R41 L1 + R40 L1: Harness holds sole ownership of `owned_extra_w` on entry, closes it
-                    # once (clearing `owned_extra_w = None` immediately), and records `reaped = True` before raising
+                    # R43 L1 + R42 L1 + R41 L1: Harness holds sole ownership of `owned_extra_w` on entry, closes it
+                    # once (removing it from `owned_fds` immediately), and records `reaped = True` before raising
                     # if either liveness probe consumes an early exit!
                     wp_before, _ = os.waitpid(pid_h, os.WNOHANG)
                     if wp_before == pid_h:
@@ -24163,20 +24165,19 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     self.assertEqual(wp_before, 0, "helper must still be alive before EOF check!")
                     fd_to_close = owned_extra_w
                     owned_extra_w = None
-                    os.close(fd_to_close)
+                    _close_owned(fd_to_close)
                     if _DV._poll_fd_readable(extra_inheritable_r, 2.0) and os.read(extra_inheritable_r, 1) == b"":
                         wp_after, _ = os.waitpid(pid_h, os.WNOHANG)
                         if wp_after == pid_h:
                             reaped = True
                         self.assertEqual(wp_after, 0, "helper must still be alive after observing EOF!")
                         live_eof_observed = True
-                if expect_ready and ctrl_w >= 0:
+                if expect_ready and ctrl_w in owned_fds:
                     try:
                         os.write(ctrl_w, b"DONE\n")
                     except OSError:
                         pass
-                    os.close(ctrl_w)
-                    ctrl_w = -1
+                    _close_owned(ctrl_w)
                 # Bounded reap loop!
                 exit_code = -999
                 dl_w = time.monotonic() + 5.0
@@ -24189,12 +24190,6 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     time.sleep(0.02)
                 return ready_data, exit_code, live_eof_observed
             finally:
-                if owned_extra_w is not None:
-                    try:
-                        os.close(owned_extra_w)
-                    except OSError:
-                        pass
-                    owned_extra_w = None
                 if pid_h is not None and not reaped:
                     try:
                         os.kill(pid_h, signal.SIGKILL)
@@ -24204,12 +24199,12 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                         os.waitpid(pid_h, 0)
                     except OSError:
                         pass
-                for fd_y in (ctrl_w, ack_r, dfd_tmp):
-                    if fd_y >= 0:
-                        try:
-                            os.close(fd_y)
-                        except OSError:
-                            pass
+                for fd_rem in list(owned_fds):
+                    owned_fds.discard(fd_rem)
+                    try:
+                        os.close(fd_rem)
+                    except OSError:
+                        pass
 
         # Subcase C (R39 L1 + R38 M1): If BOTH procfs scan AND kernel `close_range` fail, pin helper MUST refuse
         # readiness (exit 125 without writing READY) with bounded deadline and zero hang risk!
@@ -24393,6 +24388,39 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             if pw_g >= 0:
                 os.close(pw_g)
             os.close(pr_g)
+
+        # Subcase H (R43 L1): Failure on the 2nd `os.pipe()` inside `_run_helper_script_bounded` MUST close
+        # the transferred `extra_inheritable_w` AND the 1st pipe ends, leaving the open fd count unchanged!
+        fds_before_h = len(os.listdir("/proc/self/fd"))
+        pr_h, pw_h0 = os.pipe()
+        pw_h = fcntl.fcntl(pw_h0, fcntl.F_DUPFD, 29)
+        os.close(pw_h0)
+        os.set_inheritable(pw_h, True)
+        orig_pipe_h = os.pipe
+        pipe_calls_h = [0]
+
+        def _fail_second_pipe_h() -> tuple[int, int]:
+            pipe_calls_h[0] += 1
+            if pipe_calls_h[0] == 2:
+                raise OSError(errno.EMFILE, "simulated second pipe failure")
+            return orig_pipe_h()
+
+        try:
+            w_hand_h = pw_h
+            pw_h = -1
+            with (
+                mock.patch.object(os, "pipe", side_effect=_fail_second_pipe_h),
+                self.assertRaises(OSError) as cm_h,
+            ):
+                _run_helper_script_bounded(
+                    "pass", expect_ready=True, extra_inheritable_r=pr_h, extra_inheritable_w=w_hand_h
+                )
+            self.assertEqual(cm_h.exception.errno, errno.EMFILE)
+        finally:
+            if pw_h >= 0:
+                os.close(pw_h)
+            os.close(pr_h)
+        self.assertEqual(len(os.listdir("/proc/self/fd")), fds_before_h)
 
     def test_r38_h2_retired_cleanup_nonrecursive_preserves_late_arriving_sentinel(self) -> None:
         from unittest import mock
@@ -25379,6 +25407,180 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         # Caller reaps the helper PID returned on the error!
         wp, _ = os.waitpid(exc.details["pin_helper_pid"], 0)
         self.assertEqual(wp, spawned[0])
+
+    def test_r43_m1_linux_final_cleanup_details_strip_obsolete_targets_and_report_reaped_leader_with_worker(self) -> None:
+        from unittest import mock
+
+        if sys.platform != "linux":
+            self.skipTest("Linux teardown final cleanup details test is Linux-specific")
+
+        st, _ = self._init_consented_device("state_r43_m1")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r43_m1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r43_m1_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        # Subcase A: Initial cancellation is inconclusive (records command_pid, command_pgid, staging_dir), then
+        # teardown reaps the exited command, confirms pgroup is dead, removes staging, AND synchronous pin_helper
+        # wait is inconclusive + reaper admission fails -> MUST strip obsolete command_pid/command_pgid/staging_dir
+        # and return ONLY the actionable pending-helper cleanup fields!
+        stg_root_a = self.td / "r43_m1_stg_a"
+        stg_root_a.mkdir(mode=0o700)
+        orig_poll = _DV._poll_fd_readable
+        orig_waitpid = _DV.os.waitpid
+        orig_spawn = _DV.os.posix_spawn
+        poll_calls_a = [0]
+        spawned_a: list[int] = []
+        sync_eagain_a = [False]
+
+        def _timeout_exec_a(fd: int, timeout_s: float) -> bool:
+            poll_calls_a[0] += 1
+            if poll_calls_a[0] == 3:
+                return False
+            return orig_poll(fd, timeout_s)
+
+        def _track_spawn_a(*args: Any, **kwargs: Any) -> int:
+            pid = orig_spawn(*args, **kwargs)
+            spawned_a.append(pid)
+            return pid
+
+        def _kill_leave_zombie_a(pgid: int, proc: subprocess.Popen[Any]) -> bool:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            dl_z = time.monotonic() + 2.0
+            while time.monotonic() < dl_z:
+                try:
+                    st_txt = Path(f"/proc/{proc.pid}/stat").read_text(encoding="ascii", errors="ignore")
+                    rp = st_txt.rfind(")")
+                    if rp != -1 and st_txt[rp + 2 : rp + 3] == "Z":
+                        break
+                except OSError:
+                    break
+                time.sleep(0.01)
+            return False
+
+        def _fail_sync_wait_a(pid: int, options: int) -> tuple[int, int]:
+            if options == 0 and spawned_a and pid == spawned_a[0] and not sync_eagain_a[0]:
+                sync_eagain_a[0] = True
+                raise OSError(errno.EAGAIN, "inconclusive sync waitpid")
+            return orig_waitpid(pid, options)
+
+        with (
+            mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(stg_root_a)}),
+            mock.patch.object(_DV, "_poll_fd_readable", side_effect=_timeout_exec_a),
+            mock.patch.object(_DV, "_terminate_process_group", side_effect=_kill_leave_zombie_a),
+            mock.patch.object(_DV.os, "posix_spawn", side_effect=_track_spawn_a),
+            mock.patch.object(_DV.os, "waitpid", side_effect=_fail_sync_wait_a),
+            mock.patch.object(_DV._CHILD_REAPER, "accept", side_effect=RuntimeError("reaper admission failed")),
+            self.assertRaises(_DV.DeviceValidateError) as cm_a,
+        ):
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", "import time; time.sleep(30)"],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        exc_a = cm_a.exception
+        self.assertEqual(exc_a.code, "timeout")
+        self.assertIsInstance(exc_a.details, dict)
+        assert exc_a.details is not None
+        self.assertFalse(exc_a.details["cancellation_pending"])
+        self.assertTrue(exc_a.details["command_started"])
+        self.assertTrue(exc_a.details["command_reaped"])
+        self.assertTrue(exc_a.details["pin_helper_reap_pending"])
+        self.assertEqual(exc_a.details["pin_helper_pid"], spawned_a[0])
+        self.assertFalse(exc_a.details["reaper_assigned"])
+        self.assertEqual(exc_a.details["reaper_owner"], "caller")
+        # Obsolete targets from the earlier inconclusive cancellation MUST be absent!
+        self.assertNotIn("command_pid", exc_a.details)
+        self.assertNotIn("command_pgid", exc_a.details)
+        self.assertNotIn("staging_dir", exc_a.details)
+        ns_a = stg_root_a / f"{_DV._RUN_STAGING_NS_PREFIX}{os.geteuid()}"
+        self.assertEqual([p for p in ns_a.iterdir() if p.name.startswith("run-")], [])
+        wp_a, _ = os.waitpid(exc_a.details["pin_helper_pid"], 0)
+        self.assertEqual(wp_a, spawned_a[0])
+
+        # Subcase B: Reaped leader with a surviving same-pgroup worker during an inconclusive cancellation ->
+        # teardown reaps the exited leader (`command_reaped=True`, `command_pid` absent!) while keeping
+        # `command_pgid`, `staging_dir`, `pin_helper_reap_pending=True`, and `pin_helper_pid`!
+        stg_root_b = self.td / "r43_m1_stg_b"
+        stg_root_b.mkdir(mode=0o700)
+        worker_ready_b = self.td / "r43_m1_b_ready"
+        worker_stop_b = self.td / "r43_m1_b_stop"
+        worker_exited_b = self.td / "r43_m1_b_exited"
+        worker_code_b = (
+            "import pathlib, time\n"
+            f"pathlib.Path({str(worker_ready_b)!r}).write_text('1', encoding='ascii')\n"
+            f"stop = pathlib.Path({str(worker_stop_b)!r})\n"
+            "end = time.monotonic() + 15.0\n"
+            "while not stop.exists() and time.monotonic() < end: time.sleep(0.02)\n"
+            f"pathlib.Path({str(worker_exited_b)!r}).write_text('1', encoding='ascii')\n"
+        )
+        launcher_code_b = (
+            "import subprocess, sys\n"
+            f"subprocess.Popen([sys.executable, '-I', '-S', '-c', {worker_code_b!r}], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        )
+        poll_calls_b = [0]
+
+        def _timeout_exec_b(fd: int, timeout_s: float) -> bool:
+            poll_calls_b[0] += 1
+            if poll_calls_b[0] == 3:
+                return False
+            return orig_poll(fd, timeout_s)
+
+        def _wait_worker_and_leader_zombie_b(pgid: int, proc: subprocess.Popen[Any]) -> bool:
+            # Wait for launcher to spawn worker and exit (becoming zombie without reaping!) while worker stays alive.
+            dl_b = time.monotonic() + 5.0
+            while time.monotonic() < dl_b:
+                if worker_ready_b.exists():
+                    try:
+                        st_txt = Path(f"/proc/{proc.pid}/stat").read_text(encoding="ascii", errors="ignore")
+                        rp = st_txt.rfind(")")
+                        if rp != -1 and st_txt[rp + 2 : rp + 3] == "Z":
+                            break
+                    except OSError:
+                        break
+                time.sleep(0.01)
+            return False
+
+        try:
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(stg_root_b)}),
+                mock.patch.object(_DV, "_poll_fd_readable", side_effect=_timeout_exec_b),
+                mock.patch.object(_DV, "_terminate_process_group", side_effect=_wait_worker_and_leader_zombie_b),
+                self.assertRaises(_DV.DeviceValidateError) as cm_b,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    command=[sys.executable, "-I", "-S", "-c", launcher_code_b],
+                    verified_policy_env_contract=True,
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            exc_b = cm_b.exception
+            self.assertEqual(exc_b.code, "timeout")
+            self.assertIsInstance(exc_b.details, dict)
+            assert exc_b.details is not None
+            self.assertTrue(exc_b.details["cancellation_pending"])
+            self.assertTrue(exc_b.details["command_started"])
+            self.assertTrue(exc_b.details["command_reaped"], "leader exited and was reaped by teardown!")
+            self.assertNotIn("command_pid", exc_b.details, "already-reaped leader PID must not be advertised as pending reap!")
+            self.assertIsInstance(exc_b.details["command_pgid"], int)
+            self.assertTrue(exc_b.details["pin_helper_reap_pending"])
+            self.assertIsInstance(exc_b.details["pin_helper_pid"], int)
+            self.assertTrue(exc_b.details["reaper_assigned"])
+            self.assertEqual(exc_b.details["reaper_owner"], "tendcf_reaper")
+            self.assertTrue(Path(exc_b.details["staging_dir"]).is_dir())
+        finally:
+            worker_stop_b.write_text("1", encoding="ascii")
+            end_b = time.monotonic() + 5.0
+            while not worker_exited_b.exists() and time.monotonic() < end_b:
+                time.sleep(0.02)
 
     def test_r37_m2_linux_partial_descriptor_allocation_emfile_leaks_zero_fds(self) -> None:
         from unittest import mock

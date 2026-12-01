@@ -18425,42 +18425,82 @@ def run_converge(
                         expected_root_ino=run_dir_ino,
                         expected_cfkey_scratch_ino=run_cfkey_scratch_ino,
                     )
-                # R42 M1 + R41 M2 + R40 M3: Reconcile ANY outgoing `DeviceValidateError` against the FINAL teardown
-                # disposition so pending helper cleanup is NEVER hidden (including startup readiness refusal before
-                # any command started, immediately confirmed command cancellation, or teardown-resolved cancellation)!
+                # R43 M1 + R42 M1 + R41 M2 + R40 M3: Build cleanup details strictly from the FINAL command, group,
+                # and helper states (stripping obsolete cleanup keys while preserving any unrelated error details!).
+                _cleanup_keys = (
+                    "cancellation_pending",
+                    "command_started",
+                    "command_reaped",
+                    "command_pid",
+                    "command_pgid",
+                    "staging_dir",
+                    "pin_helper_reap_pending",
+                    "pin_helper_pid",
+                    "reaper_assigned",
+                    "reaper_owner",
+                )
+                leader_reaped = command_started and (proc is None or proc.returncode is not None)
                 if pgroup_dead and unconfirmed_cancel_exc is not None and handed_off_pin_pid is None:
-                    unconfirmed_cancel_exc.details = None
+                    if isinstance(unconfirmed_cancel_exc.details, dict):
+                        cleaned_d = {k: v for k, v in unconfirmed_cancel_exc.details.items() if k not in _cleanup_keys}
+                        unconfirmed_cancel_exc.details = cleaned_d or None
+                    else:
+                        unconfirmed_cancel_exc.details = None
                     if unconfirmed_cancel_base_msg is not None:
                         unconfirmed_cancel_exc.args = (
                             f"{unconfirmed_cancel_base_msg}; process group terminated and reaped during teardown",
                         )
-                if isinstance(outgoing_exc, DeviceValidateError) and handed_off_pin_pid is not None:
+                if isinstance(outgoing_exc, DeviceValidateError) and (handed_off_pin_pid is not None or not pgroup_dead):
+                    preserved_unrelated = (
+                        {k: v for k, v in outgoing_exc.details.items() if k not in _cleanup_keys}
+                        if isinstance(outgoing_exc.details, dict)
+                        else {}
+                    )
                     if pgroup_dead:
-                        out_details = dict(outgoing_exc.details) if isinstance(outgoing_exc.details, dict) else {}
-                        out_details.update(
-                            {
-                                "cancellation_pending": False,
-                                "command_started": command_started,
-                                "command_reaped": command_started,
-                                "pin_helper_reap_pending": True,
-                                "pin_helper_pid": handed_off_pin_pid,
-                                "reaper_assigned": pin_helper_reaper_assigned,
-                                "reaper_owner": "tendcf_reaper" if pin_helper_reaper_assigned else "caller",
-                            }
-                        )
+                        # Group is definitively dead and staging was removed: strip obsolete command/group/staging
+                        # targets and emit ONLY the actionable pending-helper cleanup fields!
+                        out_details: dict[str, Any] = {
+                            **preserved_unrelated,
+                            "cancellation_pending": False,
+                            "command_started": command_started,
+                            "command_reaped": leader_reaped,
+                            "pin_helper_reap_pending": True,
+                            "pin_helper_pid": handed_off_pin_pid,
+                            "reaper_assigned": pin_helper_reaper_assigned,
+                            "reaper_owner": "tendcf_reaper" if pin_helper_reaper_assigned else "caller",
+                        }
                         outgoing_exc.details = out_details
                         if outgoing_exc is unconfirmed_cancel_exc and unconfirmed_cancel_base_msg is not None:
                             outgoing_exc.args = (
                                 f"{unconfirmed_cancel_base_msg}; command reaped during teardown, pin helper {handed_off_pin_pid} reap pending",
                             )
                     else:
-                        out_details = dict(outgoing_exc.details) if isinstance(outgoing_exc.details, dict) else {}
-                        out_details.setdefault("command_started", command_started)
-                        out_details.setdefault("pin_helper_pid", handed_off_pin_pid)
-                        out_details.setdefault("reaper_assigned", pin_helper_reaper_assigned)
-                        out_details.setdefault(
-                            "reaper_owner", "tendcf_reaper" if pin_helper_reaper_assigned else "caller"
+                        # Group is still live at teardown: expose exact final command/leader/group/helper states!
+                        eff_reaper_assigned = (
+                            pin_helper_reaper_assigned
+                            if handed_off_pin_pid is not None
+                            else bool(
+                                isinstance(unconfirmed_cancel_details, dict)
+                                and unconfirmed_cancel_details.get("reaper_assigned", False)
+                            )
                         )
+                        out_details = {
+                            **preserved_unrelated,
+                            "cancellation_pending": True,
+                            "command_started": command_started,
+                            "command_reaped": leader_reaped,
+                            "pin_helper_reap_pending": handed_off_pin_pid is not None,
+                            "reaper_assigned": eff_reaper_assigned,
+                            "reaper_owner": "tendcf_reaper" if eff_reaper_assigned else "caller",
+                        }
+                        if proc is not None:
+                            out_details["command_pgid"] = proc.pid
+                            if not leader_reaped:
+                                out_details["command_pid"] = proc.pid
+                        if run_policy_outer is not None:
+                            out_details["staging_dir"] = os.fspath(run_policy_outer)
+                        if handed_off_pin_pid is not None:
+                            out_details["pin_helper_pid"] = handed_off_pin_pid
                         outgoing_exc.details = out_details
             finally:
                 if run_dfd is not None:
