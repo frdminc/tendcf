@@ -15095,6 +15095,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
     def test_r23_m3_fork_during_anchor_lock_acquisition_does_not_inherit_unregistered_fd(self) -> None:
         if not hasattr(os, "fork"):
             self.skipTest("POSIX os.fork() unavailable")
+        import select
         import signal
         import threading
         import warnings
@@ -15108,10 +15109,10 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         if p1 == 0:
             os.close(r_pid)
             try:
+                os.setpgrp()
                 orig_open = os.open
                 open_entered = threading.Event()
                 fork_started = threading.Event()
-                lock_acquired = threading.Event()
                 gc_pid_box: list[int] = []
 
                 def _fork_worker() -> None:
@@ -15129,10 +15130,6 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 def _wrapped_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
                     fd_out = orig_open(path, flags, *args, **kwargs)
                     if path == raw_anc.lock_path.name:
-                        # We are INSIDE `with _ANCHOR_LOCK_FDS_LOCK:` right after `os.open` and BEFORE
-                        # `_ANCHOR_LOCK_OPEN_FDS.add(fd)`! Trigger a concurrent `os.fork()` thread now:
-                        # `_anchor_lock_before_fork` MUST wait until `_ANCHOR_LOCK_FDS_LOCK` releases AFTER
-                        # registration, so the grandchild closes `fd_out` cleanly!
                         open_entered.set()
                         fork_started.wait(timeout=2.0)
                         time.sleep(0.05)
@@ -15142,30 +15139,57 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 tf.start()
                 with mock.patch.object(os, "open", _wrapped_open):
                     with raw_anc.locked(timeout_seconds=5.0):
-                        lock_acquired.set()
                         tf.join(timeout=5.0)
                         os.write(w_pid, f"{gc_pid_box[0]}\n".encode("ascii"))
                         os.close(w_pid)
-                        # Parent dies abruptly while holding `flock` and while grandchild stays alive!
                         os._exit(0)
             except BaseException:
                 os._exit(99)
 
         os.close(w_pid)
         gc_pid = 0
+        p1_reaped = False
         try:
+            ready, _, _ = select.select([r_pid], [], [], 5.0)
+            self.assertTrue(ready, "timed out waiting for child process during anchor lock acquisition")
             raw = os.read(r_pid, 64).decode("ascii").strip()
-            os.close(r_pid)
-            _, st1 = os.waitpid(p1, 0)
+            deadline = time.monotonic() + 5.0
+            st1 = -1
+            while time.monotonic() < deadline:
+                wpid, wstatus = os.waitpid(p1, os.WNOHANG)
+                if wpid == p1:
+                    st1 = wstatus
+                    p1_reaped = True
+                    break
+                time.sleep(0.02)
+            self.assertTrue(p1_reaped, "timed out waiting for forked parent process to exit")
             self.assertEqual(st1, 0)
             gc_pid = int(raw)
             os.kill(gc_pid, 0)  # Grandchild is still alive!
             with raw_anc.locked(timeout_seconds=1.0):
                 pass
         finally:
+            try:
+                os.close(r_pid)
+            except OSError:
+                pass
+            for target_pg in (-p1,):
+                try:
+                    os.kill(target_pg, signal.SIGKILL)
+                except OSError:
+                    pass
             if gc_pid > 0:
                 try:
                     os.kill(gc_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if not p1_reaped:
+                try:
+                    os.kill(p1, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    os.waitpid(p1, 0)
                 except OSError:
                     pass
 
@@ -15212,6 +15236,620 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     now=t2,
                 )
             self.assertEqual(cm_bad.exception.code, "recovery_destination_mismatch")
+
+    @staticmethod
+    def _snapshot_tree_bytes(root: Path) -> dict[str, bytes | str]:
+        snap: dict[str, bytes | str] = {}
+        for dirpath, dirnames, filenames in os.walk(os.fspath(root)):
+            dirnames.sort()
+            filenames.sort()
+            rel_dir = os.path.relpath(dirpath, os.fspath(root))
+            for d in dirnames:
+                p = Path(dirpath) / d
+                rel = d if rel_dir == "." else f"{rel_dir}/{d}"
+                snap[rel + "/"] = os.readlink(os.fspath(p)) if p.is_symlink() else "DIR"
+            for f in filenames:
+                p = Path(dirpath) / f
+                rel = f if rel_dir == "." else f"{rel_dir}/{f}"
+                snap[rel] = os.readlink(os.fspath(p)) if p.is_symlink() else p.read_bytes()
+        return snap
+
+    def test_r24_h1_inconclusive_dir_lookup_does_not_void_healthy_store(self) -> None:
+        from unittest import mock
+
+        st, anc = self._init_consented_device("state_r24_h1")
+        g1 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--v1"],
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r1 = _cut_release(self.td / "r24_h1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--v2"],
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r2 = _cut_release(self.td / "r24_h1_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        proj = self.td / "r24_h1_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+        en = _DV.issue_enrollment_nonce_for_device(
+            st,
+            grant_id="r24-h1-grant",
+            mode="standing-approval",
+            covered_signers=[self.advisor_key],
+            grant_class="ordinary",
+            developer_mode=False,
+            ceremony_level="ordinary",
+            not_after="2027-01-01T00:00:00Z",
+            allow_same_fs_anchor=True,
+            now=NOW,
+        )
+        en_rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-enrollment",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "grant_id": "r24-h1-grant",
+                "generation": 1,
+                "grant_state": "active",
+                "nonce": en["nonce"],
+                "mode": "standing-approval",
+                "covered_signers": [self.advisor_key],
+                "class": "ordinary",
+                "developer_mode": False,
+                "not_after": "2027-01-01T00:00:00Z",
+            },
+        )
+        _DV.enroll_standing_grant(st, record_bytes=en_rec, allow_same_fs_anchor=True, now=NOW)
+        anc_before = anc.read_bytes()
+
+        orig_lstat = os.lstat
+
+        for fail_name in ("approval", "replay-store"):
+            def _eio_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                if path == fail_name and kwargs.get("dir_fd") is not None:
+                    raise OSError(errno.EIO, f"transient EIO on {fail_name}")
+                return orig_lstat(path, *args, **kwargs)
+
+            with mock.patch.object(os, "lstat", _eio_lstat):
+                with self.assertRaises(_DV.DeviceValidateError) as cm_eio:
+                    _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=NOW + datetime.timedelta(minutes=2))
+            self.assertEqual(cm_eio.exception.code, "store_unreadable")
+            self.assertEqual(anc.read_bytes(), anc_before)
+
+        # Once filesystem recovers, original intact grants & ordinary propose still work!
+        st_rep = _DV.get_device_status(st, allow_same_fs_anchor=True, now=NOW + datetime.timedelta(minutes=3))
+        self.assertEqual(st_rep["status"], "ok")
+        self.assertEqual(st_rep["approval_store"]["active_grants"], 1)
+        self.assertEqual(
+            _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=NOW + datetime.timedelta(minutes=3))["status"],
+            "proposed",
+        )
+
+    def test_r24_h2_mount_change_before_or_during_ordinary_token_rotation_cannot_commit_wrong_volume(self) -> None:
+        from unittest import mock
+
+        mount_path, anc = self._init_consented_device("state_r24_h2_mount")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r24_h2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r24_h2_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        self._adopt_v1(mount_path, rel_dir=r1, proj_out=self.td / "r24_h2_proj.json")
+        t2 = NOW + datetime.timedelta(minutes=5)
+
+        # Prepare a clone `vol_other` carrying the EXACT same active token (worst-case post-rotation clone!).
+        vol_other = self.td / "r24_h2_vol_other"
+        vol_saved = self.td / "r24_h2_vol_saved"
+        shutil.copytree(mount_path, vol_other, symlinks=True)
+        os.chmod(os.fspath(vol_other), 0o700)
+        other_snap_before = self._snapshot_tree_bytes(vol_other)
+        anc_before = anc.read_bytes()
+
+        # Subcase A: Mount swaps AFTER candidate `replay-store.v<N+1>.json` is written on `mount_path`,
+        # right BEFORE `_StrictFileRollbackAnchor.write` opens `state_dir`!
+        orig_write = _DV._StrictFileRollbackAnchor.write
+        swapped_a = [False]
+
+        def _swap_before_write(self_anc: Any, state: Any) -> None:
+            if not swapped_a[0]:
+                swapped_a[0] = True
+                mount_path.rename(vol_saved)
+                vol_other.rename(mount_path)
+            return orig_write(self_anc, state)
+
+        try:
+            with mock.patch.object(_DV._StrictFileRollbackAnchor, "write", _swap_before_write):
+                with self.assertRaises(_DV.DeviceValidateError) as cm_a:
+                    _DV.propose_release(mount_path, release_source=r2, allow_same_fs_anchor=True, now=t2)
+            self.assertEqual(cm_a.exception.code, "anchor_state_changed")
+            self.assertTrue(swapped_a[0])
+            self.assertEqual(anc.read_bytes(), anc_before)
+            self.assertEqual(self._snapshot_tree_bytes(mount_path), other_snap_before)
+        finally:
+            if swapped_a[0]:
+                mount_path.rename(vol_other)
+                vol_saved.rename(mount_path)
+
+        # Subcase B: Mount swaps INSIDE `_write_locked` AFTER `_read_state_authority_tokens_at_dfd`,
+        # right BEFORE staging the next token!
+        orig_write_locked = _DV._StrictFileRollbackAnchor._write_locked
+        orig_read_toks = _DV._read_state_authority_tokens_at_dfd
+        in_wl_b = [False]
+        swapped_b = [False]
+
+        def _wrap_wl_b(self_anc: Any, *args: Any, **kwargs: Any) -> Any:
+            in_wl_b[0] = True
+            try:
+                return orig_write_locked(self_anc, *args, **kwargs)
+            finally:
+                in_wl_b[0] = False
+
+        def _swap_before_stage(sfd: int, *, expected_host_key: str | None = None) -> Any:
+            res = orig_read_toks(sfd, expected_host_key=expected_host_key)
+            if in_wl_b[0] and not swapped_b[0]:
+                swapped_b[0] = True
+                mount_path.rename(vol_saved)
+                vol_other.rename(mount_path)
+            return res
+
+        try:
+            with (
+                mock.patch.object(_DV._StrictFileRollbackAnchor, "_write_locked", _wrap_wl_b),
+                mock.patch.object(_DV, "_read_state_authority_tokens_at_dfd", _swap_before_stage),
+            ):
+                with self.assertRaises(_DV.DeviceValidateError) as cm_b:
+                    _DV.propose_release(mount_path, release_source=r2, allow_same_fs_anchor=True, now=t2)
+            self.assertEqual(cm_b.exception.code, "anchor_state_changed")
+            self.assertTrue(swapped_b[0])
+            self.assertEqual(anc.read_bytes(), anc_before)
+            self.assertEqual(self._snapshot_tree_bytes(mount_path), other_snap_before)
+        finally:
+            if swapped_b[0]:
+                mount_path.rename(vol_other)
+                vol_saved.rename(mount_path)
+
+        # Subcase C: Mount swaps INSIDE `_write_locked` AFTER Phase 1 staging and BEFORE Phase 2 witness commit!
+        orig_write_auth = _DV._write_state_authority_at_dfd
+        in_wl_c = [False]
+        swapped_c = [False]
+
+        def _wrap_wl_c(self_anc: Any, *args: Any, **kwargs: Any) -> Any:
+            in_wl_c[0] = True
+            try:
+                return orig_write_locked(self_anc, *args, **kwargs)
+            finally:
+                in_wl_c[0] = False
+
+        def _swap_after_stage(sfd: int, host_key: str, instance_id: str, *, staged_instance_id: str | None = None) -> str:
+            res = orig_write_auth(sfd, host_key, instance_id, staged_instance_id=staged_instance_id)
+            if in_wl_c[0] and staged_instance_id is not None and not swapped_c[0]:
+                swapped_c[0] = True
+                mount_path.rename(vol_saved)
+                vol_other.rename(mount_path)
+            return res
+
+        try:
+            with (
+                mock.patch.object(_DV._StrictFileRollbackAnchor, "_write_locked", _wrap_wl_c),
+                mock.patch.object(_DV, "_write_state_authority_at_dfd", _swap_after_stage),
+            ):
+                with self.assertRaises(_DV.DeviceValidateError) as cm_c:
+                    _DV.propose_release(mount_path, release_source=r2, allow_same_fs_anchor=True, now=t2)
+            self.assertEqual(cm_c.exception.code, "anchor_state_changed")
+            self.assertTrue(swapped_c[0])
+            self.assertEqual(anc.read_bytes(), anc_before)
+            self.assertEqual(self._snapshot_tree_bytes(mount_path), other_snap_before)
+        finally:
+            if swapped_c[0]:
+                mount_path.rename(vol_other)
+                vol_saved.rename(mount_path)
+
+        # After mount restores, `mount_path` still retains its matching `instance_id` and succeeds cleanly!
+        self.assertEqual(
+            _DV.propose_release(mount_path, release_source=r2, allow_same_fs_anchor=True, now=t2)["status"],
+            "proposed",
+        )
+
+    def test_r24_h3_mount_change_after_challenge_issuance_writes_pending_token_only_to_issuing_volume(self) -> None:
+        from unittest import mock
+
+        mount_path, anc = self._init_consented_device("state_r24_h3_mount")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r24_h3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(mount_path, rel_dir=r1, proj_out=self.td / "r24_h3_proj.json")
+
+        vol_other = self.td / "r24_h3_vol_other"
+        vol_saved = self.td / "r24_h3_vol_saved"
+        shutil.copytree(mount_path, vol_other, symlinks=True)
+        os.chmod(os.fspath(vol_other), 0o700)
+        shutil.rmtree(vol_other / "approval")
+        (vol_other / "consent-authority.json").unlink(missing_ok=True)
+        (vol_other / "consent-authority.pending.json").unlink(missing_ok=True)
+        other_snap_before = self._snapshot_tree_bytes(vol_other)
+
+        shutil.rmtree(mount_path / "approval")
+        t2 = NOW + datetime.timedelta(minutes=5)
+        orig_issue = _DV._StrictFileRollbackAnchor.issue_recovery_challenge
+        swapped = [False]
+
+        def _swap_after_issue(self_anc: Any, *args: Any, **kwargs: Any) -> Any:
+            res = orig_issue(self_anc, *args, **kwargs)
+            if not swapped[0]:
+                swapped[0] = True
+                mount_path.rename(vol_saved)
+                vol_other.rename(mount_path)
+            return res
+
+        try:
+            with mock.patch.object(_DV._StrictFileRollbackAnchor, "issue_recovery_challenge", _swap_after_issue):
+                ch = _DV.issue_recovery_nonce_for_device(
+                    mount_path, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2
+                )
+            self.assertTrue(swapped[0])
+            # Replacement `vol_other` (now at `mount_path`) MUST stay byte-for-byte identical (NO pending token)!
+            self.assertEqual(self._snapshot_tree_bytes(mount_path), other_snap_before)
+            self.assertFalse((mount_path / "consent-authority.pending.json").exists())
+            # Original issuing volume (`vol_saved`) received `consent-authority.pending.json`!
+            self.assertTrue((vol_saved / "consent-authority.pending.json").exists())
+            # Delivering signed record against replacement `vol_other` at `mount_path` MUST refuse!
+            rec = _sign_approval_record(
+                self.owner_seed,
+                {
+                    "schema_version": 9,
+                    "record_kind": "per-change",
+                    "host": HOST_KEY,
+                    "signer": self.owner_key,
+                    "sig_alg": "ed25519",
+                    "approval_seq": 1,
+                    "verdict": "accept",
+                    "ceremony_class": "baseline",
+                    "nonce": ch["nonce"],
+                    "proposed_sha256": ch["baseline_sha256"],
+                    "briefing_sha256": ch["recovery_action_sha256"],
+                },
+            )
+            with self.assertRaises(_DV.DeviceValidateError) as cm_deliv:
+                _DV.recover_approval_store(
+                    mount_path,
+                    record_bytes=rec,
+                    recovery_epoch=ch["recovery_epoch"],
+                    rollback_anchor_path=anc,
+                    allow_same_fs_anchor=True,
+                    now=t2,
+                )
+            self.assertEqual(cm_deliv.exception.code, "recovery_destination_mismatch")
+        finally:
+            if swapped[0]:
+                mount_path.rename(vol_other)
+                vol_saved.rename(mount_path)
+
+    def test_r24_h4_mount_change_after_candidate_publication_leaves_replacement_tree_byte_identical(self) -> None:
+        mount_path, anc = self._init_consented_device("state_r24_h4_mount")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r24_h4_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(mount_path, rel_dir=r1, proj_out=self.td / "r24_h4_proj.json")
+
+        # Prepare replacement volume `vol_other` with multiple store generations, missing enrolled marker, & `.prepared-keep`!
+        vol_other = self.td / "r24_h4_vol_other"
+        vol_saved = self.td / "r24_h4_vol_saved"
+        shutil.copytree(mount_path, vol_other, symlinks=True)
+        os.chmod(os.fspath(vol_other), 0o700)
+        (vol_other / "approval" / "replay-store" / "replay-store.v0.json").write_bytes(b'{"keep":"v0"}')
+        os.chmod(os.fspath(vol_other / "approval" / "replay-store" / "replay-store.v0.json"), 0o600)
+        (vol_other / "approval" / "replay-store" / "replay-store.v99.json").write_bytes(b'{"keep":"v99"}')
+        os.chmod(os.fspath(vol_other / "approval" / "replay-store" / "replay-store.v99.json"), 0o600)
+        (vol_other / "consent-enrolled.json").unlink(missing_ok=True)
+        prep_keep = vol_other / "gen" / ".prepared-keep"
+        prep_keep.mkdir(parents=True, mode=0o700, exist_ok=True)
+        (prep_keep / "marker.txt").write_bytes(b"preserve-me")
+        other_snap_before = self._snapshot_tree_bytes(vol_other)
+
+        # Lose store & marker in `mount_path` and add a `.prepared-stale` dir to verify cleanup happens on `vol_saved` only!
+        shutil.rmtree(mount_path / "approval")
+        (mount_path / "consent-enrolled.json").unlink(missing_ok=True)
+        prep_stale = mount_path / "gen" / ".prepared-stale"
+        prep_stale.mkdir(parents=True, mode=0o700, exist_ok=True)
+        (prep_stale / "stale.txt").write_bytes(b"remove-me")
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch = _DV.issue_recovery_nonce_for_device(mount_path, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+
+        swapped = [False]
+
+        def _swap_after_witness() -> None:
+            if not swapped[0]:
+                swapped[0] = True
+                mount_path.rename(vol_saved)
+                vol_other.rename(mount_path)
+
+        try:
+            ok = _DV.recover_approval_store(
+                mount_path,
+                record_bytes=rec,
+                recovery_epoch=ch["recovery_epoch"],
+                rollback_anchor_path=anc,
+                allow_same_fs_anchor=True,
+                now=t2,
+                after_witness_write_hook=_swap_after_witness,
+            )
+            self.assertEqual(ok["status"], "recovered")
+            self.assertTrue(swapped[0])
+            # Replacement `vol_other` (now at `mount_path`) MUST remain 100% byte-for-byte identical!
+            self.assertEqual(self._snapshot_tree_bytes(mount_path), other_snap_before)
+            # Intended volume (`vol_saved`) received marker and cleaned up its own `.prepared-stale`!
+            self.assertTrue((vol_saved / "consent-enrolled.json").exists())
+            self.assertFalse((vol_saved / "gen" / ".prepared-stale").exists())
+        finally:
+            if swapped[0]:
+                mount_path.rename(vol_other)
+                vol_saved.rename(mount_path)
+
+    def test_r24_h5_authority_transfer_before_run_launch_refuses_without_projection_or_command(self) -> None:
+        from unittest import mock
+
+        st_a, anc = self._init_consented_device("state_r24_h5_a")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r24_h5_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st_a, rel_dir=r1, proj_out=self.td / "r24_h5_proj_a.json")
+
+        st_b = self.td / "state_r24_h5_b"
+        shutil.copytree(st_a, st_b, symlinks=True)
+        os.chmod(os.fspath(st_b), 0o700)
+        shutil.rmtree(st_b / "approval")
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch_b = _DV.issue_recovery_nonce_for_device(st_b, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+        rec_b = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch_b["nonce"],
+                "proposed_sha256": ch_b["baseline_sha256"],
+                "briefing_sha256": ch_b["recovery_action_sha256"],
+            },
+        )
+
+        # Intercept `run_converge` right AFTER `_open_approval_store` passes on `st_a` and BEFORE the launch lock
+        # acquires `anchor.locked()`, transferring authority to `st_b` via owner-signed recovery!
+        orig_open = _DV._open_approval_store
+        transferred = [False]
+
+        def _transfer_after_open(*args: Any, **kwargs: Any) -> Any:
+            store_obj = orig_open(*args, **kwargs)
+            if not transferred[0]:
+                transferred[0] = True
+                ok_b = _DV.recover_approval_store(
+                    st_b,
+                    record_bytes=rec_b,
+                    recovery_epoch=ch_b["recovery_epoch"],
+                    rollback_anchor_path=anc,
+                    allow_same_fs_anchor=True,
+                    now=t2,
+                )
+                self.assertEqual(ok_b["status"], "recovered")
+            return store_obj
+
+        run_proj = self.td / "r24_h5_run_proj.json"
+        ran_marker = self.td / "r24_h5_ran.txt"
+        with mock.patch.object(_DV, "_open_approval_store", _transfer_after_open):
+            with self.assertRaises(_DV.DeviceValidateError) as cm_run:
+                _DV.run_converge(
+                    st_a,
+                    projection_out=run_proj,
+                    command=[sys.executable, "-c", f"open({str(ran_marker)!r}, 'w').write('ran')"],
+                    rollback_anchor_path=anc,
+                    allow_same_fs_anchor=True,
+                )
+        self.assertTrue(transferred[0])
+        self.assertEqual(cm_run.exception.code, "anchor_authority_mismatch")
+        self.assertFalse(run_proj.exists())
+        self.assertFalse(ran_marker.exists())
+        self.assertEqual(_DV.get_device_status(st_b, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)["status"], "ok")
+
+    def test_r24_m1_repeated_missing_dir_observation_preserves_active_recovery_challenge(self) -> None:
+        st, anc = self._init_consented_device("state_r24_m1")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r24_m1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r24_m1_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        proj = self.td / "r24_m1_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+        orig_gen = json.loads(anc.read_text(encoding="utf-8"))["store_generation"]
+
+        # Delete entire `approval/` directory; first observation durably voids to `orig_gen + 1` with `directory_loss_void: True`!
+        shutil.rmtree(st / "approval")
+        t2 = NOW + datetime.timedelta(minutes=5)
+        with self.assertRaises(_DV.DeviceValidateError) as cm_obs1:
+            _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_obs1.exception.code, "approval_store_lost")
+        w1 = json.loads(anc.read_text(encoding="utf-8"))
+        self.assertEqual(w1["store_generation"], orig_gen + 1)
+        self.assertTrue(w1.get("directory_loss_void"))
+
+        # Owner issues recovery nonce (preserving `directory_loss_void: True` alongside active `recovery_challenge`).
+        ch = _DV.issue_recovery_nonce_for_device(st, allow_same_fs_anchor=True, now=t2)
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+        anc_with_challenge = anc.read_bytes()
+
+        # Intervening scheduled `run_converge` AND repeated `propose_release` MUST NOT bump generation or clear challenge!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_run:
+            _DV.run_converge(st, projection_out=proj, command=[sys.executable, "-c", "pass"], allow_same_fs_anchor=True)
+        self.assertEqual(cm_run.exception.code, "approval_store_lost")
+        with self.assertRaises(_DV.DeviceValidateError) as cm_prop2:
+            _DV.propose_release(st, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_prop2.exception.code, "approval_store_lost")
+        self.assertEqual(anc.read_bytes(), anc_with_challenge)
+
+        # Owner's original signed recovery record STILL SUCCEEDS and clears `directory_loss_void`!
+        ok = _DV.recover_approval_store(
+            st,
+            record_bytes=rec,
+            recovery_epoch=ch["recovery_epoch"],
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        self.assertEqual(ok["status"], "recovered")
+        w_after = json.loads(anc.read_text(encoding="utf-8"))
+        self.assertNotIn("directory_loss_void", w_after)
+        self.assertEqual(_DV.get_device_status(st, allow_same_fs_anchor=True, now=t2)["status"], "ok")
+
+    def test_r24_m2_status_surfaces_authority_mismatch_and_migration_required_without_mutating_tree(self) -> None:
+        st_win, anc = self._init_consented_device("state_r24_m2_win")
+        g1 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--v1"],
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r1 = _cut_release(self.td / "r24_m2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st_win, rel_dir=r1, proj_out=self.td / "r24_m2_proj.json")
+        en = _DV.issue_enrollment_nonce_for_device(
+            st_win,
+            grant_id="r24-m2-grant",
+            mode="standing-approval",
+            covered_signers=[self.advisor_key],
+            grant_class="ordinary",
+            developer_mode=False,
+            ceremony_level="ordinary",
+            not_after="2027-01-01T00:00:00Z",
+            allow_same_fs_anchor=True,
+            now=NOW,
+        )
+        en_rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-enrollment",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "grant_id": "r24-m2-grant",
+                "generation": 1,
+                "grant_state": "active",
+                "nonce": en["nonce"],
+                "mode": "standing-approval",
+                "covered_signers": [self.advisor_key],
+                "class": "ordinary",
+                "developer_mode": False,
+                "not_after": "2027-01-01T00:00:00Z",
+            },
+        )
+        _DV.enroll_standing_grant(st_win, record_bytes=en_rec, allow_same_fs_anchor=True, now=NOW)
+
+        # Strip pins to simulate unmigrated R20 witness, clone to `st_clone`!
+        w_unp = json.loads(anc.read_text(encoding="utf-8"))
+        w_unp.pop("pinned_store_dir_sha256", None)
+        w_unp.pop("pinned_state_instance_sha256", None)
+        anc.write_bytes(_AE.jcs_dumps(w_unp))
+        os.chmod(os.fspath(anc), 0o600)
+        (st_win / "consent-authority.json").unlink()
+
+        st_clone = self.td / "state_r24_m2_clone"
+        shutil.copytree(st_win, st_clone, symlinks=True)
+        os.chmod(os.fspath(st_clone), 0o700)
+
+        # 1. Unmigrated volume MUST report `migration_required` without mutating state tree or anchor!
+        win_snap_unp = self._snapshot_tree_bytes(st_win)
+        anc_bytes_unp = anc.read_bytes()
+        rep_unp = _DV.get_device_status(st_win, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=NOW)
+        self.assertEqual(rep_unp["status"], "migration_required")
+        self.assertFalse(rep_unp["integrity_verified"])
+        self.assertEqual(rep_unp["approval_store"]["authority_status"], "migration_required")
+        self.assertEqual(rep_unp["approval_store"]["active_grants"], 0)
+        self.assertEqual(self._snapshot_tree_bytes(st_win), win_snap_unp)
+        self.assertEqual(anc.read_bytes(), anc_bytes_unp)
+
+        # 2. Preservation migration on `st_win`: `st_clone` still has IDENTICAL store gen, digest, goal, HWM, and grant!
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch = _DV.issue_recovery_nonce_for_device(st_win, migrate_authority_pin=True, allow_same_fs_anchor=True, now=t2)
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+        ok_mig = _DV.recover_approval_store(
+            st_win,
+            record_bytes=rec,
+            recovery_epoch=ch["recovery_epoch"],
+            migrate_authority_pin=True,
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        self.assertEqual(ok_mig["status"], "recovered")
+        self.assertTrue(ok_mig["store_preserved"])
+
+        # Losing `st_clone` MUST report `authority_mismatch`, `integrity_verified: False`, `active_grants: 0`,
+        # with ZERO mutation to `st_clone` or `anc`!
+        clone_snap = self._snapshot_tree_bytes(st_clone)
+        anc_bytes_mig = anc.read_bytes()
+        rep_clone = _DV.get_device_status(st_clone, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(rep_clone["status"], "authority_mismatch")
+        self.assertFalse(rep_clone["integrity_verified"])
+        self.assertEqual(rep_clone["approval_store"]["authority_status"], "mismatch")
+        self.assertEqual(rep_clone["approval_store"]["active_grants"], 0)
+        self.assertEqual(self._snapshot_tree_bytes(st_clone), clone_snap)
+        self.assertEqual(anc.read_bytes(), anc_bytes_mig)
+
+        # Authoritative winner `st_win` reports `ok`, `integrity_verified: True`, `active_grants: 1`!
+        rep_win = _DV.get_device_status(st_win, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(rep_win["status"], "ok")
+        self.assertTrue(rep_win["integrity_verified"])
+        self.assertEqual(rep_win["approval_store"]["authority_status"], "authorized")
+        self.assertEqual(rep_win["approval_store"]["active_grants"], 1)
 
 
 if __name__ == "__main__":
