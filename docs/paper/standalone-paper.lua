@@ -8,13 +8,10 @@ local function trim(s)
   return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
-local function extract_scalar_meta(val, name)
+local function extract_text_meta(val, name)
   local t = pandoc.utils.type(val)
   if t == "string" then
     return val
-  end
-  if t == "boolean" then
-    return val and "true" or "false"
   end
   if t == "Inlines" then
     local parts = {}
@@ -24,12 +21,27 @@ local function extract_scalar_meta(val, name)
       elseif inl.t == "Space" then
         parts[#parts + 1] = " "
       else
-        error("Metadata '" .. name .. "' must be a plain scalar string (found formatted inline " .. tostring(inl.t) .. ")")
+        error("Metadata '" .. name .. "' must be a plain text string (found formatted inline " .. tostring(inl.t) .. ")")
       end
     end
     return table.concat(parts)
   end
-  error("Metadata '" .. name .. "' must be a scalar string (found " .. tostring(t) .. ")")
+  error("Metadata '" .. name .. "' must be a scalar text string (found " .. tostring(t) .. ")")
+end
+
+local function extract_bool_meta(val, name)
+  local t = pandoc.utils.type(val)
+  if t == "boolean" then
+    return val
+  end
+  local s = trim(extract_text_meta(val, name)):lower()
+  if s == "true" then
+    return true
+  end
+  if s == "false" then
+    return false
+  end
+  error("Metadata '" .. name .. "' must be boolean true or false (got '" .. s .. "')")
 end
 
 local function validate_sha(raw, source)
@@ -57,6 +69,15 @@ local function file_exists(path)
   return false
 end
 
+local ALLOWED_REMOTES = {
+  ["https://github.com/frdminc/tendcf"] = true,
+  ["ssh://git@github.com/frdminc/tendcf"] = true,
+  ["git@github.com:frdminc/tendcf"] = true,
+  ["https://github.com/djbclark/tendcf"] = true,
+  ["ssh://git@github.com/djbclark/tendcf"] = true,
+  ["git@github.com:djbclark/tendcf"] = true,
+}
+
 local function has_tendcf_remote(toplevel)
   local remotes = git_pipe({"-C", toplevel, "remote", "-v"})
   if not remotes or remotes == "" then
@@ -65,11 +86,11 @@ local function has_tendcf_remote(toplevel)
   for line in remotes:gmatch("[^\r\n]+") do
     local url = line:match("^%S+%s+(%S+)")
     if url then
-      local lower = url:lower()
-      if lower:match("github%.com[:/]frdminc/tendcf%.?g?i?t?$")
-          or lower:match("github%.com[:/]frdminc/tendcf%.git$")
-          or lower:match("github%.com[:/]djbclark/tendcf%.git$")
-          or lower:match("github%.com[:/]djbclark/tendcf$") then
+      local norm = url:lower():gsub("/+$", "")
+      if norm:sub(-4) == ".git" then
+        norm = norm:sub(1, -5)
+      end
+      if ALLOWED_REMOTES[norm] then
         return true
       end
     end
@@ -103,7 +124,7 @@ end
 
 local function resolve_rev(meta, toplevel)
   if meta.paper_rev ~= nil then
-    return validate_sha(extract_scalar_meta(meta.paper_rev, "paper_rev"), "metadata paper_rev")
+    return validate_sha(extract_text_meta(meta.paper_rev, "paper_rev"), "metadata paper_rev")
   end
   local env_rev = os.getenv("PAPER_REV")
   if env_rev ~= nil and env_rev ~= "" then
@@ -121,9 +142,14 @@ local function resolve_rev(meta, toplevel)
   end
   local strict = false
   if meta.strict_clean ~= nil then
-    strict = trim(extract_scalar_meta(meta.strict_clean, "strict_clean")) == "true"
+    strict = extract_bool_meta(meta.strict_clean, "strict_clean")
   end
-  local ok_st, raw_dirty = pcall(pandoc.pipe, "git", {"-C", toplevel, "status", "--porcelain"}, "")
+  local ok_st, raw_dirty = pcall(
+    pandoc.pipe,
+    "git",
+    {"-C", toplevel, "status", "--porcelain", "--untracked-files=normal"},
+    ""
+  )
   if not ok_st then
     if strict then
       error("git status failed under strict_clean=true; pass -M paper_rev=<40-hex>")
@@ -176,7 +202,7 @@ end
 
 local function resolve_base_dir(meta, git_prefix)
   if meta.paper_base_dir ~= nil then
-    return validate_rel_dir(extract_scalar_meta(meta.paper_base_dir, "paper_base_dir"), "metadata paper_base_dir")
+    return validate_rel_dir(extract_text_meta(meta.paper_base_dir, "paper_base_dir"), "metadata paper_base_dir")
   end
   if git_prefix ~= nil then
     return validate_rel_dir(git_prefix, "git rev-parse --show-prefix")
@@ -292,6 +318,9 @@ function Pandoc(paper)
       if in_references then break end
       in_references = pandoc.utils.stringify(block.content) == "References"
     elseif in_references then
+      if block.t ~= "Para" then
+        error("Bibliography entry in tendcf-references.md must be a top-level paragraph (found " .. tostring(block.t) .. ")")
+      end
       local lines = block_lines(block)
       local first_line = lines[1] or ""
       local num_str = first_line:match("^%[(%d+)%]")

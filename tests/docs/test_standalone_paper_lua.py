@@ -169,6 +169,15 @@ class TestStandalonePaperLua(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("paper_rev", r.stderr)
 
+            # Lookalike remote URL (tendcfit) MUST ALSO be rejected (M3)!
+            subprocess.run(
+                ["git", "-C", str(td), "remote", "add", "origin", "https://github.com/frdminc/tendcfit"],
+                check=True,
+            )
+            r_lookalike = _run_pandoc(sample, lua_filter=sub / "standalone-paper.lua", cwd=sub)
+            self.assertNotEqual(r_lookalike.returncode, 0)
+            self.assertIn("paper_rev", r_lookalike.stderr)
+
     def test_git_fallback_root_prefix_dirty_warning_and_strict_clean_including_untracked(self) -> None:
         with tempfile.TemporaryDirectory() as td_str:
             td = Path(td_str)
@@ -198,7 +207,8 @@ class TestStandalonePaperLua(unittest.TestCase):
                 _extract_links(r_clean.stdout),
             )
 
-            # Untracked file MUST fail under strict_clean=true (M4)!
+            # Untracked file MUST fail under strict_clean=true even with status.showUntrackedFiles=no (M4)!
+            subprocess.run(["git", "-C", str(td), "config", "status.showUntrackedFiles", "no"], check=True)
             untracked = td / "draft-untracked.md"
             untracked.write_text("See [root file](foo.md) [1].\n", encoding="utf-8")
             r_untracked = _run_pandoc(
@@ -284,6 +294,21 @@ class TestStandalonePaperLua(unittest.TestCase):
             self.assertNotEqual(r_list_base.returncode, 0)
             self.assertIn("scalar", r_list_base.stderr)
 
+            # Boolean YAML metadata for paper_base_dir MUST be rejected (L4)!
+            bool_base_md = td / "bool_base.md"
+            bool_base_md.write_text(
+                "---\npaper_base_dir: true\n---\nSee [intro](tendcf-introduction.md) [1].\n",
+                encoding="utf-8",
+            )
+            r_bool_base = _run_pandoc(
+                bool_base_md,
+                lua_filter=td / "standalone-paper.lua",
+                extra_args=["-M", f"paper_rev={SAMPLE_SHA}"],
+                cwd=td,
+            )
+            self.assertNotEqual(r_bool_base.returncode, 0)
+            self.assertIn("scalar text", r_bool_base.stderr)
+
             # Malicious paper_base_dir overrides MUST be rejected (M2).
             for bad_base in ("%2e%2e/path", "docs/paper?x=1", "docs/paper#frag", "/", "/abs", "C:/docs"):
                 r = _run_pandoc(
@@ -354,6 +379,20 @@ class TestStandalonePaperLua(unittest.TestCase):
             )
             self.assertNotEqual(r_multi.returncode, 0)
             self.assertIn("Multiple bibliography entries", r_multi.stderr)
+
+            # M5: container blocks (bullet list / blockquote) in References MUST fail closed!
+            (td / "tendcf-references.md").write_text(
+                "# Refs\n\n## References\n\n- [1] First.\n- [3] Third.\n",
+                encoding="utf-8",
+            )
+            r_list_ref = _run_pandoc(
+                sample,
+                lua_filter=td / "standalone-paper.lua",
+                extra_args=["-M", f"paper_rev={SAMPLE_SHA}"],
+                cwd=td,
+            )
+            self.assertNotEqual(r_list_ref.returncode, 0)
+            self.assertIn("top-level paragraph", r_list_ref.stderr)
 
             # Gapped bibliography ([1], [3]) must fail closed.
             (td / "tendcf-references.md").write_text(
