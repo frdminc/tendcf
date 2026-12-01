@@ -16038,56 +16038,63 @@ def _stage_cfengine_runtime(
                         code="integrity_error",
                     )
             else:
-                # R35 H4 + R34 H3 + R33 H5: Bind `cf-key` key output strictly to pinned `run_dfd` via `fchdir(run_dfd)` +
-                # relative `-f ppkeys/localhost` (zero writes to any replacement at `outer`), AND give `cf-key`
-                # a private `CFENGINE_TEST_OVERRIDE_WORKDIR` for `GenericAgentDiscoverContext` initialization:
-                # - Linux: `/proc/<os.getpid()>/fd/<run_dfd>`.
-                # - Non-Linux: allocate a pinned, mount-checked scratch dir inside the validated private `run_ns_dfd`
-                #   and clean it strictly via `_rmtree_at_dfd(..., expected_root_ino=...)` so replacement/mounts stay safe!
+                # R36 H3 + M2 + R35 H4 + R34 H3 + R33 H5:
+                # - Bind `cf-key` key output strictly to pinned `run_dfd` via `fchdir(run_dfd)` + `-f ppkeys/localhost`.
+                # - Give `cf-key` an inode-stable private `CFENGINE_TEST_OVERRIDE_WORKDIR` for `GenericAgentDiscoverContext`
+                #   so NEITHER `/var/cfengine` / `$HOME/.cfagent` NOR any replacement directory receives writes:
+                #   * Linux: `/proc/<os.getpid()>/fd/<run_dfd>` (no scratch dir needed).
+                #   * Darwin: `.cfkey-init` allocated INSIDE the already-registered `run_dfd` (so interrupted runs are
+                #     automatically reclaimed by `_reclaim_abandoned_run_staging_dirs`!) exposed via kernel volfs
+                #     `/.vol/<dev>/<ino>` (zero writes to any replacement of `.cfkey-init` or `outer`!).
+                #   * Other OS / unavailable volfs: refuse before invoking `cf-key` or publishing outputs.
                 key_env = dict(os.environ)
                 scratch_name: str | None = None
                 scratch_dfd: int | None = None
                 scratch_ino: int | None = None
+                run_dev = os.fstat(run_dfd).st_dev
                 if sys.platform == "linux":
                     key_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = f"/proc/{os.getpid()}/fd/{run_dfd}"
-                else:
-                    if run_ns_dfd is None or staging_ns is None or run_ns_dev is None:
-                        raise DeviceValidateError(
-                            "REFUSED: validated private staging namespace required for non-Linux cf-key initialization",
-                            code="integrity_error",
-                        )
-                    for _attempt in range(16):
-                        cand_s = f"cfkey-{os.getpid()}-{secrets.token_hex(8)}"
-                        try:
-                            os.mkdir(cand_s, 0o700, dir_fd=run_ns_dfd)
-                            scratch_name = cand_s
-                            break
-                        except FileExistsError:
-                            continue
-                    if scratch_name is None:
-                        raise DeviceValidateError("REFUSED: cannot allocate private cf-key scratch dir", code="io_error")
+                elif sys.platform == "darwin":
+                    scratch_name = ".cfkey-init"
                     try:
-                        scratch_dfd = os.open(scratch_name, dflags, dir_fd=run_ns_dfd)
+                        os.mkdir(scratch_name, 0o700, dir_fd=run_dfd)
+                    except OSError as exc:
+                        raise DeviceValidateError(
+                            f"REFUSED: cannot allocate private cf-key scratch dir inside registered run_dfd: {exc}",
+                            code="io_error",
+                        ) from exc
+                    try:
+                        scratch_dfd = os.open(scratch_name, dflags, dir_fd=run_dfd)
                         scratch_st = os.fstat(scratch_dfd)
                         if (
                             not stat.S_ISDIR(scratch_st.st_mode)
                             or scratch_st.st_uid != os.geteuid()
-                            or scratch_st.st_dev != run_ns_dev
+                            or scratch_st.st_dev != run_dev
                         ):
                             raise DeviceValidateError(
                                 "REFUSED: cf-key scratch dir changed identity before use",
                                 code="integrity_error",
                             )
-                        _assert_child_dir_same_mount(run_ns_dfd, scratch_dfd, label=f"cf-key scratch dir {scratch_name}")
+                        _assert_child_dir_same_mount(run_dfd, scratch_dfd, label=f"cf-key scratch dir {scratch_name}")
                         os.fchmod(scratch_dfd, 0o700)
                         scratch_ino = scratch_st.st_ino
-                        live_s = os.lstat(scratch_name, dir_fd=run_ns_dfd)
-                        if live_s.st_dev != run_ns_dev or live_s.st_ino != scratch_ino:
+                        vol_scratch = Path(f"/.vol/{scratch_st.st_dev}/{scratch_ino}")
+                        vol_ok = False
+                        try:
+                            vst = os.stat(os.fspath(vol_scratch))
+                            vol_ok = (
+                                stat.S_ISDIR(vst.st_mode)
+                                and vst.st_dev == scratch_st.st_dev
+                                and vst.st_ino == scratch_ino
+                            )
+                        except OSError:
+                            vol_ok = False
+                        if not vol_ok:
                             raise DeviceValidateError(
-                                "REFUSED: cf-key scratch dir replaced before launch",
+                                f"REFUSED: inode-stable Darwin volfs path unavailable for cf-key scratch dir {vol_scratch}",
                                 code="integrity_error",
                             )
-                        key_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(staging_ns / scratch_name)
+                        key_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(vol_scratch)
                     except BaseException:
                         if scratch_dfd is not None:
                             try:
@@ -16095,15 +16102,20 @@ def _stage_cfengine_runtime(
                             except OSError:
                                 pass
                             scratch_dfd = None
-                        if scratch_name is not None and scratch_ino is not None:
+                        if scratch_ino is not None:
                             _rmtree_at_dfd(
-                                run_ns_dfd,
+                                run_dfd,
                                 scratch_name,
-                                expected_dev=run_ns_dev,
+                                expected_dev=run_dev,
                                 expected_mnt_id=run_ns_mnt_id,
                                 expected_root_ino=scratch_ino,
                             )
                         raise
+                else:
+                    raise DeviceValidateError(
+                        f"REFUSED: inode-stable cf-key initialization view unavailable on platform {sys.platform!r}",
+                        code="integrity_error",
+                    )
                 try:
                     try:
                         res_key = subprocess.run(
@@ -16142,11 +16154,11 @@ def _stage_cfengine_runtime(
                             os.close(scratch_dfd)
                         except OSError:
                             pass
-                    if scratch_name is not None and scratch_ino is not None and run_ns_dfd is not None and run_ns_dev is not None:
+                    if scratch_name is not None and scratch_ino is not None:
                         _rmtree_at_dfd(
-                            run_ns_dfd,
+                            run_dfd,
                             scratch_name,
-                            expected_dev=run_ns_dev,
+                            expected_dev=run_dev,
                             expected_mnt_id=run_ns_mnt_id,
                             expected_root_ino=scratch_ino,
                         )
@@ -16523,41 +16535,45 @@ def _rewrite_run_command_args(
                 out.append(mw)
             continue
         if arg.startswith("-"):
-            if "=" in arg:
-                opt, val = arg.split("=", 1)
-                new_val, ok = _rewrite_wrapper_opt_val(val)
-                if not ok:
-                    conflicting_policy = True
-                    out.append(arg)
-                else:
-                    out.append(f"{opt}={new_val}")
+            if arg.startswith("--"):
+                if "=" in arg:
+                    opt, val = arg.split("=", 1)
+                    new_val, ok = _rewrite_wrapper_opt_val(val)
+                    if not ok:
+                        conflicting_policy = True
+                        out.append(arg)
+                    else:
+                        out.append(f"{opt}={new_val}")
+                    continue
+                out.append(arg)
                 continue
-            if not arg.startswith("--") and len(arg) > 2:
-                # R35 H3: Match attached short-option values against BOTH absolute and relative configured input
-                # spellings starting at every valid option boundary (`-f<val>` or grouped `-Kf<val>` where flags
-                # before the split are ASCII letters), refusing ambiguous or unrewritable recognized references!
+            if len(arg) > 2:
+                # R36 H2 + R35 H3: Recognize short-option boundaries BEFORE interpreting `=` inside the value
+                # (so `-finputs/profile=blue.cf`, `-fmy=inputs/promises.cf`, `-Kfinputs/profile=blue.cf`, and
+                # `-f=inputs/profile=blue.cf` are ALL rewritten cleanly, while ambiguous/invalid forms refuse)!
                 valid_rewrites: list[tuple[int, str]] = []
                 saw_rejected = False
                 for k in range(2, len(arg)):
-                    if k > 2 and not arg[1:k].isascii():
+                    if k > 2 and not (arg[1:k].isascii() and arg[1:k].isalpha()):
                         break
-                    if k > 2 and not arg[1:k].isalpha():
-                        break
-                    val = arg[k:]
-                    if _has_recognized_policy_prefix(val):
-                        mp = _match_pol(val, allow_root_dir=True)
-                        if mp is not None:
-                            valid_rewrites.append((k, f"{arg[:k]}{mp}"))
+                    candidates_k: list[tuple[str, str]] = [(arg[:k], arg[k:])]
+                    if arg[k] == "=" and k + 1 < len(arg):
+                        candidates_k.append((arg[: k + 1], arg[k + 1 :]))
+                    for pref_tok, val in candidates_k:
+                        if _has_recognized_policy_prefix(val):
+                            mp = _match_pol(val, allow_root_dir=True)
+                            if mp is not None:
+                                valid_rewrites.append((k, f"{pref_tok}{mp}"))
+                            else:
+                                saw_rejected = True
                         else:
-                            saw_rejected = True
-                    else:
-                        mpr = _match_proj(val)
-                        if mpr is not None:
-                            valid_rewrites.append((k, f"{arg[:k]}{mpr}"))
-                        else:
-                            mw = _match_wd(val)
-                            if mw is not None:
-                                valid_rewrites.append((k, f"{arg[:k]}{mw}"))
+                            mpr = _match_proj(val)
+                            if mpr is not None:
+                                valid_rewrites.append((k, f"{pref_tok}{mpr}"))
+                            else:
+                                mw = _match_wd(val)
+                                if mw is not None:
+                                    valid_rewrites.append((k, f"{pref_tok}{mw}"))
                 if len(valid_rewrites) == 1 and not saw_rejected:
                     out.append(valid_rewrites[0][1])
                     continue
@@ -16569,6 +16585,11 @@ def _rewrite_run_command_args(
                 _unused_val, ok = _rewrite_wrapper_opt_val(arg[2:])
                 if not ok:
                     conflicting_policy = True
+                elif "=" in arg:
+                    _opt, val_eq = arg.split("=", 1)
+                    _u2, ok2 = _rewrite_wrapper_opt_val(val_eq)
+                    if not ok2:
+                        conflicting_policy = True
                 out.append(arg)
                 continue
             out.append(arg)
@@ -16611,6 +16632,65 @@ def _rewrite_run_command_args(
             continue
         out.append(arg)
     return out, pol_bound, proj_bound, conflicting_workdir, conflicting_policy
+
+
+def _build_cf_promises_prevalidate_argv(cf_promises_bin: Path, canonical_cf_agent_cmd: Sequence[str]) -> list[str] | None:
+    """Build `cf-promises` prevalidation argv matching pinned `libpromises/generic_agent.c:GenericAgentArePromisesValid` (R36 M1).
+
+    - With explicit `-b` / `--bundlesequence`: `[cf-promises, FILE, -b, BUNDLESEQ]` (omits `-c`!).
+    - Without explicit bundlesequence: `[cf-promises, -c, FILE]`.
+    - Forwards `--ignore-preferred-augments` when present on the validated `cf-agent` command.
+    """
+    eff_file: str | None = None
+    bundleseq: str | None = None
+    ignore_pref_augments = False
+    i = 1
+    while i < len(canonical_cf_agent_cmd):
+        tok = canonical_cf_agent_cmd[i]
+        if tok == "-f" and i + 1 < len(canonical_cf_agent_cmd):
+            eff_file = canonical_cf_agent_cmd[i + 1]
+            i += 2
+            continue
+        if tok in ("-b", "--bundlesequence") and i + 1 < len(canonical_cf_agent_cmd):
+            bundleseq = canonical_cf_agent_cmd[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--bundlesequence="):
+            bundleseq = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok == "--ignore-preferred-augments":
+            ignore_pref_augments = True
+            i += 1
+            continue
+        i += 1
+    if eff_file is None:
+        return None
+    if bundleseq is not None:
+        argv = [os.fspath(cf_promises_bin), eff_file, "-b", bundleseq]
+    else:
+        argv = [os.fspath(cf_promises_bin), "-c", eff_file]
+    if ignore_pref_augments:
+        argv.append("--ignore-preferred-augments")
+    return argv
+
+
+def _spawn_pin_reaper(pin_pid: int) -> None:
+    """Reap a detached Linux pin helper in the background as soon as it exits (R36 M3 — zero zombies even under a subreaper)."""
+    def _reap() -> None:
+        while True:
+            try:
+                os.waitpid(pin_pid, 0)
+                return
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                return
+            except OSError:
+                return
+
+    t = threading.Thread(target=_reap, name=f"tendcf-pin-reap-{pin_pid}", daemon=True)
+    t.start()
 
 
 def run_converge(
@@ -16666,6 +16746,7 @@ def run_converge(
           run_policy_outer: Path | None = None
           run_lock_fd: int | None = None
           proc: subprocess.Popen[Any] | None = None
+          pin_pid: int | None = None
           pin_ctrl_w: int | None = None
           pin_ack_r: int | None = None
           try:
@@ -16920,7 +17001,7 @@ def run_converge(
                 return outer, inner, run_proj_file, cf_bins
 
             def _publish_durable_outputs_and_launch() -> None:
-                nonlocal proc, pin_ctrl_w, pin_ack_r
+                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r
                 is_cf_agent = bool(command) and Path(command[0]).name == "cf-agent"
                 # R32 H4/H5/H6 + R31 H4 + R30 H2: Verify effective input binding BEFORE staging or launching!
                 _, pol_argv_bound, proj_argv_bound, conflict_wd, conflict_pol = _rewrite_run_command_args(
@@ -16980,23 +17061,15 @@ def run_converge(
                 assert run_dfd is not None and run_ns_dev is not None and run_dir_ino is not None
                 _pinned_run_dfd = run_dfd
                 if sys.platform == "linux":
-                    # Double-forked detached pin daemon (immediately reaped via bootstrapper -> zero ResourceWarning
-                    # under `-W error`, PID 1 reaps daemon cleanly when child pgroup exits — R35 M1) with a synchronous
-                    # pre-exec launch ownership handshake (R35 H2) so validator death never retires the pin early!
-                    _pin_bootstrap_script = (
-                        "import os, sys, time\n"
-                        "dfd, ctrl_r, ack_w, ready_w = map(int, sys.argv[1:5])\n"
-                        "pid1 = os.fork()\n"
-                        "if pid1 > 0:\n"
-                        "    os.waitpid(pid1, 0)\n"
-                        "    os._exit(0)\n"
+                    # R36 H1 + M3: Spawn direct-child pin helper via `os.posix_spawn` (DUP2 to slots 3/4/5, zero Popen
+                    # ResourceWarning under `-W error`, zero multi-threaded fork DeprecationWarning, synchronously reaped
+                    # on normal exit via `waitpid`, and reaped by `_spawn_pin_reaper` on surviving-worker detach so even
+                    # an embedding subreaper accumulates zero zombies!).
+                    _pin_helper_script = (
+                        "import os, time\n"
                         "os.setsid()\n"
-                        "pid2 = os.fork()\n"
-                        "if pid2 > 0:\n"
-                        "    os.write(ready_w, f'{pid2}\\n'.encode('ascii'))\n"
-                        "    os.close(ready_w)\n"
-                        "    os._exit(0)\n"
-                        "os.close(ready_w)\n"
+                        "dfd, ctrl_r, ack_w = 3, 4, 5\n"
+                        "os.write(ack_w, b'READY\\n')\n"
                         "pgid = None\n"
                         "buf = b''\n"
                         "detached = False\n"
@@ -17058,66 +17131,56 @@ def run_converge(
                     )
                     ctrl_r, ctrl_w = os.pipe()
                     ack_r, ack_w = os.pipe()
-                    ready_r, ready_w = os.pipe()
                     pin_ctrl_w = ctrl_w
                     pin_ack_r = ack_r
+                    src_dfd = fcntl.fcntl(_pinned_run_dfd, fcntl.F_DUPFD_CLOEXEC, 10)
+                    src_ctrl_r = fcntl.fcntl(ctrl_r, fcntl.F_DUPFD_CLOEXEC, 11)
+                    src_ack_w = fcntl.fcntl(ack_w, fcntl.F_DUPFD_CLOEXEC, 12)
                     try:
+                        os.close(ctrl_r)
+                        os.close(ack_w)
                         try:
-                            boot_res = subprocess.run(
-                                [
-                                    sys.executable,
-                                    "-I",
-                                    "-S",
-                                    "-c",
-                                    _pin_bootstrap_script,
-                                    str(_pinned_run_dfd),
-                                    str(ctrl_r),
-                                    str(ack_w),
-                                    str(ready_w),
+                            pin_pid = os.posix_spawn(
+                                sys.executable,
+                                [sys.executable, "-I", "-S", "-c", _pin_helper_script],
+                                os.environ,
+                                file_actions=[
+                                    (os.POSIX_SPAWN_OPEN, 0, "/dev/null", os.O_RDONLY, 0),
+                                    (os.POSIX_SPAWN_OPEN, 1, "/dev/null", os.O_WRONLY, 0),
+                                    (os.POSIX_SPAWN_OPEN, 2, "/dev/null", os.O_WRONLY, 0),
+                                    (os.POSIX_SPAWN_DUP2, src_dfd, 3),
+                                    (os.POSIX_SPAWN_DUP2, src_ctrl_r, 4),
+                                    (os.POSIX_SPAWN_DUP2, src_ack_w, 5),
                                 ],
-                                stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                close_fds=True,
-                                pass_fds=(_pinned_run_dfd, ctrl_r, ack_w, ready_w),
-                                timeout=10.0,
-                                check=False,
                             )
-                        except (OSError, subprocess.TimeoutExpired) as exc:
+                        except OSError as exc:
                             raise DeviceValidateError(
-                                f"REFUSED: failed to start detached Linux verified-workdir pin helper: {exc}",
+                                f"REFUSED: failed to start Linux verified-workdir pin helper: {exc}",
                                 code="io_error",
                             ) from exc
-                        finally:
-                            for _cfd in (ctrl_r, ack_w, ready_w):
-                                try:
-                                    os.close(_cfd)
-                                except OSError:
-                                    pass
-                        ready_raw = b""
-                        while len(ready_raw) < 64:
-                            rlist, _, _ = select.select([ready_r], [], [], 2.0)
-                            if not rlist:
-                                break
-                            ch = os.read(ready_r, 64 - len(ready_raw))
-                            if not ch:
-                                break
-                            ready_raw += ch
-                            if b"\n" in ready_raw:
-                                break
                     finally:
-                        try:
-                            os.close(ready_r)
-                        except OSError:
-                            pass
-                    pin_pid_txt = ready_raw.decode("ascii", "ignore").strip()
-                    if boot_res.returncode != 0 or not pin_pid_txt.isdigit():
+                        for _tfd in (src_dfd, src_ctrl_r, src_ack_w):
+                            try:
+                                os.close(_tfd)
+                            except OSError:
+                                pass
+                    ready_raw = b""
+                    while len(ready_raw) < 32:
+                        rlist, _, _ = select.select([pin_ack_r], [], [], 5.0)
+                        if not rlist:
+                            break
+                        ch = os.read(pin_ack_r, 32 - len(ready_raw))
+                        if not ch:
+                            break
+                        ready_raw += ch
+                        if b"\n" in ready_raw:
+                            break
+                    if ready_raw.strip() != b"READY":
                         raise DeviceValidateError(
-                            "REFUSED: detached Linux verified-workdir pin helper failed to report its PID",
+                            "REFUSED: Linux verified-workdir pin helper failed startup readiness handshake",
                             code="integrity_error",
                         )
-                    pin_daemon_pid = int(pin_pid_txt)
-                    pin_cand = Path(f"/proc/{pin_daemon_pid}/fd/{_pinned_run_dfd}")
+                    pin_cand = Path(f"/proc/{pin_pid}/fd/3")
                     try:
                         pin_st = os.stat(os.fspath(pin_cand))
                     except OSError as exc:
@@ -17170,12 +17233,17 @@ def run_converge(
                     run_workdir=child_wd_view,
                     verified_policy_files=verified_policy_files,
                 )
-                # R35 H1: On non-Linux platforms (Darwin volfs), verify direct `cf-agent`'s pre-validator (`cf-promises`)
-                # can actually open `child_wd_view` BEFORE publishing durable outputs (`abs_proj`/`abs_pol`)!
+                # R36 M1 + R35 H1: On non-Linux platforms (Darwin volfs), verify direct `cf-agent`'s pre-validator
+                # (`cf-promises`) can actually open `child_wd_view` using pinned `GenericAgentArePromisesValid`
+                # semantics (`-b` omits `-c`, forwards `--ignore-preferred-augments`) BEFORE publishing outputs!
                 if is_cf_agent and sys.platform != "linux":
                     cf_promises_bin = cf_bins.get("cf-promises")
-                    eff_f_arg = child_cmd[-1] if len(child_cmd) >= 2 and child_cmd[-2] == "-f" else None
-                    if cf_promises_bin is None or eff_f_arg is None:
+                    probe_argv = (
+                        _build_cf_promises_prevalidate_argv(cf_promises_bin, child_cmd)
+                        if cf_promises_bin is not None
+                        else None
+                    )
+                    if probe_argv is None:
                         raise DeviceValidateError(
                             "REFUSED: cf-agent requires trusted cf-promises and verified policy file to validate inode-stable workdir",
                             code="integrity_error",
@@ -17184,7 +17252,7 @@ def run_converge(
                     probe_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(child_wd_view)
                     try:
                         probe_res = subprocess.run(
-                            [os.fspath(cf_promises_bin), "-c", eff_f_arg],
+                            probe_argv,
                             env=probe_env,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
@@ -17238,40 +17306,63 @@ def run_converge(
                 _assert_run_staging_identity_unchanged()
                 _install_fwd_handlers()
                 if pin_ctrl_w is not None and pin_ack_r is not None:
-                    # R35 H2: Gate child exec until `pin_daemon` ACKs in-memory ownership of `proc.pid`!
+                    # R36 H1: Use a post-exec gate launcher (NEVER blocking inside `preexec_fn`, which deadlocks
+                    # CPython's `Popen.__init__`!) so `Popen` returns immediately, parent registers `proc.pid` with
+                    # `pin_helper` and awaits `ACK`, and only then releases the launcher to `execvp(child_cmd)`!
+                    _gate_exec_script = (
+                        "import os, sys\n"
+                        "gfd, efd = int(sys.argv[1]), int(sys.argv[2])\n"
+                        "argv = sys.argv[3:]\n"
+                        "os.set_inheritable(efd, False)\n"
+                        "try:\n"
+                        "    b = os.read(gfd, 1)\n"
+                        "finally:\n"
+                        "    try:\n"
+                        "        os.close(gfd)\n"
+                        "    except OSError:\n"
+                        "        pass\n"
+                        "if b != b'G':\n"
+                        "    os._exit(126)\n"
+                        "try:\n"
+                        "    os.execvp(argv[0], argv)\n"
+                        "except OSError as exc:\n"
+                        "    try:\n"
+                        "        os.write(efd, f'{exc.errno}:{exc.strerror}'.encode('utf-8', 'replace'))\n"
+                        "    except OSError:\n"
+                        "        pass\n"
+                        "    os._exit(127)\n"
+                    )
                     gate_r, gate_w = os.pipe()
-
-                    def _wait_pin_gate() -> None:
-                        try:
-                            b = os.read(gate_r, 1)
-                        finally:
-                            try:
-                                os.close(gate_r)
-                            except OSError:
-                                pass
-                        if b != b"G":
-                            os._exit(126)
-
+                    exec_err_r, exec_err_w = os.pipe()
                     try:
                         try:
                             proc = subprocess.Popen(
-                                child_cmd,
+                                [
+                                    sys.executable,
+                                    "-I",
+                                    "-S",
+                                    "-c",
+                                    _gate_exec_script,
+                                    str(gate_r),
+                                    str(exec_err_w),
+                                    *child_cmd,
+                                ],
                                 env=child_env,
                                 start_new_session=True,
                                 close_fds=True,
-                                pass_fds=(_pinned_run_dfd, gate_r),
-                                preexec_fn=_wait_pin_gate,
+                                pass_fds=(_pinned_run_dfd, gate_r, exec_err_w),
                             )
                         except OSError as exc:
                             raise DeviceValidateError(
-                                f"REFUSED: failed to launch child command: {exc}",
+                                f"REFUSED: failed to launch child gate process: {exc}",
                                 code="io_error",
                             ) from exc
                         finally:
-                            try:
-                                os.close(gate_r)
-                            except OSError:
-                                pass
+                            for _cfd in (gate_r, exec_err_w):
+                                try:
+                                    os.close(_cfd)
+                                except OSError:
+                                    pass
                         ack_ok = False
                         try:
                             os.write(pin_ctrl_w, f"PGID {proc.pid}\n".encode("ascii"))
@@ -17305,12 +17396,38 @@ def run_converge(
                                 code="integrity_error",
                             )
                         os.write(gate_w, b"G")
+                        os.close(gate_w)
+                        gate_w = -1
+                        exec_err_chunks: list[bytes] = []
+                        while True:
+                            rlist, _, _ = select.select([exec_err_r], [], [], 5.0)
+                            if not rlist:
+                                break
+                            ch = os.read(exec_err_r, 256)
+                            if not ch:
+                                break
+                            exec_err_chunks.append(ch)
+                        if exec_err_chunks:
+                            err_msg = b"".join(exec_err_chunks).decode("utf-8", "replace")
+                            try:
+                                proc.wait(timeout=5.0)
+                            except subprocess.TimeoutExpired:
+                                _terminate_process_group(proc.pid, proc)
+                            proc = None
+                            raise DeviceValidateError(
+                                f"REFUSED: failed to launch child command: {err_msg}",
+                                code="io_error",
+                            )
                     finally:
                         if gate_w >= 0:
                             try:
                                 os.close(gate_w)
                             except OSError:
                                 pass
+                        try:
+                            os.close(exec_err_r)
+                        except OSError:
+                            pass
                 else:
                     try:
                         proc = subprocess.Popen(
@@ -17441,6 +17558,7 @@ def run_converge(
                 pgroup_dead = proc is None or _pgroup_liveness_state(proc.pid) == "dead"
                 if pin_ctrl_w is not None:
                     if pgroup_dead:
+                        got_bye = False
                         try:
                             os.write(pin_ctrl_w, b"DONE\n")
                         except OSError:
@@ -17454,7 +17572,7 @@ def run_converge(
                             try:
                                 rlist, _, _ = select.select([pin_ack_r], [], [], 2.0)
                                 if rlist:
-                                    os.read(pin_ack_r, 16)
+                                    got_bye = os.read(pin_ack_r, 16).strip() == b"BYE"
                             except OSError:
                                 pass
                             try:
@@ -17462,9 +17580,25 @@ def run_converge(
                             except OSError:
                                 pass
                             pin_ack_r = None
+                        if pin_pid is not None:
+                            if not got_bye:
+                                try:
+                                    os.kill(pin_pid, signal.SIGKILL)
+                                except OSError:
+                                    pass
+                            while True:
+                                try:
+                                    os.waitpid(pin_pid, 0)
+                                    break
+                                except InterruptedError:
+                                    continue
+                                except (ChildProcessError, OSError):
+                                    break
+                            pin_pid = None
                     else:
-                        # Detached pin daemon already holds `proc.pid` from the pre-exec handshake (R35 H2) and is
-                        # reparented to PID 1 for clean automatic reaping with zero ResourceWarning (R35 M1)!
+                        # R36 M3: Pin helper already holds `proc.pid` from pre-exec handshake; detach pipes and hand
+                        # `pin_pid` to background reaper thread so it is ALWAYS reaped (zero zombies under a subreaper,
+                        # zero ResourceWarning under `-W error`)!
                         try:
                             os.write(pin_ctrl_w, b"DETACH\n")
                         except OSError:
@@ -17480,12 +17614,25 @@ def run_converge(
                             except OSError:
                                 pass
                             pin_ack_r = None
+                        if pin_pid is not None:
+                            _spawn_pin_reaper(pin_pid)
+                            pin_pid = None
                 elif pin_ack_r is not None:
                     try:
                         os.close(pin_ack_r)
                     except OSError:
                         pass
                     pin_ack_r = None
+                if pin_pid is not None:
+                    try:
+                        os.kill(pin_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        os.waitpid(pin_pid, 0)
+                    except OSError:
+                        pass
+                    pin_pid = None
                 # R34 M2 + R33 M2 + R32 M4 + R31 H6/M3 + R30 M1: Remove staging ONLY when child never started OR pgroup
                 # is definitively `dead` (`ESRCH`): clear ordinary children in place (keeping registration on mount block),
                 # then atomically retire into `.retired/` + fsync both parents before unlinking registration and `rmdir`!

@@ -196,6 +196,7 @@ jobs:
         run: |
           python3 -I -S -m unittest discover -s tests/release -p "test_step9_consent_integration.py" -k test_r30_h1_real_cf_agent_completes_approved_policy_with_private_workdir -v
           python3 -I -S -m unittest discover -s tests/release -p "test_step9_consent_integration.py" -k test_r34_l1_real_cf_agent_closed_cli_parser_matches_getopt_long -v
+          python3 -I -S -m unittest discover -s tests/release -p "test_step9_consent_integration.py" -k test_r36_m1_real_cf_agent_explicit_bundlesequence_prevalidation -v
 
   debian-13:
     runs-on: ubuntu-24.04

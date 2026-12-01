@@ -21841,17 +21841,12 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertIn("--r33-h6-verified", obs["fd_proj"])
             self.assertEqual(obs["fd_pol"], "# r33-h6 verified policy bytes\n")
         finally:
+            # R36 L1: Rely strictly on bounded worker exit + explicit handshake; never signal a saved numeric PID!
             if not worker_go.exists():
                 worker_go.write_text("1", encoding="ascii")
-            if wpid is not None and not worker_exited.exists():
-                end = time.monotonic() + 2.0
-                while not worker_exited.exists() and time.monotonic() < end:
-                    time.sleep(0.02)
-                if not worker_exited.exists():
-                    try:
-                        os.kill(wpid, signal.SIGKILL)
-                    except OSError:
-                        pass
+            end = time.monotonic() + 3.0
+            while not worker_exited.exists() and time.monotonic() < end:
+                time.sleep(0.02)
 
     def test_r33_m1_cf_agent_contradictory_policy_selectors_refused(self) -> None:
         from unittest import mock
@@ -22183,18 +22178,13 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             for p in obs["paths"]:
                 self.assertNotIn(os.fspath(pol_link), p)
         finally:
-            # R35 L1: Explicit shutdown handshake; never blindly signal an already-exited PID!
+            # R36 L1: Explicit shutdown handshake only; NEVER signal a saved numeric PID (even if worker exited early)!
             if not worker_go.exists():
                 worker_go.write_text("1", encoding="ascii")
             worker_shutdown.write_text("1", encoding="ascii")
             end = time.monotonic() + 3.0
             while not worker_exited.exists() and time.monotonic() < end:
                 time.sleep(0.02)
-            if wpid is not None and not worker_exited.exists():
-                try:
-                    os.kill(wpid, signal.SIGKILL)
-                except OSError:
-                    pass
 
         # Unrewritable compound option embedding a recognized policy root MUST be refused!
         with self.assertRaises(_DV.DeviceValidateError) as cm_comp:
@@ -22686,6 +22676,68 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         staging_root.mkdir(mode=0o700)
         os.chmod(os.fspath(staging_root), 0o700)
 
+        # Subcase 0 (R36 H1): Public Linux CLI entry point under a strict external subprocess deadline MUST NOT
+        # deadlock on the post-exec gate launcher, and MUST release all locks for subsequent runs!
+        env_cli = dict(os.environ)
+        env_cli["TENDCF_ALLOW_SIMULATED_ANCHOR"] = "1"
+        env_cli["TENDCF_RUN_STAGING_ROOT"] = os.fspath(staging_root)
+        cli0 = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-W",
+                "error",
+                str(REPO / "tools" / "tendcf_validate.py"),
+                "run",
+                "--state-dir",
+                str(st),
+                "--projection-out",
+                str(proj),
+                "--verified-policy-env",
+                "--",
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                "pass",
+            ],
+            env=env_cli,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(cli0.returncode, 0, f"public Linux CLI run failed: out={cli0.stdout!r} err={cli0.stderr!r}")
+        cli0_next = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-W",
+                "error",
+                str(REPO / "tools" / "tendcf_validate.py"),
+                "run",
+                "--state-dir",
+                str(st),
+                "--projection-out",
+                str(proj),
+                "--verified-policy-env",
+                "--",
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                "pass",
+            ],
+            env=env_cli,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(cli0_next.returncode, 0, f"subsequent run after lock release failed: {cli0_next.stderr!r}")
+
         # Subcase A: Post-launch `.tendcf-run-v2.json` write fails (`EIO`) AND validator returns while surviving worker
         # is alive -> detached pin helper STILL holds `/proc/<pin_pid>/fd/<dfd>` open across staging rename + helper exec!
         ready_a = self.td / "r35_h2_ready_a"
@@ -22969,21 +23021,32 @@ class TestStep9ConsentIntegration(unittest.TestCase):
 
         scratch_moved = self.td / "r35_h4_scratch_moved"
         scratch_obs = self.td / "r35_h4_scratch_path.txt"
+        repl_obs = self.td / "r35_h4_repl_contents.json"
         fake_bin = self.td / "r35_h4_bin"
         fake_bin.mkdir(mode=0o755)
         os.chmod(os.fspath(fake_bin), 0o755)
         for name in ("cf-promises", "cf-agent"):
             (fake_bin / name).write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
             os.chmod(os.fspath(fake_bin / name), 0o755)
-        # During `cf-key` execution, replace the `cfkey-*` scratch entry itself with a new directory containing a sentinel!
+        # R36 H3: During `cf-key` execution, replace the physical `.cfkey-init` scratch entry with a fresh directory,
+        # then write CFEngine initialization state through `$CFENGINE_TEST_OVERRIDE_WORKDIR` (`/.vol/<dev>/<ino>`)!
+        # Initialization MUST land strictly in the original moved inode, with ZERO writes to the replacement!
         (fake_bin / "cf-key").write_text(
             f"#!{sys.executable}\n"
-            "import os, pathlib\n"
-            "sc = pathlib.Path(os.environ['CFENGINE_TEST_OVERRIDE_WORKDIR'])\n"
-            f"pathlib.Path({str(scratch_obs)!r}).write_text(str(sc), encoding='utf-8')\n"
-            f"sc.rename({str(scratch_moved)!r})\n"
-            "sc.mkdir(mode=0o700)\n"
-            "(sc / 'replacement_sentinel.txt').write_text('MUST-SURVIVE', encoding='ascii')\n"
+            "import fcntl, json, os, pathlib\n"
+            "sc_env = os.environ['CFENGINE_TEST_OVERRIDE_WORKDIR']\n"
+            "fd = os.open(sc_env, os.O_RDONLY | os.O_DIRECTORY)\n"
+            "try:\n"
+            "    phys = pathlib.Path(fcntl.fcntl(fd, fcntl.F_GETPATH, b'\\x00' * 1024).split(b'\\x00', 1)[0].decode())\n"
+            "finally:\n"
+            "    os.close(fd)\n"
+            f"pathlib.Path({str(scratch_obs)!r}).write_text(json.dumps({{'env': sc_env, 'phys': str(phys)}}), encoding='utf-8')\n"
+            f"phys.rename({str(scratch_moved)!r})\n"
+            "phys.mkdir(mode=0o700)\n"
+            "(phys / 'replacement_sentinel.txt').write_text('MUST-SURVIVE', encoding='ascii')\n"
+            "(pathlib.Path(sc_env) / 'state').mkdir(mode=0o700, exist_ok=True)\n"
+            "(pathlib.Path(sc_env) / 'state' / 'init.dat').write_text('PINNED-INIT', encoding='ascii')\n"
+            f"pathlib.Path({str(repl_obs)!r}).write_text(json.dumps(sorted(p.name for p in phys.iterdir())), encoding='utf-8')\n"
             "pathlib.Path('ppkeys/localhost.priv').write_bytes(b'PRIV')\n"
             "pathlib.Path('ppkeys/localhost.pub').write_bytes(b'PUB')\n",
             encoding="utf-8",
@@ -23004,11 +23067,44 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 timeout_seconds=10.0,
             )
         self.assertEqual(rc, 0)
-        sc_path = Path(scratch_obs.read_text(encoding="utf-8"))
-        # Scratch directory lived strictly inside the validated private `ns_dir` AND replacement survived cleanup!
-        self.assertTrue(sc_path.resolve().is_relative_to(ns_dir.resolve()))
-        self.assertTrue((sc_path / "replacement_sentinel.txt").is_file())
-        self.assertEqual((sc_path / "replacement_sentinel.txt").read_text(encoding="ascii"), "MUST-SURVIVE")
+        sc_info = json.loads(scratch_obs.read_text(encoding="utf-8"))
+        self.assertTrue(sc_info["env"].startswith("/.vol/"))
+        phys_sc = Path(sc_info["phys"])
+        self.assertEqual(phys_sc.name, ".cfkey-init")
+        self.assertTrue(phys_sc.parent.name.startswith("run-"))
+        self.assertTrue(phys_sc.parent.resolve().is_relative_to(ns_dir.resolve()))
+        # Initialization state landed strictly in the ORIGINAL moved `.cfkey-init`, and replacement received ZERO writes!
+        self.assertEqual((scratch_moved / "state" / "init.dat").read_text(encoding="ascii"), "PINNED-INIT")
+        self.assertEqual(json.loads(repl_obs.read_text(encoding="utf-8")), ["replacement_sentinel.txt"])
+
+        # R36 M2: Interrupted key initialization leaves `.cfkey-init` INSIDE the registered `run-*` directory;
+        # `_reclaim_abandoned_run_staging_dirs` reclaims it completely while preserving unrelated entries in `ns_dir`!
+        unrelated = ns_dir / "keep-unrelated"
+        unrelated.mkdir(mode=0o700)
+        (unrelated / "keep.txt").write_text("unrelated", encoding="ascii")
+        abandoned = ns_dir / "run-999998-cfkeycut"
+        abandoned.mkdir(mode=0o700)
+        (abandoned / ".cfkey-init").mkdir(mode=0o700)
+        (abandoned / ".cfkey-init" / "state.tmp").write_bytes(b"partial-init")
+        (abandoned / ".run.lock").write_bytes(b"")
+        os.chmod(os.fspath(abandoned / ".run.lock"), 0o600)
+        (abandoned / _DV._RUN_STAGING_META_NAME).write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "kind": _DV._RUN_STAGING_META_KIND,
+                    "state": "launching",
+                    "wrapper_pid": 999998,
+                    "child_pgid": None,
+                    "boot_epoch": "00000000-0000-4000-8000-000000000000",
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(os.fspath(abandoned / _DV._RUN_STAGING_META_NAME), 0o600)
+        _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
+        self.assertFalse(abandoned.exists())
+        self.assertTrue((unrelated / "keep.txt").is_file())
 
     def test_r35_m1_surviving_worker_pin_helper_emits_zero_warnings_and_reaps_cleanly(self) -> None:
         st, _ = self._init_consented_device("state_r35_m1")
@@ -23087,7 +23183,8 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             while not exited.exists() and time.monotonic() < end:
                 time.sleep(0.02)
             self.assertTrue(exited.exists())
-            # On Linux, detached pin daemon MUST exit and be reaped cleanly without another convergence invocation!
+            # On Linux, pin helper MUST exit and be reaped cleanly without another convergence invocation,
+            # AND repeated runs hosted under a Linux child subreaper MUST leave zero zombie children!
             if sys.platform == "linux":
                 parts = Path(env_wd).parts
                 self.assertGreaterEqual(len(parts), 4)
@@ -23097,9 +23194,359 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 while Path(f"/proc/{pin_pid}").exists() and time.monotonic() < deadline:
                     time.sleep(0.05)
                 self.assertFalse(Path(f"/proc/{pin_pid}").exists(), f"pin helper pid {pin_pid} was not reaped after worker exited")
+
+                # Subcase B (R36 M3): Repeated runs hosted under a Linux PR_SET_CHILD_SUBREAPER process MUST
+                # leave zero zombie pin helpers!
+                subreaper_code = (
+                    "import ctypes, os, pathlib, subprocess, sys, time\n"
+                    "libc = ctypes.CDLL('libc.so.6')\n"
+                    "assert libc.prctl(36, 1, 0, 0, 0) == 0\n"
+                    f"st = {str(st)!r}; proj = {str(proj)!r}; val = {str(REPO / 'tools' / 'tendcf_validate.py')!r}\n"
+                    "for _ in range(3):\n"
+                    "    r = subprocess.run([sys.executable, '-I', '-S', '-W', 'error', val, 'run', '--state-dir', st, '--projection-out', proj, '--verified-policy-env', '--', sys.executable, '-I', '-S', '-c', 'pass'], capture_output=True, text=True, timeout=15.0, check=True)\n"
+                    "    assert 'Warning' not in r.stderr\n"
+                    "# Check for any unreaped zombie children adopted by this subreaper (WNOHANG must return ChildProcessError/0)!\n"
+                    "try:\n"
+                    "    zpid, _ = os.waitpid(-1, os.WNOHANG)\n"
+                    "except ChildProcessError:\n"
+                    "    zpid = 0\n"
+                    "assert zpid == 0, f'unreaped adopted child/zombie pid={zpid}'\n"
+                )
+                sub_res = subprocess.run(
+                    [sys.executable, "-I", "-S", "-W", "error", "-c", subreaper_code],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30.0,
+                    check=False,
+                )
+                self.assertEqual(sub_res.returncode, 0, f"subreaper test failed: out={sub_res.stdout!r} err={sub_res.stderr!r}")
         finally:
             if not stop.exists():
                 stop.write_text("1", encoding="ascii")
+
+    def test_r36_h2_attached_short_options_with_equals_sign_rewritten_for_manifest_and_link_names(self) -> None:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            for rel, body in (
+                ("policy/profile=blue.cf", b"# r36-h2 V1 blue\n"),
+                ("policy/promises.cf", b"# r36-h2 V1 promises\n"),
+            ):
+                fi = tarfile.TarInfo(name=rel)
+                fi.type = tarfile.REGTYPE
+                fi.mode = 0o644
+                fi.size = len(body)
+                tf.addfile(fi, io.BytesIO(body))
+        pt_eq = buf.getvalue()
+        st, _ = self._init_consented_device("state_r36_h2")
+        g1 = _goal_bytes(policy_tar_bytes=pt_eq, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r36_h2_r1", kr=self.kr, release_version=1, policy_tar_bytes=pt_eq, goal_bytes=g1)
+        orig_wd = self.td / "r36_h2_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700)
+        proj = orig_wd / "data" / "host_specific.json"
+        pol_link = orig_wd / "my=inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        # 1. Direct rewriter checks: BOTH `=` in manifest filename AND `=` in configured policy link name!
+        manifest = frozenset({"profile=blue.cf", "promises.cf"})
+        rew1, pol_b1, proj_b1, cw1, cp1 = _DV._rewrite_run_command_args(
+            [
+                "/usr/local/bin/wrap",
+                str(orig_wd),
+                "inputs",
+                "-finputs/profile=blue.cf",
+                "-Kfinputs/profile=blue.cf",
+                "-f=inputs/profile=blue.cf",
+                "--file=inputs/profile=blue.cf",
+            ],
+            policy_symlink=Path("inputs"),
+            abs_pol=orig_wd / "inputs",
+            run_policy_tree=Path("/priv/policy"),
+            projection_out=proj,
+            abs_proj=proj,
+            run_projection_file=Path("/priv/data/host_specific.json"),
+            run_workdir=Path("/priv"),
+            verified_policy_files=manifest,
+        )
+        self.assertTrue(pol_b1 and proj_b1)
+        self.assertFalse(cw1 or cp1)
+        self.assertEqual(rew1[3], "-f/priv/policy/profile=blue.cf")
+        self.assertEqual(rew1[4], "-Kf/priv/policy/profile=blue.cf")
+        self.assertEqual(rew1[5], "-f=/priv/policy/profile=blue.cf")
+        self.assertEqual(rew1[6], "--file=/priv/policy/profile=blue.cf")
+
+        rew2, pol_b2, proj_b2, cw2, cp2 = _DV._rewrite_run_command_args(
+            ["/usr/local/bin/wrap", str(orig_wd), "my=inputs", "-fmy=inputs/promises.cf", "-fmy=inputs/profile=blue.cf"],
+            policy_symlink=Path("my=inputs"),
+            abs_pol=pol_link,
+            run_policy_tree=Path("/priv/policy"),
+            projection_out=proj,
+            abs_proj=proj,
+            run_projection_file=Path("/priv/data/host_specific.json"),
+            run_workdir=Path("/priv"),
+            verified_policy_files=manifest,
+        )
+        self.assertTrue(pol_b2 and proj_b2)
+        self.assertFalse(cw2 or cp2)
+        self.assertEqual(rew2[3], "-f/priv/policy/promises.cf")
+        self.assertEqual(rew2[4], "-f/priv/policy/profile=blue.cf")
+
+        # 2. End-to-end public CLI advancing `my=inputs` to V2 while wrapper runs -> reads V1 verified bytes!
+        wrapper_bin = self.td / "r36_h2_wrap.py"
+        ready = self.td / "r36_h2_ready"
+        go = self.td / "r36_h2_go"
+        obs_file = self.td / "r36_h2_obs.json"
+        wrapper_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "p1 = [a[2:] for a in args if a.startswith('-f')][0]\n"
+            "p2 = [a[2:] for a in args if a.startswith('-p')][0]\n"
+            f"pathlib.Path({str(ready)!r}).write_text('1', encoding='ascii')\n"
+            f"go = pathlib.Path({str(go)!r})\n"
+            "end = time.monotonic() + 10.0\n"
+            "while not go.exists() and time.monotonic() < end:\n"
+            "    time.sleep(0.02)\n"
+            f"pathlib.Path({str(obs_file)!r}).write_text(json.dumps({{'p1': p1, 'p2': p2, 'c1': pathlib.Path(p1).read_text(encoding='utf-8'), 'c2': pathlib.Path(p2).read_text(encoding='utf-8')}}), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        os.chmod(os.fspath(wrapper_bin), 0o755)
+        env = dict(os.environ)
+        env["TENDCF_ALLOW_SIMULATED_ANCHOR"] = "1"
+        cli = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-W",
+                "error",
+                str(REPO / "tools" / "tendcf_validate.py"),
+                "run",
+                "--state-dir",
+                str(st),
+                "--projection-out",
+                str(proj),
+                "--policy-symlink",
+                "my=inputs",
+                "--",
+                os.fspath(wrapper_bin),
+                str(orig_wd),
+                "my=inputs",
+                "-fmy=inputs/profile=blue.cf",
+                "-pmy=inputs/promises.cf",
+            ],
+            cwd=os.fspath(orig_wd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            end = time.monotonic() + 10.0
+            while not ready.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists())
+            v2_dir = self.td / "r36_h2_v2"
+            v2_dir.mkdir(mode=0o700)
+            (v2_dir / "profile=blue.cf").write_text("# V2 POISON\n", encoding="utf-8")
+            (v2_dir / "promises.cf").write_text("# V2 POISON\n", encoding="utf-8")
+            os.unlink(os.fspath(pol_link))
+            os.symlink(os.fspath(v2_dir), os.fspath(pol_link))
+            go.write_text("1", encoding="ascii")
+            out, err = cli.communicate(timeout=15.0)
+            self.assertEqual(cli.returncode, 0, f"cli failed: out={out!r} err={err!r}")
+        finally:
+            if cli.poll() is None:
+                cli.kill()
+                cli.wait()
+        obs = json.loads(obs_file.read_text(encoding="utf-8"))
+        self.assertFalse(obs["p1"].startswith("my=inputs/"))
+        self.assertFalse(obs["p2"].startswith("my=inputs/"))
+        self.assertEqual(obs["c1"], "# r36-h2 V1 blue\n")
+        self.assertEqual(obs["c2"], "# r36-h2 V1 promises\n")
+
+    def test_r36_m1_cf_promises_prevalidate_argv_matches_generic_agent_bundlesequence_semantics(self) -> None:
+        from unittest import mock
+
+        cfp = Path("/opt/tendcf/bin/cf-promises")
+        # 1. Default (no `-b`): includes `-c`.
+        self.assertEqual(
+            _DV._build_cf_promises_prevalidate_argv(cfp, ["cf-agent", "--workdir", "/w", "-K", "-f", "/w/policy/p.cf"]),
+            ["/opt/tendcf/bin/cf-promises", "-c", "/w/policy/p.cf"],
+        )
+        # 2. Explicit `-b` / `--bundlesequence=` omits `-c`, passes `-b <seq>`, and forwards `--ignore-preferred-augments`!
+        self.assertEqual(
+            _DV._build_cf_promises_prevalidate_argv(
+                cfp,
+                ["cf-agent", "--workdir", "/w", "-b", "my_b", "--ignore-preferred-augments", "-f", "/w/policy/p.cf"],
+            ),
+            ["/opt/tendcf/bin/cf-promises", "/w/policy/p.cf", "-b", "my_b", "--ignore-preferred-augments"],
+        )
+        self.assertEqual(
+            _DV._build_cf_promises_prevalidate_argv(
+                cfp,
+                ["cf-agent", "--workdir", "/w", "--bundlesequence=b1,b2", "-f", "/w/policy/p.cf"],
+            ),
+            ["/opt/tendcf/bin/cf-promises", "/w/policy/p.cf", "-b", "b1,b2"],
+        )
+
+        # 3. On non-Linux (Darwin), verify pre-publish `cf-promises` probe uses `-b` (omitting `-c`) and forwards
+        #    `--ignore-preferred-augments`!
+        if sys.platform != "linux":
+            st, _ = self._init_consented_device("state_r36_m1")
+            g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+            r1 = _cut_release(self.td / "r36_m1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+            orig_wd = self.td / "r36_m1_wd"
+            (orig_wd / "data").mkdir(parents=True, mode=0o700)
+            (orig_wd / "ppkeys").mkdir(mode=0o700)
+            os.chmod(os.fspath(orig_wd / "ppkeys"), 0o700)
+            (orig_wd / "ppkeys" / "localhost.priv").write_bytes(b"priv")
+            os.chmod(os.fspath(orig_wd / "ppkeys" / "localhost.priv"), 0o600)
+            (orig_wd / "ppkeys" / "localhost.pub").write_bytes(b"pub")
+            os.chmod(os.fspath(orig_wd / "ppkeys" / "localhost.pub"), 0o600)
+            proj = orig_wd / "data" / "host_specific.json"
+            pol_link = orig_wd / "inputs"
+            self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+            probe_obs = self.td / "r36_m1_probe_argv.txt"
+            fake_bin = self.td / "r36_m1_bin"
+            fake_bin.mkdir(mode=0o755)
+            os.chmod(os.fspath(fake_bin), 0o755)
+            # Stub `cf-promises` that FAILS if `-c` is passed alongside explicit `-b`!
+            (fake_bin / "cf-promises").write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                f"pathlib.Path({str(probe_obs)!r}).write_text('\\n'.join(sys.argv[1:]), encoding='utf-8')\n"
+                "if '-c' in sys.argv[1:]: raise SystemExit(2)\n"
+                "if '-b' not in sys.argv[1:] or '--ignore-preferred-augments' not in sys.argv[1:]: raise SystemExit(3)\n",
+                encoding="utf-8",
+            )
+            os.chmod(os.fspath(fake_bin / "cf-promises"), 0o755)
+            (fake_bin / "cf-agent").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            os.chmod(os.fspath(fake_bin / "cf-agent"), 0o755)
+            with mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False):
+                rc, _ = _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[
+                        os.fspath(fake_bin / "cf-agent"),
+                        "--workdir",
+                        str(orig_wd),
+                        "-K",
+                        "-b",
+                        "explicit_only",
+                        "--ignore-preferred-augments",
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                    ],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(rc, 0)
+            got = probe_obs.read_text(encoding="utf-8").splitlines()
+            self.assertNotIn("-c", got)
+            self.assertIn("-b", got)
+            self.assertEqual(got[got.index("-b") + 1], "explicit_only")
+            self.assertIn("--ignore-preferred-augments", got)
+
+    def test_r36_m1_real_cf_agent_explicit_bundlesequence_prevalidation(self) -> None:
+        from unittest import mock
+
+        env_bindir = os.environ.get("TENDCF_CFENGINE_BINDIR", "").strip()
+        real_cfa = str(Path(env_bindir) / "cf-agent") if env_bindir else shutil.which("cf-agent")
+        real_cfp = str(Path(env_bindir) / "cf-promises") if env_bindir else shutil.which("cf-promises")
+        require_real = os.environ.get("TENDCF_REQUIRE_REAL_CF_AGENT") == "1"
+        has_real_bins = bool(real_cfa and Path(real_cfa).is_file() and real_cfp and Path(real_cfp).is_file())
+        if not has_real_bins:
+            msg = f"real cf-agent/cf-promises binary not installed (cf_agent={real_cfa!r}, cf_promises={real_cfp!r})"
+            if require_real:
+                self.fail(msg)
+            self.skipTest(msg)
+        assert real_cfa is not None and real_cfp is not None
+        if (
+            _DV._validate_trusted_cfengine_executable(Path(real_cfp)) is None
+            or _DV._validate_trusted_cfengine_executable(Path(real_cfa)) is None
+        ):
+            msg = f"installed cf-agent/cf-promises failed strict helper provenance/authority check ({real_cfp!r})"
+            if require_real:
+                self.fail(msg)
+            self.skipTest(msg)
+
+        eff_bd = Path(real_cfp).parent
+        st_real, _ = self._init_consented_device("state_r36_m1_real")
+        marker = self.td / "r36_m1_real_marker.txt"
+        # Entry point intentionally OMITS `body common control` so `cf-promises -c` would fail while
+        # `cf-agent -b r36_explicit_only` + `cf-promises FILE -b r36_explicit_only` succeeds!
+        entry_cf = (
+            'bundle agent r36_explicit_only {\n'
+            '  vars:\n'
+            '    "d" data => readjson("$(sys.workdir)/data/host_specific.json", 65536);\n'
+            '    "s" string => format("%S", "d");\n'
+            '  commands:\n'
+            f'    "/bin/sh -c \'printf \\"%s\\" \\"$1\\" > {os.fspath(marker)}\' _ \'$(s)\'" contain => r36_sh;\n'
+            '}\n'
+            'body contain r36_sh { useshell => "useshell"; }\n'
+        ).encode("utf-8")
+        pt_r = _policy_tar(entry_cf)
+        gr = _goal_bytes(policy_tar_bytes=pt_r, service_cmd=["/usr/bin/demo", "--r36-m1-explicit-b"], owner_key=self.owner_key)
+        rr = _cut_release(self.td / "r36_m1_rr", kr=self.kr, release_version=1, policy_tar_bytes=pt_r, goal_bytes=gr)
+        wd_r = self.td / "r36_m1_wd_real"
+        (wd_r / "data").mkdir(parents=True, mode=0o700)
+        self._adopt_v1(st_real, rel_dir=rr, proj_out=wd_r / "data" / "host_specific.json", pol_link=wd_r / "inputs")
+        with mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(eff_bd)}, clear=False):
+            rc_r, _ = _DV.run_converge(
+                st_real,
+                projection_out=wd_r / "data" / "host_specific.json",
+                policy_symlink=wd_r / "inputs",
+                command=[
+                    real_cfa,
+                    "--workdir",
+                    str(wd_r),
+                    "-K",
+                    "-b",
+                    "r36_explicit_only",
+                    "--ignore-preferred-augments",
+                    "-f",
+                    str(wd_r / "inputs" / "tendcf_services.cf"),
+                ],
+                allow_same_fs_anchor=True,
+                timeout_seconds=20.0,
+            )
+        self.assertEqual(rc_r, 0)
+        self.assertTrue(marker.is_file())
+        self.assertIn("--r36-m1-explicit-b", marker.read_text(encoding="utf-8"))
+
+    def test_r36_l1_worker_early_error_exit_before_marker_cleans_up_without_signaling_saved_pid(self) -> None:
+        from unittest import mock
+
+        st, _ = self._init_consented_device("state_r36_l1")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r36_l1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r36_l1_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        # Worker exits immediately with non-zero error BEFORE writing any marker; bounded cleanup MUST complete
+        # cleanly without ever calling `os.kill` on a saved numeric PID!
+        marker = self.td / "r36_l1_never_written"
+        worker_code = "import sys; sys.exit(42)"
+        launcher_code = (
+            "import subprocess, sys\n"
+            f"p = subprocess.Popen([sys.executable, '-I', '-S', '-c', {worker_code!r}])\n"
+            "p.wait()\n"
+        )
+        with mock.patch.object(os, "kill", side_effect=AssertionError("cleanup must not signal saved numeric PID")):
+            rc, rep = _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", launcher_code],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["status"], "ok")
+        self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":
