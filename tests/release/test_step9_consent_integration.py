@@ -23704,14 +23704,64 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual(cm_ack.exception.code, "integrity_error")
         self.assertFalse(ran_flag.exists())
 
-        # Subcase C (R38 H1): Exec-confirmation `os.read` failure AFTER sending `"G"` MUST cancel the child group
-        # WHILE STILL HOLDING BOTH the approval-store lock AND the rollback-anchor lock!
+        # Locks are cleanly released after both refusals!
+        rc_ok, _ = _DV.run_converge(
+            st,
+            projection_out=proj,
+            command=[sys.executable, "-I", "-S", "-c", "pass"],
+            verified_policy_env_contract=True,
+            allow_same_fs_anchor=True,
+            timeout_seconds=10.0,
+        )
+        self.assertEqual(rc_ok, 0)
+
+    def test_r39_h1_linux_exec_read_failure_cancels_under_both_authority_locks(self) -> None:
+        from unittest import mock
+
+        if sys.platform != "linux":
+            self.skipTest("Linux exec-confirmation read failure lock check is Linux-specific")
+
+        st, _ = self._init_consented_device("state_r39_h1_locks")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r39_h1_locks_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r39_h1_locks_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        cfg_c = _DV._load_device_config(st)
+        probe_store = _DV._open_approval_store(st, cfg_c, create_if_missing=False, allow_same_fs_anchor=True)
+        store_lock_path = os.fspath(probe_store.lock_path)
+        anchor_lock_path = os.fspath(probe_store.anchor.lock_path)
+
+        probe_code = (
+            "import fcntl, json, os, sys\n"
+            "def is_held(p):\n"
+            "    fd = os.open(p, os.O_RDWR)\n"
+            "    try:\n"
+            "        try:\n"
+            "            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "        except BlockingIOError:\n"
+            "            return True\n"
+            "        fcntl.flock(fd, fcntl.LOCK_UN)\n"
+            "        return False\n"
+            "    finally:\n"
+            "        os.close(fd)\n"
+            "print(json.dumps({'store_held': is_held(sys.argv[1]), 'anchor_held': is_held(sys.argv[2])}))\n"
+        )
+
+        def _probe_locks_external() -> dict[str, bool]:
+            res = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", probe_code, store_lock_path, anchor_lock_path],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=True,
+            )
+            return json.loads(res.stdout)
+
         orig_read = _DV.os.read
         orig_term = _DV._terminate_process_group
         read_after_ack = [0]
-        lock_status_during_cancel: list[tuple[bool, bool]] = []
-        cfg_c = _DV._load_device_config(st)
-        probe_store = _DV._open_approval_store(st, cfg_c, create_if_missing=False, allow_same_fs_anchor=True)
+        observed_during_cancel: list[dict[str, bool]] = []
 
         def _fail_exec_err_read(fd: int, n: int) -> bytes:
             data = orig_read(fd, n)
@@ -23723,25 +23773,15 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 raise OSError(errno.EIO, "simulated exec_err_r read failure")
             return data
 
-        def _check_locks_during_terminate(pgid: int, proc: subprocess.Popen[Any]) -> bool:
-            store_busy = False
-            try:
-                with probe_store.locked(create_if_missing=False, nonblocking=True):
-                    pass
-            except _AE.StoreRollbackError as exc:
-                store_busy = exc.code == "store_lock_busy"
-            anchor_busy = False
-            try:
-                with _DV._acquire_anchor_nonblocking_lock(probe_store.anchor):
-                    pass
-            except _AE.StoreRollbackError as exc:
-                anchor_busy = exc.code == "anchor_lock_timeout"
-            lock_status_during_cancel.append((store_busy, anchor_busy))
+        def _probe_locks_during_terminate(pgid: int, proc: subprocess.Popen[Any]) -> bool:
+            # R39 M1: Probe BOTH kernel flock files from a SEPARATE process (immune to module-class mismatch
+            # and same-thread anchor reentrancy) while cancellation runs, then let real cancellation finish!
+            observed_during_cancel.append(_probe_locks_external())
             return orig_term(pgid, proc)
 
         with (
             mock.patch.object(_DV.os, "read", side_effect=_fail_exec_err_read),
-            mock.patch.object(_DV, "_terminate_process_group", side_effect=_check_locks_during_terminate),
+            mock.patch.object(_DV, "_terminate_process_group", side_effect=_probe_locks_during_terminate),
             self.assertRaises(_DV.DeviceValidateError) as cm_io,
         ):
             _DV.run_converge(
@@ -23753,62 +23793,185 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 timeout_seconds=10.0,
             )
         self.assertEqual(cm_io.exception.code, "io_error")
-        self.assertEqual(lock_status_during_cancel, [(True, True)])
+        self.assertEqual(observed_during_cancel, [{"store_held": True, "anchor_held": True}])
+        # Both authority locks are cleanly released after refusal!
+        self.assertEqual(_probe_locks_external(), {"store_held": False, "anchor_held": False})
 
-        # Subcase D (R38 H1): If `_terminate_process_group` cannot confirm reap (returns False), `proc` MUST NOT be
-        # cleared and staging MUST be preserved with `state="running"` + `child_pgid` for supervised cleanup!
-        stg_root_d = self.td / "r38_h1_unreaped_stg"
-        stg_root_d.mkdir(mode=0o700)
-        unreaped_box: list[tuple[int, subprocess.Popen[Any]]] = []
-        poll_calls_d = [0]
+    def test_r39_h1_linux_unconfirmed_reap_hands_command_and_pin_to_persistent_reaper(self) -> None:
+        from unittest import mock
 
-        def _timeout_on_exec_err_d(fd: int, timeout_s: float) -> bool:
-            poll_calls_d[0] += 1
-            if poll_calls_d[0] == 3:
+        if sys.platform != "linux":
+            self.skipTest("Linux unconfirmed-reap persistent reaper handoff test is Linux-specific")
+
+        st, _ = self._init_consented_device("state_r39_h1_reap")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r39_h1_reap_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r39_h1_reap_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        stg_root = self.td / "r39_h1_unreaped_stg"
+        stg_root.mkdir(mode=0o700)
+        stop = self.td / "r39_h1_stop"
+        exited = self.td / "r39_h1_exited"
+        cmd_code = (
+            "import pathlib, time\n"
+            f"stop = pathlib.Path({str(stop)!r})\n"
+            "end = time.monotonic() + 15.0\n"
+            "while not stop.exists() and time.monotonic() < end: time.sleep(0.02)\n"
+            f"pathlib.Path({str(exited)!r}).write_text('1', encoding='ascii')\n"
+        )
+        orig_poll = _DV._poll_fd_readable
+        poll_calls = [0]
+
+        def _timeout_on_exec_err(fd: int, timeout_s: float) -> bool:
+            poll_calls[0] += 1
+            if poll_calls[0] == 3:
                 return False
             return orig_poll(fd, timeout_s)
 
+        # Simulate unconfirmed reap WITHOUT saving `proc` or reaping it in the test!
         def _unconfirmed_term(pgid: int, proc: subprocess.Popen[Any]) -> bool:
-            unreaped_box.append((pgid, proc))
             return False
 
         try:
             with (
-                mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(stg_root_d)}),
-                mock.patch.object(_DV, "_poll_fd_readable", side_effect=_timeout_on_exec_err_d),
+                mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(stg_root)}),
+                mock.patch.object(_DV, "_poll_fd_readable", side_effect=_timeout_on_exec_err),
                 mock.patch.object(_DV, "_terminate_process_group", side_effect=_unconfirmed_term),
                 self.assertRaises(_DV.DeviceValidateError) as cm_unr,
             ):
                 _DV.run_converge(
                     st,
                     projection_out=proj,
-                    command=[sys.executable, "-I", "-S", "-c", "import time; time.sleep(30)"],
+                    command=[sys.executable, "-I", "-S", "-c", cmd_code],
                     verified_policy_env_contract=True,
                     allow_same_fs_anchor=True,
                     timeout_seconds=10.0,
                 )
-            self.assertEqual(cm_unr.exception.code, "timeout")
-            self.assertEqual(len(unreaped_box), 1)
-            ns_d = stg_root_d / f"{_DV._RUN_STAGING_NS_PREFIX}{os.geteuid()}"
-            run_dirs_d = [p for p in ns_d.iterdir() if p.name.startswith("run-")]
-            self.assertEqual(len(run_dirs_d), 1, "unreaped child staging must be preserved!")
-            meta_d = json.loads((run_dirs_d[0] / _DV._RUN_STAGING_META_NAME).read_text(encoding="utf-8"))
-            self.assertEqual(meta_d["state"], "running")
-            self.assertEqual(meta_d["child_pgid"], unreaped_box[0][0])
-        finally:
-            for pgid_u, proc_u in unreaped_box:
-                orig_term(pgid_u, proc_u)
+            exc = cm_unr.exception
+            self.assertEqual(exc.code, "timeout")
+            self.assertIn("cancellation pending", str(exc).lower())
+            self.assertNotIn("process group terminated", str(exc).lower())
+            self.assertIsInstance(exc.details, dict)
+            assert exc.details is not None
+            self.assertTrue(exc.details["cancellation_pending"])
+            self.assertTrue(exc.details["reaper_assigned"])
+            cmd_pgid = exc.details["command_pgid"]
+            pin_pid = exc.details["pin_helper_pid"]
+            stg_dir = Path(exc.details["staging_dir"])
+            self.assertIsInstance(cmd_pgid, int)
+            self.assertIsInstance(pin_pid, int)
+            self.assertTrue(stg_dir.is_dir(), "unreaped command staging must be preserved!")
+            meta = json.loads((stg_dir / _DV._RUN_STAGING_META_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(meta["state"], "running")
+            self.assertEqual(meta["child_pgid"], cmd_pgid)
 
-        # Locks are cleanly released after all refusals!
-        rc_ok, _ = _DV.run_converge(
-            st,
-            projection_out=proj,
-            command=[sys.executable, "-I", "-S", "-c", "pass"],
-            verified_policy_env_contract=True,
-            allow_same_fs_anchor=True,
-            timeout_seconds=10.0,
+            # Let the command exit naturally; the test NEVER reaps `proc` or `pin_helper` — `_CHILD_REAPER` MUST
+            # reap the command (preventing zombie hold), allowing `pin_helper` to exit and also be reaped!
+            stop.write_text("1", encoding="ascii")
+            end = time.monotonic() + 5.0
+            pgroup_gone = False
+            pin_gone = False
+            while time.monotonic() < end:
+                if not pgroup_gone:
+                    try:
+                        os.killpg(cmd_pgid, 0)
+                    except ProcessLookupError:
+                        pgroup_gone = True
+                if not pin_gone:
+                    try:
+                        os.kill(pin_pid, 0)
+                    except ProcessLookupError:
+                        pin_gone = True
+                if pgroup_gone and pin_gone:
+                    break
+                time.sleep(0.03)
+            self.assertTrue(pgroup_gone, "persistent reaper must reap exited command so pgroup becomes ESRCH!")
+            self.assertTrue(pin_gone, "pin helper must exit after command reap and be reaped by persistent reaper!")
+            ns_dir = stg_root / f"{_DV._RUN_STAGING_NS_PREFIX}{os.geteuid()}"
+            _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
+            self.assertFalse(stg_dir.exists(), "preserved staging must be reclaimed once command & pin helper finish!")
+        finally:
+            stop.write_text("1", encoding="ascii")
+
+    def test_r39_m2_linux_surviving_worker_keeps_verified_inputs_when_handoff_fails(self) -> None:
+        from unittest import mock
+
+        if sys.platform != "linux":
+            self.skipTest("Linux teardown handoff resilience test is Linux-specific")
+
+        st, _ = self._init_consented_device("state_r39_m2")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r39_m2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r39_m2_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        ready = self.td / "r39_m2_ready"
+        read_now = self.td / "r39_m2_read_now"
+        proof = self.td / "r39_m2_proof.json"
+        stop = self.td / "r39_m2_stop"
+        exited = self.td / "r39_m2_exited"
+        worker_code = (
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(ready)!r}).write_text('1', encoding='ascii')\n"
+            f"read_now = pathlib.Path({str(read_now)!r})\n"
+            f"stop = pathlib.Path({str(stop)!r})\n"
+            "end = time.monotonic() + 10.0\n"
+            "while not read_now.exists() and time.monotonic() < end: time.sleep(0.02)\n"
+            "data = pathlib.Path(os.environ['TENDCF_VERIFIED_PROJECTION_FILE']).read_text(encoding='utf-8')\n"
+            f"pathlib.Path({str(proof)!r}).write_text(data, encoding='utf-8')\n"
+            "while not stop.exists() and time.monotonic() < end: time.sleep(0.02)\n"
+            f"pathlib.Path({str(exited)!r}).write_text('1', encoding='ascii')\n"
         )
-        self.assertEqual(rc_ok, 0)
+        launcher_code = (
+            "import subprocess, sys, time\n"
+            f"subprocess.Popen([sys.executable, '-I', '-S', '-c', {worker_code!r}], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "time.sleep(0.05)\n"
+        )
+        pin_pid_to_reap: int | None = None
+        try:
+            with mock.patch.object(_DV._CHILD_REAPER, "accept", side_effect=RuntimeError("simulated reaper handoff failure")):
+                rc, rep = _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    command=[sys.executable, "-I", "-S", "-c", launcher_code],
+                    verified_policy_env_contract=True,
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(rep["staging_retained_for_surviving_pgroup"])
+            self.assertIn("pin_helper_pid", rep)
+            pin_pid_to_reap = rep["pin_helper_pid"]
+            # Wait for worker readiness, then tell worker to open its verified inputs AFTER teardown handoff failed!
+            end = time.monotonic() + 5.0
+            while not ready.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists())
+            read_now.write_text("1", encoding="ascii")
+            end = time.monotonic() + 5.0
+            while not proof.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            self.assertTrue(proof.is_file(), "surviving worker must still open verified inputs after handoff failure!")
+            parsed = json.loads(proof.read_text(encoding="utf-8"))
+            self.assertIsInstance(parsed, dict)
+        finally:
+            read_now.write_text("1", encoding="ascii")
+            stop.write_text("1", encoding="ascii")
+            end = time.monotonic() + 3.0
+            while not exited.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            if pin_pid_to_reap is not None:
+                # Reap helper since accept() was mocked to fail in this test.
+                dl = time.monotonic() + 5.0
+                while time.monotonic() < dl:
+                    try:
+                        wpid, _ = os.waitpid(pin_pid_to_reap, os.WNOHANG)
+                        if wpid == pin_pid_to_reap:
+                            break
+                    except ChildProcessError:
+                        break
+                    time.sleep(0.03)
 
     def test_r37_m1_linux_pin_helper_closes_unrelated_inheritable_descriptors(self) -> None:
         import resource as _res
@@ -23909,46 +24072,181 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             if raised_limit:
                 _res.setrlimit(_res.RLIMIT_NOFILE, (orig_soft, orig_hard))
 
-        # Subcase C (R38 M1): If BOTH procfs scan AND kernel `close_range` fail, pin helper MUST refuse readiness
-        # (exit 125 without writing READY)!
+        def _run_helper_script_bounded(
+            script: str,
+            *,
+            expect_ready: bool,
+            extra_inheritable_fd: int | None = None,
+        ) -> tuple[bytes, int]:
+            """Spawn pin-helper script with bounded readiness wait, ctrl_w closure, and guaranteed reap (R39 L1)."""
+            ctrl_r, ctrl_w = os.pipe()
+            ack_r, ack_w = os.pipe()
+            dfd_tmp = os.open(os.fspath(self.td), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_CLOEXEC)
+            pid_h: int | None = None
+            reaped = False
+            try:
+                src_dfd = fcntl.fcntl(dfd_tmp, fcntl.F_DUPFD_CLOEXEC, 10)
+                src_cr = fcntl.fcntl(ctrl_r, fcntl.F_DUPFD_CLOEXEC, 11)
+                src_aw = fcntl.fcntl(ack_w, fcntl.F_DUPFD_CLOEXEC, 12)
+                try:
+                    pid_h = os.posix_spawn(
+                        sys.executable,
+                        [sys.executable, "-I", "-S", "-c", script],
+                        os.environ,
+                        file_actions=[
+                            (os.POSIX_SPAWN_OPEN, 0, "/dev/null", os.O_RDONLY, 0),
+                            (os.POSIX_SPAWN_OPEN, 1, "/dev/null", os.O_WRONLY, 0),
+                            (os.POSIX_SPAWN_OPEN, 2, "/dev/null", os.O_WRONLY, 0),
+                            (os.POSIX_SPAWN_DUP2, src_dfd, 3),
+                            (os.POSIX_SPAWN_DUP2, src_cr, 4),
+                            (os.POSIX_SPAWN_DUP2, src_aw, 5),
+                        ],
+                    )
+                finally:
+                    for fd_x in (src_dfd, src_cr, src_aw, ctrl_r, ack_w):
+                        os.close(fd_x)
+                if not expect_ready:
+                    # R39 L1: Close ctrl_w immediately so a buggy helper can NEVER deadlock waitpid!
+                    os.close(ctrl_w)
+                    ctrl_w = -1
+                ready_data = b""
+                dl_r = time.monotonic() + 5.0
+                while len(ready_data) < 32 and time.monotonic() < dl_r:
+                    rem = dl_r - time.monotonic()
+                    if rem <= 0 or not _DV._poll_fd_readable(ack_r, rem):
+                        break
+                    chunk = os.read(ack_r, 32 - len(ready_data))
+                    if not chunk:
+                        break
+                    ready_data += chunk
+                    if b"\n" in ready_data:
+                        break
+                if extra_inheritable_fd is not None and expect_ready:
+                    # Verify helper closed the extra inheritable fd BEFORE we send DONE!
+                    os.close(extra_inheritable_fd)
+                if expect_ready and ctrl_w >= 0:
+                    try:
+                        os.write(ctrl_w, b"DONE\n")
+                    except OSError:
+                        pass
+                    os.close(ctrl_w)
+                    ctrl_w = -1
+                # Bounded reap loop!
+                exit_code = -999
+                dl_w = time.monotonic() + 5.0
+                while time.monotonic() < dl_w:
+                    wpid, st_h = os.waitpid(pid_h, os.WNOHANG)
+                    if wpid == pid_h:
+                        reaped = True
+                        exit_code = os.waitstatus_to_exitcode(st_h)
+                        break
+                    time.sleep(0.02)
+                return ready_data, exit_code
+            finally:
+                if pid_h is not None and not reaped:
+                    try:
+                        os.kill(pid_h, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        os.waitpid(pid_h, 0)
+                    except OSError:
+                        pass
+                for fd_y in (ctrl_w, ack_r, dfd_tmp):
+                    if fd_y >= 0:
+                        try:
+                            os.close(fd_y)
+                        except OSError:
+                            pass
+
+        # Subcase C (R39 L1 + R38 M1): If BOTH procfs scan AND kernel `close_range` fail, pin helper MUST refuse
+        # readiness (exit 125 without writing READY) with bounded deadline and zero hang risk!
         refuse_script = (
-            "import ctypes\n"
-            "ctypes.CDLL = lambda *a, **k: (_ for _ in ()).throw(OSError('close_range unavailable'))\n"
+            "import sys\n"
+            "sys.modules['ctypes'] = None\n"
+            "sys.modules['_ctypes'] = None\n"
             + _DV._build_linux_pin_helper_script("/nonexistent/proc/self/fd")
         )
-        ctrl_r, ctrl_w = os.pipe()
-        ack_r, ack_w = os.pipe()
-        dfd_tmp = os.open(os.fspath(self.td), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_CLOEXEC)
+        ready_c, rc_c = _run_helper_script_bounded(refuse_script, expect_ready=False)
+        self.assertEqual(ready_c, b"")
+        self.assertEqual(rc_c, 125)
+
+        # Subcase D (R39 M4): Ordinary procfs isolation MUST succeed even when `ctypes` / `_ctypes` is unavailable!
+        pr_d, pw_d0 = os.pipe()
+        pw_d = fcntl.fcntl(pw_d0, fcntl.F_DUPFD, 24)
+        os.close(pw_d0)
+        os.set_inheritable(pw_d, True)
         try:
-            src_dfd = fcntl.fcntl(dfd_tmp, fcntl.F_DUPFD_CLOEXEC, 10)
-            src_cr = fcntl.fcntl(ctrl_r, fcntl.F_DUPFD_CLOEXEC, 11)
-            src_aw = fcntl.fcntl(ack_w, fcntl.F_DUPFD_CLOEXEC, 12)
-            try:
-                pid_ref = os.posix_spawn(
-                    sys.executable,
-                    [sys.executable, "-I", "-S", "-c", refuse_script],
-                    os.environ,
-                    file_actions=[
-                        (os.POSIX_SPAWN_OPEN, 0, "/dev/null", os.O_RDONLY, 0),
-                        (os.POSIX_SPAWN_OPEN, 1, "/dev/null", os.O_WRONLY, 0),
-                        (os.POSIX_SPAWN_OPEN, 2, "/dev/null", os.O_WRONLY, 0),
-                        (os.POSIX_SPAWN_DUP2, src_dfd, 3),
-                        (os.POSIX_SPAWN_DUP2, src_cr, 4),
-                        (os.POSIX_SPAWN_DUP2, src_aw, 5),
-                    ],
-                )
-            finally:
-                for fd_x in (src_dfd, src_cr, src_aw, ctrl_r, ack_w):
-                    os.close(fd_x)
-            _, st_ref = os.waitpid(pid_ref, 0)
-            self.assertEqual(os.waitstatus_to_exitcode(st_ref), 125)
-            self.assertEqual(os.read(ack_r, 32), b"")
+            no_ctypes_script = (
+                "import sys\n"
+                "sys.modules['ctypes'] = None\n"
+                "sys.modules['_ctypes'] = None\n"
+                + _DV._build_linux_pin_helper_script("/proc/self/fd")
+            )
+            ready_d, rc_d = _run_helper_script_bounded(no_ctypes_script, expect_ready=True, extra_inheritable_fd=pw_d)
+            pw_d = -1
+            self.assertEqual(ready_d.strip(), b"READY")
+            self.assertEqual(rc_d, 0)
+            self.assertTrue(_DV._poll_fd_readable(pr_d, 2.0))
+            self.assertEqual(os.read(pr_d, 1), b"")
         finally:
-            for fd_y in (ctrl_w, ack_r, dfd_tmp):
-                try:
-                    os.close(fd_y)
-                except OSError:
-                    pass
+            if pw_d >= 0:
+                os.close(pw_d)
+            os.close(pr_d)
+
+        # Subcase E (R39 M5): Individual `os.close` failure (EPERM) on an inheritable fd >= 6 MUST NOT be discarded:
+        # E1: with `close_range` available, helper falls back to `close_range`, closes the fd, and signals READY!
+        pr_e1, pw_e10 = os.pipe()
+        pw_e1 = fcntl.fcntl(pw_e10, fcntl.F_DUPFD, 25)
+        os.close(pw_e10)
+        os.set_inheritable(pw_e1, True)
+        try:
+            eperm_fallback_script = (
+                "import errno as _e0, os as _o0\n"
+                "_orig_close = _o0.close\n"
+                f"def _deny_target(fd):\n"
+                f"    if fd == {pw_e1}:\n"
+                "        raise PermissionError(_e0.EPERM, 'denied close')\n"
+                "    return _orig_close(fd)\n"
+                "_o0.close = _deny_target\n"
+                + _DV._build_linux_pin_helper_script("/proc/self/fd")
+            )
+            ready_e1, rc_e1 = _run_helper_script_bounded(eperm_fallback_script, expect_ready=True, extra_inheritable_fd=pw_e1)
+            pw_e1 = -1
+            self.assertEqual(ready_e1.strip(), b"READY")
+            self.assertEqual(rc_e1, 0)
+            self.assertTrue(_DV._poll_fd_readable(pr_e1, 2.0))
+            self.assertEqual(os.read(pr_e1, 1), b"")
+        finally:
+            if pw_e1 >= 0:
+                os.close(pw_e1)
+            os.close(pr_e1)
+
+        # E2: if individual `os.close` fails with EPERM AND `close_range` (`ctypes`) is unavailable, helper MUST
+        # refuse readiness (exit 125, zero READY bytes)!
+        pr_e2, pw_e20 = os.pipe()
+        pw_e2 = fcntl.fcntl(pw_e20, fcntl.F_DUPFD, 26)
+        os.close(pw_e20)
+        os.set_inheritable(pw_e2, True)
+        try:
+            eperm_refuse_script = (
+                "import errno as _e0, os as _o0, sys as _s0\n"
+                "_s0.modules['ctypes'] = None\n"
+                "_s0.modules['_ctypes'] = None\n"
+                "_orig_close = _o0.close\n"
+                f"def _deny_target(fd):\n"
+                f"    if fd == {pw_e2}:\n"
+                "        raise PermissionError(_e0.EPERM, 'denied close')\n"
+                "    return _orig_close(fd)\n"
+                "_o0.close = _deny_target\n"
+                + _DV._build_linux_pin_helper_script("/proc/self/fd")
+            )
+            ready_e2, rc_e2 = _run_helper_script_bounded(eperm_refuse_script, expect_ready=False)
+            self.assertEqual(ready_e2, b"")
+            self.assertEqual(rc_e2, 125)
+        finally:
+            os.close(pw_e2)
+            os.close(pr_e2)
 
     def test_r38_h2_retired_cleanup_nonrecursive_preserves_late_arriving_sentinel(self) -> None:
         from unittest import mock
@@ -24022,6 +24320,51 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             ),
             f"expected visible preservation entry for .retired dir, got {preserved!r}",
         )
+
+        # R39 L2: When a collector pass itself renames an active `run-*` dir into `.retired/` and THEN defers on
+        # a late-arriving entry, the notice returned ON THAT VERY FIRST PASS MUST point to the moved `.retired/`
+        # path (resolving directly to the preserved sentinel), NOT the old active path!
+        run_dir2 = ns_dir / "run-99997-r39l2firstpass"
+        run_dir2.mkdir(mode=0o700)
+        (run_dir2 / ".run.lock").write_bytes(b"")
+        os.chmod(run_dir2 / ".run.lock", 0o600)
+        (run_dir2 / _DV._RUN_STAGING_META_NAME).write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "kind": _DV._RUN_STAGING_META_KIND,
+                    "state": "exited",
+                    "wrapper_pid": 99997,
+                    "child_pgid": None,
+                    "boot_epoch": "00000000-0000-4000-8000-000000000001",
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(run_dir2 / _DV._RUN_STAGING_META_NAME, 0o600)
+        orig_rename2 = _DV.os.rename
+
+        def _inject_first_pass_late(src: Any, dst: Any, **kwargs: Any) -> None:
+            orig_rename2(src, dst, **kwargs)
+            if src == run_dir2.name and isinstance(dst, str) and dst.startswith("run-"):
+                late2 = ns_dir / _DV._RUN_STAGING_RETIRED_DIR / dst / ".cfkey-init"
+                late2.mkdir(mode=0o700)
+                (late2 / "first_pass_sentinel.txt").write_text("first-pass-ok", encoding="ascii")
+
+        with mock.patch.object(_DV.os, "rename", side_effect=_inject_first_pass_late):
+            preserved_first = _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
+        matching_first = [
+            item
+            for item in preserved_first
+            if item["reason"] == "unexpected_retired_entry"
+            and (Path(item["path"]) / ".cfkey-init" / "first_pass_sentinel.txt").is_file()
+        ]
+        self.assertEqual(
+            len(matching_first),
+            1,
+            f"first-pass preservation notice must resolve directly to moved .retired sentinel, got {preserved_first!r}",
+        )
+        self.assertIn(f"/{_DV._RUN_STAGING_RETIRED_DIR}/", matching_first[0]["path"])
 
     def test_r38_m2_linux_high_numbered_ack_fd_and_bye_wait_failure_reap_without_leak(self) -> None:
         import resource as _res
@@ -24228,26 +24571,20 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         )
 
         # Subcase D (Darwin): Verify `_stage_cfengine_runtime` persists `cfkey_scratch_ino` in `.tendcf-run-v2.json`
-        # BEFORE publishing `.cfkey-init` via `os.rename(prep_name, '.cfkey-init')`!
+        # BEFORE publishing `.cfkey-init` via `_darwin_renameat_noreplace(prep_name, '.cfkey-init')`!
         if sys.platform == "darwin":
             seen_durable_before_publish: list[bool] = []
-            orig_rename = _DV.os.rename
+            orig_noreplace = _DV._darwin_renameat_noreplace
 
-            def _check_meta_before_publish(src: Any, dst: Any, **kwargs: Any) -> None:
-                if (
-                    isinstance(src, str)
-                    and src.startswith(_DV._CFKEY_SCRATCH_PREP_PREFIX)
-                    and dst == ".cfkey-init"
-                    and "src_dir_fd" in kwargs
-                ):
-                    r_dfd = kwargs["src_dir_fd"]
-                    prep_st = os.lstat(src, dir_fd=r_dfd)
+            def _check_meta_before_publish(src_dfd: int, src: str, dst_dfd: int, dst: str) -> None:
+                if src.startswith(_DV._CFKEY_SCRATCH_PREP_PREFIX) and dst == ".cfkey-init":
+                    prep_st = os.lstat(src, dir_fd=src_dfd)
                     meta_raw = _AE._read_regular_file_at(
-                        r_dfd, _DV._RUN_STAGING_META_NAME, max_bytes=4096, label="meta", require_owned=True, require_private=True
+                        src_dfd, _DV._RUN_STAGING_META_NAME, max_bytes=4096, label="meta", require_owned=True, require_private=True
                     )
                     meta_doc = json.loads(meta_raw.decode("utf-8"))
                     seen_durable_before_publish.append(meta_doc.get("cfkey_scratch_ino") == prep_st.st_ino)
-                orig_rename(src, dst, **kwargs)
+                orig_noreplace(src_dfd, src, dst_dfd, dst)
 
             orig_wd_d = self.td / "r38_m3_wd"
             (orig_wd_d / "data").mkdir(parents=True, mode=0o700)
@@ -24272,7 +24609,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             os.chmod(os.fspath(stub_cfkey), 0o755)
             with (
                 mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(stub_bin)}, clear=False),
-                mock.patch.object(_DV.os, "rename", side_effect=_check_meta_before_publish),
+                mock.patch.object(_DV, "_darwin_renameat_noreplace", side_effect=_check_meta_before_publish),
             ):
                 rc_d, _ = _DV.run_converge(
                     st_d,
@@ -24284,6 +24621,69 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 )
             self.assertEqual(rc_d, 0)
             self.assertEqual(seen_durable_before_publish, [True])
+
+    def test_r39_m3_darwin_scratch_publish_refuses_existing_empty_dir_and_keeps_inode(self) -> None:
+        from unittest import mock
+
+        if sys.platform != "darwin":
+            self.skipTest("Darwin renameatx_np RENAME_EXCL scratch publish collision test is macOS-specific")
+
+        st, _ = self._init_consented_device("state_r39_m3")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r39_m3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        orig_wd = self.td / "r39_m3_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700)
+        proj = orig_wd / "data" / "host_specific.json"
+        pol = orig_wd / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol)
+
+        stg_root = self.td / "r39_m3_stg"
+        stg_root.mkdir(mode=0o700)
+        stub_bin = self.td / "r39_m3_cfbin"
+        stub_bin.mkdir(mode=0o755)
+        os.chmod(os.fspath(stub_bin), 0o755)
+        for bname in ("cf-promises", "cf-agent", "cf-key"):
+            (stub_bin / bname).write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            os.chmod(os.fspath(stub_bin / bname), 0o755)
+
+        orig_noreplace = _DV._darwin_renameat_noreplace
+        existing_info: dict[str, Any] = {}
+
+        def _precreate_empty_dest_before_publish(src_dfd: int, src: str, dst_dfd: int, dst: str) -> None:
+            if dst == ".cfkey-init":
+                os.mkdir(dst, 0o700, dir_fd=dst_dfd)
+                ex_st = os.lstat(dst, dir_fd=dst_dfd)
+                existing_info["ino"] = ex_st.st_ino
+            orig_noreplace(src_dfd, src, dst_dfd, dst)
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"TENDCF_CFENGINE_BINDIR": os.fspath(stub_bin), "TENDCF_RUN_STAGING_ROOT": os.fspath(stg_root)},
+                clear=False,
+            ),
+            mock.patch.object(_DV, "_darwin_renameat_noreplace", side_effect=_precreate_empty_dest_before_publish),
+            self.assertRaises(_DV.DeviceValidateError) as cm,
+        ):
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                policy_symlink=pol,
+                command=[os.fspath(stub_bin / "cf-agent"), "--workdir", str(orig_wd), "-f", str(pol / "tendcf_services.cf")],
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        self.assertEqual(cm.exception.code, "integrity_error")
+        self.assertIn("already exists", str(cm.exception))
+        self.assertIn("ino", existing_info)
+        ns_dir = stg_root / f"{_DV._RUN_STAGING_NS_PREFIX}{os.geteuid()}"
+        run_dirs = [p for p in ns_dir.iterdir() if p.name.startswith("run-")]
+        self.assertEqual(len(run_dirs), 1)
+        surviving_dest = run_dirs[0] / ".cfkey-init"
+        self.assertTrue(surviving_dest.is_dir(), "existing empty .cfkey-init must NOT be replaced or deleted!")
+        self.assertEqual(os.lstat(os.fspath(surviving_dest)).st_ino, existing_info["ino"])
+        # Prep directory was cleaned up!
+        self.assertFalse(any(p.name.startswith(_DV._CFKEY_SCRATCH_PREP_PREFIX) for p in run_dirs[0].iterdir()))
 
     def test_r38_m4_linux_pin_helper_pid_matches_single_teardown_disposition(self) -> None:
         from unittest import mock

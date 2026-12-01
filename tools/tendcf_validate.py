@@ -151,10 +151,18 @@ EXIT_TIMEOUT = 124
 class DeviceValidateError(ValueError):
     """Fail-closed on-device TUF / goal-file / policy-tree / lock validation error."""
 
-    def __init__(self, message: str, *, code: str = "validation_failed", exit_code: int = EXIT_REFUSED) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "validation_failed",
+        exit_code: int = EXIT_REFUSED,
+        details: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.exit_code = exit_code
+        self.details: dict[str, Any] | None = details
 
 
 @dataclasses.dataclass(frozen=True)
@@ -15299,24 +15307,47 @@ _RUN_STAGING_REG_FILES: frozenset[str] = frozenset({".run.lock", _RUN_STAGING_ME
 
 
 def _build_linux_pin_helper_script(proc_fd_dir: str = _LINUX_PIN_PROC_FD_DIR) -> str:
-    """Build the isolated Linux pin-helper script with full descriptor isolation (procfs scan -> kernel close_range -> refuse readiness; R38 M1)."""
+    """Build the isolated Linux pin-helper script with strict descriptor isolation (R39 M4 + M5 + R38 M1).
+
+    - Imports `ctypes` lazily ONLY inside the kernel `close_range` fallback (never a prerequisite for the normal
+      procfs close path).
+    - Retries `EINTR`, accepts ONLY `EBADF` as confirmation an fd is already closed, and verifies `os.fstat(_fd)`
+      on any unexpected close error; falls back to kernel `close_range(6, 0xFFFFFFFF, 0)` and refuses readiness
+      (`os._exit(125)` without writing `READY`) if complete isolation cannot be established.
+    """
     return (
-        "import ctypes, os, time\n"
+        "import errno, os, time\n"
         "os.setsid()\n"
         "dfd, ctrl_r, ack_w = 3, 4, 5\n"
         "isolated = False\n"
         "try:\n"
+        "    all_closed = True\n"
         f"    for _e in os.listdir({proc_fd_dir!r}):\n"
         "        if _e.isdigit():\n"
         "            _fd = int(_e)\n"
         "            if _fd >= 6:\n"
-        "                try:\n"
-        "                    os.close(_fd)\n"
-        "                except OSError:\n"
-        "                    pass\n"
-        "    isolated = True\n"
+        "                while True:\n"
+        "                    try:\n"
+        "                        os.close(_fd)\n"
+        "                        break\n"
+        "                    except OSError as _ce:\n"
+        "                        if _ce.errno == errno.EINTR:\n"
+        "                            continue\n"
+        "                        if _ce.errno == errno.EBADF:\n"
+        "                            break\n"
+        "                        try:\n"
+        "                            os.fstat(_fd)\n"
+        "                            all_closed = False\n"
+        "                        except OSError as _fe:\n"
+        "                            if _fe.errno != errno.EBADF:\n"
+        "                                all_closed = False\n"
+        "                        break\n"
+        "    isolated = all_closed\n"
         "except OSError:\n"
+        "    isolated = False\n"
+        "if not isolated:\n"
         "    try:\n"
+        "        import ctypes\n"
         "        _libc = ctypes.CDLL(None, use_errno=True)\n"
         "        _cr = getattr(_libc, 'close_range', None)\n"
         "        if _cr is not None:\n"
@@ -15398,6 +15429,35 @@ def _build_linux_pin_helper_script(proc_fd_dir: str = _LINUX_PIN_PROC_FD_DIR) ->
         "    pass\n"
         "os._exit(0)\n"
     )
+
+
+_DARWIN_RENAME_EXCL = 0x00000004
+
+
+def _darwin_renameat_noreplace(src_dfd: int, src: str, dst_dfd: int, dst: str) -> None:
+    """Atomic no-replace directory/file rename on Darwin via `renameatx_np(..., RENAME_EXCL)` (R39 M3).
+
+    Raises `FileExistsError` (EEXIST) without modifying `dst` if `dst` already exists (even as an empty directory).
+    Fails closed with `DeviceValidateError` if `renameatx_np` is unavailable; NEVER falls back to destructive `os.rename`.
+    """
+    try:
+        import ctypes
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        fn = libc.renameatx_np
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+    except Exception as exc:
+        raise DeviceValidateError(
+            f"REFUSED: atomic no-replace renameatx_np unavailable on Darwin: {exc}",
+            code="integrity_error",
+        ) from exc
+    ctypes.set_errno(0)
+    rc = fn(src_dfd, os.fsencode(src), dst_dfd, os.fsencode(dst), _DARWIN_RENAME_EXCL)
+    if rc != 0:
+        err = ctypes.get_errno() or errno.EIO
+        if err == errno.EEXIST:
+            raise FileExistsError(err, os.strerror(err), dst)
+        raise OSError(err, os.strerror(err), src, None, dst)
 _CFENGINE_STD_BINDIRS: tuple[Path, ...] = (
     Path("/var/cfengine/bin"),
     Path("/opt/tendcf/bin"),
@@ -15624,15 +15684,17 @@ def _retire_and_remove_run_dir_at_dfd(
     expected_mnt_id: int | None,
     expected_root_ino: int,
     expected_cfkey_scratch_ino: int | None = None,
+    out_preserved: dict[str, str] | None = None,
 ) -> bool:
     """Safely remove an identified `run-*` dir: clear non-registration children first, then atomically rename into
-    `.retired/` BEFORE dismantling `.run.lock`, `.tendcf-run-v2.json`, and non-recursive `rmdir` (R38 H2 + R37 H2 + R33 M2 + R32 M4).
+    `.retired/` BEFORE dismantling `.run.lock`, `.tendcf-run-v2.json`, and non-recursive `rmdir` (R39 L2 + R38 H2 + R37 H2 + R33 M2 + R32 M4).
 
     - If a nested mount OR a replaced/unidentified `.cfkey-init` scratch entry blocks ordinary child removal, returns
-      False immediately with BOTH registration files intact in `ns_dfd` so a subsequent retry still recognizes the dir
-      and never deletes a replacement `.cfkey-init` directory.
+      False immediately with BOTH registration files intact in `ns_dfd` and populates `out_preserved` with the live
+      relative path (`name`) and reason.
     - Once only registration files remain, atomically renames `name` into private `.retired/`, durably fsyncs both
-      parents, and calls non-recursive `_finalize_retired_run_dir_at_dfd` so late-arriving entries are NEVER deleted.
+      parents, and calls non-recursive `_finalize_retired_run_dir_at_dfd` so late-arriving entries are NEVER deleted;
+      if finalization defers after the rename, `out_preserved` records the actual moved `.retired/<ret_name>` path.
     """
     if not name or name in (".", "..") or "/" in name or "\x00" in name:
         return False
@@ -15653,6 +15715,7 @@ def _retire_and_remove_run_dir_at_dfd(
         cfd = os.open(name, dflags, dir_fd=ns_dfd)
     except OSError:
         return False
+    has_deferred_cfkey = False
     try:
         st_c = os.fstat(cfd)
         if not stat.S_ISDIR(st_c.st_mode) or st_c.st_dev != expected_dev or st_c.st_ino != expected_root_ino:
@@ -15697,6 +15760,7 @@ def _retire_and_remove_run_dir_at_dfd(
             if child == ".cfkey-init":
                 if eff_scratch_ino is None:
                     all_non_reg_removed = False
+                    has_deferred_cfkey = True
                     continue
                 if not _rmtree_at_dfd(
                     cfd,
@@ -15707,6 +15771,7 @@ def _retire_and_remove_run_dir_at_dfd(
                     _depth=0,
                 ):
                     all_non_reg_removed = False
+                    has_deferred_cfkey = True
                 continue
             if child.startswith(_CFKEY_SCRATCH_PREP_PREFIX):
                 # R38 M3: Pre-publish prep dir is ALWAYS empty (never used by cf-key); remove ONLY via non-recursive
@@ -15748,6 +15813,11 @@ def _retire_and_remove_run_dir_at_dfd(
     finally:
         os.close(cfd)
     if not all_non_reg_removed:
+        if out_preserved is not None:
+            out_preserved["rel_path"] = name
+            out_preserved["reason"] = (
+                "unidentified_or_mismatched_cfkey_scratch" if has_deferred_cfkey else "staging_cleanup_deferred"
+            )
         return False
 
     # Phase 2: atomically retire `name` into private `.retired/` BEFORE unlinking registration files!
@@ -15758,6 +15828,9 @@ def _retire_and_remove_run_dir_at_dfd(
         create=True,
     )
     if ret_dfd is None:
+        if out_preserved is not None:
+            out_preserved["rel_path"] = name
+            out_preserved["reason"] = "staging_cleanup_deferred"
         return False
     try:
         try:
@@ -15765,13 +15838,22 @@ def _retire_and_remove_run_dir_at_dfd(
         except FileNotFoundError:
             return True
         except OSError:
+            if out_preserved is not None:
+                out_preserved["rel_path"] = name
+                out_preserved["reason"] = "staging_cleanup_deferred"
             return False
         if not stat.S_ISDIR(cur_st.st_mode) or cur_st.st_dev != expected_dev or cur_st.st_ino != expected_root_ino:
+            if out_preserved is not None:
+                out_preserved["rel_path"] = name
+                out_preserved["reason"] = "staging_cleanup_deferred"
             return False
         ret_name = f"{name}-{secrets.token_hex(4)}"
         try:
             os.rename(name, ret_name, src_dir_fd=ns_dfd, dst_dir_fd=ret_dfd)
         except OSError:
+            if out_preserved is not None:
+                out_preserved["rel_path"] = name
+                out_preserved["reason"] = "staging_cleanup_deferred"
             return False
         # R34 M2: Require BOTH parent directories to synchronize durably BEFORE dismantling registration files!
         # If either fsync fails, return False immediately with `.run.lock` and `.tendcf-run-v2.json` intact.
@@ -15779,6 +15861,9 @@ def _retire_and_remove_run_dir_at_dfd(
             os.fsync(ret_dfd)
             os.fsync(ns_dfd)
         except OSError:
+            if out_preserved is not None:
+                out_preserved["rel_path"] = f"{_RUN_STAGING_RETIRED_DIR}/{ret_name}"
+                out_preserved["reason"] = "retired_sync_failed"
             return False
         # Phase 3 (R38 H2): Non-recursively unlink ONLY known registration files and `rmdir` inside `.retired/`!
         ok = _finalize_retired_run_dir_at_dfd(
@@ -15788,6 +15873,9 @@ def _retire_and_remove_run_dir_at_dfd(
             expected_mnt_id=expected_mnt_id,
             expected_root_ino=expected_root_ino,
         )
+        if not ok and out_preserved is not None:
+            out_preserved["rel_path"] = f"{_RUN_STAGING_RETIRED_DIR}/{ret_name}"
+            out_preserved["reason"] = "unexpected_retired_entry"
     finally:
         os.close(ret_dfd)
     if ok:
@@ -15959,26 +16047,21 @@ def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> list[dict[str, Any]
             finally:
                 os.close(dfd)
             if reclaim:
+                pres_info: dict[str, str] = {}
                 if not _retire_and_remove_run_dir_at_dfd(
                     ns_dfd,
                     name,
                     expected_dev=ns_st.st_dev,
                     expected_mnt_id=ns_mnt_id,
                     expected_root_ino=st.st_ino,
+                    out_preserved=pres_info,
                 ):
-                    reason = "staging_cleanup_deferred"
-                    try:
-                        rem_dfd = os.open(name, dflags, dir_fd=ns_dfd)
-                        try:
-                            if ".cfkey-init" in os.listdir(rem_dfd):
-                                reason = "unidentified_or_mismatched_cfkey_scratch"
-                        finally:
-                            os.close(rem_dfd)
-                    except OSError:
-                        pass
+                    # R39 L2: Report the ACTUAL live path (including `.retired/<ret_name>` if moved before deferral)!
+                    actual_rel = pres_info.get("rel_path", name)
+                    reason = pres_info.get("reason", "staging_cleanup_deferred")
                     preserved.append(
                         {
-                            "path": os.fspath(staging_ns / name),
+                            "path": os.fspath(staging_ns / actual_rel),
                             "reason": reason,
                             "hint": "inspect preserved staging directory and remove manually once verified safe",
                         }
@@ -16422,9 +16505,39 @@ def _stage_cfengine_runtime(
                         # Durably register `cfkey_scratch_ino` in `.tendcf-run-v2.json` BEFORE publishing `.cfkey-init`!
                         if on_scratch_ino is not None:
                             on_scratch_ino(scratch_ino)
-                        os.rename(prep_name, scratch_name, src_dir_fd=run_dfd, dst_dir_fd=run_dfd)
+                        # R39 M3: Atomic no-replace rename (`renameatx_np(..., RENAME_EXCL)`) refuses EEXIST without
+                        # replacing an existing empty `.cfkey-init`, then verifies the published leaf inode!
+                        try:
+                            _darwin_renameat_noreplace(run_dfd, prep_name, run_dfd, scratch_name)
+                        except FileExistsError as exc:
+                            raise DeviceValidateError(
+                                f"REFUSED: cf-key scratch dir {scratch_name!r} already exists; refusing to replace",
+                                code="integrity_error",
+                            ) from exc
+                        except OSError as exc:
+                            raise DeviceValidateError(
+                                f"REFUSED: failed to publish private cf-key scratch dir {scratch_name!r}: {exc}",
+                                code="io_error",
+                            ) from exc
                         scratch_published = True
                         _fsync_dir_fd_strict(run_dfd, label=f"parent of {scratch_name}")
+                        try:
+                            pub_st = os.lstat(scratch_name, dir_fd=run_dfd)
+                        except OSError as exc:
+                            raise DeviceValidateError(
+                                f"REFUSED: published cf-key scratch dir {scratch_name!r} vanished after publish: {exc}",
+                                code="integrity_error",
+                            ) from exc
+                        if (
+                            not stat.S_ISDIR(pub_st.st_mode)
+                            or stat.S_ISLNK(pub_st.st_mode)
+                            or pub_st.st_dev != run_dev
+                            or pub_st.st_ino != scratch_ino
+                        ):
+                            raise DeviceValidateError(
+                                "REFUSED: published cf-key scratch dir leaf does not match opened prep inode",
+                                code="integrity_error",
+                            )
                         vol_scratch = Path(f"/.vol/{scratch_st.st_dev}/{scratch_ino}")
                         vol_ok = False
                         try:
@@ -17050,22 +17163,88 @@ def _build_cf_promises_prevalidate_argv(cf_promises_bin: Path, canonical_cf_agen
     return argv
 
 
-def _spawn_pin_reaper(pin_pid: int) -> None:
-    """Reap a detached Linux pin helper in the background as soon as it exits (R36 M3 — zero zombies even under a subreaper)."""
-    def _reap() -> None:
-        while True:
-            try:
-                os.waitpid(pin_pid, 0)
-                return
-            except InterruptedError:
-                continue
-            except ChildProcessError:
-                return
-            except OSError:
-                return
+class _PersistentChildReaper:
+    """Process-wide persistent daemon reaper for detached Linux pin helpers and unconfirmed cancelled commands (R39 H1 + M2).
 
-    t = threading.Thread(target=_reap, name=f"tendcf-pin-reap-{pin_pid}", daemon=True)
-    t.start()
+    - `ensure_started()` starts ONE single daemon thread BEFORE any child command is released so teardown handoff
+      (`accept(...)`) performs ZERO thread creation (cannot fail under thread limits at teardown).
+    - Holds strong references to unconfirmed `Popen` command handles until `proc.poll() is not None` so an exited
+      command is reaped automatically (never lingering as a zombie blocking `pin_helper`'s `killpg(pgid, 0)` check
+      and never emitting `ResourceWarning` under `-W error`).
+    - Reaps every registered detached `pin_pid` via non-blocking `os.waitpid(pid, os.WNOHANG)` once it exits.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._procs: list[subprocess.Popen[Any]] = []
+        self._pids: list[int] = []
+        self._thread: threading.Thread | None = None
+
+    def ensure_started(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            t = threading.Thread(target=self._run, name="tendcf-child-reaper", daemon=True)
+            t.start()
+            self._thread = t
+
+    def accept(
+        self,
+        *,
+        proc: subprocess.Popen[Any] | None = None,
+        pin_pid: int | None = None,
+    ) -> bool:
+        with self._lock:
+            if proc is not None and proc.poll() is None:
+                self._procs.append(proc)
+            if pin_pid is not None:
+                self._pids.append(pin_pid)
+            live = self._thread is not None and self._thread.is_alive()
+            self._cond.notify_all()
+            return live
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                while not self._procs and not self._pids:
+                    self._cond.wait()
+                procs_snap = list(self._procs)
+                pids_snap = list(self._pids)
+            reaped_procs: list[subprocess.Popen[Any]] = []
+            for p in procs_snap:
+                try:
+                    if p.poll() is not None:
+                        reaped_procs.append(p)
+                except OSError:
+                    reaped_procs.append(p)
+            reaped_pids: list[int] = []
+            for pid in pids_snap:
+                try:
+                    wpid, _ = os.waitpid(pid, os.WNOHANG)
+                    if wpid == pid:
+                        reaped_pids.append(pid)
+                except ChildProcessError:
+                    reaped_pids.append(pid)
+                except OSError:
+                    reaped_pids.append(pid)
+            with self._lock:
+                for p in reaped_procs:
+                    if p in self._procs:
+                        self._procs.remove(p)
+                for pid in reaped_pids:
+                    if pid in self._pids:
+                        self._pids.remove(pid)
+                if self._procs or self._pids:
+                    self._cond.wait(timeout=0.05)
+
+
+_CHILD_REAPER = _PersistentChildReaper()
+
+
+def _spawn_pin_reaper(pin_pid: int) -> bool:
+    """Backwards-compatible wrapper accepting a detached `pin_pid` into the persistent `_CHILD_REAPER` (R39 M2)."""
+    return _CHILD_REAPER.accept(pin_pid=pin_pid)
 
 
 def run_converge(
@@ -17134,6 +17313,7 @@ def run_converge(
           pin_ctrl_w: int | None = None
           pin_ack_r: int | None = None
           launch_cancel_attempted = False
+          unconfirmed_cancel_details: dict[str, Any] | None = None
           handed_off_pin_pid: int | None = None
           staging_retained = False
           try:
@@ -17402,7 +17582,7 @@ def run_converge(
                 return outer, inner, run_proj_file, cf_bins
 
             def _publish_durable_outputs_and_launch() -> None:
-                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r, launch_cancel_attempted
+                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r, launch_cancel_attempted, unconfirmed_cancel_details
                 is_cf_agent = bool(command) and Path(command[0]).name == "cf-agent"
                 # R32 H4/H5/H6 + R31 H4 + R30 H2: Verify effective input binding BEFORE staging or launching!
                 _, pol_argv_bound, proj_argv_bound, conflict_wd, conflict_pol = _rewrite_run_command_args(
@@ -17462,7 +17642,16 @@ def run_converge(
                 assert run_dfd is not None and run_ns_dev is not None and run_dir_ino is not None
                 _pinned_run_dfd = run_dfd
                 if sys.platform == "linux":
-                    # R38 M1 + M2 + R37 M1 + M2 + R36 H1 + M3: Spawn direct-child pin helper via `os.posix_spawn`
+                    # R39 H1 + M2: Secure the single persistent process-wide reaper BEFORE launching the pin helper
+                    # or releasing the command, so teardown handoff performs ZERO thread creation!
+                    try:
+                        _CHILD_REAPER.ensure_started()
+                    except (RuntimeError, OSError) as exc:
+                        raise DeviceValidateError(
+                            f"REFUSED: failed to start persistent child reaper before launch: {exc}",
+                            code="io_error",
+                        ) from exc
+                    # R39 M4 + M5 + R38 M1 + M2 + R37 M1 + M2 + R36 H1 + M3: Spawn direct-child pin helper via `os.posix_spawn`
                     # (DUP2 to slots 3/4/5, closing ALL unrelated inheritable descriptors >= 6 in spawn `file_actions`
                     # and inside the helper via procfs scan -> kernel `close_range(6, UINT_MAX, 0)` -> fail-closed
                     # readiness refusal; poll `pin_ack_r` via `_poll_fd_readable` without FD_SETSIZE limits!).
@@ -17758,11 +17947,13 @@ def run_converge(
                                         os.close(_cfd)
                                     except OSError:
                                         pass
-                        # R38 H1: Keep the ENTIRE post-Popen handshake (`PGID` ACK, gate release `"G"`, and
+                        # R39 H1 + R38 H1: Keep the ENTIRE post-Popen handshake (`PGID` ACK, gate release `"G"`, and
                         # close-on-exec confirmation on `exec_err_r`) inside a single locked cancellation scope!
                         # ANY failure or timeout cancels the child group WHILE STILL HOLDING ALL AUTHORITY LOCKS,
-                        # and clears `proc` ONLY on confirmed reap (otherwise preserving `proc` & staging for
-                        # supervised cleanup!).
+                        # clears `proc` ONLY on confirmed reap, and otherwise hands BOTH `proc` and `pin_pid` to the
+                        # persistent `_CHILD_REAPER` while surfacing explicit `cancellation_pending` details!
+                        fail_kind: str | None = None
+                        fail_detail: str = ""
                         try:
                             ack_ok = False
                             try:
@@ -17785,10 +17976,8 @@ def run_converge(
                             except (OSError, ValueError):
                                 ack_ok = False
                             if not ack_ok:
-                                raise DeviceValidateError(
-                                    "REFUSED: Linux verified-workdir pin helper failed launch ownership handshake",
-                                    code="integrity_error",
-                                )
+                                fail_kind = "ack_failed"
+                                raise RuntimeError("pin_ack_failed")
                             os.write(gate_w, b"G")
                             gate_owned_fds.remove(gate_w)
                             os.close(gate_w)
@@ -17808,16 +17997,11 @@ def run_converge(
                                 exec_err_chunks.append(ch)
                             if not exec_eof or exec_err_chunks:
                                 if exec_err_chunks:
-                                    err_msg = b"".join(exec_err_chunks).decode("utf-8", "replace")
-                                    raise DeviceValidateError(
-                                        f"REFUSED: failed to launch child command: {err_msg}",
-                                        code="io_error",
-                                    )
-                                raise DeviceValidateError(
-                                    "REFUSED: child launcher did not confirm exec before deadline; process group terminated under authority locks",
-                                    code="timeout",
-                                    exit_code=EXIT_TIMEOUT,
-                                )
+                                    fail_kind = "exec_error"
+                                    fail_detail = b"".join(exec_err_chunks).decode("utf-8", "replace")
+                                else:
+                                    fail_kind = "exec_timeout"
+                                raise RuntimeError(fail_kind)
                         except BaseException as exc:
                             if gate_w in gate_owned_fds:
                                 gate_owned_fds.remove(gate_w)
@@ -17825,26 +18009,64 @@ def run_converge(
                                     os.close(gate_w)
                                 except OSError:
                                     pass
+                            reaped_dead = True
+                            surviving_pgid: int | None = None
                             if proc is not None:
                                 launch_cancel_attempted = True
+                                surviving_pgid = proc.pid
                                 reaped_dead = _terminate_process_group(proc.pid, proc)
                                 if reaped_dead:
                                     proc = None
                                 else:
-                                    # Confirmed reap failed: preserve `proc` and record `state="running"` so outer
-                                    # teardown detaches `pin_pid` and retains staging for supervised cleanup!
+                                    # Confirmed reap failed: preserve `proc`, record `state="running"`, and prepare
+                                    # explicit `cancellation_pending` details populated further by `finally` handoff!
                                     child_pgid_box[0] = proc.pid
                                     assert run_dfd is not None
                                     try:
                                         _write_run_meta_at_dfd(run_dfd, state="running", child_pgid=proc.pid)
                                     except (OSError, DeviceValidateError, subprocess.SubprocessError, UnicodeError):
                                         pass
+                                    unconfirmed_cancel_details = {
+                                        "cancellation_pending": True,
+                                        "command_pgid": proc.pid,
+                                        "command_pid": proc.pid,
+                                        "pin_helper_pid": None,
+                                        "staging_dir": os.fspath(run_policy_outer) if run_policy_outer is not None else None,
+                                        "reaper_assigned": False,
+                                    }
+                            status_note = (
+                                "process group terminated under authority locks"
+                                if reaped_dead
+                                else f"cancellation pending for unreaped process group {surviving_pgid}"
+                            )
+                            if fail_kind == "ack_failed":
+                                raise DeviceValidateError(
+                                    f"REFUSED: Linux verified-workdir pin helper failed launch ownership handshake ({status_note})",
+                                    code="integrity_error",
+                                    details=unconfirmed_cancel_details,
+                                ) from None
+                            if fail_kind == "exec_error":
+                                raise DeviceValidateError(
+                                    f"REFUSED: failed to launch child command: {fail_detail} ({status_note})",
+                                    code="io_error",
+                                    details=unconfirmed_cancel_details,
+                                ) from None
+                            if fail_kind == "exec_timeout":
+                                raise DeviceValidateError(
+                                    f"REFUSED: child launcher did not confirm exec before deadline; {status_note}",
+                                    code="timeout",
+                                    exit_code=EXIT_TIMEOUT,
+                                    details=unconfirmed_cancel_details,
+                                ) from None
                             if isinstance(exc, DeviceValidateError):
+                                if unconfirmed_cancel_details is not None and exc.details is None:
+                                    exc.details = unconfirmed_cancel_details
                                 raise
                             if isinstance(exc, (OSError, ValueError)):
                                 raise DeviceValidateError(
-                                    f"REFUSED: child exec-confirmation channel failed under authority locks: {exc}",
+                                    f"REFUSED: child exec-confirmation channel failed under authority locks ({exc}); {status_note}",
                                     code="io_error",
+                                    details=unconfirmed_cancel_details,
                                 ) from exc
                             raise
                     finally:
@@ -18016,9 +18238,12 @@ def run_converge(
                                         break
                                 pin_pid = None
                         else:
-                            # R38 M4 + R36 M3: Pin helper already holds `proc.pid` from pre-exec handshake; detach
-                            # pipes, hand `pin_pid` to background reaper thread, and record `handed_off_pin_pid`
-                            # ONLY when the helper was actually handed off for adoption!
+                            # R39 H1 + M2 + R38 M4: Pin helper already holds `proc.pid` from pre-exec handshake.
+                            # Detach pipes and transfer `pin_pid` to `handed_off_pin_pid` BEFORE invoking the
+                            # persistent reaper (`_CHILD_REAPER.accept`, zero thread creation at teardown!) so an
+                            # unexpected handoff failure can NEVER `SIGKILL` a live worker's input pin or block
+                            # delivery of the handoff report! Also hand off any unreaped command `Popen` handle so
+                            # `_CHILD_REAPER` reaps both the command and `pin_helper` once they exit!
                             try:
                                 os.write(pin_ctrl_w, b"DETACH\n")
                             except OSError:
@@ -18036,8 +18261,27 @@ def run_converge(
                                 pin_ack_r = None
                             if pin_pid is not None:
                                 handed_off_pin_pid = pin_pid
-                                _spawn_pin_reaper(pin_pid)
                                 pin_pid = None
+                            reaper_accepted = False
+                            try:
+                                reaper_accepted = _CHILD_REAPER.accept(
+                                    proc=proc if (proc is not None and proc.poll() is None) else None,
+                                    pin_pid=handed_off_pin_pid,
+                                )
+                            except Exception:
+                                reaper_accepted = False
+                            if unconfirmed_cancel_details is not None:
+                                if handed_off_pin_pid is not None:
+                                    unconfirmed_cancel_details["pin_helper_pid"] = handed_off_pin_pid
+                                unconfirmed_cancel_details["reaper_assigned"] = reaper_accepted
+                    elif not pgroup_dead and proc is not None and proc.poll() is None:
+                        try:
+                            _CHILD_REAPER.ensure_started()
+                            reaper_ok_nonlinux = _CHILD_REAPER.accept(proc=proc)
+                        except Exception:
+                            reaper_ok_nonlinux = False
+                        if unconfirmed_cancel_details is not None:
+                            unconfirmed_cancel_details["reaper_assigned"] = reaper_ok_nonlinux
                 finally:
                     if pin_ctrl_w is not None:
                         try:
@@ -18845,7 +19089,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         raise DeviceValidateError(f"REFUSED: unknown subcommand {args.cmd!r}", code="usage_error", exit_code=EXIT_USAGE)
     except DeviceValidateError as exc:
-        print(json.dumps({"status": "refused", "code": exc.code, "error": str(exc)}, sort_keys=True), file=sys.stderr)
+        err_doc: dict[str, Any] = {"status": "refused", "code": exc.code, "error": str(exc)}
+        if exc.details:
+            err_doc["details"] = exc.details
+        print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
         return exc.exit_code
     except Exception as exc:
         print(
