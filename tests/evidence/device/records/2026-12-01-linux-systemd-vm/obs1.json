@@ -1,0 +1,3969 @@
+{
+  "observation": "linux-systemd-vm-second-apply-drift-and-unreadable-inventory",
+  "started_utc": "2026-12-01T22:32:06Z",
+  "source": {
+    "head": "19a2874f9fb8396d02dc3b0a1b612427895a0e8d",
+    "dirty_paths": [],
+    "component_sha256": {
+      "policy/tendcf_services.cf": "8aa538f17668bdf8282be9f844e67515dcb71c11749e0c7a356fcb6576106733",
+      "policy/templates/systemd.service.mustache": "22c7c3a1cb8a58781927c72dd4a31882f7f8ed76208a1c2515bc586c5b02a015",
+      "deploy/linux/tendcf-install.sh": "447651dc507aad68a9574fd70cc454b0bb298e45e04c4649e4fefd3d26b9cf40",
+      "tools/projector.py": "b40de6201e12f63d74c48c750372d06b5c30ee3b8c38728da750384dfe90b403",
+      "tools/audit_log.py": "6fa75b020d764f94dba6a0bb128e851b7a9271f0734e61392aa9d9a3531d884e",
+      "deploy/linux/canary/host_specific.json": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+      "deploy/linux/canary/host_specific-absent.json": "16bb2f480eb2e11956f2f560ad201ac5ee56daa5968f52d39abf1e98ba715111",
+      "tests/evidence/device/lib.py": "70b9623ddb8a49548c1543a18a74584e1ff435e69543616fdca64ed736a1016f",
+      "tests/evidence/device/linux_vm_obs1_apply_drift.py": "cd8f2e5f77b4b83e790c33d124a2384b5caca9cdafe7bd8bc605bd10492f5421"
+    }
+  },
+  "platform": {
+    "system": "Linux",
+    "release": "7.0.0-1018-aws",
+    "machine": "x86_64",
+    "python": "3.12.3",
+    "euid_is_root": false
+  },
+  "environment_class": "disposable Linux systemd VM (Ubuntu 24.04.5 LTS)",
+  "environment_provenance": "github-actions:linux.yml#46759174377",
+  "ci_context": {
+    "source_tree": "872691f32943e507c63fa842cbaa40662d3ebe91",
+    "github_run_id": "46759174377",
+    "github_event_name": "workflow_dispatch",
+    "github_sha": "19a2874f9fb8396d02dc3b0a1b612427895a0e8d",
+    "github_ref": "refs/heads/feat/linux-systemd-vm-obs1",
+    "pr_head_sha": null
+  },
+  "os_pretty_name": "Ubuntu 24.04.5 LTS",
+  "systemd_version": "systemd 255 (255.4-1ubuntu8.19)",
+  "cf_agent_version": "CFEngine Core 3.30.0a.b1d8b3652",
+  "pinned_fork_commit": "b1d8b3652240143241abd184fdca2e5f583c6572",
+  "cf_agent_is_pinned_build": true,
+  "real_components": [
+    "disposable Ubuntu 24.04.5 LTS VM with PID 1 systemd 255 (255.4-1ubuntu8.19)",
+    "pinned CFEngine fork build (b1d8b36522) at /opt/tendcf",
+    "deploy/linux/tendcf-install.sh",
+    "policy/tendcf_services.cf (tendcf_services bundle)",
+    "/usr/bin/systemctl & /usr/bin/systemd-analyze",
+    "/etc/systemd/system/tendcf.canary.service (root:root 0644)",
+    "/opt/tendcf/bin/cf-execd --once & tendcf-execd.service",
+    "independent pure-stdlib read-only observer subprocess"
+  ],
+  "simulated": [
+    "none for Observation 1 (canary service command is /usr/bin/sleep infinity)"
+  ],
+  "scenarios": [
+    {
+      "name": "first-apply-from-absent",
+      "boundary": "real-linux-vm-systemd",
+      "steps": [
+        {
+          "step": "starting state",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164326424693297,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": false
+              }
+            },
+            "systemd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "systemd_analyze_verify_ok": null
+          }
+        },
+        {
+          "step": "first apply (run-once)",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "180",
+              "$REPO/deploy/linux/tendcf-install.sh",
+              "run-once"
+            ],
+            "started_utc": "2026-12-01T22:32:06Z",
+            "finished_utc": "2026-12-01T22:32:07Z",
+            "elapsed_s": 0.767,
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "    info: Created file '/etc/systemd/system/tendcf.canary.service', mode 0644",
+              "    info: Updated rendering of '/etc/systemd/system/tendcf.canary.service' from mustache template '/opt/tendcf/var/libntech/inputs/tendcf/templates/systemd.service.mustache'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl daemon-reload'",
+              "    info: Completed execution of '/usr/bin/systemctl daemon-reload'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl enable tendcf.canary.service'",
+              "  notice: Q: \".../systemctl enab\": Created symlink /etc/systemd/system/multi-user.target.wants/tendcf.canary.service -> /etc/systemd/system/tendcf.canary.service.",
+              "    info: Last 1 quoted lines were generated by promiser '/usr/bin/systemctl enable tendcf.canary.service'",
+              "    info: Completed execution of '/usr/bin/systemctl enable tendcf.canary.service'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl start tendcf.canary.service'",
+              "    info: Completed execution of '/usr/bin/systemctl start tendcf.canary.service'"
+            ],
+            "output_lines": 14
+          }
+        },
+        {
+          "step": "observer after: first apply (run-once)",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164326424693297,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164327064751958,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 115638,
+              "exec_main_start_monotonic": 558278086,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "2a8b0f45bd924abfa8759dec4fca5424",
+              "load_state": "loaded",
+              "main_pid": 115638,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: first apply (run-once)",
+          "reload_observation": {
+            "restarted": true,
+            "cumulative_restarts": 1,
+            "main_pid_before": null,
+            "main_pid_after": 115638,
+            "invocation_id_before": null,
+            "invocation_id_after": "2a8b0f45bd924abfa8759dec4fca5424",
+            "exec_main_start_monotonic_before": null,
+            "exec_main_start_monotonic_after": 558278086
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "cf-agent is the pinned fork build",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "unit file starts absent",
+          "expected": false,
+          "observed": false,
+          "ok": true
+        },
+        {
+          "check": "service starts not-found and inactive",
+          "expected": [
+            "not-found",
+            "inactive"
+          ],
+          "observed": [
+            "not-found",
+            "inactive"
+          ],
+          "ok": true
+        },
+        {
+          "check": "first apply renders golden unit and starts once",
+          "expected": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "unit mode root:root 0o644",
+          "expected": [
+            0,
+            0,
+            "0o644"
+          ],
+          "observed": [
+            0,
+            0,
+            "0o644"
+          ],
+          "ok": true
+        },
+        {
+          "check": "systemd-analyze verify passes",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "parsed unit matches declared canary fields",
+          "expected": {
+            "Type": "simple",
+            "User": "nobody",
+            "WorkingDirectory": "/",
+            "Restart": "on-failure",
+            "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+            "WantedBy": "multi-user.target"
+          },
+          "observed": {
+            "Type": "simple",
+            "User": "nobody",
+            "WorkingDirectory": "/",
+            "Restart": "on-failure",
+            "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+            "WantedBy": "multi-user.target"
+          },
+          "ok": true
+        },
+        {
+          "check": "systemd reports active/running, enabled, User=nobody, Restart=on-failure, no daemon-reload needed",
+          "expected": [
+            "active",
+            "running",
+            "enabled",
+            "nobody",
+            "on-failure",
+            "no"
+          ],
+          "observed": [
+            "active",
+            "running",
+            "enabled",
+            "nobody",
+            "on-failure",
+            "no"
+          ],
+          "ok": true
+        },
+        {
+          "check": "live systemd MainPID and InvocationID recorded",
+          "expected": [
+            true,
+            true
+          ],
+          "observed": [
+            true,
+            true
+          ],
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "unchanged-second-apply",
+      "boundary": "real-linux-vm-systemd",
+      "steps": [
+        {
+          "step": "second apply, nothing changed",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "180",
+              "$REPO/deploy/linux/tendcf-install.sh",
+              "run-once"
+            ],
+            "started_utc": "2026-12-01T22:32:07Z",
+            "finished_utc": "2026-12-01T22:32:07Z",
+            "elapsed_s": 0.471,
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'"
+            ],
+            "output_lines": 4
+          }
+        },
+        {
+          "step": "observer after: second apply, nothing changed",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164326424693297,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164327064751958,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 115638,
+              "exec_main_start_monotonic": 558278086,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "2a8b0f45bd924abfa8759dec4fca5424",
+              "load_state": "loaded",
+              "main_pid": 115638,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: second apply, nothing changed",
+          "reload_observation": {
+            "restarted": false,
+            "cumulative_restarts": 1,
+            "main_pid_before": 115638,
+            "main_pid_after": 115638,
+            "invocation_id_before": "2a8b0f45bd924abfa8759dec4fca5424",
+            "invocation_id_after": "2a8b0f45bd924abfa8759dec4fca5424",
+            "exec_main_start_monotonic_before": 558278086,
+            "exec_main_start_monotonic_after": 558278086
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "no rewrite and no restart",
+          "expected": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "file not rewritten (inode, mtime)",
+          "expected": [
+            3010,
+            1796164327064751958
+          ],
+          "observed": [
+            3010,
+            1796164327064751958
+          ],
+          "ok": true
+        },
+        {
+          "check": "systemd MainPID and InvocationID unchanged",
+          "expected": [
+            115638,
+            "2a8b0f45bd924abfa8759dec4fca5424"
+          ],
+          "observed": [
+            115638,
+            "2a8b0f45bd924abfa8759dec4fca5424"
+          ],
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "content-drift",
+      "boundary": "real-linux-vm-systemd",
+      "steps": [
+        {
+          "step": "HARNESS ACTION: edit the managed unit file",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164326424693297,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3017,
+                "mode": "0o644",
+                "mtime_ns": 1796164328050401116,
+                "regular": true,
+                "sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+                "size": 269,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"86400\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 115638,
+              "exec_main_start_monotonic": 558278086,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "2a8b0f45bd924abfa8759dec4fca5424",
+              "load_state": "loaded",
+              "main_pid": 115638,
+              "need_daemon_reload": "yes",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "apply after content drift",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "180",
+              "$REPO/deploy/linux/tendcf-install.sh",
+              "run-once"
+            ],
+            "started_utc": "2026-12-01T22:32:08Z",
+            "finished_utc": "2026-12-01T22:32:08Z",
+            "elapsed_s": 0.616,
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "    info: Updated rendering of '/etc/systemd/system/tendcf.canary.service' from mustache template '/opt/tendcf/var/libntech/inputs/tendcf/templates/systemd.service.mustache'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl daemon-reload'",
+              "    info: Completed execution of '/usr/bin/systemctl daemon-reload'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl restart tendcf.canary.service'",
+              "    info: Completed execution of '/usr/bin/systemctl restart tendcf.canary.service'"
+            ],
+            "output_lines": 9
+          }
+        },
+        {
+          "step": "observer after: apply after content drift",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164326424693297,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164328561075212,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 115788,
+              "exec_main_start_monotonic": 559626094,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "40a8fb96ea374a7fab115ca7aefa7d55",
+              "load_state": "loaded",
+              "main_pid": 115788,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: apply after content drift",
+          "reload_observation": {
+            "restarted": true,
+            "cumulative_restarts": 2,
+            "main_pid_before": 115638,
+            "main_pid_after": 115788,
+            "invocation_id_before": "2a8b0f45bd924abfa8759dec4fca5424",
+            "invocation_id_after": "40a8fb96ea374a7fab115ca7aefa7d55",
+            "exec_main_start_monotonic_before": 558278086,
+            "exec_main_start_monotonic_after": 559626094
+          }
+        },
+        {
+          "step": "apply once more after repair",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "180",
+              "$REPO/deploy/linux/tendcf-install.sh",
+              "run-once"
+            ],
+            "started_utc": "2026-12-01T22:32:08Z",
+            "finished_utc": "2026-12-01T22:32:09Z",
+            "elapsed_s": 0.471,
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'"
+            ],
+            "output_lines": 4
+          }
+        },
+        {
+          "step": "observer after: apply once more after repair",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164326424693297,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164328561075212,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 115788,
+              "exec_main_start_monotonic": 559626094,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "40a8fb96ea374a7fab115ca7aefa7d55",
+              "load_state": "loaded",
+              "main_pid": 115788,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: apply once more after repair",
+          "reload_observation": {
+            "restarted": false,
+            "cumulative_restarts": 2,
+            "main_pid_before": 115788,
+            "main_pid_after": 115788,
+            "invocation_id_before": "40a8fb96ea374a7fab115ca7aefa7d55",
+            "invocation_id_after": "40a8fb96ea374a7fab115ca7aefa7d55",
+            "exec_main_start_monotonic_before": 559626094,
+            "exec_main_start_monotonic_after": 559626094
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "drift is visible to observer",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "restored golden unit and restarted in systemd",
+          "expected": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "systemd MainPID and InvocationID replaced on restart",
+          "expected": [
+            true,
+            true
+          ],
+          "observed": [
+            true,
+            true
+          ],
+          "ok": true
+        },
+        {
+          "check": "no pending daemon-reload after repair",
+          "expected": "no",
+          "observed": "no",
+          "ok": true
+        },
+        {
+          "check": "converged again with no restart",
+          "expected": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "converged file not rewritten",
+          "expected": [
+            3010,
+            1796164328561075212
+          ],
+          "observed": [
+            3010,
+            1796164328561075212
+          ],
+          "ok": true
+        },
+        {
+          "check": "converged MainPID and InvocationID unchanged",
+          "expected": [
+            115788,
+            "40a8fb96ea374a7fab115ca7aefa7d55"
+          ],
+          "observed": [
+            115788,
+            "40a8fb96ea374a7fab115ca7aefa7d55"
+          ],
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "deleted-file-drift",
+      "boundary": "real-linux-vm-systemd",
+      "steps": [
+        {
+          "step": "HARNESS ACTION: delete the managed unit file",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164326424693297,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": false
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 115788,
+              "exec_main_start_monotonic": 559626094,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "40a8fb96ea374a7fab115ca7aefa7d55",
+              "load_state": "loaded",
+              "main_pid": 115788,
+              "need_daemon_reload": "yes",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": false,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": null
+          }
+        },
+        {
+          "step": "apply after deletion",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "180",
+              "$REPO/deploy/linux/tendcf-install.sh",
+              "run-once"
+            ],
+            "started_utc": "2026-12-01T22:32:09Z",
+            "finished_utc": "2026-12-01T22:32:10Z",
+            "elapsed_s": 0.763,
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "    info: Created file '/etc/systemd/system/tendcf.canary.service', mode 0644",
+              "    info: Updated rendering of '/etc/systemd/system/tendcf.canary.service' from mustache template '/opt/tendcf/var/libntech/inputs/tendcf/templates/systemd.service.mustache'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl daemon-reload'",
+              "    info: Completed execution of '/usr/bin/systemctl daemon-reload'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl enable tendcf.canary.service'",
+              "    info: Completed execution of '/usr/bin/systemctl enable tendcf.canary.service'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl restart tendcf.canary.service'",
+              "    info: Completed execution of '/usr/bin/systemctl restart tendcf.canary.service'"
+            ],
+            "output_lines": 12
+          }
+        },
+        {
+          "step": "observer after: apply after deletion",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164326424693297,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3017,
+                "mode": "0o644",
+                "mtime_ns": 1796164329851848254,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 115995,
+              "exec_main_start_monotonic": 561062091,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "16d818bbd70445fe9c328ca664401df5",
+              "load_state": "loaded",
+              "main_pid": 115995,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: apply after deletion",
+          "reload_observation": {
+            "restarted": true,
+            "cumulative_restarts": 3,
+            "main_pid_before": 115788,
+            "main_pid_after": 115995,
+            "invocation_id_before": "40a8fb96ea374a7fab115ca7aefa7d55",
+            "invocation_id_after": "16d818bbd70445fe9c328ca664401df5",
+            "exec_main_start_monotonic_before": 559626094,
+            "exec_main_start_monotonic_after": 561062091
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "deletion visible to observer",
+          "expected": false,
+          "observed": false,
+          "ok": true
+        },
+        {
+          "check": "re-rendered golden unit and restarted in systemd",
+          "expected": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "systemd-analyze verify passes after re-render",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "no pending daemon-reload after re-render",
+          "expected": "no",
+          "observed": "no",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "service-state-drift",
+      "boundary": "real-linux-vm-systemd",
+      "steps": [
+        {
+          "step": "HARNESS ACTION: stop service while keeping unit file",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164326424693297,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3017,
+                "mode": "0o644",
+                "mtime_ns": 1796164329851848254,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": 115995,
+              "exec_main_start_monotonic": 561062091,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "16d818bbd70445fe9c328ca664401df5",
+              "load_state": "loaded",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "apply after stop",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "180",
+              "$REPO/deploy/linux/tendcf-install.sh",
+              "run-once"
+            ],
+            "started_utc": "2026-12-01T22:32:10Z",
+            "finished_utc": "2026-12-01T22:32:10Z",
+            "elapsed_s": 0.484,
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl start tendcf.canary.service'",
+              "    info: Completed execution of '/usr/bin/systemctl start tendcf.canary.service'"
+            ],
+            "output_lines": 6
+          }
+        },
+        {
+          "step": "observer after: apply after stop",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164326424693297,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3017,
+                "mode": "0o644",
+                "mtime_ns": 1796164329851848254,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116049,
+              "exec_main_start_monotonic": 561721106,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "49dc3f6d917a4173a319745fcf5fffc7",
+              "load_state": "loaded",
+              "main_pid": 116049,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: apply after stop",
+          "reload_observation": {
+            "restarted": true,
+            "cumulative_restarts": 4,
+            "main_pid_before": null,
+            "main_pid_after": 116049,
+            "invocation_id_before": "16d818bbd70445fe9c328ca664401df5",
+            "invocation_id_after": "49dc3f6d917a4173a319745fcf5fffc7",
+            "exec_main_start_monotonic_before": 561062091,
+            "exec_main_start_monotonic_after": 561721106
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "service stopped in systemd",
+          "expected": "inactive",
+          "observed": "inactive",
+          "ok": true
+        },
+        {
+          "check": "unit file intact on disk",
+          "expected": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+          "observed": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+          "ok": true
+        },
+        {
+          "check": "started again without rewriting unit file",
+          "expected": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "unit file not rewritten (inode, mtime)",
+          "expected": [
+            3017,
+            1796164329851848254
+          ],
+          "observed": [
+            3017,
+            1796164329851848254
+          ],
+          "ok": true
+        },
+        {
+          "check": "unit remains enabled",
+          "expected": "enabled",
+          "observed": "enabled",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "unreadable-inventory-malformed",
+      "boundary": "real-linux-vm-systemd",
+      "steps": [
+        {
+          "step": "HARNESS ACTION: drift unit and write malformed host_specific.json",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505403,
+                "mode": "0o600",
+                "mtime_ns": 1796164330953791130,
+                "regular": true,
+                "sha256": "17eed55d881c0dd5fe0935a98d89dd9e52d62aed941f3fb7d17bd490e5aa3e8f",
+                "size": 4,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164330939725075,
+                "regular": true,
+                "sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+                "size": 269,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"86400\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116049,
+              "exec_main_start_monotonic": 561721106,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "49dc3f6d917a4173a319745fcf5fffc7",
+              "load_state": "loaded",
+              "main_pid": 116049,
+              "need_daemon_reload": "yes",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "apply with malformed inventory",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "180",
+              "$REPO/deploy/linux/tendcf-install.sh",
+              "run-once"
+            ],
+            "started_utc": "2026-12-01T22:32:11Z",
+            "finished_utc": "2026-12-01T22:32:11Z",
+            "elapsed_s": 0.193,
+            "exit_status": 0,
+            "output": [
+              "   error: Could not parse JSON file /opt/tendcf/var/libntech/data/host_specific.json: Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: Failed to load CMDB data",
+              "   error: Could not parse JSON file /opt/tendcf/var/libntech/data/host_specific.json: Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: Failed to load CMDB data",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "   error: readjson: error parsing JSON file '/opt/tendcf/var/libntech/data/host_specific.json': Unable to parse json data as object, unrecognized token beginning entry",
+              "R: tendcf: CMDB cross-check failed: refusing to actuate anything (no interlock pre_action, no service, no tombstone) until /opt/tendcf/var/libntech/data/host_specific.json and the data CFEngine loaded from it agree",
+              "R: tendcf: CMDB cross-check: /opt/tendcf/var/libntech/data/host_specific.json exists but cannot be read as JSON (parse error or larger than 5242880 bytes)"
+            ],
+            "output_lines": 24
+          }
+        },
+        {
+          "step": "observer after: apply with malformed inventory",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505403,
+                "mode": "0o600",
+                "mtime_ns": 1796164330953791130,
+                "regular": true,
+                "sha256": "17eed55d881c0dd5fe0935a98d89dd9e52d62aed941f3fb7d17bd490e5aa3e8f",
+                "size": 4,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164330939725075,
+                "regular": true,
+                "sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+                "size": 269,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"86400\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116049,
+              "exec_main_start_monotonic": 561721106,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "49dc3f6d917a4173a319745fcf5fffc7",
+              "load_state": "loaded",
+              "main_pid": 116049,
+              "need_daemon_reload": "yes",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: apply with malformed inventory",
+          "reload_observation": {
+            "restarted": false,
+            "cumulative_restarts": 4,
+            "main_pid_before": 116049,
+            "main_pid_after": 116049,
+            "invocation_id_before": "49dc3f6d917a4173a319745fcf5fffc7",
+            "invocation_id_after": "49dc3f6d917a4173a319745fcf5fffc7",
+            "exec_main_start_monotonic_before": 561721106,
+            "exec_main_start_monotonic_after": 561721106
+          }
+        },
+        {
+          "step": "HARNESS ACTION: restore valid host_specific.json",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505405,
+                "mode": "0o600",
+                "mtime_ns": 1796164331321923226,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164330939725075,
+                "regular": true,
+                "sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+                "size": 269,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"86400\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116049,
+              "exec_main_start_monotonic": 561721106,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "49dc3f6d917a4173a319745fcf5fffc7",
+              "load_state": "loaded",
+              "main_pid": 116049,
+              "need_daemon_reload": "yes",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "apply after restoring inventory",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "180",
+              "$REPO/deploy/linux/tendcf-install.sh",
+              "run-once"
+            ],
+            "started_utc": "2026-12-01T22:32:11Z",
+            "finished_utc": "2026-12-01T22:32:12Z",
+            "elapsed_s": 0.621,
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "    info: Updated rendering of '/etc/systemd/system/tendcf.canary.service' from mustache template '/opt/tendcf/var/libntech/inputs/tendcf/templates/systemd.service.mustache'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl daemon-reload'",
+              "    info: Completed execution of '/usr/bin/systemctl daemon-reload'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl restart tendcf.canary.service'",
+              "    info: Completed execution of '/usr/bin/systemctl restart tendcf.canary.service'"
+            ],
+            "output_lines": 9
+          }
+        },
+        {
+          "step": "observer after: apply after restoring inventory",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505405,
+                "mode": "0o600",
+                "mtime_ns": 1796164331321923226,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3017,
+                "mode": "0o644",
+                "mtime_ns": 1796164331830105754,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116211,
+              "exec_main_start_monotonic": 562899100,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "9309f93feffb475cb467038d01ac5125",
+              "load_state": "loaded",
+              "main_pid": 116211,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: apply after restoring inventory",
+          "reload_observation": {
+            "restarted": true,
+            "cumulative_restarts": 5,
+            "main_pid_before": 116049,
+            "main_pid_after": 116211,
+            "invocation_id_before": "49dc3f6d917a4173a319745fcf5fffc7",
+            "invocation_id_after": "9309f93feffb475cb467038d01ac5125",
+            "exec_main_start_monotonic_before": 561721106,
+            "exec_main_start_monotonic_after": 562899100
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "drift visible before blind apply",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "refuses actuation and leaves drifted unit and process untouched",
+          "expected": {
+            "exit_status": 0,
+            "unit_sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+            "active": true,
+            "restarted": false,
+            "refusal_reported": true,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "unit_sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+            "active": true,
+            "restarted": false,
+            "refusal_reported": true,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "drifted unit untouched (inode, mtime)",
+          "expected": [
+            3010,
+            1796164330939725075
+          ],
+          "observed": [
+            3010,
+            1796164330939725075
+          ],
+          "ok": true
+        },
+        {
+          "check": "systemd MainPID and InvocationID untouched during refusal",
+          "expected": [
+            116049,
+            "49dc3f6d917a4173a319745fcf5fffc7"
+          ],
+          "observed": [
+            116049,
+            "49dc3f6d917a4173a319745fcf5fffc7"
+          ],
+          "ok": true
+        },
+        {
+          "check": "recovers and restarts on next run",
+          "expected": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "unreadable-inventory-mode-000-as-root",
+      "boundary": "real-linux-vm-root-dac-override",
+      "steps": [
+        {
+          "step": "HARNESS ACTION: reset systemd start-limit counter (StartLimitBurst=5/10s)",
+          "note": "rapid synthetic scenario cadence exceeds systemd default 5 starts per 10s; unit stays running"
+        },
+        {
+          "step": "HARNESS ACTION: drift unit and chmod 000 host_specific.json",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505405,
+                "mode": "0o0",
+                "mtime_ns": 1796164331321923226,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164332125834291,
+                "regular": true,
+                "sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+                "size": 269,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"86400\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116211,
+              "exec_main_start_monotonic": 562899100,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "9309f93feffb475cb467038d01ac5125",
+              "load_state": "loaded",
+              "main_pid": 116211,
+              "need_daemon_reload": "yes",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "apply as root with mode 000 inventory",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "180",
+              "$REPO/deploy/linux/tendcf-install.sh",
+              "run-once"
+            ],
+            "started_utc": "2026-12-01T22:32:12Z",
+            "finished_utc": "2026-12-01T22:32:12Z",
+            "elapsed_s": 0.623,
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "    info: Updated rendering of '/etc/systemd/system/tendcf.canary.service' from mustache template '/opt/tendcf/var/libntech/inputs/tendcf/templates/systemd.service.mustache'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl daemon-reload'",
+              "    info: Completed execution of '/usr/bin/systemctl daemon-reload'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl restart tendcf.canary.service'",
+              "    info: Completed execution of '/usr/bin/systemctl restart tendcf.canary.service'"
+            ],
+            "output_lines": 9
+          }
+        },
+        {
+          "step": "observer after: apply as root with mode 000 inventory",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505405,
+                "mode": "0o0",
+                "mtime_ns": 1796164331321923226,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3017,
+                "mode": "0o644",
+                "mtime_ns": 1796164332643883971,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116331,
+              "exec_main_start_monotonic": 563714100,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "8eafa417ca884905a4262315a5f87ceb",
+              "load_state": "loaded",
+              "main_pid": 116331,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: apply as root with mode 000 inventory",
+          "reload_observation": {
+            "restarted": true,
+            "cumulative_restarts": 6,
+            "main_pid_before": 116211,
+            "main_pid_after": 116331,
+            "invocation_id_before": "9309f93feffb475cb467038d01ac5125",
+            "invocation_id_after": "8eafa417ca884905a4262315a5f87ceb",
+            "exec_main_start_monotonic_before": 562899100,
+            "exec_main_start_monotonic_after": 563714100
+          }
+        },
+        {
+          "step": "HARNESS ACTION: restore mode 600 on host_specific.json",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505405,
+                "mode": "0o600",
+                "mtime_ns": 1796164331321923226,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3017,
+                "mode": "0o644",
+                "mtime_ns": 1796164332643883971,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116331,
+              "exec_main_start_monotonic": 563714100,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "8eafa417ca884905a4262315a5f87ceb",
+              "load_state": "loaded",
+              "main_pid": 116331,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "inventory mode is 0o0 on disk",
+          "expected": "0o0",
+          "observed": "0o0",
+          "ok": true
+        },
+        {
+          "check": "root bypasses 000 DAC bits (CAP_DAC_OVERRIDE) and repairs drift",
+          "expected": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "missing-inventory",
+      "boundary": "real-linux-vm-systemd",
+      "steps": [
+        {
+          "step": "HARNESS ACTION: drift unit and unlink host_specific.json",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": false
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164333019817953,
+                "regular": true,
+                "sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+                "size": 269,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"86400\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116331,
+              "exec_main_start_monotonic": 563714100,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "8eafa417ca884905a4262315a5f87ceb",
+              "load_state": "loaded",
+              "main_pid": 116331,
+              "need_daemon_reload": "yes",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "apply via tendcf-install.sh run-once with missing inventory",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "180",
+              "$REPO/deploy/linux/tendcf-install.sh",
+              "run-once"
+            ],
+            "started_utc": "2026-12-01T22:32:13Z",
+            "finished_utc": "2026-12-01T22:32:13Z",
+            "elapsed_s": 0.033,
+            "exit_status": 1,
+            "output": [
+              "tendcf-install: no CMDB data: run install --data FILE or data FILE first"
+            ],
+            "output_lines": 1
+          }
+        },
+        {
+          "step": "observer after: apply via tendcf-install.sh run-once with missing inventory",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": false
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164333019817953,
+                "regular": true,
+                "sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+                "size": 269,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"86400\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116331,
+              "exec_main_start_monotonic": 563714100,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "8eafa417ca884905a4262315a5f87ceb",
+              "load_state": "loaded",
+              "main_pid": 116331,
+              "need_daemon_reload": "yes",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: apply via tendcf-install.sh run-once with missing inventory",
+          "reload_observation": {
+            "restarted": false,
+            "cumulative_restarts": 6,
+            "main_pid_before": 116331,
+            "main_pid_after": 116331,
+            "invocation_id_before": "8eafa417ca884905a4262315a5f87ceb",
+            "invocation_id_after": "8eafa417ca884905a4262315a5f87ceb",
+            "exec_main_start_monotonic_before": 563714100,
+            "exec_main_start_monotonic_after": 563714100
+          }
+        },
+        {
+          "step": "apply via direct cf-agent (promises.cf, locks ignored) with missing inventory",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "180",
+              "/usr/bin/env",
+              "LD_LIBRARY_PATH=/opt/tendcf/lib",
+              "/opt/tendcf/bin/cf-agent",
+              "--no-augments",
+              "-K",
+              "-I",
+              "-f",
+              "/opt/tendcf/var/libntech/inputs/promises.cf"
+            ],
+            "started_utc": "2026-12-01T22:32:13Z",
+            "finished_utc": "2026-12-01T22:32:13Z",
+            "elapsed_s": 0.202,
+            "exit_status": 0,
+            "output": [],
+            "output_lines": 0
+          }
+        },
+        {
+          "step": "observer after: apply via direct cf-agent (promises.cf, locks ignored) with missing inventory",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": false
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164333019817953,
+                "regular": true,
+                "sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+                "size": 269,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"86400\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116331,
+              "exec_main_start_monotonic": 563714100,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "8eafa417ca884905a4262315a5f87ceb",
+              "load_state": "loaded",
+              "main_pid": 116331,
+              "need_daemon_reload": "yes",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: apply via direct cf-agent (promises.cf, locks ignored) with missing inventory",
+          "reload_observation": {
+            "restarted": false,
+            "cumulative_restarts": 6,
+            "main_pid_before": 116331,
+            "main_pid_after": 116331,
+            "invocation_id_before": "8eafa417ca884905a4262315a5f87ceb",
+            "invocation_id_after": "8eafa417ca884905a4262315a5f87ceb",
+            "exec_main_start_monotonic_before": 563714100,
+            "exec_main_start_monotonic_after": 563714100
+          }
+        },
+        {
+          "step": "HARNESS ACTION: restore host_specific.json after missing-inventory test",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164333519400104,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164333019817953,
+                "regular": true,
+                "sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+                "size": 269,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"86400\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116331,
+              "exec_main_start_monotonic": 563714100,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "8eafa417ca884905a4262315a5f87ceb",
+              "load_state": "loaded",
+              "main_pid": 116331,
+              "need_daemon_reload": "yes",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "apply after restoring missing inventory",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "180",
+              "$REPO/deploy/linux/tendcf-install.sh",
+              "run-once"
+            ],
+            "started_utc": "2026-12-01T22:32:13Z",
+            "finished_utc": "2026-12-01T22:32:14Z",
+            "elapsed_s": 0.632,
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'timeout=5s' ... '/usr/bin/true'",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/true' returned code '0' defined as promise repaired",
+              "    info: Completed execution of '/usr/bin/true'",
+              "    info: Updated rendering of '/etc/systemd/system/tendcf.canary.service' from mustache template '/opt/tendcf/var/libntech/inputs/tendcf/templates/systemd.service.mustache'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl daemon-reload'",
+              "    info: Completed execution of '/usr/bin/systemctl daemon-reload'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl restart tendcf.canary.service'",
+              "    info: Completed execution of '/usr/bin/systemctl restart tendcf.canary.service'"
+            ],
+            "output_lines": 9
+          }
+        },
+        {
+          "step": "observer after: apply after restoring missing inventory",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164333519400104,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3017,
+                "mode": "0o644",
+                "mtime_ns": 1796164334028144667,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116513,
+              "exec_main_start_monotonic": 565108087,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "10bcfb6c169f463a95d712828a72c61d",
+              "load_state": "loaded",
+              "main_pid": 116513,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: apply after restoring missing inventory",
+          "reload_observation": {
+            "restarted": true,
+            "cumulative_restarts": 7,
+            "main_pid_before": 116331,
+            "main_pid_after": 116513,
+            "invocation_id_before": "8eafa417ca884905a4262315a5f87ceb",
+            "invocation_id_after": "10bcfb6c169f463a95d712828a72c61d",
+            "exec_main_start_monotonic_before": 563714100,
+            "exec_main_start_monotonic_after": 565108087
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "inventory missing on disk",
+          "expected": false,
+          "observed": false,
+          "ok": true
+        },
+        {
+          "check": "tendcf-install.sh run-once fails closed (exit 1) and leaves drifted unit/process untouched",
+          "expected": {
+            "exit_status": 1,
+            "unit_sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+            "active": true,
+            "restarted": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 1,
+            "unit_sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+            "active": true,
+            "restarted": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "tendcf-install.sh reports missing CMDB data",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "drifted unit untouched after wrapper preflight (inode, mtime)",
+          "expected": [
+            3010,
+            1796164333019817953
+          ],
+          "observed": [
+            3010,
+            1796164333019817953
+          ],
+          "ok": true
+        },
+        {
+          "check": "systemd MainPID and InvocationID untouched after wrapper preflight",
+          "expected": [
+            116331,
+            "8eafa417ca884905a4262315a5f87ceb"
+          ],
+          "observed": [
+            116331,
+            "8eafa417ca884905a4262315a5f87ceb"
+          ],
+          "ok": true
+        },
+        {
+          "check": "direct cf-agent exits 0 silently and leaves drifted unit/process untouched",
+          "expected": {
+            "exit_status": 0,
+            "unit_sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+            "active": true,
+            "restarted": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "unit_sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+            "active": true,
+            "restarted": false,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        },
+        {
+          "check": "direct cf-agent emits zero output lines when inventory missing",
+          "expected": 0,
+          "observed": 0,
+          "ok": true
+        },
+        {
+          "check": "drifted unit untouched after direct cf-agent (inode, mtime)",
+          "expected": [
+            3010,
+            1796164333019817953
+          ],
+          "observed": [
+            3010,
+            1796164333019817953
+          ],
+          "ok": true
+        },
+        {
+          "check": "systemd MainPID and InvocationID untouched after direct cf-agent",
+          "expected": [
+            116331,
+            "8eafa417ca884905a4262315a5f87ceb"
+          ],
+          "observed": [
+            116331,
+            "8eafa417ca884905a4262315a5f87ceb"
+          ],
+          "ok": true
+        },
+        {
+          "check": "recovers and restarts after inventory restored",
+          "expected": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "observed": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true,
+            "refusal_reported": false,
+            "service_failures": false
+          },
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "scheduled-cf-execd-once-and-ifelapsed",
+      "boundary": "real-linux-vm-cf-execd",
+      "steps": [
+        {
+          "step": "HARNESS ACTION: reset systemd start-limit counter (StartLimitBurst=5/10s)",
+          "note": "rapid synthetic scenario cadence exceeds systemd default 5 starts per 10s; unit stays running"
+        },
+        {
+          "step": "HARNESS ACTION: drift unit before first cf-execd --once",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164333519400104,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164334333538349,
+                "regular": true,
+                "sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+                "size": 269,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"86400\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116513,
+              "exec_main_start_monotonic": 565108087,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "10bcfb6c169f463a95d712828a72c61d",
+              "load_state": "loaded",
+              "main_pid": 116513,
+              "need_daemon_reload": "yes",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "first cf-execd --once (establishes promise locks)",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "300",
+              "/usr/bin/env",
+              "LD_LIBRARY_PATH=/opt/tendcf/lib",
+              "/opt/tendcf/bin/cf-execd",
+              "--once"
+            ],
+            "started_utc": "2026-12-01T22:32:14Z",
+            "finished_utc": "2026-12-01T22:32:15Z",
+            "elapsed_s": 0.743,
+            "exit_status": 0,
+            "output": [],
+            "output_lines": 0,
+            "execd_output_file": null,
+            "execd_output_lines": []
+          }
+        },
+        {
+          "step": "observer after: first cf-execd --once (establishes promise locks)",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164333519400104,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3017,
+                "mode": "0o644",
+                "mtime_ns": 1796164334973612301,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116618,
+              "exec_main_start_monotonic": 566053089,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "ba34958590a44e2285de38a53f679602",
+              "load_state": "loaded",
+              "main_pid": 116618,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: first cf-execd --once (establishes promise locks)",
+          "reload_observation": {
+            "restarted": true,
+            "cumulative_restarts": 8,
+            "main_pid_before": 116513,
+            "main_pid_after": 116618,
+            "invocation_id_before": "10bcfb6c169f463a95d712828a72c61d",
+            "invocation_id_after": "ba34958590a44e2285de38a53f679602",
+            "exec_main_start_monotonic_before": 565108087,
+            "exec_main_start_monotonic_after": 566053089
+          }
+        },
+        {
+          "step": "HARNESS ACTION: drift unit immediately after first cf-execd --once (inside ifelapsed)",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164333519400104,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164335291576275,
+                "regular": true,
+                "sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+                "size": 269,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"86400\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116618,
+              "exec_main_start_monotonic": 566053089,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "ba34958590a44e2285de38a53f679602",
+              "load_state": "loaded",
+              "main_pid": 116618,
+              "need_daemon_reload": "yes",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "second cf-execd --once immediately (inside ifelapsed)",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "300",
+              "/usr/bin/env",
+              "LD_LIBRARY_PATH=/opt/tendcf/lib",
+              "/opt/tendcf/bin/cf-execd",
+              "--once"
+            ],
+            "started_utc": "2026-12-01T22:32:15Z",
+            "finished_utc": "2026-12-01T22:32:15Z",
+            "elapsed_s": 0.581,
+            "exit_status": 0,
+            "output": [],
+            "output_lines": 0,
+            "execd_output_file": null,
+            "execd_output_lines": []
+          }
+        },
+        {
+          "step": "observer after: second cf-execd --once immediately (inside ifelapsed)",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164333519400104,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 3010,
+                "mode": "0o644",
+                "mtime_ns": 1796164335291576275,
+                "regular": true,
+                "sha256": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+                "size": 269,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"86400\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116618,
+              "exec_main_start_monotonic": 566053089,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "ba34958590a44e2285de38a53f679602",
+              "load_state": "loaded",
+              "main_pid": 116618,
+              "need_daemon_reload": "yes",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: second cf-execd --once immediately (inside ifelapsed)",
+          "reload_observation": {
+            "restarted": false,
+            "cumulative_restarts": 8,
+            "main_pid_before": 116618,
+            "main_pid_after": 116618,
+            "invocation_id_before": "ba34958590a44e2285de38a53f679602",
+            "invocation_id_after": "ba34958590a44e2285de38a53f679602",
+            "exec_main_start_monotonic_before": 566053089,
+            "exec_main_start_monotonic_after": 566053089
+          }
+        },
+        {
+          "step": "ifelapsed observation",
+          "seconds_since_first_execd": 0.195,
+          "execd_output_file": null,
+          "note": "expecting CFEngine 1-minute ifelapsed lock suppression on immediate second cf-execd --once (without -K), followed by 65s wait and third cf-execd --once to confirm subsequent repair"
+        },
+        {
+          "step": "third cf-execd --once after 65s wait",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "300",
+              "/usr/bin/env",
+              "LD_LIBRARY_PATH=/opt/tendcf/lib",
+              "/opt/tendcf/bin/cf-execd",
+              "--once"
+            ],
+            "started_utc": "2026-12-01T22:33:21Z",
+            "finished_utc": "2026-12-01T22:33:21Z",
+            "elapsed_s": 0.744,
+            "exit_status": 0,
+            "output": [],
+            "output_lines": 0,
+            "execd_output_file": null,
+            "execd_output_lines": []
+          }
+        },
+        {
+          "step": "observer after: third cf-execd --once after 65s wait",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164333519400104,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 2942,
+                "mode": "0o644",
+                "mtime_ns": 1796164401632109640,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116761,
+              "exec_main_start_monotonic": 632714086,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "e48765c465b443c2abadf5b6fcbd76d7",
+              "load_state": "loaded",
+              "main_pid": 116761,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "restart delta after: third cf-execd --once after 65s wait",
+          "reload_observation": {
+            "restarted": true,
+            "cumulative_restarts": 9,
+            "main_pid_before": 116618,
+            "main_pid_after": 116761,
+            "invocation_id_before": "ba34958590a44e2285de38a53f679602",
+            "invocation_id_after": "e48765c465b443c2abadf5b6fcbd76d7",
+            "exec_main_start_monotonic_before": 566053089,
+            "exec_main_start_monotonic_after": 632714086
+          }
+        },
+        {
+          "step": "tendcf-install.sh enable",
+          "agent_report": {
+            "exit_status": 0,
+            "output": [
+              "tendcf-install: enabled: tendcf-execd.service and tendcf-audit-shipper.timer",
+              "tendcf-install: tripwire: auditd rules staged only at /etc/audit/rules.d/99-tendcf-tripwire.rules (auditd not active)",
+              "Created symlink /etc/systemd/system/multi-user.target.wants/tendcf-execd.service -> /etc/systemd/system/tendcf-execd.service.",
+              "Created symlink /etc/systemd/system/timers.target.wants/tendcf-audit-shipper.timer -> /etc/systemd/system/tendcf-audit-shipper.timer."
+            ]
+          }
+        },
+        {
+          "step": "observer after tendcf-install.sh enable",
+          "observation": {
+            "execd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf-execd.service",
+              "exec_main_pid": 117010,
+              "exec_main_start_monotonic": 633240085,
+              "fragment_path": "/etc/systemd/system/tendcf-execd.service",
+              "invocation_id": "a66d43a183034cd2930bc3a292bdcd9b",
+              "load_state": "loaded",
+              "main_pid": 117010,
+              "need_daemon_reload": "no",
+              "process_user": "root",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164333519400104,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 2942,
+                "mode": "0o644",
+                "mtime_ns": 1796164401632109640,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116761,
+              "exec_main_start_monotonic": 632714086,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "e48765c465b443c2abadf5b6fcbd76d7",
+              "load_state": "loaded",
+              "main_pid": 116761,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "drift visible before first cf-execd --once",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "first cf-execd --once repairs drift and restarts in systemd",
+          "expected": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true
+          },
+          "observed": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true
+          },
+          "ok": true
+        },
+        {
+          "check": "drift visible before second cf-execd --once",
+          "expected": true,
+          "observed": true,
+          "ok": true
+        },
+        {
+          "check": "second cf-execd --once exits 0",
+          "expected": 0,
+          "observed": 0,
+          "ok": true
+        },
+        {
+          "check": "second immediate cf-execd --once is lock-suppressed (drifted unit untouched)",
+          "expected": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+          "observed": "77ecb0835d1a2e64fed1844c04059b8320d6a1f4790f4bf930b80cfda28bc77a",
+          "ok": true
+        },
+        {
+          "check": "no restart while second cf-execd --once is lock-suppressed",
+          "expected": false,
+          "observed": false,
+          "ok": true
+        },
+        {
+          "check": "third cf-execd --once repairs drift and restarts after wait",
+          "expected": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true
+          },
+          "observed": {
+            "exit_status": 0,
+            "unit_sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+            "active": true,
+            "restarted": true
+          },
+          "ok": true
+        },
+        {
+          "check": "tendcf-execd.service enabled, active/running as root",
+          "expected": [
+            0,
+            "active",
+            "running",
+            "enabled",
+            "root",
+            true
+          ],
+          "observed": [
+            0,
+            "active",
+            "running",
+            "enabled",
+            "root",
+            true
+          ],
+          "ok": true
+        }
+      ]
+    },
+    {
+      "name": "tombstone-teardown-and-disable",
+      "boundary": "real-linux-vm-systemd",
+      "steps": [
+        {
+          "step": "pre-disable tendcf-execd.service cgroup snapshot",
+          "cgroup_path": "/system.slice/tendcf-execd.service",
+          "cgroup_observed": true,
+          "pre_disable_cgroup_pids": [
+            117010
+          ],
+          "in_flight_children_before_disable": 0,
+          "note": "cf-execd fires on 5-minute marks, so 0 non-main children is normal when disable runs immediately after enable; pre-observing cgroup.procs confirms cgroup v2 drain path"
+        },
+        {
+          "step": "tendcf-install.sh disable",
+          "agent_report": {
+            "exit_status": 0,
+            "output": [
+              "tendcf-install: disabled: tendcf-execd.service and tendcf-audit-shipper.timer",
+              "Removed \"/etc/systemd/system/timers.target.wants/tendcf-audit-shipper.timer\".",
+              "The unit files have no installation config (WantedBy=, RequiredBy=, UpheldBy=,",
+              "Also=, or Alias= settings in the [Install] section, and DefaultInstance= for",
+              "template units). This means they are not meant to be enabled or disabled using systemctl.",
+              " ",
+              "Possible reasons for having these kinds of units are:",
+              "* A unit may be statically enabled by being symlinked from another unit's",
+              "  .wants/, .requires/, or .upholds/ directory.",
+              "* A unit's purpose may be to act as a helper for some other unit which has",
+              "  a requirement dependency on it.",
+              "* A unit may be started when needed via activation (socket, path, timer,",
+              "  D-Bus, udev, scripted systemctl call, ...).",
+              "* In case of template units, the unit is meant to be enabled with some",
+              "  instance name specified.",
+              "Removed \"/etc/systemd/system/multi-user.target.wants/tendcf-execd.service\"."
+            ]
+          }
+        },
+        {
+          "step": "post-disable tendcf-execd.service drain",
+          "drain_observation": {
+            "drained": true,
+            "mode": "cgroup",
+            "elapsed_s": 0.0,
+            "fallback_reason": null
+          }
+        },
+        {
+          "step": "observer after tendcf-install.sh disable",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505402,
+                "mode": "0o600",
+                "mtime_ns": 1796164333519400104,
+                "regular": true,
+                "sha256": "6bfe0e5e49762eb75a218f462321456251d3dadb6fc1caa57de417493bb1425d",
+                "size": 481,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": true,
+                "gid": 0,
+                "inode": 2942,
+                "mode": "0o644",
+                "mtime_ns": 1796164401632109640,
+                "regular": true,
+                "sha256": "f1fc5cda0628038d2c9afd926f5cf7b3fa07b6a87aa09ca5723a4671f2b37e22",
+                "size": 272,
+                "uid": 0,
+                "unit": {
+                  "Install": {
+                    "WantedBy": "multi-user.target"
+                  },
+                  "Service": {
+                    "ExecStart": "\"/usr/bin/sleep\" \"infinity\"",
+                    "Restart": "on-failure",
+                    "Type": "simple",
+                    "User": "nobody",
+                    "WorkingDirectory": "/"
+                  },
+                  "Unit": {
+                    "Description": "tendcf service tendcf.canary.service"
+                  }
+                }
+              }
+            },
+            "systemd": {
+              "active_state": "active",
+              "control_group": "/system.slice/tendcf.canary.service",
+              "exec_main_pid": 116761,
+              "exec_main_start_monotonic": 632714086,
+              "fragment_path": "/etc/systemd/system/tendcf.canary.service",
+              "invocation_id": "e48765c465b443c2abadf5b6fcbd76d7",
+              "load_state": "loaded",
+              "main_pid": 116761,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "on-failure",
+              "result": "success",
+              "sub_state": "running",
+              "unit_file_exists": true,
+              "unit_file_state": "enabled",
+              "user": "nobody"
+            },
+            "systemd_analyze_verify_ok": true
+          }
+        },
+        {
+          "step": "tendcf-install.sh data (tombstone)",
+          "agent_report": {
+            "exit_status": 0,
+            "output": [
+              "projector: OK (72 bytes)",
+              "tendcf-install: data installed: /opt/tendcf/var/libntech/data/host_specific.json (72 bytes)"
+            ]
+          }
+        },
+        {
+          "step": "apply tombstone (absent)",
+          "agent_report": {
+            "command": [
+              "sudo",
+              "-n",
+              "/usr/bin/timeout",
+              "--kill-after=10",
+              "180",
+              "$REPO/deploy/linux/tendcf-install.sh",
+              "run-once"
+            ],
+            "started_utc": "2026-12-01T22:33:23Z",
+            "finished_utc": "2026-12-01T22:33:24Z",
+            "elapsed_s": 0.532,
+            "exit_status": 0,
+            "output": [
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl disable --now tendcf.canary.service'",
+              "    info: Command related to promiser '/usr/bin/systemctl' returned code '0' defined as promise kept",
+              "    info: Command related to promiser '/usr/bin/systemctl' returned code '0' defined as promise repaired",
+              "  notice: Q: \".../systemctl disa\": Removed \"/etc/systemd/system/multi-user.target.wants/tendcf.canary.service\".",
+              "    info: Last 1 quoted lines were generated by promiser '/usr/bin/systemctl disable --now tendcf.canary.service'",
+              "    info: Completed execution of '/usr/bin/systemctl disable --now tendcf.canary.service'",
+              "    info: Deleted file '/etc/systemd/system/tendcf.canary.service'",
+              "    info: Executing 'no timeout' ... '/usr/bin/systemctl --quiet daemon-reload'",
+              "    info: Completed execution of '/usr/bin/systemctl --quiet daemon-reload'"
+            ],
+            "output_lines": 9
+          }
+        },
+        {
+          "step": "observer after: apply tombstone (absent)",
+          "observation": {
+            "execd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "process_user": null,
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "resources": {
+              "host_specific.json": {
+                "exists": true,
+                "gid": 0,
+                "inode": 5505422,
+                "mode": "0o600",
+                "mtime_ns": 1796164403467333170,
+                "regular": true,
+                "sha256": "16bb2f480eb2e11956f2f560ad201ac5ee56daa5968f52d39abf1e98ba715111",
+                "size": 72,
+                "uid": 0
+              },
+              "tendcf.canary.service": {
+                "exists": false
+              }
+            },
+            "systemd": {
+              "active_state": "inactive",
+              "control_group": null,
+              "exec_main_pid": null,
+              "exec_main_start_monotonic": null,
+              "fragment_path": null,
+              "invocation_id": null,
+              "load_state": "not-found",
+              "main_pid": null,
+              "need_daemon_reload": "no",
+              "rc": 0,
+              "restart": "no",
+              "result": "success",
+              "sub_state": "dead",
+              "unit_file_exists": false,
+              "unit_file_state": null,
+              "user": null
+            },
+            "systemd_analyze_verify_ok": null
+          }
+        },
+        {
+          "step": "restart delta after: apply tombstone (absent)",
+          "reload_observation": {
+            "restarted": false,
+            "cumulative_restarts": 9,
+            "main_pid_before": 116761,
+            "main_pid_after": null,
+            "invocation_id_before": "e48765c465b443c2abadf5b6fcbd76d7",
+            "invocation_id_after": null,
+            "exec_main_start_monotonic_before": 632714086,
+            "exec_main_start_monotonic_after": null
+          }
+        }
+      ],
+      "checks": [
+        {
+          "check": "disable exits 0, no cf-execd/cf-agent processes remain, and tendcf-execd.service removed",
+          "expected": [
+            0,
+            true,
+            "not-found",
+            "inactive"
+          ],
+          "observed": [
+            0,
+            true,
+            "not-found",
+            "inactive"
+          ],
+          "ok": true
+        },
+        {
+          "check": "install absent tombstone data exits 0",
+          "expected": 0,
+          "observed": 0,
+          "ok": true
+        },
+        {
+          "check": "tombstone apply exits 0 without service failures",
+          "expected": [
+            0,
+            false
+          ],
+          "observed": [
+            0,
+            false
+          ],
+          "ok": true
+        },
+        {
+          "check": "tombstone removes unit file",
+          "expected": false,
+          "observed": false,
+          "ok": true
+        },
+        {
+          "check": "tombstone stops service and systemd forgets unit (not-found)",
+          "expected": [
+            "inactive",
+            "not-found"
+          ],
+          "observed": [
+            "inactive",
+            "not-found"
+          ],
+          "ok": true
+        },
+        {
+          "check": "disposable VM system state cleaned up (canary and execd removed)",
+          "expected": [
+            true,
+            true,
+            null
+          ],
+          "observed": [
+            true,
+            true,
+            null
+          ],
+          "ok": true
+        }
+      ]
+    }
+  ],
+  "system_cleanup": {
+    "canary_removed": true,
+    "execd_removed": true,
+    "purge_spool": true,
+    "error": null
+  },
+  "finished_utc": "2026-12-01T22:33:24Z",
+  "summary": {
+    "scenarios": 10,
+    "checks": 59,
+    "failed": 0
+  },
+  "cleanup": "removed"
+}
