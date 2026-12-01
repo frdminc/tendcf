@@ -10785,6 +10785,480 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual(ok["status"], "recovered")
         self.assertEqual(len(raw_anc.read_witness()["pinned_owners"]), 781)
 
+    def test_r16_h1_legacy_r14_receipts_block_missing_ledger_replay_and_unfinalized_ordinary_mutation(self) -> None:
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r16_h1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        t2 = NOW + datetime.timedelta(minutes=5)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r16_h1_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2, now=t2)
+
+        # Subcase A: Completed R14 missing-ledger repair (no `ledger_finalized` key) followed by second loss -> MUST refuse!
+        st_a, anc_a = self._init_consented_device("state_r16_h1_a")
+        self._adopt_v1(st_a, rel_dir=r1, proj_out=self.td / "r16_h1_a_proj.json")
+        raw_a = _DV._StrictFileRollbackAnchor(anc_a, expected_host_key=HOST_KEY)
+        raw_a._write_consumed_nonces_doc([f"{91000:064x}"])
+        raw_a.mark_consumed_ledger_established()
+        raw_a.consumed_nonces_path.unlink()
+        ch_a = _DV.issue_recovery_nonce_for_device(st_a, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
+        rec_a = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch_a["nonce"],
+                "proposed_sha256": ch_a["baseline_sha256"],
+                "briefing_sha256": ch_a["recovery_action_sha256"],
+            },
+        )
+        ok_a = _DV.recover_approval_store(st_a, record_bytes=rec_a, recovery_epoch=ch_a["recovery_epoch"], repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(ok_a["status"], "recovered")
+        # Rewrite receipt to exact R14 shape (no `ledger_finalized` or `committed_ledger_sha256`), then lose ledger again!
+        w_a = raw_a.read_witness()
+        w_a["last_consumed_recovery"].pop("ledger_finalized", None)
+        w_a["last_consumed_recovery"].pop("committed_ledger_sha256", None)
+        anc_a.write_bytes(_AE.jcs_dumps(w_a))
+        os.chmod(os.fspath(anc_a), 0o600)
+        raw_a.consumed_nonces_path.unlink()
+        with self.assertRaises(_DV.DeviceValidateError) as cm_a:
+            _DV.recover_approval_store(st_a, record_bytes=rec_a, recovery_epoch=ch_a["recovery_epoch"], repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_a.exception.code, "consumed_ledger_missing")
+        self.assertFalse(raw_a.consumed_nonces_path.exists())
+
+        # Subcase B: Interrupted R14 ordinary recovery (no `ledger_finalized` key, receipt nonce absent from ledger)
+        # followed by an R16 ordinary mutation (`propose_release`) -> MUST refuse until recovery redelivery finalizes!
+        st_b, anc_b = self._init_consented_device("state_r16_h1_b")
+        self._adopt_v1(st_b, rel_dir=r1, proj_out=self.td / "r16_h1_b_proj.json")
+        raw_b = _DV._StrictFileRollbackAnchor(anc_b, expected_host_key=HOST_KEY)
+        n_led_b = f"{91101:064x}"
+        n_sto_b = f"{91102:064x}"
+        raw_b._write_consumed_nonces_doc([n_led_b])
+        raw_b.mark_consumed_ledger_established()
+        w_gen_b = raw_b.read_witness()["store_generation"]
+        sdir_b = st_b / "approval" / "replay-store"
+        (sdir_b / f"replay-store.v{w_gen_b}.json").unlink()
+        old_vf_b = sdir_b / "replay-store.v0.json"
+        old_vf_b.write_bytes(_AE.jcs_dumps(_AE._fresh_store_state(HOST_KEY, store_generation=0, consumed_recovery_nonces=[n_sto_b])))
+        os.chmod(os.fspath(old_vf_b), 0o600)
+        ch_b = _DV.issue_recovery_nonce_for_device(st_b, allow_same_fs_anchor=True, now=t2)
+        rec_b = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch_b["nonce"],
+                "proposed_sha256": ch_b["baseline_sha256"],
+                "briefing_sha256": ch_b["recovery_action_sha256"],
+            },
+        )
+        with self.assertRaises(RuntimeError):
+            _DV.recover_approval_store(
+                st_b,
+                record_bytes=rec_b,
+                recovery_epoch=ch_b["recovery_epoch"],
+                allow_same_fs_anchor=True,
+                now=t2,
+                between_witness_and_ledger_hook=lambda: (_ for _ in ()).throw(RuntimeError("cut before ledger")),
+            )
+        # Strip R15/R16 fields to synthesize an interrupted R14 ordinary recovery witness!
+        w_b = raw_b.read_witness()
+        w_b["last_consumed_recovery"].pop("ledger_finalized", None)
+        w_b["last_consumed_recovery"].pop("committed_ledger_sha256", None)
+        anc_b.write_bytes(_AE.jcs_dumps(w_b))
+        os.chmod(os.fspath(anc_b), 0o600)
+        w_b_raw = anc_b.read_bytes()
+
+        with self.assertRaises(_DV.DeviceValidateError) as cm_b_prop:
+            _DV.propose_release(st_b, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_b_prop.exception.code, "recovery_ledger_finalize_failed")
+        self.assertEqual(anc_b.read_bytes(), w_b_raw)
+
+        # Redelivery finalizes `n_sto_b`, `n_led_b`, and `ch_b["nonce"]`, then `propose_release` succeeds!
+        ok_b = _DV.recover_approval_store(st_b, record_bytes=rec_b, recovery_epoch=ch_b["recovery_epoch"], allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(ok_b["status"], "already_recovered")
+        self.assertEqual(raw_b.read_consumed_nonces(), [n_sto_b, n_led_b, ch_b["nonce"]])
+        p_b = _DV.propose_release(st_b, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(p_b["status"], "proposed")
+
+    def test_r16_h2_cut_before_final_witness_write_followed_by_store_loss_recovers_cleanly(self) -> None:
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r16_h2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+
+        # Case 1: Power cut AFTER ledger write and BEFORE final witness write (`ledger_finalized=True`), followed by store loss!
+        st1, anc1 = self._init_consented_device("state_r16_h2_after_ledger")
+        self._adopt_v1(st1, rel_dir=r1, proj_out=self.td / "r16_h2_1_proj.json")
+        raw1 = _DV._StrictFileRollbackAnchor(anc1, expected_host_key=HOST_KEY)
+        n_led = f"{92001:064x}"
+        n_sto = f"{92002:064x}"
+        raw1._write_consumed_nonces_doc([n_led])
+        raw1.mark_consumed_ledger_established()
+        sdir1 = st1 / "approval" / "replay-store"
+        (sdir1 / f"replay-store.v{raw1.read_witness()['store_generation']}.json").unlink()
+        old1 = sdir1 / "replay-store.v0.json"
+        old1.write_bytes(_AE.jcs_dumps(_AE._fresh_store_state(HOST_KEY, store_generation=0, consumed_recovery_nonces=[n_sto])))
+        os.chmod(os.fspath(old1), 0o600)
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch1 = _DV.issue_recovery_nonce_for_device(st1, allow_same_fs_anchor=True, now=t2)
+        rec1 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch1["nonce"],
+                "proposed_sha256": ch1["baseline_sha256"],
+                "briefing_sha256": ch1["recovery_action_sha256"],
+            },
+        )
+        with self.assertRaises(RuntimeError):
+            _DV.recover_approval_store(
+                st1,
+                record_bytes=rec1,
+                recovery_epoch=ch1["recovery_epoch"],
+                allow_same_fs_anchor=True,
+                now=t2,
+                between_ledger_and_final_witness_hook=lambda: (_ for _ in ()).throw(RuntimeError("cut right before final witness write")),
+            )
+        self.assertFalse(raw1.read_witness()["last_consumed_recovery"]["ledger_finalized"])
+        self.assertEqual(raw1.read_consumed_nonces(), [n_sto, n_led, ch1["nonce"]])
+
+        # Lose the recovered store generation completely! Public recovery commands MUST recover cleanly (no deadlock)!
+        shutil.rmtree(st1 / "approval")
+        t3 = NOW + datetime.timedelta(minutes=10)
+        ch2 = _DV.issue_recovery_nonce_for_device(st1, allow_same_fs_anchor=True, now=t3)
+        rec2 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch2["nonce"],
+                "proposed_sha256": ch2["baseline_sha256"],
+                "briefing_sha256": ch2["recovery_action_sha256"],
+            },
+        )
+        ok2 = _DV.recover_approval_store(st1, record_bytes=rec2, recovery_epoch=ch2["recovery_epoch"], allow_same_fs_anchor=True, now=t3)
+        self.assertEqual(ok2["status"], "recovered")
+        self.assertTrue(raw1.read_witness()["last_consumed_recovery"]["ledger_finalized"])
+        self.assertEqual(raw1.read_consumed_nonces(), [n_sto, n_led, ch1["nonce"], ch2["nonce"]])
+
+        # Case 2: Power cut BEFORE ledger write, followed by loss of the recovered store -> public recovery STILL works!
+        st2, anc2 = self._init_consented_device("state_r16_h2_before_ledger")
+        self._adopt_v1(st2, rel_dir=r1, proj_out=self.td / "r16_h2_2_proj.json")
+        raw2 = _DV._StrictFileRollbackAnchor(anc2, expected_host_key=HOST_KEY)
+        raw2._write_consumed_nonces_doc([n_led])
+        raw2.mark_consumed_ledger_established()
+        (st2 / "approval" / "replay-store" / f"replay-store.v{raw2.read_witness()['store_generation']}.json").unlink()
+        ch_a = _DV.issue_recovery_nonce_for_device(st2, allow_same_fs_anchor=True, now=t2)
+        rec_a = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch_a["nonce"],
+                "proposed_sha256": ch_a["baseline_sha256"],
+                "briefing_sha256": ch_a["recovery_action_sha256"],
+            },
+        )
+        with self.assertRaises(RuntimeError):
+            _DV.recover_approval_store(
+                st2,
+                record_bytes=rec_a,
+                recovery_epoch=ch_a["recovery_epoch"],
+                allow_same_fs_anchor=True,
+                now=t2,
+                between_witness_and_ledger_hook=lambda: (_ for _ in ()).throw(RuntimeError("cut before ledger")),
+            )
+        shutil.rmtree(st2 / "approval")
+        ch_b = _DV.issue_recovery_nonce_for_device(st2, allow_same_fs_anchor=True, now=t3)
+        rec_b = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch_b["nonce"],
+                "proposed_sha256": ch_b["baseline_sha256"],
+                "briefing_sha256": ch_b["recovery_action_sha256"],
+            },
+        )
+        ok_b = _DV.recover_approval_store(st2, record_bytes=rec_b, recovery_epoch=ch_b["recovery_epoch"], allow_same_fs_anchor=True, now=t3)
+        self.assertEqual(ok_b["status"], "recovered")
+        for n in (n_led, ch_a["nonce"], ch_b["nonce"]):
+            self.assertIn(n, raw2.read_consumed_nonces())
+
+    def test_r16_m1_finalization_refuses_disappearing_or_changed_witness_and_preserves_sidecars(self) -> None:
+        st, anc = self._init_consented_device("state_r16_m1")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r16_m1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=self.td / "r16_m1_proj.json")
+
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        anc.unlink()
+        shutil.rmtree(st / "approval")
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch = _DV.issue_recovery_nonce_for_device(st, reestablish_anchor=True, recovery_owner_keys=[self.owner_key], allow_same_fs_anchor=True, now=t2)
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+        with self.assertRaises(RuntimeError):
+            _DV.recover_approval_store(
+                st,
+                record_bytes=rec,
+                recovery_epoch=ch["recovery_epoch"],
+                reestablish_anchor=True,
+                recovery_owner_keys=[self.owner_key],
+                allow_same_fs_anchor=True,
+                now=t2,
+                between_witness_and_ledger_hook=lambda: (_ for _ in ()).throw(RuntimeError("cut before ledger")),
+            )
+        self.assertTrue(raw_anc.reestablish_challenge_path.exists())
+        self.assertTrue(raw_anc.reestablish_tx_path.exists())
+
+        # Subcase A: Witness disappears right before `mark_consumed_ledger_established` reads it -> refuses & preserves sidecars!
+        orig_mark = _DV._StrictFileRollbackAnchor.mark_consumed_ledger_established
+        orig_rw = _DV._StrictFileRollbackAnchor.read_witness
+
+        def _mark_with_missing_witness(self_a, **kwargs):
+            def _none_rw(_self):
+                return None
+            _DV._StrictFileRollbackAnchor.read_witness = _none_rw
+            try:
+                return orig_mark(self_a, **kwargs)
+            finally:
+                _DV._StrictFileRollbackAnchor.read_witness = orig_rw
+
+        _DV._StrictFileRollbackAnchor.mark_consumed_ledger_established = _mark_with_missing_witness
+        try:
+            with self.assertRaises(_DV.DeviceValidateError) as cm_miss:
+                _DV.recover_approval_store(
+                    st,
+                    record_bytes=rec,
+                    recovery_epoch=ch["recovery_epoch"],
+                    reestablish_anchor=True,
+                    recovery_owner_keys=[self.owner_key],
+                    allow_same_fs_anchor=True,
+                    now=t2,
+                )
+            self.assertEqual(cm_miss.exception.code, "anchor_state_changed")
+        finally:
+            _DV._StrictFileRollbackAnchor.mark_consumed_ledger_established = orig_mark
+        self.assertTrue(raw_anc.reestablish_challenge_path.exists())
+        self.assertTrue(raw_anc.reestablish_tx_path.exists())
+
+        # Subcase B: Witness changed to a different same-host receipt right before final read -> refuses & preserves sidecars!
+        def _mark_with_changed_receipt(self_a, **kwargs):
+            real_w = orig_rw(self_a)
+            changed_w = copy.deepcopy(real_w)
+            other_nonce = f"{99999:064x}"
+            changed_w["last_consumed_recovery_nonce"] = other_nonce
+            changed_w["last_consumed_recovery"]["nonce"] = other_nonce
+            _DV._StrictFileRollbackAnchor.read_witness = lambda _self: changed_w
+            try:
+                return orig_mark(self_a, **kwargs)
+            finally:
+                _DV._StrictFileRollbackAnchor.read_witness = orig_rw
+
+        _DV._StrictFileRollbackAnchor.mark_consumed_ledger_established = _mark_with_changed_receipt
+        try:
+            with self.assertRaises(_DV.DeviceValidateError) as cm_chg:
+                _DV.recover_approval_store(
+                    st,
+                    record_bytes=rec,
+                    recovery_epoch=ch["recovery_epoch"],
+                    reestablish_anchor=True,
+                    recovery_owner_keys=[self.owner_key],
+                    allow_same_fs_anchor=True,
+                    now=t2,
+                )
+            self.assertEqual(cm_chg.exception.code, "anchor_state_changed")
+        finally:
+            _DV._StrictFileRollbackAnchor.mark_consumed_ledger_established = orig_mark
+        self.assertTrue(raw_anc.reestablish_challenge_path.exists())
+        self.assertTrue(raw_anc.reestablish_tx_path.exists())
+
+    def test_r16_m2_unavailable_first_read_of_digest_bound_duplicate_ledger_never_drops_entries(self) -> None:
+        st, anc = self._init_consented_device("state_r16_m2")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r16_m2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=self.td / "r16_m2_proj.json")
+
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        n_led_only = f"{93001:064x}"
+        n_dup = f"{93002:064x}"
+        dup_raw = _AE.jcs_dumps({"host_key": HOST_KEY, "consumed_nonces": [n_led_only, n_dup, n_dup]})
+        raw_anc.consumed_nonces_path.write_bytes(dup_raw)
+        os.chmod(os.fspath(raw_anc.consumed_nonces_path), 0o600)
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch = _DV.issue_recovery_nonce_for_device(st, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+
+        # Simulate unavailable first read (`FileNotFoundError` / `EIO`) during duplicate extraction followed by readable file!
+        orig_read_at = _DV._AE._read_regular_file_at
+        for sim_exc, expected_code in (
+            (FileNotFoundError("transient missing"), "consumed_ledger_target_changed"),
+            (OSError(errno.EIO, "transient EIO"), "consumed_ledger_unreadable"),
+        ):
+            failed_once = [False]
+
+            def _fail_first_ledger_read(dir_fd, name, *args, _exc=sim_exc, _flag=failed_once, **kwargs):
+                if name == raw_anc.consumed_nonces_path.name and not _flag[0]:
+                    _flag[0] = True
+                    raise _exc
+                return orig_read_at(dir_fd, name, *args, **kwargs)
+
+            anc_dir_before = sorted(p.name for p in anc.parent.iterdir())
+            _DV._AE._read_regular_file_at = _fail_first_ledger_read
+            try:
+                with self.assertRaises(_DV.DeviceValidateError) as cm_fail:
+                    _DV.recover_approval_store(
+                        st,
+                        record_bytes=rec,
+                        recovery_epoch=ch["recovery_epoch"],
+                        repair_consumed_ledger=True,
+                        allow_same_fs_anchor=True,
+                        now=t2,
+                    )
+                self.assertEqual(cm_fail.exception.code, expected_code)
+            finally:
+                _DV._AE._read_regular_file_at = orig_read_at
+            self.assertEqual(sorted(p.name for p in anc.parent.iterdir()), anc_dir_before)
+            self.assertEqual(raw_anc.consumed_nonces_path.read_bytes(), dup_raw)
+
+        # Once readable, retry succeeds and retains BOTH `n_led_only` and `n_dup`!
+        ok = _DV.recover_approval_store(
+            st,
+            record_bytes=rec,
+            recovery_epoch=ch["recovery_epoch"],
+            repair_consumed_ledger=True,
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        self.assertEqual(ok["status"], "recovered")
+        persisted = raw_anc.read_consumed_nonces()
+        self.assertIn(n_led_only, persisted)
+        self.assertIn(n_dup, persisted)
+        self.assertIn(ch["nonce"], persisted)
+
+    def test_r16_l1_finalized_repair_transient_io_error_instructs_retry_not_fresh_ceremony(self) -> None:
+        st, anc = self._init_consented_device("state_r16_l1")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r16_l1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=self.td / "r16_l1_proj.json")
+
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        raw_anc._write_consumed_nonces_doc([f"{94001:064x}"])
+        raw_anc.mark_consumed_ledger_established()
+        raw_anc.consumed_nonces_path.unlink()
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch = _DV.issue_recovery_nonce_for_device(st, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+        ok = _DV.recover_approval_store(st, record_bytes=rec, recovery_epoch=ch["recovery_epoch"], repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(ok["status"], "recovered")
+
+        # 1. Transient `consumed_ledger_unreadable` on finalized repair redelivery -> instructs RETRY, NOT fresh ceremony!
+        orig_read_at = _DV._AE._read_regular_file_at
+
+        def _eio_ledger(dir_fd, name, *args, **kwargs):
+            if name == raw_anc.consumed_nonces_path.name:
+                raise OSError(errno.EIO, "simulated transient EIO reading finalized ledger")
+            return orig_read_at(dir_fd, name, *args, **kwargs)
+
+        _DV._AE._read_regular_file_at = _eio_ledger
+        try:
+            with self.assertRaises(_DV.DeviceValidateError) as cm_io:
+                _DV.recover_approval_store(st, record_bytes=rec, recovery_epoch=ch["recovery_epoch"], repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
+            self.assertEqual(cm_io.exception.code, "consumed_ledger_unreadable")
+            self.assertIn("retry", str(cm_io.exception).lower())
+            self.assertNotIn("recover-nonce", str(cm_io.exception))
+        finally:
+            _DV._AE._read_regular_file_at = orig_read_at
+
+        # 2. Genuine subsequent deletion (`consumed_ledger_missing`) -> instructs fresh `recover-nonce --repair-consumed-ledger`!
+        raw_anc.consumed_nonces_path.unlink()
+        with self.assertRaises(_DV.DeviceValidateError) as cm_miss:
+            _DV.recover_approval_store(st, record_bytes=rec, recovery_epoch=ch["recovery_epoch"], repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_miss.exception.code, "consumed_ledger_missing")
+        self.assertIn("recover-nonce --repair-consumed-ledger", str(cm_miss.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
