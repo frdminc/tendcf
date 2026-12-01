@@ -42,7 +42,9 @@ jobs:
       # and is mutation-checked, so a finding here is a real dangling
       # reference rather than the 52-finding backlog it used to report.
       - name: Cross-reference lint
-        run: tools/xref_lint.py
+        run: |
+          tools/xref_lint.py
+          python3 -I -m unittest discover -s tests/docs -v
 
       # Issue #63 / AGENTS.md standing rule 3 (spike lane hardening): gates PRs
       # to `master` and checks pushes to `master` and `spike/**` for explicit
