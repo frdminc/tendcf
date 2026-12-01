@@ -17370,6 +17370,8 @@ def run_converge(
           pin_ctrl_w: int | None = None
           pin_ack_r: int | None = None
           launch_cancel_attempted = False
+          command_started = False
+          outgoing_exc: BaseException | None = None
           unconfirmed_cancel_details: dict[str, Any] | None = None
           unconfirmed_cancel_exc: DeviceValidateError | None = None
           unconfirmed_cancel_base_msg: str | None = None
@@ -17642,7 +17644,7 @@ def run_converge(
                 return outer, inner, run_proj_file, cf_bins
 
             def _publish_durable_outputs_and_launch() -> None:
-                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r, launch_cancel_attempted, unconfirmed_cancel_details, unconfirmed_cancel_exc, unconfirmed_cancel_base_msg
+                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r, launch_cancel_attempted, command_started, unconfirmed_cancel_details, unconfirmed_cancel_exc, unconfirmed_cancel_base_msg
                 is_cf_agent = bool(command) and Path(command[0]).name == "cf-agent"
                 # R32 H4/H5/H6 + R31 H4 + R30 H2: Verify effective input binding BEFORE staging or launching!
                 _, pol_argv_bound, proj_argv_bound, conflict_wd, conflict_pol = _rewrite_run_command_args(
@@ -17994,6 +17996,7 @@ def run_converge(
                                 close_fds=True,
                                 pass_fds=(_pinned_run_dfd, gate_r, exec_err_w),
                             )
+                            command_started = True
                         except OSError as exc:
                             raise DeviceValidateError(
                                 f"REFUSED: failed to launch child gate process: {exc}",
@@ -18168,6 +18171,7 @@ def run_converge(
                             close_fds=True,
                             pass_fds=(_pinned_run_dfd,),
                         )
+                        command_started = True
                     except OSError as exc:
                         raise DeviceValidateError(
                             f"REFUSED: failed to launch child command: {exc}",
@@ -18271,6 +18275,9 @@ def run_converge(
                 rc = 128 + (-raw_rc)
             else:
                 rc = raw_rc
+          except BaseException as exc_out:
+            outgoing_exc = exc_out
+            raise
           finally:
             try:
                 # R38 H1 + M4: Sample process-group liveness ONCE in teardown (requiring BOTH confirmed leader reap
@@ -18418,30 +18425,43 @@ def run_converge(
                         expected_root_ino=run_dir_ino,
                         expected_cfkey_scratch_ino=run_cfkey_scratch_ino,
                     )
-                # R41 M2 + R40 M3: Reconcile `unconfirmed_cancel_exc` against the FINAL teardown disposition:
-                # - If BOTH command and `pin_helper` were definitively reaped, clear stale pending details.
-                # - If command died and staging was cleaned, BUT synchronous `pin_helper` wait was inconclusive,
-                #   retain structured `pin_helper_reap_pending` ownership details for the caller/supervisor!
-                if pgroup_dead and unconfirmed_cancel_exc is not None:
-                    if handed_off_pin_pid is None:
-                        unconfirmed_cancel_exc.details = None
-                        if unconfirmed_cancel_base_msg is not None:
-                            unconfirmed_cancel_exc.args = (
-                                f"{unconfirmed_cancel_base_msg}; process group terminated and reaped during teardown",
-                            )
-                    else:
-                        unconfirmed_cancel_exc.details = {
-                            "cancellation_pending": False,
-                            "command_reaped": True,
-                            "pin_helper_reap_pending": True,
-                            "pin_helper_pid": handed_off_pin_pid,
-                            "reaper_assigned": pin_helper_reaper_assigned,
-                            "reaper_owner": "tendcf_reaper" if pin_helper_reaper_assigned else "caller",
-                        }
-                        if unconfirmed_cancel_base_msg is not None:
-                            unconfirmed_cancel_exc.args = (
+                # R42 M1 + R41 M2 + R40 M3: Reconcile ANY outgoing `DeviceValidateError` against the FINAL teardown
+                # disposition so pending helper cleanup is NEVER hidden (including startup readiness refusal before
+                # any command started, immediately confirmed command cancellation, or teardown-resolved cancellation)!
+                if pgroup_dead and unconfirmed_cancel_exc is not None and handed_off_pin_pid is None:
+                    unconfirmed_cancel_exc.details = None
+                    if unconfirmed_cancel_base_msg is not None:
+                        unconfirmed_cancel_exc.args = (
+                            f"{unconfirmed_cancel_base_msg}; process group terminated and reaped during teardown",
+                        )
+                if isinstance(outgoing_exc, DeviceValidateError) and handed_off_pin_pid is not None:
+                    if pgroup_dead:
+                        out_details = dict(outgoing_exc.details) if isinstance(outgoing_exc.details, dict) else {}
+                        out_details.update(
+                            {
+                                "cancellation_pending": False,
+                                "command_started": command_started,
+                                "command_reaped": command_started,
+                                "pin_helper_reap_pending": True,
+                                "pin_helper_pid": handed_off_pin_pid,
+                                "reaper_assigned": pin_helper_reaper_assigned,
+                                "reaper_owner": "tendcf_reaper" if pin_helper_reaper_assigned else "caller",
+                            }
+                        )
+                        outgoing_exc.details = out_details
+                        if outgoing_exc is unconfirmed_cancel_exc and unconfirmed_cancel_base_msg is not None:
+                            outgoing_exc.args = (
                                 f"{unconfirmed_cancel_base_msg}; command reaped during teardown, pin helper {handed_off_pin_pid} reap pending",
                             )
+                    else:
+                        out_details = dict(outgoing_exc.details) if isinstance(outgoing_exc.details, dict) else {}
+                        out_details.setdefault("command_started", command_started)
+                        out_details.setdefault("pin_helper_pid", handed_off_pin_pid)
+                        out_details.setdefault("reaper_assigned", pin_helper_reaper_assigned)
+                        out_details.setdefault(
+                            "reaper_owner", "tendcf_reaper" if pin_helper_reaper_assigned else "caller"
+                        )
+                        outgoing_exc.details = out_details
             finally:
                 if run_dfd is not None:
                     try:

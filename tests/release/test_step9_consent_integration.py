@@ -19584,10 +19584,17 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(meta_writes[0], 2)
             end = time.monotonic() + 5.0
-            while not worker_pid_file.exists() and time.monotonic() < end:
+            wpid_txt = ""
+            wdir_txt = ""
+            while time.monotonic() < end:
+                if worker_pid_file.exists() and worker_wd_file.exists():
+                    wpid_txt = worker_pid_file.read_text(encoding="ascii").strip()
+                    wdir_txt = worker_wd_file.read_text(encoding="utf-8").strip()
+                    if wpid_txt.isdigit() and wdir_txt:
+                        break
                 time.sleep(0.02)
-            wpid = int(worker_pid_file.read_text(encoding="ascii").strip())
-            wdir = Path(worker_wd_file.read_text(encoding="utf-8"))
+            wpid = int(wpid_txt)
+            wdir = Path(wdir_txt)
             self.assertEqual(json.loads((wdir / _DV._RUN_STAGING_META_NAME).read_text(encoding="utf-8"))["state"], "launching")
             # Collector on same boot preserves `wdir` even though `child_pgid` was never published!
             _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
@@ -24101,7 +24108,8 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             extra_inheritable_r: int | None = None,
             extra_inheritable_w: int | None = None,
         ) -> tuple[bytes, int, bool]:
-            """Spawn pin-helper script with bounded readiness wait, live-EOF check before DONE, and guaranteed reap (R40 L1 + R39 L1)."""
+            """Spawn pin-helper script with bounded readiness wait, sole ownership of `extra_inheritable_w`, live-EOF check before DONE, and guaranteed reap (R42 L1 + R41 L1 + R40 L1)."""
+            owned_extra_w: int | None = extra_inheritable_w
             ctrl_r, ctrl_w = os.pipe()
             ack_r, ack_w = os.pipe()
             dfd_tmp = os.open(os.fspath(self.td), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_CLOEXEC)
@@ -24145,15 +24153,17 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     ready_data += chunk
                     if b"\n" in ready_data:
                         break
-                if extra_inheritable_w is not None and extra_inheritable_r is not None and expect_ready:
-                    # R41 L1 + R40 L1: Verify EOF on `extra_inheritable_r` AFTER READY and BEFORE sending DONE, while
-                    # confirming `pid_h` is STILL ALIVE both before and after the EOF read — recording `reaped = True`
-                    # immediately if either probe consumes the child status so `finally` NEVER signals a reaped PID!
+                if owned_extra_w is not None and extra_inheritable_r is not None and expect_ready:
+                    # R42 L1 + R41 L1 + R40 L1: Harness holds sole ownership of `owned_extra_w` on entry, closes it
+                    # once (clearing `owned_extra_w = None` immediately), and records `reaped = True` before raising
+                    # if either liveness probe consumes an early exit!
                     wp_before, _ = os.waitpid(pid_h, os.WNOHANG)
                     if wp_before == pid_h:
                         reaped = True
                     self.assertEqual(wp_before, 0, "helper must still be alive before EOF check!")
-                    os.close(extra_inheritable_w)
+                    fd_to_close = owned_extra_w
+                    owned_extra_w = None
+                    os.close(fd_to_close)
                     if _DV._poll_fd_readable(extra_inheritable_r, 2.0) and os.read(extra_inheritable_r, 1) == b"":
                         wp_after, _ = os.waitpid(pid_h, os.WNOHANG)
                         if wp_after == pid_h:
@@ -24179,6 +24189,12 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     time.sleep(0.02)
                 return ready_data, exit_code, live_eof_observed
             finally:
+                if owned_extra_w is not None:
+                    try:
+                        os.close(owned_extra_w)
+                    except OSError:
+                        pass
+                    owned_extra_w = None
                 if pid_h is not None and not reaped:
                     try:
                         os.kill(pid_h, signal.SIGKILL)
@@ -24220,10 +24236,11 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 "sys.modules['_ctypes'] = None\n"
                 + _DV._build_linux_pin_helper_script("/proc/self/fd")
             )
-            ready_d, rc_d, eof_d = _run_helper_script_bounded(
-                no_ctypes_script, expect_ready=True, extra_inheritable_r=pr_d, extra_inheritable_w=pw_d
-            )
+            w_hand_d = pw_d
             pw_d = -1
+            ready_d, rc_d, eof_d = _run_helper_script_bounded(
+                no_ctypes_script, expect_ready=True, extra_inheritable_r=pr_d, extra_inheritable_w=w_hand_d
+            )
             self.assertEqual(ready_d.strip(), b"READY")
             self.assertTrue(eof_d, "EOF must arrive AFTER READY and BEFORE DONE while helper is alive!")
             self.assertEqual(rc_d, 0)
@@ -24249,10 +24266,11 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 "_o0.close = _deny_target\n"
                 + _DV._build_linux_pin_helper_script("/proc/self/fd")
             )
-            ready_e1, rc_e1, eof_e1 = _run_helper_script_bounded(
-                eperm_fallback_script, expect_ready=True, extra_inheritable_r=pr_e1, extra_inheritable_w=pw_e1
-            )
+            w_hand_e1 = pw_e1
             pw_e1 = -1
+            ready_e1, rc_e1, eof_e1 = _run_helper_script_bounded(
+                eperm_fallback_script, expect_ready=True, extra_inheritable_r=pr_e1, extra_inheritable_w=w_hand_e1
+            )
             self.assertEqual(ready_e1.strip(), b"READY")
             self.assertTrue(eof_e1, "close_range fallback must close fd while helper is STILL ALIVE before DONE!")
             self.assertEqual(rc_e1, 0)
@@ -24287,8 +24305,9 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             os.close(pw_e2)
             os.close(pr_e2)
 
-        # Subcase F (R41 L1): If a helper exits early before the liveness check, `_run_helper_script_bounded`
-        # records `reaped = True` immediately upon consuming the exit status and NEVER calls `os.kill` in `finally`!
+        # Subcase F (R41 L1): If a helper exits early before the FIRST liveness check, `_run_helper_script_bounded`
+        # records `reaped = True` immediately upon consuming the exit status, cleans up `owned_extra_w` once, and
+        # NEVER calls `os.kill` in `finally`!
         pr_f, pw_f0 = os.pipe()
         pw_f = fcntl.fcntl(pw_f0, fcntl.F_DUPFD, 27)
         os.close(pw_f0)
@@ -24305,21 +24324,75 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     time.sleep(0.15)
                 return ok_p
 
+            w_hand_f = pw_f
+            pw_f = -1
             with (
                 mock.patch.object(_DV, "_poll_fd_readable", side_effect=_poll_then_let_early_exit_become_zombie),
                 mock.patch.object(os, "kill", side_effect=AssertionError("cleanup must not signal already-reaped PID")),
                 self.assertRaises(AssertionError) as cm_f,
             ):
                 _run_helper_script_bounded(
-                    early_exit_script, expect_ready=True, extra_inheritable_r=pr_f, extra_inheritable_w=pw_f
+                    early_exit_script, expect_ready=True, extra_inheritable_r=pr_f, extra_inheritable_w=w_hand_f
                 )
-            self.assertIn("helper must still be alive", str(cm_f.exception))
+            self.assertIn("helper must still be alive before EOF", str(cm_f.exception))
         finally:
-            try:
+            if pw_f >= 0:
                 os.close(pw_f)
-            except OSError:
-                pass
             os.close(pr_f)
+
+        # Subcase G (R42 L1): If a helper stays alive through the first probe and exits at the SECOND probe
+        # (`wp_after`), sole ownership of `owned_extra_w` prevents any double-close `EBADF` so the exact liveness
+        # `AssertionError` survives cleanup with zero `os.kill` calls!
+        pr_g, pw_g0 = os.pipe()
+        pw_g = fcntl.fcntl(pw_g0, fcntl.F_DUPFD, 28)
+        os.close(pw_g0)
+        os.set_inheritable(pw_g, True)
+        trigger_g = self.td / "r42_l1_exit_after_close"
+        try:
+            exit_at_second_probe_script = (
+                "import os, pathlib, time\n"
+                "os.write(5, b'READY\\n')\n"
+                f"trig = pathlib.Path({str(trigger_g)!r})\n"
+                "end = time.monotonic() + 5.0\n"
+                "while not trig.exists() and time.monotonic() < end: time.sleep(0.01)\n"
+                "os._exit(0)\n"
+            )
+            orig_close_g = os.close
+            orig_read_g = os.read
+            close_count_g = [0]
+
+            def _close_and_trigger(fd: int) -> None:
+                if fd == pw_g_val:
+                    close_count_g[0] += 1
+                    orig_close_g(fd)
+                    trigger_g.write_text("1", encoding="ascii")
+                    return
+                orig_close_g(fd)
+
+            def _read_and_wait_zombie(fd: int, n: int) -> bytes:
+                data = orig_read_g(fd, n)
+                if fd == pr_g and data == b"":
+                    time.sleep(0.15)
+                return data
+
+            pw_g_val = pw_g
+            w_hand_g = pw_g
+            pw_g = -1
+            with (
+                mock.patch.object(os, "close", side_effect=_close_and_trigger),
+                mock.patch.object(os, "read", side_effect=_read_and_wait_zombie),
+                mock.patch.object(os, "kill", side_effect=AssertionError("cleanup must not signal already-reaped PID")),
+                self.assertRaises(AssertionError) as cm_g,
+            ):
+                _run_helper_script_bounded(
+                    exit_at_second_probe_script, expect_ready=True, extra_inheritable_r=pr_g, extra_inheritable_w=w_hand_g
+                )
+            self.assertIn("helper must still be alive after observing EOF", str(cm_g.exception))
+            self.assertEqual(close_count_g[0], 1, "extra_inheritable_w must be closed exactly once (zero double-close!)")
+        finally:
+            if pw_g >= 0:
+                os.close(pw_g)
+            os.close(pr_g)
 
     def test_r38_h2_retired_cleanup_nonrecursive_preserves_late_arriving_sentinel(self) -> None:
         from unittest import mock
@@ -25237,6 +25310,75 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         wp_b, st_b = os.waitpid(spawned_b[0], 0)
         self.assertEqual(wp_b, spawned_b[0])
         self.assertEqual(os.waitstatus_to_exitcode(st_b), 0)
+
+    def test_r42_m1_linux_startup_readiness_refusal_exposes_unreaped_helper_pid_on_error(self) -> None:
+        from unittest import mock
+
+        if sys.platform != "linux":
+            self.skipTest("Linux pin_helper startup readiness error ownership test is Linux-specific")
+
+        st, _ = self._init_consented_device("state_r42_m1")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r42_m1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        proj = self.td / "r42_m1_proj.json"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj)
+
+        orig_poll = _DV._poll_fd_readable
+        orig_waitpid = _DV.os.waitpid
+        orig_spawn = _DV.os.posix_spawn
+        spawned: list[int] = []
+        poll_calls = [0]
+        sync_eagain = [False]
+
+        def _track_spawn(*args: Any, **kwargs: Any) -> int:
+            pid = orig_spawn(*args, **kwargs)
+            spawned.append(pid)
+            return pid
+
+        def _fail_ready_poll(fd: int, timeout_s: float) -> bool:
+            poll_calls[0] += 1
+            # Call 1 = READY handshake before any command starts!
+            if poll_calls[0] == 1:
+                return False
+            return orig_poll(fd, timeout_s)
+
+        def _fail_sync_wait_once(pid: int, options: int) -> tuple[int, int]:
+            if options == 0 and spawned and pid == spawned[0] and not sync_eagain[0]:
+                sync_eagain[0] = True
+                raise OSError(errno.EAGAIN, "inconclusive sync waitpid")
+            return orig_waitpid(pid, options)
+
+        with (
+            mock.patch.object(_DV.os, "posix_spawn", side_effect=_track_spawn),
+            mock.patch.object(_DV, "_poll_fd_readable", side_effect=_fail_ready_poll),
+            mock.patch.object(_DV.os, "waitpid", side_effect=_fail_sync_wait_once),
+            mock.patch.object(_DV._CHILD_REAPER, "accept", side_effect=RuntimeError("reaper admission failed")),
+            self.assertRaises(_DV.DeviceValidateError) as cm,
+        ):
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                command=[sys.executable, "-I", "-S", "-c", "pass"],
+                verified_policy_env_contract=True,
+                allow_same_fs_anchor=True,
+                timeout_seconds=10.0,
+            )
+        exc = cm.exception
+        self.assertEqual(exc.code, "integrity_error")
+        self.assertTrue(sync_eagain[0])
+        self.assertEqual(len(spawned), 1)
+        self.assertIsInstance(exc.details, dict)
+        assert exc.details is not None
+        self.assertFalse(exc.details["cancellation_pending"])
+        self.assertFalse(exc.details["command_started"])
+        self.assertFalse(exc.details["command_reaped"])
+        self.assertTrue(exc.details["pin_helper_reap_pending"])
+        self.assertEqual(exc.details["pin_helper_pid"], spawned[0])
+        self.assertFalse(exc.details["reaper_assigned"])
+        self.assertEqual(exc.details["reaper_owner"], "caller")
+        # Caller reaps the helper PID returned on the error!
+        wp, _ = os.waitpid(exc.details["pin_helper_pid"], 0)
+        self.assertEqual(wp, spawned[0])
 
     def test_r37_m2_linux_partial_descriptor_allocation_emfile_leaks_zero_fds(self) -> None:
         from unittest import mock
