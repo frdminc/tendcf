@@ -1416,14 +1416,22 @@ class ReplayStore:
         voided_state["void_reason"] = reason
         self._two_phase_commit_unlocked(voided_state, count_write=True)
 
+    def _should_publish_fail_closed_void(self) -> bool:
+        """Return True iff this store is authorized to publish a global fail-closed void to `self.anchor` (R21 H2)."""
+        fn = getattr(self.anchor, "allows_fail_closed_void", None)
+        if callable(fn):
+            return bool(fn())
+        return True
+
     def load_verified_unlocked(self, *, allow_voided: bool = False) -> dict[str, Any]:
         """Load the anchored store generation and verify exact SHA-256; fail closed on mismatch."""
         anchor_state = self.anchor.read()
         if anchor_state is None:
             if self._list_version_files():
-                self._fail_closed_void_unlocked(
-                    "rollback anchor missing while store files exist", anchor_gen=0
-                )
+                if self._should_publish_fail_closed_void():
+                    self._fail_closed_void_unlocked(
+                        "rollback anchor missing while store files exist", anchor_gen=0
+                    )
                 raise StoreRollbackError(
                     "anchor_missing",
                     "rollback anchor missing while store exists; all standing grants voided",
@@ -1435,10 +1443,11 @@ class ReplayStore:
 
         target_path = self.version_path(anchor_state.store_generation)
         if not os.path.lexists(os.fspath(target_path)):
-            self._fail_closed_void_unlocked(
-                "store file missing for anchored generation (store loss or directory rollback)",
-                anchor_gen=anchor_state.store_generation,
-            )
+            if self._should_publish_fail_closed_void():
+                self._fail_closed_void_unlocked(
+                    "store file missing for anchored generation (store loss or directory rollback)",
+                    anchor_gen=anchor_state.store_generation,
+                )
             raise StoreRollbackError(
                 "store_missing_rollback",
                 "anchored replay store file missing; all standing grants and nonces voided",
@@ -1460,18 +1469,20 @@ class ReplayStore:
             finally:
                 os.close(dfd)
         except OSError as exc:
-            self._fail_closed_void_unlocked(
-                f"store unreadable: {exc}", anchor_gen=anchor_state.store_generation
-            )
+            if self._should_publish_fail_closed_void():
+                self._fail_closed_void_unlocked(
+                    f"store unreadable: {exc}", anchor_gen=anchor_state.store_generation
+                )
             raise StoreRollbackError("store_unreadable", str(exc)) from exc
 
         # Authenticate bytes BEFORE parsing or trusting any field!
         actual_sha = hashlib.sha256(raw).hexdigest()
         if not hmac.compare_digest(actual_sha, anchor_state.store_sha256):
-            self._fail_closed_void_unlocked(
-                "store digest mismatch vs rollback anchor",
-                anchor_gen=anchor_state.store_generation,
-            )
+            if self._should_publish_fail_closed_void():
+                self._fail_closed_void_unlocked(
+                    "store digest mismatch vs rollback anchor",
+                    anchor_gen=anchor_state.store_generation,
+                )
             raise StoreRollbackError(
                 "store_rollback_detected",
                 "replay store digest does not match rollback anchor; all standing grants and nonces voided",
@@ -1481,18 +1492,20 @@ class ReplayStore:
             doc = parse_strict_json(raw)
             doc = _validate_store_shape(doc, self.host)
         except (MalformedRecordError, StoreRollbackError) as exc:
-            self._fail_closed_void_unlocked(
-                f"store corrupt: {exc}", anchor_gen=anchor_state.store_generation
-            )
+            if self._should_publish_fail_closed_void():
+                self._fail_closed_void_unlocked(
+                    f"store corrupt: {exc}", anchor_gen=anchor_state.store_generation
+                )
             raise StoreRollbackError(
                 "store_corrupt", f"replay store corrupted/invalid: {exc}"
             ) from exc
 
         if doc["store_generation"] != anchor_state.store_generation:
-            self._fail_closed_void_unlocked(
-                "store generation mismatch vs rollback anchor",
-                anchor_gen=anchor_state.store_generation,
-            )
+            if self._should_publish_fail_closed_void():
+                self._fail_closed_void_unlocked(
+                    "store generation mismatch vs rollback anchor",
+                    anchor_gen=anchor_state.store_generation,
+                )
             raise StoreRollbackError(
                 "store_rollback_detected",
                 "replay store generation does not match rollback anchor; all standing grants voided",

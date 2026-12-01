@@ -866,6 +866,8 @@ def _acquire_state_lock(
         os.close(pfd)
 
     acquired = False
+    op_deadline = time.monotonic() + (0.0 if nonblocking else max(0.0, timeout_seconds))
+    prev_anchor_deadline = getattr(_ANCHOR_LOCK_TLS, "deadline", None)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != euid:
@@ -887,7 +889,7 @@ def _acquire_state_lock(
                     return
                 raise DeviceValidateError(f"REFUSED: flock failed on state lock: {exc}", code="io_error") from exc
         else:
-            deadline = time.monotonic() + max(0.0, timeout_seconds)
+            deadline = op_deadline
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -903,8 +905,10 @@ def _acquire_state_lock(
                             exit_code=EXIT_LOCK_TIMEOUT,
                         ) from exc
                     time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
+        _ANCHOR_LOCK_TLS.deadline = op_deadline
         yield True
     finally:
+        _ANCHOR_LOCK_TLS.deadline = prev_anchor_deadline
         if acquired:
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -2730,6 +2734,12 @@ def _is_approval_store_present(abs_state: Path) -> bool:
 
 def _map_enforcement_error(exc: Exception) -> DeviceValidateError:
     if isinstance(exc, _AE.EnforcementError):
+        if exc.code in ("anchor_lock_timeout", "store_lock_timeout"):
+            return DeviceValidateError(
+                f"REFUSED: {exc.code}: {exc.message}",
+                code=exc.code,
+                exit_code=EXIT_LOCK_TIMEOUT,
+            )
         return DeviceValidateError(f"REFUSED: {exc.code}: {exc.message}", code=exc.code)
     return DeviceValidateError(f"REFUSED: approval error: {exc}", code="approval_error")
 
@@ -2846,8 +2856,18 @@ _VERIFIED_STORE_LOSS_OR_CORRUPT_CODES = frozenset(
 _ANCHOR_LOCK_TLS = threading.local()
 
 
+def _reset_anchor_lock_after_fork() -> None:
+    """Clear inherited anchor-lock reentrancy and deadline state in a forked child process (R21 M2)."""
+    _ANCHOR_LOCK_TLS.held = {}
+    _ANCHOR_LOCK_TLS.deadline = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_anchor_lock_after_fork)
+
+
 def _anchor_locked(fn: Any) -> Any:
-    """Serialize mutating `_StrictFileRollbackAnchor` operations on the independent anchor lock (R20 H1)."""
+    """Serialize mutating `_StrictFileRollbackAnchor` operations on the independent anchor lock (R21 L1 + R20 H1)."""
 
     def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
         with self.locked():
@@ -2869,15 +2889,43 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         pinned_baseline_sha256: str | None = None,
         pinned_owners: Sequence[str] | None = None,
         store_dir: Path | str | None = None,
+        default_lock_timeout: float = 30.0,
     ) -> None:
         self.path = Path(path)
         self.expected_host_key = expected_host_key
         self.store_dir: Path | None = Path(store_dir) if store_dir is not None else None
+        self.default_lock_timeout: float = float(default_lock_timeout)
         self._next_baseline_sha256: str | None = pinned_baseline_sha256
         self._has_next_baseline: bool = pinned_baseline_sha256 is not None
         self._next_owners: list[str] | None = sorted(set(pinned_owners)) if pinned_owners is not None else None
         self._next_hwm: dict[str, Any] | None = None
         self._has_next_hwm: bool = False
+
+    def _store_dir_sha256(self) -> str | None:
+        """Canonical SHA-256 binding the active replay-store directory realpath for this host (R21 H2)."""
+        if self.store_dir is None:
+            return None
+        return "sha256:" + hashlib.sha256(os.path.realpath(os.fspath(self.store_dir)).encode("utf-8")).hexdigest()
+
+    def allows_fail_closed_void(self) -> bool:
+        """Return True iff `self.store_dir` matches the witness's active `pinned_store_dir_sha256` (R21 H2).
+
+        Prevents a stale clone in another state directory from publishing a global void to the shared
+        independent anchor when it observes a newer generation committed by the active state directory.
+        """
+        my_sdir = self._store_dir_sha256()
+        if my_sdir is None:
+            return False
+        try:
+            prior = self.read_witness()
+        except _AE.StoreRollbackError:
+            return False
+        if not isinstance(prior, dict):
+            return False
+        pinned_sdir = prior.get("pinned_store_dir_sha256")
+        return isinstance(pinned_sdir, str) and _AE.SHA256_RE.match(pinned_sdir) is not None and hmac.compare_digest(
+            pinned_sdir, my_sdir
+        )
 
     def set_authority_pin(
         self,
@@ -2919,6 +2967,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 "refusing to write provisioning intent without at least one eligible owner key",
             )
         want_hwm = dict(pinned_hwm) if isinstance(pinned_hwm, dict) else None
+        my_sdir = self._store_dir_sha256()
         if isinstance(prior, dict):
             if prior.get("enrolled") is True or prior.get("store_generation") is not None:
                 raise _AE.StoreRollbackError(
@@ -2929,6 +2978,12 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 prior_owners = list(prior.get("pinned_owners") or [])
                 prior_base = prior.get("pinned_baseline_sha256")
                 prior_hwm = prior.get("pinned_hwm")
+                prior_sdir = prior.get("pinned_store_dir_sha256")
+                sdir_ok = (
+                    prior_sdir is None
+                    or my_sdir is None
+                    or (isinstance(prior_sdir, str) and hmac.compare_digest(prior_sdir, my_sdir))
+                )
                 if (
                     "pinned_owners" in prior
                     and isinstance(prior["pinned_owners"], list)
@@ -2936,6 +2991,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     and prior_owners == want_owners
                     and prior_base == pinned_baseline_sha256
                     and prior_hwm == want_hwm
+                    and sdir_ok
                 ):
                     return False
                 # R10 M3 + R9 M4: Explicit migration ONLY for an exact, host-bound, never-enrolled legacy R7
@@ -2992,6 +3048,8 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                         "last_consumed_recovery_nonce": None,
                         "last_consumed_recovery": None,
                     }
+                    if my_sdir is not None:
+                        migrated_doc["pinned_store_dir_sha256"] = my_sdir
                     self._write_witness_doc(migrated_doc)
                     return True
                 # Nonempty pending intents AND incomplete/uncommitted pending documents are ALWAYS refused!
@@ -3014,6 +3072,8 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             "last_consumed_recovery_nonce": None,
             "last_consumed_recovery": None,
         }
+        if my_sdir is not None:
+            doc["pinned_store_dir_sha256"] = my_sdir
         if self.expected_host_key is not None:
             doc["host_key"] = self.expected_host_key
         self._write_witness_doc(doc)
@@ -3040,20 +3100,24 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         return self.path.parent / f"{self.path.name}.lock"
 
     @contextlib.contextmanager
-    def locked(self, *, timeout_seconds: float = 30.0) -> Iterator[None]:
-        """Acquire a stable per-anchor exclusive `flock` in the independent anchor domain (R20 H1).
+    def locked(self, *, timeout_seconds: float | None = None) -> Iterator[None]:
+        """Acquire a stable per-anchor exclusive `flock` in the independent anchor domain (R21 M1/M2/M3/L1 + R20 H1).
 
         Fixed lock hierarchy (strict DAG, deadlock-free across shared-anchor state directories):
           `_acquire_state_lock(state_dir)` -> `ReplayStore.locked()` -> `_StrictFileRollbackAnchor.locked()`.
-        Reentrant per thread via `(st_dev, st_ino)` depth counter; serializes both competing
-        processes and competing threads from distinct state directories sharing one anchor.
+        Process-aware reentrancy via `(pid, st_dev, st_ino)` depth counter (cleared after fork; child
+        cleanup never unlocks parent's inherited file description); refuses missing parent directories
+        rather than running unlocked; creates new locks privately via `O_CREAT | O_EXCL` and validates
+        existing locks (`S_ISREG`, owner, `st_nlink == 1`, private `0o077 == 0`) without modifying them.
         """
         parent = self.path.parent
         try:
             os.lstat(os.fspath(parent))
-        except FileNotFoundError:
-            yield
-            return
+        except FileNotFoundError as exc:
+            raise _AE.StoreRollbackError(
+                "rollback_anchor_unavailable",
+                f"rollback anchor parent directory {parent} is missing; refusing unlocked mutation",
+            ) from exc
         except OSError as exc:
             if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
                 raise _AE.StoreRollbackError("anchor_unreadable", f"rollback anchor dir unreadable: {exc}") from exc
@@ -3063,30 +3127,61 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         except DeviceValidateError as exc:
             cause = exc.__cause__
             if isinstance(cause, FileNotFoundError):
-                yield
-                return
+                raise _AE.StoreRollbackError(
+                    "rollback_anchor_unavailable",
+                    f"rollback anchor parent directory {parent} is missing; refusing unlocked mutation",
+                ) from exc
             if isinstance(cause, OSError) and cause.errno is not None and cause.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
                 raise _AE.StoreRollbackError("anchor_unreadable", str(exc)) from exc
             raise _AE.StoreRollbackError("anchor_corrupt", str(exc)) from exc
+
         euid = os.geteuid()
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        create_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        open_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = -1
+        created_new = False
         try:
-            try:
-                fd = os.open(self.lock_path.name, flags, 0o600, dir_fd=pfd)
-            except OSError as exc:
-                if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
-                    raise _AE.StoreRollbackError("anchor_unreadable", f"cannot open anchor lock {self.lock_path}: {exc}") from exc
-                raise _AE.StoreRollbackError("anchor_corrupt", f"cannot open anchor lock {self.lock_path}: {exc}") from exc
+            for _attempt in range(2):
+                try:
+                    fd = os.open(self.lock_path.name, create_flags, 0o600, dir_fd=pfd)
+                    created_new = True
+                    break
+                except FileExistsError:
+                    try:
+                        fd = os.open(self.lock_path.name, open_flags, dir_fd=pfd)
+                        created_new = False
+                        break
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                            raise _AE.StoreRollbackError(
+                                "anchor_unreadable", f"cannot open anchor lock {self.lock_path}: {exc}"
+                            ) from exc
+                        raise _AE.StoreRollbackError(
+                            "anchor_corrupt", f"cannot open anchor lock {self.lock_path}: {exc}"
+                        ) from exc
+                except OSError as exc:
+                    if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                        raise _AE.StoreRollbackError(
+                            "anchor_unreadable", f"cannot create anchor lock {self.lock_path}: {exc}"
+                        ) from exc
+                    raise _AE.StoreRollbackError(
+                        "anchor_corrupt", f"cannot create anchor lock {self.lock_path}: {exc}"
+                    ) from exc
+            if fd < 0:
+                raise _AE.StoreRollbackError("anchor_unreadable", f"cannot open anchor lock {self.lock_path}")
         finally:
             os.close(pfd)
 
+        owner_pid = os.getpid()
         held = getattr(_ANCHOR_LOCK_TLS, "held", None)
         if held is None:
             held = {}
             _ANCHOR_LOCK_TLS.held = held
 
         acquired = False
-        lock_key: tuple[int, int] | None = None
+        lock_key: tuple[int, int, int] | None = None
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_uid != euid:
@@ -3094,8 +3189,20 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     "anchor_corrupt",
                     f"rollback anchor lock {self.lock_path} must be a regular file owned by uid {euid}",
                 )
-            os.fchmod(fd, 0o600)
-            lock_key = (st.st_dev, st.st_ino)
+            if st.st_nlink != 1:
+                raise _AE.StoreRollbackError(
+                    "anchor_corrupt",
+                    f"rollback anchor lock {self.lock_path} has unsafe link count {st.st_nlink}; refusing unsafe metadata",
+                )
+            if created_new:
+                if (st.st_mode & 0o777) != 0o600:
+                    os.fchmod(fd, 0o600)
+            elif (st.st_mode & 0o077) != 0:
+                raise _AE.StoreRollbackError(
+                    "anchor_mode_unsafe",
+                    f"rollback anchor lock {self.lock_path} has unsafe permissions 0o{stat.S_IMODE(st.st_mode):o}; remediate out-of-band",
+                )
+            lock_key = (owner_pid, st.st_dev, st.st_ino)
             if lock_key in held:
                 os.close(fd)
                 fd = -1
@@ -3103,11 +3210,18 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 try:
                     yield
                 finally:
-                    held[lock_key] -= 1
-                    if held[lock_key] <= 0:
-                        del held[lock_key]
+                    if os.getpid() == owner_pid and lock_key in held:
+                        held[lock_key] -= 1
+                        if held[lock_key] <= 0:
+                            del held[lock_key]
                 return
-            deadline = time.monotonic() + max(0.0, timeout_seconds)
+            if timeout_seconds is not None:
+                deadline = time.monotonic() + max(0.0, timeout_seconds)
+            else:
+                tls_deadline = getattr(_ANCHOR_LOCK_TLS, "deadline", None)
+                deadline = tls_deadline if isinstance(tls_deadline, (int, float)) else (
+                    time.monotonic() + max(0.0, self.default_lock_timeout)
+                )
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3116,21 +3230,23 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 except OSError as exc:
                     if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
                         raise _AE.StoreRollbackError("anchor_unreadable", f"flock failed on anchor lock: {exc}") from exc
-                    if time.monotonic() >= deadline:
+                    now_m = time.monotonic()
+                    if now_m >= deadline:
                         raise _AE.StoreRollbackError(
                             "anchor_lock_timeout",
-                            f"timed out after {timeout_seconds:.1f}s waiting for independent rollback anchor lock",
+                            "timed out waiting for independent rollback anchor lock",
                         ) from exc
-                    time.sleep(min(0.02, max(0.002, deadline - time.monotonic())))
+                    time.sleep(min(0.02, max(0.002, deadline - now_m)))
             held[lock_key] = 1
             try:
                 yield
             finally:
-                held[lock_key] -= 1
-                if held[lock_key] <= 0:
-                    del held[lock_key]
+                if os.getpid() == owner_pid and lock_key in held:
+                    held[lock_key] -= 1
+                    if held[lock_key] <= 0:
+                        del held[lock_key]
         finally:
-            if acquired and fd >= 0:
+            if os.getpid() == owner_pid and acquired and fd >= 0:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 except OSError:
@@ -4468,6 +4584,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             "pinned_baseline_sha256",
             "pinned_owners",
             "pinned_hwm",
+            "pinned_store_dir_sha256",
             "recovery_epoch",
             "recovery_challenge",
             "last_consumed_recovery_nonce",
@@ -4483,6 +4600,10 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             ph = doc["pinned_hwm"]
             if not isinstance(ph, dict) or not _is_valid_hwm_dict(ph):
                 raise _AE.StoreRollbackError("anchor_corrupt", "invalid pinned_hwm in rollback anchor")
+        if "pinned_store_dir_sha256" in doc and doc["pinned_store_dir_sha256"] is not None:
+            ps = doc["pinned_store_dir_sha256"]
+            if not isinstance(ps, str) or not _AE.SHA256_RE.match(ps):
+                raise _AE.StoreRollbackError("anchor_corrupt", "invalid pinned_store_dir_sha256 in rollback anchor")
         if "last_consumed_recovery_nonce" in doc and doc["last_consumed_recovery_nonce"] is not None:
             lcn = doc["last_consumed_recovery_nonce"]
             if not isinstance(lcn, str) or not _AE.NONCE_RE.match(lcn):
@@ -4921,8 +5042,19 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 "consumed_ledger_capacity_exceeded",
                 f"required recovery nonce history ({len(complete_required)} entries) exceeds independent ledger capacity ({MAX_CONSUMED_NONCES_LEDGER_ENTRIES}); refusing to drop replay evidence",
             )
-        # R20 H1: Under `anchor.locked()`, reject competing writers from another state directory whose
-        # candidate `store_generation` regresses or conflicts with an already-committed witness!
+        # R21 H2 + R20 H1: Under `anchor.locked()`, reject competing writers from a non-authoritative state
+        # directory OR whose candidate `store_generation` regresses/conflicts with an already-committed witness!
+        my_sdir = self._store_dir_sha256()
+        prior_sdir = prior.get("pinned_store_dir_sha256")
+        if (
+            my_sdir is not None
+            and isinstance(prior_sdir, str)
+            and not hmac.compare_digest(my_sdir, prior_sdir)
+        ):
+            raise _AE.StoreRollbackError(
+                "anchor_state_changed",
+                "rollback anchor is bound to a different active state directory; refusing write from stale state directory",
+            )
         prior_gen_w = prior.get("store_generation")
         prior_sha_w = prior.get("store_sha256")
         if isinstance(prior_gen_w, int) and (
@@ -4992,6 +5124,9 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             "last_consumed_recovery_nonce": last_consumed,
             "last_consumed_recovery": last_consumed_rec,
         }
+        pinned_sdir_out = prior_sdir if isinstance(prior_sdir, str) else my_sdir
+        if pinned_sdir_out is not None:
+            doc["pinned_store_dir_sha256"] = pinned_sdir_out
         if ledger_est:
             doc["consumed_ledger_established"] = True
         if self.expected_host_key is not None:
@@ -5354,14 +5489,29 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 dedup_all_superseded = list(dict.fromkeys([*pending_for_repair, *dedup_all_superseded]))
             complete_repair_union = list(dict.fromkeys([*prior_lcr_nonces, *dedup_all_superseded, nonce]))
             if len(complete_repair_union) > MAX_CONSUMED_NONCES_LEDGER_ENTRIES:
-                hint = (
-                    " (operator procedure preserving all evidence: archive/move the damaged/diverged "
-                    "`<anchor>.consumed-nonces` out-of-band leaving `<anchor>.pending-ledger` intact, "
-                    "run ordinary `recover-nonce` to finalize the authenticated 128-entry pending ledger, "
-                    "then complete ordinary `recover`)"
-                    if pending_for_repair
-                    else ""
-                )
+                if pending_for_repair and allow_supersede_pending_after_store_loss:
+                    hint = (
+                        " (operator procedure for verified store loss preserving all evidence: archive/move the damaged/diverged "
+                        "`<anchor>.consumed-nonces` out-of-band leaving `<anchor>.pending-ledger` intact, "
+                        "run ordinary `recover-nonce` to finalize the authenticated 128-entry pending ledger, "
+                        "then complete ordinary `recover`)"
+                    )
+                elif pending_for_repair and preserve_store:
+                    hint = (
+                        " (operator procedure for an intact recovered store preserving all evidence: ONLY if the original signed "
+                        "recovery record is available, archive/move the damaged/diverged `<anchor>.consumed-nonces` out-of-band "
+                        "leaving `<anchor>.pending-ledger` intact and redeliver that original signed recovery record via `recover` "
+                        "to finalize the authenticated 128-entry pending ledger; if the original signed recovery record is unavailable, "
+                        "do NOT remove `<anchor>.consumed-nonces`)"
+                    )
+                elif pending_for_repair:
+                    hint = (
+                        " (operator procedure preserving all evidence: verify whether the original signed recovery record is available "
+                        "before modifying `<anchor>.consumed-nonces`; do NOT remove `<anchor>.consumed-nonces` if the original signed "
+                        "recovery record is unavailable)"
+                    )
+                else:
+                    hint = ""
                 raise _AE.StoreRollbackError(
                     "consumed_ledger_capacity_exceeded",
                     f"complete recovery nonce history ({len(complete_repair_union)} entries including new challenge) "
@@ -5454,6 +5604,8 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         }
         if bool(prior.get("consumed_ledger_established", False)) or migrated_to_ledger:
             doc["consumed_ledger_established"] = True
+        if isinstance(prior.get("pinned_store_dir_sha256"), str):
+            doc["pinned_store_dir_sha256"] = prior["pinned_store_dir_sha256"]
         if self.expected_host_key is not None:
             doc["host_key"] = self.expected_host_key
         if prior.get("store_generation") is not None:
@@ -5488,23 +5640,26 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         repair_consumed_ledger: bool = False,
         expected_target_ledger_sha256: str | None = None,
         expected_pre_commit_ledger_sha256: str | None = None,
+        expected_prior_witness: dict[str, Any] | None = None,
         create_backups: bool = True,
         allow_healthy_target: bool = False,
     ) -> tuple[str | None, str | None, str]:
-        """Run deterministic refusal & preservation checks BEFORE writing any candidate store (R19 H1 + R8 H1 + M3 + M4).
+        """Run deterministic refusal & preservation checks BEFORE writing any candidate store or backups (R21 H1 + R19 H1 + R8 H1/M3/M4).
 
+        Phase A performs ALL strictly read-only checks (ledger, epoch, active challenge, exact predecessor witness,
+        target anchor entry, backup inode, and in-flight tx). Phase B creates backups ONLY after every check succeeds.
         Returns `(preserved_anchor_path, preserved_ledger_path, current_target_anchor_sha256)`.
         """
         preserved_anchor_path: str | None = None
         preserved_ledger_path: str | None = None
         current_target_sha = "missing"
 
-        # 1. Check independent consumed-nonces ledger (or verify + preserve corrupt/incomplete ledger for authenticated repair).
+        # Phase A.1 (strictly read-only): Verify independent consumed-nonces ledger without creating backups yet.
         if repair_consumed_ledger:
-            preserved_ledger_path = self._preflight_consumed_ledger_repair(
+            self._preflight_consumed_ledger_repair(
                 consumed_nonce=consumed_nonce,
                 expected_target_ledger_sha256=expected_target_ledger_sha256,
-                create_backup=create_backups,
+                create_backup=False,
                 allow_healthy_target=allow_healthy_target,
             )
         else:
@@ -5522,7 +5677,9 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     "consumed-nonces ledger changed since recovery transition was planned; retry",
                 )
 
-        # 2. Verify active challenge epoch, target anchor entry, preserved backup inode, and in-flight missing-target tx!
+        # Phase A.2 (strictly read-only): Verify active challenge, exact predecessor witness, target entry, and tx!
+        need_anchor_backup = False
+        backup_name = f"{self.path.name}.preserved-{consumed_nonce[:16]}"
         if reestablish:
             ch = self.read_reestablish_challenge(allow_legacy_for_supersession=False)
             if not isinstance(ch, dict) or ch.get("epoch") != expected_epoch:
@@ -5530,7 +5687,11 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     "recovery_epoch_conflict",
                     f"re-establish recovery epoch mismatch (expected {expected_epoch})",
                 )
-            backup_name = f"{self.path.name}.preserved-{consumed_nonce[:16]}"
+            if not isinstance(ch.get("nonce"), str) or not hmac.compare_digest(ch["nonce"], consumed_nonce):
+                raise _AE.StoreRollbackError(
+                    "anchor_state_changed",
+                    "active re-establish recovery challenge was cleared or replaced before commit; run a fresh `recover-nonce --reestablish-anchor`",
+                )
             existing_tx = self.read_reestablish_tx()
             try:
                 pfd = _open_owned_dir_fd(self.path.parent, label="rollback anchor dir", require_private=True)
@@ -5579,26 +5740,60 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                             "recovery_nonce_replayed",
                             "an in-flight anchor re-establishment transaction was interrupted ambiguously; run a fresh `recover-nonce --reestablish-anchor`",
                         )
-                if not backup_exists and exists and create_backups:
-                    try:
-                        os.link(self.path.name, backup_name, src_dir_fd=pfd, dst_dir_fd=pfd)
-                        os.fsync(pfd)
-                    except OSError as exc:
-                        raise _AE.StoreRollbackError(
-                            "anchor_preserve_failed",
-                            f"failed to durably preserve corrupt rollback anchor before replacement: {exc}",
-                        ) from exc
-                    preserved_anchor_path = os.fspath(self.path.parent / backup_name)
+                need_anchor_backup = (not backup_exists) and exists and create_backups
             finally:
                 os.close(pfd)
-            return preserved_anchor_path, preserved_ledger_path, current_target_sha
+        else:
+            prior = self.read_witness()
+            if not isinstance(prior, dict) or prior.get("recovery_epoch") != expected_epoch:
+                raise _AE.StoreRollbackError(
+                    "recovery_epoch_conflict",
+                    f"recovery epoch mismatch (expected {expected_epoch})",
+                )
+            # R21 H1: Verify active recovery challenge AND exact predecessor witness (store gen/digest,
+            # owner/baseline pins, HWM, challenge) under the anchor lock BEFORE any candidate or backup mutation!
+            rc = prior.get("recovery_challenge")
+            if (
+                not isinstance(rc, dict)
+                or rc.get("epoch") != expected_epoch
+                or not isinstance(rc.get("nonce"), str)
+                or not hmac.compare_digest(rc["nonce"], consumed_nonce)
+            ):
+                raise _AE.StoreRollbackError(
+                    "anchor_state_changed",
+                    "active recovery challenge was cleared or replaced before recovery commit; run a fresh `recover-nonce`",
+                )
+            if expected_prior_witness is not None and not _AE.jcs_equal(prior, expected_prior_witness):
+                raise _AE.StoreRollbackError(
+                    "anchor_state_changed",
+                    "rollback anchor witness changed before recovery commit; retry or issue a fresh `recover-nonce`",
+                )
 
-        prior = self.read_witness()
-        if not isinstance(prior, dict) or prior.get("recovery_epoch") != expected_epoch:
-            raise _AE.StoreRollbackError(
-                "recovery_epoch_conflict",
-                f"recovery epoch mismatch (expected {expected_epoch})",
+        # Phase B (backups): Only create durable preservation hardlinks AFTER all read-only checks succeeded!
+        if create_backups and repair_consumed_ledger:
+            preserved_ledger_path = self._preflight_consumed_ledger_repair(
+                consumed_nonce=consumed_nonce,
+                expected_target_ledger_sha256=expected_target_ledger_sha256,
+                create_backup=True,
+                allow_healthy_target=allow_healthy_target,
             )
+        if need_anchor_backup:
+            try:
+                pfd = _open_owned_dir_fd(self.path.parent, label="rollback anchor dir", require_private=True)
+            except DeviceValidateError as exc:
+                raise _AE.StoreRollbackError("anchor_corrupt", str(exc)) from exc
+            try:
+                try:
+                    os.link(self.path.name, backup_name, src_dir_fd=pfd, dst_dir_fd=pfd)
+                    os.fsync(pfd)
+                except OSError as exc:
+                    raise _AE.StoreRollbackError(
+                        "anchor_preserve_failed",
+                        f"failed to durably preserve corrupt rollback anchor before replacement: {exc}",
+                    ) from exc
+                preserved_anchor_path = os.fspath(self.path.parent / backup_name)
+            finally:
+                os.close(pfd)
         return preserved_anchor_path, preserved_ledger_path, current_target_sha
 
     def build_recovery_witness_doc(
@@ -5691,6 +5886,9 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         }
         if consumed_ledger_established:
             doc["consumed_ledger_established"] = True
+        my_sdir = self._store_dir_sha256()
+        if my_sdir is not None:
+            doc["pinned_store_dir_sha256"] = my_sdir
         if self.expected_host_key is not None:
             doc["host_key"] = self.expected_host_key
         # Size-check with BOTH `consumed_ledger_established: True` and `ledger_finalized: False` (longer than True!)
@@ -5724,6 +5922,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         repair_consumed_ledger: bool = False,
         expected_target_ledger_sha256: str | None = None,
         expected_pre_commit_ledger_sha256: str | None = None,
+        expected_prior_witness: dict[str, Any] | None = None,
         allow_healthy_target: bool = False,
         seed_consumed_nonces: Sequence[str] = (),
         before_witness_write_hook: Any | None = None,
@@ -5731,7 +5930,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         between_ledger_and_final_witness_hook: Any | None = None,
         after_witness_write_hook: Any | None = None,
     ) -> tuple[int, str | None, str | None]:
-        """Atomically verify preflight, persist durable pending ledger & missing-target tx record, pin witness, & guarded-finalize ledger (R19 H1/H2 + R17 H1/M1/M2)."""
+        """Atomically verify preflight, persist durable pending ledger & missing-target tx record, pin witness, & guarded-finalize ledger (R21 H1 + R19 H1/H2 + R17 H1/M1/M2)."""
         prior_w_est: dict[str, Any] | None = None
         try:
             prior_w_est = self.read_witness()
@@ -5773,6 +5972,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             repair_consumed_ledger=repair_consumed_ledger,
             expected_target_ledger_sha256=expected_target_ledger_sha256,
             expected_pre_commit_ledger_sha256=(None if repair_consumed_ledger else pre_commit_ledger_sha),
+            expected_prior_witness=expected_prior_witness,
             create_backups=True,
             allow_healthy_target=allow_healthy_target,
         )
@@ -5929,6 +6129,7 @@ def _validate_anchor_witness_size_budget(
     # 781-key grandfathered worst-case budget for already-enrolled unchanged owners (exact writes are still size-checked)!
     if not unchanged_existing:
         worst_case_doc["consumed_ledger_established"] = True
+        worst_case_doc["pinned_store_dir_sha256"] = "sha256:" + "f" * 64
         worst_case_lcr["ledger_finalized"] = False
         worst_case_lcr["pre_commit_ledger_sha256"] = "sha256:" + "f" * 64
         worst_case_lcr["committed_ledger_sha256"] = "sha256:" + "f" * 64
@@ -6270,9 +6471,16 @@ def _try_resume_interrupted_initial_provisioning(
     pinned_base = witness.get("pinned_baseline_sha256")
     pinned_owners = list(witness.get("pinned_owners") or [])
     pinned_hwm = witness.get("pinned_hwm")
-    if pinned_base != expected_base_sha or pinned_owners != live_owners or pinned_hwm != live_hwm_dict:
+    pinned_sdir = witness.get("pinned_store_dir_sha256")
+    live_sdir = anchor._store_dir_sha256()
+    sdir_mismatch = (
+        isinstance(pinned_sdir, str)
+        and live_sdir is not None
+        and not hmac.compare_digest(pinned_sdir, live_sdir)
+    )
+    if pinned_base != expected_base_sha or pinned_owners != live_owners or pinned_hwm != live_hwm_dict or sdir_mismatch:
         raise DeviceValidateError(
-            "REFUSED: live device state disagrees with immutable independent provisioning intent (owners, baseline, or HWM)",
+            "REFUSED: live device state disagrees with immutable independent provisioning intent (owners, baseline, HWM, or store directory)",
             code="provisioning_intent_mismatch",
         )
     _validate_anchor_witness_size_budget(cfg, owners=pinned_owners, anchor=anchor, existing_witness=witness)
@@ -10373,6 +10581,9 @@ def recover_approval_store(
                 allow_incomplete_ledger_repair = anchor._is_incomplete_ledger_unrecoverable(witness)
             except _AE.EnforcementError as exc:
                 raise _map_enforcement_error(exc) from exc
+        expected_prior_witness = (
+            copy.deepcopy(witness) if (isinstance(witness, dict) and not witness_corrupt and not reestablish_anchor) else None
+        )
         try:
             anchor.preflight_recovery_commit(
                 expected_epoch=active_epoch,
@@ -10382,6 +10593,7 @@ def recover_approval_store(
                 repair_consumed_ledger=repair_consumed_ledger,
                 expected_target_ledger_sha256=expected_target_ledger_sha,
                 expected_pre_commit_ledger_sha256=(None if repair_consumed_ledger else pre_commit_ledger_sha),
+                expected_prior_witness=expected_prior_witness,
                 create_backups=False,
                 allow_healthy_target=allow_incomplete_ledger_repair,
             )
@@ -10587,6 +10799,7 @@ def recover_approval_store(
                         repair_consumed_ledger=True,
                         expected_target_ledger_sha256=expected_target_ledger_sha,
                         expected_pre_commit_ledger_sha256=pre_commit_ledger_sha,
+                        expected_prior_witness=expected_prior_witness,
                         allow_healthy_target=allow_incomplete_ledger_repair,
                         seed_consumed_nonces=merged_prior_consumed,
                         before_witness_write_hook=before_witness_write_hook,
@@ -10595,6 +10808,20 @@ def recover_approval_store(
                         after_witness_write_hook=after_witness_write_hook,
                     )
                 else:
+                    # R21 H1: Re-verify exact predecessor witness & active challenge UNDER `anchor.locked()`
+                    # BEFORE preparing the candidate store or creating ANY backups!
+                    anchor.preflight_recovery_commit(
+                        expected_epoch=active_epoch,
+                        consumed_nonce=expected_nonce,
+                        reestablish=reestablish_anchor,
+                        expected_target_anchor_sha256=expected_target_sha,
+                        repair_consumed_ledger=repair_consumed_ledger,
+                        expected_target_ledger_sha256=expected_target_ledger_sha,
+                        expected_pre_commit_ledger_sha256=(None if repair_consumed_ledger else pre_commit_ledger_sha),
+                        expected_prior_witness=expected_prior_witness,
+                        create_backups=False,
+                        allow_healthy_target=allow_incomplete_ledger_repair,
+                    )
                     existing = None
                     if prior_gen is not None and not reestablish_anchor:
                         existing = _inspect_store_for_recovery(store_dir, cfg.host_key, anchor=anchor)
@@ -10644,6 +10871,7 @@ def recover_approval_store(
                         repair_consumed_ledger=repair_consumed_ledger,
                         expected_target_ledger_sha256=expected_target_ledger_sha,
                         expected_pre_commit_ledger_sha256=(None if repair_consumed_ledger else pre_commit_ledger_sha),
+                        expected_prior_witness=expected_prior_witness,
                         create_backups=True,
                         allow_healthy_target=allow_incomplete_ledger_repair,
                     )
@@ -10690,6 +10918,7 @@ def recover_approval_store(
                         repair_consumed_ledger=repair_consumed_ledger,
                         expected_target_ledger_sha256=expected_target_ledger_sha,
                         expected_pre_commit_ledger_sha256=pre_commit_ledger_sha,
+                        expected_prior_witness=expected_prior_witness,
                         allow_healthy_target=allow_incomplete_ledger_repair,
                         seed_consumed_nonces=merged_prior_consumed,
                         before_witness_write_hook=before_witness_write_hook,

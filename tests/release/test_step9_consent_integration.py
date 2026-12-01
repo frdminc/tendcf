@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime
 import errno
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -16,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -12944,7 +12947,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     rollback_anchor_path=anc,
                     allow_same_fs_anchor=True,
                     now=t2,
-                    between_witness_and_ledger_hook=_hook_hold_a,
+                    before_witness_write_hook=_hook_hold_a,
                 )
             except Exception as exc:
                 a_result["exc"] = exc
@@ -12969,7 +12972,8 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         ta.start()
         tb.start()
         assert a_in_critical.wait(timeout=5.0)
-        # While Thread A holds `anchor.locked()`, Thread B MUST remain blocked and NOT commit or overwrite!
+        # While Thread A holds `anchor.locked()` before witness write, Thread B passes gen N-1 read and
+        # MUST remain blocked on `anchor.locked()` rather than committing or overwriting!
         self.assertFalse(b_done.wait(timeout=0.15))
         release_a.set()
         ta.join(timeout=10.0)
@@ -12977,15 +12981,26 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertFalse(ta.is_alive())
         self.assertFalse(tb.is_alive())
 
-        # Thread A's recovery committed cleanly and its consumed nonce & finalized witness survive untouched!
+        # Thread A's recovery committed cleanly and its exact generation, digest, nonce, & finalized witness survive untouched!
         self.assertNotIn("exc", a_result)
         self.assertEqual(a_result["ok"]["status"], "recovered")
         raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        w_after = raw_anc.read_witness()
+        assert isinstance(w_after, dict)
         self.assertEqual(raw_anc.read_consumed_nonces(), [ch["nonce"]])
-        self.assertTrue(raw_anc.read_witness()["last_consumed_recovery"]["ledger_finalized"])
-        # Thread B from stale `st_b` MUST have been refused cleanly (rollback/state conflict), NEVER erasing Thread A!
+        self.assertTrue(w_after["last_consumed_recovery"]["ledger_finalized"])
+        # Thread B from stale `st_b` MUST have been refused cleanly (anchor_state_changed), NEVER voiding Thread A!
         self.assertIn("exc", b_result)
         self.assertIsInstance(b_result["exc"], _DV.DeviceValidateError)
+        self.assertEqual(b_result["exc"].code, "anchor_state_changed")
+        # Verify Thread A's exact generation/digest survive, status passes, and ordinary propose succeeds!
+        v_a = st_a / "approval" / "replay-store" / f"replay-store.v{w_after['store_generation']}.json"
+        self.assertTrue(v_a.exists())
+        self.assertEqual(w_after["store_sha256"], hashlib.sha256(v_a.read_bytes()).hexdigest())
+        st_status = _DV.get_device_status(st_a, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(st_status["status"], "ok")
+        ok_prop_a = _DV.propose_release(st_a, release_source=r2, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(ok_prop_a["status"], "proposed")
 
     def test_r20_h2_r17_compatibility_rejects_short_destination_eviction_on_full_pending_output(self) -> None:
         st, anc = self._init_consented_device("state_r20_h2")
@@ -13380,6 +13395,511 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         ok_b2 = _DV.recover_approval_store(st_b, record_bytes=rec_b2, recovery_epoch=ch_b2["recovery_epoch"], allow_same_fs_anchor=True, now=t3)
         self.assertEqual(ok_b2["status"], "recovered")
         self.assertEqual(raw_b.read_consumed_nonces(), [*old_127[1:], ch_b1["nonce"], ch_b2["nonce"]])
+
+    def test_r21_h1_cancelled_recovery_challenge_refuses_reset_before_candidate_or_backup(self) -> None:
+        st_a, anc = self._init_consented_device("state_r21_h1_a")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r21_h1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r21_h1_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        self._adopt_v1(st_a, rel_dir=r1, proj_out=self.td / "r21_h1_proj.json")
+
+        # Clone state directory `st_b` sharing the same independent anchor, and simulate local store loss in `st_b`.
+        st_b = self.td / "state_r21_h1_b"
+        shutil.copytree(st_a, st_b, symlinks=True)
+        os.chmod(os.fspath(st_b), 0o700)
+        shutil.rmtree(st_b / "approval")
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch = _DV.issue_recovery_nonce_for_device(st_b, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+
+        # Ordering where ordinary writer `st_a` commits (advancing store_generation & clearing active challenge while
+        # preserving `recovery_epoch == ch['recovery_epoch']`) AFTER `st_b` validated `rec` and BEFORE `st_b` obtains
+        # `anchor.locked()`!
+        orig_locked = _DV._StrictFileRollbackAnchor.locked
+        st_b_store_real = os.path.realpath(os.fspath(st_b / "approval" / "replay-store"))
+        fired = {"done": False}
+        a_outcome: dict[str, Any] = {}
+
+        @contextlib.contextmanager
+        def _intercept_anchor_locked(self_a, *a, **kw):
+            if (
+                not fired["done"]
+                and self_a.store_dir is not None
+                and os.path.realpath(os.fspath(self_a.store_dir)) == st_b_store_real
+            ):
+                fired["done"] = True
+                a_outcome["prop"] = _DV.propose_release(
+                    st_a,
+                    release_source=r2,
+                    rollback_anchor_path=anc,
+                    allow_same_fs_anchor=True,
+                    now=t2,
+                )
+            with orig_locked(self_a, *a, **kw):
+                yield
+
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        _DV._StrictFileRollbackAnchor.locked = _intercept_anchor_locked  # type: ignore[assignment]
+        try:
+            with self.assertRaises(_DV.DeviceValidateError) as cm_ref:
+                _DV.recover_approval_store(
+                    st_b,
+                    record_bytes=rec,
+                    recovery_epoch=ch["recovery_epoch"],
+                    rollback_anchor_path=anc,
+                    allow_same_fs_anchor=True,
+                    now=t2,
+                )
+        finally:
+            _DV._StrictFileRollbackAnchor.locked = orig_locked  # type: ignore[assignment]
+
+        self.assertTrue(fired["done"])
+        self.assertEqual(a_outcome["prop"]["status"], "proposed")
+        self.assertEqual(cm_ref.exception.code, "anchor_state_changed")
+
+        # Newer witness from `st_a` MUST survive untouched with same recovery_epoch, cleared challenge, and higher gen!
+        w_after = raw_anc.read_witness()
+        assert isinstance(w_after, dict)
+        self.assertEqual(w_after["recovery_epoch"], ch["recovery_epoch"])
+        self.assertIsNone(w_after["recovery_challenge"])
+        v_a = st_a / "approval" / "replay-store" / f"replay-store.v{w_after['store_generation']}.json"
+        self.assertTrue(v_a.exists())
+        self.assertEqual(w_after["store_sha256"], hashlib.sha256(v_a.read_bytes()).hexdigest())
+        # NO candidate store version file may have been prepared in `st_b`!
+        st_b_store = st_b / "approval" / "replay-store"
+        st_b_vfiles = [p.name for p in st_b_store.iterdir() if _AE.STORE_VERSION_FILE_RE.match(p.name)] if st_b_store.exists() else []
+        self.assertEqual(st_b_vfiles, [])
+        # `st_a` remains completely healthy!
+        st_status = _DV.get_device_status(st_a, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(st_status["status"], "ok")
+
+    def test_r21_h2_stale_state_dir_fails_closed_locally_without_voiding_winning_recovery(self) -> None:
+        st_orig, anc = self._init_consented_device("state_r21_h2_orig")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r21_h2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r21_h2_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        self._adopt_v1(st_orig, rel_dir=r1, proj_out=self.td / "r21_h2_proj.json")
+
+        # Clone to `st_win`, lose `st_win`'s local store, and recover `st_win` to generation N!
+        st_win = self.td / "state_r21_h2_win"
+        shutil.copytree(st_orig, st_win, symlinks=True)
+        os.chmod(os.fspath(st_win), 0o700)
+        shutil.rmtree(st_win / "approval")
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch = _DV.issue_recovery_nonce_for_device(st_win, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+        ok_win = _DV.recover_approval_store(
+            st_win,
+            record_bytes=rec,
+            recovery_epoch=ch["recovery_epoch"],
+            rollback_anchor_path=anc,
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        self.assertEqual(ok_win["status"], "recovered")
+
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        w_win = raw_anc.read_witness()
+        assert isinstance(w_win, dict)
+        win_gen = w_win["store_generation"]
+        win_sha = w_win["store_sha256"]
+
+        # Now the stale losing directory `st_orig` (still holding only gen N-1!) attempts `propose_release`!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_stale:
+            _DV.propose_release(st_orig, release_source=r2, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_stale.exception.code, "store_missing_rollback")
+
+        # Winner's EXACT generation and digest MUST survive untouched (NO global void N+1 published!)
+        w_after_stale = raw_anc.read_witness()
+        assert isinstance(w_after_stale, dict)
+        self.assertEqual(w_after_stale["store_generation"], win_gen)
+        self.assertEqual(w_after_stale["store_sha256"], win_sha)
+
+        # Winner `st_win` passes `get_device_status` AND ordinary `propose_release`!
+        status_win = _DV.get_device_status(st_win, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(status_win["status"], "ok")
+        prop_win = _DV.propose_release(st_win, release_source=r2, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(prop_win["status"], "proposed")
+
+    def test_r21_m1_missing_lock_parent_refuses_unlocked_mutation_even_if_parent_reappears(self) -> None:
+        st, anc = self._init_consented_device("state_r21_m1")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r21_m1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=self.td / "r21_m1_proj.json")
+
+        raw_anc = _DV._StrictFileRollbackAnchor(
+            anc,
+            expected_host_key=HOST_KEY,
+            store_dir=st / "approval" / "replay-store",
+        )
+        witness_before = anc.read_bytes()
+        expected_parent = os.fspath(raw_anc.path.parent)
+
+        # Simulate independent volume disappearing on lock parent lookup and reappearing immediately afterwards!
+        orig_lstat = os.lstat
+        hid_once = {"done": False}
+
+        def _vanish_then_reappear_lstat(path, *a, **kw):
+            if not hid_once["done"] and os.fspath(path) == expected_parent:
+                hid_once["done"] = True
+                raise FileNotFoundError(errno.ENOENT, "simulated volume unmount", os.fspath(path))
+            return orig_lstat(path, *a, **kw)
+
+        os.lstat = _vanish_then_reappear_lstat  # type: ignore[assignment]
+        try:
+            with self.assertRaises(_DV._AE.StoreRollbackError) as cm_m1:
+                raw_anc.write(_DV._AE.AnchorState(store_generation=99, store_sha256="b" * 64))
+        finally:
+            os.lstat = orig_lstat  # type: ignore[assignment]
+
+        self.assertTrue(hid_once["done"])
+        self.assertEqual(cm_m1.exception.code, "rollback_anchor_unavailable")
+        self.assertEqual(anc.read_bytes(), witness_before)
+
+        # Also verify authorized first provisioning establishes a not-yet-created anchor parent subdir before locking!
+        st_new = self.td / "state_r21_m1_new"
+        fresh_anc = self.td / "r21_m1_fresh_parent" / "anchor.json"
+        self.assertFalse(fresh_anc.parent.exists())
+        _DV.init_device_state(
+            st_new,
+            bootstrap_root_bytes=self.kr["root_v1"],
+            host_id="laptop1",
+            host_key=HOST_KEY,
+            expected_supervisor="systemd",
+            bootstrap_owner_keys=(self.owner_key,),
+            rollback_anchor_path=fresh_anc,
+            now=NOW,
+        )
+        self._adopt_v1(st_new, rel_dir=r1, proj_out=self.td / "r21_m1_new_proj.json")
+        self.assertTrue(fresh_anc.parent.is_dir())
+        self.assertTrue(fresh_anc.exists())
+
+    def test_r21_m2_fork_does_not_inherit_reentrancy_grant_or_unlock_parent_flock(self) -> None:
+        if not hasattr(os, "fork"):
+            self.skipTest("POSIX os.fork() unavailable")
+        st, anc = self._init_consented_device("state_r21_m2")
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+
+        with raw_anc.locked(timeout_seconds=1.0):
+            # Child 1 forks from the owning thread holding `anchor.locked()`: it MUST NOT inherit reentrancy!
+            pid1 = os.fork()
+            if pid1 == 0:
+                code = 1
+                try:
+                    with raw_anc.locked(timeout_seconds=0.0):
+                        code = 2  # Bug: bypassed flock via inherited reentrancy!
+                except _DV._AE.StoreRollbackError as exc:
+                    code = 0 if exc.code == "anchor_lock_timeout" else 3
+                except BaseException:
+                    code = 4
+                os._exit(code)
+            _wpid1, status1 = os.waitpid(pid1, 0)
+            self.assertTrue(os.WIFEXITED(status1))
+            self.assertEqual(os.WEXITSTATUS(status1), 0)
+
+            # Child 2 probes raw `flock` on the lock file AFTER Child 1 exited: parent's lock MUST still be held!
+            pid2 = os.fork()
+            if pid2 == 0:
+                code = 1
+                fd = -1
+                try:
+                    fd = os.open(os.fspath(raw_anc.lock_path), os.O_RDWR)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        code = 2  # Bug: Child 1 unlocked parent's inherited file description!
+                    except OSError as exc:
+                        code = 0 if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) else 3
+                except BaseException:
+                    code = 4
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+                os._exit(code)
+            _wpid2, status2 = os.waitpid(pid2, 0)
+            self.assertTrue(os.WIFEXITED(status2))
+            self.assertEqual(os.WEXITSTATUS(status2), 0)
+
+        # Once parent releases `anchor.locked()`, a fresh child probe acquires `flock` cleanly!
+        pid3 = os.fork()
+        if pid3 == 0:
+            code = 1
+            fd = -1
+            try:
+                fd = os.open(os.fspath(raw_anc.lock_path), os.O_RDWR)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                code = 0
+            except BaseException:
+                code = 2
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            os._exit(code)
+        _wpid3, status3 = os.waitpid(pid3, 0)
+        self.assertTrue(os.WIFEXITED(status3))
+        self.assertEqual(os.WEXITSTATUS(status3), 0)
+
+    def test_r21_m3_hardlinked_lock_file_refused_without_changing_target_permissions(self) -> None:
+        st, anc = self._init_consented_device("state_r21_m3")
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        if raw_anc.lock_path.exists():
+            raw_anc.lock_path.unlink()
+
+        # Subcase A: Hard link to another same-owner file with mode 0o644 -> refused, victim mode untouched!
+        victim = self.td / "r21_m3_victim.txt"
+        victim.write_text("unrelated-same-owner-file", encoding="utf-8")
+        os.chmod(os.fspath(victim), 0o644)
+        os.link(os.fspath(victim), os.fspath(raw_anc.lock_path))
+        self.assertEqual(os.stat(os.fspath(victim)).st_nlink, 2)
+
+        with self.assertRaises(_DV._AE.StoreRollbackError) as cm_hl:
+            with raw_anc.locked(timeout_seconds=0.5):
+                pass
+        self.assertEqual(cm_hl.exception.code, "anchor_corrupt")
+        self.assertEqual(stat.S_IMODE(os.stat(os.fspath(victim)).st_mode), 0o644)
+
+        # Subcase B: Single-link existing lock with unsafe permissions 0o644 -> refused WITHOUT chmodding!
+        raw_anc.lock_path.unlink()
+        raw_anc.lock_path.write_bytes(b"")
+        os.chmod(os.fspath(raw_anc.lock_path), 0o644)
+        with self.assertRaises(_DV._AE.StoreRollbackError) as cm_mode:
+            with raw_anc.locked(timeout_seconds=0.5):
+                pass
+        self.assertEqual(cm_mode.exception.code, "anchor_mode_unsafe")
+        self.assertEqual(stat.S_IMODE(os.stat(os.fspath(raw_anc.lock_path)).st_mode), 0o644)
+
+    def test_r21_m4_full_ledger_overflow_guidance_matches_intact_store_vs_lost_store(self) -> None:
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r21_m4_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        t2 = NOW + datetime.timedelta(minutes=5)
+        t3 = NOW + datetime.timedelta(minutes=10)
+
+        # Case A: Intact recovered store + 128-entry `.pending-ledger` + corrupt live `.consumed-nonces`!
+        st_intact, anc_intact = self._init_consented_device("state_r21_m4_intact")
+        self._adopt_v1(st_intact, rel_dir=r1, proj_out=self.td / "r21_m4_intact_proj.json")
+        raw_intact = _DV._StrictFileRollbackAnchor(anc_intact, expected_host_key=HOST_KEY)
+        old_127 = [f"{105000 + i:064x}" for i in range(127)]
+        raw_intact._write_consumed_nonces_doc(old_127)
+        raw_intact.mark_consumed_ledger_established()
+        shutil.rmtree(st_intact / "approval")
+
+        ch1 = _DV.issue_recovery_nonce_for_device(st_intact, allow_same_fs_anchor=True, now=t2)
+        rec1 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch1["nonce"],
+                "proposed_sha256": ch1["baseline_sha256"],
+                "briefing_sha256": ch1["recovery_action_sha256"],
+            },
+        )
+        with self.assertRaises(RuntimeError):
+            _DV.recover_approval_store(
+                st_intact,
+                record_bytes=rec1,
+                recovery_epoch=ch1["recovery_epoch"],
+                allow_same_fs_anchor=True,
+                now=t2,
+                between_witness_and_ledger_hook=lambda: (_ for _ in ()).throw(RuntimeError("cut before ledger")),
+            )
+        # Committed store is INTACT and non-voided, while live `.consumed-nonces` is damaged!
+        raw_intact.consumed_nonces_path.write_bytes(b"{corrupt-intact-store")
+        os.chmod(os.fspath(raw_intact.consumed_nonces_path), 0o600)
+
+        with self.assertRaises(_DV.DeviceValidateError) as cm_intact:
+            _DV.issue_recovery_nonce_for_device(st_intact, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t3)
+        self.assertEqual(cm_intact.exception.code, "consumed_ledger_capacity_exceeded")
+        msg_intact = str(cm_intact.exception).lower()
+        self.assertIn("intact recovered store", msg_intact)
+        self.assertIn("redeliver", msg_intact)
+        self.assertIn("unavailable", msg_intact)
+        self.assertNotIn("ordinary `recover-nonce`", msg_intact)
+
+        # Follow the exact intact-store guidance: archive damaged ledger & redeliver original signed `rec1`!
+        archived_intact = anc_intact.parent / "archived-intact-corrupt.bak"
+        raw_intact.consumed_nonces_path.rename(archived_intact)
+        ok_redel = _DV.recover_approval_store(
+            st_intact,
+            record_bytes=rec1,
+            recovery_epoch=ch1["recovery_epoch"],
+            allow_same_fs_anchor=True,
+            now=t3,
+        )
+        self.assertEqual(ok_redel["status"], "already_recovered")
+        self.assertEqual(raw_intact.read_consumed_nonces(), [*old_127, ch1["nonce"]])
+        self.assertTrue(raw_intact.read_witness()["last_consumed_recovery"]["ledger_finalized"])
+        self.assertEqual(_DV.get_device_status(st_intact, allow_same_fs_anchor=True, now=t3)["status"], "ok")
+
+        # Case B: Verified store loss + 128-entry `.pending-ledger` + corrupt live `.consumed-nonces`!
+        st_lost, anc_lost = self._init_consented_device("state_r21_m4_lost")
+        self._adopt_v1(st_lost, rel_dir=r1, proj_out=self.td / "r21_m4_lost_proj.json")
+        raw_lost = _DV._StrictFileRollbackAnchor(anc_lost, expected_host_key=HOST_KEY)
+        raw_lost._write_consumed_nonces_doc(old_127)
+        raw_lost.mark_consumed_ledger_established()
+        shutil.rmtree(st_lost / "approval")
+
+        ch_l1 = _DV.issue_recovery_nonce_for_device(st_lost, allow_same_fs_anchor=True, now=t2)
+        rec_l1 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch_l1["nonce"],
+                "proposed_sha256": ch_l1["baseline_sha256"],
+                "briefing_sha256": ch_l1["recovery_action_sha256"],
+            },
+        )
+        with self.assertRaises(RuntimeError):
+            _DV.recover_approval_store(
+                st_lost,
+                record_bytes=rec_l1,
+                recovery_epoch=ch_l1["recovery_epoch"],
+                allow_same_fs_anchor=True,
+                now=t2,
+                between_witness_and_ledger_hook=lambda: (_ for _ in ()).throw(RuntimeError("cut before ledger")),
+            )
+        shutil.rmtree(st_lost / "approval")
+        raw_lost.consumed_nonces_path.write_bytes(b"{corrupt-lost-store")
+        os.chmod(os.fspath(raw_lost.consumed_nonces_path), 0o600)
+
+        with self.assertRaises(_DV.DeviceValidateError) as cm_lost:
+            _DV.issue_recovery_nonce_for_device(st_lost, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t3)
+        self.assertEqual(cm_lost.exception.code, "consumed_ledger_capacity_exceeded")
+        msg_lost = str(cm_lost.exception).lower()
+        self.assertIn("verified store loss", msg_lost)
+        self.assertIn("ordinary `recover-nonce`", msg_lost)
+
+    def test_r21_l1_anchor_lock_honors_caller_lock_timeout_zero_and_remaining_deadline(self) -> None:
+        st, anc = self._init_consented_device("state_r21_l1")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r21_l1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r21_l1_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        self._adopt_v1(st, rel_dir=r1, proj_out=self.td / "r21_l1_proj.json")
+
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        t2 = NOW + datetime.timedelta(minutes=5)
+
+        # Hold the independent anchor lock from another thread (simulating another state directory).
+        held_evt = threading.Event()
+        release_evt = threading.Event()
+
+        def _hold_anchor() -> None:
+            with raw_anc.locked(timeout_seconds=2.0):
+                held_evt.set()
+                release_evt.wait(timeout=5.0)
+
+        holder = threading.Thread(target=_hold_anchor)
+        holder.start()
+        assert held_evt.wait(timeout=2.0)
+        try:
+            # 1. Ordinary `propose_release(..., lock_timeout=0.0)` MUST refuse immediately (not wait 30s)!
+            t0 = time.monotonic()
+            with self.assertRaises(_DV.DeviceValidateError) as cm_prop:
+                _DV.propose_release(
+                    st,
+                    release_source=r2,
+                    allow_same_fs_anchor=True,
+                    lock_timeout=0.0,
+                    now=t2,
+                )
+            elapsed_prop = time.monotonic() - t0
+            self.assertEqual(cm_prop.exception.code, "anchor_lock_timeout")
+            self.assertEqual(cm_prop.exception.exit_code, _DV.EXIT_LOCK_TIMEOUT)
+            self.assertLess(elapsed_prop, 1.0)
+        finally:
+            release_evt.set()
+            holder.join(timeout=5.0)
+
+        # 2. `recover_approval_store(..., lock_timeout=0.0)` MUST ALSO refuse immediately with EXIT_LOCK_TIMEOUT!
+        shutil.rmtree(st / "approval")
+        ch = _DV.issue_recovery_nonce_for_device(st, allow_same_fs_anchor=True, now=t2)
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+        held_evt.clear()
+        release_evt.clear()
+        holder2 = threading.Thread(target=_hold_anchor)
+        holder2.start()
+        assert held_evt.wait(timeout=2.0)
+        try:
+            t1 = time.monotonic()
+            with self.assertRaises(_DV.DeviceValidateError) as cm_rec:
+                _DV.recover_approval_store(
+                    st,
+                    record_bytes=rec,
+                    recovery_epoch=ch["recovery_epoch"],
+                    allow_same_fs_anchor=True,
+                    lock_timeout=0.0,
+                    now=t2,
+                )
+            elapsed_rec = time.monotonic() - t1
+            self.assertEqual(cm_rec.exception.code, "anchor_lock_timeout")
+            self.assertEqual(cm_rec.exception.exit_code, _DV.EXIT_LOCK_TIMEOUT)
+            self.assertLess(elapsed_rec, 1.0)
+        finally:
+            release_evt.set()
+            holder2.join(timeout=5.0)
 
 
 if __name__ == "__main__":
