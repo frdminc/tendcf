@@ -178,7 +178,7 @@ class TestStandalonePaperLua(unittest.TestCase):
             self.assertNotEqual(r_lookalike.returncode, 0)
             self.assertIn("paper_rev", r_lookalike.stderr)
 
-            # Space-suffixed remote URL MUST ALSO be rejected (no whitespace truncation)!
+            # Space-suffixed remote URL MUST ALSO be rejected (no whitespace truncation or trimming)!
             subprocess.run(
                 [
                     "git",
@@ -194,6 +194,35 @@ class TestStandalonePaperLua(unittest.TestCase):
             r_space = _run_pandoc(sample, lua_filter=sub / "standalone-paper.lua", cwd=sub)
             self.assertNotEqual(r_space.returncode, 0)
             self.assertIn("paper_rev", r_space.stderr)
+
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(td),
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "https://github.com/frdminc/tendcf ",
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(td),
+                    "remote",
+                    "set-url",
+                    "--push",
+                    "origin",
+                    "https://example.invalid/mirror/other.git",
+                ],
+                check=True,
+            )
+            r_trailing_space = _run_pandoc(sample, lua_filter=sub / "standalone-paper.lua", cwd=sub)
+            self.assertNotEqual(r_trailing_space.returncode, 0)
+            self.assertIn("paper_rev", r_trailing_space.stderr)
 
             # Canonical HTTP remote URL is accepted (exact allowlist match).
             subprocess.run(

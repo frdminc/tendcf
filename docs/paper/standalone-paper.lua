@@ -81,11 +81,11 @@ local ALLOWED_REMOTES = {
 }
 
 local function has_tendcf_remote(toplevel)
-  local names = git_pipe({"-C", toplevel, "remote"})
-  if not names or names == "" then
+  local ok_n, raw_names = pcall(pandoc.pipe, "git", {"-C", toplevel, "remote"}, "")
+  if not ok_n or not raw_names or raw_names == "" then
     return false
   end
-  for remote in names:gmatch("[^\r\n]+") do
+  for remote in raw_names:gmatch("[^\r\n]+") do
     if remote ~= "" then
       for _, extra in ipairs({{"--all"}, {"--push", "--all"}}) do
         local args = {"-C", toplevel, "remote", "get-url"}
@@ -93,9 +93,9 @@ local function has_tendcf_remote(toplevel)
           args[#args + 1] = a
         end
         args[#args + 1] = remote
-        local urls = git_pipe(args)
-        if urls and urls ~= "" then
-          for url in urls:gmatch("[^\r\n]+") do
+        local ok_u, raw_urls = pcall(pandoc.pipe, "git", args, "")
+        if ok_u and raw_urls and raw_urls ~= "" then
+          for url in raw_urls:gmatch("[^\r\n]+") do
             local norm = url:lower():gsub("/+$", "")
             if norm:sub(-4) == ".git" then
               norm = norm:sub(1, -5)
