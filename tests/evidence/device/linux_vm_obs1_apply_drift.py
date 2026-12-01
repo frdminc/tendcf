@@ -14,8 +14,9 @@ REAL:
   - Real `/opt/tendcf/bin/cf-execd --once` (scheduled execution without `-K`) and `tendcf-execd.service`
   - Independent pure-stdlib read-only observer subprocess (imports nothing from `tendcf`)
 
-Refuses to run unless `--allow-system-mutation` is passed, and refuses if
-`tendcf.canary.service` or `tendcf-execd.service` already exists before start.
+Refuses to run unless `--allow-system-mutation` is passed, and refuses if any existing
+tendcf service units, shipper units, tripwire rules, audit spool log, or non-canary CMDB
+data exist before start.
 
 Usage (on a disposable Linux systemd VM):
 
@@ -62,13 +63,24 @@ CANARY_UNIT = "tendcf.canary.service"
 CANARY_UNIT_PATH = f"/etc/systemd/system/{CANARY_UNIT}"
 EXECD_UNIT = "tendcf-execd.service"
 EXECD_UNIT_PATH = f"/etc/systemd/system/{EXECD_UNIT}"
+SHIPPER_SERVICE_UNIT = "tendcf-audit-shipper.service"
+SHIPPER_SERVICE_PATH = f"/etc/systemd/system/{SHIPPER_SERVICE_UNIT}"
+SHIPPER_TIMER_UNIT = "tendcf-audit-shipper.timer"
+SHIPPER_TIMER_PATH = f"/etc/systemd/system/{SHIPPER_TIMER_UNIT}"
+AUDITD_RULES_PATH = "/etc/audit/rules.d/99-tendcf-tripwire.rules"
+AIDE_RULES_PATH = "/etc/aide/aide.conf.d/99-tendcf-tripwire"
+AUDIT_SPOOL_DIR = f"{DEFAULT_PREFIX}/var/audit-spool"
+AUDIT_SPOOL_LOG = f"{AUDIT_SPOOL_DIR}/audit.jsonl"
 
 REFUSAL = "CMDB cross-check failed: refusing to actuate anything"
 SERVICE_PROBLEM = re.compile(
-    r"tendcf: service .*(failed|refused|skipped|deferred)|service actuation refused"
+    r"tendcf: service .*(failed|refused|skipped|deferred)"
+    r"|service actuation refused"
+    r"|error: Finished command related to promiser"
+    r"|error: Method 'tendcf_services_apply' failed"
 )
 PREFIX_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
-WORKDIR_RE = re.compile(r"^/opt/tendcf/[A-Za-z0-9._/-]+$")
+WORKDIR_RE = re.compile(r"^/opt/tendcf/var/[A-Za-z0-9._/-]+$")
 
 GOLDEN_CANARY_UNIT_BYTES = (
     b"# Managed by tendcf; edits are overwritten on the next agent run.\n"
@@ -115,6 +127,22 @@ def _sha256_file_hex(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _validate_workdir(workdir: str) -> str:
+    """Validate installer-reported workdir strictly under /opt/tendcf/var/ with canonical path."""
+    if (
+        not WORKDIR_RE.fullmatch(workdir)
+        or ".." in workdir.split("/")
+        or os.path.normpath(workdir) != workdir
+    ):
+        raise StepFail(f"bad workdir from installer: {workdir!r}")
+    return workdir
+
+
+def sudo_argv(argv: list[str], *, timeout: int) -> list[str]:
+    """Wrap a privileged command in root-side `/usr/bin/timeout --kill-after=10` so hangs die cleanly."""
+    return ["sudo", "-n", "/usr/bin/timeout", "--kill-after=10", str(int(timeout)), *argv]
+
+
 def _parse_os_release(text: str) -> str:
     pretty = ""
     for line in text.splitlines():
@@ -154,6 +182,25 @@ def _expected_golden_unit_bytes(canary_inv_bytes: bytes) -> bytes:
         )
     return rendered
 
+
+# Pure-stdlib read-only preflight inspector run as root (checks mode-0600 existing host_specific.json
+# and root-only audit spool without mutating anything).
+LINUX_PREFLIGHT_PY = r"""
+import hashlib, json, os, sys
+
+paths = sys.argv[1:]
+out = {}
+for p in paths:
+    if not os.path.lexists(p):
+        out[p] = {"exists": False}
+        continue
+    info = {"exists": True, "is_file": os.path.isfile(p) and not os.path.islink(p)}
+    if info["is_file"]:
+        with open(p, "rb") as fh:
+            info["sha256"] = hashlib.sha256(fh.read()).hexdigest()
+    out[p] = info
+sys.stdout.write(json.dumps(out, sort_keys=True) + "\n")
+"""
 
 # Pure-stdlib read-only observer run in a separate subprocess as root.
 # Imports nothing from tendcf and mutates nothing on the system.
@@ -214,6 +261,7 @@ def obs_systemd(unit, include_proc_user=False):
         "LoadState",
         "ActiveState",
         "SubState",
+        "Result",
         "UnitFileState",
         "MainPID",
         "ExecMainPID",
@@ -258,6 +306,7 @@ def obs_systemd(unit, include_proc_user=False):
         "load_state": opt_str("LoadState"),
         "active_state": opt_str("ActiveState"),
         "sub_state": opt_str("SubState"),
+        "result": opt_str("Result"),
         "unit_file_state": opt_str("UnitFileState"),
         "main_pid": opt_pos_int("MainPID"),
         "exec_main_pid": opt_pos_int("ExecMainPID"),
@@ -303,6 +352,45 @@ doc = {
 sys.stdout.write(json.dumps(doc, sort_keys=True) + "\n")
 """
 
+# Pure-stdlib read-only helper to inspect cf-execd output files under <workdir>/outputs/.
+LINUX_EXECD_OUTPUTS_PY = r"""
+import json, os, sys
+
+outputs_dir = sys.argv[1]
+mode = sys.argv[2]
+if mode == "list":
+    names = []
+    if os.path.isdir(outputs_dir):
+        for name in sorted(os.listdir(outputs_dir)):
+            full = os.path.join(outputs_dir, name)
+            if os.path.isfile(full) and not os.path.islink(full):
+                st = os.lstat(full)
+                names.append([name, st.st_mtime_ns, st.st_size])
+    sys.stdout.write(json.dumps({"files": names}, sort_keys=True) + "\n")
+elif mode == "read":
+    known = set(json.loads(sys.stdin.read() or "[]"))
+    newest = None
+    if os.path.isdir(outputs_dir):
+        candidates = []
+        for name in sorted(os.listdir(outputs_dir)):
+            if name in known:
+                continue
+            full = os.path.join(outputs_dir, name)
+            if os.path.isfile(full) and not os.path.islink(full):
+                st = os.lstat(full)
+                candidates.append((st.st_mtime_ns, name, full))
+        if candidates:
+            candidates.sort()
+            _, name, full = candidates[-1]
+            with open(full, "rb") as fh:
+                raw = fh.read(65536)
+            lines = raw.decode("utf-8", errors="replace").splitlines()
+            newest = {"file": name, "lines": lines[:80], "total_lines": len(lines)}
+    sys.stdout.write(json.dumps({"newest": newest}, sort_keys=True) + "\n")
+else:
+    sys.exit(2)
+"""
+
 # Pure-stdlib helper to drift the rendered unit's sleep argument in place (preserving root:root 0644).
 LINUX_DRIFT_UNIT_PY = r"""
 import os, sys
@@ -344,7 +432,12 @@ def identity(resource: dict[str, Any]) -> list[Any]:
 
 
 def detect_reload(before: dict[str, Any] | None, after: dict[str, Any]) -> bool:
-    """Detect whether systemd started or restarted the canary service between two observations."""
+    """Detect whether systemd started or restarted the canary service between two observations.
+
+    Checks ActiveState transition into `active`, `InvocationID` change, `MainPID` change,
+    and `ExecMainStartTimestampMonotonic` advance. Note: detects service start/restart only;
+    a bare `systemctl daemon-reload` without restarting the service is not a service restart.
+    """
     if after.get("active_state") != "active":
         return False
     if before is None or before.get("active_state") != "active":
@@ -362,27 +455,91 @@ def detect_reload(before: dict[str, Any] | None, after: dict[str, Any]) -> bool:
     return False
 
 
+def _close_proc_pipes(proc: Any) -> None:
+    for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
 def default_runner(
     argv: list[str],
     *,
     input_bytes: bytes | None = None,
     timeout: int = 120,
+    popen_cls: Any = subprocess.Popen,
 ) -> CmdResult:
+    """Run a command with bounded wait, handling PermissionError when signaling privileged children."""
+    # Privileged commands are wrapped in root-side `/usr/bin/timeout`; give Python a +15s backstop.
+    outer_timeout = timeout + 15 if argv[:2] == ["sudo", "-n"] else timeout
+    proc = popen_cls(
+        argv,
+        stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
     try:
-        done = subprocess.run(
-            argv,
-            input=input_bytes,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
+        stdout_b, stderr_b = proc.communicate(input=input_bytes, timeout=outer_timeout)
+        return CmdResult(
+            rc=proc.returncode,
+            stdout=(stdout_b or b"").decode("utf-8", errors="replace"),
+            stderr=(stderr_b or b"").decode("utf-8", errors="replace"),
         )
     except subprocess.TimeoutExpired as exc:
-        raise StepFail(f"command timed out after {timeout}s: {argv!r}") from exc
-    return CmdResult(
-        rc=done.returncode,
-        stdout=(done.stdout or b"").decode("utf-8", errors="replace"),
-        stderr=(done.stderr or b"").decode("utf-8", errors="replace"),
-    )
+        kill_denied = False
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            kill_denied = True
+        if kill_denied:
+            _close_proc_pipes(proc)
+            raise StepFail(
+                f"command timed out after {outer_timeout}s (cannot signal privileged child): {argv!r}"
+            ) from exc
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            _close_proc_pipes(proc)
+        raise StepFail(f"command timed out after {outer_timeout}s: {argv!r}") from exc
+    except BaseException:
+        kill_denied = False
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            kill_denied = True
+        if kill_denied:
+            _close_proc_pipes(proc)
+        else:
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                _close_proc_pipes(proc)
+        raise
+
+
+def snapshot_cgroup_pids(
+    control_group: str | None,
+    *,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> tuple[bool, list[int]]:
+    """Read cgroup.procs once before disable so we know whether cgroup v2 was observed."""
+    if not control_group or control_group == "/" or not control_group.startswith("/"):
+        return False, []
+    if not cgroup_root.is_dir():
+        return False, []
+    cg_procs = cgroup_root / control_group.lstrip("/") / "cgroup.procs"
+    try:
+        text = cg_procs.read_text(encoding="ascii")
+    except OSError:
+        return False, []
+    pids = [int(tok) for tok in text.split() if tok.isdigit()]
+    return True, pids
 
 
 def wait_execd_drained(
@@ -391,6 +548,7 @@ def wait_execd_drained(
     timeout_s: float = 60.0,
     cgroup_root: Path = Path("/sys/fs/cgroup"),
     install_prefix: str = DEFAULT_PREFIX,
+    cg_pre_observed: bool = False,
     run_cmd: Any = default_runner,
     sleep_fn: Any = time.sleep,
     monotonic_fn: Any = time.monotonic,
@@ -406,7 +564,7 @@ def wait_execd_drained(
     deadline = t0 + timeout_s
     mode = "cgroup"
     cg_procs: Path | None = None
-    cg_observed = False
+    cg_observed = cg_pre_observed
     fallback_reason: str | None = None
 
     if not control_group or control_group == "/" or not control_group.startswith("/"):
@@ -503,6 +661,7 @@ class LinuxSystemdHost:
         golden_unit_bytes: bytes,
         good_inventory_bytes: bytes,
         absent_inventory_path: str,
+        cf_agent_is_pinned: bool,
         ifelapsed_wait_s: float = 65.0,
         drain_timeout_s: float = 60.0,
         python_bin: str = "/usr/bin/python3",
@@ -519,10 +678,12 @@ class LinuxSystemdHost:
         self.unit_path = CANARY_UNIT_PATH
         self.execd_unit = EXECD_UNIT
         self.inv_path = f"{workdir}/data/host_specific.json"
+        self.outputs_dir = f"{workdir}/outputs"
         self.inv_name = "host_specific.json"
         self.golden_sha = hashlib.sha256(golden_unit_bytes).hexdigest()
         self.good_inventory_bytes = good_inventory_bytes
         self.absent_inventory_path = absent_inventory_path
+        self.cf_agent_is_pinned = cf_agent_is_pinned
         self.ifelapsed_wait_s = ifelapsed_wait_s
         self.drain_timeout_s = drain_timeout_s
         self.python_bin = python_bin
@@ -531,7 +692,8 @@ class LinuxSystemdHost:
         self.monotonic_fn = monotonic_fn
         self.cgroup_root = cgroup_root
         self.last_systemd: dict[str, Any] | None = None
-        self.cumulative_reloads = 0
+        self.cumulative_restarts = 0
+        self.execd_enabled_during_run = False
 
     def observe(self, label: str, *, wait_active_s: float = 0.0) -> dict[str, Any]:
         """Run the independent pure-stdlib read-only observer subprocess."""
@@ -539,19 +701,20 @@ class LinuxSystemdHost:
         seen: dict[str, Any] = {}
         while True:
             r = self.run_cmd(
-                [
-                    "sudo",
-                    "-n",
-                    self.python_bin,
-                    "-I",
-                    "-S",
-                    "-B",
-                    "-",
-                    self.unit_path,
-                    self.inv_path,
-                    self.unit_name,
-                    self.execd_unit,
-                ],
+                sudo_argv(
+                    [
+                        self.python_bin,
+                        "-I",
+                        "-S",
+                        "-B",
+                        "-",
+                        self.unit_path,
+                        self.inv_path,
+                        self.unit_name,
+                        self.execd_unit,
+                    ],
+                    timeout=60,
+                ),
                 input_bytes=LINUX_OBSERVE_PY.encode("utf-8"),
                 timeout=60,
             )
@@ -573,6 +736,35 @@ class LinuxSystemdHost:
         self.rec.step(label, observation=seen)
         return seen
 
+    def _list_execd_outputs(self) -> list[str]:
+        r = self.run_cmd(
+            sudo_argv([self.python_bin, "-I", "-S", "-B", "-", self.outputs_dir, "list"], timeout=30),
+            input_bytes=LINUX_EXECD_OUTPUTS_PY.encode("utf-8"),
+            timeout=30,
+        )
+        if r.rc != 0:
+            return []
+        try:
+            return [row[0] for row in json.loads(r.stdout).get("files", [])]
+        except Exception:
+            return []
+
+    def _read_new_execd_output(self, before_names: list[str]) -> dict[str, Any] | None:
+        r = self.run_cmd(
+            sudo_argv(
+                [self.python_bin, "-I", "-S", "-B", "-c", LINUX_EXECD_OUTPUTS_PY, self.outputs_dir, "read"],
+                timeout=30,
+            ),
+            input_bytes=json.dumps(before_names).encode("utf-8"),
+            timeout=30,
+        )
+        if r.rc != 0:
+            return None
+        try:
+            return json.loads(r.stdout).get("newest")
+        except Exception:
+            return None
+
     def _run_agent(
         self,
         label: str,
@@ -580,8 +772,10 @@ class LinuxSystemdHost:
         *,
         wait_active_s: float = 0.0,
         timeout: int = 180,
+        capture_execd_output: bool = False,
     ) -> dict[str, Any]:
         before_sd = self.last_systemd
+        before_outputs = self._list_execd_outputs() if capture_execd_output else []
         started_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         t0 = self.monotonic_fn()
         r = self.run_cmd(argv, timeout=timeout)
@@ -589,7 +783,11 @@ class LinuxSystemdHost:
         elapsed_s = round(finished_mono - t0, 3)
         finished_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         output = (r.stdout + r.stderr).splitlines()
-        report = {
+        execd_new_output = self._read_new_execd_output(before_outputs) if capture_execd_output else None
+        scan_lines = list(output)
+        if execd_new_output is not None:
+            scan_lines.extend(execd_new_output.get("lines") or [])
+        report: dict[str, Any] = {
             "command": argv,
             "started_utc": started_utc,
             "finished_utc": finished_utc,
@@ -598,15 +796,18 @@ class LinuxSystemdHost:
             "output": output[:80],
             "output_lines": len(output),
         }
+        if capture_execd_output:
+            report["execd_output_file"] = execd_new_output["file"] if execd_new_output else None
+            report["execd_output_lines"] = execd_new_output["lines"] if execd_new_output else []
         self.rec.step(label, agent_report=report)
         seen = self.observe(f"observer after: {label}", wait_active_s=wait_active_s)
         sd = seen["systemd"]
-        reloaded = detect_reload(before_sd, sd)
-        if reloaded:
-            self.cumulative_reloads += 1
-        reload_summary = {
-            "reloaded": reloaded,
-            "cumulative_reloads": self.cumulative_reloads,
+        restarted = detect_reload(before_sd, sd)
+        if restarted:
+            self.cumulative_restarts += 1
+        restart_summary = {
+            "restarted": restarted,
+            "cumulative_restarts": self.cumulative_restarts,
             "main_pid_before": before_sd.get("main_pid") if before_sd else None,
             "main_pid_after": sd.get("main_pid"),
             "invocation_id_before": before_sd.get("invocation_id") if before_sd else None,
@@ -616,7 +817,7 @@ class LinuxSystemdHost:
             ),
             "exec_main_start_monotonic_after": sd.get("exec_main_start_monotonic"),
         }
-        self.rec.step(f"reload delta after: {label}", reload_observation=reload_summary)
+        self.rec.step(f"restart delta after: {label}", reload_observation=restart_summary)
         self.last_systemd = sd
         return {
             "seen": seen,
@@ -625,11 +826,12 @@ class LinuxSystemdHost:
             "systemd": sd,
             "execd": seen["execd"],
             "systemd_analyze_verify_ok": seen["systemd_analyze_verify_ok"],
-            "reloaded": reloaded,
-            "cumulative_reloads": self.cumulative_reloads,
-            "refusal_reported": any(REFUSAL in line for line in output),
-            "failures_reported": any(SERVICE_PROBLEM.search(line) for line in output),
+            "restarted": restarted,
+            "cumulative_restarts": self.cumulative_restarts,
+            "refusal_reported": any(REFUSAL in line for line in scan_lines),
+            "failures_reported": any(SERVICE_PROBLEM.search(line) for line in scan_lines),
             "output": output,
+            "execd_output_file": execd_new_output["file"] if execd_new_output else None,
             "rc": r.rc,
             "finished_mono": finished_mono,
         }
@@ -637,46 +839,51 @@ class LinuxSystemdHost:
     def apply(self, label: str, *, wait_active_s: float = 5.0) -> dict[str, Any]:
         return self._run_agent(
             label,
-            ["sudo", "-n", self.installer, "run-once"],
+            sudo_argv([self.installer, "run-once"], timeout=180),
             wait_active_s=wait_active_s,
+            timeout=180,
         )
 
     def apply_direct_cf_agent(self, label: str, *, wait_active_s: float = 0.0) -> dict[str, Any]:
         return self._run_agent(
             label,
-            [
-                "sudo",
-                "-n",
-                "/usr/bin/env",
-                f"LD_LIBRARY_PATH={self.prefix}/lib",
-                f"{self.prefix}/bin/cf-agent",
-                "--no-augments",
-                "-K",
-                "-I",
-                "-f",
-                f"{self.workdir}/inputs/promises.cf",
-            ],
+            sudo_argv(
+                [
+                    "/usr/bin/env",
+                    f"LD_LIBRARY_PATH={self.prefix}/lib",
+                    f"{self.prefix}/bin/cf-agent",
+                    "--no-augments",
+                    "-K",
+                    "-I",
+                    "-f",
+                    f"{self.workdir}/inputs/promises.cf",
+                ],
+                timeout=180,
+            ),
             wait_active_s=wait_active_s,
+            timeout=180,
         )
 
     def execd_once(self, label: str, *, wait_active_s: float = 5.0) -> dict[str, Any]:
         return self._run_agent(
             label,
-            [
-                "sudo",
-                "-n",
-                "/usr/bin/env",
-                f"LD_LIBRARY_PATH={self.prefix}/lib",
-                f"{self.prefix}/bin/cf-execd",
-                "--once",
-            ],
+            sudo_argv(
+                [
+                    "/usr/bin/env",
+                    f"LD_LIBRARY_PATH={self.prefix}/lib",
+                    f"{self.prefix}/bin/cf-execd",
+                    "--once",
+                ],
+                timeout=300,
+            ),
             wait_active_s=wait_active_s,
             timeout=300,
+            capture_execd_output=True,
         )
 
     def drift_unit(self) -> None:
         r = self.run_cmd(
-            ["sudo", "-n", self.python_bin, "-I", "-S", "-B", "-", self.unit_path],
+            sudo_argv([self.python_bin, "-I", "-S", "-B", "-", self.unit_path], timeout=60),
             input_bytes=LINUX_DRIFT_UNIT_PY.encode("utf-8"),
             timeout=60,
         )
@@ -684,12 +891,12 @@ class LinuxSystemdHost:
             raise StepFail(f"failed to drift unit (rc {r.rc}): {clip(r.stderr or r.stdout, 200)}")
 
     def unlink_unit(self) -> None:
-        r = self.run_cmd(["sudo", "-n", "/bin/rm", "-f", self.unit_path], timeout=60)
+        r = self.run_cmd(sudo_argv(["/bin/rm", "-f", self.unit_path], timeout=60), timeout=60)
         if r.rc != 0:
             raise StepFail(f"failed to delete unit (rc {r.rc}): {clip(r.stderr or r.stdout, 200)}")
 
     def stop_canary(self) -> None:
-        r = self.run_cmd(["sudo", "-n", "/usr/bin/systemctl", "stop", self.unit_name], timeout=60)
+        r = self.run_cmd(sudo_argv(["/usr/bin/systemctl", "stop", self.unit_name], timeout=60), timeout=60)
         if r.rc != 0:
             raise StepFail(
                 f"systemctl stop {self.unit_name} failed (rc {r.rc}): {clip(r.stderr or r.stdout, 200)}"
@@ -704,9 +911,27 @@ class LinuxSystemdHost:
                 return
             self.sleep_fn(0.2)
 
+    def reset_start_limit(self) -> None:
+        """Reset systemd's per-unit StartLimitBurst counter (default 5 starts / 10s) without stopping the service."""
+        r = self.run_cmd(
+            sudo_argv(["/usr/bin/systemctl", "reset-failed", self.unit_name], timeout=30),
+            timeout=30,
+        )
+        if r.rc != 0:
+            raise StepFail(
+                f"systemctl reset-failed {self.unit_name} failed (rc {r.rc}): {clip(r.stderr or r.stdout, 200)}"
+            )
+        self.rec.step(
+            "HARNESS ACTION: reset systemd start-limit counter (StartLimitBurst=5/10s)",
+            note="rapid synthetic scenario cadence exceeds systemd default 5 starts per 10s; unit stays running",
+        )
+
     def write_inventory(self, payload: bytes) -> None:
         wr = self.run_cmd(
-            ["sudo", "-n", self.python_bin, "-I", "-S", "-B", "-c", LINUX_WRITE_INV_PY, self.inv_path],
+            sudo_argv(
+                [self.python_bin, "-I", "-S", "-B", "-c", LINUX_WRITE_INV_PY, self.inv_path],
+                timeout=60,
+            ),
             input_bytes=payload,
             timeout=60,
         )
@@ -716,12 +941,12 @@ class LinuxSystemdHost:
             )
 
     def chmod_inventory(self, mode: str) -> None:
-        r = self.run_cmd(["sudo", "-n", "/bin/chmod", mode, self.inv_path], timeout=60)
+        r = self.run_cmd(sudo_argv(["/bin/chmod", mode, self.inv_path], timeout=60), timeout=60)
         if r.rc != 0:
             raise StepFail(f"chmod {mode} inventory failed (rc {r.rc}): {clip(r.stderr, 200)}")
 
     def unlink_inventory(self) -> None:
-        r = self.run_cmd(["sudo", "-n", "/bin/rm", "-f", self.inv_path], timeout=60)
+        r = self.run_cmd(sudo_argv(["/bin/rm", "-f", self.inv_path], timeout=60), timeout=60)
         if r.rc != 0:
             raise StepFail(f"rm inventory failed (rc {r.rc}): {clip(r.stderr, 200)}")
 
@@ -731,30 +956,30 @@ class LinuxSystemdHost:
         what: str,
         *,
         sha: str | None,
-        reloaded: bool,
+        restarted: bool,
         active: bool = True,
         refusal: bool = False,
         expected_rc: int = 0,
+        check_output_signals: bool = True,
     ) -> None:
-        self.rec.check(
-            what,
-            {
-                "exit_status": expected_rc,
-                "unit_sha256": sha,
-                "active": active,
-                "reloaded": reloaded,
-                "refusal_reported": refusal,
-                "service_failures": False,
-            },
-            {
-                "exit_status": run["rc"],
-                "unit_sha256": run["unit"].get("sha256"),
-                "active": run["systemd"].get("active_state") == "active",
-                "reloaded": run["reloaded"],
-                "refusal_reported": run["refusal_reported"],
-                "service_failures": run["failures_reported"],
-            },
-        )
+        expected: dict[str, Any] = {
+            "exit_status": expected_rc,
+            "unit_sha256": sha,
+            "active": active,
+            "restarted": restarted,
+        }
+        observed: dict[str, Any] = {
+            "exit_status": run["rc"],
+            "unit_sha256": run["unit"].get("sha256"),
+            "active": run["systemd"].get("active_state") == "active",
+            "restarted": run["restarted"],
+        }
+        if check_output_signals:
+            expected["refusal_reported"] = refusal
+            expected["service_failures"] = False
+            observed["refusal_reported"] = run["refusal_reported"]
+            observed["service_failures"] = run["failures_reported"]
+        self.rec.check(what, expected, observed)
 
 
 def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
@@ -762,6 +987,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
 
     # 1. Start absent -> first apply
     rec.scenario("first-apply-from-absent", "real-linux-vm-systemd")
+    rec.check("cf-agent is the pinned fork build", True, host.cf_agent_is_pinned)
     start = host.observe("starting state")
     host.last_systemd = start["systemd"]
     rec.check("unit file starts absent", False, start["resources"][host.unit_name]["exists"])
@@ -772,7 +998,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
     )
 
     first = host.apply("first apply (run-once)")
-    host.check_run(first, "first apply renders golden unit and starts once", sha=good, reloaded=True)
+    host.check_run(first, "first apply renders golden unit and starts once", sha=good, restarted=True)
     rec.check(
         "unit mode root:root 0o644",
         [0, 0, "0o644"],
@@ -827,7 +1053,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
     # 2. Unchanged second apply
     rec.scenario("unchanged-second-apply", "real-linux-vm-systemd")
     second = host.apply("second apply, nothing changed")
-    host.check_run(second, "no rewrite and no reload", sha=good, reloaded=False)
+    host.check_run(second, "no rewrite and no restart", sha=good, restarted=False)
     rec.check("file not rewritten (inode, mtime)", identity(first["unit"]), identity(second["unit"]))
     rec.check(
         "systemd MainPID and InvocationID unchanged",
@@ -843,7 +1069,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
     drifted_unit = drifted_obs["resources"][host.unit_name]
     rec.check("drift is visible to observer", True, drifted_unit.get("sha256") not in (None, good))
     repair = host.apply("apply after content drift")
-    host.check_run(repair, "restored golden unit and restarted in systemd", sha=good, reloaded=True)
+    host.check_run(repair, "restored golden unit and restarted in systemd", sha=good, restarted=True)
     rec.check(
         "systemd MainPID and InvocationID replaced on restart",
         [True, True],
@@ -856,7 +1082,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
     )
     rec.check("no pending daemon-reload after repair", "no", repair["systemd"].get("need_daemon_reload"))
     again = host.apply("apply once more after repair")
-    host.check_run(again, "converged again with no reload", sha=good, reloaded=False)
+    host.check_run(again, "converged again with no restart", sha=good, restarted=False)
     rec.check("converged file not rewritten", identity(repair["unit"]), identity(again["unit"]))
     rec.check(
         "converged MainPID and InvocationID unchanged",
@@ -871,7 +1097,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
     host.last_systemd = del_obs["systemd"]
     rec.check("deletion visible to observer", False, del_obs["resources"][host.unit_name]["exists"])
     redo = host.apply("apply after deletion")
-    host.check_run(redo, "re-rendered golden unit and restarted in systemd", sha=good, reloaded=True)
+    host.check_run(redo, "re-rendered golden unit and restarted in systemd", sha=good, restarted=True)
     rec.check("systemd-analyze verify passes after re-render", True, redo["systemd_analyze_verify_ok"])
     rec.check("no pending daemon-reload after re-render", "no", redo["systemd"].get("need_daemon_reload"))
 
@@ -883,7 +1109,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
     rec.check("service stopped in systemd", "inactive", stopped_obs["systemd"].get("active_state"))
     rec.check("unit file intact on disk", good, stopped_obs["resources"][host.unit_name].get("sha256"))
     restarted_run = host.apply("apply after stop")
-    host.check_run(restarted_run, "started again without rewriting unit file", sha=good, reloaded=True)
+    host.check_run(restarted_run, "started again without rewriting unit file", sha=good, restarted=True)
     rec.check(
         "unit file not rewritten (inode, mtime)",
         identity(stopped_obs["resources"][host.unit_name]),
@@ -904,7 +1130,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
         mal_run,
         "refuses actuation and leaves drifted unit and process untouched",
         sha=mal_bad_unit.get("sha256"),
-        reloaded=False,
+        restarted=False,
         refusal=True,
     )
     rec.check("drifted unit untouched (inode, mtime)", identity(mal_bad_unit), identity(mal_run["unit"]))
@@ -916,10 +1142,12 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
     host.write_inventory(host.good_inventory_bytes)
     host.observe("HARNESS ACTION: restore valid host_specific.json")
     mal_rec = host.apply("apply after restoring inventory")
-    host.check_run(mal_rec, "recovers and reloads on next run", sha=good, reloaded=True)
+    host.check_run(mal_rec, "recovers and restarts on next run", sha=good, restarted=True)
 
     # 7. Mode 000 inventory as root (real Linux CAP_DAC_OVERRIDE behavior vs unprivileged fixture)
+    # Reset systemd's StartLimitBurst (5 starts / 10s) before rapid scenario 7 restarts.
     rec.scenario("unreadable-inventory-mode-000-as-root", "real-linux-vm-root-dac-override")
+    host.reset_start_limit()
     host.drift_unit()
     host.chmod_inventory("000")
     m0_obs = host.observe("HARNESS ACTION: drift unit and chmod 000 host_specific.json")
@@ -930,13 +1158,13 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
         m0_run,
         "root bypasses 000 DAC bits (CAP_DAC_OVERRIDE) and repairs drift",
         sha=good,
-        reloaded=True,
+        restarted=True,
         refusal=False,
     )
     host.chmod_inventory("600")
     host.observe("HARNESS ACTION: restore mode 600 on host_specific.json")
 
-    # 8. Missing inventory: compare tendcf-install.sh run-once preflight vs direct cf-agent (execd path)
+    # 8. Missing inventory: compare tendcf-install.sh run-once preflight vs direct cf-agent (locks ignored)
     rec.scenario("missing-inventory", "real-linux-vm-systemd")
     host.drift_unit()
     host.unlink_inventory()
@@ -951,7 +1179,7 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
         miss_wrap,
         "tendcf-install.sh run-once fails closed (exit 1) and leaves drifted unit/process untouched",
         sha=miss_bad_unit.get("sha256"),
-        reloaded=False,
+        restarted=False,
         refusal=False,
         expected_rc=1,
     )
@@ -971,15 +1199,16 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
         [miss_wrap["systemd"].get("main_pid"), miss_wrap["systemd"].get("invocation_id")],
     )
 
-    # 8b. Direct cf-agent path (as scheduled by cf-execd without wrapper preflight): exits 0 silently
+    # 8b. Direct cf-agent (locks ignored via -K -I, without wrapper preflight): exits 0 silently
     miss_direct = host.apply_direct_cf_agent(
-        "apply via direct cf-agent (promises.cf) with missing inventory", wait_active_s=0.0
+        "apply via direct cf-agent (promises.cf, locks ignored) with missing inventory",
+        wait_active_s=0.0,
     )
     host.check_run(
         miss_direct,
         "direct cf-agent exits 0 silently and leaves drifted unit/process untouched",
         sha=miss_bad_unit.get("sha256"),
-        reloaded=False,
+        restarted=False,
         refusal=False,
         expected_rc=0,
     )
@@ -1002,10 +1231,11 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
     host.write_inventory(host.good_inventory_bytes)
     host.observe("HARNESS ACTION: restore host_specific.json after missing-inventory test")
     miss_rec = host.apply("apply after restoring missing inventory")
-    host.check_run(miss_rec, "recovers and reloads after inventory restored", sha=good, reloaded=True)
+    host.check_run(miss_rec, "recovers and restarts after inventory restored", sha=good, restarted=True)
 
     # 9. Real scheduled cf-execd --once (no -K) across ifelapsed lock window + tendcf-execd.service enable
     rec.scenario("scheduled-cf-execd-once-and-ifelapsed", "real-linux-vm-cf-execd")
+    host.reset_start_limit()
     host.drift_unit()
     ex1_drift = host.observe("HARNESS ACTION: drift unit before first cf-execd --once")
     host.last_systemd = ex1_drift["systemd"]
@@ -1015,49 +1245,58 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
         ex1_drift["resources"][host.unit_name].get("sha256") not in (None, good),
     )
     ex1 = host.execd_once("first cf-execd --once (establishes promise locks)", wait_active_s=5.0)
-    host.check_run(ex1, "first cf-execd --once repairs drift and restarts in systemd", sha=good, reloaded=True)
+    host.check_run(
+        ex1,
+        "first cf-execd --once repairs drift and restarts in systemd",
+        sha=good,
+        restarted=True,
+        check_output_signals=bool(ex1["execd_output_file"]),
+    )
 
     # Immediately drift again inside CFEngine's default 1-minute ifelapsed lock window.
     host.drift_unit()
-    ex2_drift = host.observe("HARNESS ACTION: drift unit immediately after first cf-execd --once (inside ifelapsed)")
+    ex2_drift = host.observe(
+        "HARNESS ACTION: drift unit immediately after first cf-execd --once (inside ifelapsed)"
+    )
     host.last_systemd = ex2_drift["systemd"]
     ex2_bad_sha = ex2_drift["resources"][host.unit_name].get("sha256")
     rec.check("drift visible before second cf-execd --once", True, ex2_bad_sha not in (None, good))
     gap_before_ex2 = round(host.monotonic_fn() - ex1["finished_mono"], 3)
     ex2_imm = host.execd_once("second cf-execd --once immediately (inside ifelapsed)", wait_active_s=2.0)
+    rec.step(
+        "ifelapsed observation",
+        seconds_since_first_execd=gap_before_ex2,
+        execd_output_file=ex2_imm["execd_output_file"],
+        note=(
+            "expecting CFEngine 1-minute ifelapsed lock suppression on immediate second "
+            f"cf-execd --once (without -K), followed by {host.ifelapsed_wait_s:.0f}s wait "
+            "and third cf-execd --once to confirm subsequent repair"
+        ),
+    )
     rec.check("second cf-execd --once exits 0", 0, ex2_imm["rc"])
-    if ex2_imm["unit"].get("sha256") == good:
-        rec.step(
-            "ifelapsed observation",
-            seconds_since_first_execd=gap_before_ex2,
-            note="second immediate cf-execd --once repaired without observable lock suppression",
-        )
-        host.check_run(ex2_imm, "second cf-execd --once repaired drift and restarted", sha=good, reloaded=True)
-    else:
-        rec.step(
-            "ifelapsed observation",
-            seconds_since_first_execd=gap_before_ex2,
-            note=(
-                "observed behavior consistent with CFEngine 1-minute ifelapsed lock suppression "
-                f"(cf-execd --once emitted no lock diagnostic line; waited {host.ifelapsed_wait_s:.0f}s "
-                "before re-running to confirm subsequent repair)"
-            ),
-        )
-        rec.check(
-            "second cf-execd --once left drifted unit untouched inside ifelapsed window",
-            ex2_bad_sha,
-            ex2_imm["unit"].get("sha256"),
-        )
-        rec.check("no reload while second cf-execd --once skipped repair", False, ex2_imm["reloaded"])
-        if host.ifelapsed_wait_s > 0:
-            host.sleep_fn(host.ifelapsed_wait_s)
-        ex3_after = host.execd_once(
-            f"third cf-execd --once after {host.ifelapsed_wait_s:.0f}s wait", wait_active_s=5.0
-        )
-        host.check_run(ex3_after, "third cf-execd --once repairs drift and restarts after wait", sha=good, reloaded=True)
+    rec.check(
+        "second immediate cf-execd --once is lock-suppressed (drifted unit untouched)",
+        ex2_bad_sha,
+        ex2_imm["unit"].get("sha256"),
+    )
+    rec.check("no restart while second cf-execd --once is lock-suppressed", False, ex2_imm["restarted"])
+    if host.ifelapsed_wait_s > 0:
+        host.sleep_fn(host.ifelapsed_wait_s)
+    ex3_after = host.execd_once(
+        f"third cf-execd --once after {host.ifelapsed_wait_s:.0f}s wait", wait_active_s=5.0
+    )
+    host.check_run(
+        ex3_after,
+        "third cf-execd --once repairs drift and restarts after wait",
+        sha=good,
+        restarted=True,
+        check_output_signals=bool(ex3_after["execd_output_file"]),
+    )
 
     # Enable tendcf-execd.service and verify active/enabled/root before disabling and draining it.
-    en = host.run_cmd(["sudo", "-n", host.installer, "enable"], timeout=120)
+    en = host.run_cmd(sudo_argv([host.installer, "enable"], timeout=120), timeout=120)
+    if en.rc == 0:
+        host.execd_enabled_during_run = True
     rec.step(
         "tendcf-install.sh enable",
         agent_report={"exit_status": en.rc, "output": (en.stdout + en.stderr).splitlines()[:40]},
@@ -1077,10 +1316,26 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
         ],
     )
 
-    # 10. Disable scheduled daemon, drain its KillMode=process cgroup (#127), then tombstone teardown
+    # 10. Disable scheduled daemon, check no cf-execd/cf-agent processes remain (#127), then tombstone teardown
     rec.scenario("tombstone-teardown-and-disable", "real-linux-vm-systemd")
     execd_cg = ex_sd.get("control_group")
-    dis = host.run_cmd(["sudo", "-n", host.installer, "disable"], timeout=120)
+    execd_main_pid = ex_sd.get("main_pid")
+    cg_pre_observed, pre_pids = snapshot_cgroup_pids(execd_cg, cgroup_root=host.cgroup_root)
+    in_flight_children = [p for p in pre_pids if p != execd_main_pid]
+    rec.step(
+        "pre-disable tendcf-execd.service cgroup snapshot",
+        cgroup_path=execd_cg,
+        cgroup_observed=cg_pre_observed,
+        pre_disable_cgroup_pids=pre_pids,
+        in_flight_children_before_disable=len(in_flight_children),
+        note=(
+            "cf-execd fires on 5-minute marks, so 0 non-main children is normal when disable "
+            "runs immediately after enable; pre-observing cgroup.procs confirms cgroup v2 drain path"
+        ),
+    )
+    dis = host.run_cmd(sudo_argv([host.installer, "disable"], timeout=120), timeout=120)
+    if dis.rc == 0:
+        host.execd_enabled_during_run = False
     rec.step(
         "tendcf-install.sh disable",
         agent_report={"exit_status": dis.rc, "output": (dis.stdout + dis.stderr).splitlines()[:40]},
@@ -1090,14 +1345,15 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
         timeout_s=host.drain_timeout_s,
         cgroup_root=host.cgroup_root,
         install_prefix=host.prefix,
+        cg_pre_observed=cg_pre_observed,
         run_cmd=host.run_cmd,
         sleep_fn=host.sleep_fn,
         monotonic_fn=host.monotonic_fn,
     )
-    rec.step("tendcf-execd.service cgroup drain", drain_observation=drain)
+    rec.step("post-disable tendcf-execd.service drain", drain_observation=drain)
     after_dis = host.observe("observer after tendcf-install.sh disable")
     rec.check(
-        "disable exits 0, drains execd cgroup, and removes tendcf-execd.service",
+        "disable exits 0, no cf-execd/cf-agent processes remain, and tendcf-execd.service removed",
         [0, True, "not-found", "inactive"],
         [
             dis.rc,
@@ -1107,12 +1363,15 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
         ],
     )
     abs_data = host.run_cmd(
-        ["sudo", "-n", host.installer, "data", host.absent_inventory_path],
+        sudo_argv([host.installer, "data", host.absent_inventory_path], timeout=120),
         timeout=120,
     )
     rec.step(
         "tendcf-install.sh data (tombstone)",
-        agent_report={"exit_status": abs_data.rc, "output": (abs_data.stdout + abs_data.stderr).splitlines()[:40]},
+        agent_report={
+            "exit_status": abs_data.rc,
+            "output": (abs_data.stdout + abs_data.stderr).splitlines()[:40],
+        },
     )
     rec.check("install absent tombstone data exits 0", 0, abs_data.rc)
     tomb = host.apply("apply tombstone (absent)", wait_active_s=0.0)
@@ -1129,9 +1388,25 @@ def scenarios(rec: lib.Recorder, host: LinuxSystemdHost) -> None:
     )
 
 
-def _check_clean_starting_state(run_cmd: Any, *, lexists_fn: Any = os.path.lexists) -> None:
-    """Refuse to run if canary or execd units already exist on the host."""
-    for unit_name, unit_path in ((CANARY_UNIT, CANARY_UNIT_PATH), (EXECD_UNIT, EXECD_UNIT_PATH)):
+def _check_clean_starting_state(
+    installer: str,
+    run_cmd: Any,
+    *,
+    allowed_inventory_hashes: set[str],
+    python_bin: str = "/usr/bin/python3",
+    lexists_fn: Any = os.path.lexists,
+) -> bool:
+    """Refuse to run if existing tendcf units, tripwire rules, audit log, or non-canary data exist.
+
+    Returns whether the audit spool directory already existed before this run.
+    """
+    guarded_units = (
+        (CANARY_UNIT, CANARY_UNIT_PATH),
+        (EXECD_UNIT, EXECD_UNIT_PATH),
+        (SHIPPER_SERVICE_UNIT, SHIPPER_SERVICE_PATH),
+        (SHIPPER_TIMER_UNIT, SHIPPER_TIMER_PATH),
+    )
+    for unit_name, unit_path in guarded_units:
         if lexists_fn(unit_path):
             raise Refusal(f"{unit_path} already exists; refusing to mutate an existing installation")
         r = run_cmd(
@@ -1148,42 +1423,105 @@ def _check_clean_starting_state(run_cmd: Any, *, lexists_fn: Any = os.path.lexis
                 f"{unit_name} already loaded in systemd (LoadState={load_state!r}); refusing"
             )
 
+    for rule_path in (AUDITD_RULES_PATH, AIDE_RULES_PATH):
+        if lexists_fn(rule_path):
+            raise Refusal(
+                f"{rule_path} already exists; refusing to overwrite or remove an existing installation's tripwire rules"
+            )
+
+    # Check root-only audit spool and any pre-existing CMDB host_specific.json.
+    wd_r = run_cmd(sudo_argv([installer, "workdir"], timeout=60), timeout=60)
+    existing_inv_path: str | None = None
+    if wd_r.rc == 0 and wd_r.stdout.strip():
+        wd = _validate_workdir(wd_r.stdout.strip())
+        existing_inv_path = f"{wd}/data/host_specific.json"
+
+    inspect_paths = [AUDIT_SPOOL_DIR, AUDIT_SPOOL_LOG]
+    if existing_inv_path is not None:
+        inspect_paths.append(existing_inv_path)
+    pre_r = run_cmd(
+        sudo_argv([python_bin, "-I", "-S", "-B", "-", *inspect_paths], timeout=30),
+        input_bytes=LINUX_PREFLIGHT_PY.encode("utf-8"),
+        timeout=30,
+    )
+    if pre_r.rc != 0:
+        raise StepFail(
+            f"preflight inspection failed (rc {pre_r.rc}): {clip(pre_r.stderr or pre_r.stdout, 200)}"
+        )
+    pre_info = json.loads(pre_r.stdout)
+    if pre_info.get(AUDIT_SPOOL_LOG, {}).get("exists"):
+        raise Refusal(
+            f"{AUDIT_SPOOL_LOG} already exists; refusing to run on a host with existing audit spool records"
+        )
+    if existing_inv_path is not None:
+        inv_info = pre_info.get(existing_inv_path, {})
+        if inv_info.get("exists"):
+            if not inv_info.get("is_file") or inv_info.get("sha256") not in allowed_inventory_hashes:
+                raise Refusal(
+                    f"{existing_inv_path} exists with non-canary data; refusing to overwrite a live host's CMDB"
+                )
+    return bool(pre_info.get(AUDIT_SPOOL_DIR, {}).get("exists"))
+
 
 def _cleanup_system_state(
     installer: str,
     run_cmd: Any,
     *,
+    purge_spool: bool = True,
+    drain_execd: bool = False,
+    install_prefix: str = DEFAULT_PREFIX,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
     python_bin: str = "/usr/bin/python3",
+    sleep_fn: Any = time.sleep,
+    monotonic_fn: Any = time.monotonic,
 ) -> dict[str, Any]:
     """Always uninstall tendcf scheduler/audit/tripwire state and ensure canary unit is removed."""
     errors: list[str] = []
-    un = run_cmd(["sudo", "-n", installer, "uninstall", "--purge-spool"], timeout=120)
+    un_args = [installer, "uninstall"]
+    if purge_spool:
+        un_args.append("--purge-spool")
+    un = run_cmd(sudo_argv(un_args, timeout=120), timeout=120)
     if un.rc != 0:
         errors.append(f"uninstall rc={un.rc}: {clip(un.stderr or un.stdout, 160)}")
-    # Ensure canary unit is stopped, disabled, and removed even if an earlier scenario failed mid-way.
-    run_cmd(["sudo", "-n", "/usr/bin/systemctl", "disable", "--now", CANARY_UNIT], timeout=60)
-    rm = run_cmd(["sudo", "-n", "/bin/rm", "-f", CANARY_UNIT_PATH], timeout=60)
+    if drain_execd:
+        dr_ex = wait_execd_drained(
+            None,
+            timeout_s=30.0,
+            cgroup_root=cgroup_root,
+            install_prefix=install_prefix,
+            run_cmd=run_cmd,
+            sleep_fn=sleep_fn,
+            monotonic_fn=monotonic_fn,
+        )
+        if not dr_ex.get("drained"):
+            errors.append(f"execd drain failed: {dr_ex.get('error')}")
+
+    # Stop canary first (so an unlinked unit file still stops the live process; L2), then disable/remove.
+    run_cmd(sudo_argv(["/usr/bin/systemctl", "stop", CANARY_UNIT], timeout=60), timeout=60)
+    run_cmd(sudo_argv(["/usr/bin/systemctl", "disable", "--now", CANARY_UNIT], timeout=60), timeout=60)
+    rm = run_cmd(sudo_argv(["/bin/rm", "-f", CANARY_UNIT_PATH], timeout=60), timeout=60)
     if rm.rc != 0:
         errors.append(f"rm canary rc={rm.rc}: {clip(rm.stderr or rm.stdout, 120)}")
-    dr = run_cmd(["sudo", "-n", "/usr/bin/systemctl", "daemon-reload"], timeout=60)
+    dr = run_cmd(sudo_argv(["/usr/bin/systemctl", "daemon-reload"], timeout=60), timeout=60)
     if dr.rc != 0:
         errors.append(f"daemon-reload rc={dr.rc}: {clip(dr.stderr or dr.stdout, 120)}")
 
     # Verify both units are absent and not-found via the read-only observer.
     obs = run_cmd(
-        [
-            "sudo",
-            "-n",
-            python_bin,
-            "-I",
-            "-S",
-            "-B",
-            "-",
-            CANARY_UNIT_PATH,
-            "/nonexistent-cleanup-check",
-            CANARY_UNIT,
-            EXECD_UNIT,
-        ],
+        sudo_argv(
+            [
+                python_bin,
+                "-I",
+                "-S",
+                "-B",
+                "-",
+                CANARY_UNIT_PATH,
+                "/nonexistent-cleanup-check",
+                CANARY_UNIT,
+                EXECD_UNIT,
+            ],
+            timeout=60,
+        ),
         input_bytes=LINUX_OBSERVE_PY.encode("utf-8"),
         timeout=60,
     )
@@ -1207,6 +1545,7 @@ def _cleanup_system_state(
     return {
         "canary_removed": canary_removed,
         "execd_removed": execd_removed,
+        "purge_spool": purge_spool,
         "error": "; ".join(errors) if errors else None,
     }
 
@@ -1266,50 +1605,65 @@ def run_linux_vm_observation(
             if not bpath.is_file() or bpath.is_symlink():
                 raise Refusal(f"missing CFEngine binary {bpath}")
 
-    _check_clean_starting_state(run_cmd, lexists_fn=lexists_fn)
-
     good_inventory_path = LINUX_CANARY_DIR / "host_specific.json"
     absent_inventory_path = LINUX_CANARY_DIR / "host_specific-absent.json"
     good_inventory_bytes = good_inventory_path.read_bytes()
+    absent_inventory_bytes = absent_inventory_path.read_bytes()
+    allowed_inventory_hashes = {
+        hashlib.sha256(good_inventory_bytes).hexdigest(),
+        hashlib.sha256(absent_inventory_bytes).hexdigest(),
+    }
+
+    installer = str(LINUX_INSTALLER)
+    spool_preexisted = _check_clean_starting_state(
+        installer,
+        run_cmd,
+        allowed_inventory_hashes=allowed_inventory_hashes,
+        python_bin=python_bin,
+        lexists_fn=lexists_fn,
+    )
+    purge_spool_on_cleanup = not spool_preexisted
+
     golden_unit_bytes = _expected_golden_unit_bytes(good_inventory_bytes)
     pin = json.loads((REPO / "overlay" / "fork.json").read_bytes())["core"]["commit"]
     projector_sha = _sha256_file_hex(PROJECTOR_SCRIPT)
     audit_log_sha = _sha256_file_hex(AUDIT_LOG_SCRIPT)
 
-    installer = str(LINUX_INSTALLER)
     prev_int, prev_term = _install_signal_handlers()
     cleanup_attempted = False
     mutated = False
+    host_ref: LinuxSystemdHost | None = None
     try:
         if reset_workdir:
-            wd_pre = run_cmd(["sudo", "-n", installer, "workdir"], timeout=60)
-            wd_pre_str = wd_pre.stdout.strip()
-            if wd_pre.rc != 0 or not WORKDIR_RE.fullmatch(wd_pre_str) or ".." in wd_pre_str.split("/"):
-                raise StepFail(f"bad workdir from installer (rc {wd_pre.rc}): {wd_pre_str!r}")
-            rm_wd = run_cmd(["sudo", "-n", "/bin/rm", "-rf", "--", wd_pre_str], timeout=60)
+            wd_pre = run_cmd(sudo_argv([installer, "workdir"], timeout=60), timeout=60)
+            if wd_pre.rc != 0:
+                raise StepFail(f"workdir query failed (rc {wd_pre.rc}): {clip(wd_pre.stderr or wd_pre.stdout, 200)}")
+            wd_pre_str = _validate_workdir(wd_pre.stdout.strip())
+            rm_wd = run_cmd(sudo_argv(["/bin/rm", "-rf", "--", wd_pre_str], timeout=60), timeout=60)
             if rm_wd.rc != 0:
                 raise StepFail(f"failed resetting workdir {wd_pre_str}: {clip(rm_wd.stderr or rm_wd.stdout, 200)}")
 
         mutated = True
         inst = run_cmd(
-            [
-                "sudo",
-                "-n",
-                installer,
-                "install",
-                "--policy-src",
-                str(POLICY_DIR),
-                "--projector-src",
-                str(PROJECTOR_SCRIPT),
-                "--projector-sha256",
-                projector_sha,
-                "--audit-log-src",
-                str(AUDIT_LOG_SCRIPT),
-                "--audit-log-sha256",
-                audit_log_sha,
-                "--data",
-                str(good_inventory_path),
-            ],
+            sudo_argv(
+                [
+                    installer,
+                    "install",
+                    "--policy-src",
+                    str(POLICY_DIR),
+                    "--projector-src",
+                    str(PROJECTOR_SCRIPT),
+                    "--projector-sha256",
+                    projector_sha,
+                    "--audit-log-src",
+                    str(AUDIT_LOG_SCRIPT),
+                    "--audit-log-sha256",
+                    audit_log_sha,
+                    "--data",
+                    str(good_inventory_path),
+                ],
+                timeout=180,
+            ),
             timeout=180,
         )
         if inst.rc != 0:
@@ -1317,10 +1671,10 @@ def run_linux_vm_observation(
                 f"tendcf-install.sh install failed (rc {inst.rc}): {clip(inst.stderr or inst.stdout, 400)}"
             )
 
-        wd_r = run_cmd(["sudo", "-n", installer, "workdir"], timeout=60)
-        workdir = wd_r.stdout.strip()
-        if wd_r.rc != 0 or not WORKDIR_RE.fullmatch(workdir) or ".." in workdir.split("/"):
-            raise StepFail(f"bad workdir from installer (rc {wd_r.rc}): {workdir!r}")
+        wd_r = run_cmd(sudo_argv([installer, "workdir"], timeout=60), timeout=60)
+        if wd_r.rc != 0:
+            raise StepFail(f"workdir query failed (rc {wd_r.rc}): {clip(wd_r.stderr or wd_r.stdout, 200)}")
+        workdir = _validate_workdir(wd_r.stdout.strip())
 
         ver_r = run_cmd(
             ["/usr/bin/env", f"LD_LIBRARY_PATH={prefix}/lib", f"{prefix}/bin/cf-agent", "--version"],
@@ -1350,6 +1704,25 @@ def run_linux_vm_observation(
             if gh_run_id and gh_run_id.isdigit()
             else "disposable-linux-systemd-vm"
         )
+        ci_context: dict[str, Any] = {
+            "source_tree": lib._git("rev-parse", "HEAD^{tree}"),
+        }
+        if gh_run_id and gh_run_id.isdigit():
+            ci_context.update(
+                {
+                    "github_run_id": gh_run_id,
+                    "github_event_name": os.environ.get("GITHUB_EVENT_NAME") or None,
+                    "github_sha": os.environ.get("GITHUB_SHA") or None,
+                    "github_ref": os.environ.get("GITHUB_REF") or None,
+                    "pr_head_sha": os.environ.get("TENDCF_PR_HEAD_SHA") or None,
+                }
+            )
+
+        cf_component_label = (
+            f"pinned CFEngine fork build ({pin[:10]}) at {prefix}"
+            if cf_agent_is_pinned
+            else f"CFEngine build ({cf_version}; NOT pinned fork {pin[:10]}) at {prefix}"
+        )
 
         rec = lib.Recorder(
             "linux-systemd-vm-second-apply-drift-and-unreadable-inventory",
@@ -1367,6 +1740,7 @@ def run_linux_vm_observation(
             {
                 "environment_class": f"disposable Linux systemd VM ({os_pretty})",
                 "environment_provenance": env_provenance,
+                "ci_context": ci_context,
                 "os_pretty_name": os_pretty,
                 "systemd_version": systemd_version,
                 "cf_agent_version": cf_version,
@@ -1374,7 +1748,7 @@ def run_linux_vm_observation(
                 "cf_agent_is_pinned_build": cf_agent_is_pinned,
                 "real_components": [
                     f"disposable {os_pretty} VM with PID 1 {systemd_version}",
-                    f"pinned CFEngine fork build ({pin[:10]}) at {prefix}",
+                    cf_component_label,
                     "deploy/linux/tendcf-install.sh",
                     "policy/tendcf_services.cf (tendcf_services bundle)",
                     "/usr/bin/systemctl & /usr/bin/systemd-analyze",
@@ -1395,6 +1769,7 @@ def run_linux_vm_observation(
             golden_unit_bytes=golden_unit_bytes,
             good_inventory_bytes=good_inventory_bytes,
             absent_inventory_path=str(absent_inventory_path),
+            cf_agent_is_pinned=cf_agent_is_pinned,
             ifelapsed_wait_s=ifelapsed_wait_s,
             drain_timeout_s=drain_timeout_s,
             python_bin=python_bin,
@@ -1403,9 +1778,16 @@ def run_linux_vm_observation(
             monotonic_fn=monotonic_fn,
             cgroup_root=cgroup_root,
         )
+        host_ref = host
+        interrupted_exc: Interrupted | None = None
         with lib.Workspace(keep=False) as ws:
             try:
                 scenarios(rec, host)
+            except Interrupted as exc:
+                interrupted_exc = exc
+                if not rec.doc["scenarios"]:
+                    rec.scenario("setup", "real-linux-vm-systemd")
+                rec.check("scenarios ran to completion", None, f"{type(exc).__name__}: {exc}")
             except Exception as exc:
                 if not rec.doc["scenarios"]:
                     rec.scenario("setup", "real-linux-vm-systemd")
@@ -1416,7 +1798,17 @@ def run_linux_vm_observation(
             prev_t2 = signal.signal(signal.SIGTERM, signal.SIG_IGN)
             try:
                 cleanup_attempted = True
-                cleanup_res = _cleanup_system_state(installer, run_cmd, python_bin=python_bin)
+                cleanup_res = _cleanup_system_state(
+                    installer,
+                    run_cmd,
+                    purge_spool=purge_spool_on_cleanup,
+                    drain_execd=host.execd_enabled_during_run,
+                    install_prefix=prefix,
+                    cgroup_root=cgroup_root,
+                    python_bin=python_bin,
+                    sleep_fn=sleep_fn,
+                    monotonic_fn=monotonic_fn,
+                )
             finally:
                 signal.signal(signal.SIGINT, prev_i2)
                 signal.signal(signal.SIGTERM, prev_t2)
@@ -1433,13 +1825,26 @@ def run_linux_vm_observation(
                     cleanup_res["error"],
                 ],
             )
-            return rec.finish(ws, out_path)
+            rc = rec.finish(ws, out_path)
+            if interrupted_exc is not None:
+                raise interrupted_exc
+            return rc
     finally:
         if mutated and not cleanup_attempted:
             prev_i3 = signal.signal(signal.SIGINT, signal.SIG_IGN)
             prev_t3 = signal.signal(signal.SIGTERM, signal.SIG_IGN)
             try:
-                _cleanup_system_state(installer, run_cmd, python_bin=python_bin)
+                _cleanup_system_state(
+                    installer,
+                    run_cmd,
+                    purge_spool=purge_spool_on_cleanup,
+                    drain_execd=bool(host_ref and host_ref.execd_enabled_during_run),
+                    install_prefix=prefix,
+                    cgroup_root=cgroup_root,
+                    python_bin=python_bin,
+                    sleep_fn=sleep_fn,
+                    monotonic_fn=monotonic_fn,
+                )
             finally:
                 signal.signal(signal.SIGINT, prev_i3)
                 signal.signal(signal.SIGTERM, prev_t3)
@@ -1468,7 +1873,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--reset-workdir",
         action="store_true",
-        help="Remove existing /opt/tendcf workdir before install (for clean CI VM reuse)",
+        help="Remove existing /opt/tendcf/var/* workdir before install (for clean CI VM reuse)",
     )
     parser.add_argument("--prefix", type=str, default=DEFAULT_PREFIX)
     parser.add_argument("--out", type=Path, default=None)
