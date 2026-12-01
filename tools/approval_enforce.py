@@ -43,6 +43,7 @@ import math
 import os
 import re
 import secrets
+import stat
 import sys
 import tempfile
 import threading
@@ -927,17 +928,101 @@ def _atomic_write_file(
         raise
 
 
+MAX_ANCHOR_FILE_BYTES = 65536
+MAX_STORE_FILE_BYTES = 16 * 1024 * 1024
+
+
+def _open_dir_fd_nofollow(directory: Path, *, require_owned: bool = True, require_private: bool = False) -> int:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dfd = os.open(os.fspath(directory), flags)
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"{directory} is not a directory")
+        if require_owned and st.st_uid != os.geteuid():
+            raise OSError(f"{directory} owned by uid {st.st_uid} != expected uid {os.geteuid()}")
+        if require_private and (st.st_mode & 0o077):
+            raise OSError(f"{directory} has unsafe permissions 0o{stat.S_IMODE(st.st_mode):o}")
+        return dfd
+    except BaseException:
+        os.close(dfd)
+        raise
+
+
+def _read_regular_file_at(
+    dir_fd: int,
+    name: str,
+    *,
+    max_bytes: int,
+    label: str,
+    require_owned: bool = True,
+    require_private: bool = False,
+) -> bytes:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(name, flags, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{label} is not a regular file")
+        if require_owned and st.st_uid != os.geteuid():
+            raise OSError(f"{label} owned by uid {st.st_uid} != expected uid {os.geteuid()}")
+        if require_private and (st.st_mode & 0o077):
+            raise OSError(f"{label} has unsafe permissions 0o{stat.S_IMODE(st.st_mode):o}")
+        if st.st_size > max_bytes:
+            raise OSError(f"{label} size {st.st_size} exceeds cap {max_bytes}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise OSError(f"{label} exceeds cap {max_bytes}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 class FileRollbackAnchor(RollbackAnchor):
     """File-backed monotonic rollback anchor for simulation (separate rollback domain)."""
 
-    def __init__(self, path: Path | str) -> None:
+    def __init__(self, path: Path | str, *, require_private: bool = False) -> None:
         self.path = Path(path)
+        self.require_private = bool(require_private)
 
     def read(self) -> AnchorState | None:
-        if not self.path.exists():
+        if not os.path.lexists(os.fspath(self.path)):
             return None
         try:
-            doc = parse_strict_json(self.path.read_bytes())
+            pfd = _open_dir_fd_nofollow(
+                self.path.parent, require_owned=True, require_private=self.require_private
+            )
+            try:
+                raw = _read_regular_file_at(
+                    pfd,
+                    self.path.name,
+                    max_bytes=MAX_ANCHOR_FILE_BYTES,
+                    label="rollback anchor",
+                    require_owned=True,
+                    require_private=self.require_private,
+                )
+            finally:
+                os.close(pfd)
+            doc = parse_strict_json(raw)
+        except FileNotFoundError:
+            return None
         except (OSError, MalformedRecordError) as exc:
             raise StoreRollbackError(
                 "anchor_corrupt", f"rollback anchor unreadable/corrupt: {exc}"
@@ -1169,13 +1254,27 @@ class ReplayStore:
         return self.store_dir / f"replay-store.v{generation}.json"
 
     def _list_version_files(self) -> list[Path]:
-        if not self.store_dir.exists():
+        if not os.path.lexists(os.fspath(self.store_dir)):
             return []
-        out: list[Path] = []
-        for entry in self.store_dir.iterdir():
-            if entry.is_file() and STORE_VERSION_FILE_RE.match(entry.name):
-                out.append(entry)
-        return sorted(out)
+        try:
+            dfd = _open_dir_fd_nofollow(self.store_dir, require_owned=True)
+        except OSError as exc:
+            raise StoreRollbackError("store_unreadable", f"store_dir unsafe/unreadable: {exc}") from exc
+        try:
+            names = sorted(os.listdir(dfd))
+            out: list[Path] = []
+            for name in names:
+                if not STORE_VERSION_FILE_RE.match(name):
+                    continue
+                try:
+                    st = os.lstat(name, dir_fd=dfd)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or stat.S_ISFIFO(st.st_mode):
+                    out.append(self.store_dir / name)
+            return out
+        finally:
+            os.close(dfd)
 
     @property
     def current_store_path(self) -> Path | None:
@@ -1187,11 +1286,39 @@ class ReplayStore:
     @contextmanager
     def locked(self) -> Iterator[None]:
         """Re-entrant in-process RLock + cross-process advisory flock (zero self-deadlock)."""
-        self.store_dir.mkdir(parents=True, exist_ok=True)
+        if not os.path.lexists(os.fspath(self.store_dir)):
+            self.store_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         with self._thread_lock:
             if self._lock_depth == 0:
-                lock_fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
                 try:
+                    dfd = _open_dir_fd_nofollow(self.store_dir, require_owned=True)
+                except OSError as exc:
+                    raise StoreRollbackError(
+                        "store_lock_unsafe", f"store_dir unsafe before lock: {exc}"
+                    ) from exc
+                lock_flags = (
+                    os.O_CREAT
+                    | os.O_RDWR
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                try:
+                    lock_fd = os.open("replay-store.lock", lock_flags, 0o600, dir_fd=dfd)
+                except OSError as exc:
+                    raise StoreRollbackError(
+                        "store_lock_unsafe", f"cannot safely open replay-store.lock: {exc}"
+                    ) from exc
+                finally:
+                    os.close(dfd)
+                try:
+                    st = os.fstat(lock_fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+                        raise StoreRollbackError(
+                            "store_lock_unsafe",
+                            "replay-store.lock must be a regular file owned by current user",
+                        )
+                    os.fchmod(lock_fd, 0o600)
                     fcntl.flock(lock_fd, fcntl.LOCK_EX)
                 except BaseException:
                     os.close(lock_fd)
@@ -1248,7 +1375,7 @@ class ReplayStore:
             )
 
         target_path = self.version_path(anchor_state.store_generation)
-        if not target_path.exists():
+        if not os.path.lexists(os.fspath(target_path)):
             self._fail_closed_void_unlocked(
                 "store file missing for anchored generation (store loss or directory rollback)",
                 anchor_gen=anchor_state.store_generation,
@@ -1259,7 +1386,17 @@ class ReplayStore:
             )
 
         try:
-            raw = target_path.read_bytes()
+            dfd = _open_dir_fd_nofollow(self.store_dir, require_owned=True)
+            try:
+                raw = _read_regular_file_at(
+                    dfd,
+                    target_path.name,
+                    max_bytes=MAX_STORE_FILE_BYTES,
+                    label=target_path.name,
+                    require_owned=True,
+                )
+            finally:
+                os.close(dfd)
         except OSError as exc:
             self._fail_closed_void_unlocked(
                 f"store unreadable: {exc}", anchor_gen=anchor_state.store_generation
@@ -1377,6 +1514,67 @@ class ReplayStore:
             after_commit_hook=after_commit_hook,
             count_write=True,
         )
+
+    def inspect_readonly(self, *, allow_voided: bool = True, require_private: bool = False) -> dict[str, Any]:
+        """Strictly non-mutating integrity inspection (never creates locks, voids state, or writes anchor)."""
+        anchor_state = self.anchor.read()
+        if anchor_state is None:
+            if self._list_version_files():
+                raise StoreRollbackError(
+                    "anchor_missing",
+                    "rollback anchor missing while store exists (read-only inspection; state untouched)",
+                )
+            raise StoreRollbackError(
+                "store_unprovisioned",
+                "replay store is not provisioned (missing both anchor and store files)",
+            )
+
+        target_name = self.version_path(anchor_state.store_generation).name
+        try:
+            dfd = _open_dir_fd_nofollow(self.store_dir, require_owned=True, require_private=require_private)
+            try:
+                raw = _read_regular_file_at(
+                    dfd,
+                    target_name,
+                    max_bytes=MAX_STORE_FILE_BYTES,
+                    label=target_name,
+                    require_owned=True,
+                    require_private=require_private,
+                )
+            finally:
+                os.close(dfd)
+        except FileNotFoundError as exc:
+            raise StoreRollbackError(
+                "store_missing_rollback",
+                "anchored replay store file missing (read-only inspection; state untouched)",
+            ) from exc
+        except OSError as exc:
+            raise StoreRollbackError("store_unreadable", str(exc)) from exc
+
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if not hmac.compare_digest(actual_sha, anchor_state.store_sha256):
+            raise StoreRollbackError(
+                "store_rollback_detected",
+                "replay store digest does not match rollback anchor (read-only inspection; state untouched)",
+            )
+        try:
+            doc = parse_strict_json(raw)
+            doc = _validate_store_shape(doc, self.host)
+        except (MalformedRecordError, StoreRollbackError) as exc:
+            raise StoreRollbackError(
+                "store_corrupt", f"replay store corrupted/invalid: {exc}"
+            ) from exc
+        if doc["store_generation"] != anchor_state.store_generation:
+            raise StoreRollbackError(
+                "store_rollback_detected",
+                "replay store generation does not match rollback anchor (read-only inspection; state untouched)",
+            )
+        if doc["voided"] and not allow_voided:
+            raise StoreRollbackError(
+                "store_voided",
+                f"replay store is voided ({doc['void_reason']}); fresh owner recovery required",
+            )
+        return copy.deepcopy(doc)
 
     def snapshot(self, *, allow_voided: bool = True) -> dict[str, Any]:
         """Return a deep copy of the verified store state for read-only inspection."""
@@ -3444,12 +3642,54 @@ class ApprovalEnforcer:
                         "first adoption signer must be an authorized bootstrap owner present as owner in proposed trust root",
                     )
             else:
-                roles = extract_baseline_roles(baseline_goal, self.host)
-                if roles.get(record["signer"]) != "owner":
-                    raise TrustRootError(
-                        "signer_not_owner",
-                        f"per-change record requires baseline owner role; got {roles.get(record['signer'])!r}",
-                    )
+                try:
+                    roles = extract_baseline_roles(baseline_goal, self.host)
+                except TrustRootError as exc:
+                    if exc.code == "missing_trust_root":
+                        roles = {}
+                    else:
+                        raise
+                has_baseline_owner = any(r == "owner" for r in roles.values())
+                if has_baseline_owner:
+                    if roles.get(record["signer"]) != "owner":
+                        raise TrustRootError(
+                            "signer_not_owner",
+                            f"per-change record requires baseline owner role; got {roles.get(record['signer'])!r}",
+                        )
+                else:
+                    # Legacy ownerless Step 6 operator baseline transition: requires explicit
+                    # baseline re-adoption signed by an independently configured bootstrap owner
+                    # who is also established as owner in the proposed trust root.
+                    if not is_readoption:
+                        raise TrustRootError(
+                            "ownerless_baseline",
+                            "baseline has no owner advisor-key; explicit bootstrap re-adoption required",
+                        )
+                    if proposed_goal is None:
+                        raise MalformedRecordError(
+                            "missing_proposed_goal",
+                            "ownerless baseline re-adoption requires proposed_goal",
+                        )
+                    if not bootstrap_owner_keys:
+                        raise TrustRootError(
+                            "missing_bootstrap_authority",
+                            "ownerless baseline re-adoption requires independently established bootstrap_owner_keys",
+                        )
+                    boot_set = set(bootstrap_owner_keys)
+                    if self.host in boot_set:
+                        raise TrustRootError(
+                            "host_key_in_trust_root",
+                            "device host key may never be a bootstrap owner (Item 10)",
+                        )
+                    proposed_roles = extract_baseline_roles(proposed_goal, self.host)
+                    if (
+                        record["signer"] not in boot_set
+                        or proposed_roles.get(record["signer"]) != "owner"
+                    ):
+                        raise TrustRootError(
+                            "signer_not_owner",
+                            "ownerless baseline re-adoption signer must be an authorized bootstrap owner present as owner in proposed trust root",
+                        )
 
             # Narrow Item 18 hold-window override reject!
             if verdict == "reject" and proposed_sha256 in state["pending_holds"]:

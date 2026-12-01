@@ -219,16 +219,28 @@ Observation 2:
    push-apply and the `run` wrapper). Its push-only `apply` path continues to
    refuse `consented` / `local_yes_required: true` goals (`consent_required`).
 2. Step 9 wires `tools/approval_enforce.py` directly into `tools/tendcf_validate.py`
-   (`init --bootstrap-owner-key`, `propose`, `accept`, `enroll-nonce`, `enroll`,
-   `reconcile --applied auto|true|false`, plus `status`/`run` approval-store
-   integrity and baseline parity checks). `reconcile --applied auto` inspects
-   verified `hwm.json`, `current`, and optional `projection_out` to answer
-   `applied_on_device` and fails closed (`reconcile_ambiguous`) on partial or
-   damaged state.
+   (`init --bootstrap-owner-key --rollback-anchor`, `propose`, `accept`,
+   `hold-confirm`, `hold-complete`, `refresh`, `enroll-nonce`, `enroll`,
+   `reconcile --applied auto|true|false`, `recover-nonce`, `recover`, plus
+   strictly non-mutating `status` and `run` approval-store integrity and
+   baseline parity checks). `reconcile --applied auto` inspects verified
+   `hwm.json`, `current`, `approval/actuation-journal.json`, and all promised
+   or supplied `projection_out` / `policy_symlink` targets (idempotently rolling
+   forward verified prepared generations if interrupted after HWM advance,
+   refusing missing or divergent outputs on the baseline branch, and failing
+   closed with `reconcile_ambiguous` or `reconcile_state_mismatch` otherwise).
+   Ordinary power-loss durability (fsynced directories, atomic swaps, and
+   journaled roll-forward) is distinct from rollback resistance: Step 9 refuses
+   same-filesystem file anchors unless explicitly opted into test simulation
+   (`TENDCF_ALLOW_SIMULATED_ANCHOR=1`), requiring an independent rollback
+   domain or hardware `RollbackAnchor` in production; loss of an established
+   approval store requires explicit owner-authenticated recovery
+   (`recover-nonce` + `recover`) and never silently re-provisions.
 3. What remains open for Observation 2 on the device path: running Observation 2
    through `tools/tendcf_validate.py` (`propose`/`accept`/`reconcile`/`run`) on
    a reserved disposable VM with a real reboot or power-off as the interruption
-   and host-side SSH observation.
+   and host-side SSH observation (plus hardware/separate-domain rollback anchor
+   validation beyond ordinary power-loss durability).
 4. Observation 1 on a disposable macOS VM is covered above (`vm_obs1_apply_drift.py`,
    `records/2026-11-30-macos-state1-vm/obs1.json`) with the pinned fork build,
    real `launchd`, and `cf-execd` scheduling. The Linux `systemd` Observation 1
