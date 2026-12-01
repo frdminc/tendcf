@@ -1414,10 +1414,10 @@ class ReplayStore:
         voided_state = _fresh_store_state(self.host, store_generation=next_gen)
         voided_state["voided"] = True
         voided_state["void_reason"] = reason
-        self._two_phase_commit_unlocked(voided_state, count_write=True)
+        self._two_phase_commit_unlocked(voided_state, count_write=True, is_void=True)
 
     def _should_publish_fail_closed_void(self) -> bool:
-        """Return True iff this store is authorized to publish a global fail-closed void to `self.anchor` (R21 H2)."""
+        """Return True iff this store is authorized to publish a global fail-closed void to `self.anchor` (R22 H2 + R21 H2)."""
         fn = getattr(self.anchor, "allows_fail_closed_void", None)
         if callable(fn):
             return bool(fn())
@@ -1432,9 +1432,13 @@ class ReplayStore:
                     self._fail_closed_void_unlocked(
                         "rollback anchor missing while store files exist", anchor_gen=0
                     )
+                    raise StoreRollbackError(
+                        "anchor_missing",
+                        "rollback anchor missing while store exists; all standing grants voided",
+                    )
                 raise StoreRollbackError(
                     "anchor_missing",
-                    "rollback anchor missing while store exists; all standing grants voided",
+                    "rollback anchor missing while store exists (local refusal only; shared anchor was not voided)",
                 )
             raise StoreRollbackError(
                 "store_unprovisioned",
@@ -1448,9 +1452,13 @@ class ReplayStore:
                     "store file missing for anchored generation (store loss or directory rollback)",
                     anchor_gen=anchor_state.store_generation,
                 )
+                raise StoreRollbackError(
+                    "store_missing_rollback",
+                    "anchored replay store file missing; all standing grants and nonces voided",
+                )
             raise StoreRollbackError(
                 "store_missing_rollback",
-                "anchored replay store file missing; all standing grants and nonces voided",
+                "anchored replay store file missing (local refusal only: state directory is not the anchor's active authority; shared anchor was not voided)",
             )
 
         try:
@@ -1473,7 +1481,13 @@ class ReplayStore:
                 self._fail_closed_void_unlocked(
                     f"store unreadable: {exc}", anchor_gen=anchor_state.store_generation
                 )
-            raise StoreRollbackError("store_unreadable", str(exc)) from exc
+                raise StoreRollbackError(
+                    "store_unreadable", f"{exc}; all standing grants and nonces voided"
+                ) from exc
+            raise StoreRollbackError(
+                "store_unreadable",
+                f"{exc} (local refusal only: state directory is not the anchor's active authority; shared anchor was not voided)",
+            ) from exc
 
         # Authenticate bytes BEFORE parsing or trusting any field!
         actual_sha = hashlib.sha256(raw).hexdigest()
@@ -1483,9 +1497,13 @@ class ReplayStore:
                     "store digest mismatch vs rollback anchor",
                     anchor_gen=anchor_state.store_generation,
                 )
+                raise StoreRollbackError(
+                    "store_rollback_detected",
+                    "replay store digest does not match rollback anchor; all standing grants and nonces voided",
+                )
             raise StoreRollbackError(
                 "store_rollback_detected",
-                "replay store digest does not match rollback anchor; all standing grants and nonces voided",
+                "replay store digest does not match rollback anchor (local refusal only: state directory is not the anchor's active authority; shared anchor was not voided)",
             )
 
         try:
@@ -1496,8 +1514,13 @@ class ReplayStore:
                 self._fail_closed_void_unlocked(
                     f"store corrupt: {exc}", anchor_gen=anchor_state.store_generation
                 )
+                raise StoreRollbackError(
+                    "store_corrupt",
+                    f"replay store corrupted/invalid: {exc}; all standing grants and nonces voided",
+                ) from exc
             raise StoreRollbackError(
-                "store_corrupt", f"replay store corrupted/invalid: {exc}"
+                "store_corrupt",
+                f"replay store corrupted/invalid: {exc} (local refusal only: state directory is not the anchor's active authority; shared anchor was not voided)",
             ) from exc
 
         if doc["store_generation"] != anchor_state.store_generation:
@@ -1506,9 +1529,13 @@ class ReplayStore:
                     "store generation mismatch vs rollback anchor",
                     anchor_gen=anchor_state.store_generation,
                 )
+                raise StoreRollbackError(
+                    "store_rollback_detected",
+                    "replay store generation does not match rollback anchor; all standing grants voided",
+                )
             raise StoreRollbackError(
                 "store_rollback_detected",
-                "replay store generation does not match rollback anchor; all standing grants voided",
+                "replay store generation does not match rollback anchor (local refusal only: state directory is not the anchor's active authority; shared anchor was not voided)",
             )
 
         if doc["voided"] and not allow_voided:
@@ -1536,6 +1563,7 @@ class ReplayStore:
         before_anchor_hook: Callable[[], None] | None = None,
         after_commit_hook: Callable[[], None] | None = None,
         count_write: bool = True,
+        is_void: bool = False,
     ) -> None:
         """Crash-safe two-phase commit:
 
@@ -1558,7 +1586,11 @@ class ReplayStore:
         _atomic_write_file(target, raw, before_replace_hook=before_replace_hook)
         if before_anchor_hook is not None:
             before_anchor_hook()
-        self.anchor.write(AnchorState(store_generation=gen, store_sha256=digest))
+        anchor_state = AnchorState(store_generation=gen, store_sha256=digest)
+        if is_void and callable(getattr(self.anchor, "write_void", None)):
+            self.anchor.write_void(anchor_state)
+        else:
+            self.anchor.write(anchor_state)
         if count_write:
             self.write_count += 1
         if after_commit_hook is not None:

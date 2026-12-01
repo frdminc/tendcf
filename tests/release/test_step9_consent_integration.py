@@ -1923,6 +1923,8 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 "baseline_sha256": rn["baseline_sha256"],
                 "hwm_sha256": rn["hwm_sha256"],
                 "recovery_owners_sha256": rn["recovery_owners_sha256"],
+                "target_store_dir_sha256": rn["target_store_dir_sha256"],
+                "target_state_instance_sha256": rn["target_state_instance_sha256"],
             }
         )
         owner_recov = _sign_approval_record(
@@ -13900,6 +13902,560 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         finally:
             release_evt.set()
             holder2.join(timeout=5.0)
+
+    def test_r22_h1_recovery_destination_bound_in_challenge_and_signed_action_with_authorized_move_and_preservation_retain(self) -> None:
+        st_a, anc = self._init_consented_device("state_r22_h1_a")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r22_h1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st_a, rel_dir=r1, proj_out=self.td / "r22_h1_proj.json")
+
+        st_b = self.td / "state_r22_h1_b"
+        shutil.copytree(st_a, st_b, symlinks=True)
+        os.chmod(os.fspath(st_b), 0o700)
+        shutil.rmtree(st_a / "approval")
+        shutil.rmtree(st_b / "approval")
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        t3 = NOW + datetime.timedelta(minutes=10)
+        t4 = NOW + datetime.timedelta(minutes=15)
+
+        # Subcase A: Challenge issued in A binds destination A in briefing & signed action -> delivery in B MUST be refused!
+        ch_a = _DV.issue_recovery_nonce_for_device(st_a, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(ch_a["target_store_dir"], os.path.realpath(os.fspath(st_a / "approval" / "replay-store")))
+        self.assertTrue(isinstance(ch_a["target_store_dir_sha256"], str) and ch_a["target_store_dir_sha256"].startswith("sha256:"))
+        self.assertTrue(isinstance(ch_a["target_state_instance_sha256"], str) and ch_a["target_state_instance_sha256"].startswith("sha256:"))
+
+        rec_a = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch_a["nonce"],
+                "proposed_sha256": ch_a["baseline_sha256"],
+                "briefing_sha256": ch_a["recovery_action_sha256"],
+            },
+        )
+        with self.assertRaises(_DV.DeviceValidateError) as cm_b_steal:
+            _DV.recover_approval_store(
+                st_b,
+                record_bytes=rec_a,
+                recovery_epoch=ch_a["recovery_epoch"],
+                rollback_anchor_path=anc,
+                allow_same_fs_anchor=True,
+                now=t2,
+            )
+        self.assertEqual(cm_b_steal.exception.code, "recovery_destination_mismatch")
+        self.assertFalse((st_b / "approval").exists())
+
+        # Challenge A remains intact and delivers cleanly into A!
+        ok_a = _DV.recover_approval_store(
+            st_a,
+            record_bytes=rec_a,
+            recovery_epoch=ch_a["recovery_epoch"],
+            rollback_anchor_path=anc,
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        self.assertEqual(ok_a["status"], "recovered")
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        w_a = raw_anc.read_witness()
+        assert isinstance(w_a, dict)
+        self.assertEqual(w_a["pinned_store_dir_sha256"], ch_a["target_store_dir_sha256"])
+        self.assertEqual(w_a["pinned_state_instance_sha256"], ch_a["target_state_instance_sha256"])
+
+        # Subcase B: Explicitly authorized move — issue challenge in B, sign, deliver in B -> authority transfers to B!
+        ch_b = _DV.issue_recovery_nonce_for_device(st_b, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t3)
+        self.assertEqual(ch_b["target_store_dir"], os.path.realpath(os.fspath(st_b / "approval" / "replay-store")))
+        rec_b = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch_b["nonce"],
+                "proposed_sha256": ch_b["baseline_sha256"],
+                "briefing_sha256": ch_b["recovery_action_sha256"],
+            },
+        )
+        ok_b = _DV.recover_approval_store(
+            st_b,
+            record_bytes=rec_b,
+            recovery_epoch=ch_b["recovery_epoch"],
+            rollback_anchor_path=anc,
+            allow_same_fs_anchor=True,
+            now=t3,
+        )
+        self.assertEqual(ok_b["status"], "recovered")
+        w_b = raw_anc.read_witness()
+        assert isinstance(w_b, dict)
+        self.assertEqual(w_b["pinned_store_dir_sha256"], ch_b["target_store_dir_sha256"])
+        self.assertEqual(w_b["pinned_state_instance_sha256"], ch_b["target_state_instance_sha256"])
+
+        # Subcase C: Preservation-only ledger repair in B retains B's existing pin verbatim!
+        raw_anc.consumed_nonces_path.write_bytes(b"{corrupt-for-preserve")
+        os.chmod(os.fspath(raw_anc.consumed_nonces_path), 0o600)
+        ch_rep = _DV.issue_recovery_nonce_for_device(
+            st_b,
+            repair_consumed_ledger=True,
+            rollback_anchor_path=anc,
+            allow_same_fs_anchor=True,
+            now=t4,
+        )
+        self.assertTrue(ch_rep["preserve_store"])
+        self.assertEqual(ch_rep["target_store_dir_sha256"], w_b["pinned_store_dir_sha256"])
+        self.assertEqual(ch_rep["target_state_instance_sha256"], w_b["pinned_state_instance_sha256"])
+        rec_rep = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch_rep["nonce"],
+                "proposed_sha256": ch_rep["baseline_sha256"],
+                "briefing_sha256": ch_rep["recovery_action_sha256"],
+            },
+        )
+        ok_rep = _DV.recover_approval_store(
+            st_b,
+            record_bytes=rec_rep,
+            recovery_epoch=ch_rep["recovery_epoch"],
+            repair_consumed_ledger=True,
+            rollback_anchor_path=anc,
+            allow_same_fs_anchor=True,
+            now=t4,
+        )
+        self.assertEqual(ok_rep["status"], "recovered")
+        self.assertTrue(ok_rep["store_preserved"])
+        w_after_rep = raw_anc.read_witness()
+        assert isinstance(w_after_rep, dict)
+        self.assertEqual(w_after_rep["pinned_store_dir_sha256"], w_b["pinned_store_dir_sha256"])
+        self.assertEqual(w_after_rep["pinned_state_instance_sha256"], w_b["pinned_state_instance_sha256"])
+
+    def test_r22_h2_unpinned_r20_witness_refuses_ordinary_use_durably_voids_on_loss_and_migrates_via_owner_signature(self) -> None:
+        g1 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--v1"],
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r1 = _cut_release(self.td / "r22_h2_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(
+            policy_tar_bytes=self.pt,
+            service_cmd=["/usr/bin/demo", "--v2"],
+            owner_key=self.owner_key,
+            advisor_key=self.advisor_key,
+        )
+        r2 = _cut_release(self.td / "r22_h2_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        t2 = NOW + datetime.timedelta(minutes=5)
+        t3 = NOW + datetime.timedelta(minutes=10)
+
+        # Subcase A: R20 witness with live standing grant through loss, observation, and exact restoration!
+        st1, anc1 = self._init_consented_device("state_r22_h2_loss")
+        proj1 = self.td / "r22_h2_proj1.json"
+        p1 = self._adopt_v1(st1, rel_dir=r1, proj_out=proj1)
+        en1 = _DV.issue_enrollment_nonce_for_device(
+            st1,
+            grant_id="r22-h2-grant",
+            mode="standing-approval",
+            covered_signers=[self.advisor_key],
+            grant_class="ordinary",
+            developer_mode=False,
+            ceremony_level="ordinary",
+            not_after="2027-01-01T00:00:00Z",
+            allow_same_fs_anchor=True,
+            now=NOW,
+        )
+        en_rec1 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-enrollment",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "grant_id": "r22-h2-grant",
+                "generation": 1,
+                "grant_state": "active",
+                "nonce": en1["nonce"],
+                "mode": "standing-approval",
+                "covered_signers": [self.advisor_key],
+                "class": "ordinary",
+                "developer_mode": False,
+                "not_after": "2027-01-01T00:00:00Z",
+            },
+        )
+        _DV.enroll_standing_grant(st1, record_bytes=en_rec1, allow_same_fs_anchor=True, now=NOW)
+        self.assertEqual(_DV.get_device_status(st1, allow_same_fs_anchor=True, now=NOW)["approval_store"]["active_grants"], 1)
+
+        # Strip authority pins to simulate an upgraded R20 enrolled witness!
+        w_r20 = json.loads(anc1.read_text(encoding="utf-8"))
+        orig_gen = w_r20["store_generation"]
+        w_r20.pop("pinned_store_dir_sha256", None)
+        w_r20.pop("pinned_state_instance_sha256", None)
+        anc1.write_bytes(_AE.jcs_dumps(w_r20))
+        os.chmod(os.fspath(anc1), 0o600)
+        (st1 / "consent-authority.json").unlink()
+
+        # Before migration, ordinary use on intact R20 witness is refused (`anchor_authority_unpinned`)!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_unp:
+            _DV.propose_release(st1, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_unp.exception.code, "anchor_authority_unpinned")
+
+        # Save exact anchored version file, then simulate loss!
+        vfile = st1 / "approval" / "replay-store" / f"replay-store.v{orig_gen}.json"
+        saved_vbytes = vfile.read_bytes()
+        vfile.unlink()
+
+        # Observation of loss on unpinned R20 witness MUST durably void to `orig_gen + 1` (still unpinned)!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_loss:
+            _DV.propose_release(st1, release_source=r2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_loss.exception.code, "store_missing_rollback")
+        self.assertIn("all standing grants and nonces voided", str(cm_loss.exception).lower())
+        w_after_loss = json.loads(anc1.read_text(encoding="utf-8"))
+        self.assertEqual(w_after_loss["store_generation"], orig_gen + 1)
+        self.assertNotIn("pinned_store_dir_sha256", w_after_loss)
+        self.assertNotIn("pinned_state_instance_sha256", w_after_loss)
+
+        # Restore exact prior version file (with the live standing grant!): grants MUST remain unusable!
+        vfile.write_bytes(saved_vbytes)
+        os.chmod(os.fspath(vfile), 0o600)
+        app_rec = _sign_approval_record(
+            self.advisor_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "standing-application",
+                "host": HOST_KEY,
+                "signer": self.advisor_key,
+                "sig_alg": "ed25519",
+                "grant_id": "r22-h2-grant",
+                "generation": 1,
+                "application_seq": 1,
+                "enrollment_nonce": en1["nonce"],
+                "baseline_sha256": p1["proposed_sha256"],
+                "proposed_sha256": _AE.canonical_sha256(json.loads(g2.decode("utf-8"))),
+                "ceremony_class": "ordinary",
+            },
+        )
+        with self.assertRaises(_DV.DeviceValidateError) as cm_restored:
+            _DV.accept_release(
+                st1,
+                release_source=r2,
+                record_bytes=app_rec,
+                projection_out=proj1,
+                allow_same_fs_anchor=True,
+                now=t2,
+            )
+        self.assertIn(cm_restored.exception.code, ("store_missing_rollback", "store_voided", "store_rollback_detected"))
+        with self.assertRaises(_DV.DeviceValidateError) as cm_mig_fail:
+            _DV.issue_recovery_nonce_for_device(st1, migrate_authority_pin=True, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_mig_fail.exception.code, "store_not_intact_for_migration")
+
+        # Subcase B: Clean intact R20 witness migrates via owner-signed `--migrate-authority-pin` preserving live grant;
+        # byte-identical clone cannot claim authority and gets explicit "local refusal only" error text!
+        st2, anc2 = self._init_consented_device("state_r22_h2_mig")
+        proj2 = self.td / "r22_h2_proj2.json"
+        self._adopt_v1(st2, rel_dir=r1, proj_out=proj2)
+        w2 = json.loads(anc2.read_text(encoding="utf-8"))
+        w2.pop("pinned_store_dir_sha256", None)
+        w2.pop("pinned_state_instance_sha256", None)
+        anc2.write_bytes(_AE.jcs_dumps(w2))
+        os.chmod(os.fspath(anc2), 0o600)
+        (st2 / "consent-authority.json").unlink()
+
+        st2_clone = self.td / "state_r22_h2_mig_clone"
+        shutil.copytree(st2, st2_clone, symlinks=True)
+        os.chmod(os.fspath(st2_clone), 0o700)
+        with self.assertRaises(_DV.DeviceValidateError) as cm_clone_unp:
+            _DV.propose_release(st2_clone, release_source=r2, rollback_anchor_path=anc2, allow_same_fs_anchor=True, now=t2)
+        self.assertEqual(cm_clone_unp.exception.code, "anchor_authority_unpinned")
+
+        ch_mig = _DV.issue_recovery_nonce_for_device(st2, migrate_authority_pin=True, allow_same_fs_anchor=True, now=t2)
+        self.assertTrue(ch_mig["migrate_authority_pin"])
+        self.assertTrue(ch_mig["preserve_store"])
+        rec_mig = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch_mig["nonce"],
+                "proposed_sha256": ch_mig["baseline_sha256"],
+                "briefing_sha256": ch_mig["recovery_action_sha256"],
+            },
+        )
+        ok_mig = _DV.recover_approval_store(
+            st2,
+            record_bytes=rec_mig,
+            recovery_epoch=ch_mig["recovery_epoch"],
+            migrate_authority_pin=True,
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        self.assertEqual(ok_mig["status"], "recovered")
+        self.assertTrue(ok_mig["store_preserved"])
+        # Now ordinary propose in `st2` advances generation; stale `st2_clone` gets explicit local refusal (NOT global void)!
+        ok_prop2 = _DV.propose_release(st2, release_source=r2, allow_same_fs_anchor=True, now=t3)
+        self.assertEqual(ok_prop2["status"], "proposed")
+        with self.assertRaises(_DV.DeviceValidateError) as cm_local:
+            _DV.propose_release(st2_clone, release_source=r2, rollback_anchor_path=anc2, allow_same_fs_anchor=True, now=t3)
+        self.assertEqual(cm_local.exception.code, "store_missing_rollback")
+        msg_local = str(cm_local.exception).lower()
+        self.assertIn("local refusal only", msg_local)
+        self.assertIn("shared anchor was not voided", msg_local)
+        self.assertNotIn("all standing grants and nonces voided", msg_local)
+
+    def test_r22_m1_same_path_different_state_volumes_distinguished_by_instance_pin(self) -> None:
+        same_path, anc = self._init_consented_device("state_r22_m1_same_mountpoint")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r22_m1_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        g2 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v2"], owner_key=self.owner_key)
+        r2 = _cut_release(self.td / "r22_m1_r2", kr=self.kr, release_version=2, policy_tar_bytes=self.pt, goal_bytes=g2)
+        self._adopt_v1(same_path, rel_dir=r1, proj_out=self.td / "r22_m1_proj.json")
+
+        # Snapshot pre-recovery volume to simulate a stale mount in another namespace appearing at the EXACT SAME path!
+        stale_vol = self.td / "r22_m1_stale_vol"
+        active_vol = self.td / "r22_m1_active_vol"
+        shutil.copytree(same_path, stale_vol, symlinks=True)
+        os.chmod(os.fspath(stale_vol), 0o700)
+
+        # Recover active volume at `same_path` (rotating `consent-authority.json` instance token!).
+        shutil.rmtree(same_path / "approval")
+        t2 = NOW + datetime.timedelta(minutes=5)
+        ch = _DV.issue_recovery_nonce_for_device(same_path, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+        rec = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch["nonce"],
+                "proposed_sha256": ch["baseline_sha256"],
+                "briefing_sha256": ch["recovery_action_sha256"],
+            },
+        )
+        ok_rec = _DV.recover_approval_store(
+            same_path,
+            record_bytes=rec,
+            recovery_epoch=ch["recovery_epoch"],
+            rollback_anchor_path=anc,
+            allow_same_fs_anchor=True,
+            now=t2,
+        )
+        self.assertEqual(ok_rec["status"], "recovered")
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        w_win = raw_anc.read_witness()
+        assert isinstance(w_win, dict)
+        win_gen = w_win["store_generation"]
+        win_sha = w_win["store_sha256"]
+
+        # Mount `stale_vol` at the EXACT SAME PATHNAME `same_path` (identical realpath bytes!) and attempt propose!
+        same_path.rename(active_vol)
+        stale_vol.rename(same_path)
+        try:
+            with self.assertRaises(_DV.DeviceValidateError) as cm_same_path:
+                _DV.propose_release(same_path, release_source=r2, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)
+            self.assertEqual(cm_same_path.exception.code, "store_missing_rollback")
+            self.assertIn("local refusal only", str(cm_same_path.exception).lower())
+        finally:
+            same_path.rename(stale_vol)
+            active_vol.rename(same_path)
+
+        # Active volume's exact generation & digest survived untouched (NO global void N+1!), status & propose succeed!
+        w_after = raw_anc.read_witness()
+        assert isinstance(w_after, dict)
+        self.assertEqual(w_after["store_generation"], win_gen)
+        self.assertEqual(w_after["store_sha256"], win_sha)
+        self.assertEqual(_DV.get_device_status(same_path, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)["status"], "ok")
+        self.assertEqual(
+            _DV.propose_release(same_path, release_source=r2, rollback_anchor_path=anc, allow_same_fs_anchor=True, now=t2)["status"],
+            "proposed",
+        )
+
+    def test_r22_m2_surviving_fork_child_does_not_hold_dead_parents_anchor_lock(self) -> None:
+        if not hasattr(os, "fork"):
+            self.skipTest("POSIX os.fork() unavailable")
+        import signal
+        import warnings
+
+        _st, anc = self._init_consented_device("state_r22_m2")
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+
+        r_pid, w_pid = os.pipe()
+        p1 = os.fork()
+        if p1 == 0:
+            # Parent process P1: a background thread acquires `anchor.locked()`, then main thread forks surviving P2,
+            # waits for P2 to report its PID, and terminates abruptly (`os._exit(0)`) WITHOUT releasing the lock!
+            os.close(r_pid)
+            held_evt = threading.Event()
+
+            def _hold_in_other_thread() -> None:
+                with raw_anc.locked(timeout_seconds=2.0):
+                    held_evt.set()
+                    time.sleep(30.0)
+
+            t_hold = threading.Thread(target=_hold_in_other_thread, daemon=True)
+            t_hold.start()
+            if not held_evt.wait(timeout=2.0):
+                os._exit(9)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                p2 = os.fork()
+            if p2 == 0:
+                # Surviving grandchild P2: stays alive without execing or exiting while P1 dies!
+                os.write(w_pid, f"{os.getpid()}\n".encode("ascii"))
+                os.close(w_pid)
+                time.sleep(10.0)
+                os._exit(0)
+            os.close(w_pid)
+            time.sleep(0.05)
+            os._exit(0)
+
+        os.close(w_pid)
+        p2_pid = 0
+        try:
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = os.read(r_pid, 64)
+                if not chunk:
+                    break
+                buf += chunk
+            os.close(r_pid)
+            p2_pid = int(buf.decode("ascii").strip())
+            _wp1, st1_rc = os.waitpid(p1, 0)
+            self.assertTrue(os.WIFEXITED(st1_rc))
+            self.assertEqual(os.WEXITSTATUS(st1_rc), 0)
+            # Confirm grandchild P2 is STILL ALIVE after P1 died!
+            os.kill(p2_pid, 0)
+            # Lock MUST be immediately acquirable even while P2 is still alive (inherited lock fd was closed in P2)!
+            t0 = time.monotonic()
+            with raw_anc.locked(timeout_seconds=0.5):
+                elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.5)
+        finally:
+            if p2_pid > 0:
+                try:
+                    os.kill(p2_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def test_r22_m3_intact_store_overflow_guidance_preserves_digest_bound_repair_target_and_redelivery_succeeds(self) -> None:
+        st, anc = self._init_consented_device("state_r22_m3")
+        g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "r22_m3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
+        self._adopt_v1(st, rel_dir=r1, proj_out=self.td / "r22_m3_proj.json")
+
+        raw_anc = _DV._StrictFileRollbackAnchor(anc, expected_host_key=HOST_KEY)
+        # Seed a corrupt duplicate-entry ledger (`[old_127[0], *old_127]` = 128 elements, 127 unique) so
+        # `--repair-consumed-ledger` recovers all 127 unique nonces + `ch1["nonce"]` = full 128-entry pending ledger!
+        old_127 = [f"{106000 + i:064x}" for i in range(127)]
+        dup_corrupt = _AE.jcs_dumps({"host_key": HOST_KEY, "consumed_nonces": [old_127[0], *old_127]})
+        raw_anc.consumed_nonces_path.write_bytes(dup_corrupt)
+        os.chmod(os.fspath(raw_anc.consumed_nonces_path), 0o600)
+        raw_anc.mark_consumed_ledger_established()
+        expected_target_sha = "sha256:" + hashlib.sha256(dup_corrupt).hexdigest()
+
+        t2 = NOW + datetime.timedelta(minutes=5)
+        t3 = NOW + datetime.timedelta(minutes=10)
+        ch1 = _DV.issue_recovery_nonce_for_device(st, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t2)
+        self.assertTrue(ch1["preserve_store"])
+        self.assertEqual(ch1["target_ledger_sha256"], expected_target_sha)
+        rec1 = _sign_approval_record(
+            self.owner_seed,
+            {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": HOST_KEY,
+                "signer": self.owner_key,
+                "sig_alg": "ed25519",
+                "approval_seq": 1,
+                "verdict": "accept",
+                "ceremony_class": "baseline",
+                "nonce": ch1["nonce"],
+                "proposed_sha256": ch1["baseline_sha256"],
+                "briefing_sha256": ch1["recovery_action_sha256"],
+            },
+        )
+        with self.assertRaises(RuntimeError):
+            _DV.recover_approval_store(
+                st,
+                record_bytes=rec1,
+                recovery_epoch=ch1["recovery_epoch"],
+                repair_consumed_ledger=True,
+                allow_same_fs_anchor=True,
+                now=t2,
+                between_witness_and_ledger_hook=lambda: (_ for _ in ()).throw(RuntimeError("cut before repair ledger")),
+            )
+
+        # Fresh repair challenge hits 129-entry overflow -> guidance MUST tell operator NOT to move/remove the digest-bound ledger!
+        with self.assertRaises(_DV.DeviceValidateError) as cm_ovf:
+            _DV.issue_recovery_nonce_for_device(st, repair_consumed_ledger=True, allow_same_fs_anchor=True, now=t3)
+        self.assertEqual(cm_ovf.exception.code, "consumed_ledger_capacity_exceeded")
+        msg = str(cm_ovf.exception)
+        self.assertIn("do NOT move or remove", msg)
+        self.assertIn(expected_target_sha, msg)
+        self.assertIn("recover --repair-consumed-ledger", msg)
+
+        # Following the exact instruction (keeping live ledger intact in place!) and redelivering `rec1` SUCCEEDS!
+        ok_redel = _DV.recover_approval_store(
+            st,
+            record_bytes=rec1,
+            recovery_epoch=ch1["recovery_epoch"],
+            repair_consumed_ledger=True,
+            allow_same_fs_anchor=True,
+            now=t3,
+        )
+        self.assertEqual(ok_redel["status"], "already_recovered")
+        self.assertEqual(raw_anc.read_consumed_nonces(), [*old_127, ch1["nonce"]])
+        self.assertTrue(raw_anc.read_witness()["last_consumed_recovery"]["ledger_finalized"])
+        self.assertEqual(_DV.get_device_status(st, allow_same_fs_anchor=True, now=t3)["status"], "ok")
+
+    def test_r22_l1_non_utf8_posix_path_bytes_hash_via_fsencode_without_unicode_error(self) -> None:
+        raw_bytes_path = os.fsdecode(b"/tmp/tendcf-nonutf8-\xff-dir/approval/replay-store")
+        anc_obj = _DV._StrictFileRollbackAnchor(
+            self.td / "r22_l1_anc.json",
+            expected_host_key=HOST_KEY,
+            store_dir=raw_bytes_path,
+        )
+        got = anc_obj._store_dir_sha256()
+        expected = "sha256:" + hashlib.sha256(os.fsencode(os.path.realpath(raw_bytes_path))).hexdigest()
+        self.assertEqual(got, expected)
+        # UTF-8 path digest remains identical to UTF-8 encoding!
+        utf8_path = os.path.realpath(os.fspath(self.td)) + "/utf8-caf\u00e9/approval/replay-store"
+        anc_utf8 = _DV._StrictFileRollbackAnchor(
+            self.td / "r22_l1_anc2.json",
+            expected_host_key=HOST_KEY,
+            store_dir=utf8_path,
+        )
+        self.assertEqual(
+            anc_utf8._store_dir_sha256(),
+            "sha256:" + hashlib.sha256(os.path.realpath(utf8_path).encode("utf-8")).hexdigest(),
+        )
 
 
 if __name__ == "__main__":
