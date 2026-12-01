@@ -46,6 +46,7 @@ import dataclasses
 import datetime
 import errno
 import fcntl
+import hashlib
 import hmac
 import importlib.util
 import io
@@ -2661,20 +2662,8 @@ def _consent_marker_path(abs_state: Path) -> Path:
     return abs_state / "consent-enrolled.json"
 
 
-def _proposal_bindings_path(abs_state: Path) -> Path:
-    return abs_state / "approval" / "proposal-bindings.json"
-
-
-def _actuation_journal_path(abs_state: Path) -> Path:
-    return abs_state / "approval" / "actuation-journal.json"
-
-
-def _recovery_nonce_path(abs_state: Path) -> Path:
-    return abs_state / "recovery-nonce.json"
-
-
 def _is_consent_enrolled(abs_state: Path) -> bool:
-    """True when the device has durably enrolled in Step 9 consent enforcement."""
+    """True when the local enrollment marker exists on the state volume."""
     return os.path.lexists(os.fspath(_consent_marker_path(abs_state)))
 
 
@@ -2717,7 +2706,7 @@ def _write_consent_enrolled_marker(
 
 
 def _is_approval_store_present(abs_state: Path) -> bool:
-    """True when Step 9 consent enrollment or any persisted approval store artifact exists."""
+    """True when local Step 9 consent enrollment or any persisted approval store artifact exists."""
     if _is_consent_enrolled(abs_state):
         return True
     _root, store_dir = _approval_paths(abs_state)
@@ -2741,13 +2730,110 @@ def _map_enforcement_error(exc: Exception) -> DeviceValidateError:
     return DeviceValidateError(f"REFUSED: approval error: {exc}", code="approval_error")
 
 
+def _validate_anchor_path_and_parent_nonmutating(
+    abs_state: Path,
+    anchor_path: Path,
+    *,
+    allow_same_fs_anchor: bool = False,
+    create_leaf_dir: bool = False,
+) -> Path:
+    """Validate an independent file rollback anchor path WITHOUT ever chmodding an existing directory (H5 + M1).
+
+    Order of checks (all read-only before any mkdir):
+      1. Absolute path, non-empty filename, no NUL, leaf not a symlink.
+      2. Resolves strictly outside `abs_state`.
+      3. Deepest existing ancestor has `st_dev != abs_state.st_dev` (unless simulation opt-in).
+      4. If `anchor_path.parent` ALREADY exists, verify via `_open_owned_dir_fd(..., require_private=True)`
+         WITHOUT chmodding it (refuses shared/world/group-accessible directories untouched!).
+      5. If `anchor_path.parent` does NOT exist and `create_leaf_dir=True`, require its parent
+         directory to already exist and `os.mkdir(anchor_path.parent, 0o700)` + fsync both dirs.
+    """
+    if not anchor_path.is_absolute():
+        raise DeviceValidateError("REFUSED: rollback anchor path must be absolute", code="rollback_anchor_invalid")
+    if "\x00" in os.fspath(anchor_path) or not anchor_path.name:
+        raise DeviceValidateError("REFUSED: invalid rollback anchor path", code="rollback_anchor_invalid")
+    if os.path.lexists(os.fspath(anchor_path)) and os.path.islink(os.fspath(anchor_path)):
+        raise DeviceValidateError("REFUSED: rollback anchor must not be a symlink", code="anchor_corrupt")
+
+    anc_parent = anchor_path.parent
+    if anc_parent == anchor_path:
+        raise DeviceValidateError("REFUSED: rollback anchor must live in a dedicated private subdirectory", code="rollback_anchor_invalid")
+    if anc_parent.exists():
+        abs_parent = Path(os.path.realpath(os.fspath(anc_parent)))
+    else:
+        abs_parent = anc_parent.resolve(strict=False)
+    resolved_anchor = abs_parent / anchor_path.name
+    if resolved_anchor == abs_state or resolved_anchor.is_relative_to(abs_state):
+        raise DeviceValidateError(
+            "REFUSED: rollback anchor must live strictly outside state_dir (independent rollback domain)",
+            code="rollback_anchor_invalid",
+        )
+
+    # Check filesystem / rollback domain BEFORE creating or touching ANY directory (H5)!
+    probe = anc_parent
+    while not os.path.lexists(os.fspath(probe)):
+        if probe.parent == probe:
+            break
+        probe = probe.parent
+    if not os.path.lexists(os.fspath(probe)):
+        raise DeviceValidateError(f"REFUSED: rollback anchor ancestor missing: {anc_parent}", code="rollback_anchor_unavailable")
+    try:
+        st_state = os.stat(os.fspath(abs_state))
+        st_anc = os.stat(os.fspath(probe))
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot stat rollback anchor ancestor: {exc}", code="rollback_anchor_unavailable") from exc
+    if st_state.st_dev == st_anc.st_dev and not (
+        allow_same_fs_anchor or os.environ.get("TENDCF_ALLOW_SIMULATED_ANCHOR") == "1"
+    ):
+        raise DeviceValidateError(
+            "REFUSED: file rollback anchor shares filesystem/snapshot domain with state_dir (same st_dev); "
+            "mount an independent rollback domain, supply a hardware RollbackAnchor, or opt into test simulation "
+            "with TENDCF_ALLOW_SIMULATED_ANCHOR=1",
+            code="rollback_anchor_same_domain",
+        )
+
+    # H5: Never chmod an existing directory! Require dedicated private 0o700 dir.
+    if os.path.lexists(os.fspath(anc_parent)):
+        try:
+            pfd = _open_owned_dir_fd(anc_parent, label="rollback anchor dir", require_private=True)
+            os.close(pfd)
+        except DeviceValidateError as exc:
+            raise DeviceValidateError(
+                f"REFUSED: rollback anchor parent {anc_parent} must already be an owned private (0700) directory ({exc})",
+                code="rollback_anchor_dir_unsafe",
+            ) from exc
+    elif create_leaf_dir:
+        grandparent = anc_parent.parent
+        if not os.path.lexists(os.fspath(grandparent)):
+            raise DeviceValidateError(
+                f"REFUSED: parent of rollback anchor subdirectory does not exist: {grandparent}",
+                code="rollback_anchor_unavailable",
+            )
+        try:
+            os.mkdir(os.fspath(anc_parent), 0o700)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise DeviceValidateError(f"REFUSED: cannot create rollback anchor subdirectory {anc_parent}: {exc}", code="io_error") from exc
+        pfd = _open_owned_dir_fd(anc_parent, label="rollback anchor dir", require_private=True)
+        try:
+            os.fchmod(pfd, 0o700)
+            os.fsync(pfd)
+        finally:
+            os.close(pfd)
+        _fsync_dir_strict(grandparent)
+    return resolved_anchor
+
+
 class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
-    """Hardened dir-fd, nofollow, nonblocking, owned private file rollback anchor (H2 + M6)."""
+    """Hardened dir-fd, nofollow, nonblocking, host-bound private file rollback anchor (H1 + H2 + H4 + H5 + M6)."""
 
-    def __init__(self, path: Path | str) -> None:
+    def __init__(self, path: Path | str, *, expected_host_key: str | None = None) -> None:
         self.path = Path(path)
+        self.expected_host_key = expected_host_key
 
-    def read(self) -> Any | None:
+    def read_witness(self) -> dict[str, Any] | None:
+        """Read full host-bound anchor witness (returns None iff absent; raises StoreRollbackError on any corruption)."""
         parent = self.path.parent
         if not os.path.lexists(os.fspath(parent)):
             return None
@@ -2775,20 +2861,66 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             doc = _AE.parse_strict_json(raw)
         except _AE.MalformedRecordError as exc:
             raise _AE.StoreRollbackError("anchor_corrupt", f"rollback anchor corrupt: {exc}") from exc
-        if (
-            not isinstance(doc, dict)
-            or set(doc) != {"store_generation", "store_sha256"}
-            or not _AE._is_exact_int(doc.get("store_generation"))
-            or doc["store_generation"] < 0
-            or doc["store_generation"] > _AE.MAX_SAFE_INT
-            or not isinstance(doc.get("store_sha256"), str)
-            or not _AE.RAW_SHA256_HEX_RE.match(doc["store_sha256"])
-        ):
-            raise _AE.StoreRollbackError("anchor_corrupt", "rollback anchor has invalid shape")
+        if not isinstance(doc, dict):
+            raise _AE.StoreRollbackError("anchor_corrupt", "rollback anchor is not a JSON object")
+        allowed = {"store_generation", "store_sha256", "host_key", "recovery_epoch", "recovery_challenge"}
+        if not set(doc).issubset(allowed):
+            raise _AE.StoreRollbackError("anchor_corrupt", f"unexpected rollback anchor keys: {sorted(set(doc) - allowed)}")
+        if "host_key" in doc:
+            hk = doc["host_key"]
+            if not isinstance(hk, str) or not _AE.KEY_ID_RE.match(hk):
+                raise _AE.StoreRollbackError("anchor_corrupt", "invalid host_key in rollback anchor")
+            if self.expected_host_key is not None and not hmac.compare_digest(hk, self.expected_host_key):
+                raise _AE.StoreRollbackError("anchor_host_mismatch", "rollback anchor belongs to a different host")
+        if "recovery_epoch" in doc:
+            re_ep = doc["recovery_epoch"]
+            if not _AE._is_exact_int(re_ep) or re_ep < 0 or re_ep > _AE.MAX_SAFE_INT:
+                raise _AE.StoreRollbackError("anchor_corrupt", "invalid recovery_epoch in rollback anchor")
+        if "recovery_challenge" in doc and doc["recovery_challenge"] is not None:
+            rc = doc["recovery_challenge"]
+            if (
+                not isinstance(rc, dict)
+                or set(rc) != {"epoch", "nonce", "baseline_sha256", "issued_at"}
+                or not _AE._is_exact_int(rc["epoch"])
+                or rc["epoch"] < 1
+                or not isinstance(rc["nonce"], str)
+                or not _AE.NONCE_RE.match(rc["nonce"])
+                or (rc["baseline_sha256"] is not None and (not isinstance(rc["baseline_sha256"], str) or not _AE.SHA256_RE.match(rc["baseline_sha256"])))
+                or not isinstance(rc["issued_at"], str)
+            ):
+                raise _AE.StoreRollbackError("anchor_corrupt", "invalid recovery_challenge in rollback anchor")
+        sg = doc.get("store_generation")
+        ss = doc.get("store_sha256")
+        if sg is not None or ss is not None:
+            if (
+                not _AE._is_exact_int(sg)
+                or sg < 0
+                or sg > _AE.MAX_SAFE_INT
+                or not isinstance(ss, str)
+                or not _AE.RAW_SHA256_HEX_RE.match(ss)
+            ):
+                raise _AE.StoreRollbackError("anchor_corrupt", "rollback anchor has invalid store_generation/store_sha256")
+        elif "recovery_challenge" not in doc:
+            raise _AE.StoreRollbackError("anchor_corrupt", "rollback anchor missing store_generation/store_sha256")
+        return doc
+
+    def read(self) -> Any | None:
+        doc = self.read_witness()
+        if doc is None or doc.get("store_generation") is None:
+            return None
         return _AE.AnchorState(
             store_generation=doc["store_generation"],
             store_sha256=doc["store_sha256"],
         )
+
+    def _write_witness_doc(self, doc: dict[str, Any]) -> None:
+        payload = _AE.jcs_dumps(doc)
+        try:
+            pfd = _open_owned_dir_fd(self.path.parent, label="rollback anchor dir", require_private=True)
+            os.close(pfd)
+            _atomic_write_file_strict(self.path, payload, mode=0o600, check_parent_owner=True)
+        except DeviceValidateError as exc:
+            raise _AE.StoreRollbackError("anchor_write_failed", str(exc)) from exc
 
     def write(self, state: Any) -> None:
         if (
@@ -2799,17 +2931,72 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             or not _AE.RAW_SHA256_HEX_RE.match(state.store_sha256)
         ):
             raise ValueError("invalid AnchorState")
-        payload = _AE.jcs_dumps(
-            {
-                "store_generation": state.store_generation,
-                "store_sha256": state.store_sha256,
-            }
-        )
+        prior = self.read_witness()
+        epoch = int(prior.get("recovery_epoch", 0)) if isinstance(prior, dict) else 0
+        doc: dict[str, Any] = {
+            "store_generation": state.store_generation,
+            "store_sha256": state.store_sha256,
+            "recovery_epoch": epoch,
+            "recovery_challenge": None,
+        }
+        if self.expected_host_key is not None:
+            doc["host_key"] = self.expected_host_key
+        elif isinstance(prior, dict) and "host_key" in prior:
+            doc["host_key"] = prior["host_key"]
+        self._write_witness_doc(doc)
+
+    def issue_recovery_challenge(
+        self,
+        *,
+        nonce: str,
+        baseline_sha256: str | None,
+        issued_at: str,
+        reestablish: bool = False,
+    ) -> int:
+        """Atomically advance recovery_epoch and record single-use recovery challenge in independent anchor (H4)."""
         try:
-            _ensure_owned_private_dir(self.path.parent, mode=0o700, label="rollback anchor dir")
-            _atomic_write_file_strict(self.path, payload, mode=0o600, check_parent_owner=True)
-        except DeviceValidateError as exc:
-            raise _AE.StoreRollbackError("anchor_write_failed", str(exc)) from exc
+            prior = self.read_witness()
+        except _AE.StoreRollbackError:
+            if not reestablish:
+                raise
+            prior = None
+        next_epoch = (int(prior.get("recovery_epoch", 0)) + 1) if isinstance(prior, dict) else 1
+        doc: dict[str, Any] = {
+            "recovery_epoch": next_epoch,
+            "recovery_challenge": {
+                "epoch": next_epoch,
+                "nonce": nonce,
+                "baseline_sha256": baseline_sha256,
+                "issued_at": issued_at,
+            },
+        }
+        if self.expected_host_key is not None:
+            doc["host_key"] = self.expected_host_key
+        if isinstance(prior, dict) and prior.get("store_generation") is not None:
+            doc["store_generation"] = prior["store_generation"]
+            doc["store_sha256"] = prior["store_sha256"]
+        self._write_witness_doc(doc)
+        return next_epoch
+
+    def complete_recovery_commit(self, state: Any, *, expected_epoch: int) -> int:
+        """Atomically verify recovery_epoch, clear challenge, advance epoch, and pin new store generation (H4)."""
+        prior = self.read_witness()
+        if not isinstance(prior, dict) or prior.get("recovery_epoch") != expected_epoch:
+            raise _AE.StoreRollbackError(
+                "recovery_epoch_conflict",
+                f"recovery epoch mismatch (expected {expected_epoch})",
+            )
+        new_epoch = expected_epoch + 1
+        doc: dict[str, Any] = {
+            "store_generation": state.store_generation,
+            "store_sha256": state.store_sha256,
+            "recovery_epoch": new_epoch,
+            "recovery_challenge": None,
+        }
+        if self.expected_host_key is not None:
+            doc["host_key"] = self.expected_host_key
+        self._write_witness_doc(doc)
+        return new_epoch
 
 
 def _resolve_rollback_anchor(
@@ -2817,64 +3004,87 @@ def _resolve_rollback_anchor(
     cfg: DeviceConfig,
     *,
     rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
     create_parent: bool = False,
 ) -> Any:
-    """Resolve an independent monotonic RollbackAnchor strictly outside `<state_dir>` (H2)."""
+    """Resolve an independent monotonic RollbackAnchor strictly outside `<state_dir>` (H2 + H5 + M1)."""
     if rollback_anchor is not None:
-        if not isinstance(rollback_anchor, _AE.RollbackAnchor):
+        is_known_anchor = isinstance(rollback_anchor, _AE.RollbackAnchor) or (
+            callable(getattr(rollback_anchor, "read", None)) and callable(getattr(rollback_anchor, "write", None))
+        )
+        if not is_known_anchor:
             raise DeviceValidateError(
                 "REFUSED: rollback_anchor must implement approval_enforce.RollbackAnchor",
                 code="usage_error",
                 exit_code=EXIT_USAGE,
             )
-        if isinstance(rollback_anchor, (_AE.FileRollbackAnchor, _StrictFileRollbackAnchor)):
-            anc_p = Path(rollback_anchor.path).resolve(strict=False)
-            if anc_p == abs_state or anc_p.is_relative_to(abs_state):
-                raise DeviceValidateError(
-                    "REFUSED: rollback anchor must live strictly outside state_dir",
-                    code="rollback_anchor_invalid",
-                )
+        # M1: Apply the EXACT SAME validations & strict backend to EVERY file-backed anchor
+        # (including FileRollbackAnchor imported under another module name or subclasses exposing `.path`)!
+        is_file_anchor = (
+            isinstance(rollback_anchor, (_AE.FileRollbackAnchor, _StrictFileRollbackAnchor))
+            or any(cls.__name__ == "FileRollbackAnchor" for cls in type(rollback_anchor).__mro__)
+            or isinstance(getattr(rollback_anchor, "path", None), (str, os.PathLike))
+        )
+        if is_file_anchor:
+            resolved = _validate_anchor_path_and_parent_nonmutating(
+                abs_state,
+                Path(rollback_anchor.path),
+                allow_same_fs_anchor=allow_same_fs_anchor,
+                create_leaf_dir=create_parent,
+            )
+            return _StrictFileRollbackAnchor(resolved, expected_host_key=cfg.host_key)
         return rollback_anchor
 
-    if cfg.rollback_anchor_path is None:
+    chosen_path: Path | None = rollback_anchor_path
+    if chosen_path is None and cfg.rollback_anchor_path is not None:
+        chosen_path = Path(cfg.rollback_anchor_path)
+    if chosen_path is None:
         raise DeviceValidateError(
             "REFUSED: Step 9 consent enforcement requires an independent rollback anchor outside state_dir "
-            "(configure `init --rollback-anchor PATH` on an independent rollback domain or supply a hardware RollbackAnchor)",
+            "(configure `init --rollback-anchor PATH` or `configure-consent --rollback-anchor PATH`, or supply a hardware RollbackAnchor)",
             code="rollback_anchor_unavailable",
         )
-    anchor_path = Path(cfg.rollback_anchor_path)
-    if not anchor_path.is_absolute():
-        raise DeviceValidateError("REFUSED: rollback_anchor_path must be absolute", code="rollback_anchor_invalid")
-    anc_parent = anchor_path.parent
-    if anc_parent.exists():
-        abs_parent = Path(os.path.realpath(os.fspath(anc_parent)))
-    else:
-        abs_parent = anc_parent.resolve(strict=False)
-    resolved_anchor = abs_parent / anchor_path.name
-    if resolved_anchor == abs_state or resolved_anchor.is_relative_to(abs_state):
-        raise DeviceValidateError(
-            "REFUSED: rollback anchor must live strictly outside state_dir (independent rollback domain)",
-            code="rollback_anchor_invalid",
-        )
-    if create_parent:
-        _ensure_owned_private_dir(anc_parent, mode=0o700, label="rollback anchor dir")
-    if os.path.lexists(os.fspath(anc_parent)):
-        try:
-            st_state = os.stat(os.fspath(abs_state))
-            st_anc = os.stat(os.fspath(anc_parent))
-        except OSError as exc:
-            raise DeviceValidateError(f"REFUSED: cannot stat rollback anchor parent: {exc}", code="rollback_anchor_unavailable") from exc
-        if st_state.st_dev == st_anc.st_dev and not (
-            allow_same_fs_anchor or os.environ.get("TENDCF_ALLOW_SIMULATED_ANCHOR") == "1"
-        ):
-            raise DeviceValidateError(
-                "REFUSED: file rollback anchor shares filesystem/snapshot domain with state_dir (same st_dev); "
-                "mount an independent rollback domain, supply a hardware RollbackAnchor, or opt into test simulation "
-                "with TENDCF_ALLOW_SIMULATED_ANCHOR=1",
-                code="rollback_anchor_same_domain",
-            )
-    return _StrictFileRollbackAnchor(anchor_path)
+    resolved = _validate_anchor_path_and_parent_nonmutating(
+        abs_state,
+        chosen_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        create_leaf_dir=create_parent,
+    )
+    return _StrictFileRollbackAnchor(resolved, expected_host_key=cfg.host_key)
+
+
+def _check_independent_enrollment_witness(
+    abs_state: Path,
+    cfg: DeviceConfig,
+    *,
+    rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
+    allow_same_fs_anchor: bool = False,
+) -> bool:
+    """Return True if an independent host-specific rollback anchor witnesses prior Step 9 enrollment (H1).
+
+    Consulted BEFORE any push-only branch (`apply`, `run`, `status`, `propose`) so restoring the
+    entire state volume (including `device-config.json`) to a pre-enrollment snapshot can NEVER
+    reopen push-only `apply` while the independent anchor retains enrollment.
+    """
+    if rollback_anchor is None and rollback_anchor_path is None and cfg.rollback_anchor_path is None:
+        return False
+    anchor = _resolve_rollback_anchor(
+        abs_state,
+        cfg,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        create_parent=False,
+    )
+    try:
+        if isinstance(anchor, _StrictFileRollbackAnchor):
+            w = anchor.read_witness()
+            return w is not None and (w.get("store_generation") is not None or int(w.get("recovery_epoch", 0)) > 0)
+        return anchor.read() is not None
+    except _AE.EnforcementError as exc:
+        raise _map_enforcement_error(exc) from exc
 
 
 def _open_approval_store(
@@ -2884,18 +3094,17 @@ def _open_approval_store(
     create_if_missing: bool = False,
     baseline_goal: dict[str, Any] | None = None,
     rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
     now: datetime.datetime | None = None,
     read_only: bool = False,
+    max_store_bytes: int = _AE.MAX_STORE_FILE_BYTES,
 ) -> Any:
     """Open (or explicitly provision) the rollback-protected ReplayStore under `<state_dir>/approval`.
 
-    H1: Once `<state_dir>/consent-enrolled.json` exists (or anchor/version files exist),
-    NEVER silently reprovisions a missing store — fails closed with `approval_store_lost`
-    or `store_missing_rollback` until explicit owner recovery (`recover`).
-    H2: Requires an independent RollbackAnchor strictly outside `<state_dir>`.
-    M1: Fsyncs every newly created directory entry and writes `consent-enrolled.json`
-    only AFTER `ReplayStore.provision()` succeeds.
+    H1: Checks BOTH local enrollment marker AND independent rollback anchor witness.
+    H2/H5/M1: Enforces independent rollback domain without mutating existing parent dirs.
+    M6: Passes `require_private=True` uniformly for both mutating and read-only paths.
     """
     approval_root, store_dir = _approval_paths(abs_state)
     enrolled_marker = _verify_consent_enrolled_marker(abs_state, cfg)
@@ -2905,6 +3114,7 @@ def _open_approval_store(
         abs_state,
         cfg,
         rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
         allow_same_fs_anchor=allow_same_fs_anchor,
         create_parent=(create_if_missing and not enrolled and not read_only),
     )
@@ -2927,29 +3137,36 @@ def _open_approval_store(
     except _AE.EnforcementError as exc:
         raise _map_enforcement_error(exc) from exc
 
-    if enrolled and not has_version_files:
+    independent_enrolled = anchor_state is not None
+    if (enrolled or independent_enrolled) and not has_version_files:
         if anchor_state is not None:
             if not read_only and store_dir_exists:
                 try:
-                    st_obj = _AE.ReplayStore(store_dir, cfg.host_key, anchor=anchor)
+                    st_obj = _AE.ReplayStore(
+                        store_dir,
+                        cfg.host_key,
+                        anchor=anchor,
+                        require_private=True,
+                        max_store_bytes=max_store_bytes,
+                    )
                     with st_obj.locked():
                         st_obj.load_verified_unlocked(allow_voided=False)
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
             raise DeviceValidateError(
-                "REFUSED: Step 9 approval store files missing while consent enrollment & rollback anchor exist; "
-                "explicit owner recovery (`recover`) required",
+                "REFUSED: Step 9 approval store files missing while consent enrollment / rollback anchor exist; "
+                "explicit owner recovery (`recover-nonce` + `recover`) required",
                 code="approval_store_lost",
             )
         raise DeviceValidateError(
             "REFUSED: Step 9 approval store and rollback anchor were lost after consent enrollment; "
-            "explicit owner recovery (`recover`) required",
+            "explicit owner recovery (`recover-nonce` + `recover`) required",
             code="approval_store_lost",
         )
 
     if enrolled and anchor_state is None:
         raise DeviceValidateError(
-            "REFUSED: rollback anchor missing after consent enrollment; explicit owner recovery (`recover`) required",
+            "REFUSED: rollback anchor missing after consent enrollment; explicit owner recovery (`recover-nonce` + `recover`) required",
             code="anchor_missing",
         )
 
@@ -2967,6 +3184,8 @@ def _open_approval_store(
                 cfg.host_key,
                 anchor=anchor,
                 baseline_goal=baseline_goal,
+                require_private=True,
+                max_store_bytes=max_store_bytes,
             )
             os.chmod(os.fspath(store_dir), 0o700)
             _fsync_dir_strict(store_dir)
@@ -2985,7 +3204,13 @@ def _open_approval_store(
     if store_dir_exists:
         os.close(_open_owned_dir_fd(store_dir, label="approval replay-store", require_private=True))
     try:
-        return _AE.ReplayStore(store_dir, cfg.host_key, anchor=anchor)
+        return _AE.ReplayStore(
+            store_dir,
+            cfg.host_key,
+            anchor=anchor,
+            require_private=True,
+            max_store_bytes=max_store_bytes,
+        )
     except _AE.EnforcementError as exc:
         raise _map_enforcement_error(exc) from exc
 
@@ -3021,62 +3246,50 @@ def _check_approval_parity(
     return snap
 
 
-def _load_proposal_bindings(abs_state: Path) -> dict[str, dict[str, Any]]:
-    path = _proposal_bindings_path(abs_state)
-    if not os.path.lexists(os.fspath(path)):
-        return {}
-    raw = _read_owned_state_file(
-        abs_state, ("approval", "proposal-bindings.json"), max_bytes=1024 * 1024, label="proposal-bindings.json"
-    )
-    try:
-        doc = _TUF.parse_canonical_json_bytes(raw, label="proposal-bindings.json")
-    except _TUF.TufReleaseError as exc:
-        raise DeviceValidateError(str(exc), code="integrity_error") from exc
-    if not isinstance(doc, dict) or doc.get("schema_version") != 1 or not isinstance(doc.get("bindings"), dict):
-        raise DeviceValidateError("REFUSED: invalid proposal-bindings.json", code="integrity_error")
-    return dict(doc["bindings"])
-
-
-def _save_proposal_bindings(
-    abs_state: Path,
-    bindings: dict[str, dict[str, Any]],
-    *,
-    outstanding_nonces: Mapping[str, Any] | None = None,
-) -> None:
-    if outstanding_nonces is not None:
-        bindings = {k: v for k, v in bindings.items() if k in outstanding_nonces}
-    payload = _TUF.jcs_bytes({"schema_version": 1, "bindings": bindings})
-    _atomic_write_file_strict(_proposal_bindings_path(abs_state), payload, mode=0o600)
-
-
-def _load_actuation_journal(abs_state: Path) -> dict[str, Any] | None:
-    path = _actuation_journal_path(abs_state)
-    if not os.path.lexists(os.fspath(path)):
+def _resolve_output_abs_path(path: Path | None, *, label: str) -> Path | None:
+    """Resolve an output file/symlink path to an absolute canonical-parent path BEFORE reserving a transaction (M2)."""
+    if path is None:
         return None
-    raw = _read_owned_state_file(
-        abs_state, ("approval", "actuation-journal.json"), max_bytes=262144, label="actuation-journal.json"
-    )
-    try:
-        doc = _TUF.parse_canonical_json_bytes(raw, label="actuation-journal.json")
-    except _TUF.TufReleaseError as exc:
-        raise DeviceValidateError(str(exc), code="integrity_error") from exc
-    if not isinstance(doc, dict) or doc.get("schema_version") != 1:
-        raise DeviceValidateError("REFUSED: invalid actuation-journal.json", code="integrity_error")
-    return doc
+    if "\x00" in os.fspath(path) or not path.name:
+        raise DeviceValidateError(f"REFUSED: invalid {label} path", code="usage_error", exit_code=EXIT_USAGE)
+    abs_p = path if path.is_absolute() else (Path.cwd() / path)
+    parent = abs_p.parent
+    if parent.exists():
+        real_parent = Path(os.path.realpath(os.fspath(parent)))
+    else:
+        real_parent = parent.resolve(strict=False)
+    return real_parent / abs_p.name
 
 
-def _write_actuation_journal(abs_state: Path, journal: dict[str, Any]) -> None:
-    _atomic_write_file_strict(_actuation_journal_path(abs_state), _TUF.jcs_bytes(journal), mode=0o600)
+def _build_device_tx(
+    vc: _VerifiedRelease,
+    *,
+    kind: str,
+    projection_out: Path | None,
+    policy_symlink: Path | None,
+) -> dict[str, Any]:
+    """Build anchored `device_tx` payload embedded inside `pending_actuation` (H3 + H6 + M2)."""
+    abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
+    abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
+    return {
+        "schema_version": 1,
+        "kind": kind,
+        "gen_name": vc.gen_name,
+        "release_version": vc.rel_ver,
+        "targets_sha256": vc.tgt_sha,
+        "goal_sha256": vc.goal_sha,
+        "policy_tar_sha256": vc.policy_sha,
+        "projection_sha256": vc.proj_sha,
+        "next_hwm": vc.verified.next_high_water_mark.to_dict(),
+        "root_rotated": vc.root_rotated,
+        "promised_projection_out": os.fspath(abs_proj) if abs_proj is not None else None,
+        "promised_policy_symlink": os.fspath(abs_pol) if abs_pol is not None else None,
+        "prior_projection_existed": (abs_proj is not None and os.path.lexists(os.fspath(abs_proj))),
+        "prior_policy_symlink_existed": (abs_pol is not None and os.path.lexists(os.fspath(abs_pol))),
+    }
 
 
-def _clear_actuation_journal_and_prepared(abs_state: Path, *, actuation_id: str | None = None) -> None:
-    jpath = _actuation_journal_path(abs_state)
-    if os.path.lexists(os.fspath(jpath)):
-        try:
-            os.unlink(os.fspath(jpath))
-            _fsync_dir_strict(jpath.parent)
-        except OSError:
-            pass
+def _clear_prepared_generations(abs_state: Path, *, actuation_id: str | None = None) -> None:
     gen_root = abs_state / "gen"
     if gen_root.exists():
         for name in list(os.listdir(os.fspath(gen_root))):
@@ -3087,9 +3300,11 @@ def _clear_actuation_journal_and_prepared(abs_state: Path, *, actuation_id: str 
                 shutil.rmtree(os.fspath(gen_root / name), ignore_errors=True)
 
 
-def _extract_managed_domains(goal_doc: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+def _extract_managed_domains(goal_doc: Mapping[str, Any]) -> tuple[list[str], list[str], list[str]]:
+    """Classify domains into `(managed, deliberately_unmanaged, not_yet_migrated)` (M5)."""
     domains = goal_doc.get("domains", {})
     managed: list[str] = []
+    deliberately_unmanaged: list[str] = []
     not_migrated: list[str] = []
     if isinstance(domains, Mapping):
         for dom_name in sorted(domains.keys()):
@@ -3097,9 +3312,11 @@ def _extract_managed_domains(goal_doc: Mapping[str, Any]) -> tuple[list[str], li
             cov = dom_obj.get("coverage") if isinstance(dom_obj, Mapping) else None
             if cov == "not-yet-migrated":
                 not_migrated.append(dom_name)
+            elif cov == "deliberately-unmanaged":
+                deliberately_unmanaged.append(dom_name)
             else:
                 managed.append(dom_name)
-    return managed, not_migrated
+    return managed, deliberately_unmanaged, not_migrated
 
 
 def _get_device_boot_epoch() -> str:
@@ -3142,7 +3359,7 @@ def _resolve_mono_and_boot_epoch(
 
 
 def _count_live_grants(snap: Mapping[str, Any], *, now: datetime.datetime) -> tuple[int, int, int]:
-    """Count `(active_live, tombstoned, total)` grants matching `approval_enforce.py` liveness rules (L1)."""
+    """Count `(active_live, tombstoned, total)` grants using exact `approval_enforce.py` expiry boundary (`now > exp_dt`; L1)."""
     grants = snap.get("grants", {})
     if not isinstance(grants, Mapping):
         return 0, 0, 0
@@ -3161,13 +3378,121 @@ def _count_live_grants(snap: Mapping[str, Any], *, now: datetime.datetime) -> tu
         not_after = scope.get("not_after") if isinstance(scope, Mapping) else None
         if not_after is not None:
             try:
-                exp_dt = _AE._parse_internal_utc_timestamp(not_after, field="not_after")
+                exp_dt = _AE.parse_utc_timestamp(not_after, field="not_after")
             except _AE.EnforcementError:
                 continue
-            if now >= exp_dt:
+            # L1: Exact boundary parity with ApprovalEnforcer._is_expired (`now > expiry_dt`).
+            if now > exp_dt:
                 continue
         active_live += 1
     return active_live, tombstoned, total
+
+
+def configure_device_consent(
+    state_dir: Path,
+    *,
+    rollback_anchor_path: Path | None = None,
+    bootstrap_owner_keys: Sequence[str] | None = None,
+    lock_timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Upgrade an existing Step 6 installation with Step 9 consent configuration while preserving root/HWM/current (M3)."""
+    if rollback_anchor_path is None and bootstrap_owner_keys is None:
+        raise DeviceValidateError(
+            "REFUSED: configure-consent requires --rollback-anchor and/or --bootstrap-owner-key",
+            code="usage_error",
+            exit_code=EXIT_USAGE,
+        )
+    abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+        cfg = _load_device_config(abs_state)
+        # Verify existing root/HWM/current integrity untouched before editing config.
+        hwm_path = abs_state / "hwm.json"
+        hwm = None
+        if os.path.lexists(os.fspath(hwm_path)):
+            hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+            try:
+                hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+            except _TUF.TufReleaseError as exc:
+                raise DeviceValidateError(str(exc), code="integrity_error") from exc
+        _load_effective_root_for_hwm(abs_state, hwm)
+        current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
+
+        if _is_approval_store_present(abs_state) or _is_consent_enrolled(abs_state):
+            raise DeviceValidateError(
+                "REFUSED: cannot alter rollback anchor or bootstrap_owner_keys after Step 9 consent enrollment",
+                code="already_enrolled",
+            )
+        if cfg.rollback_anchor_path is not None and rollback_anchor_path is not None:
+            raise DeviceValidateError(
+                "REFUSED: rollback_anchor_path is already configured on this device",
+                code="already_configured",
+            )
+
+        new_anchor_str = cfg.rollback_anchor_path
+        if rollback_anchor_path is not None:
+            if not rollback_anchor_path.is_absolute():
+                raise DeviceValidateError(
+                    "REFUSED: --rollback-anchor must be an absolute path outside state_dir",
+                    code="usage_error",
+                    exit_code=EXIT_USAGE,
+                )
+            if "\x00" in os.fspath(rollback_anchor_path) or not rollback_anchor_path.name:
+                raise DeviceValidateError("REFUSED: invalid --rollback-anchor path", code="usage_error", exit_code=EXIT_USAGE)
+            if os.path.lexists(os.fspath(rollback_anchor_path)) and os.path.islink(os.fspath(rollback_anchor_path)):
+                raise DeviceValidateError("REFUSED: --rollback-anchor must not be a symlink", code="integrity_error")
+            anc_parent = rollback_anchor_path.parent
+            abs_anc_parent = Path(os.path.realpath(os.fspath(anc_parent))) if anc_parent.exists() else anc_parent.resolve(strict=False)
+            resolved_anchor = abs_anc_parent / rollback_anchor_path.name
+            if resolved_anchor == abs_state or resolved_anchor.is_relative_to(abs_state):
+                raise DeviceValidateError(
+                    "REFUSED: --rollback-anchor must live strictly outside state_dir",
+                    code="rollback_anchor_invalid",
+                    exit_code=EXIT_USAGE,
+                )
+            new_anchor_str = os.fspath(resolved_anchor)
+
+        new_boot_keys = cfg.bootstrap_owner_keys
+        if bootstrap_owner_keys is not None:
+            if current is not None:
+                prior_roles = _extract_baseline_roles_or_empty(current[2], cfg.host_key)
+                if any(r == "owner" for r in prior_roles.values()):
+                    raise DeviceValidateError(
+                        "REFUSED: cannot change bootstrap_owner_keys when active baseline already has owner advisor-keys",
+                        code="already_enrolled",
+                    )
+            parsed_boot: list[str] = []
+            seen_boot: set[str] = set()
+            for raw_k in bootstrap_owner_keys:
+                vk = _validate_ed25519_key(raw_k, label="bootstrap_owner_key")
+                if vk == cfg.host_key:
+                    raise DeviceValidateError(
+                        "REFUSED: device host_key may never be a bootstrap owner key",
+                        code="usage_error",
+                        exit_code=EXIT_USAGE,
+                    )
+                if vk not in seen_boot:
+                    seen_boot.add(vk)
+                    parsed_boot.append(vk)
+            new_boot_keys = tuple(sorted(parsed_boot))
+
+        new_cfg = DeviceConfig(
+            host_id=cfg.host_id,
+            host_key=cfg.host_key,
+            max_schema_version=cfg.max_schema_version,
+            expected_supervisor=cfg.expected_supervisor,
+            created_at=cfg.created_at,
+            bootstrap_owner_keys=new_boot_keys,
+            rollback_anchor_path=new_anchor_str,
+        )
+        _atomic_write_file_strict(abs_state / "device-config.json", _TUF.jcs_bytes(new_cfg.to_dict()), mode=0o600)
+        return {
+            "status": "configured",
+            "state_dir": str(abs_state),
+            "host_id": new_cfg.host_id,
+            "host_key": new_cfg.host_key,
+            "bootstrap_owner_keys": list(new_cfg.bootstrap_owner_keys),
+            "rollback_anchor_path": new_cfg.rollback_anchor_path,
+        }
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3555,30 +3880,6 @@ def _commit_verified_generation_locked(
         _fsync_dir_strict(stage_dir)
         _fsync_dir_strict(gen_root)
 
-        if actuation_id is not None:
-            prior_proj_existed = projection_out is not None and os.path.lexists(os.fspath(projection_out))
-            prior_pol_existed = policy_symlink is not None and os.path.lexists(os.fspath(policy_symlink))
-            _write_actuation_journal(
-                abs_state,
-                {
-                    "schema_version": 1,
-                    "actuation_id": actuation_id,
-                    "gen_name": vc.gen_name,
-                    "release_version": vc.rel_ver,
-                    "targets_sha256": vc.tgt_sha,
-                    "goal_sha256": vc.goal_sha,
-                    "policy_tar_sha256": vc.policy_sha,
-                    "projection_sha256": vc.proj_sha,
-                    "next_hwm": vc.verified.next_high_water_mark.to_dict(),
-                    "root_rotated": vc.root_rotated,
-                    "prepared_dir": prepared_name,
-                    "promised_projection_out": os.fspath(projection_out) if projection_out is not None else None,
-                    "promised_policy_symlink": os.fspath(policy_symlink) if policy_symlink is not None else None,
-                    "prior_projection_existed": prior_proj_existed,
-                    "prior_policy_symlink_existed": prior_pol_existed,
-                },
-            )
-
         hwm_commit_started = True
         _commit_root_and_hwm()
         if after_hwm_hook is not None:
@@ -3626,13 +3927,17 @@ def verify_and_apply_release(
     projection_out: Path | None = None,
     policy_symlink: Path | None = None,
     revoked_versions: Sequence[int] = (),
+    rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
+    allow_same_fs_anchor: bool = False,
     lock_timeout: float = 30.0,
     record_rejects: bool = True,
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
     """Verify a signed TUF release (directory or per-host bundle) and atomically apply it to `<state_dir>`."""
-    current_time = now or datetime.datetime.now(datetime.timezone.utc)
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
+    abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
 
     with _staged_release_dir(
         abs_state,
@@ -3642,6 +3947,7 @@ def verify_and_apply_release(
         lock_timeout=lock_timeout,
     ) as (cfg_pre, release_dir, exclude_name):
         with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+            current_time = now or datetime.datetime.now(datetime.timezone.utc)
             if not dry_run:
                 _cleanup_abandoned_staging(
                     abs_state / "staging",
@@ -3649,13 +3955,22 @@ def verify_and_apply_release(
                     nonblocking=True,
                 )
             try:
-                # H1: Once Step 9 consent enforcement has enrolled this host (marker or store artifacts),
-                # push-only `apply` MUST fail closed even if `<state_dir>/approval` was deleted!
-                if not dry_run and _is_approval_store_present(abs_state):
-                    raise DeviceValidateError(
-                        "REFUSED: device is enrolled in Step 9 consent enforcement; use `propose` + `accept` (or `refresh`/`recover`) instead of push-only `apply`",
-                        code="consent_required",
-                    )
+                cfg_now = _load_device_config(abs_state)
+                # H1: Consult BOTH local enrollment state AND independent rollback anchor witness
+                # BEFORE taking any push-only branch (survives full state-volume restore!).
+                if not dry_run:
+                    if _is_approval_store_present(abs_state) or _check_independent_enrollment_witness(
+                        abs_state,
+                        cfg_now,
+                        rollback_anchor=rollback_anchor,
+                        rollback_anchor_path=rollback_anchor_path,
+                        allow_same_fs_anchor=allow_same_fs_anchor,
+                    ):
+                        raise DeviceValidateError(
+                            "REFUSED: device is enrolled in Step 9 consent enforcement (local state or independent rollback anchor witness); "
+                            "use `propose` + `accept` (or `refresh`/`recover`) instead of push-only `apply`",
+                            code="consent_required",
+                        )
                 vc = _verify_release_under_lock(
                     abs_state,
                     cfg_pre=cfg_pre,
@@ -3674,8 +3989,8 @@ def verify_and_apply_release(
                     abs_state,
                     vc,
                     current_time=current_time,
-                    projection_out=projection_out,
-                    policy_symlink=policy_symlink,
+                    projection_out=abs_proj,
+                    policy_symlink=abs_pol,
                 )
             except DeviceValidateError as err:
                 if record_rejects and not dry_run and err.code not in ("lock_timeout", "usage_error"):
@@ -3695,7 +4010,7 @@ def render_change_briefing(
     diff: dict[str, Any] | None,
     ceremony_class: str,
 ) -> tuple[dict[str, Any], str]:
-    """Build a deterministic, pure-stdlib Step 9 briefing document and its JCS SHA-256 digest (H3 + H4)."""
+    """Build a deterministic, pure-stdlib Step 9 briefing document and its JCS SHA-256 digest (H3 + H4 + M5)."""
     is_first = baseline_goal is None
     baseline_sha = _AE.canonical_sha256(baseline_goal) if baseline_goal is not None else None
     proposed_sha = _AE.canonical_sha256(vc.goal_doc)
@@ -3708,7 +4023,7 @@ def render_change_briefing(
     ]
     initial_scope: dict[str, Any] | None = None
     if is_first:
-        managed_domains, not_migrated_domains = _extract_managed_domains(vc.goal_doc)
+        managed_domains, delib_unmanaged_domains, not_migrated_domains = _extract_managed_domains(vc.goal_doc)
         scope_domains: dict[str, Any] = {}
         entry_lines: list[str] = []
         raw_domains = vc.goal_doc.get("domains", {})
@@ -3731,12 +4046,17 @@ def render_change_briefing(
             }
         initial_scope = {
             "managed_domains": managed_domains,
+            "deliberately_unmanaged_domains": delib_unmanaged_domains,
             "not_yet_migrated_domains": not_migrated_domains,
             "domains": scope_domains,
         }
         summary_lines.append(
             f"Initial managed domains ({len(managed_domains)}): {', '.join(managed_domains)}"
         )
+        if delib_unmanaged_domains:
+            summary_lines.append(
+                f"Deliberately-unmanaged domains ({len(delib_unmanaged_domains)}): {', '.join(delib_unmanaged_domains)}"
+            )
         if not_migrated_domains:
             summary_lines.append(
                 f"Not-yet-migrated domains ({len(not_migrated_domains)}): {', '.join(not_migrated_domains)}"
@@ -3855,15 +4175,16 @@ def propose_release(
     confirmed_domains: Sequence[str] | None = None,
     is_readoption: bool = False,
     rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
+    max_store_bytes: int = _AE.MAX_STORE_FILE_BYTES,
     lock_timeout: float = 30.0,
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
-    """Step 9 `propose`: verify TUF + goal file, compute authoritative diff + briefing, and issue a single-use nonce.
+    """Step 9 `propose`: verify TUF + goal file, compute authoritative diff + briefing, and issue an anchor-bound nonce.
 
     Never promotes `current`, `hwm.json`, `trusted-root.json`, or `projection_out`.
     """
-    current_time = now or datetime.datetime.now(datetime.timezone.utc)
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
 
     with _staged_release_dir(
@@ -3874,6 +4195,8 @@ def propose_release(
         lock_timeout=lock_timeout,
     ) as (cfg_pre, release_dir, exclude_name):
         with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+            # H7: Sample production UTC clock inside lock at the decision point!
+            current_time = now or datetime.datetime.now(datetime.timezone.utc)
             _cleanup_abandoned_staging(
                 abs_state / "staging",
                 exclude_name=exclude_name,
@@ -3888,7 +4211,18 @@ def propose_release(
                 enforce_push_only_consent=False,
             )
 
-            enrolled_or_consented = _is_consent_enrolled(abs_state) or _goal_requires_local_consent(vc.prior_goal_doc)
+            indep_enrolled = _check_independent_enrollment_witness(
+                abs_state,
+                vc.cfg,
+                rollback_anchor=rollback_anchor,
+                rollback_anchor_path=rollback_anchor_path,
+                allow_same_fs_anchor=allow_same_fs_anchor,
+            )
+            enrolled_or_consented = (
+                _is_consent_enrolled(abs_state)
+                or indep_enrolled
+                or _goal_requires_local_consent(vc.prior_goal_doc)
+            )
             host_content_identical = (
                 vc.prior_meta is not None
                 and not vc.current_damaged
@@ -3901,16 +4235,16 @@ def propose_release(
             proposed_sha = _AE.canonical_sha256(vc.goal_doc)
             baseline_sha = _AE.canonical_sha256(baseline_goal) if baseline_goal is not None else None
 
-            # H1: If already enrolled or consented baseline, ALWAYS validate existing approval store FIRST
-            # (never skip store-loss detection on current-release or unchanged-content proposals!).
             if enrolled_or_consented or _is_approval_store_present(abs_state):
                 store = _open_approval_store(
                     abs_state,
                     vc.cfg,
                     create_if_missing=False,
                     rollback_anchor=rollback_anchor,
+                    rollback_anchor_path=rollback_anchor_path,
                     allow_same_fs_anchor=allow_same_fs_anchor,
                     now=current_time,
+                    max_store_bytes=max_store_bytes,
                 )
                 _check_approval_parity(store, vc.prior_goal_doc, allow_pending=False)
                 if host_content_identical:
@@ -3927,7 +4261,6 @@ def propose_release(
                         "requires_consent": _goal_requires_local_consent(vc.goal_doc),
                     }
             else:
-                # H6: Side-effect-free no-change proposal BEFORE provisioning!
                 if host_content_identical:
                     needs_meta_refresh = (
                         not vc.same_release_as_hwm
@@ -3941,13 +4274,12 @@ def propose_release(
                         "proposed_sha256": proposed_sha,
                         "requires_consent": _goal_requires_local_consent(vc.goal_doc),
                     }
-                # H6: Verify owner adoptability BEFORE irreversibly provisioning the Step 9 store!
                 _validate_owner_adoptability_before_provision(vc, is_readoption=is_readoption)
 
-            # H4: Validate first-adoption confirmed_domains (if supplied at propose) BEFORE touching disk!
+            # H4 + M5: Validate first-adoption confirmed_domains against managed domains only!
             norm_confirmed: list[str] | None = None
             if baseline_goal is None:
-                actual_managed, _not_mig = _extract_managed_domains(vc.goal_doc)
+                actual_managed, _delib_unmanaged, _not_mig = _extract_managed_domains(vc.goal_doc)
                 if confirmed_domains is not None:
                     norm_confirmed = sorted(set(confirmed_domains))
                     if norm_confirmed != actual_managed:
@@ -3956,7 +4288,6 @@ def propose_release(
                             code="initial_domains_mismatch",
                         )
 
-            # Compute diff & ceremony class BEFORE provisioning so empty_diff / invalid diff never provisions a store!
             if baseline_goal is None:
                 diff = None
                 ceremony_class = "baseline"
@@ -3985,8 +4316,10 @@ def propose_release(
                     create_if_missing=True,
                     baseline_goal=vc.prior_goal_doc,
                     rollback_anchor=rollback_anchor,
+                    rollback_anchor_path=rollback_anchor_path,
                     allow_same_fs_anchor=allow_same_fs_anchor,
                     now=current_time,
+                    max_store_bytes=max_store_bytes,
                 )
                 _check_approval_parity(store, vc.prior_goal_doc, allow_pending=False)
 
@@ -3997,19 +4330,8 @@ def propose_release(
                 diff=diff,
                 ceremony_class=ceremony_class,
             )
-            try:
-                nonce = enforcer.issue_per_change_nonce(
-                    proposed_sha256=proposed_sha,
-                    ceremony_class=ceremony_class,
-                    now_utc=current_time,
-                )
-            except _AE.EnforcementError as exc:
-                raise _map_enforcement_error(exc) from exc
-
-            # H3: Bind issued nonce to exact proposed release identity & briefing digest.
-            snap_after = store.inspect_readonly(allow_voided=False, require_private=True)
-            bindings = _load_proposal_bindings(abs_state)
-            bindings[nonce] = {
+            # H2: Commit exact release binding directly inside the anchored ReplayStore nonce entry!
+            release_binding = {
                 "targets_version": vc.rel_ver,
                 "targets_sha256": vc.tgt_sha,
                 "policy_tar_sha256": vc.policy_sha,
@@ -4019,11 +4341,15 @@ def propose_release(
                 "is_readoption": bool(is_readoption),
                 "confirmed_domains": norm_confirmed,
             }
-            _save_proposal_bindings(
-                abs_state,
-                bindings,
-                outstanding_nonces=snap_after.get("outstanding_nonces", {}),
-            )
+            try:
+                nonce = enforcer.issue_per_change_nonce(
+                    proposed_sha256=proposed_sha,
+                    ceremony_class=ceremony_class,
+                    now_utc=current_time,
+                    release_binding=release_binding,
+                )
+            except _AE.EnforcementError as exc:
+                raise _map_enforcement_error(exc) from exc
 
             return {
                 **vc.result_base,
@@ -4051,7 +4377,9 @@ def accept_release(
     revoked_versions: Sequence[int] = (),
     confirmed_domains: Sequence[str] | None = None,
     rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
+    max_store_bytes: int = _AE.MAX_STORE_FILE_BYTES,
     lock_timeout: float = 30.0,
     record_rejects: bool = True,
     now: datetime.datetime | None = None,
@@ -4068,8 +4396,10 @@ def accept_release(
     before_publish_hook: Any | None = None,
 ) -> dict[str, Any]:
     """Step 9 `accept`: verify signed TUF release, enforce signed approval record via `approval_enforce.py`, and activate atomically."""
-    current_time = now or datetime.datetime.now(datetime.timezone.utc)
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    # M2: Resolve any relative output paths to canonical-parent absolute paths BEFORE reserving transaction!
+    abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
+    abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
 
     with _staged_release_dir(
         abs_state,
@@ -4079,6 +4409,8 @@ def accept_release(
         lock_timeout=lock_timeout,
     ) as (cfg_pre, release_dir, exclude_name):
         with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+            # H7: Sample production UTC clock inside lock at the decision point!
+            current_time = now or datetime.datetime.now(datetime.timezone.utc)
             _cleanup_abandoned_staging(
                 abs_state / "staging",
                 exclude_name=exclude_name,
@@ -4111,8 +4443,10 @@ def accept_release(
                     vc.cfg,
                     create_if_missing=False,
                     rollback_anchor=rollback_anchor,
+                    rollback_anchor_path=rollback_anchor_path,
                     allow_same_fs_anchor=allow_same_fs_anchor,
                     now=current_time,
+                    max_store_bytes=max_store_bytes,
                 )
                 snap_before = _check_approval_parity(store, vc.prior_goal_doc, allow_pending=False)
 
@@ -4125,7 +4459,7 @@ def accept_release(
                     except _AE.EnforcementError as exc:
                         raise _map_enforcement_error(exc) from exc
 
-                # H3 & H4: Pre-consumption verification for per-change records (preserving Item 18 hold-override reject!).
+                # H2, H3, H4, M5: Pre-consumption verification for per-change records (preserving Item 18 hold-override reject!).
                 if record_kind == "per-change":
                     is_hold_override_reject = (
                         rec_shape["verdict"] == "reject"
@@ -4134,9 +4468,8 @@ def accept_release(
                     if not is_hold_override_reject:
                         if vc.prior_goal_doc is None:
                             expected_cc = "baseline"
-                            # H4: First-adoption accept MUST explicitly confirm the managed domain surface!
                             if rec_shape["verdict"] == "accept":
-                                actual_managed, _not_mig = _extract_managed_domains(vc.goal_doc)
+                                actual_managed, _delib_unmanaged, _not_mig = _extract_managed_domains(vc.goal_doc)
                                 if not confirmed_domains:
                                     raise DeviceValidateError(
                                         f"REFUSED: first adoption accept requires explicit --confirmed-domain enumeration "
@@ -4170,9 +4503,20 @@ def accept_release(
                                     "REFUSED: signed briefing_sha256 does not match authoritative briefing for this release",
                                     code="briefing_sha256_mismatch",
                                 )
-                        bindings = _load_proposal_bindings(abs_state)
-                        binding = bindings.get(rec_shape["nonce"])
-                        if binding is not None:
+                        # H2: REQUIRE anchored release_binding inside the outstanding nonce record!
+                        out_nonces = snap_before.get("outstanding_nonces", {})
+                        matched_entry = None
+                        for nk, nval in out_nonces.items():
+                            if hmac.compare_digest(nk.encode("utf-8"), rec_shape["nonce"].encode("utf-8")):
+                                matched_entry = nval
+                                break
+                        if matched_entry is not None:
+                            binding = matched_entry.get("release_binding")
+                            if not isinstance(binding, dict):
+                                raise DeviceValidateError(
+                                    "REFUSED: outstanding nonce is missing required anchored release_binding",
+                                    code="missing_release_binding",
+                                )
                             if (
                                 binding.get("targets_version") != vc.rel_ver
                                 or not hmac.compare_digest(str(binding.get("targets_sha256", "")), vc.tgt_sha)
@@ -4183,6 +4527,14 @@ def accept_release(
                                     "REFUSED: release identity does not match the release proposed for this nonce",
                                     code="proposal_release_mismatch",
                                 )
+
+                # H6 + M2: Embed authenticated transaction metadata & absolute output paths in anchored pending_actuation!
+                device_tx = _build_device_tx(
+                    vc,
+                    kind="release_activation",
+                    projection_out=abs_proj,
+                    policy_symlink=abs_pol,
+                )
 
                 commit_result_box: list[dict[str, Any]] = []
                 actuation_id_box: list[str | None] = [None]
@@ -4197,8 +4549,8 @@ def accept_release(
                             abs_state,
                             vc,
                             current_time=current_time,
-                            projection_out=projection_out,
-                            policy_symlink=policy_symlink,
+                            projection_out=abs_proj,
+                            policy_symlink=abs_pol,
                             actuation_id=act_id,
                             after_hwm_hook=after_hwm_hook,
                             after_gen_rename_hook=after_gen_rename_hook,
@@ -4221,22 +4573,14 @@ def accept_release(
                             now_utc=current_time,
                             bootstrap_owner_keys=vc.cfg.bootstrap_owner_keys,
                             is_readoption=is_readoption,
+                            device_tx=device_tx,
                             before_replace_hook=before_replace_hook,
                             before_anchor_hook=before_anchor_hook,
                             before_apply_hook=before_apply_hook,
                             before_publish_hook=before_publish_hook,
                         )
                         if res.decision == "applied":
-                            _clear_actuation_journal_and_prepared(abs_state, actuation_id=actuation_id_box[0])
-                        snap_after = store.inspect_readonly(allow_voided=False, require_private=True)
-                        bindings_after = _load_proposal_bindings(abs_state)
-                        if bindings_after:
-                            _save_proposal_bindings(
-                                abs_state,
-                                bindings_after,
-                                outstanding_nonces=snap_after.get("outstanding_nonces", {}),
-                            )
-                        if res.decision == "applied":
+                            _clear_prepared_generations(abs_state, actuation_id=actuation_id_box[0])
                             committed = commit_result_box[0] if commit_result_box else vc.result_base
                             return {
                                 **committed,
@@ -4268,13 +4612,14 @@ def accept_release(
                         boot_epoch=eff_epoch,
                         display_confirmed=display_confirmed,
                         is_readoption=is_readoption,
+                        device_tx=device_tx,
                         before_replace_hook=before_replace_hook,
                         before_anchor_hook=before_anchor_hook,
                         before_apply_hook=before_apply_hook,
                         before_publish_hook=before_publish_hook,
                     )
                     if app_res.decision == "applied":
-                        _clear_actuation_journal_and_prepared(abs_state, actuation_id=actuation_id_box[0])
+                        _clear_prepared_generations(abs_state, actuation_id=actuation_id_box[0])
                         committed = commit_result_box[0] if commit_result_box else vc.result_base
                         return {
                             **committed,
@@ -4322,14 +4667,15 @@ def issue_enrollment_nonce_for_device(
     hold_seconds: int | None = None,
     not_after: str | None = None,
     rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
     lock_timeout: float = 30.0,
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
-    """Issue a single-use standing-enrollment ceremony nonce against `<state_dir>/approval`."""
-    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    """Issue a single-use standing-enrollment ceremony nonce against `<state_dir>/approval` (M7: validates BEFORE provisioning)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+        current_time = now or datetime.datetime.now(datetime.timezone.utc)
         cfg = _load_device_config(abs_state)
         hwm_path = abs_state / "hwm.json"
         if not os.path.lexists(os.fspath(hwm_path)):
@@ -4344,15 +4690,34 @@ def issue_enrollment_nonce_for_device(
             raise DeviceValidateError("REFUSED: standing-enrollment requires an active baseline generation", code="no_applied_baseline")
         prior_goal_doc = current[2]
 
-        enrolled_or_consented = _is_consent_enrolled(abs_state) or _goal_requires_local_consent(prior_goal_doc)
-        if not enrolled_or_consented and not _is_approval_store_present(abs_state):
-            # H6: Refuse provisioning on an ownerless Step 6 baseline!
-            prior_roles = _extract_baseline_roles_or_empty(prior_goal_doc, cfg.host_key)
-            if not any(r == "owner" for r in prior_roles.values()):
-                raise DeviceValidateError(
-                    "REFUSED: active baseline has no owner advisor-key; cannot enroll standing grants or provision Step 9 store",
-                    code="ownerless_baseline",
-                )
+        # M7: Validate the COMPLETE enrollment scope, signers, ceremony rank, and baseline roles
+        # BEFORE provisioning the Step 9 approval store or writing any enrollment marker!
+        try:
+            _AE.ApprovalEnforcer.validate_enrollment_nonce_request(
+                host=cfg.host_key,
+                grant_id=grant_id,
+                mode=mode,
+                covered_signers=list(covered_signers),
+                grant_class=grant_class,
+                developer_mode=developer_mode,
+                ceremony_level=ceremony_level,
+                hold_seconds=hold_seconds,
+                not_after=not_after,
+                baseline_goal=prior_goal_doc,
+            )
+        except _AE.EnforcementError as exc:
+            raise _map_enforcement_error(exc) from exc
+
+        indep_enrolled = _check_independent_enrollment_witness(
+            abs_state,
+            cfg,
+            rollback_anchor=rollback_anchor,
+            rollback_anchor_path=rollback_anchor_path,
+            allow_same_fs_anchor=allow_same_fs_anchor,
+        )
+        enrolled_or_consented = (
+            _is_consent_enrolled(abs_state) or indep_enrolled or _goal_requires_local_consent(prior_goal_doc)
+        )
 
         store = _open_approval_store(
             abs_state,
@@ -4360,6 +4725,7 @@ def issue_enrollment_nonce_for_device(
             create_if_missing=(not enrolled_or_consented),
             baseline_goal=prior_goal_doc,
             rollback_anchor=rollback_anchor,
+            rollback_anchor_path=rollback_anchor_path,
             allow_same_fs_anchor=allow_same_fs_anchor,
             now=current_time,
         )
@@ -4387,15 +4753,16 @@ def enroll_standing_grant(
     *,
     record_bytes: bytes,
     rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
     lock_timeout: float = 30.0,
     record_rejects: bool = True,
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
     """Process a signed `standing-enrollment` (active grant, Option B redelivery, or revocation)."""
-    current_time = now or datetime.datetime.now(datetime.timezone.utc)
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+        current_time = now or datetime.datetime.now(datetime.timezone.utc)
         try:
             cfg = _load_device_config(abs_state)
             hwm_path = abs_state / "hwm.json"
@@ -4415,6 +4782,7 @@ def enroll_standing_grant(
                 cfg,
                 create_if_missing=False,
                 rollback_anchor=rollback_anchor,
+                rollback_anchor_path=rollback_anchor_path,
                 allow_same_fs_anchor=allow_same_fs_anchor,
                 now=current_time,
             )
@@ -4437,32 +4805,33 @@ def enroll_standing_grant(
             raise
 
 
-def confirm_hold_display_for_device(
+def render_hold_briefing_for_device(
     state_dir: Path,
     *,
     release_source: Path | bytes,
     is_bundle: bool = False,
     revoked_versions: Sequence[int] = (),
     rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
     lock_timeout: float = 30.0,
     now: datetime.datetime | None = None,
-    now_mono: float | None = None,
-    boot_epoch: str | None = None,
 ) -> dict[str, Any]:
-    """Step 9 `hold-confirm`: verify TUF release, render briefing, and start/reset monotonic hold timer (M3)."""
-    current_time = now or datetime.datetime.now(datetime.timezone.utc)
-    eff_mono, eff_epoch = _resolve_mono_and_boot_epoch(now_mono, boot_epoch)
+    """Step 9 `hold-show`: read-only TUF verification + authoritative briefing render for a pending hold (H7).
+
+    Does NOT start the hold window timer; caller displays the briefing and then invokes
+    `hold-confirm --briefing-sha256 <briefing_sha256>` upon trusted display acknowledgment.
+    """
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
     with _staged_release_dir(
         abs_state,
         release_source=release_source,
         is_bundle=is_bundle,
-        read_only=False,
+        read_only=True,
         lock_timeout=lock_timeout,
-    ) as (cfg_pre, release_dir, exclude_name):
+    ) as (cfg_pre, release_dir, _exclude_name):
         with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
-            _cleanup_abandoned_staging(abs_state / "staging", exclude_name=exclude_name, nonblocking=True)
+            current_time = now or datetime.datetime.now(datetime.timezone.utc)
             vc = _verify_release_under_lock(
                 abs_state,
                 cfg_pre=cfg_pre,
@@ -4476,11 +4845,18 @@ def confirm_hold_display_for_device(
                 vc.cfg,
                 create_if_missing=False,
                 rollback_anchor=rollback_anchor,
+                rollback_anchor_path=rollback_anchor_path,
                 allow_same_fs_anchor=allow_same_fs_anchor,
-                now=current_time,
+                read_only=True,
             )
-            _check_approval_parity(store, vc.prior_goal_doc, allow_pending=False)
+            snap = _check_approval_parity(store, vc.prior_goal_doc, allow_pending=False, read_only=True)
             proposed_sha = _AE.canonical_sha256(vc.goal_doc)
+            hold = snap.get("pending_holds", {}).get(proposed_sha)
+            if not isinstance(hold, dict):
+                raise DeviceValidateError(
+                    f"REFUSED: no pending hold exists for {proposed_sha!r}",
+                    code="no_pending_hold",
+                )
             diff = None
             ceremony_class = "baseline"
             if vc.prior_goal_doc is not None:
@@ -4495,6 +4871,91 @@ def confirm_hold_display_for_device(
                 diff=diff,
                 ceremony_class=ceremony_class,
             )
+            return {
+                **vc.result_base,
+                "status": "hold_briefing",
+                "hold_id": hold.get("hold_id"),
+                "hold_seconds": hold.get("hold_seconds"),
+                "displayed": bool(hold.get("displayed")),
+                "proposed_sha256": proposed_sha,
+                "briefing_sha256": briefing_sha,
+                "briefing": briefing_doc,
+            }
+
+
+def confirm_hold_display_for_device(
+    state_dir: Path,
+    *,
+    release_source: Path | bytes,
+    briefing_sha256: str,
+    is_bundle: bool = False,
+    revoked_versions: Sequence[int] = (),
+    rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
+    allow_same_fs_anchor: bool = False,
+    lock_timeout: float = 30.0,
+    now: datetime.datetime | None = None,
+    now_mono: float | None = None,
+    boot_epoch: str | None = None,
+) -> dict[str, Any]:
+    """Step 9 `hold-confirm`: bind display acknowledgment to exact verified `briefing_sha256` and sample clock at locked decision point (H7)."""
+    if not isinstance(briefing_sha256, str) or not _AE.SHA256_RE.match(briefing_sha256):
+        raise DeviceValidateError(
+            "REFUSED: hold-confirm requires a valid --briefing-sha256 from `hold-show`",
+            code="usage_error",
+            exit_code=EXIT_USAGE,
+        )
+    abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    with _staged_release_dir(
+        abs_state,
+        release_source=release_source,
+        is_bundle=is_bundle,
+        read_only=False,
+        lock_timeout=lock_timeout,
+    ) as (cfg_pre, release_dir, exclude_name):
+        with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+            current_time = now or datetime.datetime.now(datetime.timezone.utc)
+            _cleanup_abandoned_staging(abs_state / "staging", exclude_name=exclude_name, nonblocking=True)
+            vc = _verify_release_under_lock(
+                abs_state,
+                cfg_pre=cfg_pre,
+                release_dir=release_dir,
+                revoked_versions=revoked_versions,
+                current_time=current_time,
+                enforce_push_only_consent=False,
+            )
+            store = _open_approval_store(
+                abs_state,
+                vc.cfg,
+                create_if_missing=False,
+                rollback_anchor=rollback_anchor,
+                rollback_anchor_path=rollback_anchor_path,
+                allow_same_fs_anchor=allow_same_fs_anchor,
+                now=current_time,
+            )
+            _check_approval_parity(store, vc.prior_goal_doc, allow_pending=False)
+            proposed_sha = _AE.canonical_sha256(vc.goal_doc)
+            diff = None
+            ceremony_class = "baseline"
+            if vc.prior_goal_doc is not None:
+                try:
+                    diff = _AE.compute_authoritative_diff(vc.prior_goal_doc, vc.goal_doc, vc.cfg.host_key)
+                    ceremony_class, _classes = _AE.analyze_diff_classes(diff)
+                except _AE.EnforcementError as exc:
+                    raise _map_enforcement_error(exc) from exc
+            briefing_doc, expected_briefing_sha = render_change_briefing(
+                vc,
+                baseline_goal=vc.prior_goal_doc,
+                diff=diff,
+                ceremony_class=ceremony_class,
+            )
+            if not hmac.compare_digest(briefing_sha256, expected_briefing_sha):
+                raise DeviceValidateError(
+                    "REFUSED: acknowledged briefing_sha256 does not match authoritative briefing for this held release",
+                    code="briefing_sha256_mismatch",
+                )
+            # H7: Sample production monotonic clock & boot epoch INSIDE lock AFTER all verification!
+            eff_mono, eff_epoch = _resolve_mono_and_boot_epoch(now_mono, boot_epoch)
             enforcer = _AE.ApprovalEnforcer(vc.cfg.host_key, store)
             try:
                 enforcer.confirm_hold_displayed(proposed_sha, now_mono=eff_mono, boot_epoch=eff_epoch)
@@ -4505,7 +4966,7 @@ def confirm_hold_display_for_device(
                 "status": "hold_displayed",
                 "proposed_sha256": proposed_sha,
                 "boot_epoch": eff_epoch,
-                "briefing_sha256": briefing_sha,
+                "briefing_sha256": expected_briefing_sha,
                 "briefing": briefing_doc,
             }
 
@@ -4519,6 +4980,7 @@ def complete_hold_for_device(
     policy_symlink: Path | None = None,
     revoked_versions: Sequence[int] = (),
     rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
     lock_timeout: float = 30.0,
     record_rejects: bool = True,
@@ -4531,10 +4993,10 @@ def complete_hold_for_device(
     after_current_swap_hook: Any | None = None,
     before_publish_hook: Any | None = None,
 ) -> dict[str, Any]:
-    """Step 9 `hold-complete`: re-verify TUF release + hold window invariants and atomically activate (M3)."""
-    current_time = now or datetime.datetime.now(datetime.timezone.utc)
-    eff_mono, eff_epoch = _resolve_mono_and_boot_epoch(now_mono, boot_epoch)
+    """Step 9 `hold-complete`: re-verify TUF release + hold window invariants at locked clock and activate atomically (H7 + M3)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
+    abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
     with _staged_release_dir(
         abs_state,
         release_source=release_source,
@@ -4543,6 +5005,9 @@ def complete_hold_for_device(
         lock_timeout=lock_timeout,
     ) as (cfg_pre, release_dir, exclude_name):
         with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+            # H7: Sample production UTC + monotonic clocks INSIDE lock at the decision point!
+            current_time = now or datetime.datetime.now(datetime.timezone.utc)
+            eff_mono, eff_epoch = _resolve_mono_and_boot_epoch(now_mono, boot_epoch)
             _cleanup_abandoned_staging(abs_state / "staging", exclude_name=exclude_name, nonblocking=True)
             try:
                 vc = _verify_release_under_lock(
@@ -4558,6 +5023,7 @@ def complete_hold_for_device(
                     vc.cfg,
                     create_if_missing=False,
                     rollback_anchor=rollback_anchor,
+                    rollback_anchor_path=rollback_anchor_path,
                     allow_same_fs_anchor=allow_same_fs_anchor,
                     now=current_time,
                 )
@@ -4571,6 +5037,12 @@ def complete_hold_for_device(
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
                 proposed_sha = _AE.canonical_sha256(vc.goal_doc)
+                device_tx = _build_device_tx(
+                    vc,
+                    kind="release_activation",
+                    projection_out=abs_proj,
+                    policy_symlink=abs_pol,
+                )
 
                 commit_result_box: list[dict[str, Any]] = []
                 actuation_id_box: list[str | None] = [None]
@@ -4585,8 +5057,8 @@ def complete_hold_for_device(
                             abs_state,
                             vc,
                             current_time=current_time,
-                            projection_out=projection_out,
-                            policy_symlink=policy_symlink,
+                            projection_out=abs_proj,
+                            policy_symlink=abs_pol,
                             actuation_id=act_id,
                             after_hwm_hook=after_hwm_hook,
                             after_gen_rename_hook=after_gen_rename_hook,
@@ -4603,13 +5075,14 @@ def complete_hold_for_device(
                         now_utc=current_time,
                         now_mono=eff_mono,
                         boot_epoch=eff_epoch,
+                        device_tx=device_tx,
                         before_apply_hook=before_apply_hook,
                         before_publish_hook=before_publish_hook,
                     )
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
                 if app_res.decision == "applied":
-                    _clear_actuation_journal_and_prepared(abs_state, actuation_id=actuation_id_box[0])
+                    _clear_prepared_generations(abs_state, actuation_id=actuation_id_box[0])
                     committed = commit_result_box[0] if commit_result_box else vc.result_base
                     return {
                         **committed,
@@ -4648,14 +5121,21 @@ def refresh_metadata_for_device(
     policy_symlink: Path | None = None,
     revoked_versions: Sequence[int] = (),
     rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
     lock_timeout: float = 30.0,
     record_rejects: bool = True,
     now: datetime.datetime | None = None,
+    before_apply_hook: Any | None = None,
+    after_hwm_hook: Any | None = None,
+    after_gen_rename_hook: Any | None = None,
+    after_current_swap_hook: Any | None = None,
+    before_publish_hook: Any | None = None,
 ) -> dict[str, Any]:
-    """Verified metadata-only TUF refresh / fleet-only release advance when host goal & policy are byte-identical (M4)."""
-    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    """Verified metadata-only TUF refresh / fleet-only release advance under anchored roll-forward transaction (H3 + M4)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
+    abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
     with _staged_release_dir(
         abs_state,
         release_source=release_source,
@@ -4664,6 +5144,7 @@ def refresh_metadata_for_device(
         lock_timeout=lock_timeout,
     ) as (cfg_pre, release_dir, exclude_name):
         with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+            current_time = now or datetime.datetime.now(datetime.timezone.utc)
             _cleanup_abandoned_staging(abs_state / "staging", exclude_name=exclude_name, nonblocking=True)
             try:
                 vc = _verify_release_under_lock(
@@ -4679,12 +5160,26 @@ def refresh_metadata_for_device(
                         "REFUSED: metadata-only refresh requires a healthy active baseline generation",
                         code="no_applied_baseline",
                     )
-                if _is_approval_store_present(abs_state) or _goal_requires_local_consent(vc.prior_goal_doc):
+                indep_enrolled = _check_independent_enrollment_witness(
+                    abs_state,
+                    vc.cfg,
+                    rollback_anchor=rollback_anchor,
+                    rollback_anchor_path=rollback_anchor_path,
+                    allow_same_fs_anchor=allow_same_fs_anchor,
+                )
+                enrolled_mode = (
+                    _is_approval_store_present(abs_state)
+                    or indep_enrolled
+                    or _goal_requires_local_consent(vc.prior_goal_doc)
+                )
+                store = None
+                if enrolled_mode:
                     store = _open_approval_store(
                         abs_state,
                         vc.cfg,
                         create_if_missing=False,
                         rollback_anchor=rollback_anchor,
+                        rollback_anchor_path=rollback_anchor_path,
                         allow_same_fs_anchor=allow_same_fs_anchor,
                         now=current_time,
                     )
@@ -4700,12 +5195,63 @@ def refresh_metadata_for_device(
                         "REFUSED: release changes host goal, policy tree, or projection; metadata-only refresh forbidden (use `propose` + `accept`)",
                         code="consent_required",
                     )
+
+                if store is not None and not (vc.same_release_as_hwm and vc.current_already_matches):
+                    # H3: Wrap fleet-only release advancement inside the anchored pending_actuation transaction
+                    # so power loss between HWM advance and `current` swap can roll forward cleanly via `reconcile`!
+                    device_tx = _build_device_tx(
+                        vc,
+                        kind="metadata_refresh",
+                        projection_out=abs_proj,
+                        policy_symlink=abs_pol,
+                    )
+                    commit_result_box: list[dict[str, Any]] = []
+                    actuation_id_box: list[str | None] = [None]
+
+                    def _actuate_refresh(_approved_goal: dict[str, Any]) -> None:
+                        cur_snap = store.inspect_readonly(allow_voided=False, require_private=True)
+                        pa_now = cur_snap.get("pending_actuation")
+                        act_id = pa_now["actuation_id"] if isinstance(pa_now, dict) else None
+                        actuation_id_box[0] = act_id
+                        commit_result_box.append(
+                            _commit_verified_generation_locked(
+                                abs_state,
+                                vc,
+                                current_time=current_time,
+                                projection_out=abs_proj,
+                                policy_symlink=abs_pol,
+                                actuation_id=act_id,
+                                after_hwm_hook=after_hwm_hook,
+                                after_gen_rename_hook=after_gen_rename_hook,
+                                after_current_swap_hook=after_current_swap_hook,
+                            )
+                        )
+
+                    enforcer = _AE.ApprovalEnforcer(vc.cfg.host_key, store, apply_callback=_actuate_refresh)
+                    try:
+                        enforcer.run_metadata_refresh_actuation(
+                            proposed_goal=vc.goal_doc,
+                            device_tx=device_tx,
+                            now_utc=current_time,
+                            before_apply_hook=before_apply_hook,
+                            before_publish_hook=before_publish_hook,
+                        )
+                    except _AE.EnforcementError as exc:
+                        raise _map_enforcement_error(exc) from exc
+                    _clear_prepared_generations(abs_state, actuation_id=actuation_id_box[0])
+                    committed = commit_result_box[0] if commit_result_box else dict(vc.result_base)
+                    committed["status"] = "metadata_advanced"
+                    return committed
+
                 committed = _commit_verified_generation_locked(
                     abs_state,
                     vc,
                     current_time=current_time,
-                    projection_out=projection_out,
-                    policy_symlink=policy_symlink,
+                    projection_out=abs_proj,
+                    policy_symlink=abs_pol,
+                    after_hwm_hook=after_hwm_hook,
+                    after_gen_rename_hook=after_gen_rename_hook,
+                    after_current_swap_hook=after_current_swap_hook,
                 )
                 if not vc.same_release_as_hwm:
                     committed["status"] = "metadata_advanced"
@@ -4719,13 +5265,17 @@ def refresh_metadata_for_device(
 def issue_recovery_nonce_for_device(
     state_dir: Path,
     *,
+    rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
+    allow_same_fs_anchor: bool = False,
+    reestablish_anchor: bool = False,
     lock_timeout: float = 30.0,
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
-    """Issue a single-use device recovery challenge nonce for explicit owner recovery after approval store loss/voiding (H1)."""
-    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    """Issue a single-use, epoch-bound recovery challenge persisted in the INDEPENDENT rollback anchor (H4)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+        current_time = now or datetime.datetime.now(datetime.timezone.utc)
         cfg = _load_device_config(abs_state)
         hwm_path = abs_state / "hwm.json"
         hwm = None
@@ -4737,21 +5287,37 @@ def issue_recovery_nonce_for_device(
                 raise DeviceValidateError(str(exc), code="integrity_error") from exc
         current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
         baseline_sha = _AE.canonical_sha256(current[2]) if current is not None else None
+        anchor = _resolve_rollback_anchor(
+            abs_state,
+            cfg,
+            rollback_anchor=rollback_anchor,
+            rollback_anchor_path=rollback_anchor_path,
+            allow_same_fs_anchor=allow_same_fs_anchor,
+            create_parent=reestablish_anchor,
+        )
+        if not hasattr(anchor, "issue_recovery_challenge"):
+            raise DeviceValidateError(
+                "REFUSED: rollback anchor backend does not support epoch-bound recovery challenges",
+                code="rollback_anchor_unsupported",
+            )
         nonce = secrets.token_hex(24)
-        rec = {
-            "schema_version": 1,
-            "host_id": cfg.host_id,
-            "host_key": cfg.host_key,
-            "nonce": nonce,
-            "baseline_sha256": baseline_sha,
-            "issued_at": _TUF.format_utc_timestamp(current_time),
-        }
-        _atomic_write_file_strict(_recovery_nonce_path(abs_state), _TUF.jcs_bytes(rec), mode=0o600)
+        issued_at = _TUF.format_utc_timestamp(current_time)
+        try:
+            epoch = anchor.issue_recovery_challenge(
+                nonce=nonce,
+                baseline_sha256=baseline_sha,
+                issued_at=issued_at,
+                reestablish=reestablish_anchor,
+            )
+        except _AE.EnforcementError as exc:
+            raise _map_enforcement_error(exc) from exc
         return {
             "status": "issued",
             "host_key": cfg.host_key,
             "nonce": nonce,
+            "recovery_epoch": epoch,
             "baseline_sha256": baseline_sha,
+            "issued_at": issued_at,
         }
 
 
@@ -4759,36 +5325,58 @@ def recover_approval_store(
     state_dir: Path,
     *,
     record_bytes: bytes,
+    recovery_epoch: int | None = None,
     rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
     lock_timeout: float = 30.0,
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
-    """Explicit owner-authenticated recovery after approval store loss, rollback, or voiding (H1).
+    """Explicit owner-authenticated recovery bound to the independent rollback anchor's recovery epoch (H1 + H4).
 
-    Requires a fresh device recovery nonce (`recover-nonce`) and an Ed25519-signed baseline
-    `per-change` acceptance record signed by an authorized baseline owner (or bootstrap owner
-    when no owner baseline exists), bound to the verified `current` baseline hash. Clears all
-    standing grants and outstanding nonces and re-establishes an intact rollback-anchored store.
+    Never reads recovery challenges from the rollbackable state volume. Verifies the active
+    challenge in the independent anchor, verifies the owner's Ed25519 signature bound to
+    `(host_key, recovery_epoch, nonce, verified_baseline_sha256)`, writes a clean void-cleared
+    store generation, and atomically advances `recovery_epoch` + clears `recovery_challenge`
+    in the independent anchor so replaying pre-recovery state can NEVER authorize a second reset.
     """
-    current_time = now or datetime.datetime.now(datetime.timezone.utc)
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+        current_time = now or datetime.datetime.now(datetime.timezone.utc)
         cfg = _load_device_config(abs_state)
-        rnonce_path = _recovery_nonce_path(abs_state)
-        if not os.path.lexists(os.fspath(rnonce_path)):
+        anchor = _resolve_rollback_anchor(
+            abs_state,
+            cfg,
+            rollback_anchor=rollback_anchor,
+            rollback_anchor_path=rollback_anchor_path,
+            allow_same_fs_anchor=allow_same_fs_anchor,
+            create_parent=False,
+        )
+        if not hasattr(anchor, "read_witness") or not hasattr(anchor, "complete_recovery_commit"):
             raise DeviceValidateError(
-                "REFUSED: recovery requires a fresh device challenge nonce (`recover-nonce`)",
+                "REFUSED: rollback anchor backend does not support epoch-bound recovery",
+                code="rollback_anchor_unsupported",
+            )
+        # H4: NEVER swallow anchor corruption as absence!
+        try:
+            witness = anchor.read_witness()
+        except _AE.EnforcementError as exc:
+            raise _map_enforcement_error(exc) from exc
+        if not isinstance(witness, dict) or not isinstance(witness.get("recovery_challenge"), dict):
+            raise DeviceValidateError(
+                "REFUSED: no active recovery challenge in independent rollback anchor (run `recover-nonce` first)",
                 code="recovery_nonce_missing",
             )
-        rnonce_raw = _read_owned_state_file(abs_state, ("recovery-nonce.json",), max_bytes=65536, label="recovery-nonce.json")
-        try:
-            rnonce_doc = _TUF.parse_canonical_json_bytes(rnonce_raw, label="recovery-nonce.json")
-        except _TUF.TufReleaseError as exc:
-            raise DeviceValidateError(str(exc), code="integrity_error") from exc
-        expected_nonce = rnonce_doc.get("nonce")
-        if not isinstance(expected_nonce, str) or not _AE.NONCE_RE.match(expected_nonce):
-            raise DeviceValidateError("REFUSED: corrupt recovery-nonce.json", code="integrity_error")
+        challenge = witness["recovery_challenge"]
+        active_epoch = int(challenge["epoch"])
+        if witness.get("recovery_epoch") != active_epoch:
+            raise DeviceValidateError("REFUSED: rollback anchor recovery_epoch mismatch", code="recovery_epoch_conflict")
+        if recovery_epoch is not None and recovery_epoch != active_epoch:
+            raise DeviceValidateError(
+                f"REFUSED: supplied recovery_epoch {recovery_epoch} != active anchor epoch {active_epoch}",
+                code="recovery_epoch_conflict",
+            )
+        expected_nonce = str(challenge["nonce"])
 
         hwm_path = abs_state / "hwm.json"
         hwm = None
@@ -4801,6 +5389,11 @@ def recover_approval_store(
         current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
         current_goal_doc = current[2] if current is not None else None
         expected_baseline_sha = _AE.canonical_sha256(current_goal_doc) if current_goal_doc is not None else None
+        if challenge.get("baseline_sha256") != expected_baseline_sha:
+            raise DeviceValidateError(
+                "REFUSED: verified current baseline changed since recovery challenge issuance",
+                code="recovery_baseline_mismatch",
+            )
 
         # Authenticate owner-signed recovery record.
         try:
@@ -4818,6 +5411,21 @@ def recover_approval_store(
                 raise DeviceValidateError("REFUSED: recovery record nonce mismatch", code="invalid_nonce")
             if expected_baseline_sha is not None and not hmac.compare_digest(record["proposed_sha256"], expected_baseline_sha):
                 raise DeviceValidateError("REFUSED: recovery record proposed_sha256 mismatches active current generation", code="proposed_sha256_mismatch")
+            # Bind distinct recovery action + anchor epoch when briefing_sha256 is present (or always check exact action digest if signed).
+            recovery_action_sha = _AE.canonical_sha256(
+                {
+                    "action": "owner_store_recovery",
+                    "host": cfg.host_key,
+                    "recovery_epoch": active_epoch,
+                    "nonce": expected_nonce,
+                    "baseline_sha256": expected_baseline_sha,
+                }
+            )
+            if "briefing_sha256" in record and not hmac.compare_digest(record["briefing_sha256"], recovery_action_sha):
+                raise DeviceValidateError(
+                    "REFUSED: recovery record briefing_sha256 does not bind this recovery epoch and action",
+                    code="recovery_epoch_conflict",
+                )
             _AE.verify_record_signature(record)
         except _AE.EnforcementError as exc:
             raise _map_enforcement_error(exc) from exc
@@ -4835,29 +5443,18 @@ def recover_approval_store(
                 code="signer_not_owner",
             )
 
-        anchor = _resolve_rollback_anchor(
-            abs_state,
-            cfg,
-            rollback_anchor=rollback_anchor,
-            allow_same_fs_anchor=allow_same_fs_anchor,
-            create_parent=True,
-        )
         approval_root, store_dir = _approval_paths(abs_state)
         _ensure_owned_private_dir(approval_root, mode=0o700, label="approval")
         _ensure_owned_private_dir(store_dir, mode=0o700, label="approval replay-store")
 
-        try:
-            anchor_state = anchor.read()
-        except _AE.EnforcementError:
-            anchor_state = None
-
-        store = _AE.ReplayStore(store_dir, cfg.host_key, anchor=anchor)
+        prior_gen = witness.get("store_generation")
+        store = _AE.ReplayStore(store_dir, cfg.host_key, anchor=anchor, require_private=True)
         try:
             with store.locked():
-                if anchor_state is not None:
-                    # Attempt normal voided recovery first; if store files were wiped/tampered, advance cleanly from anchor_gen + 1.
+                existing = None
+                if prior_gen is not None:
                     try:
-                        existing = store.load_verified_unlocked(allow_voided=True)
+                        existing = store.inspect_readonly(allow_voided=True, require_private=True)
                     except _AE.StoreRollbackError:
                         existing = None
                     if existing is not None and existing.get("pending_actuation") is not None:
@@ -4870,29 +5467,26 @@ def recover_approval_store(
                             "REFUSED: approval store is intact and not voided; recovery is unnecessary",
                             code="store_not_voided",
                         )
-                    # Re-read anchor after possible fail-closed voiding inside load_verified_unlocked.
-                    latest_anchor = anchor.read()
-                    next_gen = (latest_anchor.store_generation + 1) if latest_anchor is not None else (anchor_state.store_generation + 1)
-                    recovered = _AE._fresh_store_state(
-                        cfg.host_key,
-                        store_generation=next_gen,
-                        applied_baseline_goal=current_goal_doc,
-                    )
-                    if existing is not None:
-                        recovered["grants"] = {
-                            gid: g for gid, g in existing.get("grants", {}).items() if g.get("tombstoned") is True
-                        }
-                    store._two_phase_commit_unlocked(recovered, count_write=True)
-                else:
-                    # Both store & anchor missing: clean re-provision at gen 0.
-                    for vf in store._list_version_files():
-                        vf.unlink(missing_ok=True)
-                    recovered = _AE._fresh_store_state(
-                        cfg.host_key,
-                        store_generation=0,
-                        applied_baseline_goal=current_goal_doc,
-                    )
-                    store._two_phase_commit_unlocked(recovered, count_write=True)
+                next_gen = (int(prior_gen) + 1) if prior_gen is not None else 0
+                recovered = _AE._fresh_store_state(
+                    cfg.host_key,
+                    store_generation=next_gen,
+                    applied_baseline_goal=current_goal_doc,
+                )
+                if existing is not None:
+                    recovered["grants"] = {
+                        gid: g for gid, g in existing.get("grants", {}).items() if g.get("tombstoned") is True
+                    }
+                raw = _AE.jcs_dumps(recovered)
+                if len(raw) > store.max_store_bytes:
+                    raise DeviceValidateError("REFUSED: recovered store exceeds size cap", code="store_size_cap_exceeded")
+                digest = hashlib.sha256(raw).hexdigest()
+                _AE._atomic_write_file(store.version_path(next_gen), raw)
+                new_epoch = anchor.complete_recovery_commit(
+                    _AE.AnchorState(store_generation=next_gen, store_sha256=digest),
+                    expected_epoch=active_epoch,
+                )
+                store._cleanup_old_generations_unlocked(next_gen)
         except _AE.EnforcementError as exc:
             raise _map_enforcement_error(exc) from exc
 
@@ -4900,16 +5494,12 @@ def recover_approval_store(
         _fsync_dir_strict(store_dir)
         _fsync_dir_strict(approval_root)
         _write_consent_enrolled_marker(abs_state, cfg, now=current_time)
-        _clear_actuation_journal_and_prepared(abs_state)
-        try:
-            os.unlink(os.fspath(rnonce_path))
-            _fsync_dir_strict(abs_state)
-        except OSError:
-            pass
+        _clear_prepared_generations(abs_state)
         return {
             "status": "recovered",
             "host_key": cfg.host_key,
             "signer": record["signer"],
+            "recovery_epoch": new_epoch,
             "applied_baseline_sha256": expected_baseline_sha,
             "grants_voided": True,
         }
@@ -4986,7 +5576,6 @@ def _verify_candidate_generation_dir(
     if not hmac.compare_digest(_AE.canonical_sha256(goal_doc), expected_proposed_sha):
         raise DeviceValidateError("REFUSED: candidate generation goal mismatches pending_actuation.proposed_sha256", code="reconcile_ambiguous")
     verify_extracted_policy_tree(abs_state / "gen" / rel_dir_name / "policy", tar_bytes)
-    # If trusted-root.json lagged behind HWM root rotation during power cut, finish rotating it now.
     trusted_bytes = _load_trusted_root_bytes(abs_state)
     _rs, _rsig, cur_root = _TUF._parse_root_structure(trusted_bytes, label="trusted-root.json")
     if cur_root.version < hwm.root_version:
@@ -4994,20 +5583,18 @@ def _verify_candidate_generation_dir(
     return meta, goal_doc, goal_bytes, projection_bytes
 
 
-def _try_rollforward_from_journal_locked(
+def _try_rollforward_from_device_tx_locked(
     abs_state: Path,
     *,
     cfg: DeviceConfig,
     hwm: Any | None,
     pa: Mapping[str, Any],
-    journal: Mapping[str, Any] | None,
+    device_tx: Mapping[str, Any] | None,
 ) -> tuple[str, GenerationMeta, dict[str, Any], bytes, bytes] | None:
-    """Idempotently roll forward a verified interrupted promotion after HWM advance (H5)."""
-    if hwm is None or journal is None:
+    """Idempotently roll forward a verified interrupted promotion from anchored `pending_actuation.device_tx` (H3 + H5 + H6)."""
+    if hwm is None or device_tx is None:
         return None
-    if journal.get("actuation_id") != pa["actuation_id"]:
-        return None
-    next_hwm = journal.get("next_hwm")
+    next_hwm = device_tx.get("next_hwm")
     if not isinstance(next_hwm, dict):
         return None
     if (
@@ -5016,14 +5603,14 @@ def _try_rollforward_from_journal_locked(
     ):
         return None
 
-    gen_name = str(journal.get("gen_name", ""))
-    prepared_name = str(journal.get("prepared_dir", ""))
+    gen_name = str(device_tx.get("gen_name", ""))
+    prepared_name = f".prepared-{pa['actuation_id']}"
     if not GEN_DIR_NAME_RE.match(gen_name):
         return None
 
     gen_root = abs_state / "gen"
     final_dir = gen_root / gen_name
-    prep_dir = gen_root / prepared_name if prepared_name.startswith(".prepared-") else None
+    prep_dir = gen_root / prepared_name
 
     if os.path.lexists(os.fspath(final_dir)):
         _verify_candidate_generation_dir(
@@ -5034,7 +5621,7 @@ def _try_rollforward_from_journal_locked(
             expected_gen_name=gen_name,
             expected_proposed_sha=pa["proposed_sha256"],
         )
-    elif prep_dir is not None and os.path.lexists(os.fspath(prep_dir)):
+    elif os.path.lexists(os.fspath(prep_dir)):
         _verify_candidate_generation_dir(
             abs_state,
             cfg=cfg,
@@ -5061,18 +5648,11 @@ def reconcile_device_actuation(
     projection_out: Path | None = None,
     policy_symlink: Path | None = None,
     rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
     lock_timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Reconcile a crash-interrupted Step 9 actuation against verified on-device state (H5 + M2).
-
-    - Validates supplied `actuation_id` BEFORE any recovery writes.
-    - Reads `approval/actuation-journal.json` to recover promised output paths and roll forward
-      generations interrupted after HWM advance (or between generation rename and `current` swap).
-    - Even explicit `--applied true|false` MUST agree with verified observed on-device state.
-    - Converges ALL promised + supplied outputs before clearing `pending_actuation` on apply,
-      and refuses missing/divergent projections on the baseline branch.
-    """
+    """Reconcile a crash-interrupted Step 9 actuation against verified on-device state and anchored `device_tx` (H3 + H5 + H6 + M2)."""
     if applied not in ("auto", "true", "false"):
         raise DeviceValidateError(
             f"REFUSED: reconcile --applied must be auto, true, or false (got {applied!r})",
@@ -5086,15 +5666,25 @@ def reconcile_device_actuation(
             exit_code=EXIT_USAGE,
         )
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    abs_proj_arg = _resolve_output_abs_path(projection_out, label="projection_out")
+    abs_pol_arg = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
         cfg = _load_device_config(abs_state)
-        if not _is_approval_store_present(abs_state):
+        indep_enrolled = _check_independent_enrollment_witness(
+            abs_state,
+            cfg,
+            rollback_anchor=rollback_anchor,
+            rollback_anchor_path=rollback_anchor_path,
+            allow_same_fs_anchor=allow_same_fs_anchor,
+        )
+        if not _is_approval_store_present(abs_state) and not indep_enrolled:
             return {"status": "none", "pending_actuation": None}
         store = _open_approval_store(
             abs_state,
             cfg,
             create_if_missing=False,
             rollback_anchor=rollback_anchor,
+            rollback_anchor_path=rollback_anchor_path,
             allow_same_fs_anchor=allow_same_fs_anchor,
         )
         try:
@@ -5108,39 +5698,49 @@ def reconcile_device_actuation(
                 "pending_actuation": None,
                 "applied_baseline_sha256": snap.get("applied_baseline_sha256"),
             }
-        # M2: Validate supplied actuation_id BEFORE any recovery writes!
+        # Validate supplied actuation_id BEFORE any recovery writes!
         if actuation_id is not None and not hmac.compare_digest(actuation_id, pa["actuation_id"]):
             raise DeviceValidateError(
                 f"REFUSED: actuation_id {actuation_id!r} does not match active pending_actuation {pa['actuation_id']!r}",
                 code="actuation_id_mismatch",
             )
         target_id = pa["actuation_id"]
-        journal = _load_actuation_journal(abs_state)
-        if journal is not None and journal.get("actuation_id") != target_id:
-            journal = None
+        # H6: Read transaction metadata & promised outputs STRICTLY from the anchored pending_actuation.device_tx!
+        device_tx = pa.get("device_tx") if isinstance(pa.get("device_tx"), dict) else None
 
-        # Merge caller-supplied and journal-promised output targets (M2).
         proj_targets: list[tuple[Path, bool]] = []
         seen_proj: set[str] = set()
-        if journal is not None and journal.get("promised_projection_out"):
-            p_path = Path(str(journal["promised_projection_out"]))
-            proj_targets.append((p_path, bool(journal.get("prior_projection_existed", True))))
+        if device_tx is not None and device_tx.get("promised_projection_out"):
+            p_str = str(device_tx["promised_projection_out"])
+            if not os.path.isabs(p_str):
+                raise DeviceValidateError(
+                    "REFUSED: anchored device_tx promised_projection_out must be an absolute path",
+                    code="reconcile_ambiguous",
+                )
+            p_path = Path(p_str)
+            proj_targets.append((p_path, bool(device_tx.get("prior_projection_existed", True))))
             seen_proj.add(os.fspath(p_path))
-        if projection_out is not None and os.fspath(projection_out) not in seen_proj:
-            proj_targets.append((projection_out, True))
-            seen_proj.add(os.fspath(projection_out))
+        if abs_proj_arg is not None and os.fspath(abs_proj_arg) not in seen_proj:
+            proj_targets.append((abs_proj_arg, True))
+            seen_proj.add(os.fspath(abs_proj_arg))
 
         pol_targets: list[tuple[Path, bool]] = []
         seen_pol: set[str] = set()
-        if journal is not None and journal.get("promised_policy_symlink"):
-            s_path = Path(str(journal["promised_policy_symlink"]))
-            pol_targets.append((s_path, bool(journal.get("prior_policy_symlink_existed", True))))
+        if device_tx is not None and device_tx.get("promised_policy_symlink"):
+            s_str = str(device_tx["promised_policy_symlink"])
+            if not os.path.isabs(s_str):
+                raise DeviceValidateError(
+                    "REFUSED: anchored device_tx promised_policy_symlink must be an absolute path",
+                    code="reconcile_ambiguous",
+                )
+            s_path = Path(s_str)
+            pol_targets.append((s_path, bool(device_tx.get("prior_policy_symlink_existed", True))))
             seen_pol.add(os.fspath(s_path))
-        if policy_symlink is not None and os.fspath(policy_symlink) not in seen_pol:
-            pol_targets.append((policy_symlink, True))
-            seen_pol.add(os.fspath(policy_symlink))
+        if abs_pol_arg is not None and os.fspath(abs_pol_arg) not in seen_pol:
+            pol_targets.append((abs_pol_arg, True))
+            seen_pol.add(os.fspath(abs_pol_arg))
 
-        # Inspect actual on-device state authoritatively (for BOTH auto and explicit true/false!).
+        # Inspect actual on-device state authoritatively.
         hwm_path = abs_state / "hwm.json"
         hwm: Any | None = None
         hwm_error: str | None = None
@@ -5160,17 +5760,17 @@ def reconcile_device_actuation(
             except DeviceValidateError as exc:
                 current_error = str(exc)
 
-        # H5: If HWM already advanced for this exact pending actuation and `current` lags behind,
-        # attempt verified idempotent roll-forward BEFORE failing ambiguous!
-        if hwm_error is None and current_error is not None and journal is not None:
+        # H3 + H5: If HWM already advanced for this exact pending actuation and `current` lags behind,
+        # attempt verified idempotent roll-forward using anchored `device_tx`!
+        if hwm_error is None and current_error is not None and device_tx is not None:
             if applied == "false":
                 raise DeviceValidateError(
                     "REFUSED: cannot reconcile --applied=false after HWM already advanced to the proposed release",
                     code="reconcile_state_mismatch",
                 )
             try:
-                rf = _try_rollforward_from_journal_locked(
-                    abs_state, cfg=cfg, hwm=hwm, pa=pa, journal=journal
+                rf = _try_rollforward_from_device_tx_locked(
+                    abs_state, cfg=cfg, hwm=hwm, pa=pa, device_tx=device_tx
                 )
             except DeviceValidateError as rf_exc:
                 current_error = f"{current_error}; rollforward failed: {rf_exc}"
@@ -5191,14 +5791,47 @@ def reconcile_device_actuation(
         proposed_sha = pa["proposed_sha256"]
         baseline_sha = pa["baseline_sha256"]
         current_sha = _AE.canonical_sha256(current[2]) if current is not None else None
+        is_metadata_refresh = isinstance(device_tx, dict) and device_tx.get("kind") == "metadata_refresh"
 
-        if current is not None and hmac.compare_digest(current_sha or "", proposed_sha):
+        # Determine whether verified `current` reflects the proposed transaction vs prior baseline!
+        if is_metadata_refresh:
+            assert device_tx is not None
+            next_hwm = device_tx.get("next_hwm", {})
+            current_is_proposed = (
+                current is not None
+                and hwm is not None
+                and current[0] == device_tx.get("gen_name")
+                and hwm.targets_version == next_hwm.get("targets_version")
+                and hmac.compare_digest(hwm.targets_sha256, str(next_hwm.get("targets_sha256", "")))
+                and hmac.compare_digest(current_sha or "", proposed_sha)
+            )
+            current_is_baseline = (
+                not current_is_proposed
+                and current is not None
+                and hmac.compare_digest(current_sha or "", baseline_sha or "")
+            )
+        else:
+            current_is_proposed = current is not None and hmac.compare_digest(current_sha or "", proposed_sha)
+            current_is_baseline = (
+                not current_is_proposed
+                and baseline_sha is not None
+                and current is not None
+                and hmac.compare_digest(current_sha or "", baseline_sha)
+            )
+
+        if current_is_proposed:
+            assert current is not None
+            # H6: Refuse clearing pending as applied when anchored device_tx promised-output record is unavailable!
+            if device_tx is None:
+                raise DeviceValidateError(
+                    "REFUSED: cannot reconcile applied actuation without anchored device_tx promised-output record",
+                    code="reconcile_ambiguous",
+                )
             if applied == "false":
                 raise DeviceValidateError(
                     "REFUSED: --applied=false contradicts verified on-device state (current already matches proposed release)",
                     code="reconcile_state_mismatch",
                 )
-            # Converge ALL journal-promised AND caller-supplied outputs BEFORE clearing pending_actuation!
             for p_path, _ex in proj_targets:
                 _atomic_write_file_strict(p_path, current[4], mode=0o600, check_parent_owner=False)
             for s_path, _ex in pol_targets:
@@ -5232,11 +5865,8 @@ def reconcile_device_actuation(
                     )
             applied_bool = False
             observed_basis = "verified_uninitialized_before_first_adoption"
-        elif (
-            baseline_sha is not None
-            and current is not None
-            and hmac.compare_digest(current_sha or "", baseline_sha)
-        ):
+        elif current_is_baseline:
+            assert current is not None
             if applied == "true":
                 raise DeviceValidateError(
                     "REFUSED: --applied=true contradicts verified on-device state (current still matches prior baseline)",
@@ -5299,7 +5929,7 @@ def reconcile_device_actuation(
             rec_out = enforcer.reconcile_pending_actuation(target_id, applied_on_device=applied_bool)
         except _AE.EnforcementError as exc:
             raise _map_enforcement_error(exc) from exc
-        _clear_actuation_journal_and_prepared(abs_state, actuation_id=target_id)
+        _clear_prepared_generations(abs_state, actuation_id=target_id)
         return {
             **rec_out,
             "applied_on_device": applied_bool,
@@ -5356,11 +5986,11 @@ def get_device_status(
     state_dir: Path,
     *,
     rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
-    """Strictly non-mutating read-only status report including full cryptographic integrity check (M5 + L1)."""
-    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    """Strictly non-mutating read-only status report including full cryptographic integrity check (H1 + H7 + M5 + L1)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
     with _acquire_state_lock_readonly(abs_state) as locked:
         if not locked:
@@ -5370,6 +6000,7 @@ def get_device_status(
                 "integrity_verified": False,
                 "reason": "state lock held by active apply or run",
             }
+        current_time = now or datetime.datetime.now(datetime.timezone.utc)
         cfg = _load_device_config(abs_state)
         hwm_path = abs_state / "hwm.json"
         if os.path.lexists(os.fspath(hwm_path)):
@@ -5383,17 +6014,29 @@ def get_device_status(
         eff_root = _load_effective_root_for_hwm(abs_state, hwm)
         current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
         current_goal_doc = current[2] if current is not None else None
-        consent_enrolled = _verify_consent_enrolled_marker(abs_state, cfg) is not None
+        indep_enrolled = _check_independent_enrollment_witness(
+            abs_state,
+            cfg,
+            rollback_anchor=rollback_anchor,
+            rollback_anchor_path=rollback_anchor_path,
+            allow_same_fs_anchor=allow_same_fs_anchor,
+        )
+        consent_enrolled = (_verify_consent_enrolled_marker(abs_state, cfg) is not None) or indep_enrolled
         approval_present = _is_approval_store_present(abs_state)
         if (_goal_requires_local_consent(current_goal_doc) or consent_enrolled) and not approval_present:
             raise DeviceValidateError(
                 "REFUSED: active consented/enrolled device is missing its Step 9 approval store",
                 code="approval_store_lost" if consent_enrolled else "consent_required",
             )
+        anchor_configured = (
+            cfg.rollback_anchor_path is not None
+            or rollback_anchor is not None
+            or rollback_anchor_path is not None
+        )
         approval_summary: dict[str, Any] = {
             "provisioned": False,
             "consent_enrolled": consent_enrolled,
-            "rollback_anchor_configured": cfg.rollback_anchor_path is not None or rollback_anchor is not None,
+            "rollback_anchor_configured": anchor_configured,
         }
         if approval_present:
             store = _open_approval_store(
@@ -5401,6 +6044,7 @@ def get_device_status(
                 cfg,
                 create_if_missing=False,
                 rollback_anchor=rollback_anchor,
+                rollback_anchor_path=rollback_anchor_path,
                 allow_same_fs_anchor=allow_same_fs_anchor,
                 read_only=True,
             )
@@ -5411,7 +6055,7 @@ def get_device_status(
             approval_summary = {
                 "provisioned": True,
                 "consent_enrolled": consent_enrolled,
-                "rollback_anchor_configured": cfg.rollback_anchor_path is not None or rollback_anchor is not None,
+                "rollback_anchor_configured": anchor_configured,
                 "applied_baseline_sha256": snap.get("applied_baseline_sha256"),
                 "pending_actuation_id": pa["actuation_id"] if isinstance(pa, dict) else None,
                 "pending_proposed_sha256": pa["proposed_sha256"] if isinstance(pa, dict) else None,
@@ -5493,6 +6137,7 @@ def run_converge(
     command: Sequence[str],
     policy_symlink: Path | None = None,
     rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
     timeout_seconds: float = 300.0,
 ) -> tuple[int, dict[str, Any]]:
@@ -5503,6 +6148,9 @@ def run_converge(
         raise DeviceValidateError("REFUSED: --timeout must be > 0", code="usage_error", exit_code=EXIT_USAGE)
 
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
+    assert abs_proj is not None
+    abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
     with _acquire_state_lock(abs_state, nonblocking=True) as locked:
         if not locked:
             return EXIT_OK, {"status": "locked_skip", "reason": "state lock held by another run or apply"}
@@ -5520,12 +6168,15 @@ def run_converge(
         if current is None:
             raise DeviceValidateError("REFUSED: no active verified generation in state_dir/current", code="integrity_error")
         gen_name, meta, goal_doc, _goal_bytes, projection_bytes = current
-        # Step 9 "approved equals applied" gate:
-        # 1) A consented / local_yes_required / enrolled device MUST have a valid approval store.
-        # 2) Whenever an approval store or enrollment marker exists, refuse to launch cf-agent if
-        #    pending_actuation is unreconciled, store integrity/rollback fails, or store baseline
-        #    mismatches `current/goal.json`.
-        consent_enrolled = _verify_consent_enrolled_marker(abs_state, cfg) is not None
+        # Step 9 "approved equals applied" gate (H1: also check independent anchor enrollment witness!):
+        indep_enrolled = _check_independent_enrollment_witness(
+            abs_state,
+            cfg,
+            rollback_anchor=rollback_anchor,
+            rollback_anchor_path=rollback_anchor_path,
+            allow_same_fs_anchor=allow_same_fs_anchor,
+        )
+        consent_enrolled = (_verify_consent_enrolled_marker(abs_state, cfg) is not None) or indep_enrolled
         approval_present = _is_approval_store_present(abs_state)
         if (_goal_requires_local_consent(goal_doc) or consent_enrolled) and not approval_present:
             raise DeviceValidateError(
@@ -5538,13 +6189,14 @@ def run_converge(
                 cfg,
                 create_if_missing=False,
                 rollback_anchor=rollback_anchor,
+                rollback_anchor_path=rollback_anchor_path,
                 allow_same_fs_anchor=allow_same_fs_anchor,
             )
             _check_approval_parity(store, goal_doc, allow_pending=False)
-        _atomic_write_file_strict(projection_out, projection_bytes, mode=0o600, check_parent_owner=False)
-        if policy_symlink is not None:
+        _atomic_write_file_strict(abs_proj, projection_bytes, mode=0o600, check_parent_owner=False)
+        if abs_pol is not None:
             _atomic_replace_symlink(
-                policy_symlink,
+                abs_pol,
                 str(abs_state / "current" / "policy"),
                 check_parent_owner=False,
             )
@@ -5783,12 +6435,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p_init.add_argument("--now", default=None)
 
+    p_cfg = sub.add_parser(
+        "configure-consent",
+        help="Step 9: configure rollback anchor and/or bootstrap owner keys on an existing Step 6 device",
+    )
+    p_cfg.add_argument("--state-dir", type=Path, required=True)
+    p_cfg.add_argument(
+        "--rollback-anchor",
+        type=Path,
+        default=None,
+        help="Absolute path to independent rollback anchor file strictly outside state-dir",
+    )
+    p_cfg.add_argument(
+        "--bootstrap-owner-key",
+        action="append",
+        default=None,
+        help="Authorized bootstrap owner ed25519 key for Step 9 first adoption (repeatable)",
+    )
+    p_cfg.add_argument("--lock-timeout", type=float, default=30.0)
+
     for cname, chelp in (
         ("verify", "Read-only TUF + goal-file + policy-tree verification (no state mutations)"),
         ("apply", "Verify and atomically apply a signed operator/managed release (Step 6 push-only)"),
         ("propose", "Step 9: verify release, compute authoritative diff + briefing, and issue single-use nonce"),
         ("accept", "Step 9: verify release + signed approval record and atomically activate on accept"),
-        ("hold-confirm", "Step 9: verify release, render briefing, and confirm trusted UI display for a pending hold"),
+        ("hold-show", "Step 9: verify release and render authoritative hold briefing (read-only; does not start timer)"),
+        ("hold-confirm", "Step 9: verify release + briefing_sha256 and confirm trusted UI display for a pending hold"),
         ("hold-complete", "Step 9: re-verify release and complete a matured hold window atomically"),
         ("refresh", "Step 9: verified metadata-only TUF refresh / fleet-only release advance (identical host content)"),
     ):
@@ -5801,6 +6473,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             p.add_argument("--projection-out", type=Path, default=None)
             p.add_argument("--policy-symlink", type=Path, default=None)
         p.add_argument("--revoked-versions", default=None, help="Comma-separated revoked release versions")
+        p.add_argument("--rollback-anchor", type=Path, default=None, help="Optional override/witness path to independent rollback anchor")
         p.add_argument("--lock-timeout", type=float, default=30.0)
         p.add_argument("--now", default=None)
         if cname == "apply":
@@ -5818,6 +6491,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             p.add_argument("--display-confirmed", action="store_true")
             p.add_argument("--now-mono", default=None)
             p.add_argument("--boot-epoch", default=None)
+        if cname == "hold-confirm":
+            p.add_argument(
+                "--briefing-sha256",
+                required=True,
+                help="Exact briefing_sha256 returned by `hold-show` and displayed to the user",
+            )
         if cname in ("hold-confirm", "hold-complete"):
             p.add_argument("--now-mono", default=None)
             p.add_argument("--boot-epoch", default=None)
@@ -5832,23 +6511,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_enonce.add_argument("--ceremony-level", required=True, choices=list(_AE.CEREMONY_CLASSES))
     p_enonce.add_argument("--hold-seconds", type=int, default=None)
     p_enonce.add_argument("--not-after", default=None)
+    p_enonce.add_argument("--rollback-anchor", type=Path, default=None)
     p_enonce.add_argument("--lock-timeout", type=float, default=30.0)
     p_enonce.add_argument("--now", default=None)
 
     p_enroll = sub.add_parser("enroll", help="Step 9: process signed standing-enrollment (grant or revocation)")
     p_enroll.add_argument("--state-dir", type=Path, required=True)
     p_enroll.add_argument("--record", type=Path, required=True)
+    p_enroll.add_argument("--rollback-anchor", type=Path, default=None)
     p_enroll.add_argument("--lock-timeout", type=float, default=30.0)
     p_enroll.add_argument("--now", default=None)
 
     p_rnonce = sub.add_parser("recover-nonce", help="Step 9: issue single-use challenge nonce for owner recovery after store loss")
     p_rnonce.add_argument("--state-dir", type=Path, required=True)
+    p_rnonce.add_argument("--rollback-anchor", type=Path, default=None)
+    p_rnonce.add_argument(
+        "--reestablish-anchor",
+        action="store_true",
+        help="Explicitly authorize re-establishing a missing or corrupt rollback anchor file",
+    )
     p_rnonce.add_argument("--lock-timeout", type=float, default=30.0)
     p_rnonce.add_argument("--now", default=None)
 
     p_recov = sub.add_parser("recover", help="Step 9: owner-authenticated recovery after approval store loss/voiding")
     p_recov.add_argument("--state-dir", type=Path, required=True)
     p_recov.add_argument("--record", type=Path, required=True)
+    p_recov.add_argument("--rollback-anchor", type=Path, default=None)
+    p_recov.add_argument("--recovery-epoch", type=int, default=None)
     p_recov.add_argument("--lock-timeout", type=float, default=30.0)
     p_recov.add_argument("--now", default=None)
 
@@ -5858,17 +6547,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rec.add_argument("--actuation-id", default=None)
     p_rec.add_argument("--projection-out", type=Path, default=None)
     p_rec.add_argument("--policy-symlink", type=Path, default=None)
+    p_rec.add_argument("--rollback-anchor", type=Path, default=None)
     p_rec.add_argument("--lock-timeout", type=float, default=30.0)
 
     p_run = sub.add_parser("run", help="Non-blocking convergence wrapper: re-verify current, re-project, run cf-agent")
     p_run.add_argument("--state-dir", type=Path, required=True)
     p_run.add_argument("--projection-out", type=Path, required=True)
     p_run.add_argument("--policy-symlink", type=Path, default=None)
+    p_run.add_argument("--rollback-anchor", type=Path, default=None)
     p_run.add_argument("--timeout", type=float, default=300.0)
     p_run.add_argument("command", nargs=argparse.REMAINDER)
 
     p_status = sub.add_parser("status", help="Inspect current device state and verify active generation integrity")
     p_status.add_argument("--state-dir", type=Path, required=True)
+    p_status.add_argument("--rollback-anchor", type=Path, default=None)
     p_status.add_argument("--now", default=None)
 
     p_bundle = sub.add_parser("bundle-host", help="Package a per-host scoped release bundle (no sibling hosts)")
@@ -5905,7 +6597,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(rep, sort_keys=True))
             return EXIT_OK
 
-        if args.cmd in ("verify", "apply", "propose", "accept", "hold-confirm", "hold-complete", "refresh"):
+        if args.cmd == "configure-consent":
+            rep = configure_device_consent(
+                args.state_dir,
+                rollback_anchor_path=args.rollback_anchor,
+                bootstrap_owner_keys=args.bootstrap_owner_key,
+                lock_timeout=args.lock_timeout,
+            )
+            print(json.dumps(rep, sort_keys=True))
+            return EXIT_OK
+
+        if args.cmd in ("verify", "apply", "propose", "accept", "hold-show", "hold-confirm", "hold-complete", "refresh"):
             if args.bundle is not None:
                 if args.bundle == "-":
                     raw_bundle = sys.stdin.buffer.read(MAX_BUNDLE_BYTES + 1)
@@ -5928,6 +6630,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     projection_out=args.projection_out,
                     policy_symlink=args.policy_symlink,
                     revoked_versions=_parse_revoked_versions(args.revoked_versions),
+                    rollback_anchor_path=args.rollback_anchor,
                     lock_timeout=args.lock_timeout,
                     record_rejects=(args.cmd == "apply" and not is_dry),
                     now=_parse_cli_now(args.now),
@@ -5940,6 +6643,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     revoked_versions=_parse_revoked_versions(args.revoked_versions),
                     confirmed_domains=args.confirmed_domain,
                     is_readoption=bool(args.is_readoption),
+                    rollback_anchor_path=args.rollback_anchor,
                     lock_timeout=args.lock_timeout,
                     now=_parse_cli_now(args.now),
                 )
@@ -5959,6 +6663,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     policy_symlink=args.policy_symlink,
                     revoked_versions=_parse_revoked_versions(args.revoked_versions),
                     confirmed_domains=args.confirmed_domain,
+                    rollback_anchor_path=args.rollback_anchor,
                     lock_timeout=args.lock_timeout,
                     record_rejects=True,
                     now=_parse_cli_now(args.now),
@@ -5967,12 +6672,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                     display_confirmed=bool(args.display_confirmed),
                     is_readoption=bool(args.is_readoption),
                 )
-            elif args.cmd == "hold-confirm":
-                rep = confirm_hold_display_for_device(
+            elif args.cmd == "hold-show":
+                rep = render_hold_briefing_for_device(
                     args.state_dir,
                     release_source=source,
                     is_bundle=is_bundle,
                     revoked_versions=_parse_revoked_versions(args.revoked_versions),
+                    rollback_anchor_path=args.rollback_anchor,
+                    lock_timeout=args.lock_timeout,
+                    now=_parse_cli_now(args.now),
+                )
+            elif args.cmd == "hold-confirm":
+                rep = confirm_hold_display_for_device(
+                    args.state_dir,
+                    release_source=source,
+                    briefing_sha256=args.briefing_sha256,
+                    is_bundle=is_bundle,
+                    revoked_versions=_parse_revoked_versions(args.revoked_versions),
+                    rollback_anchor_path=args.rollback_anchor,
                     lock_timeout=args.lock_timeout,
                     now=_parse_cli_now(args.now),
                     now_mono=_parse_cli_mono(args.now_mono),
@@ -5986,6 +6703,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     projection_out=args.projection_out,
                     policy_symlink=args.policy_symlink,
                     revoked_versions=_parse_revoked_versions(args.revoked_versions),
+                    rollback_anchor_path=args.rollback_anchor,
                     lock_timeout=args.lock_timeout,
                     record_rejects=True,
                     now=_parse_cli_now(args.now),
@@ -6000,6 +6718,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     projection_out=args.projection_out,
                     policy_symlink=args.policy_symlink,
                     revoked_versions=_parse_revoked_versions(args.revoked_versions),
+                    rollback_anchor_path=args.rollback_anchor,
                     lock_timeout=args.lock_timeout,
                     record_rejects=True,
                     now=_parse_cli_now(args.now),
@@ -6018,6 +6737,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ceremony_level=args.ceremony_level,
                 hold_seconds=args.hold_seconds,
                 not_after=args.not_after,
+                rollback_anchor_path=args.rollback_anchor,
                 lock_timeout=args.lock_timeout,
                 now=_parse_cli_now(args.now),
             )
@@ -6034,6 +6754,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             rep = enroll_standing_grant(
                 args.state_dir,
                 record_bytes=rec_bytes,
+                rollback_anchor_path=args.rollback_anchor,
                 lock_timeout=args.lock_timeout,
                 record_rejects=True,
                 now=_parse_cli_now(args.now),
@@ -6044,6 +6765,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "recover-nonce":
             rep = issue_recovery_nonce_for_device(
                 args.state_dir,
+                rollback_anchor_path=args.rollback_anchor,
+                reestablish_anchor=bool(args.reestablish_anchor),
                 lock_timeout=args.lock_timeout,
                 now=_parse_cli_now(args.now),
             )
@@ -6060,6 +6783,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             rep = recover_approval_store(
                 args.state_dir,
                 record_bytes=rec_bytes,
+                recovery_epoch=args.recovery_epoch,
+                rollback_anchor_path=args.rollback_anchor,
                 lock_timeout=args.lock_timeout,
                 now=_parse_cli_now(args.now),
             )
@@ -6073,6 +6798,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 actuation_id=args.actuation_id,
                 projection_out=args.projection_out,
                 policy_symlink=args.policy_symlink,
+                rollback_anchor_path=args.rollback_anchor,
                 lock_timeout=args.lock_timeout,
             )
             print(json.dumps(rep, sort_keys=True))
@@ -6087,13 +6813,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 projection_out=args.projection_out,
                 command=cmd,
                 policy_symlink=args.policy_symlink,
+                rollback_anchor_path=args.rollback_anchor,
                 timeout_seconds=args.timeout,
             )
             print(json.dumps(rep, sort_keys=True), file=sys.stderr)
             return rc
 
         if args.cmd == "status":
-            rep = get_device_status(args.state_dir, now=_parse_cli_now(args.now))
+            rep = get_device_status(
+                args.state_dir,
+                rollback_anchor_path=args.rollback_anchor,
+                now=_parse_cli_now(args.now),
+            )
             print(json.dumps(rep, sort_keys=True))
             return EXIT_OK
 
