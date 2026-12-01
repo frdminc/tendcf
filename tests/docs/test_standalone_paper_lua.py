@@ -211,6 +211,25 @@ class TestStandalonePaperLua(unittest.TestCase):
             r_http = _run_pandoc(sample, lua_filter=sub / "standalone-paper.lua", cwd=sub)
             self.assertEqual(r_http.returncode, 0, msg=r_http.stderr)
 
+            # Partial-clone fetch annotation ([blob:none]) with distinct unlisted push URL MUST still succeed!
+            subprocess.run(["git", "-C", str(td), "config", "remote.origin.promisor", "true"], check=True)
+            subprocess.run(["git", "-C", str(td), "config", "remote.origin.partialclonefilter", "blob:none"], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(td),
+                    "remote",
+                    "set-url",
+                    "--push",
+                    "origin",
+                    "https://example.invalid/mirror/other.git",
+                ],
+                check=True,
+            )
+            r_partial = _run_pandoc(sample, lua_filter=sub / "standalone-paper.lua", cwd=sub)
+            self.assertEqual(r_partial.returncode, 0, msg=r_partial.stderr)
+
     def test_git_fallback_root_prefix_dirty_warning_and_strict_clean_including_untracked(self) -> None:
         with tempfile.TemporaryDirectory() as td_str:
             td = Path(td_str)

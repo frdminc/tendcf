@@ -81,19 +81,30 @@ local ALLOWED_REMOTES = {
 }
 
 local function has_tendcf_remote(toplevel)
-  local remotes = git_pipe({"-C", toplevel, "remote", "-v"})
-  if not remotes or remotes == "" then
+  local names = git_pipe({"-C", toplevel, "remote"})
+  if not names or names == "" then
     return false
   end
-  for line in remotes:gmatch("[^\r\n]+") do
-    local url, kind = line:match("^[^\t]+\t(.+) %((%a+)%)$")
-    if url and (kind == "fetch" or kind == "push") then
-      local norm = url:lower():gsub("/+$", "")
-      if norm:sub(-4) == ".git" then
-        norm = norm:sub(1, -5)
-      end
-      if ALLOWED_REMOTES[norm] then
-        return true
+  for remote in names:gmatch("[^\r\n]+") do
+    if remote ~= "" then
+      for _, extra in ipairs({{"--all"}, {"--push", "--all"}}) do
+        local args = {"-C", toplevel, "remote", "get-url"}
+        for _, a in ipairs(extra) do
+          args[#args + 1] = a
+        end
+        args[#args + 1] = remote
+        local urls = git_pipe(args)
+        if urls and urls ~= "" then
+          for url in urls:gmatch("[^\r\n]+") do
+            local norm = url:lower():gsub("/+$", "")
+            if norm:sub(-4) == ".git" then
+              norm = norm:sub(1, -5)
+            end
+            if ALLOWED_REMOTES[norm] then
+              return true
+            end
+          end
+        end
       end
     end
   end
