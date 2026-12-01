@@ -2825,6 +2825,9 @@ def _validate_anchor_path_and_parent_nonmutating(
     return resolved_anchor
 
 
+MAX_WITNESS_SUPERSEDED_NONCES = 16
+
+
 class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
     """Hardened dir-fd, nofollow, nonblocking, host-bound private file rollback anchor (R4 H1 + H2 + H5 + M2)."""
 
@@ -2893,42 +2896,75 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 prior_owners = list(prior.get("pinned_owners") or [])
                 prior_base = prior.get("pinned_baseline_sha256")
                 prior_hwm = prior.get("pinned_hwm")
-                if prior_owners == want_owners and prior_base == pinned_baseline_sha256 and prior_hwm == want_hwm:
+                if (
+                    "pinned_owners" in prior
+                    and isinstance(prior["pinned_owners"], list)
+                    and len(prior_owners) > 0
+                    and prior_owners == want_owners
+                    and prior_base == pinned_baseline_sha256
+                    and prior_hwm == want_hwm
+                ):
                     return False
-                # R9 M4: Explicit migration ONLY for never-enrolled legacy R7 empty-owner pending intent with exact baseline+HWM match!
-                if len(prior_owners) == 0:
+                # R10 M3 + R9 M4: Explicit migration ONLY for an exact, host-bound, never-enrolled legacy R7
+                # empty-owner pending witness where EVERY commitment field is explicitly present and matches!
+                r7_required_keys = {
+                    "host_key",
+                    "enrolled",
+                    "provisioning_pending",
+                    "pinned_baseline_sha256",
+                    "pinned_owners",
+                    "pinned_hwm",
+                    "recovery_epoch",
+                    "recovery_challenge",
+                    "last_consumed_recovery_nonce",
+                    "last_consumed_recovery",
+                }
+                is_explicit_r7_empty_intent = (
+                    set(prior) == r7_required_keys
+                    and isinstance(prior.get("host_key"), str)
+                    and (
+                        self.expected_host_key is None
+                        or hmac.compare_digest(prior["host_key"], self.expected_host_key)
+                    )
+                    and prior["enrolled"] is False
+                    and prior["provisioning_pending"] is True
+                    and isinstance(prior["pinned_owners"], list)
+                    and len(prior["pinned_owners"]) == 0
+                    and prior["recovery_epoch"] == 0
+                    and prior["recovery_challenge"] is None
+                    and prior["last_consumed_recovery_nonce"] is None
+                    and prior["last_consumed_recovery"] is None
+                )
+                if is_explicit_r7_empty_intent:
                     if not allow_empty_owner_migration:
                         raise _AE.StoreRollbackError(
                             "provisioning_intent_mismatch",
                             "legacy empty-owner provisioning intent found on independent anchor; "
                             "pass --migrate-empty-owner-intent with --bootstrap-owner-key to migrate while verifying baseline and HWM",
                         )
-                    if prior_base != pinned_baseline_sha256 or prior_hwm != want_hwm:
+                    if prior["pinned_baseline_sha256"] != pinned_baseline_sha256 or prior["pinned_hwm"] != want_hwm:
                         raise _AE.StoreRollbackError(
                             "provisioning_intent_mismatch",
                             "device baseline or HWM disagrees with legacy empty-owner provisioning intent; refusing migration",
                         )
                     migrated_doc: dict[str, Any] = {
+                        "host_key": prior["host_key"],
                         "enrolled": False,
                         "provisioning_pending": True,
                         "pinned_baseline_sha256": pinned_baseline_sha256,
                         "pinned_owners": want_owners,
                         "pinned_hwm": want_hwm,
-                        "recovery_epoch": int(prior.get("recovery_epoch", 0)),
+                        "recovery_epoch": 0,
                         "recovery_challenge": None,
-                        "last_consumed_recovery_nonce": prior.get("last_consumed_recovery_nonce"),
-                        "last_consumed_recovery": prior.get("last_consumed_recovery"),
+                        "last_consumed_recovery_nonce": None,
+                        "last_consumed_recovery": None,
                     }
-                    if self.expected_host_key is not None:
-                        migrated_doc["host_key"] = self.expected_host_key
-                    elif "host_key" in prior:
-                        migrated_doc["host_key"] = prior["host_key"]
                     self._write_witness_doc(migrated_doc)
                     return True
-                # Nonempty pending intents are ALWAYS strictly immutable (even if allow_empty_owner_migration=True)!
+                # Nonempty pending intents AND incomplete/uncommitted pending documents are ALWAYS refused!
                 raise _AE.StoreRollbackError(
                     "provisioning_intent_mismatch",
-                    "device state disagrees with immutable independent provisioning intent (owners, baseline, or HWM)",
+                    "device state disagrees with immutable independent provisioning intent (owners, baseline, HWM, or schema)",
                 )
             raise _AE.StoreRollbackError(
                 "anchor_corrupt",
@@ -3352,7 +3388,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     "superseded_nonces" in lcr
                     and (
                         not isinstance(lcr["superseded_nonces"], list)
-                        or len(lcr["superseded_nonces"]) > 64
+                        or len(lcr["superseded_nonces"]) > MAX_WITNESS_SUPERSEDED_NONCES
                         or not all(isinstance(x, str) and _AE.NONCE_RE.match(x) for x in lcr["superseded_nonces"])
                     )
                 )
@@ -3393,6 +3429,9 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 "repair_consumed_ledger",
                 "target_ledger_sha256",
                 "superseded_nonces",
+                "preserve_store",
+                "expected_store_generation",
+                "expected_store_sha256",
             }
             if (
                 not isinstance(rc, dict)
@@ -3426,10 +3465,31 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     and (not isinstance(rc["target_ledger_sha256"], str) or not _AE.SHA256_RE.match(rc["target_ledger_sha256"]))
                 )
                 or (
+                    "preserve_store" in rc
+                    and not _AE._is_exact_bool(rc["preserve_store"])
+                )
+                or (
+                    "expected_store_generation" in rc
+                    and rc["expected_store_generation"] is not None
+                    and (
+                        not _AE._is_exact_int(rc["expected_store_generation"])
+                        or rc["expected_store_generation"] < 0
+                        or rc["expected_store_generation"] > _AE.MAX_SAFE_INT
+                    )
+                )
+                or (
+                    "expected_store_sha256" in rc
+                    and rc["expected_store_sha256"] is not None
+                    and (
+                        not isinstance(rc["expected_store_sha256"], str)
+                        or not _AE.RAW_SHA256_HEX_RE.match(rc["expected_store_sha256"])
+                    )
+                )
+                or (
                     "superseded_nonces" in rc
                     and (
                         not isinstance(rc["superseded_nonces"], list)
-                        or len(rc["superseded_nonces"]) > 64
+                        or len(rc["superseded_nonces"]) > MAX_WITNESS_SUPERSEDED_NONCES
                         or not all(isinstance(x, str) and _AE.NONCE_RE.match(x) for x in rc["superseded_nonces"])
                     )
                 )
@@ -3537,6 +3597,26 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             )
         return True, "sha256:" + hashlib.sha256(raw).hexdigest()
 
+    def _retire_reestablish_sidecars(
+        self,
+        *,
+        between_challenge_and_tx_unlink_hook: Any | None = None,
+        ignore_errors: bool = False,
+    ) -> None:
+        """Durably retire `.reestablish-challenge` BEFORE removing its `.reestablish-tx` barrier (R10 H2)."""
+        try:
+            if os.path.lexists(os.fspath(self.reestablish_challenge_path)):
+                self.reestablish_challenge_path.unlink(missing_ok=True)
+                _fsync_dir_strict(self.path.parent)
+            if between_challenge_and_tx_unlink_hook is not None:
+                between_challenge_and_tx_unlink_hook()
+            if os.path.lexists(os.fspath(self.reestablish_tx_path)):
+                self.reestablish_tx_path.unlink(missing_ok=True)
+                _fsync_dir_strict(self.path.parent)
+        except OSError:
+            if not ignore_errors:
+                raise
+
     def write(self, state: Any) -> None:
         if (
             not _AE._is_exact_int(state.store_generation)
@@ -3594,16 +3674,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         if isinstance(last_consumed, str) and _AE.NONCE_RE.match(last_consumed):
             self.record_consumed_nonce(last_consumed)
         self._write_witness_doc(doc)
-        try:
-            removed_any = False
-            for spath in (self.reestablish_tx_path, self.reestablish_challenge_path):
-                if os.path.lexists(os.fspath(spath)):
-                    spath.unlink(missing_ok=True)
-                    removed_any = True
-            if removed_any:
-                _fsync_dir_strict(self.path.parent)
-        except OSError:
-            pass
+        self._retire_reestablish_sidecars(ignore_errors=True)
 
     def read_reestablish_challenge(self, *, allow_legacy_for_supersession: bool = False) -> dict[str, Any] | None:
         """Read non-destructive re-establishment challenge stored beside a missing/corrupt anchor (R9 H3 + M3 + R8 M4)."""
@@ -3693,7 +3764,11 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 raise _AE.StoreRollbackError("anchor_corrupt", "invalid target_ledger_sha256 in reestablish challenge")
         if "superseded_nonces" in doc:
             sn = doc["superseded_nonces"]
-            if not isinstance(sn, list) or len(sn) > 64 or not all(isinstance(x, str) and _AE.NONCE_RE.match(x) for x in sn):
+            if (
+                not isinstance(sn, list)
+                or len(sn) > MAX_WITNESS_SUPERSEDED_NONCES
+                or not all(isinstance(x, str) and _AE.NONCE_RE.match(x) for x in sn)
+            ):
                 raise _AE.StoreRollbackError("anchor_corrupt", "invalid superseded_nonces in reestablish challenge")
         if self.expected_host_key is not None and not hmac.compare_digest(doc["host_key"], self.expected_host_key):
             raise _AE.StoreRollbackError("anchor_host_mismatch", "reestablish challenge belongs to a different host")
@@ -3711,13 +3786,14 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         allow_legacy_unpinned_reestablish: bool = False,
         repair_consumed_ledger: bool = False,
         target_ledger_sha256: str | None = None,
+        preserve_store: bool = False,
+        expected_store_generation: int | None = None,
+        expected_store_sha256: str | None = None,
         reserved_store_generation: int | None = None,
         before_supersede_challenge_write_hook: Any | None = None,
+        between_challenge_and_tx_unlink_hook: Any | None = None,
     ) -> tuple[int, bool]:
-        """Atomically record single-use recovery challenge while preserving `.reestablish-tx` until supersession is durable (R9 H3 + M3).
-
-        Returns `(epoch, is_reestablish_mode)`.
-        """
+        """Atomically record single-use recovery challenge while preserving `.reestablish-tx` until supersession is durable (R10 H1/H2/M2 + R9)."""
         prior: dict[str, Any] | None = None
         anchor_damaged = False
         try:
@@ -3738,8 +3814,8 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 )
             anchor_damaged = True
 
-        # R9 H3: Inspect prior sidecar challenge & interrupted missing-target tx to compute strictly monotonic epoch
-        # and accumulate any invalidated nonces. NEVER unlink `.reestablish-tx` BEFORE a durable superseding record exists!
+        # R9 H3 + R10 M2: Inspect prior sidecar challenge & interrupted missing-target tx to compute strictly monotonic epoch
+        # and accumulate invalidated nonces bounded to `MAX_WITNESS_SUPERSEDED_NONCES`. NEVER unlink `.reestablish-tx` BEFORE supersession is durable!
         prev_ch = self.read_reestablish_challenge(allow_legacy_for_supersession=True)
         prev_tx = self.read_reestablish_tx()
         prev_epoch = 0
@@ -3758,7 +3834,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             carried_superseded.append(prev_tx["nonce"])
             if not repair_consumed_ledger:
                 self.record_consumed_nonce(prev_tx["nonce"])
-        dedup_superseded = list(dict.fromkeys(carried_superseded))[-64:]
+        dedup_superseded = list(dict.fromkeys(carried_superseded))[-MAX_WITNESS_SUPERSEDED_NONCES:]
 
         if anchor_damaged or (reestablish and allow_legacy_unpinned_reestablish):
             if reserved_store_generation is None or not _AE._is_exact_int(reserved_store_generation) or reserved_store_generation < 0 or reserved_store_generation >= _AE.MAX_SAFE_INT:
@@ -3819,6 +3895,10 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         if repair_consumed_ledger:
             rc_doc["repair_consumed_ledger"] = True
             rc_doc["target_ledger_sha256"] = target_ledger_sha256
+            rc_doc["preserve_store"] = bool(preserve_store)
+            if preserve_store:
+                rc_doc["expected_store_generation"] = expected_store_generation
+                rc_doc["expected_store_sha256"] = expected_store_sha256
         if dedup_superseded:
             rc_doc["superseded_nonces"] = dedup_superseded
         doc: dict[str, Any] = {
@@ -3840,17 +3920,11 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         if before_supersede_challenge_write_hook is not None:
             before_supersede_challenge_write_hook()
         self._write_witness_doc(doc)
-        # Invalidate any stale sidecar challenge & tx ONLY AFTER the new witness challenge is durable!
-        try:
-            removed_any = False
-            for spath in (self.reestablish_tx_path, self.reestablish_challenge_path):
-                if os.path.lexists(os.fspath(spath)):
-                    spath.unlink(missing_ok=True)
-                    removed_any = True
-            if removed_any:
-                _fsync_dir_strict(self.path.parent)
-        except OSError:
-            pass
+        # R10 H2: Durably retire `.reestablish-challenge` + fsync BEFORE removing `.reestablish-tx`!
+        self._retire_reestablish_sidecars(
+            between_challenge_and_tx_unlink_hook=between_challenge_and_tx_unlink_hook,
+            ignore_errors=False,
+        )
         return next_epoch, False
 
     def preflight_recovery_commit(
@@ -4017,7 +4091,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             last_rec_meta["repair_consumed_ledger"] = True
             last_rec_meta["target_ledger_sha256"] = expected_target_ledger_sha256
             if seed_consumed_nonces:
-                last_rec_meta["superseded_nonces"] = list(dict.fromkeys(seed_consumed_nonces))[-64:]
+                last_rec_meta["superseded_nonces"] = list(dict.fromkeys(seed_consumed_nonces))[-MAX_WITNESS_SUPERSEDED_NONCES:]
 
         new_epoch = expected_epoch + 1
         doc: dict[str, Any] = {
@@ -4068,12 +4142,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             after_witness_write_hook()
 
         if reestablish:
-            try:
-                self.reestablish_tx_path.unlink(missing_ok=True)
-                self.reestablish_challenge_path.unlink(missing_ok=True)
-                _fsync_dir_strict(self.path.parent)
-            except OSError:
-                pass
+            self._retire_reestablish_sidecars(ignore_errors=True)
         return new_epoch, preserved_anchor_path, preserved_ledger_path
 
 
@@ -4110,18 +4179,21 @@ def _validate_anchor_witness_size_budget(
         "recovery_epoch": _AE.MAX_SAFE_INT,
         "recovery_challenge": {
             "epoch": _AE.MAX_SAFE_INT,
-            "nonce": "f" * 64,
+            "nonce": "f" * 128,
             "baseline_sha256": "sha256:" + "f" * 64,
             "hwm_sha256": "sha256:" + "f" * 64,
             "recovery_owners_sha256": "sha256:" + "f" * 64,
             "repair_consumed_ledger": True,
             "target_ledger_sha256": "sha256:" + "f" * 64,
-            "superseded_nonces": ["f" * 48] * 8,
+            "preserve_store": True,
+            "expected_store_generation": _AE.MAX_SAFE_INT,
+            "expected_store_sha256": "f" * 64,
+            "superseded_nonces": ["f" * 128] * MAX_WITNESS_SUPERSEDED_NONCES,
             "issued_at": "2099-12-31T23:59:59Z",
         },
-        "last_consumed_recovery_nonce": "f" * 64,
+        "last_consumed_recovery_nonce": "f" * 128,
         "last_consumed_recovery": {
-            "nonce": "f" * 64,
+            "nonce": "f" * 128,
             "epoch": _AE.MAX_SAFE_INT,
             "reestablish": True,
             "baseline_sha256": "sha256:" + "f" * 64,
@@ -4132,6 +4204,7 @@ def _validate_anchor_witness_size_budget(
             "target_ledger_sha256": "sha256:" + "f" * 64,
             "store_preserved": True,
             "recovered_at": "2099-12-31T23:59:59Z",
+            "superseded_nonces": ["f" * 128] * MAX_WITNESS_SUPERSEDED_NONCES,
             "signer": "ed25519:" + "f" * 64,
         },
     }
@@ -5718,8 +5791,9 @@ def render_change_briefing(
     ceremony_class: str,
     is_readoption: bool = False,
     updates_recovery_owners: bool = False,
+    briefing_format_version: int = 2,
 ) -> tuple[dict[str, Any], str]:
-    """Build a deterministic, pure-stdlib Step 9 briefing document and its JCS SHA-256 digest (R9 H2 + H3 + H4 + M5)."""
+    """Build a deterministic, pure-stdlib Step 9 briefing document and its JCS SHA-256 digest (R10 M4 + R9 H2)."""
     is_first = baseline_goal is None
     baseline_sha = _AE.canonical_sha256(baseline_goal) if baseline_goal is not None else None
     proposed_sha = _AE.canonical_sha256(vc.goal_doc)
@@ -5815,14 +5889,15 @@ def render_change_briefing(
         "proposed_sha256": proposed_sha,
         "ceremony_class": ceremony_class,
         "is_first_adoption": is_first,
-        "is_readoption": bool(is_readoption),
-        "updates_recovery_owners": bool(updates_recovery_owners),
         "consent_tier": tp["tier"],
         "local_yes_required": tp["local_yes_required"],
         "initial_scope": initial_scope,
         "diff": diff,
         "summary": summary_lines,
     }
+    if briefing_format_version >= 2:
+        briefing_doc["is_readoption"] = bool(is_readoption)
+        briefing_doc["updates_recovery_owners"] = bool(updates_recovery_owners)
     return briefing_doc, _AE.canonical_sha256(briefing_doc)
 
 
@@ -6150,15 +6225,19 @@ def _build_hold_display_binding(
     vc: _VerifiedRelease,
     *,
     briefing_sha256: str,
+    briefing_format_version: int = 2,
 ) -> dict[str, Any]:
-    """Bind a hold display acknowledgment to the exact release identity and rendered briefing digest (R4 H4)."""
-    return {
+    """Bind a hold display acknowledgment to the exact release identity, briefing format version, and digest (R10 M4 + R4 H4)."""
+    binding: dict[str, Any] = {
         "targets_version": vc.rel_ver,
         "targets_sha256": vc.tgt_sha,
         "policy_tar_sha256": vc.policy_sha,
         "goal_sha256": vc.goal_sha,
         "briefing_sha256": briefing_sha256,
     }
+    if briefing_format_version >= 2:
+        binding["briefing_format_version"] = briefing_format_version
+    return binding
 
 
 def accept_release(
@@ -6942,7 +7021,7 @@ def complete_hold_for_device(
                     allow_same_fs_anchor=allow_same_fs_anchor,
                     now=verify_time,
                 )
-                _check_approval_parity(store, vc.prior_goal_doc, current_hwm=vc.prev_hwm, allow_pending=False)
+                snap_hold = _check_approval_parity(store, vc.prior_goal_doc, current_hwm=vc.prev_hwm, allow_pending=False)
                 if vc.prior_goal_doc is None:
                     raise DeviceValidateError("REFUSED: hold completion requires an active baseline", code="no_applied_baseline")
                 try:
@@ -6953,13 +7032,27 @@ def complete_hold_for_device(
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
                 proposed_sha = _AE.canonical_sha256(vc.goal_doc)
+                # R10 M4: Inspect stored hold display_binding format version so holds confirmed under R8 (v1, no format version)
+                # verify cleanly against the exact R8 briefing digest after an in-place upgrade without stranding!
+                hold_entry = snap_hold.get("pending_holds", {}).get(proposed_sha)
+                stored_db = hold_entry.get("display_binding") if isinstance(hold_entry, dict) else None
+                hold_briefing_ver = (
+                    int(stored_db["briefing_format_version"])
+                    if isinstance(stored_db, dict) and _AE._is_exact_int(stored_db.get("briefing_format_version"))
+                    else (1 if isinstance(stored_db, dict) else 2)
+                )
                 _exp_brief, expected_briefing_sha = render_change_briefing(
                     vc,
                     baseline_goal=vc.prior_goal_doc,
                     diff=authoritative_diff,
                     ceremony_class=ceremony_class,
+                    briefing_format_version=hold_briefing_ver,
                 )
-                expected_display_binding = _build_hold_display_binding(vc, briefing_sha256=expected_briefing_sha)
+                expected_display_binding = _build_hold_display_binding(
+                    vc,
+                    briefing_sha256=expected_briefing_sha,
+                    briefing_format_version=hold_briefing_ver,
+                )
                 # R8 H2: Standing hold completion NEVER performs an owner transition; preserve independent witness `pinned_owners`!
                 hold_owners_budget = _extract_owners_for_authority_pin(vc.cfg, vc.goal_doc)
                 if isinstance(store.anchor, _StrictFileRollbackAnchor):
@@ -7280,6 +7373,9 @@ def _recovery_action_digest(
     reestablish: bool,
     repair_consumed_ledger: bool = False,
     target_ledger_sha256: str | None = None,
+    preserve_store: bool = False,
+    expected_store_generation: int | None = None,
+    expected_store_sha256: str | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "action": "owner_anchor_reestablish" if reestablish else "owner_store_recovery",
@@ -7293,6 +7389,10 @@ def _recovery_action_digest(
     if repair_consumed_ledger:
         payload["repair_consumed_ledger"] = True
         payload["target_ledger_sha256"] = target_ledger_sha256
+        payload["preserve_store"] = bool(preserve_store)
+        if preserve_store:
+            payload["expected_store_generation"] = expected_store_generation
+            payload["expected_store_sha256"] = expected_store_sha256
     return _AE.canonical_sha256(payload)
 
 
@@ -7476,8 +7576,9 @@ def issue_recovery_nonce_for_device(
     lock_timeout: float = 30.0,
     now: datetime.datetime | None = None,
     before_supersede_challenge_write_hook: Any | None = None,
+    between_challenge_and_tx_unlink_hook: Any | None = None,
 ) -> dict[str, Any]:
-    """Issue a single-use, epoch-bound recovery challenge binding owner set, HWM, target entry, generation, & ledger repair (R9 H3 + M3)."""
+    """Issue a single-use, epoch-bound recovery challenge binding owner set, HWM, target entry, store disposition, & ledger repair (R10 H1/H2/M1)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
         current_time = now or datetime.datetime.now(datetime.timezone.utc)
@@ -7587,7 +7688,10 @@ def issue_recovery_nonce_for_device(
                     code="recovery_hwm_mismatch",
                 )
 
-        # R4 M2 + R8 M4: If the approval store is present, intact, and not voided (and anchor + ledger are healthy), refuse unnecessary recovery!
+        # R10 H1 + R8 M4: Inspect existing replay store & determine exact store-preservation commitment BEFORE issuance!
+        preserve_store = False
+        expected_store_gen: int | None = None
+        expected_store_sha: str | None = None
         if isinstance(witness, dict) and not anchor_corrupt and _is_approval_store_present(abs_state):
             _approval_root, store_dir = _approval_paths(abs_state)
             try:
@@ -7601,17 +7705,37 @@ def issue_recovery_nonce_for_device(
                         "REFUSED: cannot recover while pending_actuation is unreconciled; reconcile first",
                         code="pending_actuation_unreconciled",
                     )
-                if not existing.get("voided") and not repair_consumed_ledger:
-                    raise DeviceValidateError(
-                        "REFUSED: approval store is intact and not voided; recovery is unnecessary",
-                        code="store_not_voided",
-                    )
+                if not existing.get("voided"):
+                    if not repair_consumed_ledger:
+                        raise DeviceValidateError(
+                            "REFUSED: approval store is intact and not voided; recovery is unnecessary",
+                            code="store_not_voided",
+                        )
+                    if existing.get("applied_baseline_sha256") != baseline_sha:
+                        raise DeviceValidateError(
+                            "REFUSED: intact approval store baseline disagrees with live current generation",
+                            code="approval_baseline_mismatch",
+                        )
+                    ex_hwm = existing.get("applied_hwm")
+                    if ex_hwm is not None and not _hwm_matches_dict(hwm, ex_hwm):
+                        raise DeviceValidateError(
+                            "REFUSED: intact approval store HWM disagrees with live hwm.json",
+                            code="approval_hwm_mismatch",
+                        )
+                    if witness.get("store_generation") is not None and isinstance(witness.get("store_sha256"), str):
+                        preserve_store = True
+                        expected_store_gen = int(witness["store_generation"])
+                        expected_store_sha = str(witness["store_sha256"])
 
         # R6 H4: Allow explicit `--reestablish-anchor --recovery-owner-key ...` for genuinely legacy unpinned witnesses!
         legacy_unpinned = (not anchor_corrupt) and _is_legacy_unpinned_witness(
             abs_state, cfg, anchor=anchor, witness=witness
         )
         needs_reestablish = anchor_corrupt or (witness is None) or (reestablish_anchor and legacy_unpinned)
+        if needs_reestablish:
+            preserve_store = False
+            expected_store_gen = None
+            expected_store_sha = None
 
         # R6 H2: Resolve authoritative recovery owners WITHOUT trusting a restored state volume,
         # and bind their canonical digest inside both the challenge and signed recovery action!
@@ -7638,7 +7762,10 @@ def issue_recovery_nonce_for_device(
                 create_parent=True,
             )
 
-        # R9 M3: Reserve exact store_generation in trusted independent challenge state at issuance time!
+        # R10 M1 + R9 M3: Reserve exact `reserved_store_generation` STRICTLY from independent anchor state
+        # (NEVER from unauthenticated files on the rollbackable state volume!):
+        # - Healthy legacy witness: `prior_w_gen + 1`.
+        # - Missing/corrupt witness: deterministic `0` (fresh independent generation counter, immune to local outliers!).
         reserved_gen: int | None = None
         if needs_reestablish:
             prior_w_gen = witness.get("store_generation") if (isinstance(witness, dict) and not anchor_corrupt) else None
@@ -7650,16 +7777,7 @@ def issue_recovery_nonce_for_device(
                     )
                 reserved_gen = int(prior_w_gen) + 1
             else:
-                _disk_c, max_disk_gen = _collect_disk_store_recovery_history(abs_state, cfg)
-                if max_disk_gen is not None:
-                    if max_disk_gen >= _AE.MAX_SAFE_INT - 1:
-                        raise DeviceValidateError(
-                            "REFUSED: local replay-store generation counter is exhausted; remediate store directory before re-establishment",
-                            code="store_generation_exhausted",
-                        )
-                    reserved_gen = int(max_disk_gen) + 1
-                else:
-                    reserved_gen = 0
+                reserved_gen = 0
 
         nonce = secrets.token_hex(24)
         issued_at = _TUF.format_utc_timestamp(current_time)
@@ -7674,8 +7792,12 @@ def issue_recovery_nonce_for_device(
                 allow_legacy_unpinned_reestablish=legacy_unpinned,
                 repair_consumed_ledger=repair_consumed_ledger,
                 target_ledger_sha256=target_ledger_sha,
+                preserve_store=preserve_store,
+                expected_store_generation=expected_store_gen,
+                expected_store_sha256=expected_store_sha,
                 reserved_store_generation=reserved_gen,
                 before_supersede_challenge_write_hook=before_supersede_challenge_write_hook,
+                between_challenge_and_tx_unlink_hook=between_challenge_and_tx_unlink_hook,
             )
         except _AE.EnforcementError as exc:
             raise _map_enforcement_error(exc) from exc
@@ -7689,6 +7811,9 @@ def issue_recovery_nonce_for_device(
             reestablish=is_reest,
             repair_consumed_ledger=repair_consumed_ledger,
             target_ledger_sha256=target_ledger_sha,
+            preserve_store=preserve_store,
+            expected_store_generation=expected_store_gen,
+            expected_store_sha256=expected_store_sha,
         )
         return {
             "status": "issued",
@@ -7698,6 +7823,9 @@ def issue_recovery_nonce_for_device(
             "reestablish_anchor": is_reest,
             "reserved_store_generation": reserved_gen if is_reest else None,
             "repair_consumed_ledger": bool(repair_consumed_ledger),
+            "preserve_store": bool(preserve_store),
+            "expected_store_generation": expected_store_gen,
+            "expected_store_sha256": expected_store_sha,
             "target_ledger_sha256": target_ledger_sha,
             "baseline_sha256": baseline_sha,
             "hwm_sha256": hwm_sha,
@@ -7910,17 +8038,8 @@ def recover_approval_store(
                             f"(retry with the same signed recovery record): {exc}",
                             code="recovery_ledger_finalize_failed",
                         ) from exc
-                    # Only AFTER the required ledger receipt is durable, retire sidecars & finish store housekeeping!
-                    try:
-                        removed_any = False
-                        for spath in (anchor.reestablish_tx_path, anchor.reestablish_challenge_path):
-                            if os.path.lexists(os.fspath(spath)):
-                                spath.unlink(missing_ok=True)
-                                removed_any = True
-                        if removed_any:
-                            _fsync_dir_strict(anchor.path.parent)
-                    except OSError:
-                        pass
+                    # Only AFTER the required ledger receipt is durable, retire sidecars (challenge BEFORE tx!) & finish store housekeeping!
+                    anchor._retire_reestablish_sidecars(ignore_errors=True)
                     _approval_root, _store_dir = _approval_paths(abs_state)
                     w_gen = witness.get("store_generation")
                     if isinstance(w_gen, int) and os.path.lexists(os.fspath(_store_dir)):
@@ -7995,6 +8114,9 @@ def recover_approval_store(
             )
         expected_nonce = str(challenge["nonce"])
         expected_target_ledger_sha = challenge.get("target_ledger_sha256") if repair_consumed_ledger else None
+        preserve_store_bound = bool(challenge.get("preserve_store", False)) if repair_consumed_ledger else False
+        expected_store_gen = challenge.get("expected_store_generation") if preserve_store_bound else None
+        expected_store_sha = challenge.get("expected_store_sha256") if preserve_store_bound else None
 
         # R8 M4 + R7 H4: Check independent anchor-domain consumed-nonces ledger (unless performing explicit authenticated repair)
         # AND local disk store consumed history!
@@ -8073,6 +8195,9 @@ def recover_approval_store(
                 reestablish=reestablish_anchor,
                 repair_consumed_ledger=repair_consumed_ledger,
                 target_ledger_sha256=expected_target_ledger_sha,
+                preserve_store=preserve_store_bound,
+                expected_store_generation=expected_store_gen,
+                expected_store_sha256=expected_store_sha,
             )
             if not hmac.compare_digest(record["briefing_sha256"], recovery_action_sha):
                 raise DeviceValidateError(
@@ -8118,23 +8243,6 @@ def recover_approval_store(
         superseded_from_ch = list(challenge.get("superseded_nonces") or [])
         try:
             with store.locked():
-                existing = None
-                if prior_gen is not None and not reestablish_anchor:
-                    try:
-                        existing = store.inspect_readonly(allow_voided=True, require_private=True)
-                    except _AE.StoreRollbackError:
-                        existing = None
-                    if existing is not None and existing.get("pending_actuation") is not None:
-                        raise DeviceValidateError(
-                            "REFUSED: cannot recover while pending_actuation is unreconciled; reconcile first",
-                            code="pending_actuation_unreconciled",
-                        )
-                    if existing is not None and not existing.get("voided") and not repair_consumed_ledger:
-                        raise DeviceValidateError(
-                            "REFUSED: approval store is intact and not voided; recovery is unnecessary",
-                            code="store_not_voided",
-                        )
-
                 witness_prev_consumed: list[str] = []
                 if isinstance(witness, dict) and isinstance(witness.get("last_consumed_recovery_nonce"), str):
                     witness_prev_consumed.append(witness["last_consumed_recovery_nonce"])
@@ -8142,17 +8250,36 @@ def recover_approval_store(
                     dict.fromkeys([*anchor_consumed_nonces, *prior_consumed_nonces, *witness_prev_consumed, *superseded_from_ch])
                 )[-64:]
 
-                # R9 H1: When repairing a damaged consumed-nonces ledger on a host whose independently verified
-                # ReplayStore is intact and not voided, PRESERVE the entire ReplayStore untouched (all persisted rejects,
-                # live grants, holds, approval_seq, and UTC floor remain intact!) and repair ONLY the ledger & challenges!
-                if (
-                    repair_consumed_ledger
-                    and not reestablish_anchor
-                    and isinstance(witness, dict)
-                    and prior_gen is not None
-                    and isinstance(existing, dict)
-                    and not existing.get("voided")
-                ):
+                # R10 H1: Honor the owner-signed `preserve_store` commitment strictly!
+                # A preservation-bound ledger repair MUST verify the exact committed store (generation + sha256 + not voided);
+                # ANY read/verification error fails closed (`preserved_store_unverifiable`) BEFORE writing — NEVER falling through to a store reset!
+                if preserve_store_bound:
+                    if (
+                        reestablish_anchor
+                        or not isinstance(witness, dict)
+                        or witness.get("store_generation") != expected_store_gen
+                        or not isinstance(witness.get("store_sha256"), str)
+                        or not isinstance(expected_store_sha, str)
+                        or not hmac.compare_digest(witness["store_sha256"], expected_store_sha)
+                    ):
+                        raise DeviceValidateError(
+                            "REFUSED: witness store commitment changed since preservation-bound ledger repair was issued; "
+                            "issue a fresh recovery ceremony",
+                            code="preserved_store_unverifiable",
+                        )
+                    try:
+                        existing = store.inspect_readonly(allow_voided=False, require_private=True)
+                    except (OSError, _AE.EnforcementError) as exc:
+                        raise DeviceValidateError(
+                            f"REFUSED: signed ledger repair is bound to preserving the intact replay store, but the store "
+                            f"could not be verified at delivery (retry when readable or issue a fresh recovery ceremony for a reset): {exc}",
+                            code="preserved_store_unverifiable",
+                        ) from exc
+                    if existing.get("pending_actuation") is not None:
+                        raise DeviceValidateError(
+                            "REFUSED: cannot recover while pending_actuation is unreconciled; reconcile first",
+                            code="pending_actuation_unreconciled",
+                        )
                     if existing.get("applied_baseline_sha256") != expected_baseline_sha:
                         raise DeviceValidateError(
                             "REFUSED: intact approval store baseline disagrees with live current generation",
@@ -8166,7 +8293,7 @@ def recover_approval_store(
                         )
                     store_preserved = True
                     new_epoch, preserved_anchor_path, preserved_ledger_path = anchor.complete_recovery_commit(
-                        _AE.AnchorState(store_generation=int(prior_gen), store_sha256=str(witness["store_sha256"])),
+                        _AE.AnchorState(store_generation=int(expected_store_gen), store_sha256=str(expected_store_sha)),
                         expected_epoch=active_epoch,
                         consumed_nonce=expected_nonce,
                         pinned_baseline_sha256=expected_baseline_sha,
@@ -8188,7 +8315,23 @@ def recover_approval_store(
                         after_witness_write_hook=after_witness_write_hook,
                     )
                 else:
-                    # R9 M2 + M3: Compute `next_gen` STRICTLY from trusted independent anchor state (NEVER from a local pointer file!):
+                    existing = None
+                    if prior_gen is not None and not reestablish_anchor:
+                        try:
+                            existing = store.inspect_readonly(allow_voided=True, require_private=True)
+                        except _AE.StoreRollbackError:
+                            existing = None
+                        if existing is not None and existing.get("pending_actuation") is not None:
+                            raise DeviceValidateError(
+                                "REFUSED: cannot recover while pending_actuation is unreconciled; reconcile first",
+                                code="pending_actuation_unreconciled",
+                            )
+                        if existing is not None and not existing.get("voided"):
+                            raise DeviceValidateError(
+                                "REFUSED: approval store is intact and not voided; recovery reset is disallowed (issue a preservation-bound ledger repair)",
+                                code="store_not_voided",
+                            )
+                    # R10 M1 + R9 M2/M3: Compute `next_gen` STRICTLY from trusted independent anchor state:
                     # - Healthy witness: strictly `prior_gen + 1`.
                     # - Re-establishment: strictly `challenge["reserved_store_generation"]` persisted on the independent anchor volume.
                     if not reestablish_anchor:
@@ -8377,20 +8520,52 @@ def _verify_candidate_generation_dir(
     verify_extracted_policy_tree(abs_state / "gen" / rel_dir_name / "policy", tar_bytes)
     trusted_bytes = _load_trusted_root_bytes(abs_state)
     _rs, _rsig, cur_root = _TUF._parse_root_structure(trusted_bytes, label="trusted-root.json")
-    if cur_root.version < hwm.root_version:
-        _atomic_write_file_strict(abs_state / "trusted-root.json", eff_root.raw_bytes, mode=0o600)
-    return meta, goal_doc, goal_bytes, projection_bytes
+    root_update_bytes: bytes | None = eff_root.raw_bytes if cur_root.version < hwm.root_version else None
+    return meta, goal_doc, goal_bytes, projection_bytes, root_update_bytes
 
 
-def _try_rollforward_from_device_tx_locked(
+def legacy_reconcile_owner_nonce(*, host_key: str, actuation_id: str) -> str:
+    """Deterministic single-transaction nonce for owner-authenticated resolution of an ambiguous legacy pending actuation (R10 H3)."""
+    return hashlib.sha256(f"tendcf-legacy-reconcile:{host_key}:{actuation_id}".encode("utf-8")).hexdigest()
+
+
+def legacy_reconcile_owner_digest(
+    *,
+    host_key: str,
+    actuation_id: str,
+    proposed_sha256: str,
+    baseline_sha256: str | None,
+    witness_owners: Sequence[str],
+    goal_owners: Sequence[str],
+    decision: str,
+) -> str:
+    """Canonical digest binding an owner-signed resolution for an ambiguous legacy R7 pending actuation (R10 H3)."""
+    return _AE.canonical_sha256(
+        {
+            "action": "legacy_reconcile_owner_resolution",
+            "host": host_key,
+            "actuation_id": actuation_id,
+            "proposed_sha256": proposed_sha256,
+            "baseline_sha256": baseline_sha256,
+            "witness_owners": sorted(set(witness_owners)),
+            "goal_owners": sorted(set(goal_owners)),
+            "decision": decision,
+        }
+    )
+
+
+def _inspect_rollforward_candidate_locked(
     abs_state: Path,
     *,
     cfg: DeviceConfig,
     hwm: Any | None,
     pa: Mapping[str, Any],
     device_tx: Mapping[str, Any] | None,
-) -> tuple[str, GenerationMeta, dict[str, Any], bytes, bytes] | None:
-    """Idempotently roll forward a verified interrupted promotion from anchored `pending_actuation.device_tx` (H3 + H5 + H6)."""
+) -> tuple[bool, str, GenerationMeta, dict[str, Any], bytes, bytes, bytes | None] | None:
+    """Strictly READ-ONLY verification of a roll-forward candidate BEFORE any filesystem or root mutation (R10 H3).
+
+    Returns `(needs_rename, gen_name, meta, goal_doc, goal_bytes, projection_bytes, root_update_bytes)` or `None`.
+    """
     if hwm is None or device_tx is None:
         return None
     next_hwm = device_tx.get("next_hwm")
@@ -8408,7 +8583,7 @@ def _try_rollforward_from_device_tx_locked(
     prep_dir = gen_root / prepared_name
 
     if os.path.lexists(os.fspath(final_dir)):
-        _verify_candidate_generation_dir(
+        meta, goal_doc, goal_bytes, proj_bytes, root_update_bytes = _verify_candidate_generation_dir(
             abs_state,
             cfg=cfg,
             hwm=hwm,
@@ -8416,8 +8591,9 @@ def _try_rollforward_from_device_tx_locked(
             expected_gen_name=gen_name,
             expected_proposed_sha=pa["proposed_sha256"],
         )
-    elif os.path.lexists(os.fspath(prep_dir)):
-        _verify_candidate_generation_dir(
+        return False, gen_name, meta, goal_doc, goal_bytes, proj_bytes, root_update_bytes
+    if os.path.lexists(os.fspath(prep_dir)):
+        meta, goal_doc, goal_bytes, proj_bytes, root_update_bytes = _verify_candidate_generation_dir(
             abs_state,
             cfg=cfg,
             hwm=hwm,
@@ -8425,14 +8601,35 @@ def _try_rollforward_from_device_tx_locked(
             expected_gen_name=gen_name,
             expected_proposed_sha=pa["proposed_sha256"],
         )
+        return True, gen_name, meta, goal_doc, goal_bytes, proj_bytes, root_update_bytes
+    return None
+
+
+def _commit_rollforward_candidate_locked(
+    abs_state: Path,
+    *,
+    cfg: DeviceConfig,
+    hwm: Any,
+    pa: Mapping[str, Any],
+    needs_rename: bool,
+    gen_name: str,
+    root_update_bytes: bytes | None,
+) -> tuple[str, GenerationMeta, dict[str, Any], bytes, bytes]:
+    """Commit a pre-verified roll-forward candidate ONLY AFTER all transaction & owner checks succeed (R10 H3)."""
+    gen_root = abs_state / "gen"
+    final_dir = gen_root / gen_name
+    prep_dir = gen_root / f".prepared-{pa['actuation_id']}"
+    if root_update_bytes is not None:
+        _atomic_write_file_strict(abs_state / "trusted-root.json", root_update_bytes, mode=0o600)
+    if needs_rename:
         os.replace(os.fspath(prep_dir), os.fspath(final_dir))
         _fsync_dir_strict(gen_root)
-    else:
-        return None
-
     _atomic_replace_symlink(abs_state / "current", f"gen/{gen_name}")
     _prune_old_generations(gen_root, keep_active=gen_name)
-    return verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
+    verified = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
+    if verified is None:
+        raise DeviceValidateError("REFUSED: rolled-forward generation failed verification", code="reconcile_ambiguous")
+    return verified
 
 
 def reconcile_device_actuation(
@@ -8442,15 +8639,29 @@ def reconcile_device_actuation(
     actuation_id: str | None = None,
     projection_out: Path | None = None,
     policy_symlink: Path | None = None,
+    legacy_owner_decision: str | None = None,
+    owner_resolution_record_bytes: bytes | None = None,
     rollback_anchor: Any | None = None,
     rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
     lock_timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Reconcile a crash-interrupted Step 9 actuation against verified on-device state and anchored `device_tx` (H3 + H5 + H6 + M2)."""
+    """Reconcile a crash-interrupted Step 9 actuation against verified on-device state and anchored `device_tx` (R10 H3 + R9 H4)."""
     if applied not in ("auto", "true", "false"):
         raise DeviceValidateError(
             f"REFUSED: reconcile --applied must be auto, true, or false (got {applied!r})",
+            code="usage_error",
+            exit_code=EXIT_USAGE,
+        )
+    if legacy_owner_decision is not None and legacy_owner_decision not in ("keep_witness_owners", "adopt_goal_owners"):
+        raise DeviceValidateError(
+            f"REFUSED: legacy_owner_decision must be keep_witness_owners or adopt_goal_owners (got {legacy_owner_decision!r})",
+            code="usage_error",
+            exit_code=EXIT_USAGE,
+        )
+    if (legacy_owner_decision is None) != (owner_resolution_record_bytes is None):
+        raise DeviceValidateError(
+            "REFUSED: legacy_owner_decision and owner_resolution_record_bytes must be supplied together",
             code="usage_error",
             exit_code=EXIT_USAGE,
         )
@@ -8535,7 +8746,7 @@ def reconcile_device_actuation(
             pol_targets.append((abs_pol_arg, True))
             seen_pol.add(os.fspath(abs_pol_arg))
 
-        # Inspect actual on-device state authoritatively.
+        # Inspect actual on-device state authoritatively (STRICTLY READ-ONLY before all decisions resolve!).
         hwm_path = abs_state / "hwm.json"
         hwm: Any | None = None
         hwm_error: str | None = None
@@ -8548,15 +8759,15 @@ def reconcile_device_actuation(
 
         current = None
         current_error: str | None = None
-        rolled_forward = False
+        pending_rollforward: tuple[bool, str, GenerationMeta, dict[str, Any], bytes, bytes, bytes | None] | None = None
         if hwm_error is None:
             try:
                 current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
             except DeviceValidateError as exc:
                 current_error = str(exc)
 
-        # H3 + H5: If HWM already advanced for this exact pending actuation and `current` lags behind,
-        # attempt verified idempotent roll-forward using anchored `device_tx`!
+        # R10 H3: Inspect roll-forward candidate STRICTLY READ-ONLY here; DO NOT rename, swap `current`,
+        # write `trusted-root.json`, or prune old generations until ALL transaction & owner checks succeed!
         if hwm_error is None and current_error is not None and device_tx is not None:
             if applied == "false":
                 raise DeviceValidateError(
@@ -8564,16 +8775,17 @@ def reconcile_device_actuation(
                     code="reconcile_state_mismatch",
                 )
             try:
-                rf = _try_rollforward_from_device_tx_locked(
+                rf_cand = _inspect_rollforward_candidate_locked(
                     abs_state, cfg=cfg, hwm=hwm, pa=pa, device_tx=device_tx
                 )
             except DeviceValidateError as rf_exc:
                 current_error = f"{current_error}; rollforward failed: {rf_exc}"
-                rf = None
-            if rf is not None:
-                current = rf
+                rf_cand = None
+            if rf_cand is not None:
+                pending_rollforward = rf_cand
+                _nr, rf_gen_name, rf_meta, rf_goal_doc, rf_goal_bytes, rf_proj_bytes, _ru = rf_cand
+                current = (rf_gen_name, rf_meta, rf_goal_doc, rf_goal_bytes, rf_proj_bytes)
                 current_error = None
-                rolled_forward = True
 
         if hwm_error is not None or current_error is not None:
             raise DeviceValidateError(
@@ -8588,7 +8800,6 @@ def reconcile_device_actuation(
         current_sha = _AE.canonical_sha256(current[2]) if current is not None else None
 
         # R5 H5 + M4: Verify COMPLETE canonical HWM + release identity on BOTH applied and baseline branches!
-        # Older transactions lacking positive prior-release/prior_hwm evidence are NEVER assumed aborted (`reconcile_ambiguous`).
         next_hwm = device_tx.get("next_hwm") if isinstance(device_tx, dict) else None
         if isinstance(device_tx, dict) and isinstance(next_hwm, dict):
             current_is_proposed = (
@@ -8621,13 +8832,11 @@ def reconcile_device_actuation(
             else:
                 current_is_baseline = False
         else:
-            # Missing device_tx -> never treat as applied or unapplied without positive release identity (H6 + M4)!
             current_is_proposed = False
             current_is_baseline = False
 
         if current_is_proposed:
             assert current is not None
-            # H6: Refuse clearing pending as applied when anchored device_tx promised-output record is unavailable!
             if device_tx is None:
                 raise DeviceValidateError(
                     "REFUSED: cannot reconcile applied actuation without anchored device_tx promised-output record",
@@ -8638,9 +8847,7 @@ def reconcile_device_actuation(
                     "REFUSED: --applied=false contradicts verified on-device state (current already matches proposed release)",
                     code="reconcile_state_mismatch",
                 )
-            # R9 H4: Resolve `update_pinned_owners` BEFORE promoting projection/policy outputs!
-            # For R8+/v2 transactions, enforce exact explicit boolean; for legacy R7/v1 transactions lacking
-            # `update_pinned_owners`, derive unambiguously from authenticated prior/proposed state or fail closed!
+            # R10 H3 + R9 H4: Resolve `update_pinned_owners` BEFORE ANY filesystem mutation (`current`, `gen/`, `trusted-root.json`, outputs)!
             update_owners = False
             if isinstance(store.anchor, _StrictFileRollbackAnchor):
                 if "update_pinned_owners" in device_tx:
@@ -8671,12 +8878,73 @@ def reconcile_device_actuation(
                             )
                             if witness_owners == new_owners:
                                 update_owners = False
+                            elif legacy_owner_decision is not None and owner_resolution_record_bytes is not None:
+                                # R10 H3: Verify explicit owner-authenticated resolution naming this exact actuation_id & decision!
+                                try:
+                                    res_doc = _AE.parse_strict_json(owner_resolution_record_bytes)
+                                    res_rec = _AE.validate_approval_record_shape(res_doc)
+                                except _AE.EnforcementError as exc:
+                                    raise _map_enforcement_error(exc) from exc
+                                expected_res_nonce = legacy_reconcile_owner_nonce(
+                                    host_key=cfg.host_key, actuation_id=target_id
+                                )
+                                expected_res_digest = legacy_reconcile_owner_digest(
+                                    host_key=cfg.host_key,
+                                    actuation_id=target_id,
+                                    proposed_sha256=proposed_sha,
+                                    baseline_sha256=baseline_sha,
+                                    witness_owners=witness_owners,
+                                    goal_owners=new_owners,
+                                    decision=legacy_owner_decision,
+                                )
+                                if (
+                                    res_rec["record_kind"] != "per-change"
+                                    or res_rec["host"] != cfg.host_key
+                                    or res_rec["signer"] == cfg.host_key
+                                    or res_rec["verdict"] != "accept"
+                                    or res_rec["ceremony_class"] != "baseline"
+                                    or not hmac.compare_digest(res_rec["nonce"], expected_res_nonce)
+                                    or not hmac.compare_digest(res_rec["proposed_sha256"], proposed_sha)
+                                    or "briefing_sha256" not in res_rec
+                                    or not hmac.compare_digest(res_rec["briefing_sha256"], expected_res_digest)
+                                ):
+                                    raise DeviceValidateError(
+                                        "REFUSED: owner resolution record does not match this ambiguous legacy actuation_id or decision",
+                                        code="invalid_owner_resolution",
+                                    )
+                                try:
+                                    _AE.verify_record_signature(res_rec)
+                                except _AE.EnforcementError as exc:
+                                    raise _map_enforcement_error(exc) from exc
+                                if not witness_owners or res_rec["signer"] not in witness_owners:
+                                    raise DeviceValidateError(
+                                        "REFUSED: legacy owner resolution must be signed by a current independent witness owner",
+                                        code="signer_not_owner",
+                                    )
+                                update_owners = (legacy_owner_decision == "adopt_goal_owners")
                             else:
                                 raise DeviceValidateError(
-                                    "REFUSED: legacy pending actuation lacks explicit update_pinned_owners while independent "
-                                    "witness recovery owners diverge from goal owners; reconcile owner authority via explicit recovery",
+                                    f"REFUSED: legacy pending actuation {target_id} lacks explicit update_pinned_owners while "
+                                    "independent witness recovery owners diverge from goal owners; supply an owner-signed "
+                                    "--legacy-owner-decision {keep-witness-owners|adopt-goal-owners} --owner-resolution-record",
                                     code="reconcile_ambiguous",
                                 )
+
+            # ALL checks passed! NOW commit any deferred roll-forward and publish outputs atomically!
+            rolled_forward = False
+            if pending_rollforward is not None:
+                assert hwm is not None
+                rf_needs_rename, rf_gen_name, _m, _g, _gb, _pb, rf_root_bytes = pending_rollforward
+                current = _commit_rollforward_candidate_locked(
+                    abs_state,
+                    cfg=cfg,
+                    hwm=hwm,
+                    pa=pa,
+                    needs_rename=rf_needs_rename,
+                    gen_name=rf_gen_name,
+                    root_update_bytes=rf_root_bytes,
+                )
+                rolled_forward = True
             for p_path, _ex in proj_targets:
                 _atomic_write_file_strict(p_path, current[4], mode=0o600, check_parent_owner=False)
             for s_path, _ex in pol_targets:
@@ -8691,7 +8959,7 @@ def reconcile_device_actuation(
                 if rolled_forward
                 else "verified_current_matches_proposed"
             )
-            # R9 H4 + R8 H2 + R7 H2 + R6 H1: Update pinned baseline & full HWM; apply derived/recorded `update_owners`!
+            # R10 H3 + R9 H4 + R8 H2: Update pinned baseline & full HWM; apply derived/recorded/authenticated `update_owners`!
             if isinstance(store.anchor, _StrictFileRollbackAnchor):
                 store.anchor.set_authority_pin(
                     baseline_sha256=_AE.canonical_sha256(current[2]),
@@ -9466,6 +9734,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rec.add_argument("--actuation-id", default=None)
     p_rec.add_argument("--projection-out", type=Path, default=None)
     p_rec.add_argument("--policy-symlink", type=Path, default=None)
+    p_rec.add_argument(
+        "--legacy-owner-decision",
+        choices=("keep-witness-owners", "adopt-goal-owners"),
+        default=None,
+        help="Explicit owner-authenticated resolution for an ambiguous legacy pending actuation",
+    )
+    p_rec.add_argument(
+        "--owner-resolution-record",
+        type=Path,
+        default=None,
+        help="Signed owner approval record authorizing --legacy-owner-decision for this actuation_id",
+    )
     p_rec.add_argument("--rollback-anchor", type=Path, default=None)
     p_rec.add_argument("--lock-timeout", type=float, default=30.0)
 
@@ -9732,12 +10012,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_OK
 
         if args.cmd == "reconcile":
+            res_rec_bytes: bytes | None = None
+            if args.owner_resolution_record is not None:
+                try:
+                    res_rec_bytes = _TUF.read_regular_file_nofollow(
+                        args.owner_resolution_record,
+                        max_bytes=MAX_APPROVAL_RECORD_BYTES,
+                        label="owner resolution record",
+                    )
+                except _TUF.TufReleaseError as exc:
+                    raise DeviceValidateError(str(exc), code="io_error") from exc
+            dec_norm = args.legacy_owner_decision.replace("-", "_") if args.legacy_owner_decision is not None else None
             rep = reconcile_device_actuation(
                 args.state_dir,
                 applied=args.applied,
                 actuation_id=args.actuation_id,
                 projection_out=args.projection_out,
                 policy_symlink=args.policy_symlink,
+                legacy_owner_decision=dec_norm,
+                owner_resolution_record_bytes=res_rec_bytes,
                 rollback_anchor_path=args.rollback_anchor,
                 lock_timeout=args.lock_timeout,
             )
