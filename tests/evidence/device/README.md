@@ -213,23 +213,23 @@ Observation 2:
 
 ## Not covered: the device path
 
-Nothing yet connects release verification, owner consent, and `cf-agent` on a
-device for Observation 2:
-
 1. [PR 138](https://github.com/frdminc/tendcf/pull/138), merged as
-   [5d1bb27](https://github.com/frdminc/tendcf/commit/5d1bb27), adds
+   [5d1bb27](https://github.com/frdminc/tendcf/commit/5d1bb27), added
    `tools/tendcf_validate.py` (release verification, generation activation,
-   push-apply and the `run` wrapper). Its push path refuses a goal with consent
-   tier `consented` or `local_yes_required: true` (code `consent_required`),
-   pending Step 9 local approval, and it does not use `approval_enforce.py`.
-2. Observation 2's goal files use exactly that tier, so the device accept and
-   refuse run waits for Step 9. That integration must call `approval_enforce.py`
-   between verification and activation, define who answers `applied_on_device`
-   from observed state (including a partial state), and handle a killed `apply`.
-3. Then rerun observation 2 with the stand-in replaced by that path, on a
-   reserved disposable VM, with a reboot or power-off as the interruption, and
-   `observe.py` run from the host over SSH where possible.
-4. Observation 1 on a disposable macOS VM is now covered above (`vm_obs1_apply_drift.py`,
+   push-apply and the `run` wrapper). Its push-only `apply` path continues to
+   refuse `consented` / `local_yes_required: true` goals (`consent_required`).
+2. Step 9 wires `tools/approval_enforce.py` directly into `tools/tendcf_validate.py`
+   (`init --bootstrap-owner-key`, `propose`, `accept`, `enroll-nonce`, `enroll`,
+   `reconcile --applied auto|true|false`, plus `status`/`run` approval-store
+   integrity and baseline parity checks). `reconcile --applied auto` inspects
+   verified `hwm.json`, `current`, and optional `projection_out` to answer
+   `applied_on_device` and fails closed (`reconcile_ambiguous`) on partial or
+   damaged state.
+3. What remains open for Observation 2 on the device path: running Observation 2
+   through `tools/tendcf_validate.py` (`propose`/`accept`/`reconcile`/`run`) on
+   a reserved disposable VM with a real reboot or power-off as the interruption
+   and host-side SSH observation.
+4. Observation 1 on a disposable macOS VM is covered above (`vm_obs1_apply_drift.py`,
    `records/2026-11-30-macos-state1-vm/obs1.json`) with the pinned fork build,
    real `launchd`, and `cf-execd` scheduling. The Linux `systemd` Observation 1
    path still needs a root Linux VM run.

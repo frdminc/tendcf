@@ -82,9 +82,11 @@ def _load_sibling_tool(module_name: str, filename: str) -> Any:
 
 _TUF = _load_sibling_tool("_tendcf_validate_tuf", "tuf_release.py")
 _PROJECTOR = _load_sibling_tool("_tendcf_validate_projector", "projector.py")
+_AE = _load_sibling_tool("_tendcf_validate_approval", "approval_enforce.py")
 
 SUPPORTED_GOAL_SCHEMA_VERSION = 9
 MAX_GOAL_FILE_BYTES = 5 * 1024 * 1024
+MAX_APPROVAL_RECORD_BYTES = 1024 * 1024
 MAX_BUNDLE_BYTES = 128 * 1024 * 1024
 MAX_BUNDLE_MEMBERS = 64
 MAX_POLICY_TAR_MEMBERS = 4096
@@ -156,6 +158,7 @@ class DeviceConfig:
     max_schema_version: int
     expected_supervisor: str | None
     created_at: str
+    bootstrap_owner_keys: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -167,6 +170,8 @@ class DeviceConfig:
         }
         if self.expected_supervisor is not None:
             out["expected_supervisor"] = self.expected_supervisor
+        if self.bootstrap_owner_keys:
+            out["bootstrap_owner_keys"] = list(self.bootstrap_owner_keys)
         return out
 
     @classmethod
@@ -175,7 +180,15 @@ class DeviceConfig:
             doc = _TUF.parse_canonical_json_bytes(raw, label="device-config.json")
         except _TUF.TufReleaseError as exc:
             raise DeviceValidateError(str(exc), code="integrity_error") from exc
-        allowed = {"schema_version", "host_id", "host_key", "max_schema_version", "created_at", "expected_supervisor"}
+        allowed = {
+            "schema_version",
+            "host_id",
+            "host_key",
+            "max_schema_version",
+            "created_at",
+            "expected_supervisor",
+            "bootstrap_owner_keys",
+        }
         required = {"schema_version", "host_id", "host_key", "max_schema_version", "created_at"}
         if not required.issubset(doc.keys()) or not set(doc.keys()).issubset(allowed):
             raise DeviceValidateError("REFUSED: invalid device-config.json keys", code="integrity_error")
@@ -197,6 +210,31 @@ class DeviceConfig:
         exp_sup = doc.get("expected_supervisor")
         if exp_sup is not None and (not isinstance(exp_sup, str) or exp_sup not in ALLOWED_SUPERVISORS):
             raise DeviceValidateError("REFUSED: invalid device-config.expected_supervisor", code="integrity_error")
+        raw_boot = doc.get("bootstrap_owner_keys")
+        boot_keys: tuple[str, ...] = ()
+        if raw_boot is not None:
+            if not isinstance(raw_boot, list) or not raw_boot:
+                raise DeviceValidateError(
+                    "REFUSED: device-config.bootstrap_owner_keys must be a non-empty list when present",
+                    code="integrity_error",
+                )
+            seen_boot: set[str] = set()
+            parsed_boot: list[str] = []
+            for k in raw_boot:
+                vk = _validate_ed25519_key(k, label="device-config.bootstrap_owner_keys")
+                if vk == host_key:
+                    raise DeviceValidateError(
+                        "REFUSED: device host_key may never appear in bootstrap_owner_keys",
+                        code="integrity_error",
+                    )
+                if vk in seen_boot:
+                    raise DeviceValidateError(
+                        "REFUSED: duplicate key in device-config.bootstrap_owner_keys",
+                        code="integrity_error",
+                    )
+                seen_boot.add(vk)
+                parsed_boot.append(vk)
+            boot_keys = tuple(parsed_boot)
         created_at = doc["created_at"]
         try:
             _TUF.parse_utc_timestamp(created_at, label="device-config.created_at")
@@ -208,6 +246,7 @@ class DeviceConfig:
             max_schema_version=max_sv,
             expected_supervisor=exp_sup,
             created_at=created_at,
+            bootstrap_owner_keys=boot_keys,
         )
 
 
@@ -1711,7 +1750,7 @@ def validate_device_goal_file(
             "(consented/local_yes_required=true requires Step 9 local approval)",
             code="consent_required",
         )
-    if prior_goal_doc is not None:
+    if enforce_push_only_consent and prior_goal_doc is not None:
         prior_tp = (
             prior_goal_doc.get("domains", {})
             .get("device-trust", {})
@@ -1748,6 +1787,7 @@ def init_device_state(
     host_key: str,
     max_schema_version: int = SUPPORTED_GOAL_SCHEMA_VERSION,
     expected_supervisor: str | None = None,
+    bootstrap_owner_keys: Sequence[str] = (),
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
     """Initialize device `<state_dir>` (`0700`, owned by `geteuid()`) with verified `trusted-root.json` and `device-config.json`.
@@ -1757,6 +1797,20 @@ def init_device_state(
     """
     host_id = _validate_host_id(host_id)
     host_key = _validate_ed25519_key(host_key, label="host_key")
+    parsed_boot_keys: list[str] = []
+    seen_boot: set[str] = set()
+    for raw_k in bootstrap_owner_keys:
+        vk = _validate_ed25519_key(raw_k, label="bootstrap_owner_key")
+        if vk == host_key:
+            raise DeviceValidateError(
+                "REFUSED: device host_key may never be a bootstrap owner key",
+                code="usage_error",
+                exit_code=EXIT_USAGE,
+            )
+        if vk not in seen_boot:
+            seen_boot.add(vk)
+            parsed_boot_keys.append(vk)
+    boot_keys_tuple = tuple(sorted(parsed_boot_keys))
     if (
         isinstance(max_schema_version, bool)
         or not isinstance(max_schema_version, int)
@@ -1813,6 +1867,7 @@ def init_device_state(
             max_schema_version=max_schema_version,
             expected_supervisor=expected_supervisor,
             created_at=_TUF.format_utc_timestamp(current_time),
+            bootstrap_owner_keys=boot_keys_tuple,
         )
         _atomic_write_file_strict(abs_state / "roots" / f"{verified_root.version}.root.json", verified_root.raw_bytes, mode=0o600)
         _atomic_write_file_strict(root_path, verified_root.raw_bytes, mode=0o600)
@@ -1823,6 +1878,7 @@ def init_device_state(
             "host_id": host_id,
             "host_key": host_key,
             "root_version": verified_root.version,
+            "bootstrap_owner_keys": list(boot_keys_tuple),
             "root_sha256": verified_root.sha256,
             "max_schema_version": max_schema_version,
             "expected_supervisor": expected_supervisor,
@@ -2513,37 +2569,157 @@ def verify_current_generation(
     return gen_name, meta, goal_doc, goal_bytes, projection_bytes
 
 
-def verify_and_apply_release(
-    state_dir: Path,
+def _goal_requires_local_consent(goal_doc: Mapping[str, Any] | None) -> bool:
+    """Return True if a validated v9 goal file declares `consented` tier or `local_yes_required: true`."""
+    if not isinstance(goal_doc, Mapping):
+        return False
+    dt = goal_doc.get("domains", {}).get("device-trust", {})
+    if not isinstance(dt, Mapping):
+        return False
+    tp_map = dt.get("entries", {}).get("trust-policy", {})
+    if not isinstance(tp_map, Mapping):
+        return False
+    tp = tp_map.get("consent", {})
+    if not isinstance(tp, Mapping):
+        return False
+    return tp.get("tier") == "consented" or tp.get("local_yes_required") is True
+
+
+def _approval_paths(abs_state: Path) -> tuple[Path, Path, Path]:
+    """Return `(approval_root, store_dir, anchor_path)` inside `<state_dir>/approval`."""
+    approval_root = abs_state / "approval"
+    return approval_root, approval_root / "replay-store", approval_root / "anchor" / "anchor.json"
+
+
+def _is_approval_store_present(abs_state: Path) -> bool:
+    """True when any persisted Step 9 approval store or rollback anchor exists under `<state_dir>/approval`."""
+    _root, store_dir, anchor_path = _approval_paths(abs_state)
+    return os.path.lexists(os.fspath(store_dir)) or os.path.lexists(os.fspath(anchor_path))
+
+
+def _map_enforcement_error(exc: Exception) -> DeviceValidateError:
+    if isinstance(exc, _AE.EnforcementError):
+        return DeviceValidateError(f"REFUSED: {exc.code}: {exc.message}", code=exc.code)
+    return DeviceValidateError(f"REFUSED: approval error: {exc}", code="approval_error")
+
+
+def _open_approval_store(
+    abs_state: Path,
+    host_key: str,
+    *,
+    create_if_missing: bool = False,
+    baseline_goal: dict[str, Any] | None = None,
+) -> Any:
+    """Open (or explicitly provision) the rollback-protected ReplayStore under `<state_dir>/approval`."""
+    approval_root, store_dir, anchor_path = _approval_paths(abs_state)
+    store_exists = os.path.lexists(os.fspath(store_dir))
+    anchor_exists = os.path.lexists(os.fspath(anchor_path))
+
+    if not store_exists and not anchor_exists:
+        if not create_if_missing:
+            raise DeviceValidateError(
+                "REFUSED: approval replay store is not provisioned on this device",
+                code="consent_required",
+            )
+        _ensure_owned_private_dir(approval_root, mode=0o700, label="approval")
+        _ensure_owned_private_dir(store_dir, mode=0o700, label="approval replay-store")
+        _ensure_owned_private_dir(anchor_path.parent, mode=0o700, label="approval anchor dir")
+        try:
+            store = _AE.ReplayStore.provision(
+                store_dir,
+                host_key,
+                anchor=_AE.FileRollbackAnchor(anchor_path),
+                baseline_goal=baseline_goal,
+            )
+            os.chmod(os.fspath(store_dir), 0o700)
+            return store
+        except _AE.EnforcementError as exc:
+            raise _map_enforcement_error(exc) from exc
+
+    # Verify private ownership of approval dirs before letting ReplayStore inspect them.
+    os.close(_open_owned_dir_fd(approval_root, label="approval", require_private=True))
+    if store_exists:
+        os.close(_open_owned_dir_fd(store_dir, label="approval replay-store", require_private=True))
+    if os.path.lexists(os.fspath(anchor_path.parent)):
+        os.close(_open_owned_dir_fd(anchor_path.parent, label="approval anchor dir", require_private=True))
+    try:
+        return _AE.ReplayStore(store_dir, host_key, anchor=_AE.FileRollbackAnchor(anchor_path))
+    except _AE.EnforcementError as exc:
+        raise _map_enforcement_error(exc) from exc
+
+
+def _check_approval_parity(
+    store: Any,
+    current_goal_doc: dict[str, Any] | None,
+    *,
+    allow_pending: bool = False,
+) -> dict[str, Any]:
+    """Verify ReplayStore integrity, pending-actuation state, and baseline parity against `current/goal.json`."""
+    try:
+        snap = store.snapshot(allow_voided=False)
+    except _AE.EnforcementError as exc:
+        raise _map_enforcement_error(exc) from exc
+    if not allow_pending and snap.get("pending_actuation") is not None:
+        raise DeviceValidateError(
+            "REFUSED: unreconciled pending_actuation exists; run `tendcf-validate reconcile` first",
+            code="pending_actuation_unreconciled",
+        )
+    if snap.get("pending_actuation") is None:
+        expected_sha = _AE.canonical_sha256(current_goal_doc) if current_goal_doc is not None else None
+        stored_sha = snap.get("applied_baseline_sha256")
+        if expected_sha != stored_sha:
+            raise DeviceValidateError(
+                f"REFUSED: approval store baseline ({stored_sha}) disagrees with verified current generation ({expected_sha})",
+                code="approval_baseline_mismatch",
+            )
+    return snap
+
+
+@dataclasses.dataclass(frozen=True)
+class _VerifiedRelease:
+    cfg: DeviceConfig
+    cur_root: Any
+    prev_hwm: Any | None
+    current_damaged: bool
+    prior_meta: GenerationMeta | None
+    prior_goal_doc: dict[str, Any] | None
+    root_updates: list[bytes]
+    verified: Any
+    policy_tar_bytes: bytes
+    goal_bytes: bytes
+    goal_doc: dict[str, Any]
+    projection_bytes: bytes
+    goal_sha: str
+    policy_sha: str
+    proj_sha: str
+    tgt_sha: str
+    rel_ver: int
+    gen_name: str
+    root_rotated: bool
+    same_release_as_hwm: bool
+    current_already_matches: bool
+    result_base: dict[str, Any]
+
+
+@contextlib.contextmanager
+def _staged_release_dir(
+    abs_state: Path,
     *,
     release_source: Path | bytes,
-    is_bundle: bool = False,
-    dry_run: bool = False,
-    projection_out: Path | None = None,
-    policy_symlink: Path | None = None,
-    revoked_versions: Sequence[int] = (),
-    lock_timeout: float = 30.0,
-    record_rejects: bool = True,
-    now: datetime.datetime | None = None,
-) -> dict[str, Any]:
-    """Verify a signed TUF release (directory or per-host bundle) and atomically apply it to `<state_dir>`."""
-    current_time = now or datetime.datetime.now(datetime.timezone.utc)
-    abs_state = _resolve_state_dir(state_dir, must_exist=True)
-
-    # Fable L9 + Astra H2: Parse/unpack unsigned outer bundle BEFORE taking the state lock so slow/hostile
-    # bundles never starve convergence `run`. On non-dry-run `apply`, stage inside `<state_dir>/staging/`
-    # (whose ancestors are already root-owned non-writable); on read-only `verify`/`--dry-run`, use a
-    # private `0o700` temp dir without rejecting `/tmp`'s sticky `01777` parent.
+    is_bundle: bool,
+    read_only: bool,
+    lock_timeout: float,
+) -> Iterator[tuple[DeviceConfig, Path, str | None]]:
+    """Unpack any unsigned per-host bundle BEFORE taking `<state_dir>/lock` (Fable L9 + Astra H2)."""
     cfg_pre = _load_device_config(abs_state)
     staging_parent: str | None = None
     bundle_check_ancestors = False
-    if is_bundle and not dry_run:
+    if is_bundle and not read_only:
         staging_root = abs_state / "staging"
         _ensure_owned_private_dir(staging_root, mode=0o700, label="staging")
         staging_parent = os.fspath(staging_root)
         bundle_check_ancestors = True
     with _locked_staging_dir(staging_parent, timeout_seconds=lock_timeout) as tmp_dir:
-        unpacked_bundle_dir: Path | None = None
         if is_bundle:
             if isinstance(release_source, bytes):
                 bundle_bytes = release_source
@@ -2561,337 +2737,409 @@ def verify_and_apply_release(
                 dest_dir=unpacked_bundle_dir,
                 check_privileged_ancestors=bundle_check_ancestors,
             )
+            release_dir = unpacked_bundle_dir
+        else:
+            if not isinstance(release_source, Path):
+                raise DeviceValidateError(
+                    "REFUSED: directory release_source must be a Path",
+                    code="usage_error",
+                    exit_code=EXIT_USAGE,
+                )
+            release_dir = release_source
+            _assert_not_symlink_dir(release_dir, label="release_dir")
+        exclude_name = tmp_dir.name if staging_parent is not None else None
+        yield cfg_pre, release_dir, exclude_name
 
+
+def _verify_release_under_lock(
+    abs_state: Path,
+    *,
+    cfg_pre: DeviceConfig,
+    release_dir: Path,
+    revoked_versions: Sequence[int],
+    current_time: datetime.datetime,
+    enforce_push_only_consent: bool,
+) -> _VerifiedRelease:
+    """Execute full TUF + policy-tree + v9 goal-file verification while holding `<state_dir>/lock`."""
+    cfg = _load_device_config(abs_state)
+    if cfg.host_id != cfg_pre.host_id:
+        raise DeviceValidateError("REFUSED: device-config host_id changed concurrently", code="integrity_error")
+    trusted_root_bytes = _load_trusted_root_bytes(abs_state)
+    hwm_path = abs_state / "hwm.json"
+    if os.path.lexists(os.fspath(hwm_path)):
+        hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+        try:
+            prev_hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+        except _TUF.TufReleaseError as exc:
+            raise DeviceValidateError(str(exc), code="integrity_error") from exc
+    else:
+        prev_hwm = None
+
+    if prev_hwm is None and (
+        _resolve_current_gen_name(abs_state) is not None or _has_any_committed_generation(abs_state)
+    ):
+        raise DeviceValidateError(
+            "REFUSED: active or committed generation exists without durable hwm.json",
+            code="integrity_error",
+        )
+
+    current_state = None
+    current_damaged = False
+    if prev_hwm is not None and _resolve_current_gen_name(abs_state) is not None:
+        try:
+            current_state = verify_current_generation(
+                abs_state, config=cfg, hwm=prev_hwm, require_hwm_match=True
+            )
+        except DeviceValidateError:
+            current_damaged = True
+            current_state = None
+    prior_meta = current_state[1] if current_state is not None else None
+    prior_goal_doc = current_state[2] if current_state is not None else None
+
+    try:
+        _r_signed, _r_sigs, cur_root = _TUF._parse_root_structure(trusted_root_bytes, label="trusted-root.json")
+    except _TUF.TufReleaseError as exc:
+        raise DeviceValidateError(str(exc), code="tuf_error") from exc
+
+    roots_dir = abs_state / "roots"
+    root_updates = _discover_root_updates(
+        release_dir,
+        current_root_version=cur_root.version,
+        committed_root_version=prev_hwm.root_version if prev_hwm is not None else cur_root.version,
+        saved_roots_dir=roots_dir if roots_dir.exists() else None,
+    )
+    try:
+        ts_bytes = _TUF.read_file_in_dir_nofollow(
+            release_dir, ("timestamp.json",), max_bytes=_TUF.MAX_METADATA_BYTES, label="timestamp.json"
+        )
+        snap_bytes = _TUF.read_file_in_dir_nofollow(
+            release_dir, ("snapshot.json",), max_bytes=_TUF.MAX_METADATA_BYTES, label="snapshot.json"
+        )
+        tgt_bytes = _TUF.read_file_in_dir_nofollow(
+            release_dir, ("targets.json",), max_bytes=_TUF.MAX_METADATA_BYTES, label="targets.json"
+        )
+    except _TUF.TufReleaseError as exc:
+        raise DeviceValidateError(str(exc), code="tuf_error") from exc
+
+    policy_target_path = "targets/policy-tree.tar"
+    host_goal_target_path = f"targets/{cfg.host_id}.goal.json"
+
+    try:
+        meta_verified = _TUF.verify_tuf_release(
+            trusted_root_bytes=trusted_root_bytes,
+            timestamp_bytes=ts_bytes,
+            snapshot_bytes=snap_bytes,
+            targets_bytes=tgt_bytes,
+            release_dir=None,
+            root_updates=root_updates,
+            high_water_mark=prev_hwm,
+            revoked_versions=revoked_versions,
+            require_advance=False,
+            return_target_bytes=False,
+            now=current_time,
+        )
+    except _TUF.TufReleaseError as exc:
+        raise DeviceValidateError(str(exc), code="tuf_error") from exc
+
+    pol_meta_entry = meta_verified.targets.targets.get(policy_target_path)
+    goal_meta_entry = meta_verified.targets.targets.get(host_goal_target_path)
+    if pol_meta_entry is None or goal_meta_entry is None:
+        raise DeviceValidateError(
+            f"REFUSED: targets.json missing required target for host {cfg.host_id!r}",
+            code="tuf_error",
+        )
+    if pol_meta_entry.length > MAX_POLICY_TAR_TOTAL_BYTES:
+        raise DeviceValidateError(
+            f"REFUSED: signed policy-tree.tar length {pol_meta_entry.length} exceeds device cap {MAX_POLICY_TAR_TOTAL_BYTES}",
+            code="tar_unsafe",
+        )
+    if goal_meta_entry.length > MAX_GOAL_FILE_BYTES:
+        raise DeviceValidateError(
+            f"REFUSED: signed goal file length {goal_meta_entry.length} exceeds device cap {MAX_GOAL_FILE_BYTES}",
+            code="schema_invalid",
+        )
+
+    try:
+        verified = _TUF.verify_tuf_release(
+            trusted_root_bytes=trusted_root_bytes,
+            timestamp_bytes=ts_bytes,
+            snapshot_bytes=snap_bytes,
+            targets_bytes=tgt_bytes,
+            release_dir=release_dir,
+            target_paths=(policy_target_path, host_goal_target_path),
+            root_updates=root_updates,
+            high_water_mark=prev_hwm,
+            revoked_versions=revoked_versions,
+            require_advance=False,
+            return_target_bytes=True,
+            now=current_time,
+        )
+    except _TUF.TufReleaseError as exc:
+        raise DeviceValidateError(str(exc), code="tuf_error") from exc
+
+    policy_tar_bytes = verified.target_bytes[policy_target_path]
+    goal_bytes = verified.target_bytes[host_goal_target_path]
+
+    same_release_as_hwm = (
+        prev_hwm is not None
+        and verified.targets.version == prev_hwm.targets_version
+        and hmac.compare_digest(verified.targets.sha256, prev_hwm.targets_sha256)
+    )
+    prior_consent_unknowable = prev_hwm is not None and prior_goal_doc is None
+    if prior_consent_unknowable and not same_release_as_hwm:
+        raise DeviceValidateError(
+            f"REFUSED: cannot advance from v{prev_hwm.targets_version} to v{verified.targets.version} "
+            "while active generation is damaged or incomplete; re-apply the exact pinned release to repair first",
+            code="integrity_error",
+        )
+
+    _parse_and_validate_policy_tar_bytes(policy_tar_bytes)
+
+    goal_doc, projection_bytes = validate_device_goal_file(
+        goal_bytes,
+        expected_host_key=cfg.host_key,
+        policy_tar_bytes=policy_tar_bytes,
+        max_schema_version=cfg.max_schema_version,
+        expected_supervisor=cfg.expected_supervisor,
+        prior_goal_doc=prior_goal_doc,
+        enforce_push_only_consent=enforce_push_only_consent,
+    )
+
+    goal_sha = _TUF.sha256_hex(goal_bytes)
+    policy_sha = _TUF.sha256_hex(policy_tar_bytes)
+    proj_sha = _TUF.sha256_hex(projection_bytes)
+    tgt_sha = verified.targets.sha256
+    rel_ver = verified.targets.version
+    gen_name = f"{rel_ver}-{tgt_sha[:16]}"
+    root_rotated = verified.root.version > cur_root.version
+
+    current_already_matches = (
+        not current_damaged
+        and prior_meta is not None
+        and prior_meta.release_version == rel_ver
+        and hmac.compare_digest(prior_meta.targets_sha256, tgt_sha)
+    )
+    goal_changed = prior_meta is None or not hmac.compare_digest(prior_meta.goal_sha256, goal_sha)
+    policy_changed = prior_meta is None or not hmac.compare_digest(prior_meta.policy_tar_sha256, policy_sha)
+    projection_changed = prior_meta is None or not hmac.compare_digest(prior_meta.projection_sha256, proj_sha)
+    host_changed = goal_changed or policy_changed or projection_changed
+
+    result_base: dict[str, Any] = {
+        "host_id": cfg.host_id,
+        "host_key": cfg.host_key,
+        "old_version": prev_hwm.targets_version if prev_hwm is not None else None,
+        "new_version": rel_ver,
+        "root_version": verified.root.version,
+        "root_rotated": root_rotated,
+        "timestamp_version": verified.timestamp_version,
+        "snapshot_version": verified.snapshot_version,
+        "targets_sha256": tgt_sha,
+        "goal_sha256": goal_sha,
+        "policy_tar_sha256": policy_sha,
+        "projection_sha256": proj_sha,
+        "goal_changed": goal_changed,
+        "policy_changed": policy_changed,
+        "projection_changed": projection_changed,
+        "host_changed": host_changed,
+        "generation": gen_name,
+    }
+    return _VerifiedRelease(
+        cfg=cfg,
+        cur_root=cur_root,
+        prev_hwm=prev_hwm,
+        current_damaged=current_damaged,
+        prior_meta=prior_meta,
+        prior_goal_doc=prior_goal_doc,
+        root_updates=root_updates,
+        verified=verified,
+        policy_tar_bytes=policy_tar_bytes,
+        goal_bytes=goal_bytes,
+        goal_doc=goal_doc,
+        projection_bytes=projection_bytes,
+        goal_sha=goal_sha,
+        policy_sha=policy_sha,
+        proj_sha=proj_sha,
+        tgt_sha=tgt_sha,
+        rel_ver=rel_ver,
+        gen_name=gen_name,
+        root_rotated=root_rotated,
+        same_release_as_hwm=same_release_as_hwm,
+        current_already_matches=current_already_matches,
+        result_base=result_base,
+    )
+
+
+def _commit_verified_generation_locked(
+    abs_state: Path,
+    vc: _VerifiedRelease,
+    *,
+    current_time: datetime.datetime,
+    projection_out: Path | None,
+    policy_symlink: Path | None,
+    after_current_swap_hook: Any | None = None,
+) -> dict[str, Any]:
+    """Atomically commit a verified release generation (`roots/ -> hwm.json -> trusted-root -> gen -> current`)."""
+    roots_dir = abs_state / "roots"
+    hwm_path = abs_state / "hwm.json"
+
+    def _commit_root_and_hwm() -> bool:
+        if vc.root_rotated:
+            _ensure_owned_private_dir(roots_dir, mode=0o700, label="roots")
+            for idx_r, rbytes in enumerate(vc.root_updates, start=vc.cur_root.version + 1):
+                _atomic_write_file_strict(roots_dir / f"{idx_r}.root.json", rbytes, mode=0o600)
+        hwm_changed = vc.prev_hwm != vc.verified.next_high_water_mark
+        if hwm_changed:
+            try:
+                _TUF.save_high_water_mark(
+                    hwm_path,
+                    vc.verified.next_high_water_mark,
+                    expected_previous=vc.prev_hwm,
+                    require_expected_match=True,
+                )
+            except _TUF.TufReleaseError as exc:
+                raise DeviceValidateError(str(exc), code="tuf_error") from exc
+        if vc.root_rotated:
+            _atomic_write_file_strict(abs_state / "trusted-root.json", vc.verified.root.raw_bytes, mode=0o600)
+        return hwm_changed
+
+    if vc.same_release_as_hwm and vc.current_already_matches:
+        hwm_changed = _commit_root_and_hwm()
+        if projection_out is not None:
+            _atomic_write_file_strict(projection_out, vc.projection_bytes, mode=0o600, check_parent_owner=False)
+        if policy_symlink is not None:
+            _atomic_replace_symlink(
+                policy_symlink,
+                str(abs_state / "current" / "policy"),
+                check_parent_owner=False,
+            )
+        return {**vc.result_base, "status": "refreshed" if (hwm_changed or vc.root_rotated) else "unchanged"}
+
+    gen_root = abs_state / "gen"
+    _ensure_owned_private_dir(gen_root, mode=0o700, label="gen")
+    _cleanup_stale_tmp_generations(gen_root)
+    final_gen_dir = gen_root / vc.gen_name
+    stage_dir = gen_root / f".tmp-{vc.gen_name}-{os.getpid()}-{secrets.token_hex(6)}"
+    _ensure_owned_private_dir(stage_dir, mode=0o700, label="stage dir")
+    old_aside_dir: Path | None = None
+    try:
+        _atomic_write_file_strict(stage_dir / "targets.json", vc.verified.targets.raw_bytes, mode=0o600)
+        _atomic_write_file_strict(stage_dir / "goal.json", vc.goal_bytes, mode=0o600)
+        _atomic_write_file_strict(stage_dir / "policy-tree.tar", vc.policy_tar_bytes, mode=0o600)
+        extract_verified_policy_tar_bytes(vc.policy_tar_bytes, stage_dir / "policy")
+        gen_meta = GenerationMeta(
+            host_id=vc.cfg.host_id,
+            host_key=vc.cfg.host_key,
+            release_version=vc.rel_ver,
+            root_version=vc.verified.root.version,
+            timestamp_version=vc.verified.timestamp_version,
+            snapshot_version=vc.verified.snapshot_version,
+            targets_sha256=vc.tgt_sha,
+            goal_sha256=vc.goal_sha,
+            policy_tar_sha256=vc.policy_sha,
+            projection_sha256=vc.proj_sha,
+            schema_version=int(vc.goal_doc["schema_version"]),
+            applied_at=_TUF.format_utc_timestamp(current_time),
+            custom=vc.verified.targets.custom,
+        )
+        _atomic_write_file_strict(
+            stage_dir / "release-meta.json",
+            _TUF.jcs_bytes(gen_meta.to_persisted_dict()),
+            mode=0o600,
+        )
+        _fsync_dir_strict(stage_dir)
+
+        _commit_root_and_hwm()
+        if os.path.lexists(os.fspath(final_gen_dir)):
+            old_aside_dir = gen_root / f".old-{vc.gen_name}-{os.getpid()}-{secrets.token_hex(6)}"
+            os.replace(os.fspath(final_gen_dir), os.fspath(old_aside_dir))
+        os.replace(os.fspath(stage_dir), os.fspath(final_gen_dir))
+        _fsync_dir_strict(gen_root)
+    except BaseException:
+        shutil.rmtree(os.fspath(stage_dir), ignore_errors=True)
+        if old_aside_dir is not None and not os.path.lexists(os.fspath(final_gen_dir)):
+            try:
+                os.replace(os.fspath(old_aside_dir), os.fspath(final_gen_dir))
+            except OSError:
+                pass
+        raise
+    if old_aside_dir is not None:
+        shutil.rmtree(os.fspath(old_aside_dir), ignore_errors=True)
+
+    _atomic_replace_symlink(abs_state / "current", f"gen/{vc.gen_name}")
+    _prune_old_generations(gen_root, keep_active=vc.gen_name)
+    if after_current_swap_hook is not None:
+        after_current_swap_hook()
+    if projection_out is not None:
+        _atomic_write_file_strict(projection_out, vc.projection_bytes, mode=0o600, check_parent_owner=False)
+    if policy_symlink is not None:
+        _atomic_replace_symlink(
+            policy_symlink,
+            str(abs_state / "current" / "policy"),
+            check_parent_owner=False,
+        )
+    return {**vc.result_base, "status": "repaired" if vc.current_damaged else "applied"}
+
+
+def verify_and_apply_release(
+    state_dir: Path,
+    *,
+    release_source: Path | bytes,
+    is_bundle: bool = False,
+    dry_run: bool = False,
+    projection_out: Path | None = None,
+    policy_symlink: Path | None = None,
+    revoked_versions: Sequence[int] = (),
+    lock_timeout: float = 30.0,
+    record_rejects: bool = True,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Verify a signed TUF release (directory or per-host bundle) and atomically apply it to `<state_dir>`."""
+    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    abs_state = _resolve_state_dir(state_dir, must_exist=True)
+
+    with _staged_release_dir(
+        abs_state,
+        release_source=release_source,
+        is_bundle=is_bundle,
+        read_only=dry_run,
+        lock_timeout=lock_timeout,
+    ) as (cfg_pre, release_dir, exclude_name):
         with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
             if not dry_run:
-                # Non-blocking opportunistic sweep so a stalled staging registrar can NEVER stall apply/run!
                 _cleanup_abandoned_staging(
                     abs_state / "staging",
-                    exclude_name=tmp_dir.name if staging_parent is not None else None,
+                    exclude_name=exclude_name,
                     nonblocking=True,
                 )
             try:
-                cfg = _load_device_config(abs_state)
-                if cfg.host_id != cfg_pre.host_id:
-                    raise DeviceValidateError("REFUSED: device-config host_id changed concurrently", code="integrity_error")
-                trusted_root_bytes = _load_trusted_root_bytes(abs_state)
-                hwm_path = abs_state / "hwm.json"
-                if os.path.lexists(os.fspath(hwm_path)):
-                    hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
-                    try:
-                        prev_hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
-                    except _TUF.TufReleaseError as exc:
-                        raise DeviceValidateError(str(exc), code="integrity_error") from exc
-                else:
-                    prev_hwm = None
-
-                # Astra H3 + Fable M2: refuse missing hwm.json whenever current or any committed generation exists!
-                if prev_hwm is None and (
-                    _resolve_current_gen_name(abs_state) is not None or _has_any_committed_generation(abs_state)
-                ):
+                # Once Step 9 consent enforcement has provisioned an approval store on this host,
+                # push-only `apply` MUST fail closed so ReplayStore baseline and `current` cannot desync.
+                if not dry_run and _is_approval_store_present(abs_state):
                     raise DeviceValidateError(
-                        "REFUSED: active or committed generation exists without durable hwm.json",
-                        code="integrity_error",
+                        "REFUSED: device has an active Step 9 approval store; use `propose` + `accept` instead of push-only `apply`",
+                        code="consent_required",
                     )
-
-                # Astra H1 + Fable L5: require exact HWM match (`require_hwm_match=True`) when authenticating
-                # the existing baseline so a mismatched older generation can NEVER authorize advancing past
-                # an HWM-pinned consented release; any mismatch or damage marks `current_damaged=True`,
-                # restricting recovery to exact redelivery of the HWM-pinned release!
-                current_state = None
-                current_damaged = False
-                if prev_hwm is not None and _resolve_current_gen_name(abs_state) is not None:
-                    try:
-                        current_state = verify_current_generation(
-                            abs_state, config=cfg, hwm=prev_hwm, require_hwm_match=True
-                        )
-                    except DeviceValidateError:
-                        current_damaged = True
-                        current_state = None
-                prior_meta = current_state[1] if current_state is not None else None
-                prior_goal_doc = current_state[2] if current_state is not None else None
-
-                # Parse persisted root version without pre-rejecting an expired local root so TUF §5.3 rotation works.
-                try:
-                    _r_signed, _r_sigs, cur_root = _TUF._parse_root_structure(trusted_root_bytes, label="trusted-root.json")
-                except _TUF.TufReleaseError as exc:
-                    raise DeviceValidateError(str(exc), code="tuf_error") from exc
-
-                if is_bundle:
-                    assert unpacked_bundle_dir is not None
-                    release_dir = unpacked_bundle_dir
-                else:
-                    if not isinstance(release_source, Path):
-                        raise DeviceValidateError("REFUSED: directory release_source must be a Path", code="usage_error", exit_code=EXIT_USAGE)
-                    release_dir = release_source
-                    _assert_not_symlink_dir(release_dir, label="release_dir")
-
-                roots_dir = abs_state / "roots"
-                root_updates = _discover_root_updates(
-                    release_dir,
-                    current_root_version=cur_root.version,
-                    committed_root_version=prev_hwm.root_version if prev_hwm is not None else cur_root.version,
-                    saved_roots_dir=roots_dir if roots_dir.exists() else None,
-                )
-                try:
-                    ts_bytes = _TUF.read_file_in_dir_nofollow(
-                        release_dir, ("timestamp.json",), max_bytes=_TUF.MAX_METADATA_BYTES, label="timestamp.json"
-                    )
-                    snap_bytes = _TUF.read_file_in_dir_nofollow(
-                        release_dir, ("snapshot.json",), max_bytes=_TUF.MAX_METADATA_BYTES, label="snapshot.json"
-                    )
-                    tgt_bytes = _TUF.read_file_in_dir_nofollow(
-                        release_dir, ("targets.json",), max_bytes=_TUF.MAX_METADATA_BYTES, label="targets.json"
-                    )
-                except _TUF.TufReleaseError as exc:
-                    raise DeviceValidateError(str(exc), code="tuf_error") from exc
-
-                policy_target_path = "targets/policy-tree.tar"
-                host_goal_target_path = f"targets/{cfg.host_id}.goal.json"
-
-                # Astra M5: Verify TUF metadata chain FIRST (release_dir=None) and enforce device target size
-                # caps BEFORE reading target bytes from release_dir!
-                try:
-                    meta_verified = _TUF.verify_tuf_release(
-                        trusted_root_bytes=trusted_root_bytes,
-                        timestamp_bytes=ts_bytes,
-                        snapshot_bytes=snap_bytes,
-                        targets_bytes=tgt_bytes,
-                        release_dir=None,
-                        root_updates=root_updates,
-                        high_water_mark=prev_hwm,
-                        revoked_versions=revoked_versions,
-                        require_advance=False,
-                        return_target_bytes=False,
-                        now=current_time,
-                    )
-                except _TUF.TufReleaseError as exc:
-                    raise DeviceValidateError(str(exc), code="tuf_error") from exc
-
-                pol_meta_entry = meta_verified.targets.targets.get(policy_target_path)
-                goal_meta_entry = meta_verified.targets.targets.get(host_goal_target_path)
-                if pol_meta_entry is None or goal_meta_entry is None:
-                    raise DeviceValidateError(
-                        f"REFUSED: targets.json missing required target for host {cfg.host_id!r}",
-                        code="tuf_error",
-                    )
-                if pol_meta_entry.length > MAX_POLICY_TAR_TOTAL_BYTES:
-                    raise DeviceValidateError(
-                        f"REFUSED: signed policy-tree.tar length {pol_meta_entry.length} exceeds device cap {MAX_POLICY_TAR_TOTAL_BYTES}",
-                        code="tar_unsafe",
-                    )
-                if goal_meta_entry.length > MAX_GOAL_FILE_BYTES:
-                    raise DeviceValidateError(
-                        f"REFUSED: signed goal file length {goal_meta_entry.length} exceeds device cap {MAX_GOAL_FILE_BYTES}",
-                        code="schema_invalid",
-                    )
-
-                try:
-                    verified = _TUF.verify_tuf_release(
-                        trusted_root_bytes=trusted_root_bytes,
-                        timestamp_bytes=ts_bytes,
-                        snapshot_bytes=snap_bytes,
-                        targets_bytes=tgt_bytes,
-                        release_dir=release_dir,
-                        target_paths=(policy_target_path, host_goal_target_path),
-                        root_updates=root_updates,
-                        high_water_mark=prev_hwm,
-                        revoked_versions=revoked_versions,
-                        require_advance=False,
-                        return_target_bytes=True,
-                        now=current_time,
-                    )
-                except _TUF.TufReleaseError as exc:
-                    raise DeviceValidateError(str(exc), code="tuf_error") from exc
-
-                policy_tar_bytes = verified.target_bytes[policy_target_path]
-                goal_bytes = verified.target_bytes[host_goal_target_path]
-
-                # Astra H4 + Fable N3: When prior baseline consent is unknowable (active generation is damaged
-                # OR durable HWM exists without an active `current` generation), allow ONLY exact authenticated
-                # repair of the HWM-pinned release before permitting any advance to a newer release!
-                same_release_as_hwm = (
-                    prev_hwm is not None
-                    and verified.targets.version == prev_hwm.targets_version
-                    and hmac.compare_digest(verified.targets.sha256, prev_hwm.targets_sha256)
-                )
-                prior_consent_unknowable = prev_hwm is not None and prior_goal_doc is None
-                if prior_consent_unknowable and not same_release_as_hwm:
-                    raise DeviceValidateError(
-                        f"REFUSED: cannot advance from v{prev_hwm.targets_version} to v{verified.targets.version} "
-                        "while active generation is damaged or incomplete; re-apply the exact pinned release to repair first",
-                        code="integrity_error",
-                    )
-
-                # Validate policy-tree.tar structure BEFORE mutating anything (also runs on --dry-run!).
-                _parse_and_validate_policy_tar_bytes(policy_tar_bytes)
-
-                # Validate full v9 goal file & compute N-series verified projection.
-                goal_doc, projection_bytes = validate_device_goal_file(
-                    goal_bytes,
-                    expected_host_key=cfg.host_key,
-                    policy_tar_bytes=policy_tar_bytes,
-                    max_schema_version=cfg.max_schema_version,
-                    expected_supervisor=cfg.expected_supervisor,
-                    prior_goal_doc=prior_goal_doc,
+                vc = _verify_release_under_lock(
+                    abs_state,
+                    cfg_pre=cfg_pre,
+                    release_dir=release_dir,
+                    revoked_versions=revoked_versions,
+                    current_time=current_time,
                     enforce_push_only_consent=True,
                 )
-
-                goal_sha = _TUF.sha256_hex(goal_bytes)
-                policy_sha = _TUF.sha256_hex(policy_tar_bytes)
-                proj_sha = _TUF.sha256_hex(projection_bytes)
-                tgt_sha = verified.targets.sha256
-                rel_ver = verified.targets.version
-                gen_name = f"{rel_ver}-{tgt_sha[:16]}"
-                root_rotated = verified.root.version > cur_root.version
-
-                current_already_matches = (
-                    not current_damaged
-                    and prior_meta is not None
-                    and prior_meta.release_version == rel_ver
-                    and hmac.compare_digest(prior_meta.targets_sha256, tgt_sha)
-                )
-                goal_changed = prior_meta is None or not hmac.compare_digest(prior_meta.goal_sha256, goal_sha)
-                policy_changed = prior_meta is None or not hmac.compare_digest(prior_meta.policy_tar_sha256, policy_sha)
-                projection_changed = prior_meta is None or not hmac.compare_digest(prior_meta.projection_sha256, proj_sha)
-                host_changed = goal_changed or policy_changed or projection_changed
-
-                result_base: dict[str, Any] = {
-                    "host_id": cfg.host_id,
-                    "host_key": cfg.host_key,
-                    "old_version": prev_hwm.targets_version if prev_hwm is not None else None,
-                    "new_version": rel_ver,
-                    "root_version": verified.root.version,
-                    "root_rotated": root_rotated,
-                    "timestamp_version": verified.timestamp_version,
-                    "snapshot_version": verified.snapshot_version,
-                    "targets_sha256": tgt_sha,
-                    "goal_sha256": goal_sha,
-                    "policy_tar_sha256": policy_sha,
-                    "projection_sha256": proj_sha,
-                    "goal_changed": goal_changed,
-                    "policy_changed": policy_changed,
-                    "projection_changed": projection_changed,
-                    "host_changed": host_changed,
-                    "generation": gen_name,
-                }
-
                 if dry_run:
                     return {
-                        **result_base,
+                        **vc.result_base,
                         "status": "dry_run",
-                        "would_change": (not current_already_matches) or root_rotated or current_damaged,
+                        "would_change": (not vc.current_already_matches) or vc.root_rotated or vc.current_damaged,
                     }
-
-                def _commit_root_and_hwm() -> bool:
-                    """Crash-safe root + HWM commit order (Astra H1 + Fable M1):
-                    1) Persist every newly verified root into `roots/<ver>.root.json`
-                    2) Advance `hwm.json` via CAS (trusted-root.json is still old root if interrupted here, so
-                       re-push or saved `roots/` recovers cleanly!)
-                    3) Atomically replace `trusted-root.json` with final verified root.
-                    """
-                    if root_rotated:
-                        _ensure_owned_private_dir(roots_dir, mode=0o700, label="roots")
-                        for idx_r, rbytes in enumerate(root_updates, start=cur_root.version + 1):
-                            _atomic_write_file_strict(roots_dir / f"{idx_r}.root.json", rbytes, mode=0o600)
-                    hwm_changed = prev_hwm != verified.next_high_water_mark
-                    if hwm_changed:
-                        try:
-                            _TUF.save_high_water_mark(
-                                hwm_path,
-                                verified.next_high_water_mark,
-                                expected_previous=prev_hwm,
-                                require_expected_match=True,
-                            )
-                        except _TUF.TufReleaseError as exc:
-                            raise DeviceValidateError(str(exc), code="tuf_error") from exc
-                    if root_rotated:
-                        _atomic_write_file_strict(abs_state / "trusted-root.json", verified.root.raw_bytes, mode=0o600)
-                    return hwm_changed
-
-                # Idempotent re-push / timestamp-only refresh ONLY when active generation is intact & matches.
-                if same_release_as_hwm and current_already_matches:
-                    hwm_changed = _commit_root_and_hwm()
-                    if projection_out is not None:
-                        _atomic_write_file_strict(projection_out, projection_bytes, mode=0o600, check_parent_owner=False)
-                    if policy_symlink is not None:
-                        _atomic_replace_symlink(
-                            policy_symlink,
-                            str(abs_state / "current" / "policy"),
-                            check_parent_owner=False,
-                        )
-                    return {**result_base, "status": "refreshed" if (hwm_changed or root_rotated) else "unchanged"}
-
-                # Stage a fresh complete immutable generation directory inside `<state_dir>/gen/`.
-                # Astra M8 + Fable L5: always rebuild cleanly if an earlier uncommitted/damaged dir exists!
-                gen_root = abs_state / "gen"
-                _ensure_owned_private_dir(gen_root, mode=0o700, label="gen")
-                _cleanup_stale_tmp_generations(gen_root)
-                final_gen_dir = gen_root / gen_name
-                stage_dir = gen_root / f".tmp-{gen_name}-{os.getpid()}-{secrets.token_hex(6)}"
-                _ensure_owned_private_dir(stage_dir, mode=0o700, label="stage dir")
-                old_aside_dir: Path | None = None
-                try:
-                    _atomic_write_file_strict(stage_dir / "targets.json", verified.targets.raw_bytes, mode=0o600)
-                    _atomic_write_file_strict(stage_dir / "goal.json", goal_bytes, mode=0o600)
-                    _atomic_write_file_strict(stage_dir / "policy-tree.tar", policy_tar_bytes, mode=0o600)
-                    extract_verified_policy_tar_bytes(policy_tar_bytes, stage_dir / "policy")
-                    gen_meta = GenerationMeta(
-                        host_id=cfg.host_id,
-                        host_key=cfg.host_key,
-                        release_version=rel_ver,
-                        root_version=verified.root.version,
-                        timestamp_version=verified.timestamp_version,
-                        snapshot_version=verified.snapshot_version,
-                        targets_sha256=tgt_sha,
-                        goal_sha256=goal_sha,
-                        policy_tar_sha256=policy_sha,
-                        projection_sha256=proj_sha,
-                        schema_version=int(goal_doc["schema_version"]),
-                        applied_at=_TUF.format_utc_timestamp(current_time),
-                        custom=verified.targets.custom,
-                    )
-                    _atomic_write_file_strict(
-                        stage_dir / "release-meta.json",
-                        _TUF.jcs_bytes(gen_meta.to_persisted_dict()),
-                        mode=0o600,
-                    )
-                    _fsync_dir_strict(stage_dir)
-
-                    # Crash-safe commit order (Astra H1 + Fable N1 + Astra H2 + Fable H1):
-                    #   1) Commit roots/<ver>.root.json -> hwm.json (CAS) -> trusted-root.json BEFORE
-                    #      renaming stage_dir into gen/<gen_name> so a first-apply failure in HWM commit
-                    #      leaves ONLY `.tmp-*` (never a committed generation dir without hwm.json!).
-                    #   2) Rename stage_dir -> gen/<gen_name> and fsync gen/.
-                    #   3) Atomically swap ONE generation symlink `<state_dir>/current` -> `gen/<gen_name>`.
-                    _commit_root_and_hwm()
-                    if os.path.lexists(os.fspath(final_gen_dir)):
-                        old_aside_dir = gen_root / f".old-{gen_name}-{os.getpid()}-{secrets.token_hex(6)}"
-                        os.replace(os.fspath(final_gen_dir), os.fspath(old_aside_dir))
-                    os.replace(os.fspath(stage_dir), os.fspath(final_gen_dir))
-                    _fsync_dir_strict(gen_root)
-                except BaseException:
-                    shutil.rmtree(os.fspath(stage_dir), ignore_errors=True)
-                    if old_aside_dir is not None and not os.path.lexists(os.fspath(final_gen_dir)):
-                        try:
-                            os.replace(os.fspath(old_aside_dir), os.fspath(final_gen_dir))
-                        except OSError:
-                            pass
-                    raise
-                if old_aside_dir is not None:
-                    shutil.rmtree(os.fspath(old_aside_dir), ignore_errors=True)
-
-                _atomic_replace_symlink(abs_state / "current", f"gen/{gen_name}")
-                _prune_old_generations(gen_root, keep_active=gen_name)
-                if projection_out is not None:
-                    _atomic_write_file_strict(projection_out, projection_bytes, mode=0o600, check_parent_owner=False)
-                if policy_symlink is not None:
-                    _atomic_replace_symlink(
-                        policy_symlink,
-                        str(abs_state / "current" / "policy"),
-                        check_parent_owner=False,
-                    )
-                return {**result_base, "status": "repaired" if current_damaged else "applied"}
+                return _commit_verified_generation_locked(
+                    abs_state,
+                    vc,
+                    current_time=current_time,
+                    projection_out=projection_out,
+                    policy_symlink=policy_symlink,
+                )
             except DeviceValidateError as err:
                 if record_rejects and not dry_run and err.code not in ("lock_timeout", "usage_error"):
                     _record_rejection(abs_state, err=err, now=current_time)
@@ -2901,6 +3149,585 @@ def verify_and_apply_release(
                 if record_rejects and not dry_run:
                     _record_rejection(abs_state, err=err, now=current_time)
                 raise err from exc
+
+
+def render_change_briefing(
+    vc: _VerifiedRelease,
+    *,
+    baseline_goal: dict[str, Any] | None,
+    diff: dict[str, Any] | None,
+    ceremony_class: str,
+) -> tuple[dict[str, Any], str]:
+    """Build a deterministic, pure-stdlib Step 9 briefing document and its JCS SHA-256 digest."""
+    is_first = baseline_goal is None
+    baseline_sha = _AE.canonical_sha256(baseline_goal) if baseline_goal is not None else None
+    proposed_sha = _AE.canonical_sha256(vc.goal_doc)
+    tp = vc.goal_doc["domains"]["device-trust"]["entries"]["trust-policy"]["consent"]
+    summary_lines: list[str] = [
+        f"Host: {vc.cfg.host_id} ({vc.cfg.host_key})",
+        f"Release: v{vc.prev_hwm.targets_version if vc.prev_hwm is not None else 0} -> v{vc.rel_ver}",
+        f"Mode: {'first adoption' if is_first else 'update'} (ceremony_class={ceremony_class})",
+        f"Trust policy: tier={tp['tier']}, local_yes_required={str(tp['local_yes_required']).lower()}",
+    ]
+    if diff is not None:
+        hunks = diff.get("hunks", {})
+        cov = diff.get("coverage_changes", {})
+        hunk_items: list[str] = []
+        if isinstance(hunks, Mapping):
+            for dom_name in sorted(hunks.keys()):
+                dom_map = hunks[dom_name]
+                if not isinstance(dom_map, Mapping):
+                    continue
+                for kind_name in sorted(dom_map.keys()):
+                    kind_map = dom_map[kind_name]
+                    if not isinstance(kind_map, Mapping):
+                        continue
+                    for eid in sorted(kind_map.keys()):
+                        entry_diff = kind_map[eid]
+                        if isinstance(entry_diff, Mapping):
+                            has_old = "old" in entry_diff
+                            has_new = "new" in entry_diff
+                            op = "modify" if (has_old and has_new) else ("add" if has_new else "remove")
+                        else:
+                            op = "change"
+                        hunk_items.append(f"  - [{op}] {dom_name}/{kind_name}:{eid}")
+        summary_lines.append(f"Authoritative diff: {len(hunk_items)} hunk(s), {len(cov)} coverage change(s)")
+        summary_lines.extend(hunk_items[:32])
+        if len(hunk_items) > 32:
+            summary_lines.append(f"  ... ({len(hunk_items) - 32} more hunk(s))")
+    briefing_doc: dict[str, Any] = {
+        "schema_version": SUPPORTED_GOAL_SCHEMA_VERSION,
+        "host": vc.cfg.host_key,
+        "host_id": vc.cfg.host_id,
+        "old_release_version": vc.prev_hwm.targets_version if vc.prev_hwm is not None else None,
+        "new_release_version": vc.rel_ver,
+        "baseline_sha256": baseline_sha,
+        "proposed_sha256": proposed_sha,
+        "ceremony_class": ceremony_class,
+        "is_first_adoption": is_first,
+        "consent_tier": tp["tier"],
+        "local_yes_required": tp["local_yes_required"],
+        "diff": diff,
+        "summary": summary_lines,
+    }
+    return briefing_doc, _AE.canonical_sha256(briefing_doc)
+
+
+def propose_release(
+    state_dir: Path,
+    *,
+    release_source: Path | bytes,
+    is_bundle: bool = False,
+    revoked_versions: Sequence[int] = (),
+    lock_timeout: float = 30.0,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Step 9 `propose`: verify TUF + goal file, compute authoritative diff + briefing, and issue a single-use nonce.
+
+    Never promotes `current`, `hwm.json`, `trusted-root.json`, or `projection_out`.
+    """
+    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    abs_state = _resolve_state_dir(state_dir, must_exist=True)
+
+    with _staged_release_dir(
+        abs_state,
+        release_source=release_source,
+        is_bundle=is_bundle,
+        read_only=False,
+        lock_timeout=lock_timeout,
+    ) as (cfg_pre, release_dir, exclude_name):
+        with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+            _cleanup_abandoned_staging(
+                abs_state / "staging",
+                exclude_name=exclude_name,
+                nonblocking=True,
+            )
+            vc = _verify_release_under_lock(
+                abs_state,
+                cfg_pre=cfg_pre,
+                release_dir=release_dir,
+                revoked_versions=revoked_versions,
+                current_time=current_time,
+                enforce_push_only_consent=False,
+            )
+            store = _open_approval_store(
+                abs_state,
+                vc.cfg.host_key,
+                create_if_missing=True,
+                baseline_goal=vc.prior_goal_doc,
+            )
+            _check_approval_parity(store, vc.prior_goal_doc, allow_pending=False)
+            enforcer = _AE.ApprovalEnforcer(vc.cfg.host_key, store)
+
+            baseline_goal = vc.prior_goal_doc
+            proposed_sha = _AE.canonical_sha256(vc.goal_doc)
+            baseline_sha = _AE.canonical_sha256(baseline_goal) if baseline_goal is not None else None
+
+            if vc.same_release_as_hwm and vc.current_already_matches:
+                return {
+                    **vc.result_base,
+                    "status": "already_applied",
+                    "baseline_sha256": baseline_sha,
+                    "proposed_sha256": proposed_sha,
+                    "requires_consent": _goal_requires_local_consent(vc.goal_doc),
+                }
+
+            if baseline_goal is None:
+                diff = None
+                ceremony_class = "baseline"
+            else:
+                try:
+                    diff = _AE.compute_authoritative_diff(baseline_goal, vc.goal_doc, vc.cfg.host_key)
+                    ceremony_class, _classes = _AE.analyze_diff_classes(diff)
+                except _AE.EnforcementError as exc:
+                    raise _map_enforcement_error(exc) from exc
+
+            briefing_doc, briefing_sha = render_change_briefing(
+                vc,
+                baseline_goal=baseline_goal,
+                diff=diff,
+                ceremony_class=ceremony_class,
+            )
+            try:
+                nonce = enforcer.issue_per_change_nonce(
+                    proposed_sha256=proposed_sha,
+                    ceremony_class=ceremony_class,
+                    now_utc=current_time,
+                )
+            except _AE.EnforcementError as exc:
+                raise _map_enforcement_error(exc) from exc
+
+            return {
+                **vc.result_base,
+                "status": "proposed",
+                "is_first_adoption": baseline_goal is None,
+                "requires_consent": _goal_requires_local_consent(vc.goal_doc),
+                "baseline_sha256": baseline_sha,
+                "proposed_sha256": proposed_sha,
+                "ceremony_class": ceremony_class,
+                "nonce": nonce,
+                "briefing_sha256": briefing_sha,
+                "briefing": briefing_doc,
+                "diff": diff,
+            }
+
+
+def accept_release(
+    state_dir: Path,
+    *,
+    release_source: Path | bytes,
+    record_bytes: bytes,
+    is_bundle: bool = False,
+    projection_out: Path | None = None,
+    policy_symlink: Path | None = None,
+    revoked_versions: Sequence[int] = (),
+    lock_timeout: float = 30.0,
+    record_rejects: bool = True,
+    now: datetime.datetime | None = None,
+    now_mono: float | None = None,
+    boot_epoch: str | None = None,
+    display_confirmed: bool = False,
+    is_readoption: bool = False,
+    before_replace_hook: Any | None = None,
+    before_anchor_hook: Any | None = None,
+    before_apply_hook: Any | None = None,
+    after_current_swap_hook: Any | None = None,
+    before_publish_hook: Any | None = None,
+) -> dict[str, Any]:
+    """Step 9 `accept`: verify signed TUF release, enforce signed approval record via `approval_enforce.py`, and activate atomically."""
+    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    abs_state = _resolve_state_dir(state_dir, must_exist=True)
+
+    with _staged_release_dir(
+        abs_state,
+        release_source=release_source,
+        is_bundle=is_bundle,
+        read_only=False,
+        lock_timeout=lock_timeout,
+    ) as (cfg_pre, release_dir, exclude_name):
+        with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+            _cleanup_abandoned_staging(
+                abs_state / "staging",
+                exclude_name=exclude_name,
+                nonblocking=True,
+            )
+            try:
+                vc = _verify_release_under_lock(
+                    abs_state,
+                    cfg_pre=cfg_pre,
+                    release_dir=release_dir,
+                    revoked_versions=revoked_versions,
+                    current_time=current_time,
+                    enforce_push_only_consent=False,
+                )
+                try:
+                    rec_doc = _AE.parse_strict_json(record_bytes)
+                    rec_shape = _AE.validate_approval_record_shape(rec_doc)
+                except _AE.EnforcementError as exc:
+                    raise _map_enforcement_error(exc) from exc
+
+                record_kind = rec_shape["record_kind"]
+                if record_kind not in ("per-change", "standing-application"):
+                    raise DeviceValidateError(
+                        f"REFUSED: accept expects 'per-change' or 'standing-application', got {record_kind!r} (use `enroll` for standing-enrollment)",
+                        code="wrong_record_kind",
+                    )
+
+                store = _open_approval_store(
+                    abs_state,
+                    vc.cfg.host_key,
+                    create_if_missing=False,
+                )
+                _check_approval_parity(store, vc.prior_goal_doc, allow_pending=False)
+
+                commit_result_box: list[dict[str, Any]] = []
+
+                def _actuate_verified(_approved_goal: dict[str, Any]) -> None:
+                    commit_result_box.append(
+                        _commit_verified_generation_locked(
+                            abs_state,
+                            vc,
+                            current_time=current_time,
+                            projection_out=projection_out,
+                            policy_symlink=policy_symlink,
+                            after_current_swap_hook=after_current_swap_hook,
+                        )
+                    )
+
+                enforcer = _AE.ApprovalEnforcer(
+                    vc.cfg.host_key,
+                    store,
+                    apply_callback=_actuate_verified,
+                )
+
+                authoritative_diff: dict[str, Any] | None = None
+                if vc.prior_goal_doc is not None:
+                    try:
+                        authoritative_diff = _AE.compute_authoritative_diff(
+                            vc.prior_goal_doc, vc.goal_doc, vc.cfg.host_key
+                        )
+                    except _AE.EnforcementError as exc:
+                        raise _map_enforcement_error(exc) from exc
+
+                try:
+                    if record_kind == "per-change":
+                        res = enforcer.process_per_change(
+                            record_bytes,
+                            proposed_goal=vc.goal_doc,
+                            diff=authoritative_diff,
+                            now_utc=current_time,
+                            bootstrap_owner_keys=vc.cfg.bootstrap_owner_keys,
+                            is_readoption=is_readoption,
+                            before_replace_hook=before_replace_hook,
+                            before_anchor_hook=before_anchor_hook,
+                            before_apply_hook=before_apply_hook,
+                            before_publish_hook=before_publish_hook,
+                        )
+                        if res.decision == "applied":
+                            committed = commit_result_box[0] if commit_result_box else vc.result_base
+                            return {
+                                **committed,
+                                "status": committed.get("status", "applied"),
+                                "decision": res.decision,
+                                "approval_seq": res.approval_seq,
+                                "proposed_sha256": res.proposed_sha256,
+                            }
+                        return {
+                            **vc.result_base,
+                            "status": res.decision,
+                            "decision": res.decision,
+                            "approval_seq": res.approval_seq,
+                            "proposed_sha256": res.proposed_sha256,
+                            "cancelled_holds": list(res.cancelled_holds),
+                        }
+
+                    # standing-application
+                    app_res = enforcer.process_standing_application(
+                        record_bytes,
+                        proposed_goal=vc.goal_doc,
+                        diff=authoritative_diff,
+                        now_utc=current_time,
+                        now_mono=now_mono,
+                        boot_epoch=boot_epoch,
+                        display_confirmed=display_confirmed,
+                        is_readoption=is_readoption,
+                        before_replace_hook=before_replace_hook,
+                        before_anchor_hook=before_anchor_hook,
+                        before_apply_hook=before_apply_hook,
+                        before_publish_hook=before_publish_hook,
+                    )
+                    if app_res.decision == "applied":
+                        committed = commit_result_box[0] if commit_result_box else vc.result_base
+                        return {
+                            **committed,
+                            "status": committed.get("status", "applied"),
+                            "decision": app_res.decision,
+                            "grant_id": app_res.grant_id,
+                            "generation_num": app_res.generation,
+                            "application_seq": app_res.application_seq,
+                            "proposed_sha256": app_res.proposed_sha256,
+                        }
+                    return {
+                        **vc.result_base,
+                        "status": app_res.decision,
+                        "decision": app_res.decision,
+                        "grant_id": app_res.grant_id,
+                        "generation_num": app_res.generation,
+                        "application_seq": app_res.application_seq,
+                        "proposed_sha256": app_res.proposed_sha256,
+                        "hold_id": app_res.hold_id,
+                        "hold_seconds": app_res.hold_seconds,
+                        "effective_mode": app_res.effective_mode,
+                    }
+                except _AE.EnforcementError as exc:
+                    raise _map_enforcement_error(exc) from exc
+            except DeviceValidateError as err:
+                if record_rejects and err.code not in ("lock_timeout", "usage_error"):
+                    _record_rejection(abs_state, err=err, now=current_time)
+                raise
+            except OSError as exc:
+                err = DeviceValidateError(f"REFUSED: filesystem error during accept: {exc}", code="io_error")
+                if record_rejects:
+                    _record_rejection(abs_state, err=err, now=current_time)
+                raise err from exc
+
+
+def issue_enrollment_nonce_for_device(
+    state_dir: Path,
+    *,
+    grant_id: str,
+    mode: str,
+    covered_signers: Sequence[str],
+    grant_class: str,
+    developer_mode: bool,
+    ceremony_level: str,
+    hold_seconds: int | None = None,
+    not_after: str | None = None,
+    lock_timeout: float = 30.0,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Issue a single-use standing-enrollment ceremony nonce against `<state_dir>/approval`."""
+    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+        cfg = _load_device_config(abs_state)
+        hwm_path = abs_state / "hwm.json"
+        if not os.path.lexists(os.fspath(hwm_path)):
+            raise DeviceValidateError("REFUSED: standing-enrollment requires an applied baseline", code="no_applied_baseline")
+        hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+        try:
+            hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+        except _TUF.TufReleaseError as exc:
+            raise DeviceValidateError(str(exc), code="integrity_error") from exc
+        current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
+        if current is None:
+            raise DeviceValidateError("REFUSED: standing-enrollment requires an active baseline generation", code="no_applied_baseline")
+        prior_goal_doc = current[2]
+        store = _open_approval_store(abs_state, cfg.host_key, create_if_missing=True, baseline_goal=prior_goal_doc)
+        _check_approval_parity(store, prior_goal_doc, allow_pending=False)
+        enforcer = _AE.ApprovalEnforcer(cfg.host_key, store)
+        try:
+            nonce = enforcer.issue_enrollment_nonce(
+                grant_id=grant_id,
+                mode=mode,
+                covered_signers=list(covered_signers),
+                grant_class=grant_class,
+                developer_mode=developer_mode,
+                ceremony_level=ceremony_level,
+                hold_seconds=hold_seconds,
+                not_after=not_after,
+                now_utc=current_time,
+            )
+        except _AE.EnforcementError as exc:
+            raise _map_enforcement_error(exc) from exc
+        return {"status": "issued", "host_key": cfg.host_key, "grant_id": grant_id, "nonce": nonce}
+
+
+def enroll_standing_grant(
+    state_dir: Path,
+    *,
+    record_bytes: bytes,
+    lock_timeout: float = 30.0,
+    record_rejects: bool = True,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Process a signed `standing-enrollment` (active grant, Option B redelivery, or revocation)."""
+    current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+        try:
+            cfg = _load_device_config(abs_state)
+            hwm_path = abs_state / "hwm.json"
+            if not os.path.lexists(os.fspath(hwm_path)):
+                raise DeviceValidateError("REFUSED: standing-enrollment requires an applied baseline", code="no_applied_baseline")
+            hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+            try:
+                hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+            except _TUF.TufReleaseError as exc:
+                raise DeviceValidateError(str(exc), code="integrity_error") from exc
+            current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
+            if current is None:
+                raise DeviceValidateError("REFUSED: standing-enrollment requires an active baseline generation", code="no_applied_baseline")
+            prior_goal_doc = current[2]
+            store = _open_approval_store(abs_state, cfg.host_key, create_if_missing=False)
+            _check_approval_parity(store, prior_goal_doc, allow_pending=False)
+            enforcer = _AE.ApprovalEnforcer(cfg.host_key, store)
+            try:
+                receipt = enforcer.process_enrollment(record_bytes, now_utc=current_time)
+            except _AE.EnforcementError as exc:
+                raise _map_enforcement_error(exc) from exc
+            return {
+                "status": receipt.status,
+                "host_key": cfg.host_key,
+                "grant_id": receipt.grant_id,
+                "generation": receipt.generation,
+                "grant_state": receipt.grant_state,
+            }
+        except DeviceValidateError as err:
+            if record_rejects and err.code not in ("lock_timeout", "usage_error"):
+                _record_rejection(abs_state, err=err, now=current_time)
+            raise
+
+
+def reconcile_device_actuation(
+    state_dir: Path,
+    *,
+    applied: str = "auto",
+    actuation_id: str | None = None,
+    projection_out: Path | None = None,
+    policy_symlink: Path | None = None,
+    lock_timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Reconcile a crash-interrupted Step 9 actuation against verified on-device state.
+
+    When `applied == "auto"`, inspects `hwm.json`, `current`, and optional `projection_out`:
+      - Verified `current` matches `pending_actuation.proposed_sha256` -> converges optional
+        `projection_out` / `policy_symlink` to `current` and promotes (`applied_on_device=True`).
+      - Clean prior baseline intact (verified `current` matches `baseline_sha256`, or cleanly
+        absent on first adoption with no `hwm.json`, no committed generations, and no
+        `projection_out`) -> aborts pending actuation (`applied_on_device=False`).
+      - Any damaged, partial, or inconsistent state -> FAILS CLOSED with `reconcile_ambiguous`.
+    """
+    if applied not in ("auto", "true", "false"):
+        raise DeviceValidateError(
+            f"REFUSED: reconcile --applied must be auto, true, or false (got {applied!r})",
+            code="usage_error",
+            exit_code=EXIT_USAGE,
+        )
+    abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+        cfg = _load_device_config(abs_state)
+        if not _is_approval_store_present(abs_state):
+            return {"status": "none", "pending_actuation": None}
+        store = _open_approval_store(abs_state, cfg.host_key, create_if_missing=False)
+        try:
+            snap = store.snapshot(allow_voided=False)
+        except _AE.EnforcementError as exc:
+            raise _map_enforcement_error(exc) from exc
+        pa = snap.get("pending_actuation")
+        if pa is None:
+            return {
+                "status": "none",
+                "pending_actuation": None,
+                "applied_baseline_sha256": snap.get("applied_baseline_sha256"),
+            }
+        target_id = actuation_id or pa["actuation_id"]
+        enforcer = _AE.ApprovalEnforcer(cfg.host_key, store)
+
+        if applied in ("true", "false"):
+            applied_bool = applied == "true"
+            observed_basis = "explicit_override"
+        else:
+            # Inspect actual on-device state to decide `applied_on_device` authoritatively.
+            hwm_path = abs_state / "hwm.json"
+            hwm: Any | None = None
+            hwm_error: str | None = None
+            if os.path.lexists(os.fspath(hwm_path)):
+                try:
+                    hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+                    hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+                except (DeviceValidateError, _TUF.TufReleaseError) as exc:
+                    hwm_error = str(exc)
+
+            current = None
+            current_error: str | None = None
+            if hwm_error is None:
+                try:
+                    current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
+                except DeviceValidateError as exc:
+                    current_error = str(exc)
+
+            if hwm_error is not None or current_error is not None:
+                raise DeviceValidateError(
+                    f"REFUSED: cannot auto-reconcile pending actuation {pa['actuation_id']}: "
+                    f"on-device state is partial or damaged (hwm_error={hwm_error!r}, current_error={current_error!r}); "
+                    "repair or re-verify device state before reconciling",
+                    code="reconcile_ambiguous",
+                )
+
+            proposed_sha = pa["proposed_sha256"]
+            baseline_sha = pa["baseline_sha256"]
+            current_sha = _AE.canonical_sha256(current[2]) if current is not None else None
+
+            if current is not None and hmac.compare_digest(current_sha or "", proposed_sha):
+                # Verified `current` already matches the approved proposal; converge optional outputs before promoting.
+                if projection_out is not None:
+                    _atomic_write_file_strict(projection_out, current[4], mode=0o600, check_parent_owner=False)
+                if policy_symlink is not None:
+                    _atomic_replace_symlink(
+                        policy_symlink,
+                        str(abs_state / "current" / "policy"),
+                        check_parent_owner=False,
+                    )
+                applied_bool = True
+                observed_basis = "verified_current_matches_proposed"
+            elif (
+                baseline_sha is None
+                and current is None
+                and hwm is None
+                and not _has_any_committed_generation(abs_state)
+                and (projection_out is None or not os.path.lexists(os.fspath(projection_out)))
+            ):
+                applied_bool = False
+                observed_basis = "verified_uninitialized_before_first_adoption"
+            elif (
+                baseline_sha is not None
+                and current is not None
+                and hmac.compare_digest(current_sha or "", baseline_sha)
+            ):
+                if projection_out is not None and os.path.lexists(os.fspath(projection_out)):
+                    try:
+                        proj_disk = _TUF.read_regular_file_nofollow(
+                            projection_out, max_bytes=MAX_GOAL_FILE_BYTES, label="projection_out"
+                        )
+                    except _TUF.TufReleaseError as exc:
+                        raise DeviceValidateError(
+                            f"REFUSED: cannot auto-reconcile: unreadable projection_out ({exc})",
+                            code="reconcile_ambiguous",
+                        ) from exc
+                    if not hmac.compare_digest(proj_disk, current[4]):
+                        raise DeviceValidateError(
+                            "REFUSED: cannot auto-reconcile: projection_out diverges from verified baseline generation",
+                            code="reconcile_ambiguous",
+                        )
+                applied_bool = False
+                observed_basis = "verified_current_matches_baseline"
+            else:
+                raise DeviceValidateError(
+                    f"REFUSED: cannot auto-reconcile pending actuation {pa['actuation_id']}: "
+                    f"observed current goal {current_sha!r} matches neither proposed {proposed_sha!r} nor baseline {baseline_sha!r}",
+                    code="reconcile_ambiguous",
+                )
+
+        try:
+            rec_out = enforcer.reconcile_pending_actuation(target_id, applied_on_device=applied_bool)
+        except _AE.EnforcementError as exc:
+            raise _map_enforcement_error(exc) from exc
+        return {
+            **rec_out,
+            "applied_on_device": applied_bool,
+            "observed_basis": observed_basis,
+        }
 
 
 @contextlib.contextmanager
@@ -2971,6 +3798,26 @@ def get_device_status(state_dir: Path) -> dict[str, Any]:
             hwm = None
         eff_root = _load_effective_root_for_hwm(abs_state, hwm)
         current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
+        current_goal_doc = current[2] if current is not None else None
+        approval_present = _is_approval_store_present(abs_state)
+        if _goal_requires_local_consent(current_goal_doc) and not approval_present:
+            raise DeviceValidateError(
+                "REFUSED: active consented generation is missing its Step 9 approval store",
+                code="consent_required",
+            )
+        approval_summary: dict[str, Any] = {"provisioned": False}
+        if approval_present:
+            store = _open_approval_store(abs_state, cfg.host_key, create_if_missing=False)
+            snap = _check_approval_parity(store, current_goal_doc, allow_pending=True)
+            pa = snap.get("pending_actuation")
+            approval_summary = {
+                "provisioned": True,
+                "applied_baseline_sha256": snap.get("applied_baseline_sha256"),
+                "pending_actuation_id": pa["actuation_id"] if isinstance(pa, dict) else None,
+                "pending_proposed_sha256": pa["proposed_sha256"] if isinstance(pa, dict) else None,
+                "active_grants": len(snap.get("active_grants", {})),
+                "persisted_rejects": len(snap.get("persisted_rejects", {})),
+            }
         return {
             "status": "ok",
             "state_dir": str(abs_state),
@@ -2978,11 +3825,13 @@ def get_device_status(state_dir: Path) -> dict[str, Any]:
             "host_key": cfg.host_key,
             "max_schema_version": cfg.max_schema_version,
             "expected_supervisor": cfg.expected_supervisor,
+            "bootstrap_owner_keys": list(cfg.bootstrap_owner_keys),
             "root_version": eff_root.version,
             "root_sha256": eff_root.sha256,
             "high_water_mark": hwm.to_dict() if hwm is not None else None,
             "current_generation": current[0] if current is not None else None,
             "current_meta": current[1].to_dict() if current is not None else None,
+            "approval_store": approval_summary,
             "integrity_verified": True,
         }
 
@@ -3064,7 +3913,20 @@ def run_converge(
         current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
         if current is None:
             raise DeviceValidateError("REFUSED: no active verified generation in state_dir/current", code="integrity_error")
-        gen_name, meta, _goal_doc, _goal_bytes, projection_bytes = current
+        gen_name, meta, goal_doc, _goal_bytes, projection_bytes = current
+        # Step 9 "approved equals applied" gate:
+        # 1) A consented / local_yes_required active generation MUST have a valid approval store.
+        # 2) Whenever an approval store exists, refuse to launch cf-agent if pending_actuation is
+        #    unreconciled, store integrity/rollback fails, or store baseline mismatches `current/goal.json`.
+        approval_present = _is_approval_store_present(abs_state)
+        if _goal_requires_local_consent(goal_doc) and not approval_present:
+            raise DeviceValidateError(
+                "REFUSED: consented active generation requires a valid Step 9 approval store before running cf-agent",
+                code="consent_required",
+            )
+        if approval_present:
+            store = _open_approval_store(abs_state, cfg.host_key, create_if_missing=False)
+            _check_approval_parity(store, goal_doc, allow_pending=False)
         _atomic_write_file_strict(projection_out, projection_bytes, mode=0o600, check_parent_owner=False)
         if policy_symlink is not None:
             _atomic_replace_symlink(
@@ -3259,24 +4121,63 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_init.add_argument("--host-key", required=True)
     p_init.add_argument("--max-schema-version", type=int, default=SUPPORTED_GOAL_SCHEMA_VERSION)
     p_init.add_argument("--expected-supervisor", choices=sorted(ALLOWED_SUPERVISORS), default=None)
+    p_init.add_argument(
+        "--bootstrap-owner-key",
+        action="append",
+        default=[],
+        help="Authorized bootstrap owner ed25519 key for Step 9 first adoption (repeatable)",
+    )
     p_init.add_argument("--now", default=None)
 
     for cname, chelp in (
         ("verify", "Read-only TUF + goal-file + policy-tree verification (no state mutations)"),
-        ("apply", "Verify and atomically apply a signed release directory or per-host bundle"),
+        ("apply", "Verify and atomically apply a signed operator/managed release (Step 6 push-only)"),
+        ("propose", "Step 9: verify release, compute authoritative diff + briefing, and issue single-use nonce"),
+        ("accept", "Step 9: verify release + signed approval record and atomically activate on accept"),
     ):
         p = sub.add_parser(cname, help=chelp)
         p.add_argument("--state-dir", type=Path, required=True)
         src = p.add_mutually_exclusive_group(required=True)
         src.add_argument("--release-dir", type=Path)
         src.add_argument("--bundle", help="Path to per-host bundle tar, or '-' to read from stdin")
-        p.add_argument("--projection-out", type=Path, default=None)
-        p.add_argument("--policy-symlink", type=Path, default=None)
+        if cname in ("verify", "apply", "accept"):
+            p.add_argument("--projection-out", type=Path, default=None)
+            p.add_argument("--policy-symlink", type=Path, default=None)
         p.add_argument("--revoked-versions", default=None, help="Comma-separated revoked release versions")
         p.add_argument("--lock-timeout", type=float, default=30.0)
         p.add_argument("--now", default=None)
         if cname == "apply":
             p.add_argument("--dry-run", action="store_true")
+        if cname == "accept":
+            p.add_argument("--record", type=Path, required=True, help="Signed approval record JSON file")
+            p.add_argument("--is-readoption", action="store_true")
+
+    p_enonce = sub.add_parser("enroll-nonce", help="Step 9: issue single-use standing-enrollment ceremony nonce")
+    p_enonce.add_argument("--state-dir", type=Path, required=True)
+    p_enonce.add_argument("--grant-id", required=True)
+    p_enonce.add_argument("--mode", required=True, choices=sorted(_AE.STANDING_MODES))
+    p_enonce.add_argument("--covered-signer", action="append", required=True)
+    p_enonce.add_argument("--grant-class", required=True, choices=list(_AE.CEREMONY_CLASSES))
+    p_enonce.add_argument("--developer-mode", action="store_true")
+    p_enonce.add_argument("--ceremony-level", required=True, choices=list(_AE.CEREMONY_CLASSES))
+    p_enonce.add_argument("--hold-seconds", type=int, default=None)
+    p_enonce.add_argument("--not-after", default=None)
+    p_enonce.add_argument("--lock-timeout", type=float, default=30.0)
+    p_enonce.add_argument("--now", default=None)
+
+    p_enroll = sub.add_parser("enroll", help="Step 9: process signed standing-enrollment (grant or revocation)")
+    p_enroll.add_argument("--state-dir", type=Path, required=True)
+    p_enroll.add_argument("--record", type=Path, required=True)
+    p_enroll.add_argument("--lock-timeout", type=float, default=30.0)
+    p_enroll.add_argument("--now", default=None)
+
+    p_rec = sub.add_parser("reconcile", help="Step 9: reconcile interrupted pending actuation against observed device state")
+    p_rec.add_argument("--state-dir", type=Path, required=True)
+    p_rec.add_argument("--applied", choices=("auto", "true", "false"), default="auto")
+    p_rec.add_argument("--actuation-id", default=None)
+    p_rec.add_argument("--projection-out", type=Path, default=None)
+    p_rec.add_argument("--policy-symlink", type=Path, default=None)
+    p_rec.add_argument("--lock-timeout", type=float, default=30.0)
 
     p_run = sub.add_parser("run", help="Non-blocking convergence wrapper: re-verify current, re-project, run cf-agent")
     p_run.add_argument("--state-dir", type=Path, required=True)
@@ -3315,13 +4216,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 host_key=args.host_key,
                 max_schema_version=args.max_schema_version,
                 expected_supervisor=args.expected_supervisor,
+                bootstrap_owner_keys=args.bootstrap_owner_key,
                 now=_parse_cli_now(args.now),
             )
             print(json.dumps(rep, sort_keys=True))
             return EXIT_OK
 
-        if args.cmd in ("verify", "apply"):
-            is_dry = True if args.cmd == "verify" else bool(args.dry_run)
+        if args.cmd in ("verify", "apply", "propose", "accept"):
             if args.bundle is not None:
                 if args.bundle == "-":
                     raw_bundle = sys.stdin.buffer.read(MAX_BUNDLE_BYTES + 1)
@@ -3334,17 +4235,94 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 source = args.release_dir
                 is_bundle = False
-            rep = verify_and_apply_release(
+            if args.cmd in ("verify", "apply"):
+                is_dry = True if args.cmd == "verify" else bool(args.dry_run)
+                rep = verify_and_apply_release(
+                    args.state_dir,
+                    release_source=source,
+                    is_bundle=is_bundle,
+                    dry_run=is_dry,
+                    projection_out=args.projection_out,
+                    policy_symlink=args.policy_symlink,
+                    revoked_versions=_parse_revoked_versions(args.revoked_versions),
+                    lock_timeout=args.lock_timeout,
+                    record_rejects=(args.cmd == "apply" and not is_dry),
+                    now=_parse_cli_now(args.now),
+                )
+            elif args.cmd == "propose":
+                rep = propose_release(
+                    args.state_dir,
+                    release_source=source,
+                    is_bundle=is_bundle,
+                    revoked_versions=_parse_revoked_versions(args.revoked_versions),
+                    lock_timeout=args.lock_timeout,
+                    now=_parse_cli_now(args.now),
+                )
+            else:
+                try:
+                    rec_bytes = _TUF.read_regular_file_nofollow(
+                        args.record, max_bytes=MAX_APPROVAL_RECORD_BYTES, label="approval record"
+                    )
+                except _TUF.TufReleaseError as exc:
+                    raise DeviceValidateError(str(exc), code="io_error") from exc
+                rep = accept_release(
+                    args.state_dir,
+                    release_source=source,
+                    record_bytes=rec_bytes,
+                    is_bundle=is_bundle,
+                    projection_out=args.projection_out,
+                    policy_symlink=args.policy_symlink,
+                    revoked_versions=_parse_revoked_versions(args.revoked_versions),
+                    lock_timeout=args.lock_timeout,
+                    record_rejects=True,
+                    now=_parse_cli_now(args.now),
+                    is_readoption=bool(args.is_readoption),
+                )
+            print(json.dumps(rep, sort_keys=True))
+            return EXIT_OK
+
+        if args.cmd == "enroll-nonce":
+            rep = issue_enrollment_nonce_for_device(
                 args.state_dir,
-                release_source=source,
-                is_bundle=is_bundle,
-                dry_run=is_dry,
+                grant_id=args.grant_id,
+                mode=args.mode,
+                covered_signers=args.covered_signer,
+                grant_class=args.grant_class,
+                developer_mode=bool(args.developer_mode),
+                ceremony_level=args.ceremony_level,
+                hold_seconds=args.hold_seconds,
+                not_after=args.not_after,
+                lock_timeout=args.lock_timeout,
+                now=_parse_cli_now(args.now),
+            )
+            print(json.dumps(rep, sort_keys=True))
+            return EXIT_OK
+
+        if args.cmd == "enroll":
+            try:
+                rec_bytes = _TUF.read_regular_file_nofollow(
+                    args.record, max_bytes=MAX_APPROVAL_RECORD_BYTES, label="enrollment record"
+                )
+            except _TUF.TufReleaseError as exc:
+                raise DeviceValidateError(str(exc), code="io_error") from exc
+            rep = enroll_standing_grant(
+                args.state_dir,
+                record_bytes=rec_bytes,
+                lock_timeout=args.lock_timeout,
+                record_rejects=True,
+                now=_parse_cli_now(args.now),
+            )
+            print(json.dumps(rep, sort_keys=True))
+            return EXIT_OK
+
+        if args.cmd == "reconcile":
+            rep = reconcile_device_actuation(
+                args.state_dir,
+                applied=args.applied,
+                actuation_id=args.actuation_id,
                 projection_out=args.projection_out,
                 policy_symlink=args.policy_symlink,
-                revoked_versions=_parse_revoked_versions(args.revoked_versions),
                 lock_timeout=args.lock_timeout,
-                record_rejects=(args.cmd == "apply" and not is_dry),
-                now=_parse_cli_now(args.now),
             )
             print(json.dumps(rep, sort_keys=True))
             return EXIT_OK
