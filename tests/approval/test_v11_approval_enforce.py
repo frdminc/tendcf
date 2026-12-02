@@ -844,7 +844,10 @@ class TestV11ApprovalEnforce(unittest.TestCase):
         self.assertEqual(enf_mig.store.write_count, mig_writes)
         self.assertIn(prop_v11_sha, enf_mig.store.snapshot()["pending_holds"])
 
-        # Legacy hold missing proposed_schema_version on v9 baseline requires hash-bound proposed_goal!
+        # Legacy hold missing proposed_schema_version on v9 baseline requires hash-bound proposed_goal
+        # AND (Astra R3 M2) MUST NEVER auto-complete after a hash-only owner veto!
+        applied_on_legacy: list[dict[str, Any]] = []
+        enf_mig._apply_callback = applied_on_legacy.append
         with enf_mig.store.locked():
             st_raw = enf_mig.store.load_verified_unlocked()
             st_raw["pending_holds"][prop_v11_sha].pop("proposed_schema_version", None)
@@ -855,10 +858,44 @@ class TestV11ApprovalEnforce(unittest.TestCase):
         self.assertEqual(ctx_ambig.exception.code, "held_proposal_version_ambiguous")
         self.assertEqual(enf_mig.store.write_count, mig_writes_legacy)
 
-        # Valid v11 reject with hash-bound prop_v11 cancels the legacy hold cleanly!
+        # Following the failed hash-only veto, attempting automatic completion MUST fail closed
+        # with legacy_hold_requires_fresh_intake, ZERO actuation, and prune the stale legacy hold!
+        with self.assertRaises(AE.ScopeError) as ctx_comp:
+            enf_mig.complete_hold_window(
+                prop_v11_sha,
+                proposed_goal=prop_v11,
+                now_utc=T0 + datetime.timedelta(seconds=400),
+                now_mono=410.0,
+                boot_epoch="boot-1",
+                migrate_fn=lambda d, v: {**copy.deepcopy(d), "schema_version": v},
+                device_trust_comparable=True,
+            )
+        self.assertEqual(ctx_comp.exception.code, "legacy_hold_requires_fresh_intake")
+        self.assertEqual(applied_on_legacy, [])
+        self.assertNotIn(prop_v11_sha, enf_mig.store.snapshot()["pending_holds"])
+
+        # Re-insert a legacy hold (without completion) to also verify hash-bound v11 reject cancels cleanly!
+        t_after = T0 + datetime.timedelta(seconds=410)
+        res_mig_hold2 = enf_mig.process_standing_application(
+            _sign_record(dict(app_mig, application_seq=2), SEED_COVERED),
+            proposed_goal=prop_v11,
+            now_utc=t_after,
+            now_mono=420.0,
+            boot_epoch="boot-1",
+            display_confirmed=True,
+            migrate_fn=lambda d, v: {**copy.deepcopy(d), "schema_version": v},
+            device_trust_comparable=True,
+        )
+        self.assertEqual(res_mig_hold2.decision, "held")
+        with enf_mig.store.locked():
+            st_raw2 = enf_mig.store.load_verified_unlocked()
+            st_raw2["pending_holds"][prop_v11_sha].pop("proposed_schema_version", None)
+            enf_mig.store.commit_unlocked(st_raw2)
         ok_v11_mig_rej = dict(bad_v9_mig_rej, schema_version=11)
         res_ok_rej = enf_mig.process_per_change(
-            _sign_record(ok_v11_mig_rej, SEED_OWNER), proposed_goal=prop_v11, now_utc=T0
+            _sign_record(ok_v11_mig_rej, SEED_OWNER),
+            proposed_goal=prop_v11,
+            now_utc=t_after + datetime.timedelta(seconds=10),
         )
         self.assertEqual(res_ok_rej.decision, "rejected")
         self.assertNotIn(prop_v11_sha, enf_mig.store.snapshot()["pending_holds"])
@@ -925,6 +962,9 @@ class TestV11ApprovalEnforce(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "missing_v11_goals_for_derivation")
 
     def test_v11_structural_validation_canonical_casefold_and_unhashable_json_safety(self) -> None:
+        # Fable R3 note: keep duplicated V11_USER_KINDS constant in lockstep with v11_contract!
+        self.assertEqual(AE.V11_USER_KINDS, V11C.V11_USER_KINDS)
+
         # 1. Non-launchd supervisor forbids v11 kinds
         bad_sup = _base_v11_goal(11, supervisor="systemd")
         with self.assertRaises(AE.MalformedRecordError) as ctx:

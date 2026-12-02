@@ -4311,6 +4311,16 @@ class ApprovalEnforcer:
                     "pending hold stopped by persisted DC-2 reject",
                 )
 
+            # PR #159 Astra R3 M2: pre-v11 legacy holds without stored proposed_schema_version
+            # are invalidated on upgrade and MUST NEVER auto-complete (prevents completing a hold
+            # after a hash-only owner veto raised held_proposal_version_ambiguous).
+            if not _is_exact_int(hold.get("proposed_schema_version")):
+                prune_dead_hold_and_commit()
+                raise ScopeError(
+                    "legacy_hold_requires_fresh_intake",
+                    "pre-v11 pending hold lacks stored proposed_schema_version; invalidated on upgrade and requires fresh intake",
+                )
+
             baseline_goal = state["applied_baseline_goal"]
             current_baseline_hash = state["applied_baseline_sha256"]
             if baseline_goal is None or current_baseline_hash is None:

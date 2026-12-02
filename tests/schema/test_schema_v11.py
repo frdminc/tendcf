@@ -748,8 +748,11 @@ class SchemaV11HelpersTests(unittest.TestCase):
         )
 
     def test_schema_vs_runtime_v11_contract_differential(self) -> None:
-        # Astra R2 M2 + L1: verify JSON Schema v11 and pure-stdlib v11_contract.validate_v11_goal_structure
-        # agree across positive canonical goals, trust rules, null buckets, legacy bodies, and top-level shape!
+        # Astra R2 M2 + R3 M1/M3 + Fable R3 M1/L1/L2: verify JSON Schema v11 and pure-stdlib
+        # v11_contract.validate_v11_goal_structure agree across positive canonical goals, trust rules,
+        # null buckets, legacy bodies, per-supervisor unit-writer rules, working_dir cap, and top-level shape!
+        if self.mod.Draft202012Validator is None:
+            self.skipTest("requires jsonschema (run via uv run --with ...)")
         v11_spec = importlib.util.spec_from_file_location(
             "_tendcf_v11_contract_diff_test", REPO_ROOT / "tools" / "v11_contract.py"
         )
@@ -830,6 +833,68 @@ class SchemaV11HelpersTests(unittest.TestCase):
         c_sv = copy.deepcopy(canon)
         c_sv["schema_version"] = 9
         cases.append(("top_level_wrong_version", c_sv))
+
+        # 9. Astra R3 M1 + Fable R3 L1/L2: per-supervisor unit-writer conditionals, working_dir > 1024, state entries=null!
+        c_null_ent = copy.deepcopy(canon)
+        c_null_ent["domains"]["supervision"]["entries"] = None
+        cases.append(("state_domain_entries_null", c_null_ent))
+
+        c_wd_long = copy.deepcopy(canon)
+        c_wd_long["domains"]["supervision"]["entries"]["service"] = {
+            "org.tendcf.demo": {
+                "bundle": "demo",
+                "command": ["/usr/bin/true"],
+                "run_as": "djbclark",
+                "state": "present",
+                "unit": {"launchd": {"domain": "user-background", "keep_alive": False, "run_at_load": True}},
+                "working_dir": "/" + "a" * 1025,
+            }
+        }
+        cases.append(("service_working_dir_over_1024", c_wd_long))
+
+        c_ld_pfx = copy.deepcopy(canon)
+        c_ld_pfx["domains"]["supervision"]["entries"]["unit-writer"] = {
+            "com.example.*": {"state": "present", "writer": "tendcf-install"}
+        }
+        cases.append(("launchd_prefix_forbids_tendcf_install", c_ld_pfx))
+
+        c_ld_unit = copy.deepcopy(canon)
+        c_ld_unit["domains"]["supervision"]["entries"]["unit-writer"] = {
+            "getty@.service": {"state": "present", "writer": "cfengine"}
+        }
+        cases.append(("launchd_forbids_systemd_template_unit_key", c_ld_unit))
+
+        def _non_launchd_base(sup: str) -> dict:
+            d = copy.deepcopy(canon)
+            d["domains"]["device-trust"]["entries"]["supervisor"]["host"]["name"] = sup
+            for dom_k in list(d["domains"]):
+                if dom_k not in ("device-trust", "supervision"):
+                    del d["domains"][dom_k]
+            return d
+
+        c_sd_pfx = _non_launchd_base("systemd")
+        c_sd_pfx["domains"]["supervision"]["entries"] = {
+            "unit-writer": {"foo-*": {"state": "present", "writer": "third-party"}}
+        }
+        cases.append(("systemd_prefix_requires_cfengine", c_sd_pfx))
+
+        c_sd_label = _non_launchd_base("systemd")
+        c_sd_label["domains"]["supervision"]["entries"] = {
+            "unit-writer": {"org.tendcf.execd": {"state": "present", "writer": "tendcf-install"}}
+        }
+        cases.append(("systemd_forbids_launchd_label", c_sd_label))
+
+        c_ru_unit = _non_launchd_base("runit")
+        c_ru_unit["domains"]["supervision"]["entries"] = {
+            "unit-writer": {"ssh.service": {"state": "present", "writer": "cfengine"}}
+        }
+        cases.append(("runit_forbids_non_prefix_key", c_ru_unit))
+
+        c_ru_inst = _non_launchd_base("runit")
+        c_ru_inst["domains"]["supervision"]["entries"] = {
+            "unit-writer": {"org.tendcf.*": {"state": "present", "writer": "tendcf-install"}}
+        }
+        cases.append(("runit_forbids_tendcf_install", c_ru_inst))
 
         for name, doc in cases:
             with self.subTest(case=name):

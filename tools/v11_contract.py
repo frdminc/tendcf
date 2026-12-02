@@ -81,6 +81,15 @@ UNIT_WRITER_ID_RE = re.compile(
     r"^(?:[A-Za-z0-9](?:[A-Za-z0-9._-]*@?\.(?:service|socket|timer|path)|[A-Za-z0-9._-]+[.-]\*)"
     r"|[a-z][a-z0-9]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+)\Z"
 )
+LAUNCHD_UNIT_WRITER_ID_RE = re.compile(
+    r"^[a-z][a-z0-9]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+(?:\.\*)?\Z"
+)
+SYSTEMD_UNIT_WRITER_ID_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*@?\.(?:service|socket|timer|path)|[A-Za-z0-9._-]+[.-]\*)\Z"
+)
+RUNIT_UNIT_WRITER_ID_RE = re.compile(
+    r"^[a-z][a-z0-9]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+\.\*\Z"
+)
 UNIT_PACKAGE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+\Z")
 ABS_PATH_INCLUDING_ROOT_RE = re.compile(
     r"^(?:/|(?!.*/\.\.?(?:/|\Z))(?:/[^/\u0000-\u001f\u007f\ufffe\uffff]+)+)\Z"
@@ -1114,7 +1123,7 @@ def _validate_legacy_state_bucket(
                     errors.append(("invalid_interlock_timeout", f"{dom_name}/interlock/{eid!r} invalid timeout_seconds"))
 
         elif kind_name == "unit-writer":
-            # schema/v11/goal-file.schema.json:897-936
+            # schema/v11/goal-file.schema.json:220-238 (launchd), :330-346 (systemd), :443-459 (runit), :897-936
             if not UNIT_WRITER_ID_RE.match(eid):
                 errors.append(("invalid_unit_writer_id", f"{dom_name}/unit-writer/{eid!r} invalid key"))
             w = body.get("writer")
@@ -1125,6 +1134,22 @@ def _validate_legacy_state_bucket(
                 or w not in V11_UNIT_WRITERS
             ):
                 errors.append(("invalid_unit_writer_entry", f"{dom_name}/unit-writer/{eid!r} invalid state or writer"))
+            else:
+                if sup_name == "launchd":
+                    if not LAUNCHD_UNIT_WRITER_ID_RE.match(eid):
+                        errors.append(("invalid_unit_writer_id", f"{dom_name}/unit-writer/{eid!r} invalid launchd key"))
+                    if eid.endswith("*") and w == "tendcf-install":
+                        errors.append(("invalid_unit_writer_entry", f"{dom_name}/unit-writer/{eid!r} launchd prefix forbids tendcf-install"))
+                elif sup_name == "systemd":
+                    if not SYSTEMD_UNIT_WRITER_ID_RE.match(eid):
+                        errors.append(("invalid_unit_writer_id", f"{dom_name}/unit-writer/{eid!r} invalid systemd key"))
+                    if eid.endswith("*") and w != "cfengine":
+                        errors.append(("invalid_unit_writer_entry", f"{dom_name}/unit-writer/{eid!r} systemd prefix requires writer=cfengine"))
+                elif sup_name == "runit":
+                    if not RUNIT_UNIT_WRITER_ID_RE.match(eid):
+                        errors.append(("invalid_unit_writer_id", f"{dom_name}/unit-writer/{eid!r} invalid runit key"))
+                    if w == "tendcf-install":
+                        errors.append(("invalid_unit_writer_entry", f"{dom_name}/unit-writer/{eid!r} runit forbids tendcf-install"))
 
         elif kind_name == "unit-package":
             # schema/v11/goal-file.schema.json:937-966
@@ -1166,7 +1191,7 @@ def _validate_legacy_state_bucket(
                     if any(EMBEDDED_TRUST_LITERAL_RE.search(a) for a in cmd):
                         errors.append(("embedded_trust_literal", f"{dom_name}/service/{eid!r} command embeds trust literal"))
                 wd = body["working_dir"]
-                if not isinstance(wd, str) or not ABS_PATH_INCLUDING_ROOT_RE.match(wd):
+                if not isinstance(wd, str) or len(wd) > 1024 or not ABS_PATH_INCLUDING_ROOT_RE.match(wd):
                     errors.append(("invalid_service_working_dir", f"{dom_name}/service/{eid!r} invalid working_dir"))
                 else:
                     if flavour == "systemd" and not SYSTEMD_WORKDIR_RE.match(wd):
@@ -1262,7 +1287,7 @@ def validate_v11_goal_structure(goal_file: Any) -> list[tuple[str, str]]:
         if cov == "deliberately-unmanaged" and "entries" in dom:
             errors.append(("entries_on_unmanaged", f"deliberately-unmanaged domain {dom_name!r} forbids entries"))
             continue
-        if entries is None:
+        if "entries" not in dom:
             continue
         if not isinstance(entries, dict) or not entries:
             errors.append(("invalid_domain_entries", f"domain {dom_name!r} entries must be a non-empty object"))
