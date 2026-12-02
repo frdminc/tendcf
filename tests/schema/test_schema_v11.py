@@ -704,6 +704,206 @@ class SchemaV11HelpersTests(unittest.TestCase):
             self.mod._validate_schema(probe, goal_schema, "goal-file.schema.json", registry, "bad-char", cf_bad)
             self.assertTrue(cf_bad, f"expected refusal for U+{ord(bad_ch):04X}")
 
+    def test_r1_carveout_includes_all_privileged_symlinks(self) -> None:
+        empty = {"domains": {}}
+        # 2026-12-02 /steps ruling: ALL privileged symlink hunks join the R1 standing-grant carve-out
+        for path, old_e, new_e in (
+            (
+                "/Users/djbclark/.zshrc",
+                None,
+                {"state": "present", "owner": "djbclark", "conflict_policy": "refuse", "target": {"dev_path": "/Users/djbclark/src/zshrc"}},
+            ),
+            (
+                "/Library/LaunchDaemons/com.example.plist",
+                None,
+                {"state": "present", "owner": "root", "conflict_policy": "refuse", "target": {"dev_path": "/opt/foo.plist"}},
+            ),
+            (
+                "/Users/djbclark/Documents/link",
+                None,
+                {"state": "present", "owner": "djbclark", "conflict_policy": "overwrite", "target": {"dev_path": "/Users/djbclark/src/x"}},
+            ),
+            (
+                "/Users/djbclark/Documents/tombstone",
+                None,
+                {"state": "absent"},
+            ),
+        ):
+            self.assertTrue(
+                self.mod.is_v11_r1_carved_out("dev-links", "symlink", path, old_e, new_e, empty, empty),
+                f"expected privileged symlink R1 carve-out for {path}",
+            )
+
+        # Ordinary symlink inside owner's home with conflict_policy != overwrite is NOT R1-carved-out
+        self.assertFalse(
+            self.mod.is_v11_r1_carved_out(
+                "dev-links",
+                "symlink",
+                "/Users/djbclark/Documents/readme-link",
+                None,
+                {"state": "present", "owner": "djbclark", "conflict_policy": "refuse", "target": {"dev_path": "/Users/djbclark/src/readme.md"}},
+                empty,
+                empty,
+            )
+        )
+
+    def test_schema_vs_runtime_v11_contract_differential(self) -> None:
+        # Astra R2 M2 + R3 M1/M3 + Fable R3 M1/L1/L2: verify JSON Schema v11 and pure-stdlib
+        # v11_contract.validate_v11_goal_structure agree across positive canonical goals, trust rules,
+        # null buckets, legacy bodies, per-supervisor unit-writer rules, working_dir cap, and top-level shape!
+        if self.mod.Draft202012Validator is None:
+            self.skipTest("requires jsonschema (run via uv run --with ...)")
+        v11_spec = importlib.util.spec_from_file_location(
+            "_tendcf_v11_contract_diff_test", REPO_ROOT / "tools" / "v11_contract.py"
+        )
+        assert v11_spec is not None and v11_spec.loader is not None
+        v11c = importlib.util.module_from_spec(v11_spec)
+        sys.modules["_tendcf_v11_contract_diff_test"] = v11c
+        v11_spec.loader.exec_module(v11c)
+        schemas, _, registry = self.mod.load_v11_schemas()
+        goal_schema = schemas["goal-file.schema.json"]
+
+        canon = json.loads((REPO_ROOT / "examples" / "v11" / "goal-file.json").read_text(encoding="utf-8"))
+        canon_schema_errs: list = []
+        self.mod._validate_schema(canon, goal_schema, "goal-file.schema.json", registry, "canon", canon_schema_errs)
+        self.assertEqual(canon_schema_errs, [])
+        self.assertEqual(v11c.validate_v11_goal_structure(canon), [])
+
+        cases: list[tuple[str, dict]] = []
+
+        # 1. local_yes_required=true with no present owner advisor-key
+        c1 = copy.deepcopy(canon)
+        c1["domains"]["device-trust"]["entries"]["advisor-key"] = {
+            "ed25519:" + "cc" * 32: {"role": "covered-signer", "state": "present"}
+        }
+        cases.append(("local_yes_no_owner", c1))
+
+        # 2. local_yes_required=true with advisor-key omitted completely
+        c2 = copy.deepcopy(canon)
+        del c2["domains"]["device-trust"]["entries"]["advisor-key"]
+        cases.append(("local_yes_missing_advisor_key", c2))
+
+        # 3. Explicit null on each device-trust bucket
+        for b in ("policy-tree", "trust-policy", "agent", "supervisor", "advisor-key"):
+            cn = copy.deepcopy(canon)
+            cn["domains"]["device-trust"]["entries"][b] = None
+            cases.append((f"null_trust_{b}", cn))
+
+        # 4. Legacy interlock with state=absent or missing fields
+        c_il_abs = copy.deepcopy(canon)
+        c_il_abs["domains"]["supervision"]["entries"]["interlock"] = {"g1": {"state": "absent"}}
+        cases.append(("interlock_absent", c_il_abs))
+
+        c_il_min = copy.deepcopy(canon)
+        c_il_min["domains"]["supervision"]["entries"]["interlock"] = {"g1": {"state": "present"}}
+        cases.append(("interlock_incomplete", c_il_min))
+
+        # 5. Legacy unit-package without writer (on systemd host)
+        c_up = copy.deepcopy(canon)
+        c_up["domains"]["device-trust"]["entries"]["supervisor"]["host"]["name"] = "systemd"
+        for d in list(c_up["domains"]):
+            if d not in ("device-trust", "supervision"):
+                del c_up["domains"][d]
+        c_up["domains"]["supervision"]["entries"] = {"unit-package": {"nginx": {"state": "present"}}}
+        cases.append(("unit_package_missing_writer", c_up))
+
+        # 6. Legacy unit-writer with invalid writer
+        c_uw = copy.deepcopy(canon)
+        c_uw["domains"]["supervision"]["entries"]["unit-writer"] = {
+            "org.tendcf.demo": {"state": "present", "writer": "bogus"}
+        }
+        cases.append(("unit_writer_invalid", c_uw))
+
+        # 7. Legacy service missing required fields / wrong unit flavour
+        c_svc = copy.deepcopy(canon)
+        c_svc["domains"]["supervision"]["entries"]["service"] = {
+            "org.tendcf.demo": {"state": "present", "unit": {"systemd": {"enabled": True, "restart": "no", "wanted_by": "multi-user.target"}}}
+        }
+        cases.append(("service_incomplete_and_wrong_sup", c_svc))
+
+        # 8. Top-level extra key / wrong schema_version / invalid host
+        c_top = copy.deepcopy(canon)
+        c_top["unexpected"] = True
+        cases.append(("top_level_extra_key", c_top))
+
+        c_host = copy.deepcopy(canon)
+        c_host["host"] = "not-a-key"
+        cases.append(("top_level_bad_host", c_host))
+
+        c_sv = copy.deepcopy(canon)
+        c_sv["schema_version"] = 9
+        cases.append(("top_level_wrong_version", c_sv))
+
+        # 9. Astra R3 M1 + Fable R3 L1/L2: per-supervisor unit-writer conditionals, working_dir > 1024, state entries=null!
+        c_null_ent = copy.deepcopy(canon)
+        c_null_ent["domains"]["supervision"]["entries"] = None
+        cases.append(("state_domain_entries_null", c_null_ent))
+
+        c_wd_long = copy.deepcopy(canon)
+        c_wd_long["domains"]["supervision"]["entries"]["service"] = {
+            "org.tendcf.demo": {
+                "bundle": "demo",
+                "command": ["/usr/bin/true"],
+                "run_as": "djbclark",
+                "state": "present",
+                "unit": {"launchd": {"domain": "user-background", "keep_alive": False, "run_at_load": True}},
+                "working_dir": "/" + "a" * 1025,
+            }
+        }
+        cases.append(("service_working_dir_over_1024", c_wd_long))
+
+        c_ld_pfx = copy.deepcopy(canon)
+        c_ld_pfx["domains"]["supervision"]["entries"]["unit-writer"] = {
+            "com.example.*": {"state": "present", "writer": "tendcf-install"}
+        }
+        cases.append(("launchd_prefix_forbids_tendcf_install", c_ld_pfx))
+
+        c_ld_unit = copy.deepcopy(canon)
+        c_ld_unit["domains"]["supervision"]["entries"]["unit-writer"] = {
+            "getty@.service": {"state": "present", "writer": "cfengine"}
+        }
+        cases.append(("launchd_forbids_systemd_template_unit_key", c_ld_unit))
+
+        def _non_launchd_base(sup: str) -> dict:
+            d = copy.deepcopy(canon)
+            d["domains"]["device-trust"]["entries"]["supervisor"]["host"]["name"] = sup
+            for dom_k in list(d["domains"]):
+                if dom_k not in ("device-trust", "supervision"):
+                    del d["domains"][dom_k]
+            return d
+
+        c_sd_pfx = _non_launchd_base("systemd")
+        c_sd_pfx["domains"]["supervision"]["entries"] = {
+            "unit-writer": {"foo-*": {"state": "present", "writer": "third-party"}}
+        }
+        cases.append(("systemd_prefix_requires_cfengine", c_sd_pfx))
+
+        c_sd_label = _non_launchd_base("systemd")
+        c_sd_label["domains"]["supervision"]["entries"] = {
+            "unit-writer": {"org.tendcf.execd": {"state": "present", "writer": "tendcf-install"}}
+        }
+        cases.append(("systemd_forbids_launchd_label", c_sd_label))
+
+        c_ru_unit = _non_launchd_base("runit")
+        c_ru_unit["domains"]["supervision"]["entries"] = {
+            "unit-writer": {"ssh.service": {"state": "present", "writer": "cfengine"}}
+        }
+        cases.append(("runit_forbids_non_prefix_key", c_ru_unit))
+
+        c_ru_inst = _non_launchd_base("runit")
+        c_ru_inst["domains"]["supervision"]["entries"] = {
+            "unit-writer": {"org.tendcf.*": {"state": "present", "writer": "tendcf-install"}}
+        }
+        cases.append(("runit_forbids_tendcf_install", c_ru_inst))
+
+        for name, doc in cases:
+            with self.subTest(case=name):
+                s_errs: list = []
+                self.mod._validate_schema(doc, goal_schema, "goal-file.schema.json", registry, name, s_errs)
+                r_errs = v11c.validate_v11_goal_structure(doc)
+                self.assertTrue(s_errs, f"expected JSON Schema rejection for {name}")
+                self.assertTrue(r_errs, f"expected v11_contract rejection for {name}")
+
 
 if __name__ == "__main__":
     unittest.main()

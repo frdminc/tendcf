@@ -65,6 +65,8 @@ TUF_SPEC_VERSION = "1.0.31"
 MAX_SAFE_INT = 2**53 - 1
 MAX_METADATA_BYTES = 16 * 1024 * 1024
 MAX_TARGET_BYTES = 1024 * 1024 * 1024
+MAX_V11_BLOB_BYTES = 16 * 1024 * 1024
+MAX_V11_TREE_BYTES = 512 * 1024 * 1024
 
 TUF_ROLES_REQUIRED = ("root", "targets", "snapshot", "timestamp")
 TUF_ROLES_ALLOWED = frozenset((*TUF_ROLES_REQUIRED, "emergency"))
@@ -86,8 +88,15 @@ UTC_TS_RE = re.compile(
     r"^([0-9]{4})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
     r"T([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9])Z\Z"
 )
+CONTENT_BLOB_TARGET_RE = re.compile(r"^targets/blobs/sha256-([0-9a-f]{64})\Z")
+CONTENT_TREE_TARGET_RE = re.compile(r"^targets/trees/sha256-([0-9a-f]{64})\.tar\Z")
 TARGET_PATH_RE = re.compile(
-    r"^targets/(?:policy-tree\.tar|[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.goal\.json)\Z"
+    r"^targets/(?:"
+    r"policy-tree\.tar"
+    r"|[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.goal\.json"
+    r"|blobs/sha256-[0-9a-f]{64}"
+    r"|trees/sha256-[0-9a-f]{64}\.tar"
+    r")\Z"
 )
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
 MARKER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{5,127}\Z")
@@ -1101,6 +1110,161 @@ def _validate_targets_custom(custom: Any, *, targets_version: int, label: str) -
     return custom
 
 
+def _validate_target_entry_bounds(tpath: str, raw_len: Any, raw_digest: Any) -> tuple[int, str]:
+    """Validate target path, per-kind length caps, and content-addressed digest match (v11 G-8 / F-5)."""
+    if not isinstance(tpath, str) or not TARGET_PATH_RE.match(tpath):
+        raise TufReleaseError(f"REFUSED: invalid target path {tpath!r}")
+    if not isinstance(raw_digest, str) or not RAW_SHA256_RE.match(raw_digest):
+        raise TufReleaseError(f"REFUSED: targets[{tpath!r}].hashes.sha256 invalid")
+    m_blob = CONTENT_BLOB_TARGET_RE.match(tpath)
+    if m_blob is not None:
+        tlen = _check_positive_int(
+            raw_len, label=f"targets[{tpath!r}].length", minimum=0, maximum=MAX_V11_BLOB_BYTES
+        )
+        if not hmac.compare_digest(raw_digest, m_blob.group(1)):
+            raise TufReleaseError(
+                f"REFUSED: content-addressed blob {tpath!r} declares sha256 {raw_digest!r} != {m_blob.group(1)!r}"
+            )
+        return tlen, raw_digest
+    m_tree = CONTENT_TREE_TARGET_RE.match(tpath)
+    if m_tree is not None:
+        tlen = _check_positive_int(
+            raw_len, label=f"targets[{tpath!r}].length", minimum=1, maximum=MAX_V11_TREE_BYTES
+        )
+        if not hmac.compare_digest(raw_digest, m_tree.group(1)):
+            raise TufReleaseError(
+                f"REFUSED: content-addressed tree {tpath!r} declares sha256 {raw_digest!r} != {m_tree.group(1)!r}"
+            )
+        return tlen, raw_digest
+    tlen = _check_positive_int(raw_len, label=f"targets[{tpath!r}].length", minimum=1, maximum=MAX_TARGET_BYTES)
+    return tlen, raw_digest
+
+
+def _get_v11_contract() -> Any:
+    return _load_sibling_tool("_tendcf_v11_contract", "v11_contract.py")
+
+
+def verify_v11_goal_targets(
+    goal_doc: Mapping[str, Any],
+    verified_targets: VerifiedTargets | Mapping[str, VerifiedTargetEntry],
+    *,
+    goal_raw: bytes | None = None,
+) -> tuple[str, ...]:
+    """Verify that every v11 blob, artifact-tree, policy-tree pin, and optional goal file is bound in `verified_targets`.
+
+    Enforces (PR #159 Astra H4/M4, Fable L3):
+      - Strict structural validation of `goal_doc` (`schema_version == 11` + `v11_contract.validate_v11_goal_structure`).
+      - When `goal_raw` is supplied: strict parse, canonical JCS byte equality with `goal_doc`, and matching `*.goal.json` target.
+      - Exact SHA-256 pin match between `targets/policy-tree.tar` and `device-trust/entries/policy-tree/tree/sha256`.
+      - Exact SHA-256 and length match for every present `file.content.blob` and `artifact-tree`.
+
+    Returns the sorted tuple of content-addressed blob/tree target paths required by `goal_doc`.
+    """
+    targets_map: Mapping[str, VerifiedTargetEntry] = (
+        verified_targets.targets if isinstance(verified_targets, VerifiedTargets) else verified_targets
+    )
+    policy_entry = targets_map.get("targets/policy-tree.tar")
+    if policy_entry is None or policy_entry.length < 1:
+        raise TufReleaseError("REFUSED: TUF targets missing mandatory targets/policy-tree.tar")
+
+    if not isinstance(goal_doc, dict):
+        raise TufReleaseError("REFUSED: v11 goal_doc must be a JSON object")
+
+    if goal_raw is not None:
+        try:
+            parsed_raw = _APPROVAL.parse_strict_json(goal_raw)
+        except Exception as exc:  # noqa: BLE001
+            raise TufReleaseError(f"REFUSED: goal_raw is not valid strict JSON: {exc}") from exc
+        if jcs_bytes(parsed_raw) != goal_raw:
+            raise TufReleaseError("REFUSED: goal_raw is not canonical RFC 8785 JCS bytes")
+        if jcs_bytes(goal_doc) != goal_raw:
+            raise TufReleaseError("REFUSED: goal_doc does not match canonical goal_raw bytes")
+        goal_hex = sha256_hex(goal_raw)
+        goal_len = len(goal_raw)
+        if not any(
+            tpath.endswith(".goal.json")
+            and entry.length == goal_len
+            and hmac.compare_digest(entry.sha256, goal_hex)
+            for tpath, entry in targets_map.items()
+        ):
+            raise TufReleaseError(
+                f"REFUSED: TUF targets has no *.goal.json matching goal bytes ({goal_len} bytes, sha256:{goal_hex})"
+            )
+
+    sv = goal_doc.get("schema_version")
+    if not isinstance(sv, int) or isinstance(sv, bool) or sv != 11:
+        raise TufReleaseError(f"REFUSED: verify_v11_goal_targets requires schema_version == 11, got {sv!r}")
+
+    v11c = _get_v11_contract()
+    v11_errors = v11c.validate_v11_goal_structure(goal_doc)
+    if v11_errors:
+        code, msg = v11_errors[0]
+        raise TufReleaseError(f"REFUSED: v11 goal_doc failed structural validation ({code}): {msg}")
+
+    domains = goal_doc["domains"]
+    dt = domains.get("device-trust")
+    dt_entries = dt.get("entries") if isinstance(dt, dict) else None
+    pt_bucket = dt_entries.get("policy-tree") if isinstance(dt_entries, dict) else None
+    pt_tree = pt_bucket.get("tree") if isinstance(pt_bucket, dict) else None
+    pinned_policy_sha = pt_tree.get("sha256") if isinstance(pt_tree, dict) else None
+    if not isinstance(pinned_policy_sha, str) or not PREFIXED_SHA256_RE.match(pinned_policy_sha):
+        raise TufReleaseError("REFUSED: v11 goal device-trust/policy-tree/tree/sha256 missing or invalid")
+    pinned_policy_hex = pinned_policy_sha.split(":", 1)[1]
+    if not hmac.compare_digest(policy_entry.sha256, pinned_policy_hex):
+        raise TufReleaseError(
+            f"REFUSED: targets/policy-tree.tar sha256 {policy_entry.sha256!r} != goal device-trust pin {pinned_policy_hex!r}"
+        )
+
+    required: set[str] = set()
+    for dom_name, dom in domains.items():
+        if dom_name == "device-trust":
+            continue
+        entries = dom.get("entries")
+        if entries is None:
+            continue
+        files = entries.get("file") or {}
+        for fpath, fentry in files.items():
+            if fentry["state"] != "present":
+                continue
+            blob = fentry["content"]["blob"]
+            bhex = blob["sha256"].split(":", 1)[1]
+            bsize = blob["size_bytes"]
+            tkey = f"targets/blobs/sha256-{bhex}"
+            tentry = targets_map.get(tkey)
+            if tentry is None:
+                raise TufReleaseError(f"REFUSED: {dom_name}/file/{fpath!r} requires missing TUF target {tkey!r}")
+            if not hmac.compare_digest(tentry.sha256, bhex):
+                raise TufReleaseError(
+                    f"REFUSED: {dom_name}/file/{fpath!r} blob sha256 {bhex!r} != TUF target sha256 {tentry.sha256!r}"
+                )
+            if tentry.length != bsize:
+                raise TufReleaseError(
+                    f"REFUSED: {dom_name}/file/{fpath!r} size_bytes={bsize!r} != TUF length={tentry.length}"
+                )
+            required.add(tkey)
+
+        trees = entries.get("artifact-tree") or {}
+        for tid, tdoc in trees.items():
+            thex = tdoc["sha256"].split(":", 1)[1]
+            tsize = tdoc["total_bytes"]
+            tkey = f"targets/trees/sha256-{thex}.tar"
+            tentry = targets_map.get(tkey)
+            if tentry is None:
+                raise TufReleaseError(
+                    f"REFUSED: {dom_name}/artifact-tree/{tid!r} requires missing TUF target {tkey!r}"
+                )
+            if not hmac.compare_digest(tentry.sha256, thex):
+                raise TufReleaseError(
+                    f"REFUSED: {dom_name}/artifact-tree/{tid!r} sha256 {thex!r} != TUF target sha256 {tentry.sha256!r}"
+                )
+            if tentry.length != tsize:
+                raise TufReleaseError(
+                    f"REFUSED: {dom_name}/artifact-tree/{tid!r} total_bytes={tsize!r} != TUF length={tentry.length}"
+                )
+            required.add(tkey)
+    return tuple(sorted(required))
+
+
 def verify_tuf_release(
     *,
     trusted_root_bytes: bytes,
@@ -1323,13 +1487,10 @@ def verify_tuf_release(
             raise TufReleaseError(f"REFUSED: invalid target path {tpath!r}")
         if not isinstance(tentry, dict) or set(tentry.keys()) != {"length", "hashes"}:
             raise TufReleaseError(f"REFUSED: targets[{tpath!r}] must have keys 'length' and 'hashes'")
-        tlen = _check_positive_int(tentry["length"], label=f"targets[{tpath!r}].length", minimum=1, maximum=MAX_TARGET_BYTES)
         thashes = tentry["hashes"]
         if not isinstance(thashes, dict) or set(thashes.keys()) != {"sha256"}:
             raise TufReleaseError(f"REFUSED: targets[{tpath!r}].hashes must have exact key 'sha256'")
-        tdigest = thashes["sha256"]
-        if not isinstance(tdigest, str) or not RAW_SHA256_RE.match(tdigest):
-            raise TufReleaseError(f"REFUSED: targets[{tpath!r}].hashes.sha256 invalid")
+        tlen, tdigest = _validate_target_entry_bounds(tpath, tentry["length"], thashes["sha256"])
         parsed_targets[tpath] = VerifiedTargetEntry(path=tpath, length=tlen, sha256=tdigest)
         if tpath == "targets/policy-tree.tar":
             has_policy_tar = True
@@ -1495,14 +1656,11 @@ def build_and_sign_tuf_release(
 
     targets_map: dict[str, dict[str, Any]] = {}
     for tpath, (tlen, tsha) in sorted(target_digests.items()):
-        if not TARGET_PATH_RE.match(tpath):
-            raise TufReleaseError(f"REFUSED: invalid target path {tpath!r}")
-        raw_sha = tsha[len("sha256:"):] if tsha.startswith("sha256:") else tsha
-        if not RAW_SHA256_RE.match(raw_sha):
-            raise TufReleaseError(f"REFUSED: invalid sha256 digest for {tpath!r}")
+        raw_sha = tsha[len("sha256:"):] if isinstance(tsha, str) and tsha.startswith("sha256:") else tsha
+        valid_len, valid_sha = _validate_target_entry_bounds(tpath, tlen, raw_sha)
         targets_map[tpath] = {
-            "length": _check_positive_int(tlen, label=f"{tpath}.length", minimum=1, maximum=MAX_TARGET_BYTES),
-            "hashes": {"sha256": raw_sha},
+            "length": valid_len,
+            "hashes": {"sha256": valid_sha},
         }
 
     custom_copy = dict(custom)

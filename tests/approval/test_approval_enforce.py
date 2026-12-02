@@ -333,11 +333,17 @@ class _EnforcerTestBase(unittest.TestCase):
         signer_seed: bytes = SEED_COVERED,
         signer_key: str = KEY_COVERED,
         host: str = KEY_HOST,
+        schema_version: int | None = None,
     ) -> bytes:
         base = baseline if baseline is not None else self.enforcer.baseline_goal
         assert base is not None
+        sv = (
+            schema_version
+            if schema_version is not None
+            else (11 if (base.get("schema_version") == 11 or proposed.get("schema_version") == 11) else 9)
+        )
         rec = {
-            "schema_version": 9,
+            "schema_version": sv,
             "record_kind": "standing-application",
             "host": host,
             "signer": signer_key,
@@ -1897,7 +1903,7 @@ class TestSectionCCarveOutAndClass(_EnforcerTestBase):
                 self.assertEqual(ctx_ra_down.exception.code, "downward_version_bump")
 
         # 2. Codex #10: Default device_trust_comparable=False / migrate_fn=None FAILS CLOSED even when only schema_version differs!
-        prop_up = pure_version_bump_migrate(self.baseline, 10)
+        prop_up = pure_version_bump_migrate(self.baseline, 11)
         diff_up = AE.compute_authoritative_diff(self.baseline, prop_up, KEY_HOST)
         app_up = self.make_app_bytes(
             grant_id="base-g", generation=1, application_seq=1, enrollment_nonce=base_nonce, proposed=prop_up, ceremony_class="baseline"
@@ -1913,21 +1919,27 @@ class TestSectionCCarveOutAndClass(_EnforcerTestBase):
             out["domains"]["device-trust"]["entries"]["trust-policy"]["consent"]["local_yes_required"] = 1
             return out
 
-        prop_smuggle = bool_to_int_migrate(self.baseline, 10)
-        diff_smuggle = AE.compute_authoritative_diff(self.baseline, prop_smuggle, KEY_HOST)
+        prop_smuggle = bool_to_int_migrate(self.baseline, 11)
+        with self.assertRaises(AE.ScopeError) as ctx_c2_direct:
+            AE.check_standing_migration_invariants(
+                self.baseline,
+                prop_smuggle,
+                migrate_fn=bool_to_int_migrate,
+                device_trust_comparable=True,
+            )
+        self.assertEqual(ctx_c2_direct.exception.code, "migration_mutated_device_trust")
         app_smuggle = self.make_app_bytes(
             grant_id="base-g", generation=1, application_seq=1, enrollment_nonce=base_nonce, proposed=prop_smuggle, ceremony_class="baseline"
         )
-        with self.assertRaises(AE.ScopeError) as ctx_c2:
+        with self.assertRaises(AE.MalformedRecordError) as ctx_c2:
             self.enforcer.process_standing_application(
                 app_smuggle,
                 proposed_goal=prop_smuggle,
-                diff=diff_smuggle,
                 now_utc=T0,
                 migrate_fn=bool_to_int_migrate,
                 device_trust_comparable=True,
             )
-        self.assertEqual(ctx_c2.exception.code, "migration_mutated_device_trust")
+        self.assertEqual(ctx_c2.exception.code, "invalid_trust_policy_entry")
 
         # 4. Re-adoption NEVER by standing-application.
         with self.assertRaises(AE.ScopeError) as ctx_ra:
@@ -2520,20 +2532,22 @@ class TestSectionEFurtherRulesAndCheckOrder(_EnforcerTestBase):
 
         # 3. Adversary C5 POC 5b: version_bump trust-root smuggling in per-change refused!
         prop_vb_smuggle = copy.deepcopy(prop_add_owner)
-        prop_vb_smuggle["schema_version"] = 10
+        prop_vb_smuggle["schema_version"] = 11
         diff_vb_smuggle = AE.compute_authoritative_diff(self.baseline, prop_vb_smuggle, KEY_HOST)
         n_vbs = self.enforcer.issue_per_change_nonce(
             proposed_sha256=AE.canonical_sha256(prop_vb_smuggle), ceremony_class="baseline", now_utc=T0
         )
+        vbs_brief = "sha256:" + "ab" * 32
         pc_vbs = sign_json(
             {
-                "schema_version": 9,
+                "schema_version": 11,
                 "record_kind": "per-change",
                 "host": KEY_HOST,
                 "signer": KEY_OWNER,
                 "sig_alg": "ed25519",
                 "baseline_sha256": AE.canonical_sha256(self.baseline),
                 "proposed_sha256": AE.canonical_sha256(prop_vb_smuggle),
+                "briefing_sha256": vbs_brief,
                 "nonce": n_vbs,
                 "approval_seq": 0,
                 "verdict": "accept",
@@ -2542,7 +2556,13 @@ class TestSectionEFurtherRulesAndCheckOrder(_EnforcerTestBase):
             SEED_OWNER,
         )
         with self.assertRaises(AE.ScopeError) as ctx_vbs:
-            self.enforcer.process_per_change(pc_vbs, proposed_goal=prop_vb_smuggle, diff=diff_vb_smuggle, now_utc=T0)
+            self.enforcer.process_per_change(
+                pc_vbs,
+                proposed_goal=prop_vb_smuggle,
+                diff=diff_vb_smuggle,
+                now_utc=T0,
+                expected_briefing_sha256=vbs_brief,
+            )
         self.assertEqual(ctx_vbs.exception.code, "migration_not_version_only")
 
         # 4. Macroscope 4708874692 / Codex #4: accept with proposed_goal=None refused BEFORE mutating state!
@@ -3231,7 +3251,7 @@ class TestSectionFR2SecurityAndCrashSafety(_EnforcerTestBase):
         )
 
     def test_r2_codex6_and_r2_l1_1_per_change_reject_withdraw_version_bump_requires_proposal(self) -> None:
-        prop_up = pure_version_bump_migrate(self.baseline, 10)
+        prop_up = pure_version_bump_migrate(self.baseline, 11)
         diff_up = AE.compute_authoritative_diff(self.baseline, prop_up, KEY_HOST)
         for idx, verdict in enumerate(("reject", "withdraw")):
             with self.subTest(verdict=verdict):
@@ -3239,7 +3259,7 @@ class TestSectionFR2SecurityAndCrashSafety(_EnforcerTestBase):
                     proposed_sha256=AE.canonical_sha256(prop_up), ceremony_class="baseline", now_utc=T0
                 )
                 rec: dict[str, Any] = {
-                    "schema_version": 9,
+                    "schema_version": 11,
                     "record_kind": "per-change",
                     "host": KEY_HOST,
                     "signer": KEY_OWNER,
@@ -3579,7 +3599,7 @@ class TestSectionGR3ReconciliationAndEvidence(_EnforcerTestBase):
         )
 
     def test_r3_codex5_readoption_non_hold_reject_and_withdraw_require_proposal(self) -> None:
-        prop_up = pure_version_bump_migrate(self.baseline, 10)
+        prop_up = pure_version_bump_migrate(self.baseline, 11)
         diff_up = AE.compute_authoritative_diff(self.baseline, prop_up, KEY_HOST)
 
         for idx, verdict in enumerate(("reject", "withdraw")):
@@ -3588,7 +3608,7 @@ class TestSectionGR3ReconciliationAndEvidence(_EnforcerTestBase):
                     proposed_sha256=AE.canonical_sha256(prop_up), ceremony_class="baseline", now_utc=T0
                 )
                 rec: dict[str, Any] = {
-                    "schema_version": 9,
+                    "schema_version": 11,
                     "record_kind": "per-change",
                     "host": KEY_HOST,
                     "signer": KEY_OWNER,
@@ -3646,7 +3666,7 @@ class TestSectionGR3ReconciliationAndEvidence(_EnforcerTestBase):
             }
             return out
 
-        prop_smug = migrate_adding_service(self.baseline, 10)
+        prop_smug = migrate_adding_service(self.baseline, 11)
         diff_smug = AE.compute_authoritative_diff(self.baseline, prop_smug, KEY_HOST)
         app_smug = self.make_app_bytes(
             grant_id="mig-add-g",
