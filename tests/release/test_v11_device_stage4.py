@@ -4775,18 +4775,37 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
                 self.assertFalse((st_m1 / _V11S4.GENERATIONS_BIND_JOURNAL_FILENAME).exists())
                 self.assertEqual(gens_flush_attempts[0], 3)
 
-            # --- Astra R9 M2: Nested generation listdir EIO inside _rmtree_at_dfd_readonly reports gc_complete=False & continues ---
+            # --- Astra R9 M2 + R10 M1: Rename-aside before delete so mid-GC nested listdir EIO allows immediate re-promotion ---
             st_m2 = root / "st-m2"
             st_m2.mkdir(mode=0o700)
             os.chmod(st_m2, 0o700)
-            stale_gen_name = "sha256-" + "e" * 64
+            m2_tree_bytes = _build_tar({"nested-sub/file.txt": (0o644, b"nested\n")})
+            m2_tree_sha = _sha256_pref(m2_tree_bytes)
+            m2_tree_hex = m2_tree_sha.split(":", 1)[1]
+            m2_tree_name = f"sha256-{m2_tree_hex}.tar"
+            m2_tree_src_dir = root / "m2-src-trees"
+            m2_tree_src_dir.mkdir(mode=0o755)
+            (m2_tree_src_dir / m2_tree_name).write_bytes(m2_tree_bytes)
+            m2_manifest, _ = _V11S4._validate_tree_archive_stream(
+                m2_tree_bytes,
+                expected_sha256=m2_tree_sha,
+                expected_file_count=1,
+                expected_total_bytes=len(m2_tree_bytes),
+                required_relpaths={"nested-sub/file.txt"},
+                retain_payloads=False,
+            )
+            m2_q = _V11S4.QuarantinedV11Release(
+                blob_sources={},
+                tree_sources={m2_tree_sha: (m2_tree_src_dir, m2_tree_name, m2_manifest)},
+                quarantine_blob_paths={},
+                quarantine_tree_paths={},
+            )
+            _V11S4.stage_v11_release_content(st_m2, m2_q)
+            stale_gen_name = f"sha256-{m2_tree_hex}"
             stale_gen_dir = st_m2 / "generations" / stale_gen_name
             stale_sub = stale_gen_dir / "nested-sub"
-            stale_sub.mkdir(parents=True, mode=0o755)
-            (stale_sub / "file.txt").write_bytes(b"nested")
-            os.chmod(stale_sub, 0o555)
-            os.chmod(stale_gen_dir, 0o555)
-            (st_m2 / "blobs").mkdir(mode=0o700)
+            self.assertTrue(stale_sub.is_dir())
+            (st_m2 / "blobs").mkdir(mode=0o700, exist_ok=True)
             os.chmod(st_m2 / "blobs", 0o700)
             elig_blob_m2 = st_m2 / "blobs" / ("sha256-" + "f" * 64)
             elig_blob_m2.write_bytes(b"blob-ok")
@@ -4801,13 +4820,52 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             with mock.patch.object(_V11S4.os, "listdir", side_effect=_nested_eio_listdir):
                 gc_m2 = _V11S4.gc_v11_content_store(st_m2, keep_blob_shas=set(), keep_tree_shas=set())
             self.assertFalse(gc_m2["gc_complete"])
-            self.assertTrue(any(e["path"] == f"generations/{stale_gen_name}" for e in gc_m2["gc_errors"]), gc_m2)
-            self.assertTrue(stale_gen_dir.exists(), "failing generation must be preserved")
+            self.assertTrue(
+                any(e["path"].startswith(f"generations/.gc-{stale_gen_name}-") for e in gc_m2["gc_errors"]), gc_m2
+            )
+            # Canonical path is ALREADY free (renamed aside to `.gc-sha256-...`)!
+            self.assertFalse(stale_gen_dir.exists())
+            gc_staged_left = [p for p in (st_m2 / "generations").iterdir() if p.name.startswith(f".gc-{stale_gen_name}-")]
+            self.assertEqual(len(gc_staged_left), 1)
             self.assertFalse(elig_blob_m2.exists(), "independent blob GC must still complete")
             self.assertIn(elig_blob_m2.name, gc_m2["removed_blobs"])
+            # Astra R10 M1: Immediately re-promoting the EXACT same authenticated digest BEFORE another GC MUST SUCCEED!
+            _sb2, st2 = _V11S4.stage_v11_release_content(st_m2, m2_q)
+            self.assertEqual(st2[m2_tree_sha], os.fspath(stale_gen_dir))
+            self.assertEqual(stat.S_IMODE(os.lstat(stale_gen_dir).st_mode), 0o555)
+            self.assertEqual((stale_gen_dir / "nested-sub" / "file.txt").read_bytes(), b"nested\n")
+            # Follow-up GC keeping the active generation cleans up the leftover `.gc-sha256-...` staging dir cleanly!
+            gc_m2_retry = _V11S4.gc_v11_content_store(st_m2, keep_blob_shas=set(), keep_tree_shas={m2_tree_sha})
+            self.assertTrue(gc_m2_retry["gc_complete"], gc_m2_retry)
+            self.assertTrue(stale_gen_dir.is_dir())
+            self.assertEqual([p.name for p in (st_m2 / "generations").iterdir()], [stale_gen_name])
             # Restore write bits for TemporaryDirectory cleanup:
             os.chmod(stale_gen_dir, 0o755)
-            os.chmod(stale_sub, 0o755)
+            os.chmod(stale_gen_dir / "nested-sub", 0o755)
+
+            # --- Astra R10 L1: Legacy R9 `.qclaim-*` files are preserved AND surfaced in GC & doctor ---
+            q_trees_r10 = st_m2 / "quarantine" / "trees"
+            q_trees_r10.mkdir(parents=True, mode=0o700)
+            os.chmod(st_m2 / "quarantine", 0o700)
+            os.chmod(q_trees_r10, 0o700)
+            leg_qc = q_trees_r10 / ".qclaim-4242-0123456789ab"
+            leg_qc.write_bytes(b"legacy-r9-claim-bytes")
+            gc_l1_r10 = _V11S4.gc_v11_content_store(
+                st_m2, keep_blob_shas=set(), keep_tree_shas={m2_tree_sha}, sweep_quarantine=True
+            )
+            self.assertTrue(leg_qc.exists(), "Astra R10 L1: legacy R9 .qclaim-* must be preserved")
+            self.assertEqual(leg_qc.read_bytes(), b"legacy-r9-claim-bytes")
+            self.assertEqual(gc_l1_r10["preserved_quarantine_claims"], ["quarantine/trees/.qclaim-4242-0123456789ab"])
+            g_doc_l1_r10 = _build_v11_goal(policy_tar_bytes=pol, tier="managed", local_yes_required=False)
+            doc_l1_r10 = _V11S4.run_v11_doctor(st_m2, goal_doc=g_doc_l1_r10)
+            self.assertEqual(doc_l1_r10["status"], "findings")
+            self.assertTrue(
+                any(
+                    f["code"] == "legacy_quarantine_claim" and f["path"] == os.fspath(leg_qc)
+                    for f in doc_l1_r10["findings"]
+                ),
+                doc_l1_r10,
+            )
 
             # --- Astra R9 M3: Equal st_dev + distinct Linux mnt_id refuses BEFORE first mkdir for file AND symlink ---
             st_m3 = root / "st-m3"

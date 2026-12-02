@@ -111,8 +111,10 @@ MAX_RELEASE_V11_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_TREE_MEMBERS = 65536
 MAX_TREE_DEPTH = 64
 GEN_DIR_BASENAME_RE = re.compile(r"\Asha256-([0-9a-f]{64})\Z")
+_GEN_GC_STAGING_RE = re.compile(r"\A\.gc-sha256-([0-9a-f]{64})-[0-9]+-[0-9a-f]{12}\Z")
 BLOB_BASENAME_RE = re.compile(r"\Asha256-([0-9a-f]{64})\Z")
 TREE_TAR_BASENAME_RE = re.compile(r"\Asha256-([0-9a-f]{64})\.tar\Z")
+_LEGACY_QCLAIM_NAME_RE = re.compile(r"\A\.qclaim-[0-9]+-[0-9a-f]{12}\Z")
 _GEN_BIND_TMP_NAME_RE = _TUF.GEN_BIND_TMP_NAME_RE
 _PARENT_STAGE_DIRNAME = "parent-stage"
 _PARENT_STAGE_NAME_RE = re.compile(r"\Aparent-stage-[0-9]+-[0-9a-f]{16}\Z")
@@ -4399,10 +4401,44 @@ def gc_v11_content_store(
     removed_gens: list[str] = []
     removed_blobs: list[str] = []
     removed_quarantine: list[str] = []
+    preserved_quarantine_claims: list[str] = []
     gc_errors: list[dict[str, str]] = []
     quarantine_gc_errors: list[dict[str, str]] = []
 
     state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+
+    def _gc_generations_at_dfd(g_dfd: int, *, expected_dev: int, expected_mnt_id: int | None) -> None:
+        try:
+            g_names = sorted(os.listdir(g_dfd))
+        except OSError as exc:
+            gc_errors.append({"path": "generations", "error": str(exc)})
+            return
+        # Astra R10 M1: First retry any previously staged `.gc-sha256-*` deletions left by a prior failed GC!
+        for name in g_names:
+            if _GEN_GC_STAGING_RE.fullmatch(name) is not None:
+                if _rmtree_at_dfd_readonly(g_dfd, name, expected_dev=expected_dev, expected_mnt_id=expected_mnt_id):
+                    removed_gens.append(name)
+                else:
+                    gc_errors.append({"path": f"generations/{name}", "error": "rmtree incomplete"})
+        # Atomically rename unreferenced canonical `sha256-<digest>` dirs aside BEFORE chmod/delete so a mid-GC
+        # failure NEVER leaves a damaged 0700 tree at the canonical digest path blocking future re-promotion!
+        for name in g_names:
+            m = GEN_DIR_BASENAME_RE.match(name)
+            if not (m and m.group(1) not in keep_tree_hex):
+                continue
+            gc_stage_name = f".gc-{name}-{os.getpid()}-{secrets.token_hex(6)}"
+            ok_mv, mv_err = _renameat_noreplace(g_dfd, name, g_dfd, gc_stage_name)
+            if not ok_mv:
+                gc_errors.append({"path": f"generations/{name}", "error": f"rename aside failed: {os.strerror(mv_err)}"})
+                continue
+            try:
+                _fsync_fd(g_dfd)
+            except OSError as exc:
+                gc_errors.append({"path": f"generations/{gc_stage_name}", "error": f"dir fsync failed: {exc}"})
+            if _rmtree_at_dfd_readonly(g_dfd, gc_stage_name, expected_dev=expected_dev, expected_mnt_id=expected_mnt_id):
+                removed_gens.append(name)
+            else:
+                gc_errors.append({"path": f"generations/{gc_stage_name}", "error": "rmtree incomplete"})
 
     def _open_optional_gc_subdir(
         parent_dfd: int,
@@ -4451,36 +4487,14 @@ def gc_v11_content_store(
                         code="generations_root_owner_mismatch",
                     )
                 verify_external_generations_root_owner(g_dfd, state_dir, state_st, generations_root=generations_root)
-                try:
-                    g_names = sorted(os.listdir(g_dfd))
-                except OSError as exc:
-                    gc_errors.append({"path": "generations", "error": str(exc)})
-                    g_names = []
-                for name in g_names:
-                    m = GEN_DIR_BASENAME_RE.match(name)
-                    if m and m.group(1) not in keep_tree_hex:
-                        if _rmtree_at_dfd_readonly(g_dfd, name, expected_dev=g_st.st_dev, expected_mnt_id=g_mnt):
-                            removed_gens.append(name)
-                        else:
-                            gc_errors.append({"path": f"generations/{name}", "error": "rmtree incomplete"})
+                _gc_generations_at_dfd(g_dfd, expected_dev=g_st.st_dev, expected_mnt_id=g_mnt)
             finally:
                 os.close(g_dfd)
         else:
             g_dfd = _open_optional_gc_subdir(state_dfd, "generations", mode=0o755, label="generations")
             if g_dfd >= 0:
                 try:
-                    try:
-                        g_names = sorted(os.listdir(g_dfd))
-                    except OSError as exc:
-                        gc_errors.append({"path": "generations", "error": str(exc)})
-                        g_names = []
-                    for name in g_names:
-                        m = GEN_DIR_BASENAME_RE.match(name)
-                        if m and m.group(1) not in keep_tree_hex:
-                            if _rmtree_at_dfd_readonly(g_dfd, name, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt):
-                                removed_gens.append(name)
-                            else:
-                                gc_errors.append({"path": f"generations/{name}", "error": "rmtree incomplete"})
+                    _gc_generations_at_dfd(g_dfd, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt)
                 finally:
                     os.close(g_dfd)
 
@@ -4543,6 +4557,11 @@ def gc_v11_content_store(
                                     gc_errors.append(err_rec)
                                     s_names = []
                                 for name in s_names:
+                                    # Astra R10 L1: Recognize & preserve legacy R9 `.qclaim-*` files, exposing their
+                                    # exact path in `preserved_quarantine_claims` for operator recovery!
+                                    if _LEGACY_QCLAIM_NAME_RE.fullmatch(name) is not None:
+                                        preserved_quarantine_claims.append(f"quarantine/{sub}/{name}")
+                                        continue
                                     if pat.match(name) is None:
                                         continue
                                     try:
@@ -4563,6 +4582,7 @@ def gc_v11_content_store(
         "removed_generations": removed_gens,
         "removed_blobs": removed_blobs,
         "removed_quarantine": removed_quarantine,
+        "preserved_quarantine_claims": preserved_quarantine_claims,
         "gc_errors": gc_errors,
         "quarantine_gc_errors": quarantine_gc_errors,
         "gc_complete": not bool(gc_errors),
@@ -4986,6 +5006,105 @@ def run_v11_doctor(
                     )
                 finally:
                     os.close(sub_dfd)
+            # Astra R10 L1: Surface preserved legacy R9 `.qclaim-*` files under <state_dir>/quarantine/{blobs,trees}
+            # read-only so operators see any unjournaled claim needing manual inspection/cleanup.
+            try:
+                os.lstat("quarantine", dir_fd=st_dfd_doc)
+                q_present_doc = True
+            except FileNotFoundError:
+                q_present_doc = False
+            except OSError as exc:
+                findings.append(
+                    {
+                        "code": "io_error",
+                        "domain": "device-trust",
+                        "path": os.fspath(state_dir / "quarantine"),
+                        "detail": str(exc),
+                    }
+                )
+                q_present_doc = False
+            if q_present_doc:
+                try:
+                    q_dfd_doc, _qst_doc = _open_or_create_subdir_at_dfd(
+                        st_dfd_doc,
+                        "quarantine",
+                        mode=0o700,
+                        expected_dev=st_st_doc.st_dev,
+                        expected_mnt_id=st_mnt_doc,
+                        label="quarantine",
+                        create=False,
+                    )
+                except V11Stage4Error as exc:
+                    findings.append(
+                        {
+                            "code": exc.code,
+                            "domain": "device-trust",
+                            "path": os.fspath(state_dir / "quarantine"),
+                            "detail": exc.detail,
+                        }
+                    )
+                    q_dfd_doc = -1
+                if q_dfd_doc >= 0:
+                    try:
+                        for qsub in ("blobs", "trees"):
+                            try:
+                                os.lstat(qsub, dir_fd=q_dfd_doc)
+                            except FileNotFoundError:
+                                continue
+                            except OSError as exc:
+                                findings.append(
+                                    {
+                                        "code": "io_error",
+                                        "domain": "device-trust",
+                                        "path": os.fspath(state_dir / "quarantine" / qsub),
+                                        "detail": str(exc),
+                                    }
+                                )
+                                continue
+                            try:
+                                qs_dfd_doc, _qsst = _open_or_create_subdir_at_dfd(
+                                    q_dfd_doc,
+                                    qsub,
+                                    mode=0o700,
+                                    expected_dev=st_st_doc.st_dev,
+                                    expected_mnt_id=st_mnt_doc,
+                                    label=f"quarantine/{qsub}",
+                                    create=False,
+                                )
+                            except V11Stage4Error as exc:
+                                findings.append(
+                                    {
+                                        "code": exc.code,
+                                        "domain": "device-trust",
+                                        "path": os.fspath(state_dir / "quarantine" / qsub),
+                                        "detail": exc.detail,
+                                    }
+                                )
+                                continue
+                            try:
+                                for qname in sorted(os.listdir(qs_dfd_doc)):
+                                    if _LEGACY_QCLAIM_NAME_RE.fullmatch(qname) is not None:
+                                        findings.append(
+                                            {
+                                                "code": "legacy_quarantine_claim",
+                                                "domain": "device-trust",
+                                                "path": os.fspath(state_dir / "quarantine" / qsub / qname),
+                                                "detail": f"preserved legacy R9 quarantine claim awaiting operator inspection: quarantine/{qsub}/{qname}",
+                                            }
+                                        )
+                            except OSError as exc:
+                                findings.append(
+                                    {
+                                        "code": "io_error",
+                                        "domain": "device-trust",
+                                        "path": os.fspath(state_dir / "quarantine" / qsub),
+                                        "detail": str(exc),
+                                    }
+                                )
+                            finally:
+                                os.close(qs_dfd_doc)
+                    finally:
+                        os.close(q_dfd_doc)
         finally:
             os.close(st_dfd_doc)
 
