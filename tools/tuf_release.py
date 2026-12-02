@@ -2178,6 +2178,10 @@ def bind_external_generations_root(
                     )
                 os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
                 _durable_fsync_dir_fd(gens_dfd)
+            elif journal_present:
+                # Astra R9 M1: Always complete the external-directory durability barrier before clearing an
+                # outstanding recovery journal, even if the temporary name was already unlinked before failure!
+                _durable_fsync_dir_fd(gens_dfd)
             try:
                 os.unlink(GENERATIONS_BIND_JOURNAL_FILENAME, dir_fd=state_dfd)
                 _durable_fsync_dir_fd(state_dfd)

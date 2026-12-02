@@ -3612,6 +3612,8 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             fchown_priv: list[tuple[int, int]] = []
             priv_dest = os.fspath(fake_home / ".ssh" / "sub" / "cfg")
             with mock.patch.object(_V11S4.os, "geteuid", return_value=0), mock.patch.object(
+                _V11S4.os, "fstat", side_effect=_root_fstat_r6
+            ), mock.patch.object(
                 _V11S4.os, "fchown", side_effect=lambda fd, u, g: fchown_priv.append((u, g))
             ), mock.patch.object(
                 _V11S4._V11C,
@@ -3676,9 +3678,9 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
                 r1_ext, kr=kr, version=1, host_id="mac-ext", policy_tar_bytes=pol, goal_doc=g_ext, trees={tree_sha: tree_bytes}
             )
             _DV.verify_and_apply_release(st_ext, release_source=r1_ext, now=NOW)
-            # Fable R6 L3: Promoted quarantine file must already be cleaned up after commit!
-            self.assertEqual(list((st_ext / "quarantine" / "trees").glob("sha256-*.tar")), [])
+            # Fable R6 L3 + Astra R9 L2 / Fable R9 L1: Canonical quarantine files are swept cleanly by locked GC during apply!
             self.assertEqual(_DV.apply_v11_user_state(st_ext, now=NOW)["status"], "applied")
+            self.assertEqual(list((st_ext / "quarantine" / "trees").glob("sha256-*.tar")), [])
 
             # Astra R6 M1: configure_device_consent MUST preserve `generations_root` & succeed with active external tree!
             _DV.configure_device_consent(st_ext, rollback_anchor_path=anc_ext, allow_same_fs_anchor=True)
@@ -4137,7 +4139,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
                     )
                 self.assertEqual(cm_swap.exception.code, "parent_symlink_escape")
 
-            # --- Astra R7 M1: Pinned quarantine cleanup refuses to unlink mismatched/ambiguous inode ---
+            # --- Astra R7 M1 + R9 L2 / Fable R9 L1: Promotion reads pinned quarantine & leaves cleanup to locked GC ---
             st_q = root / "st-q-m1"
             st_q.mkdir(mode=0o700)
             os.chmod(st_q, 0o700)
@@ -4150,18 +4152,6 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             q_file.write_bytes(b1)
             q_dir_st = os.lstat(q_blobs)
             q_file_st = os.lstat(q_file)
-            # Supply a WRONG file inode in provenance (simulating concurrent replacement) -> promotion succeeds, unlink skipped!
-            q_ambig = _V11S4.QuarantinedV11Release(
-                blob_sources={b1_sha: (q_blobs, b1_name, len(b1))},
-                tree_sources={},
-                quarantine_blob_paths={b1_sha: os.fspath(q_file)},
-                quarantine_tree_paths={},
-                quarantine_blob_ids={b1_sha: (b1_name, q_dir_st.st_dev, q_dir_st.st_ino, q_file_st.st_dev, q_file_st.st_ino + 999)},
-                quarantine_tree_ids={},
-            )
-            _V11S4.stage_v11_release_content(st_q, q_ambig)
-            self.assertTrue(q_file.exists(), "Astra R7 M1: mismatched quarantine inode must NOT be unlinked!")
-            # Exact matching provenance -> pinned dir_fd unlink removes it!
             q_exact = _V11S4.QuarantinedV11Release(
                 blob_sources={b1_sha: (q_blobs, b1_name, len(b1))},
                 tree_sources={},
@@ -4171,6 +4161,12 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
                 quarantine_tree_ids={},
             )
             _V11S4.stage_v11_release_content(st_q, q_exact)
+            # Promotion never creates .qclaim-* sidecars or unlinks outside locked GC:
+            self.assertTrue(q_file.exists())
+            self.assertEqual([p.name for p in q_blobs.iterdir()], [b1_name])
+            # Locked quarantine GC sweeps the canonical entry cleanly:
+            gc_q_clean = _V11S4.gc_v11_content_store(st_q, keep_blob_shas={b1_sha}, keep_tree_shas=set(), sweep_quarantine=True)
+            self.assertTrue(gc_q_clean["gc_complete"])
             self.assertFalse(q_file.exists())
 
             # --- Astra R7 L3: Quarantine tree GC preserves near-match filenames & reports unlink errors honestly ---
@@ -4649,7 +4645,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             self.assertFalse(gc_ld["gc_complete"])
             self.assertTrue(any(e["path"] == "trees" for e in gc_ld["gc_errors"]), gc_ld)
 
-            # --- Astra R8 L1: Quarantine claim-then-verify preserves ambiguous concurrently replaced leaf ---
+            # --- Astra R8 L1 + R9 L2 / Fable R9 L1: Promotion never unlinks or creates .qclaim-* files; locked GC sweeps canonical quarantine ---
             st_ql1 = root / "st-ql1"
             st_ql1.mkdir(mode=0o700)
             os.chmod(st_ql1, 0o700)
@@ -4662,15 +4658,6 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             qfile_l1.write_bytes(b1)
             qb_st = os.lstat(qb_l1)
             qf_st = os.lstat(qfile_l1)
-
-            def _swap_before_claim(s_dfd: int, s_name: str, d_dfd: int, d_name: str) -> tuple[bool, int]:
-                if s_name == bname_l1 and d_name.startswith(".qclaim-"):
-                    # Concurrent writer replaces leaf with a NEW inode right before claim!
-                    alt = qb_l1 / "concurrent-new"
-                    alt.write_bytes(b"concurrent-writer-data")
-                    os.replace(alt, qfile_l1)
-                return real_rename_nr(s_dfd, s_name, d_dfd, d_name)
-
             q_l1_obj = _V11S4.QuarantinedV11Release(
                 blob_sources={b1_sha: (qb_l1, bname_l1, len(b1))},
                 tree_sources={},
@@ -4679,12 +4666,11 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
                 quarantine_blob_ids={b1_sha: (bname_l1, qb_st.st_dev, qb_st.st_ino, qf_st.st_dev, qf_st.st_ino)},
                 quarantine_tree_ids={},
             )
-            with mock.patch.object(_V11S4, "_renameat_noreplace", side_effect=_swap_before_claim):
-                _V11S4.stage_v11_release_content(st_ql1, q_l1_obj)
-            # The replaced leaf's bytes MUST be preserved under the private claim name, NOT unlinked!
-            qclaims = [p for p in qb_l1.iterdir() if p.name.startswith(".qclaim-")]
-            self.assertEqual(len(qclaims), 1)
-            self.assertEqual(qclaims[0].read_bytes(), b"concurrent-writer-data")
+            _V11S4.stage_v11_release_content(st_ql1, q_l1_obj)
+            self.assertEqual([p.name for p in qb_l1.iterdir()], [bname_l1])
+            gc_ql1 = _V11S4.gc_v11_content_store(st_ql1, keep_blob_shas={b1_sha}, keep_tree_shas=set(), sweep_quarantine=True)
+            self.assertTrue(gc_ql1["gc_complete"])
+            self.assertEqual([p.name for p in qb_l1.iterdir()], [])
 
             # --- Astra R8 L3: Comprehensive doctor skips vanished child (ENOENT) but reports child lstat/readlink OSError ---
             st_dl3 = root / "st-dl3"
@@ -4740,6 +4726,228 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             self.assertNotIn(("io_error", os.fspath(f_vanish)), dl3_pairs)
             self.assertIn(("io_error", os.fspath(f_err_lstat)), dl3_pairs)
             self.assertIn(("io_error", os.fspath(s_err_rl)), dl3_pairs)
+
+    def test_r9_astra_and_fable_r10_hardening(self) -> None:
+        """Unconditional regression tests for ALL Astra R9 (M1-M3/L1-L3) & Fable R9 (L1) fixes."""
+        pol = _build_tar({"policy/promises.cf": (0o644, b"body common control {}\n")})
+        b1 = b"r10-blob-payload\n"
+        b1_sha = _sha256_pref(b1)
+
+        with tempfile.TemporaryDirectory(prefix="tendcf-r10-") as td:
+            root = Path(td).resolve()
+
+            # --- Astra R9 M1: Bind retry MUST re-attempt failed external-dir flush BEFORE removing journal ---
+            st_m1 = root / "st-m1"
+            st_m1.mkdir(mode=0o700)
+            os.chmod(st_m1, 0o700)
+            gens_m1 = root / "gens-m1"
+            gens_m1.mkdir(mode=0o755)
+            gens_m1_ino = os.lstat(gens_m1).st_ino
+            real_dir_fsync = _V11S4._TUF._durable_fsync_dir_fd
+            real_fstat = os.fstat
+            fail_gens_post_pub = [True]
+            gens_flush_attempts = [0]
+
+            def _flaky_dir_fsync(fd: int) -> None:
+                if real_fstat(fd).st_ino == gens_m1_ino and (gens_m1 / _V11S4.GENERATIONS_OWNER_FILENAME).exists():
+                    gens_flush_attempts[0] += 1
+                    if fail_gens_post_pub[0]:
+                        raise OSError(errno.EIO, "simulated post-publish external dir flush EIO")
+                real_dir_fsync(fd)
+
+            with mock.patch.object(_V11S4._TUF, "_durable_fsync_dir_fd", side_effect=_flaky_dir_fsync):
+                # 1st attempt: marker published, temp unlinked, external-dir flush fails -> journal MUST remain!
+                with self.assertRaises(OSError) as cm_b1:
+                    _V11S4.bind_external_generations_root(st_m1, gens_m1, host_id="mac-m1", host_key=HOST_KEY)
+                self.assertEqual(cm_b1.exception.errno, errno.EIO)
+                self.assertTrue((gens_m1 / _V11S4.GENERATIONS_OWNER_FILENAME).exists())
+                self.assertTrue((st_m1 / _V11S4.GENERATIONS_BIND_JOURNAL_FILENAME).exists())
+                self.assertEqual(os.listdir(gens_m1), [_V11S4.GENERATIONS_OWNER_FILENAME])
+                # 2nd attempt with failure STILL active: MUST retry external-dir flush, fail again, & preserve journal!
+                with self.assertRaises(OSError) as cm_b2:
+                    _V11S4.bind_external_generations_root(st_m1, gens_m1, host_id="mac-m1", host_key=HOST_KEY)
+                self.assertEqual(cm_b2.exception.errno, errno.EIO)
+                self.assertTrue((st_m1 / _V11S4.GENERATIONS_BIND_JOURNAL_FILENAME).exists())
+                self.assertEqual(gens_flush_attempts[0], 2)
+                # 3rd attempt once flush recovers: flushes external dir, succeeds, & removes journal!
+                fail_gens_post_pub[0] = False
+                _V11S4.bind_external_generations_root(st_m1, gens_m1, host_id="mac-m1", host_key=HOST_KEY)
+                self.assertFalse((st_m1 / _V11S4.GENERATIONS_BIND_JOURNAL_FILENAME).exists())
+                self.assertEqual(gens_flush_attempts[0], 3)
+
+            # --- Astra R9 M2: Nested generation listdir EIO inside _rmtree_at_dfd_readonly reports gc_complete=False & continues ---
+            st_m2 = root / "st-m2"
+            st_m2.mkdir(mode=0o700)
+            os.chmod(st_m2, 0o700)
+            stale_gen_name = "sha256-" + "e" * 64
+            stale_gen_dir = st_m2 / "generations" / stale_gen_name
+            stale_sub = stale_gen_dir / "nested-sub"
+            stale_sub.mkdir(parents=True, mode=0o755)
+            (stale_sub / "file.txt").write_bytes(b"nested")
+            os.chmod(stale_sub, 0o555)
+            os.chmod(stale_gen_dir, 0o555)
+            (st_m2 / "blobs").mkdir(mode=0o700)
+            os.chmod(st_m2 / "blobs", 0o700)
+            elig_blob_m2 = st_m2 / "blobs" / ("sha256-" + "f" * 64)
+            elig_blob_m2.write_bytes(b"blob-ok")
+            stale_sub_ino = os.lstat(stale_sub).st_ino
+            real_listdir = os.listdir
+
+            def _nested_eio_listdir(path: Any = ".") -> list[str]:
+                if isinstance(path, int) and real_fstat(path).st_ino == stale_sub_ino:
+                    raise OSError(errno.EIO, "simulated nested generation listdir EIO")
+                return real_listdir(path)
+
+            with mock.patch.object(_V11S4.os, "listdir", side_effect=_nested_eio_listdir):
+                gc_m2 = _V11S4.gc_v11_content_store(st_m2, keep_blob_shas=set(), keep_tree_shas=set())
+            self.assertFalse(gc_m2["gc_complete"])
+            self.assertTrue(any(e["path"] == f"generations/{stale_gen_name}" for e in gc_m2["gc_errors"]), gc_m2)
+            self.assertTrue(stale_gen_dir.exists(), "failing generation must be preserved")
+            self.assertFalse(elig_blob_m2.exists(), "independent blob GC must still complete")
+            self.assertIn(elig_blob_m2.name, gc_m2["removed_blobs"])
+            # Restore write bits for TemporaryDirectory cleanup:
+            os.chmod(stale_gen_dir, 0o755)
+            os.chmod(stale_sub, 0o755)
+
+            # --- Astra R9 M3: Equal st_dev + distinct Linux mnt_id refuses BEFORE first mkdir for file AND symlink ---
+            st_m3 = root / "st-m3"
+            st_m3.mkdir(mode=0o700)
+            os.chmod(st_m3, 0o700)
+            (st_m3 / "blobs").mkdir(mode=0o700)
+            os.chmod(st_m3 / "blobs", 0o700)
+            b_staged = st_m3 / "blobs" / f"sha256-{b1_sha.split(':', 1)[1]}"
+            b_staged.write_bytes(b1)
+            mnt_home = root / "linux-bind-mnt-home"
+            mnt_home.mkdir(mode=0o755)
+            mnt_home_ino = os.lstat(mnt_home).st_ino
+            st_m3_ino = os.lstat(st_m3).st_ino
+
+            def _fake_linux_mnt(fd: int) -> int | None:
+                ino = real_fstat(fd).st_ino
+                if ino == st_m3_ino:
+                    return 101
+                if ino == mnt_home_ino:
+                    return 202  # Same st_dev, distinct Linux mount ID!
+                return 101
+
+            g_mnt_file = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={
+                    os.fspath(mnt_home / "no-mkdir-file" / "sub" / "a.txt"): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                    }
+                },
+                tier="managed",
+                local_yes_required=False,
+            )
+            g_mnt_sym = _build_v11_goal(
+                policy_tar_bytes=pol,
+                symlinks={
+                    os.fspath(mnt_home / "no-mkdir-sym" / "sub" / "lnk"): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "conflict_policy": "refuse",
+                        "target": {"dev_path": os.fspath(root)},
+                    }
+                },
+                tier="managed",
+                local_yes_required=False,
+            )
+            with mock.patch.object(_V11S4.sys, "platform", "linux"), mock.patch.object(
+                _V11S4, "_read_linux_fd_mount_id", side_effect=_fake_linux_mnt
+            ):
+                with self.assertRaises(_V11S4.V11Stage4Error) as cm_mf:
+                    _V11S4.apply_v11_user_entries(
+                        st_m3,
+                        g_mnt_file,
+                        staged_blobs={b1_sha: os.fspath(b_staged)},
+                        staged_trees={},
+                        create_missing_parents=True,
+                    )
+                self.assertEqual(cm_mf.exception.code, "cross_device_unsupported")
+                with self.assertRaises(_V11S4.V11Stage4Error) as cm_ms:
+                    _V11S4.apply_v11_user_entries(
+                        st_m3,
+                        g_mnt_sym,
+                        staged_blobs={},
+                        staged_trees={},
+                        create_missing_parents=True,
+                    )
+                self.assertEqual(cm_ms.exception.code, "cross_device_unsupported")
+            self.assertEqual(os.listdir(mnt_home), [], "Astra R9 M3: Linux mount mismatch must leave destination untouched")
+
+            # --- Astra R9 L1: Legacy R8 `claims/.parent-stage-<pid>-<16hex>` recovers cleanly if empty, preserved if non-empty ---
+            st_l1 = root / "st-l1-legacy-r8"
+            st_l1.mkdir(mode=0o700)
+            os.chmod(st_l1, 0o700)
+            claims_l1 = st_l1 / "claims"
+            claims_l1.mkdir(mode=0o700)
+            os.chmod(claims_l1, 0o700)
+            leg_empty = claims_l1 / ".parent-stage-7777-0123456789abcdef"
+            leg_empty.mkdir(mode=0o755)
+            g_empty = _build_v11_goal(policy_tar_bytes=pol, tier="managed", local_yes_required=False)
+            rep_leg = _V11S4.apply_v11_user_entries(st_l1, g_empty, staged_blobs={}, staged_trees={})
+            self.assertIn(f"cleaned_parent_stage:{leg_empty.name}", rep_leg["recovered_claims"])
+            self.assertFalse(leg_empty.exists())
+            leg_nonempty = claims_l1 / ".parent-stage-8888-fedcba9876543210"
+            leg_nonempty.mkdir(mode=0o700)
+            (leg_nonempty / "keep.bin").write_bytes(b"keep")
+            with self.assertRaises(_V11S4.V11Stage4Error) as cm_lne:
+                _V11S4.apply_v11_user_entries(st_l1, g_empty, staged_blobs={}, staged_trees={})
+            self.assertEqual(cm_lne.exception.code, "pending_claim_recovery_required")
+            self.assertTrue((leg_nonempty / "keep.bin").is_file())
+
+            # --- Astra R9 L3: Comprehensive doctor reports open failure on watched dir AFTER declared entry passed ---
+            st_l3 = root / "st-l3-doc"
+            st_l3.mkdir(mode=0o700)
+            os.chmod(st_l3, 0o700)
+            wdir_l3 = root / "watched-l3"
+            wdir_l3.mkdir(mode=0o755)
+            f_ok_l3 = wdir_l3 / "ok.txt"
+            f_ok_l3.write_bytes(b1)
+            os.chmod(f_ok_l3, 0o644)
+            g_l3 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                domain_coverage="comprehensive",
+                files={
+                    os.fspath(f_ok_l3): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                    }
+                },
+                tier="managed",
+                local_yes_required=False,
+            )
+            real_open_parent = _V11S4.open_parent_nofollow_verified
+
+            def _fail_probe_open(dest_path: str, *a: Any, **kw: Any) -> Any:
+                if dest_path.endswith("/.tendcf-doctor-probe"):
+                    raise _V11S4.V11Stage4Error("simulated watched-dir open failure", code="io_error")
+                return real_open_parent(dest_path, *a, **kw)
+
+            with mock.patch.object(_V11S4, "open_parent_nofollow_verified", side_effect=_fail_probe_open):
+                rep_l3 = _V11S4.run_v11_doctor(st_l3, goal_doc=g_l3, pw_dir_resolver=lambda _u: os.fspath(root))
+            self.assertEqual(rep_l3["status"], "findings")
+            self.assertTrue(
+                any(
+                    f["code"] == "io_error" and f["domain"] == "comprehensive" and f["path"] == os.fspath(wdir_l3)
+                    for f in rep_l3["findings"]
+                ),
+                rep_l3,
+            )
 
 
 if __name__ == "__main__":
