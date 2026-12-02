@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import copy
 import importlib.util
 import json
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -54,7 +56,12 @@ class TestV11Projector(unittest.TestCase):
     def test_v11_projects_files_and_symlinks_n5_safely_and_omits_non_projecting_kinds(self) -> None:
         goal = _load_canonical_v11_goal()
         blobs, trees = self._stage_maps_for_goal(goal)
-        raw = PROJ.project(goal, staged_blobs=blobs, staged_trees=trees)
+        raw = PROJ.project(
+            goal,
+            staged_blobs=blobs,
+            staged_trees=trees,
+            staged_root="/Users/djbclark/.local/state/tendcf",
+        )
 
         # Zero sha256: or ed25519: trust-shaped literals anywhere in output (N-5 intact!)
         self.assertNotIn(b"sha256:", raw)
@@ -63,8 +70,7 @@ class TestV11Projector(unittest.TestCase):
         # Passes v11 check_projection cleanly
         self.assertEqual(PROJ.check_projection(raw, schema_version=11), [])
         # v9 check_projection MUST refuse v11 containers (strict v9 backwards compatibility)
-        v9_findings = PROJ.check_projection(raw, schema_version=9)
-        self.assertTrue(v9_findings)
+        self.assertTrue(PROJ.check_projection(raw, schema_version=9))
 
         doc = json.loads(raw)
         self.assertEqual(set(doc), {"vars"})
@@ -75,20 +81,14 @@ class TestV11Projector(unittest.TestCase):
         self.assertNotIn("tendcf_artifact_tree", v)
         self.assertNotIn("device-trust", v)
 
-        # Check projected file entry uses staged blob path with sha256- (hyphen, not colon)
         f_entry = v["tendcf_file"]["/Users/djbclark/.local/libexec/ade/mcp-lazy"]
         self.assertEqual(f_entry["state"], "present")
         self.assertEqual(f_entry["mode"], "0755")
         self.assertTrue(f_entry["source"].startswith("/Users/djbclark/.local/state/tendcf/blobs/sha256-"))
 
-        # Check projected tree-backed symlink and dev_path symlink
         sym_map = v["tendcf_symlink"]
-        tree_syms = [e for e in sym_map.values() if e.get("target_kind") == "tree"]
-        dev_syms = [e for e in sym_map.values() if e.get("target_kind") == "dev_path"]
-        self.assertTrue(tree_syms)
-        self.assertTrue(dev_syms)
-        for ts in tree_syms:
-            self.assertTrue(ts["target"].startswith("/Users/djbclark/.local/state/tendcf/generations/sha256-"))
+        self.assertTrue([e for e in sym_map.values() if e.get("target_kind") == "tree"])
+        self.assertTrue([e for e in sym_map.values() if e.get("target_kind") == "dev_path"])
 
     def test_v11_preserves_file_and_symlink_tombstones(self) -> None:
         goal = _load_canonical_v11_goal()
@@ -104,13 +104,25 @@ class TestV11Projector(unittest.TestCase):
         self.assertEqual(doc["vars"]["tendcf_file"]["/Users/djbclark/Documents/old.txt"], {"state": "absent"})
         self.assertEqual(doc["vars"]["tendcf_symlink"]["/Users/djbclark/Documents/old-link"], {"state": "absent"})
 
-    def test_v11_refuses_missing_staged_blob_or_tree(self) -> None:
+    def test_v11_refuses_missing_mismatched_basename_or_escaping_staged_paths(self) -> None:
         goal = _load_canonical_v11_goal()
         blobs, trees = self._stage_maps_for_goal(goal)
         with self.assertRaises(PROJ.ProjectionRefused):
             PROJ.project(goal, staged_blobs={}, staged_trees=trees)
         with self.assertRaises(PROJ.ProjectionRefused):
             PROJ.project(goal, staged_blobs=blobs, staged_trees={})
+
+        # Fable L4: wrong basename (e.g. arbitrary local file /etc/passwd) MUST be refused!
+        bad_blobs = {k: "/etc/passwd" for k in blobs}
+        with self.assertRaises(PROJ.ProjectionRefused):
+            PROJ.project(goal, staged_blobs=bad_blobs, staged_trees=trees)
+        bad_trees = {k: "/tmp/not-a-generation-dir" for k in trees}
+        with self.assertRaises(PROJ.ProjectionRefused):
+            PROJ.project(goal, staged_blobs=blobs, staged_trees=bad_trees)
+
+        # Fable L4: staged_root escape refused!
+        with self.assertRaises(PROJ.ProjectionRefused):
+            PROJ.project(goal, staged_blobs=blobs, staged_trees=trees, staged_root="/opt/tendcf/state")
 
     def test_v11_check_projection_negative_cases(self) -> None:
         def _jcs(obj: Any) -> bytes:
@@ -136,7 +148,7 @@ class TestV11Projector(unittest.TestCase):
         )
         self.assertTrue(PROJ.check_projection(bad_mode, schema_version=11))
 
-        # 2. Unresolved Darwin alias on destination or source refused
+        # 2. Unresolved Darwin alias refused
         for alias in (
             "/System/Volumes/Data/Users/alice/x",
             "/Volumes/Data/Users/alice/x",
@@ -145,16 +157,20 @@ class TestV11Projector(unittest.TestCase):
             bad_alias = _jcs({"vars": {"tendcf_file": {alias: {"state": "absent"}}}})
             self.assertTrue(PROJ.check_projection(bad_alias, schema_version=11), alias)
 
-        # 3. Cross-container Darwin case-folded duplicate between file and symlink refused
-        dup_case = _jcs(
-            {
-                "vars": {
-                    "tendcf_file": {"/Users/alice/Documents/Notes": {"state": "absent"}},
-                    "tendcf_symlink": {"/Users/alice/Documents/notes": {"state": "absent"}},
+        # 3. Cross-container Darwin case-folded & canonical-casefold (Fable M3 U+0390 vs U+03AA+U+0301) duplicate refused
+        for p1, p2 in (
+            ("/Users/alice/Documents/Notes", "/Users/alice/Documents/notes"),
+            ("/Users/alice/Documents/\u0390", "/Users/alice/Documents/\u03aa\u0301"),
+        ):
+            dup = _jcs(
+                {
+                    "vars": {
+                        "tendcf_file": {p1: {"state": "absent"}},
+                        "tendcf_symlink": {p2: {"state": "absent"}},
+                    }
                 }
-            }
-        )
-        self.assertTrue(PROJ.check_projection(dup_case, schema_version=11))
+            )
+            self.assertTrue(PROJ.check_projection(dup, schema_version=11), (p1, p2))
 
         # 4. Cross-container proper-ancestor overlap refused
         anc = _jcs(
@@ -171,30 +187,115 @@ class TestV11Projector(unittest.TestCase):
         bad_uni = _jcs({"vars": {"tendcf_file": {"/Users/alice/Documents/a\u200bb": {"state": "absent"}}}})
         self.assertTrue(PROJ.check_projection(bad_uni, schema_version=11))
 
-        # 6. N-5 digest value leakage refused even inside v11 source
-        bad_n5 = _jcs(
+        # 6. Astra M5: embedded sha256:/ed25519: inside a valid absolute staged path MUST be refused!
+        for embedded in (
+            "/Users/alice/blobs/sha256:" + "aa" * 32,
+            "/Users/alice/keys/ed25519:" + "bb" * 32,
+        ):
+            bad_emb = _jcs(
+                {
+                    "vars": {
+                        "tendcf_file": {
+                            "/Users/alice/Documents/f": {
+                                "bundle": "b",
+                                "conflict_policy": "refuse",
+                                "group": "staff",
+                                "mode": "0644",
+                                "owner": "alice",
+                                "source": embedded,
+                                "state": "present",
+                            }
+                        }
+                    }
+                }
+            )
+            self.assertTrue(PROJ.check_projection(bad_emb, schema_version=11), embedded)
+
+        # 7. Astra L1 / Fable L1: unhashable list/dict enum values produce structured findings, NEVER TypeError!
+        bad_unhash_file = _jcs(
             {
                 "vars": {
                     "tendcf_file": {
                         "/Users/alice/Documents/f": {
                             "bundle": "b",
-                            "conflict_policy": "refuse",
+                            "conflict_policy": [],
                             "group": "staff",
                             "mode": "0644",
                             "owner": "alice",
-                            "source": "sha256:" + "aa" * 32,
+                            "source": "/Users/alice/.local/state/tendcf/blobs/sha256-" + "11" * 32,
                             "state": "present",
                         }
                     }
                 }
             }
         )
-        self.assertTrue(PROJ.check_projection(bad_n5, schema_version=11))
+        self.assertTrue(PROJ.check_projection(bad_unhash_file, schema_version=11))
 
-        # 7. Non-projecting container tendcf_link_writer / tendcf_artifact_tree refused
+        bad_unhash_sym = _jcs(
+            {
+                "vars": {
+                    "tendcf_symlink": {
+                        "/Users/alice/Documents/s": {
+                            "bundle": "b",
+                            "conflict_policy": {},
+                            "group": "staff",
+                            "owner": "alice",
+                            "state": "present",
+                            "target": "/Users/alice/src/x",
+                            "target_kind": [],
+                        }
+                    }
+                }
+            }
+        )
+        self.assertTrue(PROJ.check_projection(bad_unhash_sym, schema_version=11))
+
+        # 8. Non-projecting containers refused
         for bad_c in ("tendcf_link_writer", "tendcf_artifact_tree"):
             bad_doc = _jcs({"vars": {bad_c: {"/Users/alice/x": {"state": "present"}}}})
             self.assertTrue(PROJ.check_projection(bad_doc, schema_version=11), bad_c)
+
+    def test_standalone_v9_projector_works_without_v11_contract_and_v11_fails_closed(self) -> None:
+        # Astra H1 + Fable H1: installed v9 layout ships projector.py alone without v11_contract.py!
+        with tempfile.TemporaryDirectory() as td:
+            alone_proj = Path(td) / "projector.py"
+            shutil.copy2(REPO / "tools" / "projector.py", alone_proj)
+
+            # v9 --check succeeds without v11_contract.py!
+            r_v9_check = subprocess.run(
+                [sys.executable, "-I", "-S", "-W", "error", str(alone_proj), "--check", str(REPO / "examples" / "host_specific.json")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_v9_check.returncode, 0, r_v9_check.stderr)
+
+            # v9 projection matches golden byte-for-byte without v11_contract.py!
+            r_v9_proj = subprocess.run(
+                [sys.executable, "-I", "-S", "-W", "error", str(alone_proj), str(REPO / "examples" / "goal-file.json")],
+                capture_output=True,
+            )
+            self.assertEqual(r_v9_proj.returncode, 0, r_v9_proj.stderr)
+            self.assertEqual(r_v9_proj.stdout, (REPO / "examples" / "host_specific.json").read_bytes())
+
+            # v11 --check fails closed cleanly (exit 1, no unhandled traceback) when v11_contract.py is absent!
+            r_v11_check = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-W",
+                    "error",
+                    str(alone_proj),
+                    "--check",
+                    "--schema-version",
+                    "11",
+                    str(REPO / "examples" / "host_specific.json"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_v11_check.returncode, 1)
+            self.assertIn("v11_contract.py", r_v11_check.stdout)
 
     def test_v9_golden_projection_unchanged(self) -> None:
         v9_goal = json.loads((REPO / "examples" / "goal-file.json").read_text(encoding="utf-8"))

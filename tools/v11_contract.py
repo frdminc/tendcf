@@ -26,26 +26,38 @@ from __future__ import annotations
 from bisect import bisect_right
 import pwd
 import re
+import sys
 import unicodedata
 from typing import Any, Callable, Collection
+
+_UCD_VERSION_PARTS = tuple(int(p) for p in unicodedata.unidata_version.split(".")[:2])
+if _UCD_VERSION_PARTS < (14, 0):
+    raise RuntimeError(
+        f"Schema v11 requires Python Unicode database >= 14.0.0 (got {unicodedata.unidata_version!r})"
+    )
 
 MAX_SAFE_INT = 2**53 - 1
 MAX_FILE_BLOB_BYTES = 16 * 1024 * 1024  # 16 MiB (D3 / O-3)
 MAX_TREE_ARCHIVE_BYTES = 512 * 1024 * 1024  # 512 MiB
 MAX_TREE_FILE_COUNT = 65536
 
+V9_STATE_KINDS = frozenset({"service", "interlock", "unit-writer", "unit-package"})
 V11_USER_KINDS = frozenset({"artifact-tree", "file", "symlink", "link-writer"})
-V11_STATE_KINDS = frozenset(
-    {"service", "interlock", "unit-writer", "unit-package"} | V11_USER_KINDS
-)
-V11_TRUST_KINDS = frozenset(
-    {"advisor-key", "agent", "policy-tree", "supervisor", "trust-policy"}
-)
+V11_STATE_KINDS = V9_STATE_KINDS | V11_USER_KINDS
+V11_REQUIRED_TRUST_KINDS = frozenset({"policy-tree", "trust-policy", "agent", "supervisor"})
+V11_TRUST_KINDS = V11_REQUIRED_TRUST_KINDS | frozenset({"advisor-key"})
+V11_SUPERVISORS = frozenset({"launchd", "systemd", "runit", "nixos"})
+V11_TRUST_TIERS = frozenset({"operator", "managed", "consented"})
+V11_ADVISOR_ROLES = frozenset({"owner", "covered-signer"})
 V11_CONFLICT_POLICIES = frozenset({"refuse", "backup", "overwrite"})
 V11_LINK_WRITERS = frozenset({"paseo", "homebrew", "mise", "apple", "third-party"})
+FORBIDDEN_HOME_USER_NAMES_FOLDED = frozenset(
+    {"root", "shared", "guest", "deleted users", "nobody", "daemon"}
+)
 
 IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
 UNIX_NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]*\Z")
+KEY_ID_RE = re.compile(r"^ed25519:[0-9a-f]{64}\Z")
 SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 FILE_MODE_RE = re.compile(r"^0[0-7]{3}\Z")
 NON_ROOT_ABS_PATH_RE = re.compile(
@@ -291,9 +303,19 @@ def check_v11_repertoire_and_nfc(node: Any, path: str = "$") -> tuple[str, str] 
     return None
 
 
+def _canonical_casefold(text: str) -> str:
+    """Full Unicode canonical caseless closure: toNFC(toCasefold(toNFD(text))).
+
+    Closes APFS equivalence pairs like U+0390 vs U+03AA+U+0301 where plain
+    `NFC(text).casefold()` leaves decomposed/reordered codepoints distinct
+    (PR #159 Fable M3). Idempotent across all 1,112,064 Unicode scalar values.
+    """
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
+
+
 def is_darwin_unresolved_alias(path: str) -> bool:
     """True iff `path` uses an unresolved macOS firmlink, volume, or volfs prefix (`/System/Volumes/Data`, `/Volumes`, `/.vol`)."""
-    norm = unicodedata.normalize("NFC", path).casefold()
+    norm = _canonical_casefold(path)
     for pref in DARWIN_UNRESOLVED_ALIAS_PREFIXES:
         if norm == pref or norm.startswith(pref + "/"):
             return True
@@ -301,8 +323,8 @@ def is_darwin_unresolved_alias(path: str) -> bool:
 
 
 def darwin_norm_key(path: str) -> str:
-    """Canonical Darwin comparison key (NFC + casefold + strip /System/Volumes/Data + /etc,/var,/tmp -> /private/...)."""
-    norm = unicodedata.normalize("NFC", path).casefold()
+    """Canonical Darwin comparison key (canonical casefold + strip /System/Volumes/Data + /etc,/var,/tmp -> /private/...)."""
+    norm = _canonical_casefold(path)
     if norm.startswith(DARWIN_DATA_VOLUME_PREFIX + "/"):
         norm = norm[len(DARWIN_DATA_VOLUME_PREFIX) :]
     for alias in ("/etc", "/var", "/tmp"):
@@ -329,19 +351,64 @@ def _is_at_or_under_rel(rel: str, targets: tuple[str, ...]) -> bool:
     return False
 
 
+def _is_safe_user_home_dir(pw_dir: Any) -> str | None:
+    """Return canonical `darwin_norm_key(pw_dir)` iff `pw_dir` is a valid non-system, non-shared user home root."""
+    if not isinstance(pw_dir, str) or not NON_ROOT_ABS_PATH_RE.match(pw_dir) or is_darwin_unresolved_alias(pw_dir):
+        return None
+    norm_pw = darwin_norm_key(pw_dir)
+    if norm_pw in HOME_ROOT_ANCESTORS_FOLDED:
+        return None
+    m = HOME_USER_RE.match(norm_pw)
+    if not m:
+        return None
+    home_top = m.group(1)
+    if not home_top or home_top in FORBIDDEN_HOME_USER_NAMES_FOLDED or home_top.startswith("_"):
+        return None
+    return norm_pw
+
+
+def _min_human_uid() -> int:
+    return 501 if sys.platform == "darwin" else 1000
+
+
 def default_os_pw_dir_resolver(owner: str) -> str | None:
-    """Resolve `owner` home directory from OS passwd DB (NEVER `$HOME`); return None if missing or unsafe."""
-    if not isinstance(owner, str) or not owner or owner.casefold() == "root":
+    """Resolve real non-system `owner` home dir from OS passwd DB (NEVER `$HOME`); fail closed on system/shared/overlapping homes."""
+    if not isinstance(owner, str) or not is_valid_unix_name(owner):
+        return None
+    owner_cf = _canonical_casefold(owner)
+    if owner_cf in FORBIDDEN_HOME_USER_NAMES_FOLDED or owner.startswith("_"):
         return None
     try:
-        pw_dir = pwd.getpwnam(owner).pw_dir
+        pw = pwd.getpwnam(owner)
     except KeyError:
         return None
-    if not isinstance(pw_dir, str) or not NON_ROOT_ABS_PATH_RE.match(pw_dir):
+    if pw.pw_uid == 0 or pw.pw_uid < _min_human_uid():
         return None
-    if is_darwin_unresolved_alias(pw_dir):
+    norm_pw = _is_safe_user_home_dir(pw.pw_dir)
+    if norm_pw is None:
         return None
-    return pw_dir
+    # On Darwin (where v11 is launchd-only), require exact `/Users/<owner>` unless isolated uniquely.
+    # Also reject if ANY other passwd entry shares, contains, or sits inside `norm_pw` (PR #159 Fable H2).
+    if sys.platform == "darwin" and norm_pw != f"/users/{owner_cf}":
+        return None
+    try:
+        all_entries = pwd.getpwall()
+    except OSError:
+        return None
+    for other in all_entries:
+        if other.pw_name == pw.pw_name:
+            continue
+        other_dir = other.pw_dir
+        if not isinstance(other_dir, str) or not other_dir.startswith("/") or other_dir == "/":
+            continue
+        norm_other = darwin_norm_key(other_dir.rstrip("/"))
+        if (
+            norm_other == norm_pw
+            or norm_other.startswith(norm_pw + "/")
+            or norm_pw.startswith(norm_other + "/")
+        ):
+            return None
+    return pw.pw_dir
 
 
 def _normalize_extra_state_dirs(extra_state_dirs: Collection[str]) -> tuple[str, ...]:
@@ -370,8 +437,8 @@ def is_validator_state_path(
             return True
     if pw_dir_resolver is not None and owner is not None:
         pw_dir = pw_dir_resolver(owner)
-        if pw_dir is not None and NON_ROOT_ABS_PATH_RE.match(pw_dir) and not is_darwin_unresolved_alias(pw_dir):
-            norm_pw = darwin_norm_key(pw_dir)
+        norm_pw = _is_safe_user_home_dir(pw_dir)
+        if norm_pw is not None:
             for srel in VALIDATOR_STATE_RELPATHS_FOLDED:
                 full_s = f"{norm_pw}/{srel}"
                 if norm == full_s or norm.startswith(full_s + "/") or full_s.startswith(norm + "/"):
@@ -384,6 +451,15 @@ def is_validator_state_path(
         return True
     for srel in VALIDATOR_STATE_RELPATHS_FOLDED:
         if rel == srel or rel.startswith(srel + "/") or srel.startswith(rel + "/"):
+            return True
+    return False
+
+
+def _rel_hits_home_floor(rel: str) -> bool:
+    if not rel:
+        return True
+    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
+        if rel == hrel or rel.startswith(hrel + "/") or hrel.startswith(rel + "/"):
             return True
     return False
 
@@ -404,20 +480,20 @@ def _is_path_on_privileged_surface(
     m = HOME_USER_RE.match(norm)
     if not m:
         return True
-    path_user, rel = m.group(1), m.group(2) or ""
-    if path_user == "root" or not rel:
+    path_user, home_rel = m.group(1), m.group(2) or ""
+    if path_user in FORBIDDEN_HOME_USER_NAMES_FOLDED or path_user.startswith("_") or not home_rel:
         return True
     if pw_dir_resolver is not None:
         pw_dir = pw_dir_resolver(path_user)
-        if not isinstance(pw_dir, str) or not NON_ROOT_ABS_PATH_RE.match(pw_dir) or is_darwin_unresolved_alias(pw_dir):
+        norm_pw = _is_safe_user_home_dir(pw_dir)
+        if norm_pw is None:
             return True
-        norm_pw = darwin_norm_key(pw_dir)
         if norm == norm_pw or not norm.startswith(norm_pw + "/"):
             return True
-    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
-        if rel == hrel or rel.startswith(hrel + "/") or hrel.startswith(rel + "/"):
+        pw_rel = norm[len(norm_pw) + 1 :]
+        if _rel_hits_home_floor(pw_rel):
             return True
-    return False
+    return _rel_hits_home_floor(home_rel)
 
 
 def is_privileged_path(
@@ -427,46 +503,53 @@ def is_privileged_path(
     pw_dir_resolver: Callable[[str], str | None] | None = None,
     extra_state_dirs: Collection[str] = (),
 ) -> bool:
-    """v11 privileged-path check (D6 + H5 + L2 + Darwin APFS folding + optional OS `pw_dir` resolver).
-
-    - Missing `owner` (`owner is None`) or `owner == "root"` fails closed to `True` (`privileged`).
-    - Any unresolved Darwin alias (`/System/Volumes/Data`, `/Volumes`, `/.vol`) fails closed to `True`.
-    - When `pw_dir_resolver` is provided (device mode): resolves `owner`'s real `pw_dir` (never `$HOME`);
-      if unknown/invalid or `path` is not strictly inside `pw_dir`, fails closed to `True`.
-    - When `pw_dir_resolver` is None (offline lint mode): uses `/Users/<owner>/...` or `/home/<owner>/...`.
-    - Inside the owner's home, any path equal to, inside, OR a proper ancestor of any entry in
-      `HOME_PRIVILEGED_RELPATHS_FOLDED` (or `extra_state_dirs`) is privileged.
-    """
-    if owner is None or not isinstance(owner, str) or not owner or owner.casefold() == "root":
+    """v11 privileged-path check (D6 + H5 + L2 + Darwin APFS folding + optional OS `pw_dir` resolver)."""
+    if owner is None or not isinstance(owner, str) or not is_valid_unix_name(owner):
+        return True
+    owner_cf = _canonical_casefold(owner)
+    if owner_cf in FORBIDDEN_HOME_USER_NAMES_FOLDED or owner.startswith("_"):
         return True
     if is_darwin_unresolved_alias(path):
         return True
     norm = darwin_norm_key(path)
-    for sp in _normalize_extra_state_dirs(extra_state_dirs):
+    for sp in (*SYSTEM_VALIDATOR_STATE_PATHS_FOLDED, *_normalize_extra_state_dirs(extra_state_dirs)):
         if norm == sp or norm.startswith(sp + "/") or sp.startswith(norm + "/"):
             return True
 
     if pw_dir_resolver is not None:
         pw_dir = pw_dir_resolver(owner)
-        if not isinstance(pw_dir, str) or not NON_ROOT_ABS_PATH_RE.match(pw_dir) or is_darwin_unresolved_alias(pw_dir):
+        norm_pw = _is_safe_user_home_dir(pw_dir)
+        if norm_pw is None:
             return True
-        norm_pw = darwin_norm_key(pw_dir)
         if norm == norm_pw or not norm.startswith(norm_pw + "/"):
             return True
         rel = norm[len(norm_pw) + 1 :]
-    else:
-        m = HOME_USER_RE.match(norm)
-        if not m:
+        if _rel_hits_home_floor(rel):
             return True
-        path_user, rel = m.group(1), m.group(2) or ""
-        if path_user == "root" or path_user != owner.casefold():
+        m_home = HOME_USER_RE.match(norm)
+        if m_home and _rel_hits_home_floor(m_home.group(2) or ""):
             return True
-        if not rel:
-            return True
+        return False
 
+    m = HOME_USER_RE.match(norm)
+    if not m:
+        return True
+    path_user, rel = m.group(1), m.group(2) or ""
+    if path_user in FORBIDDEN_HOME_USER_NAMES_FOLDED or path_user != owner_cf:
+        return True
+    return _rel_hits_home_floor(rel)
+
+
+def _parent_prefix_hits_home_floor(parent_rel: str, prefix_no_star: str) -> bool:
+    if parent_rel and _is_at_or_under_rel(parent_rel, HOME_PRIVILEGED_RELPATHS_FOLDED):
+        return True
     for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
-        if rel == hrel or rel.startswith(hrel + "/") or hrel.startswith(rel + "/"):
-            return True
+        parts = hrel.split("/")
+        cur_rel = ""
+        for part in parts:
+            if cur_rel == parent_rel and part.startswith(prefix_no_star):
+                return True
+            cur_rel = f"{cur_rel}/{part}" if cur_rel else part
     return False
 
 
@@ -498,26 +581,20 @@ def is_privileged_link_writer_key(
     m = HOME_USER_RE.match(parent)
     if not m:
         return True
-    path_user, parent_rel = m.group(1), m.group(2) or ""
-    if path_user == "root":
+    path_user, home_parent_rel = m.group(1), m.group(2) or ""
+    if path_user in FORBIDDEN_HOME_USER_NAMES_FOLDED or path_user.startswith("_"):
         return True
     if pw_dir_resolver is not None:
         pw_dir = pw_dir_resolver(path_user)
-        if not isinstance(pw_dir, str) or not NON_ROOT_ABS_PATH_RE.match(pw_dir) or is_darwin_unresolved_alias(pw_dir):
+        norm_pw = _is_safe_user_home_dir(pw_dir)
+        if norm_pw is None:
             return True
-        norm_pw = darwin_norm_key(pw_dir)
         if parent != norm_pw and not parent.startswith(norm_pw + "/"):
             return True
-    if parent_rel and _is_at_or_under_rel(parent_rel, HOME_PRIVILEGED_RELPATHS_FOLDED):
-        return True
-    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
-        parts = hrel.split("/")
-        cur_rel = ""
-        for part in parts:
-            if cur_rel == parent_rel and part.startswith(prefix_no_star):
-                return True
-            cur_rel = f"{cur_rel}/{part}" if cur_rel else part
-    return False
+        pw_parent_rel = "" if parent == norm_pw else parent[len(norm_pw) + 1 :]
+        if _parent_prefix_hits_home_floor(pw_parent_rel, prefix_no_star):
+            return True
+    return _parent_prefix_hits_home_floor(home_parent_rel, prefix_no_star)
 
 
 def link_writer_matches_path(lw_key: str, path: str) -> bool:
@@ -762,32 +839,192 @@ def is_valid_identifier(val: Any) -> bool:
     return isinstance(val, str) and 1 <= len(val) <= 64 and IDENTIFIER_RE.match(val) is not None
 
 
-def extract_supervisor_name(goal_file: dict[str, Any]) -> str | None:
-    dt = (goal_file.get("domains") or {}).get("device-trust")
+def extract_supervisor_name(goal_file: Any) -> str | None:
+    if not isinstance(goal_file, dict):
+        return None
+    domains = goal_file.get("domains")
+    if not isinstance(domains, dict):
+        return None
+    dt = domains.get("device-trust")
     if not isinstance(dt, dict):
         return None
-    sup = ((dt.get("entries") or {}).get("supervisor") or {}).get("host")
+    entries = dt.get("entries")
+    if not isinstance(entries, dict):
+        return None
+    sup_bucket = entries.get("supervisor")
+    if not isinstance(sup_bucket, dict):
+        return None
+    sup = sup_bucket.get("host")
     if isinstance(sup, dict) and sup.get("state") == "present" and isinstance(sup.get("name"), str):
         return sup["name"]
     return None
 
 
-def validate_v11_goal_structure(goal_file: dict[str, Any]) -> list[tuple[str, str]]:
+def _validate_v11_trust_domain(dt: Any, errors: list[tuple[str, str]]) -> None:
+    if not isinstance(dt, dict):
+        errors.append(("invalid_trust_domain", "domains/device-trust must be an object"))
+        return
+    if set(dt) != {"coverage", "entries"}:
+        errors.append(("invalid_trust_domain", f"domains/device-trust must have exact keys coverage, entries; got {sorted(dt)}"))
+        return
+    if dt.get("coverage") != "comprehensive":
+        errors.append(("invalid_trust_coverage", f"domains/device-trust coverage must be 'comprehensive', got {dt.get('coverage')!r}"))
+    entries = dt.get("entries")
+    if not isinstance(entries, dict) or not entries:
+        errors.append(("invalid_trust_entries", "domains/device-trust/entries must be a non-empty object"))
+        return
+    for kind_name in entries:
+        if not isinstance(kind_name, str) or kind_name not in V11_TRUST_KINDS:
+            errors.append(("invalid_trust_kind", f"device-trust forbids kind {kind_name!r}"))
+    missing_req = V11_REQUIRED_TRUST_KINDS - set(entries)
+    if missing_req:
+        errors.append(("missing_trust_kinds", f"device-trust missing required kinds: {sorted(missing_req)}"))
+
+    pt = entries.get("policy-tree")
+    if pt is not None:
+        if not isinstance(pt, dict) or set(pt) != {"tree"}:
+            errors.append(("invalid_policy_tree", "device-trust/policy-tree must contain exact key 'tree'"))
+        else:
+            t = pt["tree"]
+            if (
+                not isinstance(t, dict)
+                or set(t) != {"state", "sha256"}
+                or t.get("state") != "present"
+                or not isinstance(t.get("sha256"), str)
+                or not SHA256_RE.match(t["sha256"])
+            ):
+                errors.append(("invalid_policy_tree_entry", "device-trust/policy-tree/tree invalid"))
+
+    tp = entries.get("trust-policy")
+    if tp is not None:
+        if not isinstance(tp, dict) or set(tp) != {"consent"}:
+            errors.append(("invalid_trust_policy", "device-trust/trust-policy must contain exact key 'consent'"))
+        else:
+            c = tp["consent"]
+            tier = c.get("tier") if isinstance(c, dict) else None
+            if (
+                not isinstance(c, dict)
+                or set(c) != {"state", "tier", "local_yes_required"}
+                or c.get("state") != "present"
+                or not isinstance(tier, str)
+                or tier not in V11_TRUST_TIERS
+                or not isinstance(c.get("local_yes_required"), bool)
+            ):
+                errors.append(("invalid_trust_policy_entry", "device-trust/trust-policy/consent invalid"))
+
+    ag = entries.get("agent")
+    if ag is not None:
+        if not isinstance(ag, dict) or set(ag) != {"tendcf-agent"}:
+            errors.append(("invalid_agent_map", "device-trust/agent must contain exact key 'tendcf-agent'"))
+        else:
+            a = ag["tendcf-agent"]
+            if (
+                not isinstance(a, dict)
+                or set(a) != {"state", "version", "sha256"}
+                or a.get("state") != "present"
+                or not isinstance(a.get("version"), str)
+                or not a["version"]
+                or not isinstance(a.get("sha256"), str)
+                or not SHA256_RE.match(a["sha256"])
+            ):
+                errors.append(("invalid_agent_entry", "device-trust/agent/tendcf-agent invalid"))
+
+    sup = entries.get("supervisor")
+    if sup is not None:
+        if not isinstance(sup, dict) or set(sup) != {"host"}:
+            errors.append(("invalid_supervisor_map", "device-trust/supervisor must contain exact key 'host'"))
+        else:
+            s = sup["host"]
+            sname = s.get("name") if isinstance(s, dict) else None
+            if (
+                not isinstance(s, dict)
+                or set(s) != {"state", "name"}
+                or s.get("state") != "present"
+                or not isinstance(sname, str)
+                or sname not in V11_SUPERVISORS
+            ):
+                errors.append(("invalid_supervisor_entry", "device-trust/supervisor/host invalid"))
+
+    ak = entries.get("advisor-key")
+    if ak is not None:
+        if not isinstance(ak, dict) or not ak:
+            errors.append(("invalid_advisor_key_map", "device-trust/advisor-key must be a non-empty object"))
+        else:
+            for kid, entry in ak.items():
+                if not isinstance(kid, str) or not KEY_ID_RE.match(kid):
+                    errors.append(("invalid_advisor_key_id", f"invalid advisor-key id {kid!r}"))
+                if not isinstance(entry, dict) or set(entry) != {"state", "role"}:
+                    errors.append(("invalid_advisor_key_entry", f"advisor-key/{kid!r} invalid keys"))
+                    continue
+                st, role = entry.get("state"), entry.get("role")
+                if not isinstance(st, str) or st not in ("present", "absent"):
+                    errors.append(("invalid_advisor_key_state", f"advisor-key/{kid!r} invalid state {st!r}"))
+                if not isinstance(role, str) or role not in V11_ADVISOR_ROLES:
+                    errors.append(("invalid_advisor_key_role", f"advisor-key/{kid!r} invalid role {role!r}"))
+
+
+def _validate_legacy_state_bucket(
+    dom_name: str, kind_name: str, kbucket: dict[str, Any], sup_name: str | None, errors: list[tuple[str, str]]
+) -> None:
+    if sup_name == "nixos":
+        errors.append(("nixos_forbids_unit_kind", f"nixos host forbids {kind_name!r} in domain {dom_name!r}"))
+    for eid, body in kbucket.items():
+        if not isinstance(eid, str) or not eid:
+            errors.append(("invalid_entry_id", f"{dom_name}/{kind_name}/{eid!r} invalid id"))
+            continue
+        if not isinstance(body, dict):
+            errors.append(("invalid_entry_body", f"{dom_name}/{kind_name}/{eid!r} must be an object"))
+            continue
+        st = body.get("state")
+        if kind_name in ("unit-writer", "unit-package"):
+            if st != "present":
+                errors.append(("invalid_entry_state", f"{dom_name}/{kind_name}/{eid!r} must have state=present"))
+        elif not isinstance(st, str) or st not in ("present", "absent"):
+            errors.append(("invalid_entry_state", f"{dom_name}/{kind_name}/{eid!r} invalid state {st!r}"))
+        elif st == "absent" and set(body) != {"state"}:
+            errors.append(("invalid_tombstone", f"{dom_name}/{kind_name}/{eid!r} absent tombstone carries extra fields"))
+        elif kind_name == "service" and st == "present":
+            unit = body.get("unit")
+            if not isinstance(unit, dict) or len(unit) != 1:
+                errors.append(("invalid_service_unit", f"{dom_name}/service/{eid!r} must carry single-key unit object"))
+            elif sup_name in ("launchd", "systemd", "runit") and sup_name not in unit:
+                errors.append(("service_supervisor_mismatch", f"{dom_name}/service/{eid!r} unit does not match supervisor {sup_name!r}"))
+
+
+def validate_v11_goal_structure(goal_file: Any) -> list[tuple[str, str]]:
     """Pure-stdlib structural and cross-entry validator for Schema v11 goal files.
 
-    Returns a list of `(code, message)` findings (empty iff valid). Enforces every
-    v11 structural and cross-file invariant without requiring `jsonschema` on-device.
+    Returns a list of `(code, message)` findings (empty iff valid). Enforces
+    required v11 top-level, `device-trust`, legacy-kind, user-kind, and
+    cross-entry invariants without requiring `jsonschema` on-device.
     """
     errors: list[tuple[str, str]] = []
+    if not isinstance(goal_file, dict):
+        errors.append(("invalid_goal_file", "goal file must be a JSON object"))
+        return errors
     rep_err = check_v11_repertoire_and_nfc(goal_file)
     if rep_err is not None:
         errors.append(rep_err)
 
-    sup_name = extract_supervisor_name(goal_file)
     domains = goal_file.get("domains")
     if not isinstance(domains, dict):
         errors.append(("invalid_goal_domains", "goal file domains must be an object"))
         return errors
+
+    if "device-trust" not in domains:
+        errors.append(("missing_trust_domain", "goal file must declare required domain 'device-trust'"))
+    else:
+        _validate_v11_trust_domain(domains["device-trust"], errors)
+
+    sup_name = extract_supervisor_name(goal_file)
+    if sup_name == "nixos":
+        sup_dom = domains.get("supervision")
+        if (
+            not isinstance(sup_dom, dict)
+            or sup_dom.get("coverage") != "deliberately-unmanaged"
+            or "entries" in sup_dom
+        ):
+            errors.append(("nixos_supervision_invalid", "nixos host requires supervision domain with coverage=deliberately-unmanaged and no entries"))
 
     all_link_writers: list[tuple[str, str]] = []
     all_managed_paths: list[tuple[str, str, str]] = []
@@ -796,15 +1033,16 @@ def validate_v11_goal_structure(goal_file: dict[str, Any]) -> list[tuple[str, st
         if not isinstance(dom_name, str) or not isinstance(dom, dict):
             errors.append(("invalid_goal_domain", f"domain {dom_name!r} must be an object"))
             continue
+        if dom_name == "device-trust":
+            continue
+        if not is_valid_identifier(dom_name):
+            errors.append(("invalid_domain_name", f"domain name {dom_name!r} is not a valid identifier"))
+        extra_dom = set(dom) - {"coverage", "entries"}
+        if extra_dom:
+            errors.append(("unexpected_domain_fields", f"domain {dom_name!r} has unexpected keys {sorted(extra_dom)}"))
         cov = dom.get("coverage")
         entries = dom.get("entries")
-        if dom_name == "device-trust":
-            if isinstance(entries, dict):
-                for kind_name in entries:
-                    if kind_name not in V11_TRUST_KINDS:
-                        errors.append(("invalid_trust_kind", f"device-trust forbids kind {kind_name!r}"))
-            continue
-        if cov not in ("comprehensive", "not-yet-migrated", "deliberately-unmanaged"):
+        if not isinstance(cov, str) or cov not in ("comprehensive", "not-yet-migrated", "deliberately-unmanaged"):
             errors.append(("invalid_domain_coverage", f"domain {dom_name!r} invalid coverage {cov!r}"))
         if cov == "deliberately-unmanaged" and "entries" in dom:
             errors.append(("entries_on_unmanaged", f"deliberately-unmanaged domain {dom_name!r} forbids entries"))
@@ -816,8 +1054,9 @@ def validate_v11_goal_structure(goal_file: dict[str, Any]) -> list[tuple[str, st
             continue
 
         for kind_name, kbucket in entries.items():
-            if kind_name not in V11_STATE_KINDS:
+            if not isinstance(kind_name, str) or kind_name not in V11_STATE_KINDS:
                 errors.append(("invalid_state_kind", f"domain {dom_name!r} forbids kind {kind_name!r}"))
+                continue
             if kind_name in V11_USER_KINDS and sup_name != "launchd":
                 errors.append(
                     (
@@ -827,6 +1066,9 @@ def validate_v11_goal_structure(goal_file: dict[str, Any]) -> list[tuple[str, st
                 )
             if not isinstance(kbucket, dict) or not kbucket:
                 errors.append(("invalid_kind_bucket", f"domain {dom_name!r} kind {kind_name!r} must be a non-empty object"))
+                continue
+            if kind_name in V9_STATE_KINDS:
+                _validate_legacy_state_bucket(dom_name, kind_name, kbucket, sup_name, errors)
 
         trees = entries.get("artifact-tree") if isinstance(entries.get("artifact-tree"), dict) else {}
         symlinks = entries.get("symlink") if isinstance(entries.get("symlink"), dict) else {}
@@ -834,128 +1076,130 @@ def validate_v11_goal_structure(goal_file: dict[str, Any]) -> list[tuple[str, st
         link_writers = entries.get("link-writer") if isinstance(entries.get("link-writer"), dict) else {}
 
         # 1. Validate artifact-tree entries
-        if isinstance(trees, dict):
-            for tid, tbody in trees.items():
-                if not is_valid_identifier(tid):
-                    errors.append(("invalid_tree_id", f"{dom_name}/artifact-tree/{tid!r} invalid identifier"))
-                if not isinstance(tbody, dict) or set(tbody) != {"state", "sha256", "file_count", "total_bytes"}:
-                    errors.append(("invalid_tree_entry", f"{dom_name}/artifact-tree/{tid!r} invalid keys"))
-                    continue
-                if tbody.get("state") != "present":
-                    errors.append(("invalid_tree_state", f"{dom_name}/artifact-tree/{tid!r} must have state=present"))
-                if not isinstance(tbody.get("sha256"), str) or not SHA256_RE.match(tbody["sha256"]):
-                    errors.append(("invalid_tree_sha256", f"{dom_name}/artifact-tree/{tid!r} invalid sha256"))
-                fc = tbody.get("file_count")
-                if not _is_exact_int(fc) or fc < 1 or fc > MAX_TREE_FILE_COUNT:
-                    errors.append(("invalid_tree_file_count", f"{dom_name}/artifact-tree/{tid!r} file_count out of range"))
-                tb = tbody.get("total_bytes")
-                if not _is_exact_int(tb) or tb < 1 or tb > MAX_TREE_ARCHIVE_BYTES:
-                    errors.append(("invalid_tree_total_bytes", f"{dom_name}/artifact-tree/{tid!r} total_bytes out of range"))
+        for tid, tbody in trees.items():
+            if not is_valid_identifier(tid):
+                errors.append(("invalid_tree_id", f"{dom_name}/artifact-tree/{tid!r} invalid identifier"))
+            if not isinstance(tbody, dict) or set(tbody) != {"state", "sha256", "file_count", "total_bytes"}:
+                errors.append(("invalid_tree_entry", f"{dom_name}/artifact-tree/{tid!r} invalid keys"))
+                continue
+            if tbody.get("state") != "present":
+                errors.append(("invalid_tree_state", f"{dom_name}/artifact-tree/{tid!r} must have state=present"))
+            if not isinstance(tbody.get("sha256"), str) or not SHA256_RE.match(tbody["sha256"]):
+                errors.append(("invalid_tree_sha256", f"{dom_name}/artifact-tree/{tid!r} invalid sha256"))
+            fc = tbody.get("file_count")
+            if not _is_exact_int(fc) or fc < 1 or fc > MAX_TREE_FILE_COUNT:
+                errors.append(("invalid_tree_file_count", f"{dom_name}/artifact-tree/{tid!r} file_count out of range"))
+            tb = tbody.get("total_bytes")
+            if not _is_exact_int(tb) or tb < 1 or tb > MAX_TREE_ARCHIVE_BYTES:
+                errors.append(("invalid_tree_total_bytes", f"{dom_name}/artifact-tree/{tid!r} total_bytes out of range"))
 
         # 2. Validate file entries
-        if isinstance(files, dict):
-            for fpath, fbody in files.items():
-                if not is_valid_non_root_abs_path(fpath):
-                    errors.append(("invalid_file_path", f"{dom_name}/file/{fpath!r} invalid non-root abs path"))
+        for fpath, fbody in files.items():
+            if not is_valid_non_root_abs_path(fpath):
+                errors.append(("invalid_file_path", f"{dom_name}/file/{fpath!r} invalid non-root abs path"))
+            else:
                 all_managed_paths.append((dom_name, "file", fpath))
-                if not isinstance(fbody, dict):
-                    errors.append(("invalid_file_entry", f"{dom_name}/file/{fpath!r} must be an object"))
+            if not isinstance(fbody, dict):
+                errors.append(("invalid_file_entry", f"{dom_name}/file/{fpath!r} must be an object"))
+                continue
+            st = fbody.get("state")
+            if st == "absent":
+                if set(fbody) != {"state"}:
+                    errors.append(("invalid_tombstone", f"{dom_name}/file/{fpath!r} absent tombstone carries extra fields"))
+            elif st == "present":
+                req_keys = {"state", "bundle", "owner", "group", "mode", "content", "conflict_policy"}
+                if set(fbody) != req_keys:
+                    errors.append(("invalid_file_entry", f"{dom_name}/file/{fpath!r} must have exact keys {sorted(req_keys)}"))
                     continue
-                st = fbody.get("state")
-                if st == "absent":
-                    if set(fbody) != {"state"}:
-                        errors.append(("invalid_tombstone", f"{dom_name}/file/{fpath!r} absent tombstone carries extra fields"))
-                elif st == "present":
-                    req_keys = {"state", "bundle", "owner", "group", "mode", "content", "conflict_policy"}
-                    if set(fbody) != req_keys:
-                        errors.append(("invalid_file_entry", f"{dom_name}/file/{fpath!r} must have exact keys {sorted(req_keys)}"))
-                        continue
-                    if not is_valid_identifier(fbody["bundle"]):
-                        errors.append(("invalid_file_bundle", f"{dom_name}/file/{fpath!r} invalid bundle"))
-                    if not is_valid_unix_name(fbody["owner"]) or not is_valid_unix_name(fbody["group"]):
-                        errors.append(("invalid_file_owner_group", f"{dom_name}/file/{fpath!r} invalid owner/group"))
-                    if not isinstance(fbody["mode"], str) or not FILE_MODE_RE.match(fbody["mode"]):
-                        errors.append(("invalid_file_mode", f"{dom_name}/file/{fpath!r} mode must match ^0[0-7]{{3}}$"))
-                    if fbody["conflict_policy"] not in V11_CONFLICT_POLICIES:
-                        errors.append(("invalid_conflict_policy", f"{dom_name}/file/{fpath!r} invalid conflict_policy"))
-                    content = fbody["content"]
-                    if not isinstance(content, dict) or set(content) != {"blob"}:
-                        errors.append(("invalid_file_content", f"{dom_name}/file/{fpath!r} content must be blob-only"))
-                    else:
-                        blob = content["blob"]
-                        if not isinstance(blob, dict) or set(blob) != {"sha256", "size_bytes"}:
-                            errors.append(("invalid_file_blob", f"{dom_name}/file/{fpath!r} invalid blob keys"))
-                        else:
-                            if not isinstance(blob["sha256"], str) or not SHA256_RE.match(blob["sha256"]):
-                                errors.append(("invalid_file_blob_sha256", f"{dom_name}/file/{fpath!r} invalid blob sha256"))
-                            sb = blob["size_bytes"]
-                            if not _is_exact_int(sb) or sb < 0 or sb > MAX_FILE_BLOB_BYTES:
-                                errors.append(("invalid_file_blob_size", f"{dom_name}/file/{fpath!r} blob size_bytes out of range"))
+                if not is_valid_identifier(fbody["bundle"]):
+                    errors.append(("invalid_file_bundle", f"{dom_name}/file/{fpath!r} invalid bundle"))
+                if not is_valid_unix_name(fbody["owner"]) or not is_valid_unix_name(fbody["group"]):
+                    errors.append(("invalid_file_owner_group", f"{dom_name}/file/{fpath!r} invalid owner/group"))
+                if not isinstance(fbody["mode"], str) or not FILE_MODE_RE.match(fbody["mode"]):
+                    errors.append(("invalid_file_mode", f"{dom_name}/file/{fpath!r} mode must match ^0[0-7]{{3}}$"))
+                cp_val = fbody["conflict_policy"]
+                if not isinstance(cp_val, str) or cp_val not in V11_CONFLICT_POLICIES:
+                    errors.append(("invalid_conflict_policy", f"{dom_name}/file/{fpath!r} invalid conflict_policy"))
+                content = fbody["content"]
+                if not isinstance(content, dict) or set(content) != {"blob"}:
+                    errors.append(("invalid_file_content", f"{dom_name}/file/{fpath!r} content must be blob-only"))
                 else:
-                    errors.append(("invalid_file_state", f"{dom_name}/file/{fpath!r} invalid state {st!r}"))
+                    blob = content["blob"]
+                    if not isinstance(blob, dict) or set(blob) != {"sha256", "size_bytes"}:
+                        errors.append(("invalid_file_blob", f"{dom_name}/file/{fpath!r} invalid blob keys"))
+                    else:
+                        if not isinstance(blob["sha256"], str) or not SHA256_RE.match(blob["sha256"]):
+                            errors.append(("invalid_file_blob_sha256", f"{dom_name}/file/{fpath!r} invalid blob sha256"))
+                        sb = blob["size_bytes"]
+                        if not _is_exact_int(sb) or sb < 0 or sb > MAX_FILE_BLOB_BYTES:
+                            errors.append(("invalid_file_blob_size", f"{dom_name}/file/{fpath!r} blob size_bytes out of range"))
+            else:
+                errors.append(("invalid_file_state", f"{dom_name}/file/{fpath!r} invalid state {st!r}"))
 
         # 3. Validate symlink entries & tree references
         referenced_trees: set[str] = set()
-        if isinstance(symlinks, dict):
-            for spath, sbody in symlinks.items():
-                if not is_valid_non_root_abs_path(spath):
-                    errors.append(("invalid_symlink_path", f"{dom_name}/symlink/{spath!r} invalid non-root abs path"))
+        for spath, sbody in symlinks.items():
+            if not is_valid_non_root_abs_path(spath):
+                errors.append(("invalid_symlink_path", f"{dom_name}/symlink/{spath!r} invalid non-root abs path"))
+            else:
                 all_managed_paths.append((dom_name, "symlink", spath))
-                if not isinstance(sbody, dict):
-                    errors.append(("invalid_symlink_entry", f"{dom_name}/symlink/{spath!r} must be an object"))
+            if not isinstance(sbody, dict):
+                errors.append(("invalid_symlink_entry", f"{dom_name}/symlink/{spath!r} must be an object"))
+                continue
+            st = sbody.get("state")
+            if st == "absent":
+                if set(sbody) != {"state"}:
+                    errors.append(("invalid_tombstone", f"{dom_name}/symlink/{spath!r} absent tombstone carries extra fields"))
+            elif st == "present":
+                req_keys = {"state", "bundle", "owner", "group", "target", "conflict_policy"}
+                if set(sbody) != req_keys:
+                    errors.append(("invalid_symlink_entry", f"{dom_name}/symlink/{spath!r} must have exact keys {sorted(req_keys)}"))
                     continue
-                st = sbody.get("state")
-                if st == "absent":
-                    if set(sbody) != {"state"}:
-                        errors.append(("invalid_tombstone", f"{dom_name}/symlink/{spath!r} absent tombstone carries extra fields"))
-                elif st == "present":
-                    req_keys = {"state", "bundle", "owner", "group", "target", "conflict_policy"}
-                    if set(sbody) != req_keys:
-                        errors.append(("invalid_symlink_entry", f"{dom_name}/symlink/{spath!r} must have exact keys {sorted(req_keys)}"))
-                        continue
-                    if not is_valid_identifier(sbody["bundle"]):
-                        errors.append(("invalid_symlink_bundle", f"{dom_name}/symlink/{spath!r} invalid bundle"))
-                    if not is_valid_unix_name(sbody["owner"]) or not is_valid_unix_name(sbody["group"]):
-                        errors.append(("invalid_symlink_owner_group", f"{dom_name}/symlink/{spath!r} invalid owner/group"))
-                    if sbody["conflict_policy"] not in V11_CONFLICT_POLICIES:
-                        errors.append(("invalid_conflict_policy", f"{dom_name}/symlink/{spath!r} invalid conflict_policy"))
-                    target = sbody["target"]
-                    if not isinstance(target, dict):
-                        errors.append(("invalid_symlink_target", f"{dom_name}/symlink/{spath!r} target must be an object"))
-                    elif set(target) == {"tree", "relpath"}:
-                        tid = target["tree"]
-                        if not is_valid_identifier(tid):
-                            errors.append(("invalid_symlink_tree", f"{dom_name}/symlink/{spath!r} invalid tree id"))
-                        elif not isinstance(trees, dict) or tid not in trees:
-                            errors.append(("unknown_artifact_tree", f"{dom_name}/symlink/{spath!r} references unknown tree {tid!r}"))
-                        else:
-                            referenced_trees.add(tid)
-                        if not is_valid_rel_path(target["relpath"]):
-                            errors.append(("invalid_symlink_relpath", f"{dom_name}/symlink/{spath!r} invalid relpath"))
-                    elif set(target) == {"dev_path"}:
-                        if cov == "comprehensive":
-                            errors.append(("comprehensive_dev_path", f"comprehensive domain {dom_name!r} forbids dev_path on {spath!r}"))
-                        if not is_valid_non_root_abs_path(target["dev_path"]):
-                            errors.append(("invalid_symlink_dev_path", f"{dom_name}/symlink/{spath!r} invalid dev_path"))
+                if not is_valid_identifier(sbody["bundle"]):
+                    errors.append(("invalid_symlink_bundle", f"{dom_name}/symlink/{spath!r} invalid bundle"))
+                if not is_valid_unix_name(sbody["owner"]) or not is_valid_unix_name(sbody["group"]):
+                    errors.append(("invalid_symlink_owner_group", f"{dom_name}/symlink/{spath!r} invalid owner/group"))
+                scp_val = sbody["conflict_policy"]
+                if not isinstance(scp_val, str) or scp_val not in V11_CONFLICT_POLICIES:
+                    errors.append(("invalid_conflict_policy", f"{dom_name}/symlink/{spath!r} invalid conflict_policy"))
+                target = sbody["target"]
+                if not isinstance(target, dict):
+                    errors.append(("invalid_symlink_target", f"{dom_name}/symlink/{spath!r} target must be an object"))
+                elif set(target) == {"tree", "relpath"}:
+                    tid = target["tree"]
+                    if not is_valid_identifier(tid):
+                        errors.append(("invalid_symlink_tree", f"{dom_name}/symlink/{spath!r} invalid tree id"))
+                    elif tid not in trees:
+                        errors.append(("unknown_artifact_tree", f"{dom_name}/symlink/{spath!r} references unknown tree {tid!r}"))
                     else:
-                        errors.append(("invalid_symlink_target", f"{dom_name}/symlink/{spath!r} target must be {{tree, relpath}} or {{dev_path}}"))
+                        referenced_trees.add(tid)
+                    if not is_valid_rel_path(target["relpath"]):
+                        errors.append(("invalid_symlink_relpath", f"{dom_name}/symlink/{spath!r} invalid relpath"))
+                elif set(target) == {"dev_path"}:
+                    if cov == "comprehensive":
+                        errors.append(("comprehensive_dev_path", f"comprehensive domain {dom_name!r} forbids dev_path on {spath!r}"))
+                    if not is_valid_non_root_abs_path(target["dev_path"]):
+                        errors.append(("invalid_symlink_dev_path", f"{dom_name}/symlink/{spath!r} invalid dev_path"))
                 else:
-                    errors.append(("invalid_symlink_state", f"{dom_name}/symlink/{spath!r} invalid state {st!r}"))
+                    errors.append(("invalid_symlink_target", f"{dom_name}/symlink/{spath!r} target must be {{tree, relpath}} or {{dev_path}}"))
+            else:
+                errors.append(("invalid_symlink_state", f"{dom_name}/symlink/{spath!r} invalid state {st!r}"))
 
-        if isinstance(trees, dict):
-            for tid in trees:
-                if tid not in referenced_trees:
-                    errors.append(("orphan_artifact_tree", f"{dom_name}/artifact-tree/{tid!r} not referenced by any same-domain symlink"))
+        for tid in trees:
+            if tid not in referenced_trees:
+                errors.append(("orphan_artifact_tree", f"{dom_name}/artifact-tree/{tid!r} not referenced by any same-domain symlink"))
 
         # 4. Validate link-writer entries
-        if isinstance(link_writers, dict):
-            for lw_key, lw_body in link_writers.items():
-                if not is_valid_link_writer_key(lw_key):
-                    errors.append(("invalid_link_writer_key", f"{dom_name}/link-writer/{lw_key!r} invalid key"))
+        for lw_key, lw_body in link_writers.items():
+            if not is_valid_link_writer_key(lw_key):
+                errors.append(("invalid_link_writer_key", f"{dom_name}/link-writer/{lw_key!r} invalid key"))
+            else:
                 all_link_writers.append((dom_name, lw_key))
-                if not isinstance(lw_body, dict) or set(lw_body) != {"state", "writer"}:
-                    errors.append(("invalid_link_writer_entry", f"{dom_name}/link-writer/{lw_key!r} invalid keys"))
-                elif lw_body.get("state") != "present" or lw_body.get("writer") not in V11_LINK_WRITERS:
+            if not isinstance(lw_body, dict) or set(lw_body) != {"state", "writer"}:
+                errors.append(("invalid_link_writer_entry", f"{dom_name}/link-writer/{lw_key!r} invalid keys"))
+            else:
+                lw_w = lw_body.get("writer")
+                if lw_body.get("state") != "present" or not isinstance(lw_w, str) or lw_w not in V11_LINK_WRITERS:
                     errors.append(("invalid_link_writer_entry", f"{dom_name}/link-writer/{lw_key!r} invalid state or writer"))
 
     # 5. Cross-domain Darwin alias, link-writer disjointness, duplicate & ancestor-overlap invariants

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import datetime
 import hashlib
 import importlib.util
@@ -84,21 +85,47 @@ class TestV11TufTargets(unittest.TestCase):
         p.write_bytes(data)
         return len(data), hashlib.sha256(data).hexdigest()
 
-    def test_build_and_verify_v11_blobs_including_zero_byte_and_trees(self) -> None:
-        policy_bytes = b"policy-tree-tar-bytes"
-        empty_blob = b""
-        file_blob = b"#!/bin/sh\necho hi\n"
-        tree_tar = b"deterministic-tree-tar-payload"
-
-        empty_hex = hashlib.sha256(empty_blob).hexdigest()
-        file_hex = hashlib.sha256(file_blob).hexdigest()
-        tree_hex = hashlib.sha256(tree_tar).hexdigest()
-
-        goal_doc = {
+    def _make_valid_v11_goal(
+        self,
+        *,
+        policy_hex: str,
+        empty_hex: str,
+        file_hex: str,
+        file_len: int,
+        tree_hex: str,
+        tree_len: int,
+        host_byte: str = "aa",
+    ) -> dict[str, Any]:
+        return {
             "schema_version": 11,
-            "host": "ed25519:" + "aa" * 32,
+            "host": "ed25519:" + host_byte * 32,
             "domains": {
-                "device-trust": {"coverage": "comprehensive", "entries": {}},
+                "device-trust": {
+                    "coverage": "comprehensive",
+                    "entries": {
+                        "agent": {
+                            "tendcf-agent": {
+                                "sha256": "sha256:" + "d4" * 32,
+                                "state": "present",
+                                "version": "ops-v1.0.0",
+                            }
+                        },
+                        "policy-tree": {
+                            "tree": {
+                                "sha256": f"sha256:{policy_hex}",
+                                "state": "present",
+                            }
+                        },
+                        "supervisor": {"host": {"name": "launchd", "state": "present"}},
+                        "trust-policy": {
+                            "consent": {
+                                "local_yes_required": True,
+                                "state": "present",
+                                "tier": "consented",
+                            }
+                        },
+                    },
+                },
                 "ade": {
                     "coverage": "comprehensive",
                     "entries": {
@@ -107,25 +134,78 @@ class TestV11TufTargets(unittest.TestCase):
                                 "state": "present",
                                 "sha256": f"sha256:{tree_hex}",
                                 "file_count": 2,
-                                "total_bytes": len(tree_tar),
+                                "total_bytes": tree_len,
                             }
                         },
                         "file": {
                             "/Users/alice/Documents/empty": {
-                                "state": "present",
+                                "bundle": "ade-docs",
+                                "conflict_policy": "refuse",
                                 "content": {"blob": {"sha256": f"sha256:{empty_hex}", "size_bytes": 0}},
+                                "group": "staff",
+                                "mode": "0644",
+                                "owner": "alice",
+                                "state": "present",
                             },
                             "/Users/alice/Documents/script": {
+                                "bundle": "ade-docs",
+                                "conflict_policy": "refuse",
+                                "content": {"blob": {"sha256": f"sha256:{file_hex}", "size_bytes": file_len}},
+                                "group": "staff",
+                                "mode": "0755",
+                                "owner": "alice",
                                 "state": "present",
-                                "content": {"blob": {"sha256": f"sha256:{file_hex}", "size_bytes": len(file_blob)}},
                             },
                             "/Users/alice/Documents/removed": {"state": "absent"},
+                        },
+                        "symlink": {
+                            "/Users/alice/Documents/skill-link": {
+                                "bundle": "ade-docs",
+                                "conflict_policy": "refuse",
+                                "group": "staff",
+                                "owner": "alice",
+                                "state": "present",
+                                "target": {"relpath": "SKILL.md", "tree": "skills"},
+                            }
                         },
                     },
                 },
             },
         }
+
+    def test_build_and_verify_v11_blobs_trees_policy_pin_and_goal_raw_binding(self) -> None:
+        policy_bytes = b"policy-tree-tar-bytes"
+        empty_blob = b""
+        file_blob = b"#!/bin/sh\necho hi\n"
+        tree_tar = b"deterministic-tree-tar-payload"
+
+        policy_hex = hashlib.sha256(policy_bytes).hexdigest()
+        empty_hex = hashlib.sha256(empty_blob).hexdigest()
+        file_hex = hashlib.sha256(file_blob).hexdigest()
+        tree_hex = hashlib.sha256(tree_tar).hexdigest()
+
+        goal_doc = self._make_valid_v11_goal(
+            policy_hex=policy_hex,
+            empty_hex=empty_hex,
+            file_hex=file_hex,
+            file_len=len(file_blob),
+            tree_hex=tree_hex,
+            tree_len=len(tree_tar),
+            host_byte="aa",
+        )
         goal_bytes = TUF.jcs_bytes(goal_doc)
+
+        # Second distinct valid goal in the same release (Astra M4 test!)
+        other_goal_doc = self._make_valid_v11_goal(
+            policy_hex=policy_hex,
+            empty_hex=empty_hex,
+            file_hex=file_hex,
+            file_len=len(file_blob),
+            tree_hex=tree_hex,
+            tree_len=len(tree_tar),
+            host_byte="bb",
+        )
+        other_goal_bytes = TUF.jcs_bytes(other_goal_doc)
 
         blob_empty_key = f"targets/blobs/sha256-{empty_hex}"
         blob_file_key = f"targets/blobs/sha256-{file_hex}"
@@ -134,6 +214,7 @@ class TestV11TufTargets(unittest.TestCase):
         digests = {
             "targets/policy-tree.tar": self._write_target("targets/policy-tree.tar", policy_bytes),
             "targets/mac1.goal.json": self._write_target("targets/mac1.goal.json", goal_bytes),
+            "targets/mac2.goal.json": self._write_target("targets/mac2.goal.json", other_goal_bytes),
             blob_empty_key: self._write_target(blob_empty_key, empty_blob),
             blob_file_key: self._write_target(blob_file_key, file_blob),
             tree_key: self._write_target(tree_key, tree_tar),
@@ -156,17 +237,25 @@ class TestV11TufTargets(unittest.TestCase):
         required = TUF.verify_v11_goal_targets(goal_doc, verified.targets, goal_raw=goal_bytes)
         self.assertEqual(required, tuple(sorted([blob_empty_key, blob_file_key, tree_key])))
 
+        # Astra M4 + Fable L3: mixing goal_doc with another signed goal_raw from the SAME release MUST be refused!
+        with self.assertRaises(TUF.TufReleaseError):
+            TUF.verify_v11_goal_targets(goal_doc, verified.targets, goal_raw=other_goal_bytes)
+
+        # Astra H4: policy-tree.tar digest disagreeing with goal device-trust pin MUST be refused!
+        bad_pin_goal = copy.deepcopy(goal_doc)
+        bad_pin_goal["domains"]["device-trust"]["entries"]["policy-tree"]["tree"]["sha256"] = "sha256:" + "99" * 32
+        with self.assertRaises(TUF.TufReleaseError):
+            TUF.verify_v11_goal_targets(bad_pin_goal, verified.targets)
+
     def test_refuses_content_addressed_digest_mismatch_and_length_bounds(self) -> None:
         good_hex = "11" * 32
         wrong_hex = "22" * 32
 
-        # Path hex != hashes.sha256 for blob and tree
         with self.assertRaises(TUF.TufReleaseError):
             TUF._validate_target_entry_bounds(f"targets/blobs/sha256-{good_hex}", 10, wrong_hex)
         with self.assertRaises(TUF.TufReleaseError):
             TUF._validate_target_entry_bounds(f"targets/trees/sha256-{good_hex}.tar", 10, wrong_hex)
 
-        # Length bounds: blob 0..16 MiB, tree 1..512 MiB
         self.assertEqual(TUF._validate_target_entry_bounds(f"targets/blobs/sha256-{good_hex}", 0, good_hex), (0, good_hex))
         self.assertEqual(
             TUF._validate_target_entry_bounds(f"targets/blobs/sha256-{good_hex}", TUF.MAX_V11_BLOB_BYTES, good_hex),
@@ -186,7 +275,6 @@ class TestV11TufTargets(unittest.TestCase):
                 f"targets/trees/sha256-{good_hex}.tar", TUF.MAX_V11_TREE_BYTES + 1, good_hex
             )
 
-        # Invalid target path shapes refused
         for bad_path in (
             "targets/blobs/not-a-sha",
             "targets/blobs/sha256-" + "AA" * 32,
@@ -205,6 +293,13 @@ class TestV11TufTargets(unittest.TestCase):
             tpath: TUF.VerifiedTargetEntry(path=tpath, length=entry["length"], sha256=entry["hashes"]["sha256"])
             for tpath, entry in tuf_doc["signed"]["targets"].items()
         }
+        # Align example policy-tree target digest to canonical goal-file's device-trust policy-tree pin
+        pin_hex = goal_doc["domains"]["device-trust"]["entries"]["policy-tree"]["tree"]["sha256"].split(":", 1)[1]
+        tmap["targets/policy-tree.tar"] = TUF.VerifiedTargetEntry(
+            path="targets/policy-tree.tar",
+            length=tmap["targets/policy-tree.tar"].length,
+            sha256=pin_hex,
+        )
 
         # Canonical v11 example passes!
         req = TUF.verify_v11_goal_targets(goal_doc, tmap, goal_raw=goal_raw)
@@ -236,6 +331,12 @@ class TestV11TufTargets(unittest.TestCase):
         no_tree = {k: v for k, v in tmap.items() if not k.startswith("targets/trees/")}
         with self.assertRaises(TUF.TufReleaseError):
             TUF.verify_v11_goal_targets(goal_doc, no_tree)
+
+        # Non-v11 goal refused (Fable L3)
+        non_v11 = copy.deepcopy(goal_doc)
+        non_v11["schema_version"] = 9
+        with self.assertRaises(TUF.TufReleaseError):
+            TUF.verify_v11_goal_targets(non_v11, tmap)
 
 
 if __name__ == "__main__":

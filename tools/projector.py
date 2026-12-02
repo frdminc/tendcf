@@ -127,12 +127,27 @@ except ModuleNotFoundError:
     _rfc8785 = None  # type: ignore[assignment]
 
 
-def _load_v11_contract_module() -> Any:
+_V11_CONTRACT_CACHE: Any | None = None
+V11_EMBEDDED_TRUST_LITERAL_RE = re.compile(r"(?:ed25519|sha256):", re.IGNORECASE)
+
+
+def _get_v11_contract() -> Any:
+    """Lazily load sibling `v11_contract.py` ONLY when Schema v11 projection/checking is invoked.
+
+    Standalone v9 installs (Linux tarball, Darwin `tendcf-install.sh`, State 1 VM)
+    ship `projector.py` alone and MUST never fail at import time (PR #159 Astra H1 / Fable H1).
+    """
+    global _V11_CONTRACT_CACHE
+    if _V11_CONTRACT_CACHE is not None:
+        return _V11_CONTRACT_CACHE
     mod_name = "_tendcf_v11_contract"
     existing = sys.modules.get(mod_name)
     if existing is not None:
+        _V11_CONTRACT_CACHE = existing
         return existing
     v11_path = Path(__file__).resolve().with_name("v11_contract.py")
+    if not v11_path.is_file():
+        raise RuntimeError(f"v11_contract.py not found alongside projector.py at {v11_path}")
     spec = importlib.util.spec_from_file_location(mod_name, v11_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"unable to load v11_contract module at {v11_path}")
@@ -143,10 +158,8 @@ def _load_v11_contract_module() -> Any:
     except BaseException:
         sys.modules.pop(mod_name, None)
         raise
+    _V11_CONTRACT_CACHE = mod
     return mod
-
-
-_V11_CONTRACT = _load_v11_contract_module()
 
 
 # Pure-stdlib RFC 8785 (JCS) serializer fallback for bare target hosts that
@@ -529,16 +542,17 @@ def project(
     *,
     staged_blobs: Mapping[str, str] | None = None,
     staged_trees: Mapping[str, str] | None = None,
+    staged_root: str | None = None,
 ) -> bytes:
     """Project a goal file into canonical `host_specific.json` bytes.
 
     For v9 (and non-v11) goal files: projects `supervision`'s `service` and
-    `interlock` entries identically to P-1..P-7.
+    `interlock` entries identically to P-1..P-7 without loading `v11_contract.py`.
     For Schema v11 goal files: additionally projects non-`device-trust` `file`
     and `symlink` entries into `vars.tendcf_file` and `vars.tendcf_symlink`,
     omitting `link-writer` and `artifact-tree`, resolving staged blob/tree paths
-    from `staged_blobs`/`staged_trees` with zero `sha256:`/`ed25519:` literals
-    so N-5 stays completely intact.
+    from `staged_blobs`/`staged_trees` with exact `sha256-<hex>` basename
+    binding and zero `sha256:`/`ed25519:` literals so N-5 stays completely intact.
 
     Pure: no clock, no environment, no filesystem, no subprocess. The result is
     checked against `check_projection()` before it is returned.
@@ -547,14 +561,30 @@ def project(
         raise ProjectionRefused("goal file is not a JSON object")
 
     sv = goal_file.get("schema_version")
-    is_v11 = isinstance(sv, int) and not isinstance(sv, bool) and sv == 11
+    if isinstance(sv, int) and not isinstance(sv, bool) and (sv == 10 or sv > 11):
+        raise ProjectionRefused(f"unsupported goal schema_version {sv!r}")
+    is_v11 = isinstance(sv, int) and not isinstance(sv, bool) and sv >= 11
+    v11c: Any = None
+    norm_staged_root: str | None = None
     if is_v11:
-        v11_errors = _V11_CONTRACT.validate_v11_goal_structure(goal_file)
+        try:
+            v11c = _get_v11_contract()
+        except Exception as exc:  # noqa: BLE001
+            raise ProjectionRefused(f"cannot load v11 contract for Schema v11 projection: {exc}") from exc
+        v11_errors = v11c.validate_v11_goal_structure(goal_file)
         if v11_errors:
             raise ProjectionRefused(
                 "v11 goal file failed structural validation: "
                 + "; ".join(f"{code}: {msg}" for code, msg in v11_errors)
             )
+        if staged_root is not None:
+            if (
+                not v11c.is_valid_non_root_abs_path(staged_root)
+                or v11c.is_darwin_unresolved_alias(staged_root)
+                or V11_EMBEDDED_TRUST_LITERAL_RE.search(staged_root)
+            ):
+                raise ProjectionRefused(f"invalid staged_root {staged_root!r}")
+            norm_staged_root = v11c.darwin_norm_key(staged_root.rstrip("/"))
 
     domains = goal_file.get("domains")
     if domains is not None and not isinstance(domains, dict):
@@ -635,18 +665,29 @@ def project(
                     file_container[dest_path] = {"state": "absent"}
                 else:
                     blob_sha = fbody["content"]["blob"]["sha256"]
+                    blob_hex = blob_sha.split(":", 1)[1]
                     if staged_blobs is None or blob_sha not in staged_blobs:
                         raise ProjectionRefused(
                             f"v11 file {dest_path!r} requires staged blob path for {blob_sha}"
                         )
                     src_path = staged_blobs[blob_sha]
                     if (
-                        not _V11_CONTRACT.is_valid_non_root_abs_path(src_path)
-                        or _V11_CONTRACT.is_darwin_unresolved_alias(src_path)
+                        not v11c.is_valid_non_root_abs_path(src_path)
+                        or v11c.is_darwin_unresolved_alias(src_path)
+                        or V11_EMBEDDED_TRUST_LITERAL_RE.search(src_path)
                     ):
                         raise ProjectionRefused(
                             f"v11 file {dest_path!r} staged blob path {src_path!r} is invalid"
                         )
+                    if src_path.rsplit("/", 1)[-1] != f"sha256-{blob_hex}":
+                        raise ProjectionRefused(
+                            f"v11 file {dest_path!r} staged blob path {src_path!r} basename must equal sha256-{blob_hex}"
+                        )
+                    if norm_staged_root is not None:
+                        if not v11c.darwin_norm_key(src_path).startswith(norm_staged_root + "/"):
+                            raise ProjectionRefused(
+                                f"v11 file {dest_path!r} staged blob path {src_path!r} escapes staged_root"
+                            )
                     file_container[dest_path] = {
                         "state": "present",
                         "bundle": fbody["bundle"],
@@ -672,18 +713,29 @@ def project(
                         tid = target["tree"]
                         relpath = target["relpath"]
                         tree_sha = trees[tid]["sha256"]
+                        tree_hex = tree_sha.split(":", 1)[1]
                         if staged_trees is None or tree_sha not in staged_trees:
                             raise ProjectionRefused(
                                 f"v11 symlink {dest_path!r} requires staged generation dir for tree {tid!r} ({tree_sha})"
                             )
                         gen_dir = staged_trees[tree_sha]
                         if (
-                            not _V11_CONTRACT.is_valid_non_root_abs_path(gen_dir)
-                            or _V11_CONTRACT.is_darwin_unresolved_alias(gen_dir)
+                            not v11c.is_valid_non_root_abs_path(gen_dir)
+                            or v11c.is_darwin_unresolved_alias(gen_dir)
+                            or V11_EMBEDDED_TRUST_LITERAL_RE.search(gen_dir)
                         ):
                             raise ProjectionRefused(
                                 f"v11 symlink {dest_path!r} staged generation dir {gen_dir!r} is invalid"
                             )
+                        if gen_dir.rstrip("/").rsplit("/", 1)[-1] != f"sha256-{tree_hex}":
+                            raise ProjectionRefused(
+                                f"v11 symlink {dest_path!r} staged generation dir {gen_dir!r} basename must equal sha256-{tree_hex}"
+                            )
+                        if norm_staged_root is not None:
+                            if not v11c.darwin_norm_key(gen_dir).startswith(norm_staged_root + "/"):
+                                raise ProjectionRefused(
+                                    f"v11 symlink {dest_path!r} staged generation dir {gen_dir!r} escapes staged_root"
+                                )
                         resolved_target = f"{gen_dir.rstrip('/')}/{relpath}"
                         target_kind = "tree"
                     else:
@@ -746,6 +798,13 @@ def check_projection(raw: bytes, *, schema_version: int = 9) -> list[ProjectionF
         )
         return found
     allowed_containers = V11_CONTAINERS if schema_version == 11 else CONTAINERS
+    v11c: Any = None
+    if schema_version == 11:
+        try:
+            v11c = _get_v11_contract()
+        except Exception as exc:  # noqa: BLE001
+            flag(RULE_PROJECTION, f"cannot load v11_contract.py for v11 projection check: {exc}")
+            return found
 
     # --- the byte layer, before the parse ---------------------------------
     if len(raw) > MAX_PROJECTION_BYTES:
@@ -879,18 +938,18 @@ def check_projection(raw: bytes, *, schema_version: int = 9) -> list[ProjectionF
                         "of it is a second identity (N-9)",
                     )
             else:
-                if not _V11_CONTRACT.is_valid_non_root_abs_path(entry_id):
+                if not v11c.is_valid_non_root_abs_path(entry_id):
                     flag(
                         RULE_PROJECTION,
                         f"{where}: invalid v11 {kind} destination path (must be canonical non-root absolute path)",
                     )
-                elif _V11_CONTRACT.is_darwin_unresolved_alias(entry_id):
+                elif v11c.is_darwin_unresolved_alias(entry_id):
                     flag(
                         RULE_PROJECTION,
                         f"{where}: v11 {kind} destination path uses unresolved Darwin alias prefix",
                     )
                 else:
-                    nk = _V11_CONTRACT.darwin_norm_key(entry_id)
+                    nk = v11c.darwin_norm_key(entry_id)
                     if nk in v11_managed_norm:
                         prev_container, prev_raw = v11_managed_norm[nk]
                         if prev_raw != entry_id:
@@ -955,20 +1014,21 @@ def check_projection(raw: bytes, *, schema_version: int = 9) -> list[ProjectionF
                             f"{where}: present file must have exact keys {sorted(req_keys)}, got {sorted(body)}",
                         )
                     else:
-                        if not _V11_CONTRACT.is_valid_identifier(body["bundle"]):
+                        if not v11c.is_valid_identifier(body["bundle"]):
                             flag(RULE_PROJECTION, f"{where}/bundle: invalid identifier")
-                        if not _V11_CONTRACT.is_valid_unix_name(body["owner"]):
+                        if not v11c.is_valid_unix_name(body["owner"]):
                             flag(RULE_PROJECTION, f"{where}/owner: invalid unix_name")
-                        if not _V11_CONTRACT.is_valid_unix_name(body["group"]):
+                        if not v11c.is_valid_unix_name(body["group"]):
                             flag(RULE_PROJECTION, f"{where}/group: invalid unix_name")
-                        if not isinstance(body["mode"], str) or not _V11_CONTRACT.FILE_MODE_RE.match(body["mode"]):
+                        if not isinstance(body["mode"], str) or not v11c.FILE_MODE_RE.match(body["mode"]):
                             flag(RULE_PROJECTION, f"{where}/mode: must match ^0[0-7]{{3}}$ (G-3)")
                         if (
-                            not _V11_CONTRACT.is_valid_non_root_abs_path(body["source"])
-                            or _V11_CONTRACT.is_darwin_unresolved_alias(body["source"])
+                            not v11c.is_valid_non_root_abs_path(body["source"])
+                            or v11c.is_darwin_unresolved_alias(body["source"])
                         ):
                             flag(RULE_PROJECTION, f"{where}/source: invalid staged source path")
-                        if body["conflict_policy"] not in _V11_CONTRACT.V11_CONFLICT_POLICIES:
+                        f_cp = body["conflict_policy"]
+                        if not isinstance(f_cp, str) or f_cp not in v11c.V11_CONFLICT_POLICIES:
                             flag(RULE_PROJECTION, f"{where}/conflict_policy: invalid conflict_policy")
                 else:
                     flag(RULE_PROJECTION, f"{where}/state: must be 'present' or 'absent'")
@@ -985,20 +1045,21 @@ def check_projection(raw: bytes, *, schema_version: int = 9) -> list[ProjectionF
                             f"{where}: present symlink must have exact keys {sorted(req_keys)}, got {sorted(body)}",
                         )
                     else:
-                        if not _V11_CONTRACT.is_valid_identifier(body["bundle"]):
+                        if not v11c.is_valid_identifier(body["bundle"]):
                             flag(RULE_PROJECTION, f"{where}/bundle: invalid identifier")
-                        if not _V11_CONTRACT.is_valid_unix_name(body["owner"]):
+                        if not v11c.is_valid_unix_name(body["owner"]):
                             flag(RULE_PROJECTION, f"{where}/owner: invalid unix_name")
-                        if not _V11_CONTRACT.is_valid_unix_name(body["group"]):
+                        if not v11c.is_valid_unix_name(body["group"]):
                             flag(RULE_PROJECTION, f"{where}/group: invalid unix_name")
                         tk = body["target_kind"]
-                        if tk not in V11_SYMLINK_TARGET_KINDS:
+                        if not isinstance(tk, str) or tk not in V11_SYMLINK_TARGET_KINDS:
                             flag(RULE_PROJECTION, f"{where}/target_kind: must be 'tree' or 'dev_path'")
-                        if not _V11_CONTRACT.is_valid_non_root_abs_path(body["target"]):
+                        if not v11c.is_valid_non_root_abs_path(body["target"]):
                             flag(RULE_PROJECTION, f"{where}/target: invalid symlink target path")
-                        elif tk == "tree" and _V11_CONTRACT.is_darwin_unresolved_alias(body["target"]):
+                        elif tk == "tree" and v11c.is_darwin_unresolved_alias(body["target"]):
                             flag(RULE_PROJECTION, f"{where}/target: tree target uses unresolved Darwin alias")
-                        if body["conflict_policy"] not in _V11_CONTRACT.V11_CONFLICT_POLICIES:
+                        s_cp = body["conflict_policy"]
+                        if not isinstance(s_cp, str) or s_cp not in v11c.V11_CONFLICT_POLICIES:
                             flag(RULE_PROJECTION, f"{where}/conflict_policy: invalid conflict_policy")
                 else:
                     flag(RULE_PROJECTION, f"{where}/state: must be 'present' or 'absent'")
@@ -1131,7 +1192,7 @@ def check_projection(raw: bytes, *, schema_version: int = 9) -> list[ProjectionF
 
     if schema_version == 11 and v11_managed_norm:
         for nk, (cname, raw_path) in v11_managed_norm.items():
-            for anc in _V11_CONTRACT.proper_ancestors(nk):
+            for anc in v11c.proper_ancestors(nk):
                 if anc in v11_managed_norm:
                     acname, apath = v11_managed_norm[anc]
                     flag(
@@ -1154,11 +1215,16 @@ def check_projection(raw: bytes, *, schema_version: int = 9) -> list[ProjectionF
         if not isinstance(node, str):
             continue
         if schema_version == 11:
-            bad_ch = _V11_CONTRACT.find_unsafe_path_char(node)
+            bad_ch = v11c.find_unsafe_path_char(node)
             if bad_ch is not None:
                 flag(
                     RULE_PROJECTION,
                     f"{pointer}: contains {bad_ch} (outside v11 Unicode 14.0 safe repertoire)",
+                )
+            if V11_EMBEDDED_TRUST_LITERAL_RE.search(node):
+                flag(
+                    RULE_PROJECTION,
+                    f"{pointer}: contains embedded trust-shaped literal (sha256:/ed25519:) forbidden in v11 projections (N-5)",
                 )
         if not unicodedata.is_normalized("NFC", node):
             flag(

@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -57,23 +58,47 @@ def _sign_record(rec: dict[str, Any], seed: bytes) -> bytes:
     return AE.jcs_dumps(full)
 
 
+def _full_trust_domain(supervisor: str = "launchd") -> dict[str, Any]:
+    return {
+        "coverage": "comprehensive",
+        "entries": {
+            "advisor-key": {
+                KEY_OWNER: {"role": "owner", "state": "present"},
+                KEY_COVERED: {"role": "covered-signer", "state": "present"},
+            },
+            "agent": {
+                "tendcf-agent": {
+                    "sha256": "sha256:" + "d4" * 32,
+                    "state": "present",
+                    "version": "ops-v1.0.0",
+                }
+            },
+            "policy-tree": {
+                "tree": {
+                    "sha256": "sha256:" + "c3" * 32,
+                    "state": "present",
+                }
+            },
+            "supervisor": {
+                "host": {"name": supervisor, "state": "present"},
+            },
+            "trust-policy": {
+                "consent": {
+                    "local_yes_required": True,
+                    "state": "present",
+                    "tier": "consented",
+                }
+            },
+        },
+    }
+
+
 def _base_v11_goal(schema_version: int = 11, supervisor: str = "launchd") -> dict[str, Any]:
     return {
         "schema_version": schema_version,
         "host": KEY_HOST,
         "domains": {
-            "device-trust": {
-                "coverage": "comprehensive",
-                "entries": {
-                    "advisor-key": {
-                        KEY_OWNER: {"role": "owner", "state": "present"},
-                        KEY_COVERED: {"role": "covered-signer", "state": "present"},
-                    },
-                    "supervisor": {
-                        "host": {"name": supervisor, "state": "present"},
-                    },
-                },
-            },
+            "device-trust": _full_trust_domain(supervisor=supervisor),
             "docs": {
                 "coverage": "comprehensive",
                 "entries": {
@@ -116,15 +141,20 @@ def _fake_pw_dir(owner: str) -> str | None:
     return {"alice": "/Users/alice", "bob": "/Users/bob"}.get(owner)
 
 
+class _FakePasswd:
+    def __init__(self, pw_name: str, pw_uid: int, pw_dir: str) -> None:
+        self.pw_name = pw_name
+        self.pw_uid = pw_uid
+        self.pw_dir = pw_dir
+
+
 class TestV11ApprovalEnforce(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         self.tmp_path = Path(self._tmp.name)
         self.store_dir = self.tmp_path / "validator-state"
         self.anchor = AE.InMemoryRollbackAnchor()
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
 
     def _make_enforcer(
         self,
@@ -154,21 +184,23 @@ class TestV11ApprovalEnforce(unittest.TestCase):
         *,
         grant_id: str,
         grant_class: str,
+        mode: str = "standing-approval",
+        hold_seconds: int | None = None,
         schema_version: int = 11,
         now: datetime.datetime = T0,
     ) -> str:
         nonce = enforcer.issue_enrollment_nonce(
             grant_id=grant_id,
-            mode="standing-approval",
+            mode=mode,
             covered_signers=[KEY_COVERED],
             grant_class=grant_class,
             developer_mode=False,
-            hold_seconds=None,
+            hold_seconds=hold_seconds,
             not_after=EXPIRES,
             ceremony_level=grant_class,
             now_utc=now,
         )
-        rec = {
+        rec: dict[str, Any] = {
             "schema_version": schema_version,
             "record_kind": "standing-enrollment",
             "host": KEY_HOST,
@@ -178,17 +210,19 @@ class TestV11ApprovalEnforce(unittest.TestCase):
             "generation": 1,
             "grant_state": "active",
             "nonce": nonce,
-            "mode": "standing-approval",
+            "mode": mode,
             "covered_signers": [KEY_COVERED],
             "class": grant_class,
             "developer_mode": False,
             "not_after": EXPIRES,
         }
+        if hold_seconds is not None:
+            rec["hold_seconds"] = hold_seconds
         res = enforcer.process_enrollment(_sign_record(rec, SEED_OWNER), now_utc=now)
         self.assertEqual(res.status, "accepted")
         return nonce
 
-    def test_o2_briefing_sha256_required_and_verified_on_v11_first_adoption(self) -> None:
+    def test_o2_briefing_sha256_required_mandatory_expected_and_verified_on_v11_first_adoption(self) -> None:
         enforcer = self._make_enforcer(baseline=None)
         goal = _base_v11_goal(11)
         prop_sha = AE.canonical_sha256(goal)
@@ -196,7 +230,7 @@ class TestV11ApprovalEnforce(unittest.TestCase):
             proposed_sha256=prop_sha, ceremony_class="baseline", now_utc=T0
         )
 
-        # Missing briefing_sha256 -> refused structurally (O-2)
+        # Missing briefing_sha256 in record -> refused structurally (O-2)
         rec_no_brief = {
             "schema_version": 11,
             "record_kind": "per-change",
@@ -215,8 +249,20 @@ class TestV11ApprovalEnforce(unittest.TestCase):
                 proposed_goal=goal,
                 now_utc=T0,
                 bootstrap_owner_keys=[KEY_OWNER],
+                expected_briefing_sha256=BRIEF_SHA,
             )
         self.assertEqual(ctx.exception.code, "missing_briefing_sha256")
+
+        # Fable M2: omitting expected_briefing_sha256 (None) on v11 privileged/baseline accept MUST fail closed!
+        rec_ok = dict(rec_no_brief, briefing_sha256=BRIEF_SHA)
+        with self.assertRaises(AE.ScopeError) as ctx_opt:
+            enforcer.process_per_change(
+                _sign_record(rec_ok, SEED_OWNER),
+                proposed_goal=goal,
+                now_utc=T0,
+                bootstrap_owner_keys=[KEY_OWNER],
+            )
+        self.assertEqual(ctx_opt.exception.code, "missing_expected_briefing_sha256")
 
         # v9 record attempting to adopt a v11 goal to bypass O-2 -> refused!
         rec_v9 = dict(rec_no_brief, schema_version=9)
@@ -230,7 +276,6 @@ class TestV11ApprovalEnforce(unittest.TestCase):
         self.assertEqual(ctx_v9.exception.code, "schema_version_family_mismatch")
 
         # Wrong expected_briefing_sha256 -> refused!
-        rec_ok = dict(rec_no_brief, briefing_sha256=BRIEF_SHA)
         with self.assertRaises(AE.ScopeError) as ctx_bm:
             enforcer.process_per_change(
                 _sign_record(rec_ok, SEED_OWNER),
@@ -241,7 +286,7 @@ class TestV11ApprovalEnforce(unittest.TestCase):
             )
         self.assertEqual(ctx_bm.exception.code, "briefing_sha256_mismatch")
 
-        # Matching briefing_sha256 -> applied!
+        # Matching expected_briefing_sha256 -> applied!
         res = enforcer.process_per_change(
             _sign_record(rec_ok, SEED_OWNER),
             proposed_goal=goal,
@@ -252,22 +297,11 @@ class TestV11ApprovalEnforce(unittest.TestCase):
         self.assertEqual(res.decision, "applied")
         self.assertEqual(enforcer.baseline_goal["schema_version"], 11)
 
-    def test_v9_to_v11_monotonic_version_bump_and_cross_version_guards(self) -> None:
+    def test_v9_to_v11_monotonic_version_bump_and_dormant_v11_activation_refused(self) -> None:
         v9_base = {
             "schema_version": 9,
             "host": KEY_HOST,
-            "domains": {
-                "device-trust": {
-                    "coverage": "comprehensive",
-                    "entries": {
-                        "advisor-key": {
-                            KEY_OWNER: {"role": "owner", "state": "present"},
-                            KEY_COVERED: {"role": "covered-signer", "state": "present"},
-                        },
-                        "supervisor": {"host": {"name": "launchd", "state": "present"}},
-                    },
-                }
-            },
+            "domains": {"device-trust": _full_trust_domain("launchd")},
         }
         v11_prop = copy.deepcopy(v9_base)
         v11_prop["schema_version"] = 11
@@ -279,7 +313,7 @@ class TestV11ApprovalEnforce(unittest.TestCase):
             proposed_sha256=prop_sha, ceremony_class="baseline", now_utc=T0
         )
 
-        # v9 record cannot approve v9 -> v11 bump (would skip O-2 briefing_sha256!)
+        # v9 record cannot approve v9 -> v11 bump
         rec_v9 = {
             "schema_version": 9,
             "record_kind": "per-change",
@@ -299,7 +333,15 @@ class TestV11ApprovalEnforce(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "schema_version_family_mismatch")
 
-        # v11 record with briefing_sha256 succeeds!
+        # Fable M1: unsupported versions 10 and 12 are refused everywhere!
+        for bad_sv in (10, 12):
+            bad_goal = copy.deepcopy(v9_base)
+            bad_goal["schema_version"] = bad_sv
+            with self.assertRaises(AE.MalformedRecordError) as ctx_sv:
+                AE.validate_goal_file_basics(bad_goal, KEY_HOST)
+            self.assertEqual(ctx_sv.exception.code, "unsupported_goal_schema_version")
+
+        # v11 record with expected_briefing_sha256 succeeds!
         rec_v11 = dict(rec_v9, schema_version=11, briefing_sha256=BRIEF_SHA)
         res = enforcer.process_per_change(
             _sign_record(rec_v11, SEED_OWNER),
@@ -309,6 +351,62 @@ class TestV11ApprovalEnforce(unittest.TestCase):
         )
         self.assertEqual(res.decision, "applied")
         self.assertEqual(enforcer.baseline_goal["schema_version"], 11)
+
+        # Astra H5: a pre-existing stored v9 baseline carrying dormant v11 entries CANNOT be
+        # activated via standing version_bump (even with migrate_fn + device_trust_comparable=True)!
+        # First confirm fresh provisioning itself rejects dormant v11 kinds in a v9 baseline:
+        dormant_v9 = _base_v11_goal(9)
+        dormant_v11 = _base_v11_goal(11)
+        with self.assertRaises(AE.MalformedRecordError) as ctx_prov:
+            AE.ReplayStore.provision(
+                self.tmp_path / "dormant-store-rejected",
+                KEY_HOST,
+                anchor=AE.InMemoryRollbackAnchor(),
+                baseline_goal=dormant_v9,
+            )
+        self.assertEqual(ctx_prov.exception.code, "v11_kind_in_v9_goal")
+        # Simulate a legacy pre-upgrade store already holding dormant_v9 on disk:
+        with mock.patch.object(AE, "validate_goal_file_basics", return_value=None):
+            store2 = AE.ReplayStore.provision(
+                self.tmp_path / "dormant-store",
+                KEY_HOST,
+                anchor=AE.InMemoryRollbackAnchor(),
+                baseline_goal=dormant_v9,
+            )
+        enf2 = AE.ApprovalEnforcer(KEY_HOST, store2, pw_dir_resolver=_fake_pw_dir)
+        enonce = self._enroll_standing(enf2, grant_id="base-mig", grant_class="baseline", schema_version=9)
+        app = {
+            "schema_version": 11,
+            "record_kind": "standing-application",
+            "host": KEY_HOST,
+            "signer": KEY_COVERED,
+            "sig_alg": "ed25519",
+            "grant_id": "base-mig",
+            "generation": 1,
+            "application_seq": 1,
+            "enrollment_nonce": enonce,
+            "baseline_sha256": AE.canonical_sha256(dormant_v9),
+            "proposed_sha256": AE.canonical_sha256(dormant_v11),
+            "ceremony_class": "baseline",
+        }
+        with self.assertRaises((AE.MalformedRecordError, AE.ScopeError)) as ctx_dorm:
+            enf2.process_standing_application(
+                _sign_record(app, SEED_COVERED),
+                proposed_goal=dormant_v11,
+                now_utc=T0,
+                migrate_fn=lambda d, v: {**copy.deepcopy(d), "schema_version": v},
+                device_trust_comparable=True,
+            )
+        self.assertIn(ctx_dorm.exception.code, ("v11_kind_in_v9_goal", "migration_activates_v11_content"))
+        # Direct check_standing_migration_invariants also blocks dormant v11 activation!
+        with self.assertRaises(AE.ScopeError) as ctx_direct:
+            AE.check_standing_migration_invariants(
+                dormant_v9,
+                dormant_v11,
+                migrate_fn=lambda d, v: {**copy.deepcopy(d), "schema_version": v},
+                device_trust_comparable=True,
+            )
+        self.assertEqual(ctx_direct.exception.code, "migration_activates_v11_content")
 
     def test_ordinary_v11_file_and_symlink_standing_application_succeeds(self) -> None:
         base = _base_v11_goal(11)
@@ -390,7 +488,6 @@ class TestV11ApprovalEnforce(unittest.TestCase):
                 )
             self.assertEqual(ctx.exception.code, "carve_out_v11_r1", msg=label)
 
-        # 1. Privileged file hunk (.claude/settings.json)
         _try_priv_standing(
             lambda g: g["domains"]["docs"]["entries"]["file"].__setitem__(
                 "/Users/alice/.claude/settings.json",
@@ -406,8 +503,6 @@ class TestV11ApprovalEnforce(unittest.TestCase):
             ),
             "privileged file",
         )
-
-        # 2. Privileged symlink hunk (2026-12-02 /steps ruling: dev_path on .zshrc)
         _try_priv_standing(
             lambda g: g["domains"]["dev-links"]["entries"]["symlink"].__setitem__(
                 "/Users/alice/.zshrc",
@@ -422,8 +517,6 @@ class TestV11ApprovalEnforce(unittest.TestCase):
             ),
             "privileged dev_path symlink .zshrc",
         )
-
-        # 3. Privileged symlink outside owner home (/Library/LaunchDaemons/com.x.plist)
         _try_priv_standing(
             lambda g: g["domains"]["dev-links"]["entries"]["symlink"].__setitem__(
                 "/Library/LaunchDaemons/com.example.plist",
@@ -438,8 +531,6 @@ class TestV11ApprovalEnforce(unittest.TestCase):
             ),
             "privileged root symlink",
         )
-
-        # 4. Ordinary path with conflict_policy=overwrite (M7 -> privileged -> R1 carve-out)
         _try_priv_standing(
             lambda g: g["domains"]["docs"]["entries"]["file"]["/Users/alice/Documents/notes.txt"].__setitem__(
                 "conflict_policy", "overwrite"
@@ -452,16 +543,12 @@ class TestV11ApprovalEnforce(unittest.TestCase):
             ),
             "overwrite symlink on ordinary path",
         )
-
-        # 5. Ownerless first-adoption symlink tombstone (H5 fail-closed -> privileged -> R1 carve-out)
         _try_priv_standing(
             lambda g: g["domains"]["dev-links"]["entries"]["symlink"].__setitem__(
                 "/Users/alice/Documents/legacy-link", {"state": "absent"}
             ),
             "ownerless symlink tombstone",
         )
-
-        # 6. Privileged link-writer key (.claude/skills/paseo* AND /Users/Shared/skills/* via pw_dir_resolver)
         _try_priv_standing(
             lambda g: g["domains"]["docs"]["entries"].setdefault("link-writer", {}).__setitem__(
                 "/Users/alice/.claude/skills/paseo*", {"state": "present", "writer": "third-party"}
@@ -475,7 +562,6 @@ class TestV11ApprovalEnforce(unittest.TestCase):
             "privileged link-writer /Users/Shared",
         )
 
-        # 7. G-1 artifact-tree propagation: adding privileged symlink + bumping tree
         def _mut_tree_priv(g: dict[str, Any]) -> None:
             g["domains"]["docs"]["entries"]["artifact-tree"]["notes-tree"]["sha256"] = TREE_SHA_B
             g["domains"]["docs"]["entries"]["symlink"]["/Users/alice/.CLAUDE/skills/x"] = {
@@ -489,42 +575,71 @@ class TestV11ApprovalEnforce(unittest.TestCase):
 
         _try_priv_standing(_mut_tree_priv, "G-1 privileged artifact-tree")
 
-    def test_os_pw_dir_resolver_and_custom_store_dir_protection(self) -> None:
-        # Real OS default_os_pw_dir_resolver rejects root and nonexistent users
-        self.assertIsNone(V11C.default_os_pw_dir_resolver("root"))
-        self.assertIsNone(V11C.default_os_pw_dir_resolver("nonexistent_user_zzz_99999"))
+    def test_os_pw_dir_resolver_hardening_system_accounts_nested_homes_and_extra_state_dirs(self) -> None:
+        # Astra H3 + Fable H2: real OS resolver rejects root, daemon, _www, nobody, UID-0 alias, shared/overlapping homes
+        for bad_user in ("root", "daemon", "_www", "nobody", "nonexistent_user_zzz_99999"):
+            self.assertIsNone(V11C.default_os_pw_dir_resolver(bad_user), bad_user)
+            self.assertTrue(
+                V11C.is_privileged_path(
+                    "/var/root/.vimrc", owner=bad_user, pw_dir_resolver=V11C.default_os_pw_dir_resolver
+                ),
+                bad_user,
+            )
 
-        # Path under /home/alice when alice's real pw_dir is /Users/alice -> privileged!
+        # Mocked passwd DB with UID-0 alias, /Users/Shared owner, and overlapping homes -> all fail closed!
+        fake_db = {
+            "toor": _FakePasswd("toor", 0, "/Users/toor"),
+            "shareduser": _FakePasswd("shareduser", 502, "/Users/Shared"),
+            "svcacct": _FakePasswd("svcacct", 80, "/Users/svcacct"),
+            "overlap1": _FakePasswd("overlap1", 503, "/Users/overlap1"),
+            "overlap2": _FakePasswd("overlap2", 504, "/Users/overlap1/sub"),
+            "cleanuser": _FakePasswd("cleanuser", 505, "/Users/cleanuser"),
+        }
+        with (
+            mock.patch.object(V11C.pwd, "getpwnam", side_effect=lambda u: fake_db[u]),
+            mock.patch.object(V11C.pwd, "getpwall", return_value=list(fake_db.values())),
+        ):
+            for rejected in ("toor", "shareduser", "svcacct", "overlap1", "overlap2"):
+                self.assertIsNone(V11C.default_os_pw_dir_resolver(rejected), rejected)
+            if sys.platform == "darwin":
+                self.assertEqual(V11C.default_os_pw_dir_resolver("cleanuser"), "/Users/cleanuser")
+
+        # Fable M4 part 1: even an injected resolver returning /Users or /Users/Shared fails closed!
         self.assertTrue(
             V11C.is_privileged_path(
-                "/home/alice/Documents/notes.txt", owner="alice", pw_dir_resolver=_fake_pw_dir
+                "/Users/victim/.zshrc", owner="evil", pw_dir_resolver=lambda _u: "/Users"
             )
         )
-        # Path under /Users/Shared -> privileged!
         self.assertTrue(
             V11C.is_privileged_path(
-                "/Users/Shared/notes.txt", owner="alice", pw_dir_resolver=_fake_pw_dir
+                "/Users/Shared/notes.txt", owner="shared", pw_dir_resolver=lambda _u: "/Users/Shared"
             )
         )
-        # Path inside alice's real pw_dir -> ordinary!
+
+        # Astra H2 + Fable M4 part 2: nested home /Users/alice/nest computes floor relative to norm_pw!
+        nested_resolver = lambda u: "/Users/alice/nest" if u == "alice" else None
+        for priv_lw in (
+            "/Users/alice/nest/.zshrc",
+            "/Users/alice/nest/.claude/skills/paseo*",
+            "/Users/alice/nest/.cl*",
+            "/Users/alice/nest/.local/bin/tool*",
+        ):
+            self.assertTrue(
+                V11C.is_privileged_link_writer_key(priv_lw, pw_dir_resolver=nested_resolver),
+                f"expected nested home link-writer carved out: {priv_lw}",
+            )
         self.assertFalse(
-            V11C.is_privileged_path(
-                "/Users/alice/Documents/notes.txt", owner="alice", pw_dir_resolver=_fake_pw_dir
+            V11C.is_privileged_link_writer_key(
+                "/Users/alice/nest/Documents/notes*", pw_dir_resolver=nested_resolver
             )
         )
 
-        # Custom store_dir inside alice's home is automatically protected as validator state!
-        custom_store_dir = self.tmp_path / "custom-tendcf-store"
+        # Custom extra_state_dirs inside alice's home is protected as validator state!
         base = _base_v11_goal(11)
-        enforcer = self._make_enforcer(
-            baseline=base,
-            pw_dir_resolver=lambda u: str(self.tmp_path) if u == "alice" else None,
-            store_dir=custom_store_dir,
-        )
-        # Entry inside custom_store_dir derives privileged and hits R1 carve-out!
+        custom_sd = "/Users/alice/custom-tendcf-store"
+        enforcer = self._make_enforcer(baseline=base, extra_state_dirs=(custom_sd,))
         prop = copy.deepcopy(base)
-        store_target = str(custom_store_dir / "replay.json")
-        prop["domains"]["docs"]["entries"]["file"][store_target] = {
+        prop["domains"]["docs"]["entries"]["file"][f"{custom_sd}/replay.json"] = {
             "bundle": "user-docs",
             "conflict_policy": "refuse",
             "content": {"blob": {"sha256": BLOB_SHA_B, "size_bytes": 16}},
@@ -552,9 +667,83 @@ class TestV11ApprovalEnforce(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "carve_out_v11_r1")
 
-    def test_per_change_reject_without_proposed_goal_derives_v11_g1_class(self) -> None:
+    def test_wrong_family_revocation_and_hold_reject_perform_zero_writes(self) -> None:
+        # Astra M2: wrong-family revocation and pending-hold override reject MUST fail BEFORE mutating state!
         base = _base_v11_goal(11)
-        # Put a privileged symlink referencing notes-tree in baseline
+        enforcer = self._make_enforcer(baseline=base)
+        enonce = self._enroll_standing(
+            enforcer, grant_id="hold-g", grant_class="ordinary", mode="hold-window", hold_seconds=300
+        )
+        prop = copy.deepcopy(base)
+        prop["domains"]["docs"]["entries"]["file"]["/Users/alice/Documents/notes.txt"]["content"]["blob"] = {
+            "sha256": BLOB_SHA_B,
+            "size_bytes": 256,
+        }
+        app = {
+            "schema_version": 11,
+            "record_kind": "standing-application",
+            "host": KEY_HOST,
+            "signer": KEY_COVERED,
+            "sig_alg": "ed25519",
+            "grant_id": "hold-g",
+            "generation": 1,
+            "application_seq": 1,
+            "enrollment_nonce": enonce,
+            "baseline_sha256": AE.canonical_sha256(base),
+            "proposed_sha256": AE.canonical_sha256(prop),
+            "ceremony_class": "ordinary",
+        }
+        res_hold = enforcer.process_standing_application(
+            _sign_record(app, SEED_COVERED),
+            proposed_goal=prop,
+            now_utc=T0,
+            now_mono=10.0,
+            boot_epoch="boot-1",
+            display_confirmed=True,
+        )
+        self.assertEqual(res_hold.decision, "held")
+
+        writes_before = enforcer.store.write_count
+
+        # 1. Wrong-family (v9) revocation against v11 baseline -> refused, ZERO writes!
+        bad_rev = {
+            "schema_version": 9,
+            "record_kind": "standing-enrollment",
+            "host": KEY_HOST,
+            "signer": KEY_OWNER,
+            "sig_alg": "ed25519",
+            "grant_id": "hold-g",
+            "generation": 2,
+            "grant_state": "revoked",
+        }
+        with self.assertRaises(AE.ScopeError) as ctx_rev:
+            enforcer.process_enrollment(_sign_record(bad_rev, SEED_OWNER), now_utc=T0)
+        self.assertEqual(ctx_rev.exception.code, "schema_version_family_mismatch")
+        self.assertEqual(enforcer.store.write_count, writes_before)
+
+        # 2. Wrong-family (v9) pending-hold override reject against v11 hold -> refused, ZERO writes!
+        bad_hold_rej = {
+            "schema_version": 9,
+            "record_kind": "per-change",
+            "host": KEY_HOST,
+            "signer": KEY_OWNER,
+            "sig_alg": "ed25519",
+            "baseline_sha256": AE.canonical_sha256(base),
+            "proposed_sha256": AE.canonical_sha256(prop),
+            "nonce": "n" * 24,
+            "approval_seq": 1,
+            "verdict": "reject",
+            "refused": ["hunks/docs/file//Users/alice/Documents/notes.txt"],
+            "ceremony_class": "ordinary",
+        }
+        with self.assertRaises(AE.ScopeError) as ctx_hr:
+            enforcer.process_per_change(_sign_record(bad_hold_rej, SEED_OWNER), now_utc=T0)
+        self.assertEqual(ctx_hr.exception.code, "schema_version_family_mismatch")
+        self.assertEqual(enforcer.store.write_count, writes_before)
+        self.assertIn(AE.canonical_sha256(prop), enforcer.store.snapshot()["pending_holds"])
+
+    def test_per_change_reject_without_proposed_goal_binds_diff_version_and_derives_g1(self) -> None:
+        base = _base_v11_goal(11)
         base["domains"]["docs"]["entries"]["symlink"]["/Users/alice/.claude/skills/foo"] = {
             "bundle": "user-docs",
             "conflict_policy": "refuse",
@@ -569,7 +758,8 @@ class TestV11ApprovalEnforce(unittest.TestCase):
         diff = AE.compute_authoritative_diff(base, prop, KEY_HOST)
         prop_sha = AE.canonical_sha256(prop)
 
-        # Reject asserting "ordinary" when G-1 derives "privileged" -> refused!
+        # Astra M1 / Fable L2: forged diff claiming schema_version=9 on a v11 baseline MUST be refused!
+        forged_v9_diff = dict(diff, schema_version=9)
         nonce_ord = enforcer.issue_per_change_nonce(
             proposed_sha256=prop_sha, ceremony_class="ordinary", now_utc=T0
         )
@@ -587,11 +777,16 @@ class TestV11ApprovalEnforce(unittest.TestCase):
             "refused": ["hunks/docs/artifact-tree/notes-tree"],
             "ceremony_class": "ordinary",
         }
+        with self.assertRaises(AE.ScopeError) as ctx_v9d:
+            enforcer.process_per_change(_sign_record(bad_rej, SEED_OWNER), diff=forged_v9_diff, now_utc=T0)
+        self.assertEqual(ctx_v9d.exception.code, "diff_authoritative_mismatch")
+
+        # Real v11 diff asserting "ordinary" when G-1 derives "privileged" -> refused!
         with self.assertRaises(AE.ScopeError) as ctx:
             enforcer.process_per_change(_sign_record(bad_rej, SEED_OWNER), diff=diff, now_utc=T0)
         self.assertEqual(ctx.exception.code, "ceremony_class_mismatch")
 
-        # Reject asserting "privileged" without proposed_goal succeeds (no briefing_sha256 required on reject)
+        # Real v11 diff asserting "privileged" without proposed_goal succeeds!
         nonce_priv = enforcer.issue_per_change_nonce(
             proposed_sha256=prop_sha, ceremony_class="privileged", now_utc=T0
         )
@@ -608,7 +803,7 @@ class TestV11ApprovalEnforce(unittest.TestCase):
             AE.analyze_diff_classes(diff)
         self.assertEqual(ctx.exception.code, "missing_v11_goals_for_derivation")
 
-    def test_validate_goal_file_basics_enforces_v11_structural_invariants(self) -> None:
+    def test_v11_structural_validation_canonical_casefold_and_unhashable_json_safety(self) -> None:
         # 1. Non-launchd supervisor forbids v11 kinds
         bad_sup = _base_v11_goal(11, supervisor="systemd")
         with self.assertRaises(AE.MalformedRecordError) as ctx:
@@ -631,12 +826,40 @@ class TestV11ApprovalEnforce(unittest.TestCase):
 
         # 3. Unresolved Darwin alias rejected
         bad_alias = _base_v11_goal(11)
-        bad_alias["domains"]["docs"]["entries"]["file"]["/Volumes/Data/Users/alice/x"] = {
-            "state": "absent"
-        }
+        bad_alias["domains"]["docs"]["entries"]["file"]["/Volumes/Data/Users/alice/x"] = {"state": "absent"}
         with self.assertRaises(AE.MalformedRecordError) as ctx3:
             AE.validate_goal_file_basics(bad_alias, KEY_HOST)
         self.assertEqual(ctx3.exception.code, "darwin_alias")
+
+        # 4. Fable M3: U+0390 vs U+03AA + U+0301 collide under darwin_norm_key & validate_v11_goal_structure!
+        self.assertEqual(
+            V11C.darwin_norm_key("/Users/alice/Documents/\u0390"),
+            V11C.darwin_norm_key("/Users/alice/Documents/\u03aa\u0301"),
+        )
+        dup_apfs = _base_v11_goal(11)
+        dup_apfs["domains"]["docs"]["entries"]["file"]["/Users/alice/Documents/\u0390"] = {"state": "absent"}
+        dup_apfs["domains"]["docs"]["entries"]["file"]["/Users/alice/Documents/\u03aa\u0301"] = {"state": "absent"}
+        with self.assertRaises(AE.MalformedRecordError) as ctx4:
+            AE.validate_goal_file_basics(dup_apfs, KEY_HOST)
+        self.assertEqual(ctx4.exception.code, "duplicate_managed_path")
+
+        # 5. Astra M3: missing required device-trust buckets refused!
+        missing_trust = _base_v11_goal(11)
+        del missing_trust["domains"]["device-trust"]["entries"]["policy-tree"]
+        with self.assertRaises(AE.MalformedRecordError) as ctx5:
+            AE.validate_goal_file_basics(missing_trust, KEY_HOST)
+        self.assertEqual(ctx5.exception.code, "missing_trust_kinds")
+
+        # 6. Astra L1 / Fable L1: unhashable JSON values (list/dict) produce structured errors, NEVER TypeError/AttributeError!
+        bad_unhash = _base_v11_goal(11)
+        bad_unhash["domains"]["docs"]["entries"]["file"]["/Users/alice/Documents/notes.txt"]["conflict_policy"] = []
+        errs = V11C.validate_v11_goal_structure(bad_unhash)
+        self.assertTrue(any(code == "invalid_conflict_policy" for code, _ in errs))
+
+        bad_nested = {"domains": {"device-trust": []}}
+        self.assertIsNone(V11C.extract_supervisor_name(bad_nested))
+        errs2 = V11C.validate_v11_goal_structure(bad_nested)
+        self.assertTrue(errs2)
 
 
 if __name__ == "__main__":
