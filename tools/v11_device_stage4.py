@@ -211,8 +211,14 @@ def _fsync_fd(fd: int) -> None:
         try:
             fcntl.fcntl(fd, _F_FULLFSYNC)
             return
-        except OSError:
-            pass
+        except OSError as exc:
+            if exc.errno not in (
+                errno.ENOTSUP,
+                getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+                errno.EINVAL,
+                errno.ENOTTY,
+            ):
+                raise
     os.fsync(fd)
 
 

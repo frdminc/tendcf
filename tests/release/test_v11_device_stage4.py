@@ -4927,6 +4927,48 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
                 self.assertEqual(gens_sync_calls[0], 3)
                 self.assertEqual(os.listdir(gens_r11_dir), [])
 
+            # --- Astra R12 M1: Darwin F_FULLFSYNC EIO at fcntl (with working os.fsync) MUST NOT fall back & delete staged tree ---
+            if sys.platform == "darwin" and _V11S4._F_FULLFSYNC is not None:
+                st_r12_m1 = root / "st-r12-m1"
+                st_r12_m1.mkdir(mode=0o700)
+                os.chmod(st_r12_m1, 0o700)
+                _V11S4.stage_v11_release_content(st_r12_m1, m2_q)
+                gens_r12_dir = st_r12_m1 / "generations"
+                gens_r12_ino = os.lstat(gens_r12_dir).st_ino
+                real_v11_fcntl = _V11S4.fcntl.fcntl
+                fail_fullsync = [True]
+                fullsync_hits = [0]
+
+                def _eio_fullsync_fcntl(fd: int, cmd: int, *a: Any, **kw: Any) -> Any:
+                    if cmd == _V11S4._F_FULLFSYNC and real_fstat(fd).st_ino == gens_r12_ino:
+                        fullsync_hits[0] += 1
+                        if fail_fullsync[0]:
+                            raise OSError(errno.EIO, "simulated F_FULLFSYNC EIO")
+                    return real_v11_fcntl(fd, cmd, *a, **kw)
+
+                with mock.patch.object(_V11S4.fcntl, "fcntl", side_effect=_eio_fullsync_fcntl):
+                    # 1st attempt: F_FULLFSYNC raises EIO (os.fsync untouched) -> staged tree MUST stay at 0555!
+                    gc_r12_1 = _V11S4.gc_v11_content_store(st_r12_m1, keep_blob_shas=set(), keep_tree_shas=set())
+                    self.assertFalse(gc_r12_1["gc_complete"])
+                    self.assertEqual(gc_r12_1["removed_generations"], [])
+                    staged_r12 = [p for p in gens_r12_dir.iterdir() if p.name.startswith(f".gc-{stale_gen_name}-")]
+                    self.assertEqual(len(staged_r12), 1)
+                    self.assertEqual(stat.S_IMODE(os.lstat(staged_r12[0]).st_mode), 0o555)
+                    self.assertEqual((staged_r12[0] / "nested-sub" / "file.txt").read_bytes(), b"nested\n")
+                    # 2nd attempt: pre-retry F_FULLFSYNC raises EIO -> staged tree STILL untouched at 0555!
+                    gc_r12_2 = _V11S4.gc_v11_content_store(st_r12_m1, keep_blob_shas=set(), keep_tree_shas=set())
+                    self.assertFalse(gc_r12_2["gc_complete"])
+                    self.assertEqual(gc_r12_2["removed_generations"], [])
+                    self.assertEqual(fullsync_hits[0], 2)
+                    self.assertEqual(stat.S_IMODE(os.lstat(staged_r12[0]).st_mode), 0o555)
+                    self.assertEqual((staged_r12[0] / "nested-sub" / "file.txt").read_bytes(), b"nested\n")
+                    # 3rd attempt once fault clears -> deletes staged tree cleanly!
+                    fail_fullsync[0] = False
+                    gc_r12_3 = _V11S4.gc_v11_content_store(st_r12_m1, keep_blob_shas=set(), keep_tree_shas=set())
+                    self.assertTrue(gc_r12_3["gc_complete"], gc_r12_3)
+                    self.assertEqual(fullsync_hits[0], 3)
+                    self.assertEqual(os.listdir(gens_r12_dir), [])
+
             # --- Astra R9 M3: Equal st_dev + distinct Linux mnt_id refuses BEFORE first mkdir for file AND symlink ---
             st_m3 = root / "st-m3"
             st_m3.mkdir(mode=0o700)
