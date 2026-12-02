@@ -404,16 +404,33 @@ def _validate_ed25519_key(key: Any, *, label: str) -> str:
     return str(key)
 
 
+def _durable_fsync_fd(fd: int) -> None:
+    """Flush file or directory state to durable storage (`os.fsync` + Darwin `F_FULLFSYNC`)."""
+    os.fsync(fd)
+    fullsync = getattr(fcntl, "F_FULLFSYNC", None)
+    if fullsync is not None:
+        try:
+            fcntl.fcntl(fd, fullsync)
+        except OSError as exc:
+            if exc.errno not in (
+                errno.ENOTSUP,
+                getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+                errno.EINVAL,
+                errno.ENOTTY,
+            ):
+                raise
+
+
 def _fsync_fd_strict(fd: int, *, label: str) -> None:
     try:
-        os.fsync(fd)
+        _durable_fsync_fd(fd)
     except OSError as exc:
         raise DeviceValidateError(f"REFUSED: fsync failed for {label}: {exc}", code="io_error") from exc
 
 
 def _fsync_dir_fd_strict(fd: int, *, label: str) -> None:
     try:
-        os.fsync(fd)
+        _durable_fsync_fd(fd)
     except OSError as exc:
         if exc.errno == errno.EINVAL:
             return
@@ -677,7 +694,7 @@ def _ensure_owned_private_dir(path: Path, *, mode: int = 0o700, label: str = "di
             raise DeviceValidateError(f"REFUSED: {label} {path} ownership/type changed concurrently", code="integrity_error")
         os.fchmod(dfd, mode)
         if created_dirs:
-            os.fsync(dfd)
+            _durable_fsync_fd(dfd)
     except DeviceValidateError:
         raise
     except OSError as exc:
@@ -3807,7 +3824,7 @@ def _validate_anchor_path_and_parent_nonmutating(
         pfd = _open_owned_dir_fd(anc_parent, label="rollback anchor dir", require_private=True)
         try:
             os.fchmod(pfd, 0o700)
-            os.fsync(pfd)
+            _durable_fsync_fd(pfd)
         finally:
             os.close(pfd)
         _fsync_dir_strict(grandparent)
@@ -5679,7 +5696,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             if lexists and create_backup:
                 try:
                     os.link(lpath.name, backup_name, src_dir_fd=pfd, dst_dir_fd=pfd)
-                    os.fsync(pfd)
+                    _durable_fsync_fd(pfd)
                 except OSError as exc:
                     raise _AE.StoreRollbackError(
                         "anchor_preserve_failed",
@@ -7467,7 +7484,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             try:
                 try:
                     os.link(self.path.name, backup_name, src_dir_fd=pfd, dst_dir_fd=pfd)
-                    os.fsync(pfd)
+                    _durable_fsync_fd(pfd)
                 except OSError as exc:
                     raise _AE.StoreRollbackError(
                         "anchor_preserve_failed",
@@ -15858,8 +15875,8 @@ def _retire_and_remove_run_dir_at_dfd(
         # R34 M2: Require BOTH parent directories to synchronize durably BEFORE dismantling registration files!
         # If either fsync fails, return False immediately with `.run.lock` and `.tendcf-run-v2.json` intact.
         try:
-            os.fsync(ret_dfd)
-            os.fsync(ns_dfd)
+            _durable_fsync_fd(ret_dfd)
+            _durable_fsync_fd(ns_dfd)
         except OSError:
             if out_preserved is not None:
                 out_preserved["rel_path"] = f"{_RUN_STAGING_RETIRED_DIR}/{ret_name}"
@@ -15930,8 +15947,8 @@ def _reclaim_abandoned_run_staging_dirs(staging_ns: Path) -> list[dict[str, Any]
                     ret_names = []
                 if ret_names:
                     try:
-                        os.fsync(ret_dfd)
-                        os.fsync(ns_dfd)
+                        _durable_fsync_fd(ret_dfd)
+                        _durable_fsync_fd(ns_dfd)
                         ret_synced = True
                     except OSError:
                         ret_synced = False
@@ -16501,6 +16518,27 @@ def _stage_cfengine_runtime(
                             )
                         _assert_child_dir_same_mount(run_dfd, scratch_dfd, label=f"cf-key scratch dir {prep_name}")
                         os.fchmod(scratch_dfd, 0o700)
+                        # Pre-create CFEngine's standard workdir subdirectories strictly via pinned `scratch_dfd`
+                        # so real macOS `cf-key` does not invoke `mkdir("/.vol/<dev>")` (which XNU volfs rejects with EPERM).
+                        for _cf_sub in (
+                            "inputs",
+                            "bin",
+                            "outputs",
+                            "modules",
+                            "state",
+                            "ppkeys",
+                            "reports",
+                            "plugins",
+                            "log",
+                            "lastseen",
+                            "masterfiles",
+                        ):
+                            os.mkdir(_cf_sub, 0o700, dir_fd=scratch_dfd)
+                        _out_dfd = os.open("outputs", dflags, dir_fd=scratch_dfd)
+                        try:
+                            os.mkdir("spooled_reports", 0o700, dir_fd=_out_dfd)
+                        finally:
+                            os.close(_out_dfd)
                         scratch_ino = scratch_st.st_ino
                         # Durably register `cfkey_scratch_ino` in `.tendcf-run-v2.json` BEFORE publishing `.cfkey-init`!
                         if on_scratch_ino is not None:
@@ -17378,6 +17416,7 @@ def run_converge(
           handed_off_pin_pid: int | None = None
           pin_helper_reaper_assigned = False
           staging_retained = False
+          darwin_root_canonical_workdir = False
           try:
             cfg = _load_device_config(abs_state)
             hwm_path = abs_state / "hwm.json"
@@ -17863,6 +17902,7 @@ def run_converge(
                 # R36 M1 + R35 H1: On non-Linux platforms (Darwin volfs), verify direct `cf-agent`'s pre-validator
                 # (`cf-promises`) can actually open `child_wd_view` using pinned `GenericAgentArePromisesValid`
                 # semantics (`-b` omits `-c`, forwards `--ignore-preferred-augments`) BEFORE publishing outputs!
+                darwin_root_canonical_workdir = False
                 if is_cf_agent and sys.platform != "linux":
                     cf_promises_bin = cf_bins.get("cf-promises")
                     probe_argv = (
@@ -17893,10 +17933,84 @@ def run_converge(
                             code="integrity_error",
                         ) from exc
                     if probe_res.returncode != 0:
-                        raise DeviceValidateError(
-                            f"REFUSED: cf-agent/cf-promises cannot open inode-stable verified workdir {child_wd_view} on {sys.platform}",
-                            code="integrity_error",
-                        )
+                        # On real macOS, compiled CFEngine's `safe_open()` walks `/.vol/<dev>/<ino>` component-by-component
+                        # via `openat(open("/.vol"), "<dev>")`, which XNU volfs rejects with ENOENT. When running as root
+                        # (`euid == 0`), fall back ONLY to the kernel `F_GETPATH` canonical path of `run_dfd` after proving
+                        # every ancestor from `/` is root-owned non-group/world-writable and resolves to the exact pinned
+                        # `(run_ns_dev, run_dir_ino)`, and re-verify with `cf-promises` before publishing outputs.
+                        recovered_canon = False
+                        if sys.platform == "darwin" and os.geteuid() == 0 and run_dfd is not None:
+                            try:
+                                raw_gp = fcntl.fcntl(run_dfd, fcntl.F_GETPATH, b"\x00" * 1024)
+                            except OSError:
+                                raw_gp = b""
+                            if b"\x00" in raw_gp:
+                                canon_str = os.fsdecode(raw_gp.split(b"\x00", 1)[0])
+                                if canon_str.startswith("/"):
+                                    canon_path = Path(canon_str)
+                                    try:
+                                        cfd = _open_owned_dir_fd(
+                                            canon_path,
+                                            label="Darwin root canonical run workdir",
+                                            require_private=True,
+                                            check_privileged_ancestors=True,
+                                        )
+                                    except DeviceValidateError:
+                                        cfd = -1
+                                    if cfd >= 0:
+                                        try:
+                                            cst = os.fstat(cfd)
+                                            ident_ok = (
+                                                stat.S_ISDIR(cst.st_mode)
+                                                and cst.st_dev == run_ns_dev
+                                                and cst.st_ino == run_dir_ino
+                                            )
+                                        finally:
+                                            os.close(cfd)
+                                        if ident_ok:
+                                            canon_pol = canon_path / "policy"
+                                            canon_proj = canon_path / "data" / "host_specific.json"
+                                            canon_cmd, _, _, _, _ = _rewrite_run_command_args(
+                                                command,
+                                                policy_symlink=policy_symlink,
+                                                abs_pol=abs_pol,
+                                                run_policy_tree=canon_pol,
+                                                projection_out=projection_out,
+                                                abs_proj=abs_proj,
+                                                run_projection_file=canon_proj,
+                                                run_workdir=canon_path,
+                                                verified_policy_files=verified_policy_files,
+                                            )
+                                            canon_probe_argv = _build_cf_promises_prevalidate_argv(
+                                                cf_promises_bin, canon_cmd
+                                            )
+                                            if canon_probe_argv is not None:
+                                                canon_env = dict(os.environ)
+                                                canon_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = canon_str
+                                                try:
+                                                    canon_res = subprocess.run(
+                                                        canon_probe_argv,
+                                                        env=canon_env,
+                                                        stdout=subprocess.DEVNULL,
+                                                        stderr=subprocess.DEVNULL,
+                                                        close_fds=True,
+                                                        timeout=15.0,
+                                                        check=False,
+                                                    )
+                                                except (OSError, subprocess.TimeoutExpired):
+                                                    canon_res = None
+                                                if canon_res is not None and canon_res.returncode == 0:
+                                                    child_wd_view = canon_path
+                                                    child_pol_view = canon_pol
+                                                    child_proj_view = canon_proj
+                                                    child_cmd = canon_cmd
+                                                    darwin_root_canonical_workdir = True
+                                                    recovered_canon = True
+                        if not recovered_canon:
+                            raise DeviceValidateError(
+                                f"REFUSED: cf-agent/cf-promises cannot open inode-stable verified workdir {child_wd_view} on {sys.platform}",
+                                code="integrity_error",
+                            )
 
                 _atomic_write_file_strict(abs_proj, projection_bytes, mode=0o600, check_parent_owner=False)
                 if abs_pol is not None:
@@ -18543,6 +18657,8 @@ def run_converge(
               report["pin_helper_reaper_owner"] = "tendcf_reaper" if pin_helper_reaper_assigned else "caller"
           if preserved_ambiguous_staging:
               report["preserved_ambiguous_staging"] = preserved_ambiguous_staging
+          if darwin_root_canonical_workdir:
+              report["darwin_root_canonical_workdir"] = True
           return rc, report
 
 

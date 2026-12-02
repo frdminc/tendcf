@@ -26,6 +26,7 @@ import argparse
 import contextlib
 import dataclasses
 import datetime
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -296,6 +297,23 @@ def read_file_in_dir_nofollow(root_dir: Path, rel_parts: Sequence[str], *, max_b
         os.close(cur_fd)
 
 
+def _durable_fsync_fd(fd: int) -> None:
+    """Flush file or directory state to durable storage (`os.fsync` + Darwin `F_FULLFSYNC`)."""
+    os.fsync(fd)
+    fullsync = getattr(fcntl, "F_FULLFSYNC", None)
+    if fullsync is not None:
+        try:
+            fcntl.fcntl(fd, fullsync)
+        except OSError as exc:
+            if exc.errno not in (
+                errno.ENOTSUP,
+                getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+                errno.EINVAL,
+                errno.ENOTTY,
+            ):
+                raise
+
+
 def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o644) -> None:
     """Crash-safe atomic file write: temp alongside -> full-loop write -> fsync -> os.replace -> dir fsync."""
     parent = path.parent
@@ -310,13 +328,13 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o644) -> None:
             if n <= 0:
                 raise OSError("short write returning 0 bytes")
             written += n
-        os.fsync(fd)
+        _durable_fsync_fd(fd)
         os.close(fd)
         fd = -1
         os.replace(tmp_name, os.fspath(path))
         dir_fd = os.open(os.fspath(parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
-            os.fsync(dir_fd)
+            _durable_fsync_fd(dir_fd)
         finally:
             os.close(dir_fd)
     except BaseException:

@@ -491,10 +491,20 @@ sys.stdout.write(json.dumps({
 # Pure-stdlib guest helper to invoke real tendcf_validate.accept_release with a named crash boundary hook.
 # When the hook fires, it writes & fsyncs boundary.reached (and its directory) and blocks until host power-off.
 GUEST_BLOCKED_ACCEPT_PY = r"""
-import importlib.util, json, os, select, sys
+import errno, fcntl, importlib.util, json, os, select, sys
 from pathlib import Path
 
 tools_dir, state_dir, release_dir, record_path, proj_out, pol_link, boundary, marker_file = sys.argv[1:9]
+
+def fullsync(fd):
+    os.fsync(fd)
+    fs = getattr(fcntl, "F_FULLFSYNC", None)
+    if fs is not None:
+        try:
+            fcntl.fcntl(fd, fs)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EINVAL, errno.ENOTTY):
+                raise
 
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -512,13 +522,13 @@ def hit_boundary(name):
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.write(fd, (name + "\n").encode("ascii"))
-        os.fsync(fd)
+        fullsync(fd)
     finally:
         os.close(fd)
     os.replace(tmp, marker_file)
     dfd = os.open(os.path.dirname(marker_file), os.O_RDONLY)
     try:
-        os.fsync(dfd)
+        fullsync(dfd)
     finally:
         os.close(dfd)
     # Wait indefinitely for the host to pull virtual power (tart stop --timeout 0).
@@ -551,10 +561,19 @@ sys.stdout.write(json.dumps(res, sort_keys=True) + "\n")
 
 # Pure-stdlib guest helper to atomically write and fsync a root-owned file from stdin.
 GUEST_WRITE_FILE_PY = r"""
-import os, sys
+import errno, fcntl, os, sys
 p, mode_s = sys.argv[1], sys.argv[2]
 mode = int(mode_s, 8)
 data = sys.stdin.buffer.read()
+def fullsync(fd):
+    os.fsync(fd)
+    fs = getattr(fcntl, "F_FULLFSYNC", None)
+    if fs is not None:
+        try:
+            fcntl.fcntl(fd, fs)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EINVAL, errno.ENOTTY):
+                raise
 os.makedirs(os.path.dirname(p), mode=0o755, exist_ok=True)
 tmp = p + ".tmp"
 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
@@ -562,7 +581,7 @@ try:
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
         fh.flush()
-        os.fsync(fh.fileno())
+        fullsync(fh.fileno())
     os.chown(tmp, 0, 0)
     os.chmod(tmp, mode)
     os.replace(tmp, p)
@@ -571,9 +590,47 @@ finally:
         os.unlink(tmp)
 dfd = os.open(os.path.dirname(p), os.O_RDONLY)
 try:
-    os.fsync(dfd)
+    fullsync(dfd)
 finally:
     os.close(dfd)
+"""
+
+
+# Pure-stdlib guest helper to flush directory/file trees to APFS storage (F_FULLFSYNC).
+GUEST_FULLSYNC_TREE_PY = r"""
+import errno, fcntl, os, sys
+
+fs = getattr(fcntl, "F_FULLFSYNC", None)
+
+def sync_fd(fd):
+    os.fsync(fd)
+    if fs is not None:
+        try:
+            fcntl.fcntl(fd, fs)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EINVAL, errno.ENOTTY):
+                raise
+
+def sync_path(p):
+    if not os.path.exists(p) or os.path.islink(p):
+        return
+    fd = os.open(p, os.O_RDONLY)
+    try:
+        sync_fd(fd)
+    finally:
+        os.close(fd)
+
+for target in sys.argv[1:]:
+    if os.path.isdir(target) and not os.path.islink(target):
+        for root, dirs, files in os.walk(target):
+            for f in files:
+                sync_path(os.path.join(root, f))
+            sync_path(root)
+        parent = os.path.dirname(target.rstrip("/"))
+        if parent:
+            sync_path(parent)
+    else:
+        sync_path(target)
 """
 
 
@@ -588,7 +645,7 @@ def _create_sparse_anchor_disk(path: Path, size_bytes: int = ANCHOR_DISK_BYTES) 
 
 
 class DiskVm(drv.Vm):
-    """Subclass of state1_vm.Vm that attaches a dedicated secondary disk with sync=fsync."""
+    """Subclass of state1_vm.Vm attaching both root and secondary anchor disk with sync=full."""
 
     def __init__(self, ctx: drv.Ctx, name: str, anchor_disk: Path):
         super().__init__(ctx, name)
@@ -601,7 +658,8 @@ class DiskVm(drv.Vm):
             "tart",
             "run",
             "--no-graphics",
-            f"--disk={self.anchor_disk}:sync=fsync",
+            "--root-disk-opts=sync=full",
+            f"--disk={self.anchor_disk}:sync=full",
             self.name,
         ]
         self.ctx.err("$ " + shlex.join(argv) + f"   (log {log})")
@@ -678,6 +736,16 @@ def _stage_obs2_bundle(
     )
     if r2.rc != 0:
         raise drv.StepFail(f"chown staged obs2 tools failed (rc {r2.rc}): {drv.clip(r2.stderr, 200)}")
+    guest_python = f"{drv.FRAMEWORK_ROOT}/Versions/Current/bin/python3"
+    r3 = drv.rssh(
+        ctx,
+        t,
+        ["sudo", "-n", guest_python, "-I", "-S", "-B", "-", GUEST_WORK_ROOT],
+        input_bytes=GUEST_FULLSYNC_TREE_PY.encode("utf-8"),
+        timeout=60,
+    )
+    if r3.rc != 0:
+        raise drv.StepFail(f"fullsync staged obs2 tools failed (rc {r3.rc}): {drv.clip(r3.stderr, 200)}")
     return installer_stage, obs2_stage
 
 
@@ -758,6 +826,17 @@ class Obs2VmHost:
             raise drv.StepFail(
                 f"failed writing {path} in guest (rc {r.rc}): {drv.clip(r.stderr or r.stdout, 240)}"
             )
+
+    def fullsync_guest_paths(self, *paths: str) -> None:
+        r = drv.rssh(
+            self.ctx,
+            self.t,
+            ["sudo", "-n", self.guest_python, "-I", "-S", "-B", "-", *paths],
+            input_bytes=GUEST_FULLSYNC_TREE_PY.encode("utf-8"),
+            timeout=60,
+        )
+        if r.rc != 0:
+            raise drv.StepFail(f"fullsync failed for {paths!r} (rc {r.rc}): {drv.clip(r.stderr, 200)}")
 
     def pin_anchor_locator(self, anchor_path: str) -> None:
         self.write_guest_file(ANCHOR_LOCATOR_PATH, (anchor_path + "\n").encode("utf-8"), mode="0644")
@@ -1012,6 +1091,7 @@ class Obs2VmHost:
             ["sudo", "-n", "/bin/chmod", "0700", GUEST_WORK_ROOT, sc_root, sc["wd"], f"{sc['wd']}/data", anchor_dir],
             timeout=30,
         )
+        self.fullsync_guest_paths(sc_root, anchor_dir)
         self.pin_anchor_locator(sc["anchor_path"])
 
         # Step 9 init + configure-consent (real separate-disk anchor, NO TENDCF_ALLOW_SIMULATED_ANCHOR!)
@@ -1521,6 +1601,7 @@ def scenarios(rec: lib.Recorder, host: Obs2VmHost) -> None:
     # 10a: Simulate root-volume snapshot restore back to v1 while separate-disk anchor remains at v2!
     drv.rssh(host.ctx, host.t, ["sudo", "-n", "/bin/rm", "-rf", sc["state_dir"]], timeout=60)
     drv.rssh(host.ctx, host.t, ["sudo", "-n", "/bin/cp", "-pRP", snap_v1, sc["state_dir"]], timeout=60)
+    host.fullsync_guest_paths(sc["root"])
     host.hard_poweroff_and_cold_boot("REAL POWER-OFF after root-volume rollback to v1", obs_v2["boot_session_uuid"])
     obs_rb = host.observe("after cold boot with rolled-back state volume", sc)
     rec.check("separate-disk anchor detects digest mismatch after root rollback", False, obs_rb["store"]["anchor_digest_matches"])
@@ -1712,6 +1793,15 @@ def run_vm_obs2(
                 raise drv.StepFail(
                     f"tendcf-install.sh install failed (rc {inst.rc}): {drv.clip(inst.stderr or inst.stdout, 400)}"
                 )
+            sync_opt = drv.rssh(
+                ctx,
+                target,
+                ["sudo", "-n", guest_python, "-I", "-S", "-B", "-", drv.TENDCF_PREFIX],
+                input_bytes=GUEST_FULLSYNC_TREE_PY.encode("utf-8"),
+                timeout=120,
+            )
+            if sync_opt.rc != 0:
+                raise drv.StepFail(f"fullsync {drv.TENDCF_PREFIX} failed (rc {sync_opt.rc}): {drv.clip(sync_opt.stderr, 200)}")
 
             ver_r = drv.rssh(ctx, target, [f"{drv.TENDCF_PREFIX}/bin/cf-agent", "--version"], timeout=60)
             if ver_r.rc != 0:
@@ -1757,7 +1847,7 @@ def run_vm_obs2(
                     "real_components": [
                         f"disposable {os_label} VM ({golden} clone)",
                         "real abrupt VM power-offs (tart stop --timeout 0 / VZVirtualMachine.stop) and cold reboots",
-                        f"separate virtual APFS disk ({ANCHOR_VOLUME_MOUNT}, sync=fsync) pinned in {ANCHOR_LOCATOR_PATH}",
+                        f"separate virtual APFS disk ({ANCHOR_VOLUME_MOUNT}, sync=full; root disk sync=full) pinned in {ANCHOR_LOCATOR_PATH}",
                         "tools/tendcf_validate.py (init, propose, accept, reconcile --applied auto, status, run, recover-nonce, recover)",
                         "tools/approval_enforce.py, tools/tuf_release.py, tools/projector.py",
                         build_label,

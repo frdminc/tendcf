@@ -104,6 +104,14 @@ class FakeStep9Guest:
         if len(cmd) >= 6 and cmd[1:5] == ["-I", "-S", "-B", "-c"] and "ismount" in cmd[5]:
             return drv.Result(0, "", "")
 
+        # fullsync tree helper
+        if (
+            len(cmd) >= 6
+            and cmd[1:5] == ["-I", "-S", "-B", "-"]
+            and input_bytes == obs2_vm.GUEST_FULLSYNC_TREE_PY.encode("utf-8")
+        ):
+            return drv.Result(0, "", "")
+
         # format anchor disk
         if (
             len(cmd) >= 6
@@ -527,13 +535,13 @@ class TestVmObs2RebootInterrupt(unittest.TestCase):
             self.assertTrue(doc["vm_cleanup"]["removed"])
             self.assertIsNone(doc["vm_cleanup"]["error"])
             self.assertTrue(doc["cf_agent_is_pinned_build"])
-            # Initial boot + 9 cold reboots = 10 tart run invocations, ALL with --disk=<path>:sync=fsync
+            # Initial boot + 9 cold reboots = 10 tart run invocations, ALL with sync=full on root and anchor disk
             self.assertEqual(len(runner.tart_starts), 10)
             for argv in runner.tart_starts:
-                self.assertEqual(argv[:3], ["tart", "run", "--no-graphics"])
+                self.assertEqual(argv[:4], ["tart", "run", "--no-graphics", "--root-disk-opts=sync=full"])
                 self.assertTrue(
-                    argv[3].startswith("--disk=") and argv[3].endswith(":sync=fsync"),
-                    f"expected --disk=...:sync=fsync, got {argv!r}",
+                    argv[4].startswith("--disk=") and argv[4].endswith(":sync=full"),
+                    f"expected --disk=...:sync=full, got {argv!r}",
                 )
             # Tempdirs cleaned up
             self.assertEqual(list(state_dir.glob("obs2-work-*")), [])
@@ -646,9 +654,45 @@ class TestVmObs2RebootInterrupt(unittest.TestCase):
             "GUEST_FORMAT_ANCHOR_DISK_PY",
             "GUEST_BLOCKED_ACCEPT_PY",
             "GUEST_WRITE_FILE_PY",
+            "GUEST_FULLSYNC_TREE_PY",
         ):
             src = getattr(obs2_vm, name)
             compile(src, f"<{name}>", "exec")
+
+    def test_durable_fsync_calls_f_fullfsync_on_darwin_and_propagates_eio(self) -> None:
+        import errno as _errno
+        import fcntl as _fcntl
+
+        dv = lib.load_module("tendcf_vm_obs2_unit_dv", REPO / "tools" / "tendcf_validate.py")
+        ae = lib.load_module("tendcf_vm_obs2_unit_ae", REPO / "tools" / "approval_enforce.py")
+        tuf = lib.load_module("tendcf_vm_obs2_unit_tuf", REPO / "tools" / "tuf_release.py")
+
+        fullsync_const = getattr(_fcntl, "F_FULLFSYNC", None)
+        for mod in (dv, ae, tuf):
+            calls: list[tuple[str, int]] = []
+            with (
+                mock.patch.object(mod.os, "fsync", side_effect=lambda fd: calls.append(("fsync", fd))),
+                mock.patch.object(mod.fcntl, "fcntl", side_effect=lambda fd, op: calls.append(("fcntl", op))),
+            ):
+                mod._durable_fsync_fd(42)
+            self.assertEqual(calls[0], ("fsync", 42))
+            if fullsync_const is not None:
+                self.assertEqual(calls[1], ("fcntl", fullsync_const))
+
+            # Unsupported errno (ENOTSUP) falls back cleanly after os.fsync
+            if fullsync_const is not None:
+                with (
+                    mock.patch.object(mod.os, "fsync", return_value=None),
+                    mock.patch.object(mod.fcntl, "fcntl", side_effect=OSError(_errno.ENOTSUP, "not supported")),
+                ):
+                    mod._durable_fsync_fd(42)
+                # Real I/O error (EIO) MUST propagate!
+                with (
+                    mock.patch.object(mod.os, "fsync", return_value=None),
+                    mock.patch.object(mod.fcntl, "fcntl", side_effect=OSError(_errno.EIO, "disk failure")),
+                    self.assertRaises(OSError),
+                ):
+                    mod._durable_fsync_fd(42)
 
 
 if __name__ == "__main__":
