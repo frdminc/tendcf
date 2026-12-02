@@ -110,15 +110,17 @@ MAX_TOMBSTONE_CONTEXT_BYTES = 16 * 1024 * 1024
 MAX_RELEASE_V11_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_TREE_MEMBERS = 65536
 MAX_TREE_DEPTH = 64
-GEN_DIR_BASENAME_RE = re.compile(r"^sha256-([0-9a-f]{64})\Z")
-BLOB_BASENAME_RE = re.compile(r"^sha256-([0-9a-f]{64})\Z")
-TREE_TAR_BASENAME_RE = re.compile(r"^sha256-([0-9a-f]{64})\.tar\Z")
+GEN_DIR_BASENAME_RE = re.compile(r"\Asha256-([0-9a-f]{64})\Z")
+BLOB_BASENAME_RE = re.compile(r"\Asha256-([0-9a-f]{64})\Z")
+TREE_TAR_BASENAME_RE = re.compile(r"\Asha256-([0-9a-f]{64})\.tar\Z")
 _GEN_BIND_TMP_NAME_RE = _TUF.GEN_BIND_TMP_NAME_RE
+_PARENT_STAGE_DIRNAME = "parent-stage"
+_PARENT_STAGE_NAME_RE = re.compile(r"\Aparent-stage-[0-9]+-[0-9a-f]{16}\Z")
 
 DEV_PATH_UNBOUND_LABEL = "content not bound"
 SWEEP_REMOVAL_LABEL = "will be removed (skipped if repointed)"
-GENERATIONS_OWNER_FILENAME = ".tendcf-generations-owner.json"
-GENERATIONS_BIND_JOURNAL_FILENAME = ".generations-bind-journal.json"
+GENERATIONS_OWNER_FILENAME = _TUF.GENERATIONS_OWNER_FILENAME
+GENERATIONS_BIND_JOURNAL_FILENAME = _TUF.GENERATIONS_BIND_JOURNAL_FILENAME
 TOMBSTONE_CONTEXT_FILENAME = "v11-tombstone-context.json"
 
 
@@ -275,17 +277,6 @@ def _open_trusted_root_dfd(path: Path, *, label: str, require_private: bool = Fa
         raise
 
 
-def _assert_no_state_gens_overlap(state_dir: Path, generations_root: Path) -> None:
-    """Reject ancestor overlap between `state_dir` and external `generations_root` in BOTH directions (H3)."""
-    s_real = Path(os.path.realpath(os.fspath(state_dir)))
-    g_real = Path(os.path.realpath(os.fspath(generations_root)))
-    if g_real == s_real or g_real.is_relative_to(s_real) or s_real.is_relative_to(g_real):
-        raise V11Stage4Error(
-            f"external generations_root {generations_root!r} overlaps state_dir {state_dir!r}",
-            code="generations_root_overlap",
-        )
-
-
 def bind_external_generations_root(
     state_dir: Path,
     generations_root: Path,
@@ -372,7 +363,7 @@ def _open_or_create_subdir_at_dfd(
         raise
 
 
-def _atomic_write_bytes_at_dfd(dfd: int, filename: str, data: bytes, *, mode: int = 0o444) -> None:
+def _atomic_write_bytes_at_dfd(dfd: int, filename: str, data: bytes, *, mode: int = 0o444) -> os.stat_result:
     if "/" in filename or filename in ("", ".", ".."):
         raise V11Stage4Error(f"invalid filename {filename!r}", code="invalid_path")
     tmp_name = f".tmp-{filename}-{os.getpid()}-{secrets.token_hex(6)}"
@@ -388,6 +379,7 @@ def _atomic_write_bytes_at_dfd(dfd: int, filename: str, data: bytes, *, mode: in
             written += n
         os.fchmod(fd, mode)
         _fsync_fd(fd)
+        st_written = os.fstat(fd)
     except BaseException:
         try:
             os.close(fd)
@@ -400,6 +392,7 @@ def _atomic_write_bytes_at_dfd(dfd: int, filename: str, data: bytes, *, mode: in
     os.close(fd)
     os.replace(tmp_name, filename, src_dir_fd=dfd, dst_dir_fd=dfd)
     _fsync_fd(dfd)
+    return st_written
 
 
 def _read_regular_file_at_dfd_with_stat(
@@ -1223,8 +1216,7 @@ def verify_and_quarantine_v11_targets(
             if not hmac.compare_digest(actual_hex, bhex) or not hmac.compare_digest(actual_hex, tentry.sha256):
                 raise V11Stage4Error(f"blob {tpath} digest mismatch", code="blob_digest_mismatch")
             if q_blobs_dfd is not None and q_blobs_st is not None:
-                _atomic_write_bytes_at_dfd(q_blobs_dfd, fname, raw, mode=0o444)
-                fst = os.lstat(fname, dir_fd=q_blobs_dfd)
+                fst = _atomic_write_bytes_at_dfd(q_blobs_dfd, fname, raw, mode=0o444)
                 qp = q_blobs_path / fname
                 q_blob_paths[bsha] = os.fspath(qp)
                 q_blob_ids[bsha] = (fname, q_blobs_st.st_dev, q_blobs_st.st_ino, fst.st_dev, fst.st_ino)
@@ -1258,8 +1250,7 @@ def verify_and_quarantine_v11_targets(
                 retain_payloads=False,
             )
             if q_trees_dfd is not None and q_trees_st is not None:
-                _atomic_write_bytes_at_dfd(q_trees_dfd, tname, raw, mode=0o444)
-                fst = os.lstat(tname, dir_fd=q_trees_dfd)
+                fst = _atomic_write_bytes_at_dfd(q_trees_dfd, tname, raw, mode=0o444)
                 qp = q_trees_path / tname
                 q_tree_paths[tsha] = os.fspath(qp)
                 q_tree_ids[tsha] = (tname, q_trees_st.st_dev, q_trees_st.st_ino, fst.st_dev, fst.st_ino)
@@ -1730,14 +1721,21 @@ def stage_v11_release_content(
 
         _assert_live_dir_identity(state_dir, state_st, label="state_dir")
 
-        # Fable R6 L3 + Astra R7 M1: Unlink ONLY pinned, identity-verified quarantine entries via their pinned dir_fd!
+        # Fable R6 L3 + Astra R7 M1 + Astra R8 L1: Claim each verified quarantine leaf under a private name in the
+        # pinned dir_fd, re-verify its exact (st_dev, st_ino), and unlink ONLY the verified claim (preserving any
+        # ambiguous claim untouched so a concurrent replacement can never be unlinked!).
         synced_q_dfds: set[int] = set()
         for q_sub_dfd, leaf_name, exp_dev, exp_ino in verified_q_cleanups:
+            claim_name = f".qclaim-{os.getpid()}-{secrets.token_hex(6)}"
             try:
-                lst = os.lstat(leaf_name, dir_fd=q_sub_dfd)
-                if stat.S_ISREG(lst.st_mode) and lst.st_dev == exp_dev and lst.st_ino == exp_ino:
-                    os.unlink(leaf_name, dir_fd=q_sub_dfd)
-                    synced_q_dfds.add(q_sub_dfd)
+                ok_claim, _claim_err = _renameat_noreplace(q_sub_dfd, leaf_name, q_sub_dfd, claim_name)
+                if not ok_claim:
+                    continue
+                cst = os.lstat(claim_name, dir_fd=q_sub_dfd)
+                if stat.S_ISREG(cst.st_mode) and cst.st_dev == exp_dev and cst.st_ino == exp_ino:
+                    os.unlink(claim_name, dir_fd=q_sub_dfd)
+                # If identity disagrees, preserve claim_name untouched rather than unlinking an unverified inode!
+                synced_q_dfds.add(q_sub_dfd)
             except OSError:
                 pass
         for q_sub_dfd in synced_q_dfds:
@@ -2408,118 +2406,114 @@ def open_parent_nofollow_verified(
                         f"creating parent {next_kernel!r} escalated to privileged surface (R20/H3)",
                         code="aliased_privileged_path",
                     )
-                # Fable R6 M1 + Astra R7 H1 / Fable R7 N1: When creating missing ordinary-scope parent dirs as root,
+                # Astra R8 M2: Enforce the existing same-filesystem requirement at the FIRST missing parent BEFORE
+                # creating any directory or touching credentials (leaf publication already requires same-FS!).
+                cur_st = os.fstat(cur_fd)
+                try:
+                    state_st_chk = os.lstat(os.fspath(state_dir))
+                except OSError as exc:
+                    raise V11Stage4Error(f"cannot inspect state_dir {state_dir!r}: {exc}", code="integrity_error") from exc
+                if cur_st.st_dev != state_st_chk.st_dev:
+                    raise V11Stage4Error(
+                        f"parent {next_kernel!r} is on a different filesystem than state_dir (EXDEV)",
+                        code="cross_device_unsupported",
+                    )
+
+                # Fable R6 M1 + Astra R7 H1 / R8 M1 / M2: When creating missing ordinary-scope parent dirs as root,
                 # NEVER create a root-owned dir under the user-writable parent and later fchown it by name!
-                # Prepare, fchown, fchmod, and fsync inside validator-controlled 0700 staging (<state_dir>/claims/)
-                # and publish atomically with no-replace (RENAME_EXCL / RENAME_NOREPLACE); treat competing EEXIST
-                # as an existing directory WITHOUT changing its ownership, and verify published inode identity.
+                # Prepare, fchown, fchmod, and fsync inside dedicated recoverable validator-controlled 0700 staging
+                # (<state_dir>/parent-stage/) and publish atomically with no-replace (RENAME_EXCL / RENAME_NOREPLACE);
+                # sync BOTH source and destination dirs on publish; handle competing EEXIST without changing ownership.
                 if (
                     not declared_priv
                     and parent_uid is not None
                     and parent_gid is not None
                     and os.geteuid() == 0
                 ):
-                    cur_st = os.fstat(cur_fd)
                     st_root_dfd, st_root_st, st_root_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
-                    claims_dfd: int | None = None
+                    pstage_dfd: int | None = None
                     try:
-                        claims_dfd, claims_st = _open_or_create_subdir_at_dfd(
+                        pstage_dfd, pstage_st = _open_or_create_subdir_at_dfd(
                             st_root_dfd,
-                            "claims",
+                            _PARENT_STAGE_DIRNAME,
                             mode=0o700,
                             expected_dev=st_root_st.st_dev,
                             expected_mnt_id=st_root_mnt,
-                            label="claims",
+                            label=_PARENT_STAGE_DIRNAME,
                         )
-                        if cur_st.st_dev == claims_st.st_dev:
-                            stage_name = f".parent-stage-{os.getpid()}-{secrets.token_hex(8)}"
-                            os.mkdir(stage_name, 0o700, dir_fd=claims_dfd)
-                            stage_published = False
+                        if cur_st.st_dev != pstage_st.st_dev:
+                            raise V11Stage4Error(
+                                f"parent {next_kernel!r} is on a different filesystem than state_dir (EXDEV)",
+                                code="cross_device_unsupported",
+                            )
+                        stage_name = f"parent-stage-{os.getpid()}-{secrets.token_hex(8)}"
+                        os.mkdir(stage_name, 0o700, dir_fd=pstage_dfd)
+                        stage_published = False
+                        try:
+                            sfd = os.open(stage_name, _O_DIR_NOFOLLOW, dir_fd=pstage_dfd)
                             try:
-                                sfd = os.open(stage_name, _O_DIR_NOFOLLOW, dir_fd=claims_dfd)
-                                try:
-                                    staged_st = os.fstat(sfd)
-                                    os.fchown(sfd, parent_uid, parent_gid)
-                                    os.fchmod(sfd, parent_mode)
-                                    _fsync_fd(sfd)
-                                finally:
-                                    os.close(sfd)
-                                _fsync_fd(claims_dfd)
-                                ok_pub, pub_err = _renameat_noreplace(claims_dfd, stage_name, cur_fd, comp)
-                                if ok_pub:
-                                    stage_published = True
-                                    _fsync_fd(cur_fd)
-                                    nxt_fd = os.open(comp, _O_DIR_NOFOLLOW, dir_fd=cur_fd)
-                                    nst = os.fstat(nxt_fd)
-                                    if (
-                                        not stat.S_ISDIR(nst.st_mode)
-                                        or nst.st_dev != staged_st.st_dev
-                                        or nst.st_ino != staged_st.st_ino
-                                    ):
-                                        os.close(nxt_fd)
-                                        raise V11Stage4Error(
-                                            f"published parent {next_kernel!r} identity changed immediately after no-replace publication",
-                                            code="parent_symlink_escape",
-                                        )
-                                elif pub_err in (errno.EEXIST, errno.ENOTEMPTY):
-                                    # Competing destination appeared concurrently: handle as existing entry WITHOUT changing its ownership!
-                                    try:
-                                        nxt_fd = os.open(comp, _O_DIR_NOFOLLOW, dir_fd=cur_fd)
-                                    except OSError as exc:
-                                        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                                            raise V11Stage4Error(
-                                                f"competing parent component /{'/'.join(walked + [comp])} is a symlink or non-directory (R20)",
-                                                code="parent_symlink_escape",
-                                            ) from exc
-                                        raise V11Stage4Error(
-                                            f"failed opening competing parent component {comp!r}: {exc}", code="io_error"
-                                        ) from exc
-                                elif pub_err in (errno.ENOSYS, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.EINVAL):
-                                    raise V11Stage4Error(
-                                        f"filesystem for {next_kernel!r} does not support atomic no-replace parent publication (errno={pub_err})",
-                                        code="noreplace_unsupported",
-                                    )
-                                else:
-                                    raise V11Stage4Error(
-                                        f"no-replace parent publication failed for {next_kernel!r}: {os.strerror(pub_err)} (errno={pub_err})",
-                                        code="io_error",
-                                    )
+                                staged_st = os.fstat(sfd)
+                                os.fchown(sfd, parent_uid, parent_gid)
+                                os.fchmod(sfd, parent_mode)
+                                _fsync_fd(sfd)
                             finally:
-                                if not stage_published:
-                                    try:
-                                        os.rmdir(stage_name, dir_fd=claims_dfd)
-                                        _fsync_fd(claims_dfd)
-                                    except OSError:
-                                        pass
-                        else:
-                            # Cross-filesystem parent creation (EXDEV): create atomically under target user's euid/egid
-                            # when running as real root so no root-owned window or post-hoc fchown ever occurs.
-                            if os.getuid() != 0:
+                                os.close(sfd)
+                            _fsync_fd(pstage_dfd)
+                            ok_pub, pub_err = _renameat_noreplace(pstage_dfd, stage_name, cur_fd, comp)
+                            if ok_pub:
+                                stage_published = True
+                                _fsync_fd(pstage_dfd)
+                                _fsync_fd(cur_fd)
+                                nxt_fd = os.open(comp, _O_DIR_NOFOLLOW, dir_fd=cur_fd)
+                                nst = os.fstat(nxt_fd)
+                                if (
+                                    not stat.S_ISDIR(nst.st_mode)
+                                    or nst.st_dev != staged_st.st_dev
+                                    or nst.st_ino != staged_st.st_ino
+                                ):
+                                    os.close(nxt_fd)
+                                    raise V11Stage4Error(
+                                        f"published parent {next_kernel!r} identity changed immediately after no-replace publication",
+                                        code="parent_symlink_escape",
+                                    )
+                            elif pub_err in (errno.EEXIST, errno.ENOTEMPTY):
+                                # Competing destination appeared concurrently: handle as existing entry WITHOUT changing its ownership!
+                                try:
+                                    nxt_fd = os.open(comp, _O_DIR_NOFOLLOW, dir_fd=cur_fd)
+                                except OSError as exc:
+                                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                                        raise V11Stage4Error(
+                                            f"competing parent component /{'/'.join(walked + [comp])} is a symlink or non-directory (R20)",
+                                            code="parent_symlink_escape",
+                                        ) from exc
+                                    raise V11Stage4Error(
+                                        f"failed opening competing parent component {comp!r}: {exc}", code="io_error"
+                                    ) from exc
+                            elif pub_err == errno.EXDEV:
                                 raise V11Stage4Error(
-                                    f"parent {next_kernel!r} is on a different filesystem than state_dir (EXDEV)",
+                                    f"parent {next_kernel!r} cannot be published across mount/quota boundary (EXDEV)",
                                     code="cross_device_unsupported",
                                 )
-                            orig_egid = os.getegid()
-                            try:
-                                os.setegid(parent_gid)
-                                os.seteuid(parent_uid)
-                                try:
-                                    os.mkdir(comp, parent_mode, dir_fd=cur_fd)
-                                except FileExistsError:
-                                    pass
-                            except OSError as exc:
+                            elif pub_err in (errno.ENOSYS, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.EINVAL):
                                 raise V11Stage4Error(
-                                    f"cross-filesystem ordinary parent creation failed for {next_kernel!r}: {exc}",
+                                    f"filesystem for {next_kernel!r} does not support atomic no-replace parent publication (errno={pub_err})",
+                                    code="noreplace_unsupported",
+                                )
+                            else:
+                                raise V11Stage4Error(
+                                    f"no-replace parent publication failed for {next_kernel!r}: {os.strerror(pub_err)} (errno={pub_err})",
                                     code="io_error",
-                                ) from exc
-                            finally:
-                                os.seteuid(0)
-                                os.setegid(orig_egid)
-                            _fsync_fd(cur_fd)
-                            nxt_fd = os.open(comp, _O_DIR_NOFOLLOW, dir_fd=cur_fd)
+                                )
+                        finally:
+                            if not stage_published:
+                                try:
+                                    os.rmdir(stage_name, dir_fd=pstage_dfd)
+                                    _fsync_fd(pstage_dfd)
+                                except OSError:
+                                    pass
                     finally:
-                        if claims_dfd is not None:
-                            os.close(claims_dfd)
+                        if pstage_dfd is not None:
+                            os.close(pstage_dfd)
                         os.close(st_root_dfd)
                 else:
                     try:
@@ -3000,7 +2994,79 @@ def _reconcile_interrupted_claims(
 
     state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
     claims_dfd: int | None = None
+    pstage_dfd: int | None = None
     try:
+        # Astra R8 M1 / Fable R8 L1: Reconcile interrupted unpublished directories under dedicated <state_dir>/parent-stage/!
+        # Works even when fchown already transferred the empty staged dir to the target user before interruption;
+        # preserves any non-empty or unexpected entry and refuses cleanly.
+        pstage_present = False
+        try:
+            os.lstat(_PARENT_STAGE_DIRNAME, dir_fd=state_dfd)
+            pstage_present = True
+        except FileNotFoundError:
+            pstage_present = False
+        except OSError as exc:
+            raise V11Stage4Error(f"cannot inspect validator parent-stage directory: {exc}", code="integrity_error") from exc
+        if pstage_present:
+            pstage_dfd, _pst = _open_or_create_subdir_at_dfd(
+                state_dfd,
+                _PARENT_STAGE_DIRNAME,
+                mode=0o700,
+                expected_dev=state_st.st_dev,
+                expected_mnt_id=state_mnt,
+                label=_PARENT_STAGE_DIRNAME,
+                create=False,
+            )
+            for ps_name in sorted(os.listdir(pstage_dfd)):
+                if _PARENT_STAGE_NAME_RE.fullmatch(ps_name) is None:
+                    raise V11Stage4Error(
+                        f"unexpected entry {ps_name!r} in validator parent-stage directory",
+                        code="pending_claim_recovery_required",
+                    )
+                try:
+                    est = os.lstat(ps_name, dir_fd=pstage_dfd)
+                except OSError as exc:
+                    raise V11Stage4Error(
+                        f"cannot inspect parent-stage entry {ps_name!r}: {exc}",
+                        code="pending_claim_recovery_required",
+                    ) from exc
+                if not stat.S_ISDIR(est.st_mode) or est.st_dev != state_st.st_dev:
+                    raise V11Stage4Error(
+                        f"parent-stage entry {ps_name!r} is not a same-device directory; preserving",
+                        code="pending_claim_recovery_required",
+                    )
+                try:
+                    entry_fd = os.open(ps_name, _O_DIR_NOFOLLOW, dir_fd=pstage_dfd)
+                except OSError as exc:
+                    raise V11Stage4Error(
+                        f"cannot open parent-stage entry {ps_name!r}: {exc}",
+                        code="pending_claim_recovery_required",
+                    ) from exc
+                try:
+                    _assert_same_mount(state_st.st_dev, state_mnt, entry_fd, label=f"{_PARENT_STAGE_DIRNAME}/{ps_name}")
+                    ps_children = os.listdir(entry_fd)
+                except OSError as exc:
+                    raise V11Stage4Error(
+                        f"cannot inspect contents of parent-stage entry {ps_name!r}: {exc}",
+                        code="pending_claim_recovery_required",
+                    ) from exc
+                finally:
+                    os.close(entry_fd)
+                if ps_children:
+                    raise V11Stage4Error(
+                        f"parent-stage entry {ps_name!r} is non-empty ({ps_children!r}); preserving",
+                        code="pending_claim_recovery_required",
+                    )
+                try:
+                    os.rmdir(ps_name, dir_fd=pstage_dfd)
+                    _fsync_fd(pstage_dfd)
+                except OSError as exc:
+                    raise V11Stage4Error(
+                        f"failed removing empty parent-stage entry {ps_name!r}: {exc}",
+                        code="pending_claim_recovery_required",
+                    ) from exc
+                recovered.append(f"cleaned_parent_stage:{ps_name}")
+
         # M3: ONLY return empty on verified FileNotFoundError! Propagate ownership/mode/mount/IO errors before mutation!
         try:
             os.lstat("claims", dir_fd=state_dfd)
@@ -3259,6 +3325,8 @@ def _reconcile_interrupted_claims(
             finally:
                 os.close(slot_dfd)
     finally:
+        if pstage_dfd is not None:
+            os.close(pstage_dfd)
         if claims_dfd is not None:
             os.close(claims_dfd)
         os.close(state_dfd)
@@ -4346,6 +4414,43 @@ def gc_v11_content_store(
     quarantine_gc_errors: list[dict[str, str]] = []
 
     state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+
+    def _open_optional_gc_subdir(
+        parent_dfd: int,
+        sub_name: str,
+        *,
+        mode: int,
+        label: str,
+        also_quarantine: bool = False,
+    ) -> int:
+        try:
+            os.lstat(sub_name, dir_fd=parent_dfd)
+        except FileNotFoundError:
+            return -1
+        except OSError as exc:
+            err_rec = {"path": label, "error": str(exc)}
+            gc_errors.append(err_rec)
+            if also_quarantine:
+                quarantine_gc_errors.append(err_rec)
+            return -1
+        try:
+            sub_dfd, _sst = _open_or_create_subdir_at_dfd(
+                parent_dfd,
+                sub_name,
+                mode=mode,
+                expected_dev=state_st.st_dev,
+                expected_mnt_id=state_mnt,
+                label=label,
+                create=False,
+            )
+            return sub_dfd
+        except (V11Stage4Error, OSError) as exc:
+            err_rec = {"path": label, "error": str(exc)}
+            gc_errors.append(err_rec)
+            if also_quarantine:
+                quarantine_gc_errors.append(err_rec)
+            return -1
+
     try:
         # 1. Generations GC (H3/M2/M5: ALWAYS take external branch when configured & fail closed if missing/invalid!)
         if generations_root is not None:
@@ -4357,7 +4462,12 @@ def gc_v11_content_store(
                         code="generations_root_owner_mismatch",
                     )
                 verify_external_generations_root_owner(g_dfd, state_dir, state_st, generations_root=generations_root)
-                for name in sorted(os.listdir(g_dfd)):
+                try:
+                    g_names = sorted(os.listdir(g_dfd))
+                except OSError as exc:
+                    gc_errors.append({"path": "generations", "error": str(exc)})
+                    g_names = []
+                for name in g_names:
                     m = GEN_DIR_BASENAME_RE.match(name)
                     if m and m.group(1) not in keep_tree_hex:
                         if _rmtree_at_dfd_readonly(g_dfd, name, expected_dev=g_st.st_dev, expected_mnt_id=g_mnt):
@@ -4367,16 +4477,15 @@ def gc_v11_content_store(
             finally:
                 os.close(g_dfd)
         else:
-            try:
-                g_dfd, g_st = _open_or_create_subdir_at_dfd(
-                    state_dfd, "generations", mode=0o755, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
-                    label="generations", create=False,
-                )
-            except V11Stage4Error:
-                g_dfd = -1
+            g_dfd = _open_optional_gc_subdir(state_dfd, "generations", mode=0o755, label="generations")
             if g_dfd >= 0:
                 try:
-                    for name in sorted(os.listdir(g_dfd)):
+                    try:
+                        g_names = sorted(os.listdir(g_dfd))
+                    except OSError as exc:
+                        gc_errors.append({"path": "generations", "error": str(exc)})
+                        g_names = []
+                    for name in g_names:
                         m = GEN_DIR_BASENAME_RE.match(name)
                         if m and m.group(1) not in keep_tree_hex:
                             if _rmtree_at_dfd_readonly(g_dfd, name, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt):
@@ -4386,17 +4495,16 @@ def gc_v11_content_store(
                 finally:
                     os.close(g_dfd)
 
-        # 2. Retained tree tars GC (Astra R7 L3: match exact canonical sha256-<64-hex>.tar only!)
-        try:
-            t_dfd, _tst = _open_or_create_subdir_at_dfd(
-                state_dfd, "trees", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
-                label="trees", create=False,
-            )
-        except V11Stage4Error:
-            t_dfd = -1
+        # 2. Retained tree tars GC (Astra R7 L3 + R8 M4: exact canonical names & honest open/listdir error reporting!)
+        t_dfd = _open_optional_gc_subdir(state_dfd, "trees", mode=0o700, label="trees")
         if t_dfd >= 0:
             try:
-                for name in sorted(os.listdir(t_dfd)):
+                try:
+                    t_names = sorted(os.listdir(t_dfd))
+                except OSError as exc:
+                    gc_errors.append({"path": "trees", "error": str(exc)})
+                    t_names = []
+                for name in t_names:
                     m = TREE_TAR_BASENAME_RE.match(name)
                     if m and m.group(1) not in keep_tree_hex:
                         try:
@@ -4407,16 +4515,15 @@ def gc_v11_content_store(
                 os.close(t_dfd)
 
         # 3. Blobs GC
-        try:
-            b_dfd, _bst = _open_or_create_subdir_at_dfd(
-                state_dfd, "blobs", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
-                label="blobs", create=False,
-            )
-        except V11Stage4Error:
-            b_dfd = -1
+        b_dfd = _open_optional_gc_subdir(state_dfd, "blobs", mode=0o700, label="blobs")
         if b_dfd >= 0:
             try:
-                for name in sorted(os.listdir(b_dfd)):
+                try:
+                    b_names = sorted(os.listdir(b_dfd))
+                except OSError as exc:
+                    gc_errors.append({"path": "blobs", "error": str(exc)})
+                    b_names = []
+                for name in b_names:
                     m = BLOB_BASENAME_RE.match(name)
                     if m and m.group(1) not in keep_blob_hex:
                         try:
@@ -4426,28 +4533,27 @@ def gc_v11_content_store(
                             gc_errors.append({"path": f"blobs/{name}", "error": str(exc)})
             finally:
                 os.close(b_dfd)
-        # 4. Quarantine GC (Fable R6 L3 + Astra R7 L3: exact canonical names only; report unlink failures honestly!)
+        # 4. Quarantine GC (Fable R6 L3 + Astra R7 L3 + R8 M4: exact canonical names & honest open/listdir/unlink errors!)
         if sweep_quarantine:
-            try:
-                q_dfd, _qst = _open_or_create_subdir_at_dfd(
-                    state_dfd, "quarantine", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
-                    label="quarantine", create=False,
-                )
-            except V11Stage4Error:
-                q_dfd = -1
+            q_dfd = _open_optional_gc_subdir(
+                state_dfd, "quarantine", mode=0o700, label="quarantine", also_quarantine=True
+            )
             if q_dfd >= 0:
                 try:
                     for sub, pat in (("blobs", BLOB_BASENAME_RE), ("trees", TREE_TAR_BASENAME_RE)):
-                        try:
-                            s_dfd, _sst = _open_or_create_subdir_at_dfd(
-                                q_dfd, sub, mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
-                                label=f"quarantine/{sub}", create=False,
-                            )
-                        except V11Stage4Error:
-                            s_dfd = -1
+                        s_dfd = _open_optional_gc_subdir(
+                            q_dfd, sub, mode=0o700, label=f"quarantine/{sub}", also_quarantine=True
+                        )
                         if s_dfd >= 0:
                             try:
-                                for name in sorted(os.listdir(s_dfd)):
+                                try:
+                                    s_names = sorted(os.listdir(s_dfd))
+                                except OSError as exc:
+                                    err_rec = {"path": f"quarantine/{sub}", "error": str(exc)}
+                                    quarantine_gc_errors.append(err_rec)
+                                    gc_errors.append(err_rec)
+                                    s_names = []
+                                for name in s_names:
                                     if pat.match(name) is None:
                                         continue
                                     try:
@@ -4824,7 +4930,11 @@ def run_v11_doctor(
         st_dfd_doc = -1
     if st_dfd_doc >= 0:
         try:
-            for sub_name, is_failing_entry in (("claims", True), ("backups", False)):
+            for sub_name, failing_code, failing_desc in (
+                ("claims", "interrupted_claim_slot", "interrupted claim slot awaiting recovery"),
+                (_PARENT_STAGE_DIRNAME, "interrupted_parent_stage", "interrupted parent staging dir awaiting recovery"),
+                ("backups", None, ""),
+            ):
                 try:
                     os.lstat(sub_name, dir_fd=st_dfd_doc)
                 except FileNotFoundError:
@@ -4862,13 +4972,13 @@ def run_v11_doctor(
                 try:
                     for entry_name in sorted(os.listdir(sub_dfd)):
                         epath = os.fspath(state_dir / sub_name / entry_name)
-                        if is_failing_entry:
+                        if failing_code is not None:
                             findings.append(
                                 {
-                                    "code": "interrupted_claim_slot",
+                                    "code": failing_code,
                                     "domain": "device-trust",
                                     "path": epath,
-                                    "detail": f"interrupted claim slot awaiting recovery: {sub_name}/{entry_name}",
+                                    "detail": f"{failing_desc}: {sub_name}/{entry_name}",
                                 }
                             )
                         else:
@@ -4887,7 +4997,7 @@ def run_v11_doctor(
         finally:
             os.close(st_dfd_doc)
 
-    # Target-based comprehensive extra-entry detection (D4 + Astra R7 L2)
+    # Target-based comprehensive extra-entry detection (D4 + Astra R7 L2 + Astra R8 L3)
     for _norm_dir, wdir in sorted(comprehensive_watched_dirs.items()):
         if wdir == "/":
             continue
@@ -4918,12 +5028,18 @@ def run_v11_doctor(
                     continue
                 try:
                     cst = os.lstat(child, dir_fd=dfd)
-                except OSError:
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    findings.append({"code": "io_error", "domain": "comprehensive", "path": cpath, "detail": str(exc)})
                     continue
                 if stat.S_ISLNK(cst.st_mode):
                     try:
                         ct = os.readlink(child, dir_fd=dfd)
-                    except OSError:
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        findings.append({"code": "io_error", "domain": "comprehensive", "path": cpath, "detail": str(exc)})
                         continue
                     if is_target_inside_generations_root(ct, state_dir, generations_root=generations_root):
                         findings.append(

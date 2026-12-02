@@ -178,7 +178,7 @@ SUPPORTED_GOAL_SCHEMA_VERSIONS = frozenset({9, 11})
 ALLOWED_DEVICE_MAX_SCHEMA_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 11})
 MAX_GOAL_FILE_BYTES = 5 * 1024 * 1024
 MAX_TOMBSTONE_CONTEXT_BYTES = 16 * 1024 * 1024
-_GEN_BIND_TMP_NAME_RE = re.compile(r"^\.tendcf-generations-owner\.tmp-[0-9]+-[0-9]+-[0-9]+-[0-9a-f]{12}\Z")
+_GEN_BIND_TMP_NAME_RE = _TUF.GEN_BIND_TMP_NAME_RE
 MAX_APPROVAL_RECORD_BYTES = 1024 * 1024
 MAX_BUNDLE_BYTES = 128 * 1024 * 1024
 MAX_BUNDLE_MEMBERS = 256
@@ -2436,6 +2436,10 @@ def init_device_state(
                 )
             except _TUF.ExternalGenerationsRootBindError as exc:
                 raise DeviceValidateError(f"REFUSED: {exc.detail}", code=exc.code) from exc
+            except OSError as exc:
+                raise DeviceValidateError(
+                    f"REFUSED: external generations_root bind I/O error: {exc}", code="io_error"
+                ) from exc
         _ensure_owned_private_dir(abs_state / "gen", mode=0o700, label="gen")
         _ensure_owned_private_dir(abs_state / "roots", mode=0o700, label="roots")
         _ensure_owned_private_dir(abs_state / "rejects", mode=0o700, label="rejects")

@@ -1825,9 +1825,9 @@ def refresh_online_metadata(
 
 GENERATIONS_OWNER_FILENAME = ".tendcf-generations-owner.json"
 GENERATIONS_BIND_JOURNAL_FILENAME = ".generations-bind-journal.json"
-GEN_BIND_TMP_NAME_RE = re.compile(r"^\.tendcf-generations-owner\.tmp-[0-9]+-[0-9]+-[0-9]+-[0-9a-f]{12}$")
+GEN_BIND_TMP_NAME_RE = re.compile(r"\A\.tendcf-generations-owner\.tmp-[0-9]+-[0-9]+-[0-9]+-[0-9a-f]{12}\Z")
 FS_ID_MAX = (1 << 64) - 1
-_CANONICAL_UINT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+_CANONICAL_UINT_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,19})\Z")
 
 _BIND_O_DIR_NOFOLLOW = (
     os.O_RDONLY
@@ -1862,7 +1862,7 @@ def encode_fs_id(val: int, *, label: str = "fs_id") -> str:
 def decode_fs_id(raw: Any) -> int | None:
     """Decode an unsigned 64-bit filesystem identifier from canonical decimal string OR legacy JSON integer."""
     if isinstance(raw, str):
-        if _CANONICAL_UINT_RE.match(raw) is None:
+        if _CANONICAL_UINT_RE.fullmatch(raw) is None:
             return None
         val = int(raw, 10)
         return val if 0 <= val <= FS_ID_MAX else None
@@ -1871,11 +1871,12 @@ def decode_fs_id(raw: Any) -> int | None:
     return None
 
 
-def _bind_fsync_fd(fd: int) -> None:
+def _durable_fsync_dir_fd(fd: int) -> None:
+    """Flush a directory descriptor durably (`_durable_fsync_fd`), tolerating only unsupported dir-fsync `EINVAL`/`ENOTSUP`."""
     try:
-        os.fsync(fd)
+        _durable_fsync_fd(fd)
     except OSError as exc:
-        if exc.errno not in (errno.EINVAL, errno.EROFS, errno.EBADF):
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
             raise
 
 
@@ -1970,7 +1971,7 @@ def _bind_atomic_write_bytes_at_dfd(parent_dfd: int, name: str, data: bytes, *, 
                 raise OSError(errno.EIO, "short write")
             off += n
         os.fchmod(fd, mode)
-        _bind_fsync_fd(fd)
+        _durable_fsync_fd(fd)
     except BaseException:
         try:
             os.close(fd)
@@ -1989,7 +1990,7 @@ def _bind_atomic_write_bytes_at_dfd(parent_dfd: int, name: str, data: bytes, *, 
         except OSError:
             pass
         raise
-    _bind_fsync_fd(parent_dfd)
+    _durable_fsync_dir_fd(parent_dfd)
 
 
 def assert_no_state_gens_overlap(state_dir: Path, generations_root: Path) -> None:
@@ -2123,7 +2124,7 @@ def bind_external_generations_root(
                 and isinstance(j_doc.get("generations_root"), str)
                 and os.path.realpath(j_doc["generations_root"]) == expected_gens_real
                 and isinstance(j_doc.get("tmp_name"), str)
-                and GEN_BIND_TMP_NAME_RE.match(j_doc["tmp_name"]) is not None
+                and GEN_BIND_TMP_NAME_RE.fullmatch(j_doc["tmp_name"]) is not None
                 and (j_tdev_raw is None or j_tdev is not None)
                 and (j_tino_raw is None or j_tino is not None)
             ):
@@ -2176,10 +2177,10 @@ def bind_external_generations_root(
                         code="generations_root_bind_incomplete",
                     )
                 os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
-                _bind_fsync_fd(gens_dfd)
+                _durable_fsync_dir_fd(gens_dfd)
             try:
                 os.unlink(GENERATIONS_BIND_JOURNAL_FILENAME, dir_fd=state_dfd)
-                _bind_fsync_fd(state_dfd)
+                _durable_fsync_dir_fd(state_dfd)
             except FileNotFoundError:
                 pass
             return generations_root / GENERATIONS_OWNER_FILENAME
@@ -2202,7 +2203,7 @@ def bind_external_generations_root(
                     code="generations_root_bind_incomplete",
                 )
             os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
-            _bind_fsync_fd(gens_dfd)
+            _durable_fsync_dir_fd(gens_dfd)
 
         tmp_name = f".tendcf-generations-owner.tmp-{state_st.st_dev}-{state_st.st_ino}-{os.getpid()}-{secrets.token_hex(6)}"
 
@@ -2236,8 +2237,8 @@ def bind_external_generations_root(
                     raise OSError(errno.EIO, "short write")
                 off += n
             os.fchmod(mfd, 0o644)
-            _bind_fsync_fd(mfd)
-            _bind_fsync_fd(gens_dfd)
+            _durable_fsync_fd(mfd)
+            _durable_fsync_dir_fd(gens_dfd)
             _write_bind_journal(tmp_st.st_dev, tmp_st.st_ino)
         except BaseException:
             try:
@@ -2270,10 +2271,10 @@ def bind_external_generations_root(
             os.unlink(tmp_name, dir_fd=gens_dfd)
         except OSError:
             pass
-        _bind_fsync_fd(gens_dfd)
+        _durable_fsync_dir_fd(gens_dfd)
         try:
             os.unlink(GENERATIONS_BIND_JOURNAL_FILENAME, dir_fd=state_dfd)
-            _bind_fsync_fd(state_dfd)
+            _durable_fsync_dir_fd(state_dfd)
         except FileNotFoundError:
             pass
         return generations_root / GENERATIONS_OWNER_FILENAME
