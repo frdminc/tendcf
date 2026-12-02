@@ -362,6 +362,25 @@ CMDB unit test + `TimeOut()` comment/snapshot/sentinel test, Decisions 35 &
 tests reference that upstream acceptance path). The `overlay/` patch stack
 itself is unchanged.
 
+**Errata (2026-12-01, CFEngine fork re-pin for Android/Termux C fixes).** The
+fork pin in `overlay/fork.json` moved from
+`b1d8b3652240143241abd184fdca2e5f583c6572` to
+`62e441a9cb1be47fabb65e2275896455b742b1f4` (fast-forward +8 commits on
+`djbclark/core` `tendcf-integration`; `libntech` submodule bumped from
+`03b1320b9fa38c50dd4a825d58f9f3fdc9cd3910` to
+`48eba4a9ab342d3cf6a0b0220ac02cf4a55f4a93`). This re-pin lands the
+Android/Termux C fixes from
+[djbclark/libntech#18](https://github.com/djbclark/libntech/pull/18)
+(`O_PATH | O_DIRECTORY` traversal in `safe_open` + `uid_t p_uid` fix; 102/102
+`libntech` Linux gate) and
+[djbclark/core#108](https://github.com/djbclark/core/pull/108) /
+[djbclark/core#109](https://github.com/djbclark/core/pull/109) (Android
+link-before-copy + Termux CI alignment + `LD_PRELOAD`-free Termux `ps` binary
+resolution and parsing), verified by adversary Round 3 approval, the coupled
+Linux `--enable-debug` gate (85/85 unit, 32/32 `simulate_mode_test`, 12/12
+`29_simulate_mode/`, 0 warnings), and Mac uid 502 unit tests. The `overlay/`
+patch stack itself is unchanged.
+
 **What is verified and what is not.** The tree equalities above and the
 `apply`/`check` runs are mechanical and were run. The patched tree builds and
 the loader's tests pass in the `overlay-build` job (`cmdb_test`, `json_test`,

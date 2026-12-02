@@ -3,7 +3,7 @@
   "core": {
     "repo": "https://github.com/djbclark/core",
     "branch": "tendcf-integration",
-    "commit": "b1d8b3652240143241abd184fdca2e5f583c6572"
+    "commit": "62e441a9cb1be47fabb65e2275896455b742b1f4"
   },
   "libntech": {
     "repo": "https://github.com/djbclark/libntech"
