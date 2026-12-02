@@ -844,22 +844,22 @@ class TestV11ApprovalEnforce(unittest.TestCase):
         self.assertEqual(enf_mig.store.write_count, mig_writes)
         self.assertIn(prop_v11_sha, enf_mig.store.snapshot()["pending_holds"])
 
-        # Legacy hold missing proposed_schema_version on v9 baseline requires hash-bound proposed_goal
-        # AND (Astra R3 M2) MUST NEVER auto-complete after a hash-only owner veto!
+        # Legacy hold missing proposed_schema_version on v9 baseline preserves the authenticated veto
+        # in pending_legacy_vetoes until hash-bound bytes arrive AND (Astra R3 M2) MUST NEVER auto-complete!
         applied_on_legacy: list[dict[str, Any]] = []
         enf_mig._apply_callback = applied_on_legacy.append
         with enf_mig.store.locked():
             st_raw = enf_mig.store.load_verified_unlocked()
             st_raw["pending_holds"][prop_v11_sha].pop("proposed_schema_version", None)
             enf_mig.store.commit_unlocked(st_raw)
-        mig_writes_legacy = enf_mig.store.write_count
         with self.assertRaises(AE.MalformedRecordError) as ctx_ambig:
             enf_mig.process_per_change(_sign_record(bad_v9_mig_rej, SEED_OWNER), now_utc=T0)
         self.assertEqual(ctx_ambig.exception.code, "held_proposal_version_ambiguous")
-        self.assertEqual(enf_mig.store.write_count, mig_writes_legacy)
+        self.assertIn(prop_v11_sha, enf_mig.store.snapshot().get("pending_legacy_vetoes", {}))
+        self.assertNotIn(prop_v11_sha, enf_mig.store.snapshot()["persisted_rejects"])
 
-        # Following the failed hash-only veto, attempting automatic completion MUST fail closed
-        # with legacy_hold_requires_fresh_intake, ZERO actuation, and prune the stale legacy hold!
+        # Wrong-family v9 veto vs actual v11 prop: completion discards the wrong-family veto AND
+        # still fails closed with legacy_hold_requires_fresh_intake, ZERO actuation, pruning the hold!
         with self.assertRaises(AE.ScopeError) as ctx_comp:
             enf_mig.complete_hold_window(
                 prop_v11_sha,
@@ -873,6 +873,135 @@ class TestV11ApprovalEnforce(unittest.TestCase):
         self.assertEqual(ctx_comp.exception.code, "legacy_hold_requires_fresh_intake")
         self.assertEqual(applied_on_legacy, [])
         self.assertNotIn(prop_v11_sha, enf_mig.store.snapshot()["pending_holds"])
+        self.assertNotIn(prop_v11_sha, enf_mig.store.snapshot()["persisted_rejects"])
+
+        # 4. Astra R4 M1: genuine pre-upgrade v9 hold (missing proposed_schema_version) + correct-family
+        # hash-only v9 owner veto MUST survive pruning and block fresh standing intake for the same hash!
+        base_v9_ord = {
+            "schema_version": 9,
+            "host": KEY_HOST,
+            "domains": {
+                "device-trust": _full_trust_domain(),
+                "supervision": {"coverage": "not-yet-migrated"},
+            },
+        }
+        prop_v9_ord = copy.deepcopy(base_v9_ord)
+        prop_v9_ord["domains"]["supervision"]["entries"] = {
+            "service": {
+                "org.tendcf.demo": {
+                    "bundle": "demo",
+                    "command": ["/usr/bin/true"],
+                    "run_as": "alice",
+                    "state": "present",
+                    "unit": {"launchd": {"domain": "user-background", "keep_alive": False, "run_at_load": True}},
+                    "working_dir": "/",
+                }
+            }
+        }
+        prop_v9_sha = AE.canonical_sha256(prop_v9_ord)
+
+        for mode_label in ("via_completion_then_fresh_intake", "via_pruned_hold_then_fresh_intake"):
+            with self.subTest(legacy_v9_veto=mode_label):
+                applied_v9: list[dict[str, Any]] = []
+                store_v9 = AE.ReplayStore.provision(
+                    self.tmp_path / f"legacy-v9-{mode_label}",
+                    KEY_HOST,
+                    anchor=AE.InMemoryRollbackAnchor(),
+                    baseline_goal=base_v9_ord,
+                )
+                enf_v9 = AE.ApprovalEnforcer(
+                    KEY_HOST, store_v9, apply_callback=applied_v9.append, pw_dir_resolver=_fake_pw_dir
+                )
+                enonce_v9 = self._enroll_standing(
+                    enf_v9,
+                    grant_id="v9-hold-g",
+                    grant_class="ordinary",
+                    mode="hold-window",
+                    hold_seconds=300,
+                    schema_version=9,
+                )
+                app_v9 = {
+                    "schema_version": 9,
+                    "record_kind": "standing-application",
+                    "host": KEY_HOST,
+                    "signer": KEY_COVERED,
+                    "sig_alg": "ed25519",
+                    "grant_id": "v9-hold-g",
+                    "generation": 1,
+                    "application_seq": 1,
+                    "enrollment_nonce": enonce_v9,
+                    "baseline_sha256": AE.canonical_sha256(base_v9_ord),
+                    "proposed_sha256": prop_v9_sha,
+                    "ceremony_class": "ordinary",
+                }
+                res_h = enf_v9.process_standing_application(
+                    _sign_record(app_v9, SEED_COVERED),
+                    proposed_goal=prop_v9_ord,
+                    now_utc=T0,
+                    now_mono=10.0,
+                    boot_epoch="boot-1",
+                    display_confirmed=True,
+                )
+                self.assertEqual(res_h.decision, "held")
+                # Strip proposed_schema_version to simulate a genuine pre-upgrade v9 hold on disk!
+                with enf_v9.store.locked():
+                    st_v9 = enf_v9.store.load_verified_unlocked()
+                    st_v9["pending_holds"][prop_v9_sha].pop("proposed_schema_version", None)
+                    enf_v9.store.commit_unlocked(st_v9)
+
+                # Owner issues correct-family, hash-only v9 reject (proposed_goal=None)
+                v9_veto = {
+                    "schema_version": 9,
+                    "record_kind": "per-change",
+                    "host": KEY_HOST,
+                    "signer": KEY_OWNER,
+                    "sig_alg": "ed25519",
+                    "baseline_sha256": AE.canonical_sha256(base_v9_ord),
+                    "proposed_sha256": prop_v9_sha,
+                    "nonce": "v" * 24,
+                    "approval_seq": 1,
+                    "verdict": "reject",
+                    "refused": ["hunks/supervision/service/org.tendcf.demo"],
+                    "ceremony_class": "ordinary",
+                }
+                with self.assertRaises(AE.MalformedRecordError) as ctx_v9_amb:
+                    enf_v9.process_per_change(_sign_record(v9_veto, SEED_OWNER), now_utc=T0)
+                self.assertEqual(ctx_v9_amb.exception.code, "held_proposal_version_ambiguous")
+
+                if mode_label == "via_completion_then_fresh_intake":
+                    # Completion resolves hash-bound v9 proposal against preserved v9 veto -> persisted_reject_active!
+                    with self.assertRaises(AE.ReplayError) as ctx_c:
+                        enf_v9.complete_hold_window(
+                            prop_v9_sha,
+                            proposed_goal=prop_v9_ord,
+                            now_utc=T0 + datetime.timedelta(seconds=400),
+                            now_mono=410.0,
+                            boot_epoch="boot-1",
+                        )
+                    self.assertEqual(ctx_c.exception.code, "persisted_reject_active")
+                    self.assertNotIn(prop_v9_sha, enf_v9.store.snapshot()["pending_holds"])
+                    self.assertIn(prop_v9_sha, enf_v9.store.snapshot()["persisted_rejects"])
+                else:
+                    # Simulate legacy hold pruned before any completion attempt; preserved veto still survives!
+                    with enf_v9.store.locked():
+                        st_pruned = enf_v9.store.load_verified_unlocked()
+                        st_pruned["pending_holds"].pop(prop_v9_sha, None)
+                        enf_v9.store.commit_unlocked(st_pruned)
+
+                # Fresh standing application for the SAME v9 proposal hash MUST be blocked by the surviving veto!
+                fresh_app = dict(app_v9, application_seq=2)
+                with self.assertRaises(AE.ReplayError) as ctx_fresh:
+                    enf_v9.process_standing_application(
+                        _sign_record(fresh_app, SEED_COVERED),
+                        proposed_goal=prop_v9_ord,
+                        now_utc=T0 + datetime.timedelta(seconds=420),
+                        now_mono=430.0,
+                        boot_epoch="boot-1",
+                        display_confirmed=True,
+                    )
+                self.assertEqual(ctx_fresh.exception.code, "persisted_reject_active")
+                self.assertEqual(applied_v9, [])
+                self.assertIn(prop_v9_sha, enf_v9.store.snapshot()["persisted_rejects"])
 
         # Re-insert a legacy hold (without completion) to also verify hash-bound v11 reject cancels cleanly!
         t_after = T0 + datetime.timedelta(seconds=410)

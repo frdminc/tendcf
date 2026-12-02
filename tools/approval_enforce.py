@@ -1233,7 +1233,7 @@ def _validate_store_shape(doc: Any, expected_host: str) -> dict[str, Any]:
         "grants",
         "pending_holds",
     }
-    optional = {"applied_hwm", "consumed_recovery_nonces"}
+    optional = {"applied_hwm", "consumed_recovery_nonces", "pending_legacy_vetoes"}
     if not required.issubset(set(doc)) or not set(doc).issubset(required | optional):
         raise StoreRollbackError(
             "store_corrupt",
@@ -1245,6 +1245,23 @@ def _validate_store_shape(doc: Any, expected_host: str) -> dict[str, Any]:
         crn = doc["consumed_recovery_nonces"]
         if not isinstance(crn, list) or not all(isinstance(x, str) and NONCE_RE.match(x) for x in crn):
             raise StoreRollbackError("store_corrupt", "invalid consumed_recovery_nonces")
+    if "pending_legacy_vetoes" in doc:
+        plv = doc["pending_legacy_vetoes"]
+        if not isinstance(plv, dict):
+            raise StoreRollbackError("store_corrupt", "invalid pending_legacy_vetoes")
+        for psha, fam_map in plv.items():
+            if not isinstance(psha, str) or not SHA256_RE.match(psha) or not isinstance(fam_map, dict) or not fam_map:
+                raise StoreRollbackError("store_corrupt", "invalid pending_legacy_vetoes entry")
+            for fam, vrec in fam_map.items():
+                if (
+                    fam not in ("v9", "v11")
+                    or not isinstance(vrec, dict)
+                    or set(vrec) != {"recorded_utc", "refused", "signer"}
+                    or not isinstance(vrec["recorded_utc"], str)
+                    or not isinstance(vrec["refused"], list)
+                    or not isinstance(vrec["signer"], str)
+                ):
+                    raise StoreRollbackError("store_corrupt", "invalid pending_legacy_vetoes family record")
     if not _is_exact_int(doc["store_version"]) or doc["store_version"] != 2:
         raise StoreRollbackError(
             "store_corrupt", f"unsupported store_version {doc['store_version']!r}"
@@ -3235,6 +3252,45 @@ class ApprovalEnforcer:
         return now_dt > (issued_dt + datetime.timedelta(seconds=ttl_seconds))
 
     @classmethod
+    def _clear_pending_legacy_veto_unlocked(self, state: dict[str, Any], proposed_sha256: str) -> bool:
+        plv = state.get("pending_legacy_vetoes")
+        if isinstance(plv, dict) and proposed_sha256 in plv:
+            del plv[proposed_sha256]
+            if not plv:
+                state.pop("pending_legacy_vetoes", None)
+            return True
+        return False
+
+    def _resolve_pending_legacy_veto_unlocked(
+        self,
+        state: dict[str, Any],
+        proposed_sha256: str,
+        proposed_goal: dict[str, Any],
+        now_dt: datetime.datetime,
+    ) -> bool:
+        """Resolve any deferred authenticated legacy-hold veto against hash-bound `proposed_goal`.
+
+        If a preserved owner veto matches the proposal's true schema family, promotes it
+        durably to `persisted_rejects`, prunes any matching hold, commits, and returns True.
+        If only a wrong-family veto existed, discards it and returns False.
+        """
+        plv = state.get("pending_legacy_vetoes")
+        if not isinstance(plv, dict) or proposed_sha256 not in plv:
+            return False
+        fam_map = plv.pop(proposed_sha256)
+        if not plv:
+            state.pop("pending_legacy_vetoes", None)
+        prop_sv = proposed_goal.get("schema_version")
+        prop_family = "v11" if (_is_exact_int(prop_sv) and prop_sv >= 11) else "v9"
+        matched = fam_map.get(prop_family) if isinstance(fam_map, dict) else None
+        if matched is not None:
+            state["persisted_rejects"][proposed_sha256] = dict(matched)
+            state["pending_holds"].pop(proposed_sha256, None)
+            self._advance_utc_clock(state, now_dt)
+            self.store.commit_unlocked(state)
+            return True
+        return False
+
     def _prune_expired_nonces_unlocked(
         cls,
         state: dict[str, Any],
@@ -3985,8 +4041,13 @@ class ApprovalEnforcer:
                     "an owner key may never sign a standing-application (even in developer mode)",
                 )
 
-            # Item 19: persisted DC-2 reject wins over every grant!
-            if actual_proposed_hash in state["persisted_rejects"]:
+            # Item 19: persisted DC-2 reject (including resolved legacy-hold owner veto) wins over every grant!
+            if (
+                actual_proposed_hash in state["persisted_rejects"]
+                or self._resolve_pending_legacy_veto_unlocked(
+                    state, actual_proposed_hash, proposed_goal, now_dt
+                )
+            ):
                 raise ReplayError(
                     "persisted_reject_active",
                     "proposed_sha256 has a persisted DC-2 owner reject (wins over all grants)",
@@ -4311,9 +4372,24 @@ class ApprovalEnforcer:
                     "pending hold stopped by persisted DC-2 reject",
                 )
 
+            actual_prop_hash = canonical_sha256(proposed_goal)
+            if not hmac.compare_digest(actual_prop_hash, proposed_sha256):
+                raise ScopeError(
+                    "proposed_sha256_mismatch",
+                    "proposed goal file does not match held proposed_sha256 (Item 25)",
+                )
+
+            # PR #159 Astra R4 M1: resolve any preserved legacy-hold veto against hash-bound
+            # proposed_goal BEFORE pruning the legacy hold so a matching owner veto promotes
+            # durably to persisted_rejects and blocks any future fresh standing intake!
+            if self._resolve_pending_legacy_veto_unlocked(state, proposed_sha256, proposed_goal, now_dt):
+                raise ReplayError(
+                    "persisted_reject_active",
+                    "pending hold stopped by persisted DC-2 reject",
+                )
+
             # PR #159 Astra R3 M2: pre-v11 legacy holds without stored proposed_schema_version
-            # are invalidated on upgrade and MUST NEVER auto-complete (prevents completing a hold
-            # after a hash-only owner veto raised held_proposal_version_ambiguous).
+            # are invalidated on upgrade and MUST NEVER auto-complete.
             if not _is_exact_int(hold.get("proposed_schema_version")):
                 prune_dead_hold_and_commit()
                 raise ScopeError(
@@ -4331,13 +4407,6 @@ class ApprovalEnforcer:
                 raise ReplayError(
                     "baseline_changed_during_hold",
                     "applied baseline changed while change was held (Item 4 / Item 18)",
-                )
-
-            actual_prop_hash = canonical_sha256(proposed_goal)
-            if not hmac.compare_digest(actual_prop_hash, proposed_sha256):
-                raise ScopeError(
-                    "proposed_sha256_mismatch",
-                    "proposed goal file does not match held proposed_sha256 (Item 25)",
                 )
 
             if diff is not None:
@@ -4672,11 +4741,27 @@ class ApprovalEnforcer:
                     if proposed_goal is not None:
                         held_sv = proposed_goal.get("schema_version")
                     elif isinstance(base_sv, int) and base_sv < 11:
-                        # Legacy pre-v11 hold record without stored proposed_schema_version on a <11 baseline:
-                        # require hash-bound proposed_goal when the held proposal's schema family is ambiguous.
+                        # PR #159 Astra R4 M1: legacy pre-v11 hold lacks stored proposed_schema_version.
+                        # Preserve the authenticated owner's family-scoped veto durably until hash-bound
+                        # bytes resolve the proposal's true family (survives hold pruning and blocks
+                        # fresh standing intake if the family matches), while still refusing immediate
+                        # cancellation without hash-bound evidence.
+                        rec_family = "v11" if record["schema_version"] >= 11 else "v9"
+                        plv = state.setdefault("pending_legacy_vetoes", {})
+                        plv.setdefault(proposed_sha256, {})[rec_family] = {
+                            "recorded_utc": format_utc_timestamp(now_dt),
+                            "refused": list(record["refused"]),
+                            "signer": record["signer"],
+                        }
+                        self._advance_utc_clock(state, now_dt)
+                        self.store.commit_unlocked(
+                            state,
+                            before_replace_hook=before_replace_hook,
+                            before_anchor_hook=before_anchor_hook,
+                        )
                         raise MalformedRecordError(
                             "held_proposal_version_ambiguous",
-                            "pending hold lacks stored proposed_schema_version; supply hash-bound proposed_goal to reject",
+                            "pending hold lacks stored proposed_schema_version; veto preserved pending hash-bound proposal resolution",
                         )
                 _check_record_goal_version_alignment(
                     record["schema_version"],
@@ -4685,6 +4770,7 @@ class ApprovalEnforcer:
                     held_schema_version=held_sv,
                 )
                 hold = state["pending_holds"].pop(proposed_sha256)
+                self._clear_pending_legacy_veto_unlocked(state, proposed_sha256)
                 state["persisted_rejects"][proposed_sha256] = {
                     "recorded_utc": format_utc_timestamp(now_dt),
                     "refused": list(record["refused"]),
@@ -4928,6 +5014,7 @@ class ApprovalEnforcer:
             if verdict == "reject":
                 if proposed_sha256 in state["pending_holds"]:
                     cancelled_holds.append(state["pending_holds"].pop(proposed_sha256)["hold_id"])
+                self._clear_pending_legacy_veto_unlocked(state, proposed_sha256)
                 state["persisted_rejects"][proposed_sha256] = {
                     "recorded_utc": format_utc_timestamp(now_dt),
                     "refused": list(record["refused"]),
@@ -4966,6 +5053,7 @@ class ApprovalEnforcer:
             # verdict == "accept":
             assert proposed_goal is not None
             state["persisted_rejects"].pop(proposed_sha256, None)
+            self._clear_pending_legacy_veto_unlocked(state, proposed_sha256)
             if proposed_sha256 in state["pending_holds"]:
                 cancelled_holds.append(state["pending_holds"].pop(proposed_sha256)["hold_id"])
             state["pending_actuation"] = self._new_pending_actuation(
