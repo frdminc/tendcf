@@ -80,7 +80,7 @@ OBS2_CLONE_PREFIX = f"{drv.CHECK_PREFIX}obs2-"
 ANCHOR_VOLUME_LABEL = "TendcfAnchor"
 ANCHOR_VOLUME_MOUNT = f"/Volumes/{ANCHOR_VOLUME_LABEL}"
 ANCHOR_LOCATOR_PATH = "/etc/tendcf/rollback-anchor.path"
-ANCHOR_DISK_BYTES = 64 * 1024 * 1024  # 64 MiB sparse raw disk image
+ANCHOR_DISK_BYTES = 256 * 1024 * 1024  # 256 MiB sparse raw disk image (plenty of room for GPT+APFS)
 GUEST_WORK_ROOT = "/private/var/db/tendcf-obs2"
 SHARED_CF_MARKER_PATH = f"{GUEST_WORK_ROOT}/cf_run_marker.txt"
 HOST_ID = "obs2-vm"
@@ -434,6 +434,7 @@ GUEST_FORMAT_ANCHOR_DISK_PY = r"""
 import json, os, plistlib, stat, subprocess, sys
 
 label = sys.argv[1]
+expected_size = int(sys.argv[2])
 mount_point = f"/Volumes/{label}"
 if os.path.ismount(mount_point):
     subprocess.run(["/usr/sbin/diskutil", "enableOwnership", mount_point], capture_output=True, text=True, check=True, timeout=30)
@@ -443,21 +444,24 @@ if os.path.ismount(mount_point):
     sys.stdout.write(json.dumps({"formatted": False, "mount": mount_point, "uid": st.st_uid, "mode": oct(stat.S_IMODE(st.st_mode)), "dev": st.st_dev}) + "\n")
     sys.exit(0)
 
-# List all physical whole disks and find the single unformatted ~64 MiB secondary disk (never disk0).
-r = subprocess.run(["/usr/sbin/diskutil", "list", "-plist", "physical"], capture_output=True, check=True, timeout=30)
+# List all whole disks and find the single unformatted secondary disk matching expected_size (never disk0).
+r = subprocess.run(["/usr/sbin/diskutil", "list", "-plist"], capture_output=True, check=True, timeout=30)
 pl = plistlib.loads(r.stdout)
 candidates = []
+summary = []
 for d in pl.get("AllDisksAndPartitions", []):
     dev = d.get("DeviceIdentifier", "")
     size = d.get("Size", 0)
     parts = d.get("Partitions") or []
     apfs = d.get("APFSPhysicalStores") or []
-    if dev == "disk0":
+    vols = d.get("APFSVolumes") or []
+    summary.append((dev, size, len(parts), len(apfs), len(vols), d.get("Content"), d.get("OSInternal")))
+    if dev == "disk0" or d.get("OSInternal"):
         continue
-    if not parts and not apfs and 16 * 1024 * 1024 <= size <= 256 * 1024 * 1024:
+    if not parts and not apfs and not vols and size == expected_size:
         candidates.append((dev, size))
 if len(candidates) != 1:
-    sys.stderr.write(f"expected exactly 1 unformatted secondary anchor disk, found: {candidates!r}\n")
+    sys.stderr.write(f"expected exactly 1 unformatted {expected_size}-byte secondary disk, found: {candidates!r}; all={summary!r}\n")
     sys.exit(2)
 
 dev, size = candidates[0]
@@ -1662,7 +1666,7 @@ def run_vm_obs2(
             fmt = drv.rssh(
                 ctx,
                 target,
-                ["sudo", "-n", guest_python, "-I", "-S", "-B", "-", ANCHOR_VOLUME_LABEL],
+                ["sudo", "-n", guest_python, "-I", "-S", "-B", "-", ANCHOR_VOLUME_LABEL, str(ANCHOR_DISK_BYTES)],
                 input_bytes=GUEST_FORMAT_ANCHOR_DISK_PY.encode("utf-8"),
                 timeout=150,
             )
