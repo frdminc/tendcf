@@ -1096,11 +1096,16 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
             _DV.validate_device_goal_file(_TUF.jcs_bytes(bad_stamp), expected_host_key=HOST_A_KEY, policy_tar_bytes=pol, max_schema_version=9)
         self.assertEqual(cm.exception.code, "schema_invalid")
 
-        # 6. Ceiling > 9 in direct API call still refuses schema_version=10 with version_above_ceiling (Fable L4)
+        # 6. Ceiling > MAX_SUPPORTED_GOAL_SCHEMA_VERSION (11) in direct API call refuses schema_version=12
+        # with version_above_ceiling (Fable L4), and reserved schema_version=10 is refused as schema_invalid.
+        v12 = _make_goal_bytes(host_key=HOST_A_KEY, policy_tar_bytes=pol, schema_version=12)
+        with self.assertRaises(_DV.DeviceValidateError) as cm:
+            _DV.validate_device_goal_file(v12, expected_host_key=HOST_A_KEY, policy_tar_bytes=pol, max_schema_version=99)
+        self.assertEqual(cm.exception.code, "version_above_ceiling")
         v10 = _make_goal_bytes(host_key=HOST_A_KEY, policy_tar_bytes=pol, schema_version=10)
         with self.assertRaises(_DV.DeviceValidateError) as cm:
             _DV.validate_device_goal_file(v10, expected_host_key=HOST_A_KEY, policy_tar_bytes=pol, max_schema_version=99)
-        self.assertEqual(cm.exception.code, "version_above_ceiling")
+        self.assertEqual(cm.exception.code, "schema_invalid")
 
     def test_tar_pax_headers_signed_size_cap_and_fsync_io_error(self) -> None:
         """PAX headers refused (Astra M4), signed oversized policy tar refused before read (Astra M5), fsync EIO fails closed (Astra M3)."""

@@ -543,6 +543,7 @@ def project(
     staged_blobs: Mapping[str, str] | None = None,
     staged_trees: Mapping[str, str] | None = None,
     staged_root: str | None = None,
+    staged_generations_root: str | None = None,
 ) -> bytes:
     """Project a goal file into canonical `host_specific.json` bytes.
 
@@ -566,6 +567,7 @@ def project(
     is_v11 = isinstance(sv, int) and not isinstance(sv, bool) and sv >= 11
     v11c: Any = None
     exact_staged_root: str | None = None
+    exact_generations_root: str | None = None
     if is_v11:
         try:
             v11c = _get_v11_contract()
@@ -587,6 +589,16 @@ def project(
             # PR #159 Astra M3: exact component containment (never case-fold for positive containment
             # decisions so distinct case-sensitive sibling directories are never conflated).
             exact_staged_root = staged_root.rstrip("/")
+        if staged_generations_root is not None:
+            if (
+                not v11c.is_valid_non_root_abs_path(staged_generations_root)
+                or v11c.is_darwin_unresolved_alias(staged_generations_root)
+                or V11_EMBEDDED_TRUST_LITERAL_RE.search(staged_generations_root)
+            ):
+                raise ProjectionRefused(f"invalid staged_generations_root {staged_generations_root!r}")
+            exact_generations_root = staged_generations_root.rstrip("/")
+        else:
+            exact_generations_root = exact_staged_root
 
     domains = goal_file.get("domains")
     if domains is not None and not isinstance(domains, dict):
@@ -736,11 +748,11 @@ def project(
                             raise ProjectionRefused(
                                 f"v11 symlink {dest_path!r} staged generation dir {gen_dir!r} basename must equal sha256-{tree_hex}"
                             )
-                        if exact_staged_root is None:
+                        if exact_generations_root is None:
                             raise ProjectionRefused(
                                 f"v11 symlink {dest_path!r} requires explicit staged_root for containment check"
                             )
-                        if not gen_dir.startswith(exact_staged_root + "/"):
+                        if not gen_dir.startswith(exact_generations_root + "/"):
                             raise ProjectionRefused(
                                 f"v11 symlink {dest_path!r} staged generation dir {gen_dir!r} escapes staged_root"
                             )
