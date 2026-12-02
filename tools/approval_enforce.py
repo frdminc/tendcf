@@ -1187,6 +1187,8 @@ def _fresh_store_state(
     store_generation: int = 0,
     applied_baseline_goal: dict[str, Any] | None = None,
     applied_hwm: dict[str, Any] | None = None,
+    applied_v11_tombstone_context_sha256: str | None = None,
+    applied_prior_goal_sha256: str | None = None,
     consumed_recovery_nonces: Collection[str] = (),
 ) -> dict[str, Any]:
     base_copy = copy.deepcopy(applied_baseline_goal) if applied_baseline_goal is not None else None
@@ -1209,6 +1211,9 @@ def _fresh_store_state(
     }
     if applied_hwm is not None:
         doc["applied_hwm"] = copy.deepcopy(applied_hwm)
+    if applied_v11_tombstone_context_sha256 is not None:
+        doc["applied_v11_tombstone_context_sha256"] = applied_v11_tombstone_context_sha256
+        doc["applied_prior_goal_sha256"] = applied_prior_goal_sha256
     if consumed_recovery_nonces:
         doc["consumed_recovery_nonces"] = list(consumed_recovery_nonces)
     return doc
@@ -1233,7 +1238,13 @@ def _validate_store_shape(doc: Any, expected_host: str) -> dict[str, Any]:
         "grants",
         "pending_holds",
     }
-    optional = {"applied_hwm", "consumed_recovery_nonces", "pending_legacy_vetoes"}
+    optional = {
+        "applied_hwm",
+        "applied_v11_tombstone_context_sha256",
+        "applied_prior_goal_sha256",
+        "consumed_recovery_nonces",
+        "pending_legacy_vetoes",
+    }
     if not required.issubset(set(doc)) or not set(doc).issubset(required | optional):
         raise StoreRollbackError(
             "store_corrupt",
@@ -1241,6 +1252,10 @@ def _validate_store_shape(doc: Any, expected_host: str) -> dict[str, Any]:
         )
     if "applied_hwm" in doc and doc["applied_hwm"] is not None and not isinstance(doc["applied_hwm"], dict):
         raise StoreRollbackError("store_corrupt", "invalid applied_hwm")
+    for v11_k in ("applied_v11_tombstone_context_sha256", "applied_prior_goal_sha256"):
+        if v11_k in doc and doc[v11_k] is not None:
+            if not isinstance(doc[v11_k], str) or not RAW_SHA256_HEX_RE.match(doc[v11_k]):
+                raise StoreRollbackError("store_corrupt", f"invalid {v11_k}")
     if "consumed_recovery_nonces" in doc:
         crn = doc["consumed_recovery_nonces"]
         if not isinstance(crn, list) or not all(isinstance(x, str) and NONCE_RE.match(x) for x in crn):
@@ -1398,6 +1413,8 @@ class ReplayStore:
         anchor: RollbackAnchor,
         baseline_goal: dict[str, Any] | None = None,
         applied_hwm: dict[str, Any] | None = None,
+        applied_v11_tombstone_context_sha256: str | None = None,
+        applied_prior_goal_sha256: str | None = None,
         require_private: bool = False,
         max_store_bytes: int = MAX_STORE_FILE_BYTES,
         before_anchor_hook: Callable[[], None] | None = None,
@@ -1429,6 +1446,8 @@ class ReplayStore:
                 store_generation=0,
                 applied_baseline_goal=baseline_snap,
                 applied_hwm=applied_hwm,
+                applied_v11_tombstone_context_sha256=applied_v11_tombstone_context_sha256,
+                applied_prior_goal_sha256=applied_prior_goal_sha256,
             )
             store._two_phase_commit_unlocked(
                 initial,
@@ -3086,15 +3105,19 @@ class ApprovalEnforcer:
         finally:
             self.store._in_actuation_tx = False
 
-        # Reload fresh state after callback, publish confirmed baseline (+ full HWM commitment if present), clear pending_actuation.
+        # Reload fresh state after callback, publish confirmed baseline (+ full HWM & v11 tombstone pin if present), clear pending_actuation.
         fresh = self.store.load_verified_unlocked()
         pa_cur = fresh.get("pending_actuation")
-        if (
-            isinstance(pa_cur, dict)
-            and isinstance(pa_cur.get("device_tx"), dict)
-            and isinstance(pa_cur["device_tx"].get("next_hwm"), dict)
-        ):
-            fresh["applied_hwm"] = copy.deepcopy(pa_cur["device_tx"]["next_hwm"])
+        if isinstance(pa_cur, dict) and isinstance(pa_cur.get("device_tx"), dict):
+            dtx_cur = pa_cur["device_tx"]
+            if isinstance(dtx_cur.get("next_hwm"), dict):
+                fresh["applied_hwm"] = copy.deepcopy(dtx_cur["next_hwm"])
+            if isinstance(dtx_cur.get("v11_tombstone_context_sha256"), str):
+                fresh["applied_v11_tombstone_context_sha256"] = dtx_cur["v11_tombstone_context_sha256"]
+                fresh["applied_prior_goal_sha256"] = dtx_cur.get("prior_goal_sha256")
+            elif isinstance(proposed_goal, dict) and int(proposed_goal.get("schema_version", 0)) < 11:
+                fresh.pop("applied_v11_tombstone_context_sha256", None)
+                fresh.pop("applied_prior_goal_sha256", None)
         fresh["applied_baseline_goal"] = copy.deepcopy(proposed_goal)
         fresh["applied_baseline_sha256"] = proposed_sha256
         fresh["pending_actuation"] = None
@@ -3130,11 +3153,16 @@ class ApprovalEnforcer:
                     "reconciliation actuation_id does not match current pending_actuation intent",
                 )
             if applied_on_device:
-                if (
-                    isinstance(pa.get("device_tx"), dict)
-                    and isinstance(pa["device_tx"].get("next_hwm"), dict)
-                ):
-                    state["applied_hwm"] = copy.deepcopy(pa["device_tx"]["next_hwm"])
+                if isinstance(pa.get("device_tx"), dict):
+                    dtx_rec = pa["device_tx"]
+                    if isinstance(dtx_rec.get("next_hwm"), dict):
+                        state["applied_hwm"] = copy.deepcopy(dtx_rec["next_hwm"])
+                    if isinstance(dtx_rec.get("v11_tombstone_context_sha256"), str):
+                        state["applied_v11_tombstone_context_sha256"] = dtx_rec["v11_tombstone_context_sha256"]
+                        state["applied_prior_goal_sha256"] = dtx_rec.get("prior_goal_sha256")
+                    elif isinstance(pa.get("proposed_goal"), dict) and int(pa["proposed_goal"].get("schema_version", 0)) < 11:
+                        state.pop("applied_v11_tombstone_context_sha256", None)
+                        state.pop("applied_prior_goal_sha256", None)
                 state["applied_baseline_goal"] = copy.deepcopy(pa["proposed_goal"])
                 state["applied_baseline_sha256"] = pa["proposed_sha256"]
                 state["pending_holds"].pop(pa["proposed_sha256"], None)

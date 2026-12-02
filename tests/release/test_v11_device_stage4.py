@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from typing import Any
@@ -213,6 +214,8 @@ def _write_v11_release_dir(
     goal_doc: dict[str, Any],
     blobs: dict[str, bytes] | None = None,
     trees: dict[str, bytes] | None = None,
+    snapshot_version: int | None = None,
+    timestamp_version: int | None = None,
 ) -> bytes:
     """Create a complete TUF-signed v11 release directory with blobs & artifact-trees."""
     (release_dir / "targets").mkdir(parents=True, exist_ok=True)
@@ -278,10 +281,12 @@ def _write_v11_release_dir(
     tgt_bytes = _TUF.sign_tuf_metadata("targets", tgt_signed, [kr["targets_s"]])
     _TUF.atomic_write_bytes(release_dir / "targets.json", tgt_bytes, mode=0o644)
 
+    snap_ver = snapshot_version if snapshot_version is not None else version
+    ts_ver = timestamp_version if timestamp_version is not None else version
     snap_signed = {
         "_type": "snapshot",
         "spec_version": _TUF.TUF_SPEC_VERSION,
-        "version": version,
+        "version": snap_ver,
         "expires": _TUF.format_utc_timestamp(NOW + datetime.timedelta(days=14)),
         "meta": {
             "targets.json": {
@@ -297,10 +302,10 @@ def _write_v11_release_dir(
     ts_signed = {
         "_type": "timestamp",
         "spec_version": _TUF.TUF_SPEC_VERSION,
-        "version": version,
+        "version": ts_ver,
         "expires": _TUF.format_utc_timestamp(NOW + datetime.timedelta(days=2)),
         "snapshot_meta": {
-            "version": version,
+            "version": snap_ver,
             "hashes": {"sha256": hashlib.sha256(snap_bytes).hexdigest()},
             "length": len(snap_bytes),
         },
@@ -812,11 +817,13 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
             (skills_dir / "paseo-ext").symlink_to(f"{state}/generations/sha256-{tsha1.split(':', 1)[1]}/alpha")
 
             ledger_before = (state / "managed-links.tsv").read_bytes()
+            sim_env = {**os.environ, "TENDCF_ALLOW_SIMULATED_ANCHOR": "1"}
             doc_cli_ok = subprocess.run(
                 [sys.executable, "-I", "-S", os.fspath(REPO / "tools" / "tendcf_validate.py"), "doctor", "--state-dir", os.fspath(state)],
                 capture_output=True,
                 text=True,
                 check=False,
+                env=sim_env,
             )
             self.assertEqual(doc_cli_ok.returncode, 0, doc_cli_ok.stdout + doc_cli_ok.stderr)
             doc_ok_json = json.loads(doc_cli_ok.stdout)
@@ -952,6 +959,7 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
+                env=sim_env,
             )
             self.assertEqual(doc_cli_fail.returncode, 1, doc_cli_fail.stdout + doc_cli_fail.stderr)
             doc_fail_json = json.loads(doc_cli_fail.stdout)
@@ -2401,13 +2409,20 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             self.assertTrue(unrecorded_prefix_file.is_file(), "M8: unrelated prefix file must be preserved on refusal")
             unrecorded_prefix_file.unlink()
             recorded_tmp = f".tendcf-generations-owner.tmp-{m4_st.st_dev}-{m4_st.st_ino}-999-abcdef012345"
-            (m4_gens / recorded_tmp).write_bytes(b"partial")
+            rec_tmp_path = m4_gens / recorded_tmp
+            rec_tmp_path.write_bytes(b"partial")
+            m4_gens_st = os.stat(m4_gens)
+            rec_tmp_st = os.lstat(rec_tmp_path)
             (m4_state / _V11S4.GENERATIONS_BIND_JOURNAL_FILENAME).write_text(
                 json.dumps(
                     {
                         "schema_version": 1,
                         "generations_root": os.path.realpath(os.fspath(m4_gens)),
+                        "generations_root_dev": m4_gens_st.st_dev,
+                        "generations_root_ino": m4_gens_st.st_ino,
                         "tmp_name": recorded_tmp,
+                        "tmp_dev": rec_tmp_st.st_dev,
+                        "tmp_ino": rec_tmp_st.st_ino,
                         "state_dir_dev": m4_st.st_dev,
                         "state_dir_ino": m4_st.st_ino,
                     },
@@ -2711,247 +2726,731 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
                 os.close(h_l1.dir_fd)
                 os.close(work_dfd)
 
-            # H2 + M1 + M7 + M9: End-to-end consented/anchored histories producing the EXACT SAME absent goal!
-            cur_home = pwd.getpwuid(CUR_UID).pw_dir
-            if _V11S4._V11C._is_safe_user_home_dir(cur_home) is not None:
-                with tempfile.TemporaryDirectory(dir=cur_home, prefix="tendcf-r4-h2-") as h2_td:
-                    h2_root = Path(h2_td).resolve()
-                    target_f = h2_root / "shared-target.txt"
-                    target_f.write_bytes(b1)
+    def test_r4_astra_home_dependent_h2_m1_m7_m9_hardening(self) -> None:
+        """Regression tests for Astra R4 H2/M1/M7/M9 split cleanly with explicit skipTest (R5 L1)."""
+        cur_home = pwd.getpwuid(CUR_UID).pw_dir
+        if _V11S4._V11C._is_safe_user_home_dir(cur_home) is None:
+            self.skipTest(f"current user home {cur_home!r} is not a recognized safe user home")
+        kr = _make_tuf_keyring()
+        pol = _build_tar({"policy/promises.cf": (0o644, b"body common control {}\n")})
+        b1 = b"r4-payload\n"
+        b1_sha = _sha256_pref(b1)
+        with tempfile.TemporaryDirectory(dir=cur_home, prefix="tendcf-r4-h2-") as h2_td:
+            h2_root = Path(h2_td).resolve()
+            target_f = h2_root / "shared-target.txt"
+            target_f.write_bytes(b1)
 
-                    def _run_two_step_consented(tag: str, v1_cp: str) -> tuple[Path, Path, Path]:
-                        st_d = h2_root / f"st-{tag}"
-                        anc_p = h2_root / f"anc-{tag}.json"
-                        _DV.init_device_state(
-                            st_d,
-                            bootstrap_root_bytes=kr["root_v1"],
-                            host_id=f"mac-{tag}",
-                            host_key=HOST_KEY,
-                            max_schema_version=11,
-                            expected_supervisor="launchd",
-                            bootstrap_owner_keys=(OWNER_KEY,),
-                            rollback_anchor_path=anc_p,
-                            now=NOW,
-                        )
-                        g1_doc = _build_v11_goal(
-                            policy_tar_bytes=pol,
-                            files={
-                                os.fspath(target_f): {
-                                    "state": "present",
-                                    "bundle": "dotfiles",
-                                    "owner": CUR_USER,
-                                    "group": CUR_GROUP,
-                                    "mode": "0644",
-                                    "conflict_policy": v1_cp,
-                                    "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
-                                }
-                            },
-                            tier="consented",
-                            local_yes_required=True,
-                        )
-                        r1_dir = h2_root / f"rel1-{tag}"
-                        _write_v11_release_dir(
-                            r1_dir, kr=kr, version=1, host_id=f"mac-{tag}", policy_tar_bytes=pol, goal_doc=g1_doc, blobs={b1_sha: b1}
-                        )
-                        p1 = _DV.propose_release(
-                            st_d, release_source=r1_dir, confirmed_domains=["device-trust", "dotfiles"], allow_same_fs_anchor=True, now=NOW
-                        )
-                        rec1 = _sign_approval_record(
-                            {
-                                "schema_version": 11,
-                                "record_kind": "per-change",
-                                "host": HOST_KEY,
-                                "signer": OWNER_KEY,
-                                "sig_alg": "ed25519",
-                                "nonce": p1["nonce"],
-                                "approval_seq": 1,
-                                "proposed_sha256": p1["proposed_sha256"],
-                                "briefing_sha256": p1["briefing_sha256"],
-                                "verdict": "accept",
-                                "ceremony_class": "baseline",
-                            },
-                            SEED_OWNER,
-                        )
-                        _DV.accept_release(
-                            st_d, release_source=r1_dir, record_bytes=rec1, confirmed_domains=["device-trust", "dotfiles"],
-                            allow_same_fs_anchor=True, now=NOW,
-                        )
-                        g2_doc = _build_v11_goal(
-                            policy_tar_bytes=pol,
-                            files={os.fspath(target_f): {"state": "absent"}},
-                            tier="consented",
-                            local_yes_required=True,
-                        )
-                        r2_dir = h2_root / f"rel2-{tag}"
-                        _write_v11_release_dir(
-                            r2_dir, kr=kr, version=2, host_id=f"mac-{tag}", policy_tar_bytes=pol, goal_doc=g2_doc
-                        )
-                        p2 = _DV.propose_release(st_d, release_source=r2_dir, allow_same_fs_anchor=True, now=NOW)
-                        rec2 = _sign_approval_record(
-                            {
-                                "schema_version": 11,
-                                "record_kind": "per-change",
-                                "host": HOST_KEY,
-                                "signer": OWNER_KEY,
-                                "sig_alg": "ed25519",
-                                "nonce": p2["nonce"],
-                                "approval_seq": 2,
-                                "baseline_sha256": p2["baseline_sha256"],
-                                "proposed_sha256": p2["proposed_sha256"],
-                                "briefing_sha256": p2["briefing_sha256"],
-                                "verdict": "accept",
-                                "ceremony_class": p2["ceremony_class"],
-                            },
-                            SEED_OWNER,
-                        )
-                        _DV.accept_release(st_d, release_source=r2_dir, record_bytes=rec2, allow_same_fs_anchor=True, now=NOW)
-                        return st_d, anc_p, r2_dir
+            def _run_two_step_consented(tag: str, v1_cp: str) -> tuple[Path, Path, Path]:
+                st_d = h2_root / f"st-{tag}"
+                anc_p = h2_root / f"anc-{tag}.json"
+                _DV.init_device_state(
+                    st_d,
+                    bootstrap_root_bytes=kr["root_v1"],
+                    host_id=f"mac-{tag}",
+                    host_key=HOST_KEY,
+                    max_schema_version=11,
+                    expected_supervisor="launchd",
+                    bootstrap_owner_keys=(OWNER_KEY,),
+                    rollback_anchor_path=anc_p,
+                    now=NOW,
+                )
+                g1_doc = _build_v11_goal(
+                    policy_tar_bytes=pol,
+                    files={
+                        os.fspath(target_f): {
+                            "state": "present",
+                            "bundle": "dotfiles",
+                            "owner": CUR_USER,
+                            "group": CUR_GROUP,
+                            "mode": "0644",
+                            "conflict_policy": v1_cp,
+                            "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                        }
+                    },
+                    tier="consented",
+                    local_yes_required=True,
+                )
+                r1_dir = h2_root / f"rel1-{tag}"
+                _write_v11_release_dir(
+                    r1_dir, kr=kr, version=1, host_id=f"mac-{tag}", policy_tar_bytes=pol, goal_doc=g1_doc, blobs={b1_sha: b1}
+                )
+                p1 = _DV.propose_release(
+                    st_d, release_source=r1_dir, confirmed_domains=["device-trust", "dotfiles"], allow_same_fs_anchor=True, now=NOW
+                )
+                rec1 = _sign_approval_record(
+                    {
+                        "schema_version": 11,
+                        "record_kind": "per-change",
+                        "host": HOST_KEY,
+                        "signer": OWNER_KEY,
+                        "sig_alg": "ed25519",
+                        "nonce": p1["nonce"],
+                        "approval_seq": 1,
+                        "proposed_sha256": p1["proposed_sha256"],
+                        "briefing_sha256": p1["briefing_sha256"],
+                        "verdict": "accept",
+                        "ceremony_class": "baseline",
+                    },
+                    SEED_OWNER,
+                )
+                _DV.accept_release(
+                    st_d, release_source=r1_dir, record_bytes=rec1, confirmed_domains=["device-trust", "dotfiles"],
+                    allow_same_fs_anchor=True, now=NOW,
+                )
+                g2_doc = _build_v11_goal(
+                    policy_tar_bytes=pol,
+                    files={os.fspath(target_f): {"state": "absent"}},
+                    tier="consented",
+                    local_yes_required=True,
+                )
+                r2_dir = h2_root / f"rel2-{tag}"
+                _write_v11_release_dir(
+                    r2_dir, kr=kr, version=2, host_id=f"mac-{tag}", policy_tar_bytes=pol, goal_doc=g2_doc
+                )
+                p2 = _DV.propose_release(st_d, release_source=r2_dir, allow_same_fs_anchor=True, now=NOW)
+                rec2 = _sign_approval_record(
+                    {
+                        "schema_version": 11,
+                        "record_kind": "per-change",
+                        "host": HOST_KEY,
+                        "signer": OWNER_KEY,
+                        "sig_alg": "ed25519",
+                        "nonce": p2["nonce"],
+                        "approval_seq": 2,
+                        "baseline_sha256": p2["baseline_sha256"],
+                        "proposed_sha256": p2["proposed_sha256"],
+                        "briefing_sha256": p2["briefing_sha256"],
+                        "verdict": "accept",
+                        "ceremony_class": p2["ceremony_class"],
+                    },
+                    SEED_OWNER,
+                )
+                _DV.accept_release(st_d, release_source=r2_dir, record_bytes=rec2, allow_same_fs_anchor=True, now=NOW)
+                return st_d, anc_p, r2_dir
 
-                    st_ord, _anc_ord, _r2_ord = _run_two_step_consented("ord", "refuse")
-                    st_priv, anc_priv, r2_priv = _run_two_step_consented("priv", "overwrite")
+            st_ord, _anc_ord, _r2_ord = _run_two_step_consented("ord", "refuse")
+            st_priv, anc_priv, r2_priv = _run_two_step_consented("priv", "overwrite")
 
-                    # H2: Substitute an internally consistent (release-meta.json, v11-tombstone-context.json) pair
-                    # from the ordinary history into the anchored overwrite history's generation dir -> MUST be refused!
-                    gen_ord = st_ord / os.readlink(st_ord / "current")
-                    gen_priv = st_priv / os.readlink(st_priv / "current")
-                    orig_priv_meta = (gen_priv / "release-meta.json").read_bytes()
-                    orig_priv_tctx = (gen_priv / _V11S4.TOMBSTONE_CONTEXT_FILENAME).read_bytes()
+            # H2: Substitute an internally consistent (release-meta.json, v11-tombstone-context.json) pair
+            # from the ordinary history into the anchored overwrite history's generation dir -> MUST be refused!
+            gen_ord = st_ord / os.readlink(st_ord / "current")
+            gen_priv = st_priv / os.readlink(st_priv / "current")
+            orig_priv_meta = (gen_priv / "release-meta.json").read_bytes()
+            orig_priv_tctx = (gen_priv / _V11S4.TOMBSTONE_CONTEXT_FILENAME).read_bytes()
 
-                    # Craft a consistent pair using ord's tombstone context + priv's host_id/targets_sha256!
-                    ord_tctx_bytes = (gen_ord / _V11S4.TOMBSTONE_CONTEXT_FILENAME).read_bytes()
-                    priv_meta_doc = json.loads(orig_priv_meta.decode("utf-8"))
-                    priv_meta_doc["v11_tombstone_context_sha256"] = hashlib.sha256(ord_tctx_bytes).hexdigest()
-                    (gen_priv / _V11S4.TOMBSTONE_CONTEXT_FILENAME).write_bytes(ord_tctx_bytes)
-                    (gen_priv / "release-meta.json").write_bytes(
-                        json.dumps(priv_meta_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                    )
-                    with self.assertRaises(_DV.DeviceValidateError) as cm_h2_sub:
-                        _DV.apply_v11_user_state(st_priv, allow_same_fs_anchor=True, now=NOW)
-                    self.assertEqual(cm_h2_sub.exception.code, "integrity_error")
-                    # Restore authentic pair!
-                    (gen_priv / "release-meta.json").write_bytes(orig_priv_meta)
-                    (gen_priv / _V11S4.TOMBSTONE_CONTEXT_FILENAME).write_bytes(orig_priv_tctx)
+            # Craft a consistent pair using ord's tombstone context + priv's host_id/targets_sha256!
+            ord_tctx_bytes = (gen_ord / _V11S4.TOMBSTONE_CONTEXT_FILENAME).read_bytes()
+            priv_meta_doc = json.loads(orig_priv_meta.decode("utf-8"))
+            priv_meta_doc["v11_tombstone_context_sha256"] = hashlib.sha256(ord_tctx_bytes).hexdigest()
+            (gen_priv / _V11S4.TOMBSTONE_CONTEXT_FILENAME).write_bytes(ord_tctx_bytes)
+            (gen_priv / "release-meta.json").write_bytes(
+                json.dumps(priv_meta_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            )
+            with self.assertRaises(_DV.DeviceValidateError) as cm_h2_sub:
+                _DV.apply_v11_user_state(st_priv, allow_same_fs_anchor=True, now=NOW)
+            self.assertEqual(cm_h2_sub.exception.code, "integrity_error")
+            # Restore authentic pair!
+            (gen_priv / "release-meta.json").write_bytes(orig_priv_meta)
+            (gen_priv / _V11S4.TOMBSTONE_CONTEXT_FILENAME).write_bytes(orig_priv_tctx)
 
-                    # M1: Deleting v11-tombstone-context.json inside a candidate generation dir fails _verify_candidate_generation_dir!
-                    cfg_p = _DV._load_device_config(st_priv)
-                    hwm_p = _DV._TUF.HighWaterMarkState.from_bytes((st_priv / "hwm.json").read_bytes())
-                    g2_loaded = json.loads((gen_priv / "goal.json").read_bytes().decode("utf-8"))
-                    (gen_priv / _V11S4.TOMBSTONE_CONTEXT_FILENAME).unlink()
-                    with self.assertRaises(_DV.DeviceValidateError) as cm_m1_rf:
-                        _DV._verify_candidate_generation_dir(
-                            st_priv,
-                            cfg=cfg_p,
-                            hwm=hwm_p,
-                            rel_dir_name=gen_priv.name,
-                            expected_gen_name=gen_priv.name,
-                            expected_proposed_sha=_DV._AE.canonical_sha256(g2_loaded),
-                        )
-                    self.assertEqual(cm_m1_rf.exception.code, "reconcile_ambiguous")
-                    (gen_priv / _V11S4.TOMBSTONE_CONTEXT_FILENAME).write_bytes(orig_priv_tctx)
+            # M1: Deleting v11-tombstone-context.json inside a candidate generation dir fails _verify_candidate_generation_dir!
+            cfg_p = _DV._load_device_config(st_priv)
+            hwm_p = _DV._TUF.HighWaterMarkState.from_bytes((st_priv / "hwm.json").read_bytes())
+            g2_loaded = json.loads((gen_priv / "goal.json").read_bytes().decode("utf-8"))
+            (gen_priv / _V11S4.TOMBSTONE_CONTEXT_FILENAME).unlink()
+            with self.assertRaises(_DV.DeviceValidateError) as cm_m1_rf:
+                _DV._verify_candidate_generation_dir(
+                    st_priv,
+                    cfg=cfg_p,
+                    hwm=hwm_p,
+                    rel_dir_name=gen_priv.name,
+                    expected_gen_name=gen_priv.name,
+                    expected_proposed_sha=_DV._AE.canonical_sha256(g2_loaded),
+                )
+            self.assertEqual(cm_m1_rf.exception.code, "reconcile_ambiguous")
+            (gen_priv / _V11S4.TOMBSTONE_CONTEXT_FILENAME).write_bytes(orig_priv_tctx)
 
-                    # M7: An unidentifiable `.prepared-bogus` dir under gen/ marks GC uncertain & skips collection!
-                    bogus_prep = st_priv / "gen" / ".prepared-bogus"
-                    shutil.copytree(gen_priv, bogus_prep)
-                    eff_r = _DV._load_effective_root_for_hwm(st_priv, hwm_p)
-                    _keep_m7, unc_m7 = _DV._collect_retained_v11_generation_hashes_locked(
-                        st_priv, cfg=cfg_p, eff_root=eff_r, pending_actuation=None
-                    )
-                    self.assertTrue(any(u["generation"] == ".prepared-bogus" for u in unc_m7), unc_m7)
-                    shutil.rmtree(bogus_prep)
+            # M7: An unidentifiable `.prepared-bogus` dir under gen/ marks GC uncertain & skips collection!
+            bogus_prep = st_priv / "gen" / ".prepared-bogus"
+            shutil.copytree(gen_priv, bogus_prep)
+            eff_r = _DV._load_effective_root_for_hwm(st_priv, hwm_p)
+            _keep_m7, unc_m7 = _DV._collect_retained_v11_generation_hashes_locked(
+                st_priv, cfg=cfg_p, eff_root=eff_r, pending_actuation=None
+            )
+            self.assertTrue(any(u["generation"] == ".prepared-bogus" for u in unc_m7), unc_m7)
+            shutil.rmtree(bogus_prep)
 
-                    # M9: Unified tombstone context size bound rejects oversized context on BOTH reader AND writer!
-                    with mock.patch.object(_DV, "MAX_TOMBSTONE_CONTEXT_BYTES", 64):
-                        with self.assertRaises(_DV.DeviceValidateError) as cm_m9_rd:
-                            _DV.verify_current_generation(st_priv, config=cfg_p, hwm=hwm_p, require_hwm_match=True)
-                        self.assertEqual(cm_m9_rd.exception.code, "integrity_error")
+            # M9: Unified tombstone context size bound rejects oversized context on BOTH reader AND writer!
+            with mock.patch.object(_DV, "MAX_TOMBSTONE_CONTEXT_BYTES", 64):
+                with self.assertRaises(_DV.DeviceValidateError) as cm_m9_rd:
+                    _DV.verify_current_generation(st_priv, config=cfg_p, hwm=hwm_p, require_hwm_match=True)
+                self.assertEqual(cm_m9_rd.exception.code, "integrity_error")
 
-                    # Writer bound: install v3 with a long-named entry (empty tombstone context), then propose/accept v4
-                    # removing it under a bound slightly larger than v3's empty context but smaller than v4's context!
-                    m9_blob_bytes = b"m9-writer-bound\n"
-                    m9_blob_sha = f"sha256:{hashlib.sha256(m9_blob_bytes).hexdigest()}"
-                    m9_long_path = os.fspath(h2_root / (("m9_" * 30) + "file.txt"))
-                    g3_m9 = _build_v11_goal(
-                        policy_tar_bytes=pol,
-                        files={
-                            m9_long_path: {
-                                "state": "present",
-                                "bundle": "dotfiles",
-                                "owner": CUR_USER,
-                                "group": CUR_GROUP,
-                                "mode": "0644",
-                                "conflict_policy": "refuse",
-                                "content": {"blob": {"sha256": m9_blob_sha, "size_bytes": len(m9_blob_bytes)}},
-                            }
-                        },
-                        tier="consented",
-                        local_yes_required=True,
-                    )
-                    r3_dir = h2_root / "rel3-m9"
-                    _write_v11_release_dir(
-                        r3_dir,
-                        kr=kr,
-                        version=3,
-                        host_id="mac-priv",
-                        policy_tar_bytes=pol,
-                        goal_doc=g3_m9,
-                        blobs={m9_blob_sha: m9_blob_bytes},
-                    )
-                    p3 = _DV.propose_release(st_priv, release_source=r3_dir, allow_same_fs_anchor=True, now=NOW)
-                    rec3 = _sign_approval_record(
-                        {
-                            "schema_version": 11,
-                            "record_kind": "per-change",
-                            "host": HOST_KEY,
-                            "signer": OWNER_KEY,
-                            "sig_alg": "ed25519",
-                            "nonce": p3["nonce"],
-                            "approval_seq": 3,
-                            "baseline_sha256": p3["baseline_sha256"],
-                            "proposed_sha256": p3["proposed_sha256"],
-                            "briefing_sha256": p3["briefing_sha256"],
-                            "verdict": "accept",
-                            "ceremony_class": p3["ceremony_class"],
-                        },
-                        SEED_OWNER,
-                    )
-                    _DV.accept_release(st_priv, release_source=r3_dir, record_bytes=rec3, allow_same_fs_anchor=True, now=NOW)
-                    v3_tctx_len = len((st_priv / os.readlink(st_priv / "current") / _V11S4.TOMBSTONE_CONTEXT_FILENAME).read_bytes())
+            # Writer bound: install v3 with a long-named entry (empty tombstone context), then propose/accept v4
+            # removing it under a bound slightly larger than v3's empty context but smaller than v4's context!
+            m9_blob_bytes = b"m9-writer-bound\n"
+            m9_blob_sha = f"sha256:{hashlib.sha256(m9_blob_bytes).hexdigest()}"
+            m9_long_path = os.fspath(h2_root / (("m9_" * 30) + "file.txt"))
+            g3_m9 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={
+                    m9_long_path: {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": m9_blob_sha, "size_bytes": len(m9_blob_bytes)}},
+                    }
+                },
+                tier="consented",
+                local_yes_required=True,
+            )
+            r3_dir = h2_root / "rel3-m9"
+            _write_v11_release_dir(
+                r3_dir,
+                kr=kr,
+                version=3,
+                host_id="mac-priv",
+                policy_tar_bytes=pol,
+                goal_doc=g3_m9,
+                blobs={m9_blob_sha: m9_blob_bytes},
+            )
+            p3 = _DV.propose_release(st_priv, release_source=r3_dir, allow_same_fs_anchor=True, now=NOW)
+            rec3 = _sign_approval_record(
+                {
+                    "schema_version": 11,
+                    "record_kind": "per-change",
+                    "host": HOST_KEY,
+                    "signer": OWNER_KEY,
+                    "sig_alg": "ed25519",
+                    "nonce": p3["nonce"],
+                    "approval_seq": 3,
+                    "baseline_sha256": p3["baseline_sha256"],
+                    "proposed_sha256": p3["proposed_sha256"],
+                    "briefing_sha256": p3["briefing_sha256"],
+                    "verdict": "accept",
+                    "ceremony_class": p3["ceremony_class"],
+                },
+                SEED_OWNER,
+            )
+            _DV.accept_release(st_priv, release_source=r3_dir, record_bytes=rec3, allow_same_fs_anchor=True, now=NOW)
+            v3_tctx_len = len((st_priv / os.readlink(st_priv / "current") / _V11S4.TOMBSTONE_CONTEXT_FILENAME).read_bytes())
 
-                    g4_m9 = _build_v11_goal(
-                        policy_tar_bytes=pol,
-                        files={m9_long_path: {"state": "absent"}},
-                        tier="consented",
-                        local_yes_required=True,
-                    )
-                    r4_dir = h2_root / "rel4-m9"
-                    _write_v11_release_dir(
-                        r4_dir, kr=kr, version=4, host_id="mac-priv", policy_tar_bytes=pol, goal_doc=g4_m9
-                    )
-                    with mock.patch.object(_DV, "MAX_TOMBSTONE_CONTEXT_BYTES", v3_tctx_len + 16):
-                        p4 = _DV.propose_release(st_priv, release_source=r4_dir, allow_same_fs_anchor=True, now=NOW)
-                        rec4 = _sign_approval_record(
-                            {
-                                "schema_version": 11,
-                                "record_kind": "per-change",
-                                "host": HOST_KEY,
-                                "signer": OWNER_KEY,
-                                "sig_alg": "ed25519",
-                                "nonce": p4["nonce"],
-                                "approval_seq": 4,
-                                "baseline_sha256": p4["baseline_sha256"],
-                                "proposed_sha256": p4["proposed_sha256"],
-                                "briefing_sha256": p4["briefing_sha256"],
-                                "verdict": "accept",
-                                "ceremony_class": p4["ceremony_class"],
-                            },
-                            SEED_OWNER,
-                        )
-                        with self.assertRaises(_DV.DeviceValidateError) as cm_m9:
-                            _DV.accept_release(st_priv, release_source=r4_dir, record_bytes=rec4, allow_same_fs_anchor=True, now=NOW)
-                        self.assertEqual(cm_m9.exception.code, "tombstone_context_too_large")
-                    # v3 remains committed because v4 failed BEFORE commit!
-                    hwm_after_m9 = _DV._TUF.HighWaterMarkState.from_bytes((st_priv / "hwm.json").read_bytes())
-                    self.assertEqual(hwm_after_m9.targets_version, 3)
+            g4_m9 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={m9_long_path: {"state": "absent"}},
+                tier="consented",
+                local_yes_required=True,
+            )
+            r4_dir = h2_root / "rel4-m9"
+            _write_v11_release_dir(
+                r4_dir, kr=kr, version=4, host_id="mac-priv", policy_tar_bytes=pol, goal_doc=g4_m9
+            )
+            with mock.patch.object(_DV, "MAX_TOMBSTONE_CONTEXT_BYTES", v3_tctx_len + 16):
+                p4 = _DV.propose_release(st_priv, release_source=r4_dir, allow_same_fs_anchor=True, now=NOW)
+                rec4 = _sign_approval_record(
+                    {
+                        "schema_version": 11,
+                        "record_kind": "per-change",
+                        "host": HOST_KEY,
+                        "signer": OWNER_KEY,
+                        "sig_alg": "ed25519",
+                        "nonce": p4["nonce"],
+                        "approval_seq": 4,
+                        "baseline_sha256": p4["baseline_sha256"],
+                        "proposed_sha256": p4["proposed_sha256"],
+                        "briefing_sha256": p4["briefing_sha256"],
+                        "verdict": "accept",
+                        "ceremony_class": p4["ceremony_class"],
+                    },
+                    SEED_OWNER,
+                )
+                with self.assertRaises(_DV.DeviceValidateError) as cm_m9:
+                    _DV.accept_release(st_priv, release_source=r4_dir, record_bytes=rec4, allow_same_fs_anchor=True, now=NOW)
+                self.assertEqual(cm_m9.exception.code, "tombstone_context_too_large")
+            # v3 remains committed because v4 failed BEFORE commit!
+            hwm_after_m9 = _DV._TUF.HighWaterMarkState.from_bytes((st_priv / "hwm.json").read_bytes())
+            self.assertEqual(hwm_after_m9.targets_version, 3)
+
+    def test_r5_astra_unconditional_m4_m5_m6_hardening(self) -> None:
+        """Unconditional regression tests for Astra R5 M4 (historical root provenance), M5 (bind identity), and M6 (v11 witness budget)."""
+        kr = _make_tuf_keyring()
+        with tempfile.TemporaryDirectory(prefix="tendcf-r5-uncond-") as td:
+            root = Path(td).resolve()
+
+            # M4: Historical root version != eff_root.version has no authenticated digest provenance -> fail closed!
+            st_m4 = root / "st-m4"
+            _DV.init_device_state(
+                st_m4,
+                bootstrap_root_bytes=kr["root_v1"],
+                host_id="mac-m4",
+                host_key=HOST_KEY,
+                max_schema_version=11,
+                now=NOW,
+            )
+            eff_v1 = _DV._load_effective_root_for_hwm(st_m4, None)
+            self.assertEqual(_DV._load_trusted_root_for_gen_version(st_m4, root_version=1, eff_root=eff_v1).version, 1)
+            # Even with a local roots/0.root.json or forged roots/1.root.json when eff_root is v2, fail closed!
+            fake_eff_v2 = types.SimpleNamespace(version=2, keys=eff_v1.keys, roles=eff_v1.roles)
+            with self.assertRaises(_DV.DeviceValidateError) as cm_m4:
+                _DV._load_trusted_root_for_gen_version(st_m4, root_version=1, eff_root=fake_eff_v2)
+            self.assertEqual(cm_m4.exception.code, "integrity_error")
+
+            # M5: External generations_root bind recovery verifies external dir AND staged object identity (and hard-link inode match)!
+            st_m5 = root / "st-m5"
+            st_m5.mkdir(mode=0o700)
+            st_m5_stat = os.stat(st_m5)
+            gens_m5 = root / "gens-m5"
+            gens_m5.mkdir(mode=0o755)
+            gens_m5_stat = os.stat(gens_m5)
+            tmp_name = f".tendcf-generations-owner.tmp-{st_m5_stat.st_dev}-{st_m5_stat.st_ino}-777-abcdef012345"
+            tmp_file = gens_m5 / tmp_name
+            tmp_file.write_bytes(b"precious-same-owner-file\n")
+            tmp_stat = os.lstat(tmp_file)
+
+            # (a) Ambiguous journal (tmp_dev=None, tmp_ino=None) preserves file & refuses!
+            (st_m5 / _V11S4.GENERATIONS_BIND_JOURNAL_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "generations_root": os.path.realpath(os.fspath(gens_m5)),
+                        "generations_root_dev": gens_m5_stat.st_dev,
+                        "generations_root_ino": gens_m5_stat.st_ino,
+                        "tmp_name": tmp_name,
+                        "tmp_dev": None,
+                        "tmp_ino": None,
+                        "state_dir_dev": st_m5_stat.st_dev,
+                        "state_dir_ino": st_m5_stat.st_ino,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(st_m5 / _V11S4.GENERATIONS_BIND_JOURNAL_FILENAME, 0o600)
+            with self.assertRaises(_V11S4.V11Stage4Error) as cm_m5_amb:
+                _V11S4.bind_external_generations_root(st_m5, gens_m5, host_id="mac-m5", host_key=HOST_KEY)
+            self.assertEqual(cm_m5_amb.exception.code, "generations_root_bind_incomplete")
+            self.assertTrue(tmp_file.is_file())
+
+            # (b) Wrong staged inode preserves file & refuses!
+            (st_m5 / _V11S4.GENERATIONS_BIND_JOURNAL_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "generations_root": os.path.realpath(os.fspath(gens_m5)),
+                        "generations_root_dev": gens_m5_stat.st_dev,
+                        "generations_root_ino": gens_m5_stat.st_ino,
+                        "tmp_name": tmp_name,
+                        "tmp_dev": tmp_stat.st_dev,
+                        "tmp_ino": tmp_stat.st_ino + 999999,
+                        "state_dir_dev": st_m5_stat.st_dev,
+                        "state_dir_ino": st_m5_stat.st_ino,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(_V11S4.V11Stage4Error) as cm_m5_ino:
+                _V11S4.bind_external_generations_root(st_m5, gens_m5, host_id="mac-m5", host_key=HOST_KEY)
+            self.assertEqual(cm_m5_ino.exception.code, "generations_root_bind_incomplete")
+            self.assertTrue(tmp_file.is_file())
+
+            # (c) Exact matching dir + object identity cleans up & binds!
+            (st_m5 / _V11S4.GENERATIONS_BIND_JOURNAL_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "generations_root": os.path.realpath(os.fspath(gens_m5)),
+                        "generations_root_dev": gens_m5_stat.st_dev,
+                        "generations_root_ino": gens_m5_stat.st_ino,
+                        "tmp_name": tmp_name,
+                        "tmp_dev": tmp_stat.st_dev,
+                        "tmp_ino": tmp_stat.st_ino,
+                        "state_dir_dev": st_m5_stat.st_dev,
+                        "state_dir_ino": st_m5_stat.st_ino,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                encoding="utf-8",
+            )
+            owner_marker = _V11S4.bind_external_generations_root(st_m5, gens_m5, host_id="mac-m5", host_key=HOST_KEY)
+            self.assertEqual(sorted(os.listdir(gens_m5)), [_V11S4.GENERATIONS_OWNER_FILENAME])
+
+            # (d) Both owner marker & staging file exist: DIFFERENT inode -> preserve & refuse; SAME hard-link inode -> unlink!
+            tmp_diff = gens_m5 / tmp_name
+            tmp_diff.write_bytes(b"unrelated-file\n")
+            (st_m5 / _V11S4.GENERATIONS_BIND_JOURNAL_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "generations_root": os.path.realpath(os.fspath(gens_m5)),
+                        "generations_root_dev": gens_m5_stat.st_dev,
+                        "generations_root_ino": gens_m5_stat.st_ino,
+                        "tmp_name": tmp_name,
+                        "tmp_dev": None,
+                        "tmp_ino": None,
+                        "state_dir_dev": st_m5_stat.st_dev,
+                        "state_dir_ino": st_m5_stat.st_ino,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(_V11S4.V11Stage4Error) as cm_m5_hl:
+                _V11S4.bind_external_generations_root(st_m5, gens_m5, host_id="mac-m5", host_key=HOST_KEY)
+            self.assertEqual(cm_m5_hl.exception.code, "generations_root_bind_incomplete")
+            self.assertTrue(tmp_diff.is_file())
+            tmp_diff.unlink()
+            os.link(owner_marker, tmp_diff)
+            _V11S4.bind_external_generations_root(st_m5, gens_m5, host_id="mac-m5", host_key=HOST_KEY)
+            self.assertEqual(sorted(os.listdir(gens_m5)), [_V11S4.GENERATIONS_OWNER_FILENAME])
+
+            # M6: Witness admission budget accounts for v11 pin fields (`include_v11_pins=True`) at exact boundary!
+            cfg_m6 = _DV._load_device_config(st_m4)
+            # Find boundary owner count that fits WITHOUT v11 pins, then verify include_v11_pins=True rejects it!
+            def _make_owners(n: int) -> list[str]:
+                return [f"ed25519:{i:064x}" for i in range(n)]
+
+            lo, hi = 1, 900
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                try:
+                    _DV._validate_anchor_witness_size_budget(cfg_m6, owners=_make_owners(mid), include_v11_pins=False)
+                    lo = mid
+                except _DV.DeviceValidateError:
+                    hi = mid - 1
+            boundary_owners = _make_owners(lo)
+            _DV._validate_anchor_witness_size_budget(cfg_m6, owners=boundary_owners, include_v11_pins=False)
+            with self.assertRaises(_DV.DeviceValidateError) as cm_m6:
+                _DV._validate_anchor_witness_size_budget(cfg_m6, owners=boundary_owners, include_v11_pins=True)
+            self.assertEqual(cm_m6.exception.code, "anchor_size_cap_exceeded")
+
+    def test_r5_astra_home_dependent_h1_h2_h3_m1_m2_m3_hardening(self) -> None:
+        """Regression tests for Astra R5 H1, H2, H3, M1, M2, and M3 (explicit skipTest if home dir is non-user)."""
+        cur_home = pwd.getpwuid(CUR_UID).pw_dir
+        if _V11S4._V11C._is_safe_user_home_dir(cur_home) is None:
+            self.skipTest(f"current user home {cur_home!r} is not a recognized safe user home")
+        kr = _make_tuf_keyring()
+        pol = _build_tar({"policy/promises.cf": (0o644, b"body common control {}\n")})
+        b1 = b"r5-v1-content\n"
+        b1_sha = _sha256_pref(b1)
+
+        with tempfile.TemporaryDirectory(dir=cur_home, prefix="tendcf-r5-") as td:
+            root = Path(td).resolve()
+
+            # H1: Same-target metadata refresh (newer snapshot/timestamp, identical targets) preserves active v11 context & predecessor!
+            st_h1 = root / "st-h1"
+            anc_h1 = root / "anc-h1.json"
+            _DV.init_device_state(
+                st_h1,
+                bootstrap_root_bytes=kr["root_v1"],
+                host_id="mac-h1",
+                host_key=HOST_KEY,
+                max_schema_version=11,
+                expected_supervisor="launchd",
+                bootstrap_owner_keys=(OWNER_KEY,),
+                rollback_anchor_path=anc_h1,
+                now=NOW,
+            )
+            f_h1 = root / "h1-file.txt"
+            g1_h1 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={
+                    os.fspath(f_h1): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                    }
+                },
+                tier="consented",
+                local_yes_required=True,
+            )
+            r1_h1 = root / "rel1-h1"
+            _write_v11_release_dir(r1_h1, kr=kr, version=1, host_id="mac-h1", policy_tar_bytes=pol, goal_doc=g1_h1, blobs={b1_sha: b1})
+            p1_h1 = _DV.propose_release(
+                st_h1, release_source=r1_h1, confirmed_domains=["device-trust", "dotfiles"], allow_same_fs_anchor=True, now=NOW
+            )
+            rec1_h1 = _sign_approval_record(
+                {
+                    "schema_version": 11,
+                    "record_kind": "per-change",
+                    "host": HOST_KEY,
+                    "signer": OWNER_KEY,
+                    "sig_alg": "ed25519",
+                    "nonce": p1_h1["nonce"],
+                    "approval_seq": 1,
+                    "proposed_sha256": p1_h1["proposed_sha256"],
+                    "briefing_sha256": p1_h1["briefing_sha256"],
+                    "verdict": "accept",
+                    "ceremony_class": "baseline",
+                },
+                SEED_OWNER,
+            )
+            _DV.accept_release(
+                st_h1, release_source=r1_h1, record_bytes=rec1_h1, confirmed_domains=["device-trust", "dotfiles"],
+                allow_same_fs_anchor=True, now=NOW,
+            )
+            self.assertEqual(_DV.apply_v11_user_state(st_h1, allow_same_fs_anchor=True, now=NOW)["status"], "applied")
+
+            # Same-target metadata refresh (version=1 targets, version=2 snapshot & timestamp)!
+            r1_ref = root / "rel1-h1-refresh"
+            _write_v11_release_dir(
+                r1_ref, kr=kr, version=1, snapshot_version=2, timestamp_version=2,
+                host_id="mac-h1", policy_tar_bytes=pol, goal_doc=g1_h1, blobs={b1_sha: b1},
+            )
+            ref_res = _DV.refresh_metadata_for_device(st_h1, release_source=r1_ref, allow_same_fs_anchor=True, now=NOW)
+            self.assertEqual(ref_res["status"], "refreshed")
+            # apply-user AND doctor MUST BOTH succeed after same-target refresh!
+            self.assertEqual(_DV.apply_v11_user_state(st_h1, allow_same_fs_anchor=True, now=NOW)["status"], "applied")
+            self.assertEqual(_DV.doctor_device_state(st_h1, allow_same_fs_anchor=True)["status"], "ok")
+
+            # Interrupted same-target refresh (version=3 snapshot/timestamp) -> reconcile -> apply-user & doctor MUST succeed!
+            r1_ref3 = root / "rel1-h1-refresh3"
+            _write_v11_release_dir(
+                r1_ref3, kr=kr, version=1, snapshot_version=3, timestamp_version=3,
+                host_id="mac-h1", policy_tar_bytes=pol, goal_doc=g1_h1, blobs={b1_sha: b1},
+            )
+
+            def _crash_before_pub() -> None:
+                raise RuntimeError("simulated power loss before publish")
+
+            with self.assertRaises(RuntimeError):
+                _DV.refresh_metadata_for_device(
+                    st_h1, release_source=r1_ref3, allow_same_fs_anchor=True, before_publish_hook=_crash_before_pub, now=NOW
+                )
+            _DV.reconcile_device_actuation(st_h1, applied="auto", allow_same_fs_anchor=True)
+            self.assertEqual(_DV.apply_v11_user_state(st_h1, allow_same_fs_anchor=True, now=NOW)["status"], "applied")
+            self.assertEqual(_DV.doctor_device_state(st_h1, allow_same_fs_anchor=True)["status"], "ok")
+
+            # H2: Restored/tampered local generation consistent with itself but disagreeing with witness MUST NOT propagate to successor!
+            gen1_h1 = st_h1 / os.readlink(st_h1 / "current")
+            orig_meta_h1 = (gen1_h1 / "release-meta.json").read_bytes()
+            orig_tctx_h1 = (gen1_h1 / _V11S4.TOMBSTONE_CONTEXT_FILENAME).read_bytes()
+            # Prepare v2 removing f_h1 first (while v1 is authentic) so we have a valid signed v2 record:
+            g2_h1 = _build_v11_goal(
+                policy_tar_bytes=pol, files={os.fspath(f_h1): {"state": "absent"}}, tier="consented", local_yes_required=True
+            )
+            r2_h1 = root / "rel2-h1"
+            _write_v11_release_dir(r2_h1, kr=kr, version=2, snapshot_version=4, timestamp_version=4, host_id="mac-h1", policy_tar_bytes=pol, goal_doc=g2_h1)
+            p2_h1 = _DV.propose_release(st_h1, release_source=r2_h1, allow_same_fs_anchor=True, now=NOW)
+            rec2_h1 = _sign_approval_record(
+                {
+                    "schema_version": 11,
+                    "record_kind": "per-change",
+                    "host": HOST_KEY,
+                    "signer": OWNER_KEY,
+                    "sig_alg": "ed25519",
+                    "nonce": p2_h1["nonce"],
+                    "approval_seq": 2,
+                    "baseline_sha256": p2_h1["baseline_sha256"],
+                    "proposed_sha256": p2_h1["proposed_sha256"],
+                    "briefing_sha256": p2_h1["briefing_sha256"],
+                    "verdict": "accept",
+                    "ceremony_class": p2_h1["ceremony_class"],
+                },
+                SEED_OWNER,
+            )
+            # Now tamper local gen1 sidecar + release-meta consistently (carrying a bogus prior_goal_sha256)!
+            tampered_tctx = json.loads(orig_tctx_h1.decode("utf-8"))
+            tampered_tctx["prior_goal_sha256"] = "a" * 64
+            tampered_tctx_bytes = _TUF.jcs_bytes(tampered_tctx)
+            tampered_meta = json.loads(orig_meta_h1.decode("utf-8"))
+            tampered_meta["v11_tombstone_context_sha256"] = hashlib.sha256(tampered_tctx_bytes).hexdigest()
+            (gen1_h1 / _V11S4.TOMBSTONE_CONTEXT_FILENAME).write_bytes(tampered_tctx_bytes)
+            (gen1_h1 / "release-meta.json").write_bytes(_TUF.jcs_bytes(tampered_meta))
+            with self.assertRaises(_DV.DeviceValidateError) as cm_h2_prop:
+                _DV.accept_release(st_h1, release_source=r2_h1, record_bytes=rec2_h1, allow_same_fs_anchor=True, now=NOW)
+            self.assertEqual(cm_h2_prop.exception.code, "integrity_error")
+            # Restore authentic gen1!
+            (gen1_h1 / "release-meta.json").write_bytes(orig_meta_h1)
+            (gen1_h1 / _V11S4.TOMBSTONE_CONTEXT_FILENAME).write_bytes(orig_tctx_h1)
+
+            # H3: Interrupted actuation AFTER `current` is published: tampered consistent local `current` disagreeing with
+            # `device_tx` MUST be refused by `reconcile_device_actuation`!
+            with self.assertRaises(RuntimeError):
+                _DV.accept_release(
+                    st_h1, release_source=r2_h1, record_bytes=rec2_h1, allow_same_fs_anchor=True,
+                    before_publish_hook=_crash_before_pub, now=NOW,
+                )
+            gen2_h1 = st_h1 / os.readlink(st_h1 / "current")
+            orig_g2_meta = (gen2_h1 / "release-meta.json").read_bytes()
+            orig_g2_tctx = (gen2_h1 / _V11S4.TOMBSTONE_CONTEXT_FILENAME).read_bytes()
+            # Tamper gen2 consistently (change absent entry scope from ordinary -> privileged) while keeping targets/goal intact!
+            bad_g2_tctx = json.loads(orig_g2_tctx.decode("utf-8"))
+            bad_g2_tctx["entries"]["dotfiles"]["file"][os.fspath(f_h1)]["authorized_scope"] = "privileged"
+            bad_g2_tctx_bytes = _TUF.jcs_bytes(bad_g2_tctx)
+            bad_g2_meta = json.loads(orig_g2_meta.decode("utf-8"))
+            bad_g2_meta["v11_tombstone_context_sha256"] = hashlib.sha256(bad_g2_tctx_bytes).hexdigest()
+            (gen2_h1 / _V11S4.TOMBSTONE_CONTEXT_FILENAME).write_bytes(bad_g2_tctx_bytes)
+            (gen2_h1 / "release-meta.json").write_bytes(_TUF.jcs_bytes(bad_g2_meta))
+            with self.assertRaises(_DV.DeviceValidateError) as cm_h3_rec:
+                _DV.reconcile_device_actuation(st_h1, applied="auto", allow_same_fs_anchor=True)
+            self.assertEqual(cm_h3_rec.exception.code, "reconcile_ambiguous")
+            # Restore authentic gen2 and reconcile cleanly!
+            (gen2_h1 / "release-meta.json").write_bytes(orig_g2_meta)
+            (gen2_h1 / _V11S4.TOMBSTONE_CONTEXT_FILENAME).write_bytes(orig_g2_tctx)
+            _DV.reconcile_device_actuation(st_h1, applied="auto", allow_same_fs_anchor=True)
+            self.assertEqual(_DV.apply_v11_user_state(st_h1, allow_same_fs_anchor=True, now=NOW)["status"], "applied")
+
+            # M1 (Recovery): Delete approval replay-store, issue recovery challenge (must preserve witness v11 pin!),
+            # complete recovery, and verify apply-user & doctor succeed immediately!
+            shutil.rmtree(st_h1 / "approval" / "replay-store")
+            # M2: While store is missing, doctor MUST report a finding (NEVER return ok)!
+            doc_lost = _DV.doctor_device_state(st_h1, allow_same_fs_anchor=True)
+            self.assertEqual(doc_lost["status"], "findings")
+            self.assertTrue(any(f.get("kind") == "consent_witness_error" for f in doc_lost["findings"]), doc_lost)
+            # Also verify missing/unreadable anchor reports finding!
+            anc_h1_bak = anc_h1.read_bytes()
+            anc_h1.unlink()
+            doc_noanc = _DV.doctor_device_state(st_h1, allow_same_fs_anchor=True)
+            self.assertEqual(doc_noanc["status"], "findings")
+            self.assertTrue(any(f.get("kind") == "consent_witness_error" for f in doc_noanc["findings"]), doc_noanc)
+            anc_h1.write_bytes(anc_h1_bak)
+            os.chmod(anc_h1, 0o600)
+
+            rchal = _DV.issue_recovery_nonce_for_device(st_h1, allow_same_fs_anchor=True, now=NOW)
+            w_after_chal = json.loads(anc_h1.read_text(encoding="utf-8"))
+            self.assertIsNotNone(w_after_chal.get("pinned_v11_tombstone_context_sha256"))
+            self.assertEqual(rchal.get("v11_tombstone_context_sha256"), w_after_chal["pinned_v11_tombstone_context_sha256"])
+            rec_rec = _sign_approval_record(
+                {
+                    "schema_version": 11,
+                    "record_kind": "per-change",
+                    "host": HOST_KEY,
+                    "signer": OWNER_KEY,
+                    "sig_alg": "ed25519",
+                    "nonce": rchal["nonce"],
+                    "approval_seq": 1,
+                    "proposed_sha256": rchal["baseline_sha256"],
+                    "briefing_sha256": rchal["recovery_action_sha256"],
+                    "verdict": "accept",
+                    "ceremony_class": "baseline",
+                },
+                SEED_OWNER,
+            )
+            _DV.recover_approval_store(st_h1, record_bytes=rec_rec, allow_same_fs_anchor=True, now=NOW)
+            self.assertEqual(_DV.apply_v11_user_state(st_h1, allow_same_fs_anchor=True, now=NOW)["status"], "applied")
+            self.assertEqual(_DV.doctor_device_state(st_h1, allow_same_fs_anchor=True)["status"], "ok")
+
+            # M1 (Provisioning against an already-active v11 baseline):
+            st_prov = root / "st-prov"
+            anc_prov = root / "anc-prov.json"
+            _DV.init_device_state(
+                st_prov, bootstrap_root_bytes=kr["root_v1"], host_id="mac-prov", host_key=HOST_KEY, max_schema_version=11, now=NOW
+            )
+            g_auto = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={
+                    os.fspath(root / "prov-file.txt"): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                    }
+                },
+                tier="managed",
+                local_yes_required=False,
+            )
+            r_auto = root / "rel-auto"
+            _write_v11_release_dir(r_auto, kr=kr, version=1, host_id="mac-prov", policy_tar_bytes=pol, goal_doc=g_auto, blobs={b1_sha: b1})
+            _DV.verify_and_apply_release(st_prov, release_source=r_auto, now=NOW)
+            # Now enroll Step 9 consent over the already-active v11 baseline!
+            _DV.configure_device_consent(
+                st_prov, rollback_anchor_path=anc_prov, allow_same_fs_anchor=True
+            )
+            g_cons2 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={os.fspath(root / "prov-file.txt"): {"state": "absent"}},
+                tier="consented",
+                local_yes_required=True,
+            )
+            r_cons2 = root / "rel-cons2"
+            _write_v11_release_dir(r_cons2, kr=kr, version=2, host_id="mac-prov", policy_tar_bytes=pol, goal_doc=g_cons2)
+            # propose_release provisions the replay-store & pins the active v11 baseline context!
+            _DV.propose_release(st_prov, release_source=r_cons2, allow_same_fs_anchor=True, now=NOW)
+            # apply-user against the enrolled baseline MUST succeed immediately!
+            self.assertEqual(_DV.apply_v11_user_state(st_prov, allow_same_fs_anchor=True, now=NOW)["status"], "applied")
+            self.assertEqual(_DV.doctor_device_state(st_prov, allow_same_fs_anchor=True)["status"], "ok")
+
+            # M3: Non-file (hardware-style) RollbackAnchor backend enforces active v11 tombstone context via committed ReplayStore!
+            class _MemoryHardwareAnchor(_DV._AE.RollbackAnchor):
+                def __init__(self) -> None:
+                    self._st: Any | None = None
+
+                def read(self) -> Any | None:
+                    return self._st
+
+                def write(self, state: Any) -> None:
+                    if self._st is not None and state.store_generation <= self._st.store_generation:
+                        raise _DV._AE.StoreRollbackError("rollback_detected", "monotonic violation")
+                    self._st = state
+
+            hw_anchor = _MemoryHardwareAnchor()
+            st_hw = root / "st-hw"
+            _DV.init_device_state(
+                st_hw,
+                bootstrap_root_bytes=kr["root_v1"],
+                host_id="mac-hw",
+                host_key=HOST_KEY,
+                max_schema_version=11,
+                bootstrap_owner_keys=(OWNER_KEY,),
+                now=NOW,
+            )
+            r1_hw = root / "rel1-hw"
+            _write_v11_release_dir(r1_hw, kr=kr, version=1, host_id="mac-hw", policy_tar_bytes=pol, goal_doc=g1_h1, blobs={b1_sha: b1})
+            p1_hw = _DV.propose_release(
+                st_hw, release_source=r1_hw, confirmed_domains=["device-trust", "dotfiles"], rollback_anchor=hw_anchor, now=NOW
+            )
+            rec1_hw = _sign_approval_record(
+                {
+                    "schema_version": 11,
+                    "record_kind": "per-change",
+                    "host": HOST_KEY,
+                    "signer": OWNER_KEY,
+                    "sig_alg": "ed25519",
+                    "nonce": p1_hw["nonce"],
+                    "approval_seq": 1,
+                    "proposed_sha256": p1_hw["proposed_sha256"],
+                    "briefing_sha256": p1_hw["briefing_sha256"],
+                    "verdict": "accept",
+                    "ceremony_class": "baseline",
+                },
+                SEED_OWNER,
+            )
+            _DV.accept_release(
+                st_hw, release_source=r1_hw, record_bytes=rec1_hw, confirmed_domains=["device-trust", "dotfiles"],
+                rollback_anchor=hw_anchor, now=NOW,
+            )
+            self.assertEqual(_DV.apply_v11_user_state(st_hw, rollback_anchor=hw_anchor, now=NOW)["status"], "applied")
+            # Tamper local generation's (release-meta.json, v11-tombstone-context.json) consistently -> hardware anchor MUST refuse!
+            gen1_hw = st_hw / os.readlink(st_hw / "current")
+            hw_meta_orig = (gen1_hw / "release-meta.json").read_bytes()
+            hw_tctx_orig = (gen1_hw / _V11S4.TOMBSTONE_CONTEXT_FILENAME).read_bytes()
+            hw_tctx_bad = json.loads(hw_tctx_orig.decode("utf-8"))
+            hw_tctx_bad["prior_goal_sha256"] = "b" * 64
+            hw_tctx_bad_bytes = _TUF.jcs_bytes(hw_tctx_bad)
+            hw_meta_bad = json.loads(hw_meta_orig.decode("utf-8"))
+            hw_meta_bad["v11_tombstone_context_sha256"] = hashlib.sha256(hw_tctx_bad_bytes).hexdigest()
+            (gen1_hw / _V11S4.TOMBSTONE_CONTEXT_FILENAME).write_bytes(hw_tctx_bad_bytes)
+            (gen1_hw / "release-meta.json").write_bytes(_TUF.jcs_bytes(hw_meta_bad))
+            with self.assertRaises(_DV.DeviceValidateError) as cm_m3:
+                _DV.apply_v11_user_state(st_hw, rollback_anchor=hw_anchor, now=NOW)
+            self.assertEqual(cm_m3.exception.code, "integrity_error")
+            (gen1_hw / "release-meta.json").write_bytes(hw_meta_orig)
+            (gen1_hw / _V11S4.TOMBSTONE_CONTEXT_FILENAME).write_bytes(hw_tctx_orig)
 
 
 if __name__ == "__main__":

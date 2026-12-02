@@ -288,34 +288,52 @@ def bind_external_generations_root(
     host_id: str,
     host_key: str,
 ) -> Path:
-    """Atomically bind an empty external `generations_root` exclusively to one `state_dir` via journaled temp+link (H3/M4/M8)."""
+    """Atomically bind an empty external `generations_root` exclusively to one `state_dir` via identity-verified journaled temp+link (H3/M4/M5/M8)."""
     _assert_no_state_gens_overlap(state_dir, generations_root)
     state_dfd, state_st, _state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
     gens_dfd: int | None = None
     try:
-        gens_dfd, _gens_st, _gens_mnt = _open_trusted_root_dfd(generations_root, label="generations_root")
+        gens_dfd, gens_st, _gens_mnt = _open_trusted_root_dfd(generations_root, label="generations_root")
         expected_gens_real = os.path.realpath(os.fspath(generations_root))
-        # M8: Read exact recorded temp staging name from trusted 0700 state_dir BEFORE inspecting gens_dfd;
-        # NEVER unlink anything by filename prefix before validating inventory and ownership!
+        # M5/M8: Read exact recorded temp staging name & directory/object identity from trusted 0700 state_dir
+        # BEFORE inspecting gens_dfd; NEVER unlink anything unless directory AND object identities match!
         recorded_tmp_name: str | None = None
+        recorded_tmp_dev: int | None = None
+        recorded_tmp_ino: int | None = None
         try:
             j_raw = _read_regular_file_at_dfd(
                 state_dfd, GENERATIONS_BIND_JOURNAL_FILENAME, max_bytes=4096, label=GENERATIONS_BIND_JOURNAL_FILENAME
             )
             j_doc = json.loads(j_raw.decode("utf-8"))
+            j_gdev = j_doc.get("generations_root_dev") if isinstance(j_doc, dict) else None
+            j_gino = j_doc.get("generations_root_ino") if isinstance(j_doc, dict) else None
+            j_tdev = j_doc.get("tmp_dev") if isinstance(j_doc, dict) else None
+            j_tino = j_doc.get("tmp_ino") if isinstance(j_doc, dict) else None
             if (
                 isinstance(j_doc, dict)
                 and j_doc.get("schema_version") == 1
                 and j_doc.get("state_dir_dev") == state_st.st_dev
                 and j_doc.get("state_dir_ino") == state_st.st_ino
+                and isinstance(j_gdev, int)
+                and not isinstance(j_gdev, bool)
+                and j_gdev == gens_st.st_dev
+                and isinstance(j_gino, int)
+                and not isinstance(j_gino, bool)
+                and j_gino == gens_st.st_ino
                 and isinstance(j_doc.get("generations_root"), str)
                 and os.path.realpath(j_doc["generations_root"]) == expected_gens_real
                 and isinstance(j_doc.get("tmp_name"), str)
                 and _GEN_BIND_TMP_NAME_RE.match(j_doc["tmp_name"]) is not None
+                and (j_tdev is None or (isinstance(j_tdev, int) and not isinstance(j_tdev, bool)))
+                and (j_tino is None or (isinstance(j_tino, int) and not isinstance(j_tino, bool)))
             ):
                 recorded_tmp_name = j_doc["tmp_name"]
+                recorded_tmp_dev = j_tdev
+                recorded_tmp_ino = j_tino
         except (FileNotFoundError, OSError, ValueError, V11Stage4Error):
             recorded_tmp_name = None
+            recorded_tmp_dev = None
+            recorded_tmp_ino = None
 
         entries = sorted(os.listdir(gens_dfd))
         unexpected = [e for e in entries if e != GENERATIONS_OWNER_FILENAME and e != recorded_tmp_name]
@@ -342,10 +360,24 @@ def bind_external_generations_root(
             # Verify existing owner marker belongs to THIS state FIRST (before touching recorded_tmp_name!).
             verify_external_generations_root_owner(gens_dfd, state_dir, state_st, generations_root=generations_root)
             if recorded_tmp_name is not None and recorded_tmp_name in entries:
+                ost = os.lstat(GENERATIONS_OWNER_FILENAME, dir_fd=gens_dfd)
                 tst = os.lstat(recorded_tmp_name, dir_fd=gens_dfd)
-                if stat.S_ISREG(tst.st_mode) and tst.st_uid == os.geteuid():
-                    os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
-                    _fsync_fd(gens_dfd)
+                # M5: When both hard-link names exist, compare their inodes directly (plus recorded identity if present)!
+                id_match = (
+                    stat.S_ISREG(tst.st_mode)
+                    and tst.st_uid == os.geteuid()
+                    and tst.st_dev == ost.st_dev
+                    and tst.st_ino == ost.st_ino
+                    and (recorded_tmp_dev is None or tst.st_dev == recorded_tmp_dev)
+                    and (recorded_tmp_ino is None or tst.st_ino == recorded_tmp_ino)
+                )
+                if not id_match:
+                    raise V11Stage4Error(
+                        f"recorded bind staging entry {recorded_tmp_name!r} does not match owner marker inode; preserving",
+                        code="generations_root_bind_incomplete",
+                    )
+                os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
+                _fsync_fd(gens_dfd)
             try:
                 os.unlink(GENERATIONS_BIND_JOURNAL_FILENAME, dir_fd=state_dfd)
                 _fsync_fd(state_dfd)
@@ -353,37 +385,57 @@ def bind_external_generations_root(
                 pass
             return generations_root / GENERATIONS_OWNER_FILENAME
 
-        # Only recorded_tmp_name (if any) exists in gens_dfd: verify ownership/type and remove ONLY that recorded file!
+        # M5: Only recorded_tmp_name exists (owner marker not linked yet): require verified staged object identity;
+        # if creation was interrupted before identity was journaled or identity mismatches, preserve object & refuse!
         if recorded_tmp_name is not None and recorded_tmp_name in entries:
-            tst = os.lstat(recorded_tmp_name, dir_fd=gens_dfd)
-            if not stat.S_ISREG(tst.st_mode) or tst.st_uid != os.geteuid():
+            if recorded_tmp_dev is None or recorded_tmp_ino is None:
                 raise V11Stage4Error(
-                    f"recorded bind staging entry {recorded_tmp_name!r} has untrusted type/owner",
-                    code="generations_root_not_empty",
+                    f"interrupted bind staging entry {recorded_tmp_name!r} lacks recorded object identity; preserving",
+                    code="generations_root_bind_incomplete",
+                )
+            tst = os.lstat(recorded_tmp_name, dir_fd=gens_dfd)
+            if (
+                not stat.S_ISREG(tst.st_mode)
+                or tst.st_uid != os.geteuid()
+                or tst.st_dev != recorded_tmp_dev
+                or tst.st_ino != recorded_tmp_ino
+            ):
+                raise V11Stage4Error(
+                    f"recorded bind staging entry {recorded_tmp_name!r} identity/owner mismatch; preserving",
+                    code="generations_root_bind_incomplete",
                 )
             os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
             _fsync_fd(gens_dfd)
 
         tmp_name = f".tendcf-generations-owner.tmp-{state_st.st_dev}-{state_st.st_ino}-{os.getpid()}-{secrets.token_hex(6)}"
-        journal_bytes = (
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "generations_root": expected_gens_real,
-                    "tmp_name": tmp_name,
-                    "state_dir_dev": state_st.st_dev,
-                    "state_dir_ino": state_st.st_ino,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-            + b"\n"
-        )
-        _atomic_write_bytes_at_dfd(state_dfd, GENERATIONS_BIND_JOURNAL_FILENAME, journal_bytes, mode=0o600)
+
+        def _write_bind_journal(t_dev: int | None, t_ino: int | None) -> None:
+            j_bytes = (
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "generations_root": expected_gens_real,
+                        "generations_root_dev": gens_st.st_dev,
+                        "generations_root_ino": gens_st.st_ino,
+                        "tmp_name": tmp_name,
+                        "tmp_dev": t_dev,
+                        "tmp_ino": t_ino,
+                        "state_dir_dev": state_st.st_dev,
+                        "state_dir_ino": state_st.st_ino,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                + b"\n"
+            )
+            _atomic_write_bytes_at_dfd(state_dfd, GENERATIONS_BIND_JOURNAL_FILENAME, j_bytes, mode=0o600)
+
+        _write_bind_journal(None, None)
 
         wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         mfd = os.open(tmp_name, wflags, 0o644, dir_fd=gens_dfd)
         try:
+            tmp_st = os.fstat(mfd)
             view = memoryview(payload)
             off = 0
             while off < len(view):
@@ -393,6 +445,8 @@ def bind_external_generations_root(
                 off += n
             os.fchmod(mfd, 0o644)
             _fsync_fd(mfd)
+            _fsync_fd(gens_dfd)
+            _write_bind_journal(tmp_st.st_dev, tmp_st.st_ino)
         except BaseException:
             try:
                 os.close(mfd)
