@@ -1,0 +1,206 @@
+"""Pure-stdlib unit tests (`python3 -I -S -W error`) for Schema v11 projection in tools/projector.py (issue #156)."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def _load(name: str, path: Path) -> Any:
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+PROJ = _load("_tendcf_v11_test_projector", REPO / "tools" / "projector.py")
+
+
+def _load_canonical_v11_goal() -> dict[str, Any]:
+    return json.loads((REPO / "examples" / "v11" / "goal-file.json").read_text(encoding="utf-8"))
+
+
+class TestV11Projector(unittest.TestCase):
+    def _stage_maps_for_goal(self, goal: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
+        blobs: dict[str, str] = {}
+        trees: dict[str, str] = {}
+        for dom_name, dom in goal["domains"].items():
+            if dom_name == "device-trust":
+                continue
+            entries = dom.get("entries") or {}
+            for fbody in (entries.get("file") or {}).values():
+                if fbody.get("state") == "present":
+                    bsha = fbody["content"]["blob"]["sha256"]
+                    bhex = bsha.split(":", 1)[1]
+                    blobs[bsha] = f"/Users/djbclark/.local/state/tendcf/blobs/sha256-{bhex}"
+            for tbody in (entries.get("artifact-tree") or {}).values():
+                tsha = tbody["sha256"]
+                thex = tsha.split(":", 1)[1]
+                trees[tsha] = f"/Users/djbclark/.local/state/tendcf/generations/sha256-{thex}"
+        return blobs, trees
+
+    def test_v11_projects_files_and_symlinks_n5_safely_and_omits_non_projecting_kinds(self) -> None:
+        goal = _load_canonical_v11_goal()
+        blobs, trees = self._stage_maps_for_goal(goal)
+        raw = PROJ.project(goal, staged_blobs=blobs, staged_trees=trees)
+
+        # Zero sha256: or ed25519: trust-shaped literals anywhere in output (N-5 intact!)
+        self.assertNotIn(b"sha256:", raw)
+        self.assertNotIn(b"ed25519:", raw)
+
+        # Passes v11 check_projection cleanly
+        self.assertEqual(PROJ.check_projection(raw, schema_version=11), [])
+        # v9 check_projection MUST refuse v11 containers (strict v9 backwards compatibility)
+        v9_findings = PROJ.check_projection(raw, schema_version=9)
+        self.assertTrue(v9_findings)
+
+        doc = json.loads(raw)
+        self.assertEqual(set(doc), {"vars"})
+        v = doc["vars"]
+        self.assertIn("tendcf_file", v)
+        self.assertIn("tendcf_symlink", v)
+        self.assertNotIn("tendcf_link_writer", v)
+        self.assertNotIn("tendcf_artifact_tree", v)
+        self.assertNotIn("device-trust", v)
+
+        # Check projected file entry uses staged blob path with sha256- (hyphen, not colon)
+        f_entry = v["tendcf_file"]["/Users/djbclark/.local/libexec/ade/mcp-lazy"]
+        self.assertEqual(f_entry["state"], "present")
+        self.assertEqual(f_entry["mode"], "0755")
+        self.assertTrue(f_entry["source"].startswith("/Users/djbclark/.local/state/tendcf/blobs/sha256-"))
+
+        # Check projected tree-backed symlink and dev_path symlink
+        sym_map = v["tendcf_symlink"]
+        tree_syms = [e for e in sym_map.values() if e.get("target_kind") == "tree"]
+        dev_syms = [e for e in sym_map.values() if e.get("target_kind") == "dev_path"]
+        self.assertTrue(tree_syms)
+        self.assertTrue(dev_syms)
+        for ts in tree_syms:
+            self.assertTrue(ts["target"].startswith("/Users/djbclark/.local/state/tendcf/generations/sha256-"))
+
+    def test_v11_preserves_file_and_symlink_tombstones(self) -> None:
+        goal = _load_canonical_v11_goal()
+        goal["domains"]["dev-links"]["entries"]["file"] = {
+            "/Users/djbclark/Documents/old.txt": {"state": "absent"}
+        }
+        goal["domains"]["dev-links"]["entries"]["symlink"]["/Users/djbclark/Documents/old-link"] = {
+            "state": "absent"
+        }
+        blobs, trees = self._stage_maps_for_goal(goal)
+        raw = PROJ.project(goal, staged_blobs=blobs, staged_trees=trees)
+        doc = json.loads(raw)
+        self.assertEqual(doc["vars"]["tendcf_file"]["/Users/djbclark/Documents/old.txt"], {"state": "absent"})
+        self.assertEqual(doc["vars"]["tendcf_symlink"]["/Users/djbclark/Documents/old-link"], {"state": "absent"})
+
+    def test_v11_refuses_missing_staged_blob_or_tree(self) -> None:
+        goal = _load_canonical_v11_goal()
+        blobs, trees = self._stage_maps_for_goal(goal)
+        with self.assertRaises(PROJ.ProjectionRefused):
+            PROJ.project(goal, staged_blobs={}, staged_trees=trees)
+        with self.assertRaises(PROJ.ProjectionRefused):
+            PROJ.project(goal, staged_blobs=blobs, staged_trees={})
+
+    def test_v11_check_projection_negative_cases(self) -> None:
+        def _jcs(obj: Any) -> bytes:
+            return PROJ._jcs_dumps(obj)
+
+        # 1. Setuid mode 4755 refused (G-3)
+        bad_mode = _jcs(
+            {
+                "vars": {
+                    "tendcf_file": {
+                        "/Users/alice/bin/tool": {
+                            "bundle": "b",
+                            "conflict_policy": "refuse",
+                            "group": "staff",
+                            "mode": "4755",
+                            "owner": "alice",
+                            "source": "/Users/alice/.local/state/tendcf/blobs/sha256-" + "11" * 32,
+                            "state": "present",
+                        }
+                    }
+                }
+            }
+        )
+        self.assertTrue(PROJ.check_projection(bad_mode, schema_version=11))
+
+        # 2. Unresolved Darwin alias on destination or source refused
+        for alias in (
+            "/System/Volumes/Data/Users/alice/x",
+            "/Volumes/Data/Users/alice/x",
+            "/.vol/16777220/12345",
+        ):
+            bad_alias = _jcs({"vars": {"tendcf_file": {alias: {"state": "absent"}}}})
+            self.assertTrue(PROJ.check_projection(bad_alias, schema_version=11), alias)
+
+        # 3. Cross-container Darwin case-folded duplicate between file and symlink refused
+        dup_case = _jcs(
+            {
+                "vars": {
+                    "tendcf_file": {"/Users/alice/Documents/Notes": {"state": "absent"}},
+                    "tendcf_symlink": {"/Users/alice/Documents/notes": {"state": "absent"}},
+                }
+            }
+        )
+        self.assertTrue(PROJ.check_projection(dup_case, schema_version=11))
+
+        # 4. Cross-container proper-ancestor overlap refused
+        anc = _jcs(
+            {
+                "vars": {
+                    "tendcf_file": {"/Users/alice/Documents/dir/child": {"state": "absent"}},
+                    "tendcf_symlink": {"/Users/alice/Documents/dir": {"state": "absent"}},
+                }
+            }
+        )
+        self.assertTrue(PROJ.check_projection(anc, schema_version=11))
+
+        # 5. Unsafe Unicode outside UCD 14.0 safe repertoire refused
+        bad_uni = _jcs({"vars": {"tendcf_file": {"/Users/alice/Documents/a\u200bb": {"state": "absent"}}}})
+        self.assertTrue(PROJ.check_projection(bad_uni, schema_version=11))
+
+        # 6. N-5 digest value leakage refused even inside v11 source
+        bad_n5 = _jcs(
+            {
+                "vars": {
+                    "tendcf_file": {
+                        "/Users/alice/Documents/f": {
+                            "bundle": "b",
+                            "conflict_policy": "refuse",
+                            "group": "staff",
+                            "mode": "0644",
+                            "owner": "alice",
+                            "source": "sha256:" + "aa" * 32,
+                            "state": "present",
+                        }
+                    }
+                }
+            }
+        )
+        self.assertTrue(PROJ.check_projection(bad_n5, schema_version=11))
+
+        # 7. Non-projecting container tendcf_link_writer / tendcf_artifact_tree refused
+        for bad_c in ("tendcf_link_writer", "tendcf_artifact_tree"):
+            bad_doc = _jcs({"vars": {bad_c: {"/Users/alice/x": {"state": "present"}}}})
+            self.assertTrue(PROJ.check_projection(bad_doc, schema_version=11), bad_c)
+
+    def test_v9_golden_projection_unchanged(self) -> None:
+        v9_goal = json.loads((REPO / "examples" / "goal-file.json").read_text(encoding="utf-8"))
+        golden = (REPO / "examples" / "host_specific.json").read_bytes()
+        self.assertEqual(PROJ.project(v9_goal), golden)
+
+
+if __name__ == "__main__":
+    unittest.main()

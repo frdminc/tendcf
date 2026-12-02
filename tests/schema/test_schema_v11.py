@@ -704,6 +704,49 @@ class SchemaV11HelpersTests(unittest.TestCase):
             self.mod._validate_schema(probe, goal_schema, "goal-file.schema.json", registry, "bad-char", cf_bad)
             self.assertTrue(cf_bad, f"expected refusal for U+{ord(bad_ch):04X}")
 
+    def test_r1_carveout_includes_all_privileged_symlinks(self) -> None:
+        empty = {"domains": {}}
+        # 2026-12-02 /steps ruling: ALL privileged symlink hunks join the R1 standing-grant carve-out
+        for path, old_e, new_e in (
+            (
+                "/Users/djbclark/.zshrc",
+                None,
+                {"state": "present", "owner": "djbclark", "conflict_policy": "refuse", "target": {"dev_path": "/Users/djbclark/src/zshrc"}},
+            ),
+            (
+                "/Library/LaunchDaemons/com.example.plist",
+                None,
+                {"state": "present", "owner": "root", "conflict_policy": "refuse", "target": {"dev_path": "/opt/foo.plist"}},
+            ),
+            (
+                "/Users/djbclark/Documents/link",
+                None,
+                {"state": "present", "owner": "djbclark", "conflict_policy": "overwrite", "target": {"dev_path": "/Users/djbclark/src/x"}},
+            ),
+            (
+                "/Users/djbclark/Documents/tombstone",
+                None,
+                {"state": "absent"},
+            ),
+        ):
+            self.assertTrue(
+                self.mod.is_v11_r1_carved_out("dev-links", "symlink", path, old_e, new_e, empty, empty),
+                f"expected privileged symlink R1 carve-out for {path}",
+            )
+
+        # Ordinary symlink inside owner's home with conflict_policy != overwrite is NOT R1-carved-out
+        self.assertFalse(
+            self.mod.is_v11_r1_carved_out(
+                "dev-links",
+                "symlink",
+                "/Users/djbclark/Documents/readme-link",
+                None,
+                {"state": "present", "owner": "djbclark", "conflict_policy": "refuse", "target": {"dev_path": "/Users/djbclark/src/readme.md"}},
+                empty,
+                empty,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -79,11 +79,35 @@ def _load_projector_module() -> Any:
 _PROJECTOR = _load_projector_module()
 
 
+def _load_v11_contract_module() -> Any:
+    mod_name = "_tendcf_v11_contract"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    v11_path = Path(__file__).resolve().with_name("v11_contract.py")
+    spec = importlib.util.spec_from_file_location(mod_name, v11_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"unable to load v11_contract module at {v11_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(mod_name, None)
+        raise
+    return mod
+
+
+_V11_CONTRACT = _load_v11_contract_module()
+
+
 # ---------------------------------------------------------------------------
 # Constants and compiled patterns
 # ---------------------------------------------------------------------------
 
 SUPPORTED_SCHEMA_VERSION = 9
+SUPPORTED_SCHEMA_VERSIONS = frozenset({9, 11})
+LATEST_SCHEMA_VERSION = 11
 MAX_SAFE_INT = 2**53 - 1  # 9007199254740991 (RFC 8785 IEEE-754 exact int ceiling)
 TRUST_DOMAIN = "device-trust"
 ALLOWED_STANDING_DEVICE_TRUST_KINDS = frozenset({"supervisor"})
@@ -650,16 +674,20 @@ def _validate_boot_epoch(boot_epoch: Any) -> str:
 # ---------------------------------------------------------------------------
 
 def validate_approval_record_shape(record: Any) -> dict[str, Any]:
-    """Validate an approval record against v9 schema rules (floor == ceiling == 9)."""
+    """Validate an approval record against supported schema rules (v9 or v11)."""
     if not isinstance(record, dict):
         raise MalformedRecordError("not_object", "approval record must be a JSON object")
 
     schema_version = record.get("schema_version")
-    if not _is_exact_int(schema_version) or schema_version != SUPPORTED_SCHEMA_VERSION:
+    if not _is_exact_int(schema_version) or schema_version not in SUPPORTED_SCHEMA_VERSIONS:
         raise MalformedRecordError(
             "unsupported_schema_version",
-            f"schema_version must be {SUPPORTED_SCHEMA_VERSION}, got {schema_version!r}",
+            f"schema_version must be in {sorted(SUPPORTED_SCHEMA_VERSIONS)}, got {schema_version!r}",
         )
+    if schema_version == 11:
+        rep_err = _V11_CONTRACT.check_v11_repertoire_and_nfc(record)
+        if rep_err is not None:
+            raise MalformedRecordError(rep_err[0], rep_err[1])
 
     missing_common = _COMMON_KEYS - set(record)
     if missing_common:
@@ -728,6 +756,12 @@ def validate_approval_record_shape(record: Any) -> dict[str, Any]:
         cc = record["ceremony_class"]
         if not isinstance(cc, str) or cc not in CEREMONY_CLASSES:
             raise MalformedRecordError("invalid_ceremony_class", f"invalid ceremony_class {cc!r}")
+        if schema_version == 11 and verdict == "accept" and cc in ("privileged", "baseline"):
+            if "briefing_sha256" not in record:
+                raise MalformedRecordError(
+                    "missing_briefing_sha256",
+                    f"v11 per-change accept at ceremony_class {cc!r} requires briefing_sha256 (O-2)",
+                )
 
     elif kind == "standing-enrollment":
         grant_state = record.get("grant_state")
@@ -2074,6 +2108,11 @@ def validate_goal_file_basics(goal_file: Any, host: str) -> None:
                             f"{dom_name}/{kind_name}/{eid} must be a JSON object",
                         )
     validate_trust_root_no_host_key(goal_file, host)
+    if sv == 11:
+        v11_errors = _V11_CONTRACT.validate_v11_goal_structure(goal_file)
+        if v11_errors:
+            code, msg = v11_errors[0]
+            raise MalformedRecordError(code, msg)
 
 
 def extract_baseline_roles(baseline_goal: dict[str, Any], host: str) -> dict[str, str]:
@@ -2140,6 +2179,7 @@ def compute_authoritative_diff(
 
     old_ver = baseline_goal["schema_version"]
     new_ver = proposed_goal["schema_version"]
+    diff_schema_ver = 11 if (old_ver == 11 or new_ver == 11) else SUPPORTED_SCHEMA_VERSION
     if new_ver < old_ver:
         raise ScopeError(
             "downward_version_bump",
@@ -2147,7 +2187,7 @@ def compute_authoritative_diff(
         )
     if new_ver > old_ver:
         return {
-            "schema_version": SUPPORTED_SCHEMA_VERSION,
+            "schema_version": diff_schema_ver,
             "host": host,
             "baseline_sha256": base_hash,
             "proposed_sha256": prop_hash,
@@ -2213,7 +2253,7 @@ def compute_authoritative_diff(
             hunks[dom_name] = dom_hunks
 
     diff: dict[str, Any] = {
-        "schema_version": SUPPORTED_SCHEMA_VERSION,
+        "schema_version": diff_schema_ver,
         "host": host,
         "baseline_sha256": base_hash,
         "proposed_sha256": prop_hash,
@@ -2233,21 +2273,8 @@ def compute_authoritative_diff(
     return diff
 
 
-def analyze_diff_classes(diff: dict[str, Any]) -> tuple[str, set[str]]:
-    """Validate `diff` strictly and return `(overall_derived_class, per_item_classes)`.
-
-    Always run BEFORE `verify_diff_matches_goals()` so malformed diffs raise
-    `MalformedRecordError` rather than `KeyError`/`TypeError`. Enforces:
-      - closed top-level keys, `schema_version == 9`, valid `host` and hashes,
-        `baseline_sha256 != proposed_sha256`
-      - non-null `version_bump`, `hunks`, `coverage_changes`
-      - `version_bump` mutually exclusive with `hunks` and `coverage_changes`
-      - downward/equal `version_bump` (`new <= old`) refused unconditionally
-        (operator ruling 2026-11-26, Item 15)
-      - closed coverage enum on `coverage_changes`
-      - object-only `old`/`new` on every hunk, `set(hunk) <= {"old", "new"}`,
-        no no-op hunks under `jcs_equal`
-    """
+def _validate_diff_structure(diff: Any) -> int:
+    """Validate `diff` structural shape and return its `schema_version` (9 or 11)."""
     if not isinstance(diff, dict):
         raise MalformedRecordError("invalid_diff", "goal diff must be an object")
 
@@ -2256,11 +2283,15 @@ def analyze_diff_classes(diff: dict[str, Any]) -> tuple[str, set[str]]:
         raise MalformedRecordError("unexpected_diff_fields", f"unexpected diff keys: {sorted(extra_keys)}")
 
     sv = diff.get("schema_version")
-    if not _is_exact_int(sv) or sv != SUPPORTED_SCHEMA_VERSION:
+    if not _is_exact_int(sv) or sv not in SUPPORTED_SCHEMA_VERSIONS:
         raise MalformedRecordError(
             "invalid_diff_schema_version",
-            f"diff schema_version must be {SUPPORTED_SCHEMA_VERSION}, got {sv!r}",
+            f"diff schema_version must be in {sorted(SUPPORTED_SCHEMA_VERSIONS)}, got {sv!r}",
         )
+    if sv == 11:
+        rep_err = _V11_CONTRACT.check_v11_repertoire_and_nfc(diff)
+        if rep_err is not None:
+            raise MalformedRecordError(rep_err[0], rep_err[1])
     if not isinstance(diff.get("host"), str) or not KEY_ID_RE.match(diff["host"]):
         raise MalformedRecordError("invalid_diff_host", "diff host must be a valid key_id")
     if not isinstance(diff.get("baseline_sha256"), str) or not SHA256_RE.match(
@@ -2306,12 +2337,16 @@ def analyze_diff_classes(diff: dict[str, Any]) -> tuple[str, set[str]]:
             )
         if hmac.compare_digest(diff["baseline_sha256"], diff["proposed_sha256"]):
             raise ScopeError("empty_diff", "diff baseline_sha256 equals proposed_sha256")
-        return "baseline", {"baseline"}
+        return sv
 
     if hmac.compare_digest(diff["baseline_sha256"], diff["proposed_sha256"]):
         raise ScopeError("empty_diff", "diff baseline_sha256 equals proposed_sha256")
 
-    per_item: set[str] = set()
+    if not has_hunks and not has_cov:
+        raise MalformedRecordError(
+            "empty_diff", "goal diff has no version_bump, hunks, or coverage_changes"
+        )
+
     if has_hunks:
         hunks = diff["hunks"]
         if not isinstance(hunks, dict) or not hunks:
@@ -2350,7 +2385,6 @@ def analyze_diff_classes(diff: dict[str, Any]) -> tuple[str, set[str]]:
                             "noop_hunk",
                             f"hunk {domain_name}/{kind_name}/{entry_id} has identical old and new",
                         )
-                    per_item.add(derive_hunk_class(domain_name, kind_name))
 
     if has_cov:
         cov = diff["coverage_changes"]
@@ -2369,13 +2403,68 @@ def analyze_diff_classes(diff: dict[str, Any]) -> tuple[str, set[str]]:
                     f"coverage_changes/{domain_name!r} must have exact keys old, new",
                 )
             old_c, new_c = change["old"], change["new"]
-            cls = derive_coverage_change_class(old_c, new_c)
+            derive_coverage_change_class(old_c, new_c)
             if old_c == new_c:
                 raise ScopeError(
                     "noop_coverage_change",
                     f"coverage_changes/{domain_name} states identical old and new",
                 )
-            per_item.add(cls)
+
+    return sv
+
+
+def analyze_diff_classes(
+    diff: dict[str, Any],
+    *,
+    baseline_goal: dict[str, Any] | None = None,
+    proposed_goal: dict[str, Any] | None = None,
+    pw_dir_resolver: Callable[[str], str | None] | None = None,
+    extra_state_dirs: Collection[str] = (),
+) -> tuple[str, set[str]]:
+    """Validate `diff` strictly and return `(overall_derived_class, per_item_classes)`.
+
+    Always run BEFORE `verify_diff_matches_goals()` so malformed diffs raise
+    `MalformedRecordError` rather than `KeyError`/`TypeError`. For Schema v11
+    non-migration diffs, `baseline_goal` and `proposed_goal` are required (G-1
+    `artifact-tree` privilege propagation inspects both sides) and fail closed
+    if omitted.
+    """
+    sv = _validate_diff_structure(diff)
+    if "version_bump" in diff:
+        return "baseline", {"baseline"}
+
+    if sv == 11 and (baseline_goal is None or proposed_goal is None):
+        raise ScopeError(
+            "missing_v11_goals_for_derivation",
+            "v11 ceremony derivation requires both baseline_goal and proposed_goal (G-1)",
+        )
+
+    per_item: set[str] = set()
+    if "hunks" in diff:
+        for domain_name, kinds in diff["hunks"].items():
+            for kind_name, ids in kinds.items():
+                for entry_id, hunk in ids.items():
+                    if sv == 11:
+                        assert baseline_goal is not None and proposed_goal is not None
+                        per_item.add(
+                            _V11_CONTRACT.derive_v11_hunk_class(
+                                domain_name,
+                                kind_name,
+                                entry_id,
+                                hunk.get("old"),
+                                hunk.get("new"),
+                                baseline_goal,
+                                proposed_goal,
+                                pw_dir_resolver=pw_dir_resolver,
+                                extra_state_dirs=extra_state_dirs,
+                            )
+                        )
+                    else:
+                        per_item.add(derive_hunk_class(domain_name, kind_name))
+
+    if "coverage_changes" in diff:
+        for change in diff["coverage_changes"].values():
+            per_item.add(derive_coverage_change_class(change["old"], change["new"]))
 
     if not per_item:
         raise MalformedRecordError(
@@ -2390,8 +2479,12 @@ def check_standing_carve_out(
     diff: dict[str, Any],
     *,
     touches_replay_store: bool = False,
+    baseline_goal: dict[str, Any] | None = None,
+    proposed_goal: dict[str, Any] | None = None,
+    pw_dir_resolver: Callable[[str], str | None] | None = None,
+    extra_state_dirs: Collection[str] = (),
 ) -> None:
-    """Enforce R1/R7 default-deny carve-out over `device-trust` and replay state (Item 13)."""
+    """Enforce R1/R7 default-deny carve-out over `device-trust`, replay state, and v11 surfaces."""
     if touches_replay_store:
         raise ScopeError(
             "carve_out_replay_store",
@@ -2411,6 +2504,31 @@ def check_standing_carve_out(
                     "carve_out_device_trust",
                     f"standing grants never cover device-trust/{kind_name} (R1/R7 default-deny)",
                 )
+
+    if diff.get("schema_version") == 11 and "version_bump" not in diff:
+        if baseline_goal is None or proposed_goal is None:
+            raise ScopeError(
+                "missing_v11_goals_for_carveout",
+                "v11 R1 standing-grant carve-out check requires both baseline_goal and proposed_goal",
+            )
+        for domain_name, kinds in (diff.get("hunks") or {}).items():
+            for kind_name, ids in kinds.items():
+                for entry_id, hunk in ids.items():
+                    if _V11_CONTRACT.is_v11_r1_carved_out(
+                        domain_name,
+                        kind_name,
+                        entry_id,
+                        hunk.get("old"),
+                        hunk.get("new"),
+                        baseline_goal,
+                        proposed_goal,
+                        pw_dir_resolver=pw_dir_resolver,
+                        extra_state_dirs=extra_state_dirs,
+                    ):
+                        raise ScopeError(
+                            "carve_out_v11_r1",
+                            f"standing grants never cover v11 R1-carved-out hunk {domain_name}/{kind_name}/{entry_id!r}",
+                        )
 
 
 def _apply_validated_diff_to_baseline(
@@ -2492,7 +2610,7 @@ def verify_diff_matches_goals(
 ) -> None:
     """Validate `diff` structurally, verify host/hashes, and prove exact application to baseline."""
     # Always run structural validation BEFORE traversing diff!
-    analyze_diff_classes(diff)
+    _validate_diff_structure(diff)
     validate_goal_file_basics(baseline_goal, host)
     validate_goal_file_basics(proposed_goal, host)
 
@@ -2661,8 +2779,29 @@ def generate_device_nonce(num_bytes: int = 24) -> str:
 # ApprovalEnforcer — complete serialized stateful enforcement engine
 # ---------------------------------------------------------------------------
 
+def _check_record_goal_version_alignment(
+    record_sv: int,
+    baseline_goal: dict[str, Any] | None,
+    proposed_goal: dict[str, Any] | None,
+) -> None:
+    """Prevent cross-version downgrade (e.g. a v9 record bypassing v11 O-2 briefing_sha256)."""
+    base_sv = baseline_goal.get("schema_version") if isinstance(baseline_goal, dict) else None
+    prop_sv = proposed_goal.get("schema_version") if isinstance(proposed_goal, dict) else None
+    target_sv = prop_sv if prop_sv is not None else base_sv
+    if (base_sv == 11 or prop_sv == 11) and record_sv != 11:
+        raise ScopeError(
+            "schema_version_family_mismatch",
+            f"v11 goal state requires a v11 approval record, got schema_version={record_sv!r}",
+        )
+    if record_sv == 11 and target_sv is not None and target_sv != 11:
+        raise ScopeError(
+            "schema_version_family_mismatch",
+            f"v11 approval record cannot govern non-v11 target goal schema_version={target_sv!r}",
+        )
+
+
 class ApprovalEnforcer:
-    """Reference enforcement engine for tendcf v9 consent records on one host.
+    """Reference enforcement engine for tendcf v9/v11 consent records on one host.
 
     Reads and updates the authoritative applied baseline strictly through the
     rollback-protected `ReplayStore` under `self.store.locked()` so independent
@@ -2676,6 +2815,8 @@ class ApprovalEnforcer:
         *,
         apply_callback: Callable[[dict[str, Any]], None] | None = None,
         clock_fn: Callable[[], datetime.datetime] | None = None,
+        pw_dir_resolver: Callable[[str], str | None] | None = None,
+        extra_state_dirs: Collection[str] = (),
     ) -> None:
         if not isinstance(host, str) or not KEY_ID_RE.match(host):
             raise ValueError(f"invalid host key_id: {host!r}")
@@ -2685,6 +2826,22 @@ class ApprovalEnforcer:
         self.store = store
         self._apply_callback = apply_callback
         self._clock_fn = clock_fn or (lambda: datetime.datetime.now(datetime.timezone.utc))
+        self._pw_dir_resolver: Callable[[str], str | None] = (
+            pw_dir_resolver if pw_dir_resolver is not None else _V11_CONTRACT.default_os_pw_dir_resolver
+        )
+        state_dirs: list[str] = [str(d) for d in extra_state_dirs if isinstance(d, str) and d]
+        store_dir = getattr(store, "store_dir", None)
+        if store_dir is not None:
+            raw_sd = str(store_dir)
+            if raw_sd:
+                state_dirs.append(raw_sd)
+            try:
+                real_sd = os.path.realpath(raw_sd)
+                if real_sd and real_sd not in state_dirs:
+                    state_dirs.append(real_sd)
+            except OSError:
+                pass
+        self._extra_state_dirs: tuple[str, ...] = tuple(dict.fromkeys(state_dirs))
         # Diagnostic counters (used by tests to assert Option B zero side effects).
         self.prompt_count: int = 0
         self.actuation_count: int = 0
@@ -3346,7 +3503,8 @@ class ApprovalEnforcer:
                     grant_state="revoked",
                 )
 
-            # Active enrollment: check expiry (durably advance last_seen_utc so expiry cannot reverse).
+            # Active enrollment: enforce family version alignment and check expiry.
+            _check_record_goal_version_alignment(record["schema_version"], baseline_goal, None)
             if self._is_expired(record.get("not_after"), now_dt):
                 self._record_observed_expiry_unlocked(state, now_dt)
                 raise ScopeError("enrollment_expired", "active enrollment is already expired")
@@ -3681,11 +3839,18 @@ class ApprovalEnforcer:
                     "baseline_sha256_mismatch",
                     "application baseline_sha256 does not match currently applied baseline (Item 4)",
                 )
+            _check_record_goal_version_alignment(record["schema_version"], baseline_goal, proposed_goal)
 
             # Validate caller-supplied preview diff (if any) BEFORE traversal, and verify
             # exact JCS match against the device-computed authoritative diff!
             if diff is not None:
-                analyze_diff_classes(diff)
+                analyze_diff_classes(
+                    diff,
+                    baseline_goal=baseline_goal,
+                    proposed_goal=proposed_goal,
+                    pw_dir_resolver=self._pw_dir_resolver,
+                    extra_state_dirs=self._extra_state_dirs,
+                )
                 verify_diff_matches_goals(baseline_goal, proposed_goal, diff, self.host)
             auth_diff = compute_authoritative_diff(baseline_goal, proposed_goal, self.host)
             if diff is not None and not jcs_equal(diff, auth_diff):
@@ -3694,11 +3859,24 @@ class ApprovalEnforcer:
                     "caller diff does not match device-computed authoritative diff",
                 )
 
-            # Item 13 (R1/R7): default-deny carve-out over device-trust and replay store.
-            check_standing_carve_out(auth_diff, touches_replay_store=touches_replay_store)
+            # Item 13 (R1/R7) + v11 R1 carve-out: default-deny carve-out over device-trust, replay store, and v11 surfaces.
+            check_standing_carve_out(
+                auth_diff,
+                touches_replay_store=touches_replay_store,
+                baseline_goal=baseline_goal,
+                proposed_goal=proposed_goal,
+                pw_dir_resolver=self._pw_dir_resolver,
+                extra_state_dirs=self._extra_state_dirs,
+            )
 
             # Item 14 + PR #75 R4 #4 + Item 15 + Item 23:
-            overall_class, per_item_classes = analyze_diff_classes(auth_diff)
+            overall_class, per_item_classes = analyze_diff_classes(
+                auth_diff,
+                baseline_goal=baseline_goal,
+                proposed_goal=proposed_goal,
+                pw_dir_resolver=self._pw_dir_resolver,
+                extra_state_dirs=self._extra_state_dirs,
+            )
             if len(per_item_classes) != 1:
                 raise ScopeError(
                     "mixed_class_application",
@@ -4073,7 +4251,13 @@ class ApprovalEnforcer:
                 )
 
             if diff is not None:
-                analyze_diff_classes(diff)
+                analyze_diff_classes(
+                    diff,
+                    baseline_goal=baseline_goal,
+                    proposed_goal=proposed_goal,
+                    pw_dir_resolver=self._pw_dir_resolver,
+                    extra_state_dirs=self._extra_state_dirs,
+                )
                 verify_diff_matches_goals(baseline_goal, proposed_goal, diff, self.host)
             auth_diff = compute_authoritative_diff(baseline_goal, proposed_goal, self.host)
             if diff is not None and not jcs_equal(diff, auth_diff):
@@ -4081,8 +4265,21 @@ class ApprovalEnforcer:
                     "diff_authoritative_mismatch",
                     "caller diff does not match device-computed authoritative diff",
                 )
-            check_standing_carve_out(auth_diff, touches_replay_store=touches_replay_store)
-            overall_class, per_item_classes = analyze_diff_classes(auth_diff)
+            check_standing_carve_out(
+                auth_diff,
+                touches_replay_store=touches_replay_store,
+                baseline_goal=baseline_goal,
+                proposed_goal=proposed_goal,
+                pw_dir_resolver=self._pw_dir_resolver,
+                extra_state_dirs=self._extra_state_dirs,
+            )
+            overall_class, per_item_classes = analyze_diff_classes(
+                auth_diff,
+                baseline_goal=baseline_goal,
+                proposed_goal=proposed_goal,
+                pw_dir_resolver=self._pw_dir_resolver,
+                extra_state_dirs=self._extra_state_dirs,
+            )
             if len(per_item_classes) != 1 or overall_class != hold["ceremony_class"]:
                 raise ScopeError("class_mismatch_at_hold_apply", "diff class no longer matches hold")
             if "version_bump" in auth_diff:
@@ -4221,6 +4418,7 @@ class ApprovalEnforcer:
         now_utc: datetime.datetime | str,
         bootstrap_owner_keys: Collection[str] | None = None,
         is_readoption: bool = False,
+        expected_briefing_sha256: str | None = None,
         device_tx: dict[str, Any] | None = None,
         before_replace_hook: Callable[[], None] | None = None,
         before_anchor_hook: Callable[[], None] | None = None,
@@ -4387,6 +4585,23 @@ class ApprovalEnforcer:
                 )
 
             # Standard DC-2 per-change checks (ALL pass BEFORE persisting approval_seq!).
+            _check_record_goal_version_alignment(record["schema_version"], baseline_goal, proposed_goal)
+            if expected_briefing_sha256 is not None:
+                if not isinstance(expected_briefing_sha256, str) or not SHA256_RE.match(expected_briefing_sha256):
+                    raise MalformedRecordError(
+                        "invalid_expected_briefing_sha256",
+                        f"expected_briefing_sha256 must be sha256:<64-hex>, got {expected_briefing_sha256!r}",
+                    )
+                rec_briefing = record.get("briefing_sha256")
+                if verdict == "accept" or rec_briefing is not None:
+                    if not isinstance(rec_briefing, str) or not hmac.compare_digest(
+                        rec_briefing, expected_briefing_sha256
+                    ):
+                        raise ScopeError(
+                            "briefing_sha256_mismatch",
+                            "per-change briefing_sha256 does not match device-rendered briefing digest (O-2)",
+                        )
+
             if proposed_goal is not None:
                 actual_prop_hash = canonical_sha256(proposed_goal)
                 if not hmac.compare_digest(proposed_sha256, actual_prop_hash):
@@ -4441,7 +4656,13 @@ class ApprovalEnforcer:
 
                 if proposed_goal is not None:
                     if diff is not None:
-                        analyze_diff_classes(diff)
+                        analyze_diff_classes(
+                            diff,
+                            baseline_goal=baseline_goal,
+                            proposed_goal=proposed_goal,
+                            pw_dir_resolver=self._pw_dir_resolver,
+                            extra_state_dirs=self._extra_state_dirs,
+                        )
                         verify_diff_matches_goals(baseline_goal, proposed_goal, diff, self.host)
                     auth_diff = compute_authoritative_diff(baseline_goal, proposed_goal, self.host)
                     if diff is not None and not jcs_equal(diff, auth_diff):
@@ -4458,7 +4679,13 @@ class ApprovalEnforcer:
                                 "migration_not_version_only",
                                 "version_bump alters content beyond schema_version; requires is_readoption=True",
                             )
-                    derived_class, _ = analyze_diff_classes(auth_diff)
+                    derived_class, _ = analyze_diff_classes(
+                        auth_diff,
+                        baseline_goal=baseline_goal,
+                        proposed_goal=proposed_goal,
+                        pw_dir_resolver=self._pw_dir_resolver,
+                        extra_state_dirs=self._extra_state_dirs,
+                    )
                 else:
                     # reject / withdraw without proposed_goal: MUST supply verified diff (never trust record!).
                     if diff is None:
@@ -4466,7 +4693,7 @@ class ApprovalEnforcer:
                             "missing_diff_or_proposal",
                             "non-hold per-change record requires proposed_goal or verified diff to derive ceremony_class",
                         )
-                    derived_class, _ = analyze_diff_classes(diff)
+                    _validate_diff_structure(diff)
                     if diff["host"] != self.host:
                         raise ScopeError("diff_host_mismatch", "diff host does not match device host")
                     if not hmac.compare_digest(diff["baseline_sha256"], current_base_hash):
@@ -4486,6 +4713,14 @@ class ApprovalEnforcer:
                             "diff_apply_mismatch",
                             "applying diff to baseline does not match record proposed_sha256",
                         )
+                    validate_goal_file_basics(applied, self.host)
+                    derived_class, _ = analyze_diff_classes(
+                        diff,
+                        baseline_goal=baseline_goal,
+                        proposed_goal=applied,
+                        pw_dir_resolver=self._pw_dir_resolver,
+                        extra_state_dirs=self._extra_state_dirs,
+                    )
 
             # Item 23: asserted ceremony_class must equal derived class exactly.
             if record["ceremony_class"] != derived_class:
@@ -4624,6 +4859,7 @@ __all__ = [
     "FileRollbackAnchor",
     "GOAL_COVERAGE_VALUES",
     "InMemoryRollbackAnchor",
+    "LATEST_SCHEMA_VERSION",
     "MAX_SAFE_INT",
     "MalformedRecordError",
     "NonceError",
@@ -4632,6 +4868,7 @@ __all__ = [
     "ReplayStore",
     "RollbackAnchor",
     "SUPPORTED_SCHEMA_VERSION",
+    "SUPPORTED_SCHEMA_VERSIONS",
     "ScopeError",
     "SignatureError",
     "StoreRollbackError",
