@@ -2349,6 +2349,7 @@ def init_device_state(
             )
         normalized_anchor_str = os.fspath(resolved_anchor)
     normalized_gens_str: str | None = None
+    resolved_gens_path: Path | None = None
     if generations_root is not None:
         if not generations_root.is_absolute() or "\x00" in os.fspath(generations_root) or os.fspath(generations_root) == "/":
             raise DeviceValidateError(
@@ -2361,9 +2362,14 @@ def init_device_state(
         gp_parent = generations_root.parent
         abs_gp_parent = Path(os.path.realpath(os.fspath(gp_parent))) if gp_parent.exists() else gp_parent.resolve(strict=False)
         resolved_gens = abs_gp_parent / generations_root.name
-        if resolved_gens == abs_state or resolved_gens.is_relative_to(abs_state):
+        # H3: Reject ancestor overlap in BOTH directions!
+        if (
+            resolved_gens == abs_state
+            or resolved_gens.is_relative_to(abs_state)
+            or abs_state.is_relative_to(resolved_gens)
+        ):
             raise DeviceValidateError(
-                "REFUSED: --generations-root must live strictly outside private 0700 state_dir",
+                "REFUSED: --generations-root and state_dir must not overlap or contain each other",
                 code="usage_error",
                 exit_code=EXIT_USAGE,
             )
@@ -2380,6 +2386,7 @@ def init_device_state(
                 f"REFUSED: --generations-root {resolved_gens} must be a directory owned by euid with no group/world write bits",
                 code="integrity_error",
             )
+        resolved_gens_path = resolved_gens
         normalized_gens_str = os.fspath(resolved_gens).rstrip("/")
     _check_privileged_ancestors(abs_state.parent, label="parent of state_dir")
     _ensure_owned_private_dir(abs_state, mode=0o700, label="state_dir")
@@ -2406,6 +2413,91 @@ def init_device_state(
                     f"REFUSED: device state directory {abs_state} already contains a different trusted-root.json",
                     code="already_initialized",
                 )
+        # H3: Atomically bind an empty external --generations-root exclusively to this persistent state identity!
+        if resolved_gens_path is not None:
+            state_st_init = os.lstat(os.fspath(abs_state))
+            gens_dflags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                gens_dfd = os.open(os.fspath(resolved_gens_path), gens_dflags)
+            except OSError as exc:
+                raise DeviceValidateError(
+                    f"REFUSED: cannot open --generations-root {resolved_gens_path}: {exc}", code="integrity_error"
+                ) from exc
+            try:
+                gst_fd = os.fstat(gens_dfd)
+                if not stat.S_ISDIR(gst_fd.st_mode) or gst_fd.st_uid != os.geteuid() or (gst_fd.st_mode & 0o022):
+                    raise DeviceValidateError(
+                        f"REFUSED: --generations-root {resolved_gens_path} has untrusted owner/mode",
+                        code="integrity_error",
+                    )
+                owner_name = ".tendcf-generations-owner.json"
+                existing_gens_entries = sorted(os.listdir(gens_dfd))
+                owner_doc = {
+                    "schema_version": 1,
+                    "host_id": host_id,
+                    "host_key": host_key,
+                    "state_dir": os.path.realpath(os.fspath(abs_state)),
+                    "state_dir_dev": state_st_init.st_dev,
+                    "state_dir_ino": state_st_init.st_ino,
+                }
+                if existing_gens_entries:
+                    if existing_gens_entries == [owner_name]:
+                        try:
+                            raw_own = _read_owned_regular_file_at_dfd(
+                                gens_dfd, owner_name, max_bytes=8192, label=f"{resolved_gens_path}/{owner_name}"
+                            )
+                            parsed_own = _TUF.parse_canonical_json_bytes(raw_own, label=owner_name)
+                        except (DeviceValidateError, _TUF.TufReleaseError, OSError) as exc:
+                            raise DeviceValidateError(
+                                f"REFUSED: --generations-root {resolved_gens_path} has unreadable owner marker: {exc}",
+                                code="generations_root_owner_mismatch",
+                            ) from exc
+                        if parsed_own != owner_doc:
+                            raise DeviceValidateError(
+                                f"REFUSED: --generations-root {resolved_gens_path} is already bound to a different validator state",
+                                code="generations_root_owner_mismatch",
+                            )
+                    else:
+                        raise DeviceValidateError(
+                            f"REFUSED: external --generations-root {resolved_gens_path} must be empty before exclusive binding",
+                            code="generations_root_not_empty",
+                        )
+                else:
+                    wflags_own = (
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_CLOEXEC", 0)
+                    )
+                    try:
+                        ofd = os.open(owner_name, wflags_own, 0o644, dir_fd=gens_dfd)
+                    except FileExistsError as exc:
+                        raise DeviceValidateError(
+                            f"REFUSED: external --generations-root {resolved_gens_path} was concurrently claimed",
+                            code="generations_root_owner_mismatch",
+                        ) from exc
+                    try:
+                        own_bytes = _TUF.jcs_bytes(owner_doc)
+                        view = memoryview(own_bytes)
+                        off = 0
+                        while off < len(view):
+                            n = os.write(ofd, view[off:])
+                            if n <= 0:
+                                raise OSError(errno.EIO, "short write")
+                            off += n
+                        os.fchmod(ofd, 0o644)
+                        _fsync_fd_strict(ofd, label=owner_name)
+                    finally:
+                        os.close(ofd)
+                    _fsync_dir_fd_strict(gens_dfd, label="generations_root")
+            finally:
+                os.close(gens_dfd)
         _ensure_owned_private_dir(abs_state / "gen", mode=0o700, label="gen")
         _ensure_owned_private_dir(abs_state / "roots", mode=0o700, label="roots")
         _ensure_owned_private_dir(abs_state / "rejects", mode=0o700, label="rejects")
@@ -2669,6 +2761,7 @@ def _unpack_host_bundle_safely(
     host_id: str,
     dest_dir: Path,
     check_privileged_ancestors: bool = True,
+    max_schema_version: int | None = None,
 ) -> None:
     """Pre-scan raw 512-byte ustar blocks (Astra M1) and stream-unpack a per-host bundle into private `dest_dir`."""
     if not bundle_bytes or len(bundle_bytes) > MAX_BUNDLE_BYTES:
@@ -2756,7 +2849,7 @@ def _unpack_host_bundle_safely(
                 check_privileged_ancestors=check_privileged_ancestors,
             )
 
-    # M8: Enforce exact per-host content inventory (v9 bundles forbid blobs/trees; v11 bundles must match goal refs!).
+    # M8: Enforce exact per-host content inventory while respecting device `max_schema_version` ceiling BEFORE loading v11!
     unpacked_content = {n for n in seen if BUNDLE_BLOB_TARGET_RE.match(n) or BUNDLE_TREE_TARGET_RE.match(n)}
     host_goal_key = f"targets/{host_id}.goal.json"
     if host_goal_key in seen:
@@ -2765,27 +2858,46 @@ def _unpack_host_bundle_safely(
         )
         try:
             goal_unpacked = _TUF.parse_canonical_json_bytes(goal_unpacked_bytes, label=host_goal_key)
-        except _TUF.TufReleaseError:
+        except _TUF.TufReleaseError as exc:
+            if unpacked_content:
+                raise DeviceValidateError(
+                    f"REFUSED: malformed host goal file in bundle with v11 content: {exc}",
+                    code="tar_unsafe",
+                ) from exc
             goal_unpacked = None
-        if isinstance(goal_unpacked, dict):
+        if not isinstance(goal_unpacked, dict):
+            if unpacked_content:
+                raise DeviceValidateError(
+                    "REFUSED: non-object host goal file in bundle with v11 content",
+                    code="tar_unsafe",
+                )
+        else:
             gsv = goal_unpacked.get("schema_version")
-            if gsv == 11:
-                v11s4 = _get_v11_stage4()
-                try:
-                    b_refs_u, t_refs_u = v11s4._collect_goal_v11_refs(goal_unpacked)
-                except Exception as exc:
-                    raise DeviceValidateError(
-                        f"REFUSED: malformed v11 goal target refs in host bundle: {exc}", code="tar_unsafe"
-                    ) from exc
-                expected_content = {
-                    *(f"targets/blobs/sha256-{bsha.split(':', 1)[1]}" for bsha in b_refs_u),
-                    *(f"targets/trees/sha256-{tsha.split(':', 1)[1]}.tar" for tsha in t_refs_u),
-                }
-                if unpacked_content != expected_content:
-                    raise DeviceValidateError(
-                        "REFUSED: host bundle v11 content inventory does not match host goal references",
-                        code="tar_unsafe",
-                    )
+            eff_ceiling = (
+                min(max_schema_version, MAX_SUPPORTED_GOAL_SCHEMA_VERSION)
+                if max_schema_version is not None
+                else MAX_SUPPORTED_GOAL_SCHEMA_VERSION
+            )
+            if isinstance(gsv, int) and not isinstance(gsv, bool) and gsv == 11:
+                if gsv <= eff_ceiling:
+                    v11s4 = _get_v11_stage4()
+                    try:
+                        b_refs_u, t_refs_u = v11s4._collect_goal_v11_refs(goal_unpacked)
+                    except Exception as exc:
+                        raise DeviceValidateError(
+                            f"REFUSED: malformed v11 goal target refs in host bundle: {exc}", code="tar_unsafe"
+                        ) from exc
+                    expected_content = {
+                        *(f"targets/blobs/sha256-{bsha.split(':', 1)[1]}" for bsha in b_refs_u),
+                        *(f"targets/trees/sha256-{tsha.split(':', 1)[1]}.tar" for tsha in t_refs_u),
+                    }
+                    if unpacked_content != expected_content:
+                        raise DeviceValidateError(
+                            "REFUSED: host bundle v11 content inventory does not match host goal references",
+                            code="tar_unsafe",
+                        )
+                # Else (gsv > eff_ceiling, e.g. 4-file v9 device receiving a v11 bundle): skip loading v11_device_stage4
+                # so downstream TUF + validate_device_goal_file cleanly reports version_above_ceiling (exit 3)!
             elif unpacked_content:
                 raise DeviceValidateError(
                     f"REFUSED: unexpected v11 blob/tree entries in schema v{gsv!r} host bundle",
@@ -9589,6 +9701,7 @@ def _staged_release_dir(
                 host_id=cfg_pre.host_id,
                 dest_dir=unpacked_bundle_dir,
                 check_privileged_ancestors=bundle_check_ancestors,
+                max_schema_version=cfg_pre.max_schema_version,
             )
             release_dir = unpacked_bundle_dir
         else:
@@ -10273,6 +10386,36 @@ def _commit_verified_generation_locked(
                     v11s4.stage_v11_release_content(abs_state, vc.v11_quarantined, generations_root=eff_gens_commit)
                 except Exception as exc:
                     raise _map_v11_stage4_error(exc) from exc
+            if int(vc.goal_doc["schema_version"]) >= 11:
+                # H4: Persist authenticated tombstone previous-owner & authorized-scope context atomically in stage_dfd!
+                v11s4_tc = _get_v11_stage4()
+                prior_tombstone_ctx: dict[str, Any] | None = None
+                if vc.prior_meta is not None:
+                    prior_gen_name = f"{vc.prior_meta.release_version}-{vc.prior_meta.targets_sha256[:16]}"
+                    try:
+                        prior_tombstone_ctx = _read_v11_tombstone_context_locked(
+                            abs_state,
+                            gen_name=prior_gen_name,
+                            expected_goal_sha256=vc.prior_meta.goal_sha256,
+                            required=False,
+                        )
+                    except DeviceValidateError:
+                        prior_tombstone_ctx = None
+                tombstone_ctx = v11s4_tc.build_v11_tombstone_context(
+                    vc.goal_doc,
+                    prior_goal_doc=vc.prior_goal_doc,
+                    prior_tombstone_context=prior_tombstone_ctx,
+                    goal_sha256=vc.goal_sha,
+                    pw_dir_resolver=_default_pw_dir_resolver,
+                    extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
+                )
+                _atomic_write_file_at_dfd(
+                    stage_dfd,
+                    v11s4_tc.TOMBSTONE_CONTEXT_FILENAME,
+                    _TUF.jcs_bytes(tombstone_ctx),
+                    mode=0o600,
+                    label=v11s4_tc.TOMBSTONE_CONTEXT_FILENAME,
+                )
             gen_meta = GenerationMeta(
                 host_id=vc.cfg.host_id,
                 host_key=vc.cfg.host_key,
@@ -10599,18 +10742,63 @@ def render_change_briefing(
         if len(hunk_items) > 32:
             summary_lines.append(f"  ... ({len(hunk_items) - 32} more hunk(s))")
     goal_sv = int(vc.goal_doc["schema_version"])
-    # M10: For cross-version body-changing re-adoption (e.g. v9 -> v11), compute a deterministic display-only
-    # structural comparison so legacy service/interlock/domain changes are never obscured by a version-only diff!
+    # M7/M10: For cross-version body-changing re-adoption (e.g. v9 -> v11), compute a deterministic, bounded
+    # display-only old/new structural diff so changed commands, execution identities, and top-level fields are
+    # inspectable and cryptographically bound in the briefing, distinct from the authoritative version_bump diff!
     readoption_scope: dict[str, Any] | None = None
     if (
         is_readoption
         and baseline_goal is not None
         and int(baseline_goal.get("schema_version", goal_sv)) != goal_sv
     ):
+        max_ro_entries = 64
+        max_ro_bytes = 32 * 1024
+        max_ro_val_chars = 512
+        ro_used_bytes = 0
+        ro_any_field_trunc = False
+
+        def _bound_ro_value(val: Any) -> Any:
+            nonlocal ro_any_field_trunc
+            try:
+                raw_s = json.dumps(val, sort_keys=True, separators=(",", ":"))
+            except (TypeError, ValueError):
+                raw_s = repr(val)
+            if len(raw_s) <= max_ro_val_chars:
+                return val
+            ro_any_field_trunc = True
+            return {"truncated": True, "preview": raw_s[:max_ro_val_chars], "length": len(raw_s)}
+
+        def _short_ro_repr(val: Any) -> str:
+            try:
+                s = json.dumps(val, sort_keys=True, separators=(",", ":"))
+            except (TypeError, ValueError):
+                s = repr(val)
+            return s if len(s) <= 120 else (s[:117] + "...")
+
+        top_level_changes_ro: list[dict[str, Any]] = []
+        for tk in sorted((set(baseline_goal.keys()) | set(vc.goal_doc.keys())) - {"domains", "schema_version"}):
+            ov_t = baseline_goal.get(tk)
+            nv_t = vc.goal_doc.get(tk)
+            if tk not in baseline_goal:
+                item_t = {"field": tk, "op": "add", "new": _bound_ro_value(nv_t)}
+                summary_lines.append(f"  [readoption-top-level] {tk}: <absent> -> {_short_ro_repr(nv_t)}")
+            elif tk not in vc.goal_doc:
+                item_t = {"field": tk, "op": "remove", "old": _bound_ro_value(ov_t)}
+                summary_lines.append(f"  [readoption-top-level] {tk}: {_short_ro_repr(ov_t)} -> <absent>")
+            elif not _AE.jcs_equal(ov_t, nv_t):
+                item_t = {"field": tk, "op": "modify", "old": _bound_ro_value(ov_t), "new": _bound_ro_value(nv_t)}
+                summary_lines.append(f"  [readoption-top-level] {tk}: {_short_ro_repr(ov_t)} -> {_short_ro_repr(nv_t)}")
+            else:
+                continue
+            top_level_changes_ro.append(item_t)
+            ro_used_bytes += len(_TUF.jcs_bytes(item_t))
+
         old_doms = baseline_goal.get("domains") or {}
         new_doms = vc.goal_doc.get("domains") or {}
         cov_changes_ro: dict[str, dict[str, Any]] = {}
-        entry_changes_ro: list[dict[str, str]] = []
+        entry_changes_ro: list[dict[str, Any]] = []
+        total_entry_changes_ro = 0
+        omitted_entry_changes_ro = 0
         for dname in sorted(set(old_doms.keys()) | set(new_doms.keys())):
             od = old_doms.get(dname) if isinstance(old_doms.get(dname), Mapping) else None
             nd = new_doms.get(dname) if isinstance(new_doms.get(dname), Mapping) else None
@@ -10629,19 +10817,88 @@ def render_change_briefing(
                     nv = nkm.get(eid)
                     if ov is None and nv is not None:
                         op = "add"
+                        ch_rec: dict[str, Any] = {
+                            "domain": dname,
+                            "kind": kname,
+                            "id": eid,
+                            "op": op,
+                            "new": _bound_ro_value(nv),
+                        }
+                        detail_str = f"new={_short_ro_repr(nv)}"
                     elif ov is not None and nv is None:
                         op = "remove"
+                        ch_rec = {
+                            "domain": dname,
+                            "kind": kname,
+                            "id": eid,
+                            "op": op,
+                            "old": _bound_ro_value(ov),
+                        }
+                        detail_str = f"old={_short_ro_repr(ov)}"
                     elif not _AE.jcs_equal(ov, nv):
                         op = "modify"
+                        if isinstance(ov, Mapping) and isinstance(nv, Mapping):
+                            changed_fields: dict[str, dict[str, Any]] = {}
+                            f_parts: list[str] = []
+                            for fk in sorted(set(ov.keys()) | set(nv.keys())):
+                                f_old = ov.get(fk)
+                                f_new = nv.get(fk)
+                                if fk not in ov:
+                                    changed_fields[fk] = {"op": "add", "new": _bound_ro_value(f_new)}
+                                    f_parts.append(f"{fk}: <absent> -> {_short_ro_repr(f_new)}")
+                                elif fk not in nv:
+                                    changed_fields[fk] = {"op": "remove", "old": _bound_ro_value(f_old)}
+                                    f_parts.append(f"{fk}: {_short_ro_repr(f_old)} -> <absent>")
+                                elif not _AE.jcs_equal(f_old, f_new):
+                                    changed_fields[fk] = {
+                                        "op": "modify",
+                                        "old": _bound_ro_value(f_old),
+                                        "new": _bound_ro_value(f_new),
+                                    }
+                                    f_parts.append(f"{fk}: {_short_ro_repr(f_old)} -> {_short_ro_repr(f_new)}")
+                            ch_rec = {
+                                "domain": dname,
+                                "kind": kname,
+                                "id": eid,
+                                "op": op,
+                                "changed_fields": changed_fields,
+                            }
+                            detail_str = "; ".join(f_parts[:6]) + (f"; +{len(f_parts) - 6} more" if len(f_parts) > 6 else "")
+                        else:
+                            ch_rec = {
+                                "domain": dname,
+                                "kind": kname,
+                                "id": eid,
+                                "op": op,
+                                "old": _bound_ro_value(ov),
+                                "new": _bound_ro_value(nv),
+                            }
+                            detail_str = f"{_short_ro_repr(ov)} -> {_short_ro_repr(nv)}"
                     else:
                         continue
-                    entry_changes_ro.append({"domain": dname, "kind": kname, "id": eid, "op": op})
-                    summary_lines.append(f"  [readoption-{op}] {dname}/{kname}:{eid}")
+                    total_entry_changes_ro += 1
+                    rec_len = len(_TUF.jcs_bytes(ch_rec))
+                    if len(entry_changes_ro) < max_ro_entries and (ro_used_bytes + rec_len) <= max_ro_bytes:
+                        entry_changes_ro.append(ch_rec)
+                        ro_used_bytes += rec_len
+                        summary_lines.append(f"  [readoption-{op}] {dname}/{kname}:{eid} ({detail_str})")
+                    else:
+                        omitted_entry_changes_ro += 1
+        if omitted_entry_changes_ro > 0:
+            summary_lines.append(
+                f"  [readoption-omitted] {omitted_entry_changes_ro} of {total_entry_changes_ro} changed entries omitted due to display budget"
+            )
         readoption_scope = {
+            "display_only": True,
             "old_schema_version": int(baseline_goal["schema_version"]),
             "new_schema_version": goal_sv,
+            "top_level_changes": top_level_changes_ro,
             "coverage_changes": cov_changes_ro,
             "entry_changes": entry_changes_ro,
+            "total_entry_changes": total_entry_changes_ro,
+            "displayed_entry_changes": len(entry_changes_ro),
+            "omitted_entry_changes": omitted_entry_changes_ro,
+            "truncated": bool(omitted_entry_changes_ro > 0 or ro_any_field_trunc),
         }
 
     v11_annotations: dict[str, Any] | None = None
@@ -15583,16 +15840,85 @@ def get_device_status(
         }
 
 
-def _collect_retained_v11_generation_hashes_locked(abs_state: Path) -> set[str]:
-    """Collect every v11 blob and tree SHA-256 referenced by ANY retained or `.prepared-*` generation under `gen/` (H8)."""
+def _goal_has_explicit_v11_tombstones(goal_doc: Mapping[str, Any]) -> bool:
+    domains = goal_doc.get("domains") or {}
+    for dom_name, dom in domains.items():
+        if dom_name == "device-trust" or not isinstance(dom, Mapping):
+            continue
+        entries = dom.get("entries")
+        if not isinstance(entries, Mapping):
+            continue
+        for kind in ("file", "symlink"):
+            for body in (entries.get(kind) or {}).values():
+                if isinstance(body, Mapping) and body.get("state") == "absent":
+                    return True
+    return False
+
+
+def _read_v11_tombstone_context_locked(
+    abs_state: Path,
+    *,
+    gen_name: str,
+    expected_goal_sha256: str,
+    required: bool,
+) -> dict[str, Any] | None:
+    """Read and verify `gen/<gen_name>/v11-tombstone-context.json` bound to `expected_goal_sha256` (H4)."""
+    fname = "v11-tombstone-context.json"
+    state_dfd = _open_owned_dir_fd(abs_state, label="state_dir")
+    gen_dfd: int | None = None
+    leaf_dfd: int | None = None
+    try:
+        gen_dfd = _open_owned_subdir_at(state_dfd, "gen", label="gen", require_private=False, create_if_missing=False)
+        leaf_dfd = _open_owned_subdir_at(
+            gen_dfd, gen_name, label=f"gen/{gen_name}", require_private=False, create_if_missing=False
+        )
+        try:
+            os.lstat(fname, dir_fd=leaf_dfd)
+            exists = True
+        except FileNotFoundError:
+            exists = False
+        if not exists:
+            if required:
+                raise DeviceValidateError(
+                    f"REFUSED: active v11 generation {gen_name!r} with explicit tombstones is missing {fname}",
+                    code="integrity_error",
+                )
+            return None
+        raw = _read_owned_regular_file_at_dfd(leaf_dfd, fname, max_bytes=MAX_GOAL_FILE_BYTES, label=f"gen/{gen_name}/{fname}")
+        try:
+            doc = _TUF.parse_canonical_json_bytes(raw, label=f"gen/{gen_name}/{fname}")
+        except _TUF.TufReleaseError as exc:
+            raise DeviceValidateError(f"REFUSED: corrupt {fname}: {exc}", code="integrity_error") from exc
+        if (
+            not isinstance(doc, dict)
+            or doc.get("schema_version") != 1
+            or not isinstance(doc.get("entries"), dict)
+            or not isinstance(doc.get("goal_sha256"), str)
+            or not hmac.compare_digest(doc["goal_sha256"], expected_goal_sha256)
+        ):
+            raise DeviceValidateError(
+                f"REFUSED: {fname} in {gen_name!r} does not match active goal_sha256",
+                code="integrity_error",
+            )
+        return doc
+    finally:
+        for fd in (leaf_dfd, gen_dfd, state_dfd):
+            if fd is not None:
+                os.close(fd)
+
+
+def _collect_retained_v11_generation_hashes_locked(abs_state: Path) -> tuple[set[str], list[dict[str, str]]]:
+    """Collect v11 blob & tree SHA-256s across ALL retained & `.prepared-*` generations, tracking uncertain reads (H8/M1)."""
     keep: set[str] = set()
+    uncertain: list[dict[str, str]] = []
     v11s4 = _get_v11_stage4()
     state_dfd = _open_owned_dir_fd(abs_state, label="state_dir")
     try:
         try:
             gen_dfd = _open_owned_subdir_at(state_dfd, "gen", label="gen", require_private=False, create_if_missing=False)
-        except DeviceValidateError:
-            return keep
+        except DeviceValidateError as exc:
+            uncertain.append({"generation": "gen", "reason": str(exc)})
+            return keep, uncertain
         try:
             for entry_name in sorted(os.listdir(gen_dfd)):
                 if not (GEN_DIR_NAME_RE.match(entry_name) or entry_name.startswith(".prepared-")):
@@ -15601,26 +15927,29 @@ def _collect_retained_v11_generation_hashes_locked(abs_state: Path) -> set[str]:
                     leaf_dfd = _open_owned_subdir_at(
                         gen_dfd, entry_name, label=f"gen/{entry_name}", require_private=False, create_if_missing=False
                     )
-                except DeviceValidateError:
+                except DeviceValidateError as exc:
+                    uncertain.append({"generation": entry_name, "reason": str(exc)})
                     continue
                 try:
                     raw_goal = _read_owned_regular_file_at_dfd(
                         leaf_dfd, "goal.json", max_bytes=MAX_GOAL_FILE_BYTES, label=f"gen/{entry_name}/goal.json"
                     )
                     gdoc = _TUF.parse_canonical_json_bytes(raw_goal, label=f"gen/{entry_name}/goal.json")
-                    if isinstance(gdoc, dict) and gdoc.get("schema_version") == 11:
+                    if not isinstance(gdoc, dict) or not isinstance(gdoc.get("schema_version"), int):
+                        uncertain.append({"generation": entry_name, "reason": "malformed goal.json"})
+                    elif gdoc.get("schema_version") == 11:
                         brefs, trefs = v11s4._collect_goal_v11_refs(gdoc)
                         keep.update(brefs.keys())
                         keep.update(trefs.keys())
-                except (DeviceValidateError, _TUF.TufReleaseError, ValueError, OSError):
-                    continue
+                except (DeviceValidateError, _TUF.TufReleaseError, ValueError, OSError) as exc:
+                    uncertain.append({"generation": entry_name, "reason": str(exc)})
                 finally:
                     os.close(leaf_dfd)
         finally:
             os.close(gen_dfd)
     finally:
         os.close(state_dfd)
-    return keep
+    return keep, uncertain
 
 
 def apply_v11_user_state(
@@ -15630,6 +15959,7 @@ def apply_v11_user_state(
     create_missing_parents: bool = True,
     pw_dir_resolver: Any | None = None,
     owner_group_resolver: Any | None = None,
+    user_gids_resolver: Any | None = None,
     rollback_anchor: Any | None = None,
     rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
@@ -15651,7 +15981,7 @@ def apply_v11_user_state(
         current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
         if current is None:
             raise DeviceValidateError("REFUSED: no active generation to actuate", code="no_active_generation")
-        gen_name, _meta, goal_doc, _goal_bytes, _proj_bytes = current
+        gen_name, meta, goal_doc, _goal_bytes, _proj_bytes = current
         if int(goal_doc.get("schema_version", 0)) < 11:
             raise DeviceValidateError(
                 f"REFUSED: apply-user requires active Schema v11 generation (got v{goal_doc.get('schema_version')})",
@@ -15692,8 +16022,15 @@ def apply_v11_user_state(
             _check_approval_parity(store, goal_doc, current_hwm=hwm, allow_pending=False, read_only=True)
         eff_gens = Path(cfg.generations_root) if cfg.generations_root is not None else None
         staged_blobs, staged_trees = _build_v11_active_staged_maps(abs_state, goal_doc, generations_root=eff_gens)
-        # H8: Preserve blobs & generations referenced by EVERY retained or prepared generation under gen/!
-        retained_hashes = _collect_retained_v11_generation_hashes_locked(abs_state)
+        # H4: Load authenticated tombstone privilege context bound to active goal_sha256!
+        tombstone_ctx = _read_v11_tombstone_context_locked(
+            abs_state,
+            gen_name=gen_name,
+            expected_goal_sha256=meta.goal_sha256,
+            required=_goal_has_explicit_v11_tombstones(goal_doc),
+        )
+        # H8/M1: Preserve blobs & generations referenced by EVERY retained/prepared generation; skip GC on uncertain reads!
+        retained_hashes, uncertain_gens = _collect_retained_v11_generation_hashes_locked(abs_state)
         v11s4 = _get_v11_stage4()
         try:
             rep = v11s4.apply_v11_user_entries(
@@ -15705,18 +16042,24 @@ def apply_v11_user_state(
                 now=now or datetime.datetime.now(datetime.timezone.utc),
                 pw_dir_resolver=pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver,
                 owner_group_resolver=owner_group_resolver,
+                user_gids_resolver=user_gids_resolver,
                 extra_state_dirs=_state_dir_extra_paths(abs_state, cfg),
                 allow_privileged=allow_privileged,
                 create_missing_parents=create_missing_parents,
                 gc_keep_hashes=retained_hashes,
+                tombstone_context=tombstone_ctx,
+                skip_gc=bool(uncertain_gens),
+                skip_gc_reason=("uncertain_retained_generations" if uncertain_gens else None),
             )
         except Exception as exc:
             raise _map_v11_stage4_error(exc) from exc
+        is_complete = bool(rep.get("sweep_complete", True)) and not bool(uncertain_gens)
         return {
-            "status": "applied" if rep.get("sweep_complete", True) else "incomplete",
+            "status": "applied" if is_complete else "incomplete",
             "state_dir": str(abs_state),
             "host_id": cfg.host_id,
             "generation": gen_name,
+            "uncertain_generations": uncertain_gens,
             **rep,
         }
 
@@ -15726,6 +16069,7 @@ def doctor_device_state(
     *,
     pw_dir_resolver: Any | None = None,
     owner_group_resolver: Any | None = None,
+    user_gids_resolver: Any | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only v11 `doctor` audit (zero mutation; returns `status: 'ok' | 'findings'`, exit `0` / `1`)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
@@ -15751,7 +16095,7 @@ def doctor_device_state(
         current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
         if current is None:
             raise DeviceValidateError("REFUSED: doctor requires an active committed generation", code="no_active_generation")
-        gen_name, _meta, goal_doc, _goal_bytes, _proj_bytes = current
+        gen_name, meta, goal_doc, _goal_bytes, _proj_bytes = current
         sv = int(goal_doc.get("schema_version", 0))
         if sv < 11:
             return {
@@ -15764,6 +16108,12 @@ def doctor_device_state(
                 "findings": [],
             }
         eff_gens = Path(cfg.generations_root) if cfg.generations_root is not None else None
+        tombstone_ctx = _read_v11_tombstone_context_locked(
+            abs_state,
+            gen_name=gen_name,
+            expected_goal_sha256=meta.goal_sha256,
+            required=False,
+        )
         v11s4 = _get_v11_stage4()
         try:
             rep = v11s4.run_v11_doctor(
@@ -15772,6 +16122,8 @@ def doctor_device_state(
                 generations_root=eff_gens,
                 pw_dir_resolver=pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver,
                 owner_group_resolver=owner_group_resolver,
+                user_gids_resolver=user_gids_resolver,
+                tombstone_context=tombstone_ctx,
                 extra_state_dirs=_state_dir_extra_paths(abs_state, cfg),
             )
         except Exception as exc:

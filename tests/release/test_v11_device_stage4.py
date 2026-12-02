@@ -1180,12 +1180,42 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
             }
             rel9 = root / "rel9"
             _write_v11_release_dir(rel9, kr=kr, version=1, host_id="mac-v9", policy_tar_bytes=pol, goal_doc=v9_goal)
+            v11_b = b"v11-bundle-blob\n"
+            v11_bsha = _sha256_pref(v11_b)
+            goal11_bundle = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={
+                    f"/Users/{CUR_USER}/v11-bundle-test.txt": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": v11_bsha, "size_bytes": len(v11_b)}},
+                    }
+                },
+                tier="operator",
+                local_yes_required=False,
+            )
+            rel11_v2 = root / "rel11-v2"
+            _write_v11_release_dir(
+                rel11_v2,
+                kr=kr,
+                version=2,
+                host_id="mac-v9",
+                policy_tar_bytes=pol,
+                goal_doc=goal11_bundle,
+                blobs={v11_bsha: v11_b},
+            )
+            bundle11_path = root / "mac-v9-v11.bundle.tar"
+            _DV.bundle_host_release(rel11_v2, host_id="mac-v9", out_bundle_path=bundle11_path)
             state_iso = root / "state-iso-v9"
 
             probe = (
                 "import datetime, importlib.util, sys\n"
                 "from pathlib import Path\n"
-                "p, rel_dir, st_dir = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])\n"
+                "p, rel_dir, st_dir, rel11_dir, bundle11 = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[5]), Path(sys.argv[6])\n"
                 "spec = importlib.util.spec_from_file_location('_dv4', p / 'tendcf_validate.py')\n"
                 "mod = importlib.util.module_from_spec(spec)\n"
                 "sys.modules['_dv4'] = mod\n"
@@ -1199,6 +1229,14 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                 "assert st['status'] == 'ok' and st['integrity_verified'] is True, st\n"
                 "doc = mod.doctor_device_state(st_dir)\n"
                 "assert doc['status'] == 'ok' and doc['schema_version'] == 9, doc\n"
+                "# M8: BOTH directory AND bundle v11 transports MUST return version_above_ceiling (exit 3) on a 4-file v9 install!\n"
+                "for src, is_b in ((rel11_dir, False), (bundle11, True)):\n"
+                "    try:\n"
+                "        mod.verify_and_apply_release(st_dir, release_source=src, is_bundle=is_b, dry_run=True, now=now)\n"
+                "        raise SystemExit(f'expected version_above_ceiling for is_bundle={is_b}')\n"
+                "    except mod.DeviceValidateError as e:\n"
+                "        assert e.code == 'version_above_ceiling', (is_b, e.code)\n"
+                "        assert e.exit_code == mod.EXIT_VERSION_ABOVE_CEILING, (is_b, e.exit_code)\n"
                 "try:\n"
                 "    mod._get_v11_contract()\n"
                 "    raise SystemExit('expected missing_v11_contract')\n"
@@ -1212,7 +1250,21 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                 "print('STANDALONE_V9_OK')\n"
             )
             res = subprocess.run(
-                [sys.executable, "-I", "-S", "-W", "error", "-c", probe, os.fspath(bundle_dir), os.fspath(rel9), os.fspath(state_iso), HOST_KEY],
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-W",
+                    "error",
+                    "-c",
+                    probe,
+                    os.fspath(bundle_dir),
+                    os.fspath(rel9),
+                    os.fspath(state_iso),
+                    HOST_KEY,
+                    os.fspath(rel11_v2),
+                    os.fspath(bundle11_path),
+                ],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1251,37 +1303,48 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             bpath = state / "blobs" / f"sha256-{bsha.split(':', 1)[1]}"
             bpath.write_bytes(blob)
 
-            # 1. H2: Unprivileged caller requesting unreachable uid/gid fails closed with ownership_apply_failed!
+            # 1. H2 / L1: Deterministic root-safe EPERM check on fchown AND separate positive authorized CUR_USER:CUR_GROUP check!
             goal_f = _build_v11_goal(
                 policy_tar_bytes=pol,
                 files={
                     os.fspath(home / "priv.txt"): {
                         "state": "present",
                         "bundle": "dotfiles",
-                        "owner": "alice",
-                        "group": "staff",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
                         "mode": "0600",
                         "conflict_policy": "refuse",
                         "content": {"blob": {"sha256": bsha, "size_bytes": len(blob)}},
                     }
                 },
             )
-            with self.assertRaises(_V11S4.V11Stage4Error) as cm:
-                _V11S4.apply_v11_user_entries(
-                    state,
-                    goal_f,
-                    staged_blobs={bsha: os.fspath(bpath)},
-                    staged_trees={},
-                    owner_group_resolver=lambda _u, _g: (0, 0) if CUR_UID != 0 else (65534, 65534),
-                    now=NOW,
-                )
-            if CUR_UID != 0:
-                self.assertEqual(cm.exception.code, "ownership_apply_failed")
+            with mock.patch.object(os, "fchown", side_effect=PermissionError(errno.EPERM, "Operation not permitted")):
+                with self.assertRaises(_V11S4.V11Stage4Error) as cm:
+                    _V11S4.apply_v11_user_entries(
+                        state,
+                        goal_f,
+                        staged_blobs={bsha: os.fspath(bpath)},
+                        staged_trees={},
+                        owner_group_resolver=lambda _u, _g: (CUR_UID + 1, CUR_GID + 1),
+                        now=NOW,
+                    )
+            self.assertEqual(cm.exception.code, "ownership_apply_failed")
+            self.assertFalse((home / "priv.txt").exists())
+
+            # Positive authorized case: CUR_USER:CUR_GROUP succeeds with exact resulting (CUR_UID, CUR_GID)!
+            rep_ok_own = _V11S4.apply_v11_user_entries(
+                state,
+                goal_f,
+                staged_blobs={bsha: os.fspath(bpath)},
+                staged_trees={},
+                now=NOW,
+            )
+            self.assertEqual(rep_ok_own["files_applied"], [os.fspath(home / "priv.txt")])
+            st_ok = os.lstat(home / "priv.txt")
+            self.assertEqual((st_ok.st_uid, st_ok.st_gid), (CUR_UID, CUR_GID))
+            self.assertEqual(stat.S_IMODE(st_ok.st_mode), 0o600)
 
             # 2. H2: Doctor reports ownership_mismatch when file uid/gid differs from declared owner:group!
-            live_f = home / "priv.txt"
-            live_f.write_bytes(blob)
-            os.chmod(live_f, 0o600)
             rep_doc = _V11S4.run_v11_doctor(
                 state,
                 goal_doc=goal_f,
@@ -1289,8 +1352,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             )
             self.assertIn("ownership_mismatch", {f["code"] for f in rep_doc["findings"]})
 
-            # 3. codex-bot P1 #2: Cross-user symlink into 0700 state_dir/generations fails with generation_not_traversable,
-            #    while traversable 0755 generations_root strictly outside 0700 state_dir succeeds!
+            # 3. M2 + codex-bot P1 #2: Real primary + supplementary group traversability & distinct non-caller account!
             t1 = _build_tar({"a/SKILL.md": (0o644, b"ok\n")})
             tsha1 = _sha256_pref(t1)
             parsed1 = _V11S4.parse_and_validate_tree_archive(
@@ -1318,11 +1380,56 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
                     staged_blobs={},
                     staged_trees={tsha1: os.fspath(gdir_priv)},
                     owner_group_resolver=lambda _u, _g: (CUR_UID + 10, CUR_GID + 10),
+                    user_gids_resolver=lambda _u, _uid: frozenset({CUR_GID + 10}),
                     now=NOW,
                 )
             self.assertEqual(cm_trav.exception.code, "generation_not_traversable")
 
-            # Now test traversable --generations-root outside 0700 state_dir!
+            # M2: Positive distinct non-caller account under 0755 public ancestors + group-only 0750 ancestor check!
+            with tempfile.TemporaryDirectory(dir="/tmp") as pub_td:
+                pub_root = Path(pub_td).resolve()
+                os.chmod(pub_root, 0o755)
+                pub_state = pub_root / "state"
+                pub_state.mkdir(mode=0o700)
+                pub_gens = pub_root / "gens"
+                pub_gens.mkdir(mode=0o755)
+                _V11S4.bind_external_generations_root(pub_state, pub_gens, host_id="mac-m2", host_key=HOST_KEY)
+                gdir_pub = _V11S4.extract_tree_to_generation_dir(pub_state, parsed1, generations_root=pub_gens)
+                distinct_uid = CUR_UID + 10
+                # Distinct non-caller account can traverse 0755 external generations_root!
+                ok_pub, reason_pub = _V11S4._check_user_can_traverse_path(
+                    gdir_pub, target_uid=distinct_uid, target_gids=frozenset({99999})
+                )
+                self.assertTrue(ok_pub, reason_pub)
+                # Group-only 0750 ancestor: symlink's signed group does NOT grant access when account lacks that group,
+                # whereas account's supplementary group DOES grant access even if symlink's signed group differs!
+                grp_parent = pub_root / "grp-only"
+                grp_parent.mkdir(mode=0o750)
+                grp_parent_gid = os.lstat(grp_parent).st_gid
+                grp_gens = grp_parent / "gens"
+                grp_gens.mkdir(mode=0o755)
+                _V11S4.bind_external_generations_root(pub_state, grp_gens, host_id="mac-m2", host_key=HOST_KEY)
+                gdir_grp = _V11S4.extract_tree_to_generation_dir(pub_state, parsed1, generations_root=grp_gens)
+                # Negative: signed symlink group == grp_parent_gid, but account's real gids do NOT include grp_parent_gid!
+                with self.assertRaises(_V11S4.V11Stage4Error) as cm_m2_neg:
+                    _V11S4.apply_v11_user_entries(
+                        pub_state,
+                        goal_sym,
+                        staged_blobs={},
+                        staged_trees={tsha1: os.fspath(gdir_grp)},
+                        generations_root=grp_gens,
+                        owner_group_resolver=lambda _u, _g: (distinct_uid, grp_parent_gid),
+                        user_gids_resolver=lambda _u, _uid: frozenset({grp_parent_gid + 77}),
+                        now=NOW,
+                    )
+                self.assertEqual(cm_m2_neg.exception.code, "generation_not_traversable")
+                # Positive: supplementary group includes grp_parent_gid even when signed group differs!
+                ok_supp, reason_supp = _V11S4._check_user_can_traverse_path(
+                    gdir_grp, target_uid=distinct_uid, target_gids=frozenset({grp_parent_gid + 77, grp_parent_gid})
+                )
+                self.assertTrue(ok_supp, reason_supp)
+
+            # Now test end-to-end traversable --generations-root outside 0700 state_dir!
             kr = _make_tuf_keyring()
             state_pub = root / "state-pub"
             gens_pub = root / "public-generations"
@@ -1338,6 +1445,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             )
             self.assertEqual(stat.S_IMODE(os.lstat(state_pub).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.lstat(gens_pub).st_mode), 0o755)
+            self.assertTrue((gens_pub / _V11S4.GENERATIONS_OWNER_FILENAME).is_file())
             goal_pub = _build_v11_goal(
                 policy_tar_bytes=pol,
                 trees={"sk": {"state": "present", "sha256": tsha1, "file_count": 1, "total_bytes": len(t1)}},
@@ -1404,17 +1512,18 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             self.assertEqual(cm_m2.exception.code, "tar_unsafe")
 
             # M4: Line-ending-only (CRLF vs LF) and trailing-newline-only diffs MUST be non-empty!
-            d_crlf, _ = _V11S4._format_unified_diff_bounded(b"a\nb\n", b"a\r\nb\r\n", label="f.txt", budget_remaining=4096)
-            self.assertTrue(d_crlf and "<CRLF>" in d_crlf, d_crlf)
-            d_nl, _ = _V11S4._format_unified_diff_bounded(b"hello\n", b"hello", label="f.txt", budget_remaining=4096)
-            self.assertTrue(d_nl and "No newline at end of file" in d_nl, d_nl)
+            d_crlf, _, t_crlf = _V11S4._format_unified_diff_bounded(b"a\nb\n", b"a\r\nb\r\n", label="f.txt", budget_remaining=4096)
+            self.assertTrue(d_crlf and "<CRLF>" in d_crlf and not t_crlf, d_crlf)
+            d_nl, _, t_nl = _V11S4._format_unified_diff_bounded(b"hello\n", b"hello", label="f.txt", budget_remaining=4096)
+            self.assertTrue(d_nl and "No newline at end of file" in d_nl and not t_nl, d_nl)
 
-            # M5: Truncation notices strictly fit within budget_remaining!
+            # M5/M6: Truncation notices strictly fit within budget_remaining and report was_truncated=True!
             big_a = "\n".join(f"line-{i}" for i in range(400)).encode("utf-8")
             big_b = "\n".join(f"changed-{i}" for i in range(400)).encode("utf-8")
-            d_trunc, used_trunc = _V11S4._format_unified_diff_bounded(big_a, big_b, label="big.txt", budget_remaining=200)
+            d_trunc, used_trunc, was_trunc = _V11S4._format_unified_diff_bounded(big_a, big_b, label="big.txt", budget_remaining=200)
             self.assertLessEqual(used_trunc, 200)
             self.assertLessEqual(len(d_trunc.encode("utf-8")), 200)
+            self.assertTrue(was_trunc)
 
             # H5: _rmtree_at_dfd_readonly deletes read-only tree WITHOUT chmodding surviving external hardlink!
             ext_file = root / "external-survivor.txt"
@@ -1468,22 +1577,21 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             self.assertTrue(gdir1.is_dir(), "M3: unresolved sweep row must protect its generation tree from GC")
             self.assertEqual(len(_V11S4.read_managed_links_ledger(state)), 1)
 
-            # M9: Simulated cross-device (EXDEV) backup claims & stream-copies file cleanly!
+            # M4 (R2): Simulated cross-device (EXDEV) backup MUST fail closed BEFORE displacing the live entry!
             exdev_f = home / "exdev.txt"
             exdev_f.write_bytes(b"cross-device-payload\n")
             handle = _V11S4.open_parent_nofollow_verified(os.fspath(exdev_f), state_dir=state)
-            orig_rename = os.rename
             def _fake_exdev(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
-                if src_dir_fd != dst_dir_fd:
-                    raise OSError(errno.EXDEV, "Invalid cross-device link")
-                return orig_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
             try:
                 with mock.patch.object(os, "rename", side_effect=_fake_exdev):
-                    bak_str = _V11S4._backup_displaced_entry(state, handle, os.fspath(exdev_f), now=NOW)
+                    with self.assertRaises(_V11S4.V11Stage4Error) as cm_exdev:
+                        _V11S4._backup_displaced_entry(state, handle, os.fspath(exdev_f), now=NOW)
             finally:
                 os.close(handle.dir_fd)
-            self.assertFalse(exdev_f.exists())
-            self.assertEqual(Path(bak_str).read_bytes(), b"cross-device-payload\n")
+            self.assertEqual(cm_exdev.exception.code, "cross_device_unsupported")
+            self.assertTrue(exdev_f.exists(), "M4: live entry must NEVER be displaced on EXDEV")
+            self.assertEqual(exdev_f.read_bytes(), b"cross-device-payload\n")
 
     def test_m6_ordinary_v11_accept_without_briefing_sha_m8_bundle_inventory_and_m10_readoption_scope(self) -> None:
         kr = _make_tuf_keyring()
@@ -1628,9 +1736,17 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             p2 = _DV.propose_release(state, release_source=rel_v11_ro, is_readoption=True, allow_same_fs_anchor=True, now=NOW)
             ro_scope = p2["briefing"].get("readoption_scope")
             self.assertIsNotNone(ro_scope, "M10: cross-version re-adoption must include readoption_scope")
+            self.assertTrue(ro_scope["display_only"])
+            svc_changes = [ch for ch in ro_scope["entry_changes"] if ch["id"] == "com.tendcf.demo.main" and ch["op"] == "modify"]
+            self.assertEqual(len(svc_changes), 1, ro_scope)
+            # M7: Changed service field values (old -> new command) must be explicitly bound in readoption_scope & summary!
+            self.assertEqual(
+                svc_changes[0]["changed_fields"]["command"],
+                {"op": "modify", "old": ["/usr/bin/old-demo"], "new": ["/usr/bin/new-demo"]},
+            )
             self.assertTrue(
-                any(ch["id"] == "com.tendcf.demo.main" and ch["op"] == "modify" for ch in ro_scope["entry_changes"]),
-                ro_scope,
+                any("/usr/bin/old-demo" in ln and "/usr/bin/new-demo" in ln for ln in p2["briefing"]["summary"]),
+                p2["briefing"]["summary"],
             )
             r2 = _sign_approval_record(
                 {
@@ -1689,6 +1805,327 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
                     state, release_source=rel_v11_ord, record_bytes=r3_no_brief, allow_same_fs_anchor=True, now=NOW
                 )
                 self.assertEqual(acc3["status"], "applied")
+
+    def test_r2_astra_h1_h2_h3_h4_m1_m3_m5_m6_hardening(self) -> None:
+        kr = _make_tuf_keyring()
+        pol = _build_tar({"promises.cf": (0o644, b"# ok\n")}, prefix="policy/")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            home = root / "home"
+            home.mkdir()
+            (state / "blobs").mkdir(mode=0o700)
+            b1 = b"content-one\n"
+            b1_sha = _sha256_pref(b1)
+            b1_path = state / "blobs" / f"sha256-{b1_sha.split(':', 1)[1]}"
+            b1_path.write_bytes(b1)
+
+            # H1: Hardlinked regular file (st_nlink == 2) MUST NOT have metadata modified in-place!
+            hard_target = home / "hard.txt"
+            hard_target.write_bytes(b1)
+            os.chmod(hard_target, 0o600)
+            hard_alias = home / "hard-alias.txt"
+            os.link(hard_target, hard_alias)
+            goal_h1 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={
+                    os.fspath(hard_target): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                    }
+                },
+            )
+            with self.assertRaises(_V11S4.V11Stage4Error) as cm_h1:
+                _V11S4.apply_v11_user_entries(
+                    state, goal_h1, staged_blobs={b1_sha: os.fspath(b1_path)}, staged_trees={}, now=NOW
+                )
+            self.assertEqual(cm_h1.exception.code, "unmanaged_target_conflict")
+            self.assertEqual(stat.S_IMODE(os.lstat(hard_alias).st_mode), 0o600)
+
+            # H2: No-replace publication under `refuse` catches concurrent creation instead of clobbering!
+            race_file = home / "raced.txt"
+            goal_h2 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={
+                    os.fspath(race_file): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                    }
+                },
+            )
+            orig_nr = _V11S4._renameat_noreplace
+            def _race_create_before_publish(src_dfd, src, dst_dfd, dst):
+                race_file.write_bytes(b"concurrent-user-file\n")
+                return orig_nr(src_dfd, src, dst_dfd, dst)
+            with mock.patch.object(_V11S4, "_renameat_noreplace", side_effect=_race_create_before_publish):
+                with self.assertRaises(_V11S4.V11Stage4Error) as cm_h2:
+                    _V11S4.apply_v11_user_entries(
+                        state, goal_h2, staged_blobs={b1_sha: os.fspath(b1_path)}, staged_trees={}, now=NOW
+                    )
+            self.assertEqual(cm_h2.exception.code, "unmanaged_target_conflict")
+            self.assertEqual(race_file.read_bytes(), b"concurrent-user-file\n")
+            # Also verify zero temporary sibling files leaked in user parent!
+            self.assertEqual([n for n in os.listdir(home) if n.startswith(".tendcf-")], [])
+
+            # H2: Interrupted claim in `<state_dir>/claims/claim-*` is reconciled before retry!
+            claims_dir = state / "claims"
+            claims_dir.mkdir(mode=0o700, exist_ok=True)
+            slot = claims_dir / "claim-interrupted-test"
+            slot.mkdir(mode=0o700)
+            claimed_victim = home / "restored-after-crash.txt"
+            (slot / "entry").write_bytes(b"precious-user-file\n")
+            (slot / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "dest_path": os.fspath(claimed_victim),
+                        "leaf": claimed_victim.name,
+                        "expected_kind": "symlink",  # mismatch -> must restore non-clobbering!
+                        "owner": CUR_USER,
+                        "allow_privileged": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep_rec = _V11S4.apply_v11_user_entries(
+                state,
+                _build_v11_goal(policy_tar_bytes=pol),
+                staged_blobs={},
+                staged_trees={},
+                now=NOW,
+            )
+            self.assertEqual(rep_rec["recovered_claims"], [f"restored:{claimed_victim}"])
+            self.assertEqual(claimed_victim.read_bytes(), b"precious-user-file\n")
+            self.assertFalse(slot.exists())
+
+            # H3: External generations_root rejects bidirectional overlap, non-empty dir, and foreign state reuse!
+            overlap_parent = root / "overlap-gens"
+            overlap_parent.mkdir(mode=0o755)
+            with self.assertRaises(_DV.DeviceValidateError) as cm_ov:
+                _DV.init_device_state(
+                    overlap_parent / "nested-state",
+                    bootstrap_root_bytes=kr["root_v1"],
+                    host_id="mac-ov",
+                    host_key=HOST_KEY,
+                    max_schema_version=11,
+                    generations_root=overlap_parent,
+                    now=NOW,
+                )
+            self.assertEqual(cm_ov.exception.code, "usage_error")
+
+            nonempty_gens = root / "nonempty-gens"
+            nonempty_gens.mkdir(mode=0o755)
+            (nonempty_gens / ("sha256-" + "a" * 64)).mkdir(mode=0o555)
+            with self.assertRaises(_DV.DeviceValidateError) as cm_ne:
+                _DV.init_device_state(
+                    root / "state-ne",
+                    bootstrap_root_bytes=kr["root_v1"],
+                    host_id="mac-ne",
+                    host_key=HOST_KEY,
+                    max_schema_version=11,
+                    generations_root=nonempty_gens,
+                    now=NOW,
+                )
+            self.assertEqual(cm_ne.exception.code, "generations_root_not_empty")
+            # Foreign GC on unbound generations_root MUST refuse and NEVER delete preexisting hash-shaped dirs!
+            with self.assertRaises(_V11S4.V11Stage4Error) as cm_gc_own:
+                _V11S4.gc_v11_content_store(state, keep_blob_shas=set(), keep_tree_shas=set(), generations_root=nonempty_gens)
+            self.assertEqual(cm_gc_own.exception.code, "generations_root_owner_mismatch")
+            self.assertTrue((nonempty_gens / ("sha256-" + "a" * 64)).is_dir())
+
+            # Two initialized states CANNOT share the same external generations_root!
+            shared_gens = root / "shared-gens"
+            _DV.init_device_state(
+                root / "state-owner1",
+                bootstrap_root_bytes=kr["root_v1"],
+                host_id="mac-own1",
+                host_key=HOST_KEY,
+                max_schema_version=11,
+                generations_root=shared_gens,
+                now=NOW,
+            )
+            with self.assertRaises(_DV.DeviceValidateError) as cm_sh:
+                _DV.init_device_state(
+                    root / "state-owner2",
+                    bootstrap_root_bytes=kr["root_v1"],
+                    host_id="mac-own2",
+                    host_key=HOST_KEY,
+                    max_schema_version=11,
+                    generations_root=shared_gens,
+                    now=NOW,
+                )
+            self.assertEqual(cm_sh.exception.code, "generations_root_owner_mismatch")
+
+            # H4 + M1: Present -> absent ordinary tombstone preserves previous_owner across commit & restricted apply,
+            # bars privileged escalation even when allow_privileged=True, keeps first-adoption ownerless tombstones
+            # privileged, AND skips GC with status="incomplete" when a retained generation cannot be read!
+            cur_home = pwd.getpwuid(CUR_UID).pw_dir
+            if _V11S4._V11C._is_safe_user_home_dir(cur_home) is not None:
+                with tempfile.TemporaryDirectory(dir=cur_home, prefix="tendcf-h4-test-") as home_td:
+                    h4_root = Path(home_td).resolve()
+                    state_h4 = h4_root / "state-h4"
+                    _DV.init_device_state(
+                        state_h4,
+                        bootstrap_root_bytes=kr["root_v1"],
+                        host_id="mac-h4",
+                        host_key=HOST_KEY,
+                        max_schema_version=11,
+                        expected_supervisor="launchd",
+                        now=NOW,
+                    )
+                    ord_del_file = h4_root / "ord-delete.txt"
+                    ord_del_file.write_bytes(b1)
+                    rel_h4_v1 = h4_root / "rel-h4-v1"
+                    g_h4_v1 = _build_v11_goal(
+                        policy_tar_bytes=pol,
+                        files={
+                            os.fspath(ord_del_file): {
+                                "state": "present",
+                                "bundle": "dotfiles",
+                                "owner": CUR_USER,
+                                "group": CUR_GROUP,
+                                "mode": "0644",
+                                "conflict_policy": "refuse",
+                                "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                            }
+                        },
+                        tier="operator",
+                        local_yes_required=False,
+                    )
+                    _write_v11_release_dir(
+                        rel_h4_v1, kr=kr, version=1, host_id="mac-h4", policy_tar_bytes=pol, goal_doc=g_h4_v1, blobs={b1_sha: b1}
+                    )
+                    self.assertEqual(_DV.verify_and_apply_release(state_h4, release_source=rel_h4_v1, now=NOW)["status"], "applied")
+                    rel_h4_v2 = h4_root / "rel-h4-v2"
+                    g_h4_v2 = _build_v11_goal(
+                        policy_tar_bytes=pol,
+                        files={os.fspath(ord_del_file): {"state": "absent"}},
+                        tier="operator",
+                        local_yes_required=False,
+                    )
+                    _write_v11_release_dir(rel_h4_v2, kr=kr, version=2, host_id="mac-h4", policy_tar_bytes=pol, goal_doc=g_h4_v2)
+                    self.assertEqual(_DV.verify_and_apply_release(state_h4, release_source=rel_h4_v2, now=NOW)["status"], "applied")
+
+                    # H4: Even with default allow_privileged=True, an ordinary present->absent tombstone refuses
+                    # any kernel-resolved escalation onto a privileged surface!
+                    with mock.patch.object(_DV._get_v11_stage4(), "_kernel_path_from_fd", return_value="/etc"):
+                        with self.assertRaises(_DV.DeviceValidateError) as cm_esc:
+                            _DV.apply_v11_user_state(state_h4, allow_privileged=True, now=NOW)
+                    self.assertEqual(cm_esc.exception.code, "aliased_privileged_path")
+                    self.assertTrue(ord_del_file.exists())
+
+                    # H4: Restricted apply_v11_user_state(allow_privileged=False) SUCCEEDS for ordinary present->absent tombstone!
+                    app_h4 = _DV.apply_v11_user_state(state_h4, allow_privileged=False, now=NOW)
+                    self.assertEqual(app_h4["status"], "applied")
+                    self.assertEqual(app_h4["tombstones_removed"], [os.fspath(ord_del_file)])
+                    self.assertFalse(ord_del_file.exists())
+
+                    # H4: First-adoption ownerless tombstone (no prior present owner) is STILL privileged & refused when allow_privileged=False!
+                    ownerless_f = h4_root / "ownerless.txt"
+                    ownerless_f.write_bytes(b"stay")
+                    with self.assertRaises(_V11S4.V11Stage4Error) as cm_ol:
+                        _V11S4.apply_v11_user_entries(
+                            state_h4,
+                            _build_v11_goal(policy_tar_bytes=pol, files={os.fspath(ownerless_f): {"state": "absent"}}),
+                            staged_blobs={},
+                            staged_trees={},
+                            allow_privileged=False,
+                            now=NOW,
+                        )
+                    self.assertEqual(cm_ol.exception.code, "aliased_privileged_path")
+                    self.assertTrue(ownerless_f.exists())
+
+                    # M1: Corrupt a retained older generation's goal.json -> apply_v11_user_state MUST skip GC & return incomplete!
+                    gen_dirs = sorted(d for d in (state_h4 / "gen").iterdir() if d.is_dir() and d.name.startswith("1-"))
+                    self.assertEqual(len(gen_dirs), 1)
+                    (gen_dirs[0] / "goal.json").write_bytes(b"{corrupt-json")
+                    retained_blob_file = state_h4 / "blobs" / f"sha256-{b1_sha.split(':', 1)[1]}"
+                    self.assertTrue(retained_blob_file.is_file())
+                    app_m1 = _DV.apply_v11_user_state(state_h4, allow_privileged=False, now=NOW)
+                    self.assertEqual(app_m1["status"], "incomplete")
+                    self.assertTrue(app_m1["gc"]["skipped"])
+                    self.assertTrue(app_m1["uncertain_generations"])
+                    self.assertTrue(retained_blob_file.is_file(), "M1: uncertain read must skip GC and retain blobs")
+
+            # M3: Linux mount-ID fail-closed & parent-relative generation root verification!
+            t_m3 = _build_tar({"a/f.txt": (0o644, b"ok")})
+            t_m3_sha = _sha256_pref(t_m3)
+            p_m3 = _V11S4.parse_and_validate_tree_archive(
+                t_m3, expected_sha256=t_m3_sha, expected_file_count=1, expected_total_bytes=len(t_m3)
+            )
+            g_m3 = _V11S4.extract_tree_to_generation_dir(state, p_m3)
+            with mock.patch.object(_V11S4.sys, "platform", "linux"):
+                with mock.patch.object(_V11S4, "_read_linux_fd_mount_id", return_value=None):
+                    p_fd = os.open(os.fspath(g_m3.parent), _V11S4._O_DIR_NOFOLLOW)
+                    try:
+                        p_st = os.fstat(p_fd)
+                        self.assertFalse(
+                            _V11S4._rmtree_at_dfd_readonly(p_fd, g_m3.name, expected_dev=p_st.st_dev, expected_mnt_id=None)
+                        )
+                        with self.assertRaises(_V11S4.V11Stage4Error) as cm_m3_none:
+                            _V11S4._assert_same_mount(p_st.st_dev, None, p_fd, label="test")
+                        self.assertEqual(cm_m3_none.exception.code, "integrity_error")
+                    finally:
+                        os.close(p_fd)
+                # Parent has mnt_id=10, generation root has mnt_id=99 -> MUST catch bind mount at generation root!
+                mnt_seq = iter([10, 99])
+                with mock.patch.object(_V11S4, "_read_linux_fd_mount_id", side_effect=lambda _fd: next(mnt_seq)):
+                    with self.assertRaises(_V11S4.V11Stage4Error) as cm_m3_root:
+                        _V11S4._verify_extracted_generation_dir(g_m3, p_m3)
+                self.assertEqual(cm_m3_root.exception.code, "integrity_error")
+
+            # M5 + M6: Briefing fails closed on unavailable referenced blob/tree AND binds exact total/displayed/omitted counts!
+            missing_sha = "sha256:" + "9" * 64
+            g_m5 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={
+                    os.fspath(home / "missing-blob.txt"): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": missing_sha, "size_bytes": 10}},
+                    }
+                },
+            )
+            with self.assertRaises(_V11S4.V11Stage4Error) as cm_m5:
+                _V11S4.render_v11_briefing_annotations(state, baseline_goal=None, proposed_goal=g_m5, diff=None)
+            self.assertEqual(cm_m5.exception.code, "briefing_content_unavailable")
+
+            # M6: Exhausted diff budget still reports exact total_changed, displayed, omitted, and briefing_truncated=True!
+            t_big = _build_tar({f"f{i:02d}.txt": (0o644, (f"val-{i}\n" * 20).encode()) for i in range(6)})
+            t_big_sha = _sha256_pref(t_big)
+            (state / "trees").mkdir(mode=0o700, exist_ok=True)
+            (state / "trees" / f"sha256-{t_big_sha.split(':', 1)[1]}.tar").write_bytes(t_big)
+            g_m6 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                trees={"sk": {"state": "present", "sha256": t_big_sha, "file_count": 6, "total_bytes": len(t_big)}},
+            )
+            with mock.patch.object(_V11S4, "MAX_BRIEFING_TOTAL_DIFF_BYTES", 250):
+                ann_m6, sum_m6 = _V11S4.render_v11_briefing_annotations(
+                    state, baseline_goal=None, proposed_goal=g_m6, diff=None
+                )
+            tstats = ann_m6["tree_diff_stats"]["dotfiles/sk"]
+            self.assertEqual(tstats["total_changed"], 6)
+            self.assertLess(tstats["displayed"], 6)
+            self.assertEqual(tstats["displayed"] + tstats["omitted"], 6)
+            self.assertGreater(tstats["omitted"], 0)
+            self.assertTrue(tstats["truncated"])
+            self.assertTrue(ann_m6["briefing_truncated"])
+            self.assertTrue(any("briefing-truncated" in ln for ln in sum_m6), sum_m6)
 
 
 if __name__ == "__main__":
