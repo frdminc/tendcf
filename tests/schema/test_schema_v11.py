@@ -747,6 +747,98 @@ class SchemaV11HelpersTests(unittest.TestCase):
             )
         )
 
+    def test_schema_vs_runtime_v11_contract_differential(self) -> None:
+        # Astra R2 M2 + L1: verify JSON Schema v11 and pure-stdlib v11_contract.validate_v11_goal_structure
+        # agree across positive canonical goals, trust rules, null buckets, legacy bodies, and top-level shape!
+        v11_spec = importlib.util.spec_from_file_location(
+            "_tendcf_v11_contract_diff_test", REPO_ROOT / "tools" / "v11_contract.py"
+        )
+        assert v11_spec is not None and v11_spec.loader is not None
+        v11c = importlib.util.module_from_spec(v11_spec)
+        sys.modules["_tendcf_v11_contract_diff_test"] = v11c
+        v11_spec.loader.exec_module(v11c)
+        schemas, _, registry = self.mod.load_v11_schemas()
+        goal_schema = schemas["goal-file.schema.json"]
+
+        canon = json.loads((REPO_ROOT / "examples" / "v11" / "goal-file.json").read_text(encoding="utf-8"))
+        canon_schema_errs: list = []
+        self.mod._validate_schema(canon, goal_schema, "goal-file.schema.json", registry, "canon", canon_schema_errs)
+        self.assertEqual(canon_schema_errs, [])
+        self.assertEqual(v11c.validate_v11_goal_structure(canon), [])
+
+        cases: list[tuple[str, dict]] = []
+
+        # 1. local_yes_required=true with no present owner advisor-key
+        c1 = copy.deepcopy(canon)
+        c1["domains"]["device-trust"]["entries"]["advisor-key"] = {
+            "ed25519:" + "cc" * 32: {"role": "covered-signer", "state": "present"}
+        }
+        cases.append(("local_yes_no_owner", c1))
+
+        # 2. local_yes_required=true with advisor-key omitted completely
+        c2 = copy.deepcopy(canon)
+        del c2["domains"]["device-trust"]["entries"]["advisor-key"]
+        cases.append(("local_yes_missing_advisor_key", c2))
+
+        # 3. Explicit null on each device-trust bucket
+        for b in ("policy-tree", "trust-policy", "agent", "supervisor", "advisor-key"):
+            cn = copy.deepcopy(canon)
+            cn["domains"]["device-trust"]["entries"][b] = None
+            cases.append((f"null_trust_{b}", cn))
+
+        # 4. Legacy interlock with state=absent or missing fields
+        c_il_abs = copy.deepcopy(canon)
+        c_il_abs["domains"]["supervision"]["entries"]["interlock"] = {"g1": {"state": "absent"}}
+        cases.append(("interlock_absent", c_il_abs))
+
+        c_il_min = copy.deepcopy(canon)
+        c_il_min["domains"]["supervision"]["entries"]["interlock"] = {"g1": {"state": "present"}}
+        cases.append(("interlock_incomplete", c_il_min))
+
+        # 5. Legacy unit-package without writer (on systemd host)
+        c_up = copy.deepcopy(canon)
+        c_up["domains"]["device-trust"]["entries"]["supervisor"]["host"]["name"] = "systemd"
+        for d in list(c_up["domains"]):
+            if d not in ("device-trust", "supervision"):
+                del c_up["domains"][d]
+        c_up["domains"]["supervision"]["entries"] = {"unit-package": {"nginx": {"state": "present"}}}
+        cases.append(("unit_package_missing_writer", c_up))
+
+        # 6. Legacy unit-writer with invalid writer
+        c_uw = copy.deepcopy(canon)
+        c_uw["domains"]["supervision"]["entries"]["unit-writer"] = {
+            "org.tendcf.demo": {"state": "present", "writer": "bogus"}
+        }
+        cases.append(("unit_writer_invalid", c_uw))
+
+        # 7. Legacy service missing required fields / wrong unit flavour
+        c_svc = copy.deepcopy(canon)
+        c_svc["domains"]["supervision"]["entries"]["service"] = {
+            "org.tendcf.demo": {"state": "present", "unit": {"systemd": {"enabled": True, "restart": "no", "wanted_by": "multi-user.target"}}}
+        }
+        cases.append(("service_incomplete_and_wrong_sup", c_svc))
+
+        # 8. Top-level extra key / wrong schema_version / invalid host
+        c_top = copy.deepcopy(canon)
+        c_top["unexpected"] = True
+        cases.append(("top_level_extra_key", c_top))
+
+        c_host = copy.deepcopy(canon)
+        c_host["host"] = "not-a-key"
+        cases.append(("top_level_bad_host", c_host))
+
+        c_sv = copy.deepcopy(canon)
+        c_sv["schema_version"] = 9
+        cases.append(("top_level_wrong_version", c_sv))
+
+        for name, doc in cases:
+            with self.subTest(case=name):
+                s_errs: list = []
+                self.mod._validate_schema(doc, goal_schema, "goal-file.schema.json", registry, name, s_errs)
+                r_errs = v11c.validate_v11_goal_structure(doc)
+                self.assertTrue(s_errs, f"expected JSON Schema rejection for {name}")
+                self.assertTrue(r_errs, f"expected v11_contract rejection for {name}")
+
 
 if __name__ == "__main__":
     unittest.main()

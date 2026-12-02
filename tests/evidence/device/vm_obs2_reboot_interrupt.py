@@ -705,6 +705,7 @@ def _stage_obs2_bundle(
         (REPO / "tools" / "approval_enforce.py", "tools/approval_enforce.py"),
         (REPO / "tools" / "tuf_release.py", "tools/tuf_release.py"),
         (REPO / "tools" / "projector.py", "tools/projector.py"),
+        (REPO / "tools" / "v11_contract.py", "tools/v11_contract.py"),
     ]
     for sub in sorted(releases_root.rglob("*")):
         if sub.is_file():
@@ -1851,6 +1852,7 @@ def run_vm_obs2(
                     REPO / "tools" / "approval_enforce.py",
                     REPO / "tools" / "tuf_release.py",
                     REPO / "tools" / "projector.py",
+                    REPO / "tools" / "v11_contract.py",
                     VMDIR / "state1_vm.py",
                     VMDIR / "vmssh.py",
                     HERE / "lib.py",
@@ -1873,7 +1875,7 @@ def run_vm_obs2(
                         "real abrupt VM power-offs (tart stop --timeout 0 / VZVirtualMachine.stop) and cold reboots",
                         f"separate virtual APFS disk ({ANCHOR_VOLUME_MOUNT}, sync=full; root disk sync=full) pinned in {ANCHOR_LOCATOR_PATH}",
                         "tools/tendcf_validate.py (init, propose, accept, reconcile --applied auto, status, run, recover-nonce, recover)",
-                        "tools/approval_enforce.py, tools/tuf_release.py, tools/projector.py",
+                        "tools/approval_enforce.py, tools/tuf_release.py, tools/projector.py, tools/v11_contract.py",
                         build_label,
                         "host-side read-only observer over pinned SSH (vmssh)",
                     ],

@@ -99,7 +99,12 @@ class TestV11Projector(unittest.TestCase):
             "state": "absent"
         }
         blobs, trees = self._stage_maps_for_goal(goal)
-        raw = PROJ.project(goal, staged_blobs=blobs, staged_trees=trees)
+        raw = PROJ.project(
+            goal,
+            staged_blobs=blobs,
+            staged_trees=trees,
+            staged_root="/Users/djbclark/.local/state/tendcf",
+        )
         doc = json.loads(raw)
         self.assertEqual(doc["vars"]["tendcf_file"]["/Users/djbclark/Documents/old.txt"], {"state": "absent"})
         self.assertEqual(doc["vars"]["tendcf_symlink"]["/Users/djbclark/Documents/old-link"], {"state": "absent"})
@@ -107,22 +112,67 @@ class TestV11Projector(unittest.TestCase):
     def test_v11_refuses_missing_mismatched_basename_or_escaping_staged_paths(self) -> None:
         goal = _load_canonical_v11_goal()
         blobs, trees = self._stage_maps_for_goal(goal)
+        root = "/Users/djbclark/.local/state/tendcf"
         with self.assertRaises(PROJ.ProjectionRefused):
-            PROJ.project(goal, staged_blobs={}, staged_trees=trees)
+            PROJ.project(goal, staged_blobs={}, staged_trees=trees, staged_root=root)
         with self.assertRaises(PROJ.ProjectionRefused):
-            PROJ.project(goal, staged_blobs=blobs, staged_trees={})
+            PROJ.project(goal, staged_blobs=blobs, staged_trees={}, staged_root=root)
+
+        # Fable N3: omitting staged_root MUST be refused on v11 staged entries!
+        with self.assertRaises(PROJ.ProjectionRefused):
+            PROJ.project(goal, staged_blobs=blobs, staged_trees=trees)
 
         # Fable L4: wrong basename (e.g. arbitrary local file /etc/passwd) MUST be refused!
         bad_blobs = {k: "/etc/passwd" for k in blobs}
         with self.assertRaises(PROJ.ProjectionRefused):
-            PROJ.project(goal, staged_blobs=bad_blobs, staged_trees=trees)
+            PROJ.project(goal, staged_blobs=bad_blobs, staged_trees=trees, staged_root=root)
         bad_trees = {k: "/tmp/not-a-generation-dir" for k in trees}
         with self.assertRaises(PROJ.ProjectionRefused):
-            PROJ.project(goal, staged_blobs=blobs, staged_trees=bad_trees)
+            PROJ.project(goal, staged_blobs=blobs, staged_trees=bad_trees, staged_root=root)
 
         # Fable L4: staged_root escape refused!
         with self.assertRaises(PROJ.ProjectionRefused):
             PROJ.project(goal, staged_blobs=blobs, staged_trees=trees, staged_root="/opt/tendcf/state")
+
+        # Astra M3: distinct case-sensitive sibling staged_root MUST NOT be conflated for blobs OR trees!
+        diff_case_root = "/Users/djbclark/.local/state/TENDCF"
+        with self.assertRaises(PROJ.ProjectionRefused):
+            PROJ.project(goal, staged_blobs=blobs, staged_trees=trees, staged_root=diff_case_root)
+        diff_case_blobs = {k: v.replace("/state/tendcf/", "/state/TENDCF/") for k, v in blobs.items()}
+        with self.assertRaises(PROJ.ProjectionRefused):
+            PROJ.project(goal, staged_blobs=diff_case_blobs, staged_trees=trees, staged_root=root)
+        diff_case_trees = {k: v.replace("/state/tendcf/", "/state/TENDCF/") for k, v in trees.items()}
+        with self.assertRaises(PROJ.ProjectionRefused):
+            PROJ.project(goal, staged_blobs=blobs, staged_trees=diff_case_trees, staged_root=root)
+
+        # Fable N1: harmless non-digest `--pin=SHA256:abc` projects cleanly, while embedded 64-hex digest is refused in BOTH validator & projector!
+        ok_svc_goal = _load_canonical_v11_goal()
+        ok_svc_goal["domains"]["supervision"]["entries"]["service"] = {
+            "org.tendcf.demo": {
+                "bundle": "demo",
+                "command": ["/usr/bin/env", "--pin=SHA256:abc"],
+                "run_as": "djbclark",
+                "state": "present",
+                "unit": {"launchd": {"domain": "user-background", "keep_alive": False, "run_at_load": True}},
+                "working_dir": "/",
+            }
+        }
+        raw_ok = PROJ.project(ok_svc_goal, staged_blobs=blobs, staged_trees=trees, staged_root=root)
+        self.assertEqual(PROJ.check_projection(raw_ok, schema_version=11), [])
+
+        bad_svc_goal = _load_canonical_v11_goal()
+        bad_svc_goal["domains"]["supervision"]["entries"]["service"] = {
+            "org.tendcf.demo": {
+                "bundle": "demo",
+                "command": ["/usr/bin/env", "img@sha256:" + "ab" * 32],
+                "run_as": "djbclark",
+                "state": "present",
+                "unit": {"launchd": {"domain": "user-background", "keep_alive": False, "run_at_load": True}},
+                "working_dir": "/",
+            }
+        }
+        with self.assertRaises(PROJ.ProjectionRefused):
+            PROJ.project(bad_svc_goal, staged_blobs=blobs, staged_trees=trees, staged_root=root)
 
     def test_v11_check_projection_negative_cases(self) -> None:
         def _jcs(obj: Any) -> bytes:

@@ -128,7 +128,7 @@ except ModuleNotFoundError:
 
 
 _V11_CONTRACT_CACHE: Any | None = None
-V11_EMBEDDED_TRUST_LITERAL_RE = re.compile(r"(?:ed25519|sha256):", re.IGNORECASE)
+V11_EMBEDDED_TRUST_LITERAL_RE = re.compile(r"(?:ed25519|sha256):[0-9a-f]{64}", re.IGNORECASE)
 
 
 def _get_v11_contract() -> Any:
@@ -565,7 +565,7 @@ def project(
         raise ProjectionRefused(f"unsupported goal schema_version {sv!r}")
     is_v11 = isinstance(sv, int) and not isinstance(sv, bool) and sv >= 11
     v11c: Any = None
-    norm_staged_root: str | None = None
+    exact_staged_root: str | None = None
     if is_v11:
         try:
             v11c = _get_v11_contract()
@@ -584,7 +584,9 @@ def project(
                 or V11_EMBEDDED_TRUST_LITERAL_RE.search(staged_root)
             ):
                 raise ProjectionRefused(f"invalid staged_root {staged_root!r}")
-            norm_staged_root = v11c.darwin_norm_key(staged_root.rstrip("/"))
+            # PR #159 Astra M3: exact component containment (never case-fold for positive containment
+            # decisions so distinct case-sensitive sibling directories are never conflated).
+            exact_staged_root = staged_root.rstrip("/")
 
     domains = goal_file.get("domains")
     if domains is not None and not isinstance(domains, dict):
@@ -683,11 +685,14 @@ def project(
                         raise ProjectionRefused(
                             f"v11 file {dest_path!r} staged blob path {src_path!r} basename must equal sha256-{blob_hex}"
                         )
-                    if norm_staged_root is not None:
-                        if not v11c.darwin_norm_key(src_path).startswith(norm_staged_root + "/"):
-                            raise ProjectionRefused(
-                                f"v11 file {dest_path!r} staged blob path {src_path!r} escapes staged_root"
-                            )
+                    if exact_staged_root is None:
+                        raise ProjectionRefused(
+                            f"v11 file {dest_path!r} requires explicit staged_root for containment check"
+                        )
+                    if not src_path.startswith(exact_staged_root + "/"):
+                        raise ProjectionRefused(
+                            f"v11 file {dest_path!r} staged blob path {src_path!r} escapes staged_root"
+                        )
                     file_container[dest_path] = {
                         "state": "present",
                         "bundle": fbody["bundle"],
@@ -731,11 +736,14 @@ def project(
                             raise ProjectionRefused(
                                 f"v11 symlink {dest_path!r} staged generation dir {gen_dir!r} basename must equal sha256-{tree_hex}"
                             )
-                        if norm_staged_root is not None:
-                            if not v11c.darwin_norm_key(gen_dir).startswith(norm_staged_root + "/"):
-                                raise ProjectionRefused(
-                                    f"v11 symlink {dest_path!r} staged generation dir {gen_dir!r} escapes staged_root"
-                                )
+                        if exact_staged_root is None:
+                            raise ProjectionRefused(
+                                f"v11 symlink {dest_path!r} requires explicit staged_root for containment check"
+                            )
+                        if not gen_dir.startswith(exact_staged_root + "/"):
+                            raise ProjectionRefused(
+                                f"v11 symlink {dest_path!r} staged generation dir {gen_dir!r} escapes staged_root"
+                            )
                         resolved_target = f"{gen_dir.rstrip('/')}/{relpath}"
                         target_kind = "tree"
                     else:

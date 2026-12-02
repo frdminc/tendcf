@@ -103,6 +103,9 @@ class TestV11TufTargets(unittest.TestCase):
                 "device-trust": {
                     "coverage": "comprehensive",
                     "entries": {
+                        "advisor-key": {
+                            "ed25519:" + "dd" * 32: {"role": "owner", "state": "present"},
+                        },
                         "agent": {
                             "tendcf-agent": {
                                 "sha256": "sha256:" + "d4" * 32,
@@ -246,6 +249,13 @@ class TestV11TufTargets(unittest.TestCase):
         bad_pin_goal["domains"]["device-trust"]["entries"]["policy-tree"]["tree"]["sha256"] = "sha256:" + "99" * 32
         with self.assertRaises(TUF.TufReleaseError):
             TUF.verify_v11_goal_targets(bad_pin_goal, verified.targets)
+
+        # Astra R2 L1: explicit `null` in ANY device-trust bucket MUST raise TufReleaseError, NEVER TypeError!
+        for bucket in ("policy-tree", "trust-policy", "agent", "supervisor", "advisor-key"):
+            null_goal = copy.deepcopy(goal_doc)
+            null_goal["domains"]["device-trust"]["entries"][bucket] = None
+            with self.assertRaises(TUF.TufReleaseError):
+                TUF.verify_v11_goal_targets(null_goal, verified.targets)
 
     def test_refuses_content_addressed_digest_mismatch_and_length_bounds(self) -> None:
         good_hex = "11" * 32

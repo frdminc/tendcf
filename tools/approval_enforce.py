@@ -79,15 +79,37 @@ def _load_projector_module() -> Any:
 _PROJECTOR = _load_projector_module()
 
 
-def _load_v11_contract_module() -> Any:
+_V11_CONTRACT_CACHE: Any | None = None
+V11_USER_KINDS = frozenset({"artifact-tree", "file", "symlink", "link-writer"})
+
+
+def _get_v11_contract() -> Any:
+    """Lazily load sibling `v11_contract.py` ONLY when Schema v11 operations run.
+
+    Keeps the v9 import closure self-contained so legacy 4-file verifier bundles
+    (without `v11_contract.py`) continue to import and enforce v9 cleanly while
+    failing closed if v11 is invoked without the sibling module (PR #159 Astra M4).
+    """
+    global _V11_CONTRACT_CACHE
+    if _V11_CONTRACT_CACHE is not None:
+        return _V11_CONTRACT_CACHE
     mod_name = "_tendcf_v11_contract"
     existing = sys.modules.get(mod_name)
     if existing is not None:
+        _V11_CONTRACT_CACHE = existing
         return existing
     v11_path = Path(__file__).resolve().with_name("v11_contract.py")
+    if not v11_path.is_file():
+        raise MalformedRecordError(
+            "missing_v11_contract",
+            f"v11_contract.py not found alongside approval_enforce.py at {v11_path}",
+        )
     spec = importlib.util.spec_from_file_location(mod_name, v11_path)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"unable to load v11_contract module at {v11_path}")
+        raise MalformedRecordError(
+            "missing_v11_contract",
+            f"unable to load v11_contract module at {v11_path}",
+        )
     mod = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = mod
     try:
@@ -95,10 +117,8 @@ def _load_v11_contract_module() -> Any:
     except BaseException:
         sys.modules.pop(mod_name, None)
         raise
+    _V11_CONTRACT_CACHE = mod
     return mod
-
-
-_V11_CONTRACT = _load_v11_contract_module()
 
 
 # ---------------------------------------------------------------------------
@@ -685,7 +705,7 @@ def validate_approval_record_shape(record: Any) -> dict[str, Any]:
             f"schema_version must be in {sorted(SUPPORTED_SCHEMA_VERSIONS)}, got {schema_version!r}",
         )
     if schema_version == 11:
-        rep_err = _V11_CONTRACT.check_v11_repertoire_and_nfc(record)
+        rep_err = _get_v11_contract().check_v11_repertoire_and_nfc(record)
         if rep_err is not None:
             raise MalformedRecordError(rep_err[0], rep_err[1])
 
@@ -2112,7 +2132,7 @@ def validate_goal_file_basics(
                         "invalid_kind_bucket",
                         f"domain {dom_name!r} kind {kind_name!r} must be a non-empty object",
                     )
-                if sv < 11 and dom_name != TRUST_DOMAIN and kind_name in _V11_CONTRACT.V11_USER_KINDS:
+                if sv < 11 and dom_name != TRUST_DOMAIN and kind_name in V11_USER_KINDS:
                     raise MalformedRecordError(
                         "v11_kind_in_v9_goal",
                         f"goal schema_version {sv} forbids v11 kind {kind_name!r} in domain {dom_name!r} (PR #159 Astra H5)",
@@ -2125,7 +2145,7 @@ def validate_goal_file_basics(
                         )
     validate_trust_root_no_host_key(goal_file, host)
     if sv >= 11:
-        v11_errors = _V11_CONTRACT.validate_v11_goal_structure(goal_file)
+        v11_errors = _get_v11_contract().validate_v11_goal_structure(goal_file)
         if v11_errors:
             code, msg = v11_errors[0]
             raise MalformedRecordError(code, msg)
@@ -2310,7 +2330,7 @@ def _validate_diff_structure(diff: Any) -> int:
             f"diff schema_version must be in {sorted(SUPPORTED_SCHEMA_VERSIONS)}, got {sv!r}",
         )
     if sv == 11:
-        rep_err = _V11_CONTRACT.check_v11_repertoire_and_nfc(diff)
+        rep_err = _get_v11_contract().check_v11_repertoire_and_nfc(diff)
         if rep_err is not None:
             raise MalformedRecordError(rep_err[0], rep_err[1])
     if not isinstance(diff.get("host"), str) or not KEY_ID_RE.match(diff["host"]):
@@ -2467,8 +2487,12 @@ def analyze_diff_classes(
                 for entry_id, hunk in ids.items():
                     if sv >= 11:
                         assert baseline_goal is not None and proposed_goal is not None
+                        v11c = _get_v11_contract()
+                        eff_resolver = (
+                            pw_dir_resolver if pw_dir_resolver is not None else v11c.default_os_pw_dir_resolver
+                        )
                         per_item.add(
-                            _V11_CONTRACT.derive_v11_hunk_class(
+                            v11c.derive_v11_hunk_class(
                                 domain_name,
                                 kind_name,
                                 entry_id,
@@ -2476,7 +2500,7 @@ def analyze_diff_classes(
                                 hunk.get("new"),
                                 baseline_goal,
                                 proposed_goal,
-                                pw_dir_resolver=pw_dir_resolver,
+                                pw_dir_resolver=eff_resolver,
                                 extra_state_dirs=extra_state_dirs,
                             )
                         )
@@ -2533,10 +2557,12 @@ def check_standing_carve_out(
                 "missing_v11_goals_for_carveout",
                 "v11 R1 standing-grant carve-out check requires both baseline_goal and proposed_goal",
             )
+        v11c = _get_v11_contract()
+        eff_resolver = pw_dir_resolver if pw_dir_resolver is not None else v11c.default_os_pw_dir_resolver
         for domain_name, kinds in (diff.get("hunks") or {}).items():
             for kind_name, ids in kinds.items():
                 for entry_id, hunk in ids.items():
-                    if _V11_CONTRACT.is_v11_r1_carved_out(
+                    if v11c.is_v11_r1_carved_out(
                         domain_name,
                         kind_name,
                         entry_id,
@@ -2544,7 +2570,7 @@ def check_standing_carve_out(
                         hunk.get("new"),
                         baseline_goal,
                         proposed_goal,
-                        pw_dir_resolver=pw_dir_resolver,
+                        pw_dir_resolver=eff_resolver,
                         extra_state_dirs=extra_state_dirs,
                     ):
                         raise ScopeError(
@@ -2741,7 +2767,7 @@ def check_standing_migration_invariants(
             entries = dom_obj.get("entries")
             if isinstance(entries, dict):
                 for kind_name in entries:
-                    if kind_name in _V11_CONTRACT.V11_USER_KINDS:
+                    if kind_name in V11_USER_KINDS:
                         raise ScopeError(
                             "migration_activates_v11_content",
                             f"standing version_bump cannot activate pre-existing dormant v11 kind "
@@ -2828,7 +2854,16 @@ def _check_record_goal_version_alignment(
     """Prevent cross-version downgrade (e.g. a v9 record bypassing v11 O-2 briefing_sha256)."""
     base_sv = baseline_goal.get("schema_version") if isinstance(baseline_goal, dict) else None
     prop_sv = proposed_goal.get("schema_version") if isinstance(proposed_goal, dict) else None
-    eff_prop_sv = prop_sv if prop_sv is not None else held_schema_version
+    # PR #159 Astra M1: stored held_schema_version is authoritative over any supplied proposal version.
+    if held_schema_version is not None:
+        if prop_sv is not None and prop_sv != held_schema_version:
+            raise ScopeError(
+                "schema_version_family_mismatch",
+                f"proposed_goal schema_version {prop_sv!r} disagrees with held schema_version {held_schema_version!r}",
+            )
+        eff_prop_sv: int | None = held_schema_version
+    else:
+        eff_prop_sv = prop_sv
     target_sv = eff_prop_sv if eff_prop_sv is not None else base_sv
     if (
         (isinstance(base_sv, int) and base_sv >= 11)
@@ -2871,9 +2906,7 @@ class ApprovalEnforcer:
         self.store = store
         self._apply_callback = apply_callback
         self._clock_fn = clock_fn or (lambda: datetime.datetime.now(datetime.timezone.utc))
-        self._pw_dir_resolver: Callable[[str], str | None] = (
-            pw_dir_resolver if pw_dir_resolver is not None else _V11_CONTRACT.default_os_pw_dir_resolver
-        )
+        self._pw_dir_resolver: Callable[[str], str | None] | None = pw_dir_resolver
         state_dirs: list[str] = [str(d) for d in extra_state_dirs if isinstance(d, str) and d]
         store_dir = getattr(store, "store_dir", None)
         if store_dir is not None:
@@ -4609,15 +4642,37 @@ class ApprovalEnforcer:
                             "ownerless baseline re-adoption signer must be an authorized bootstrap owner present as owner in proposed trust root",
                         )
 
+            # PR #159 Astra M1: verify hash binding of any supplied proposed_goal BEFORE
+            # pending-hold rejection or version alignment so an unrelated document can never override a hold's family.
+            if proposed_goal is not None:
+                actual_prop_hash = canonical_sha256(proposed_goal)
+                if not hmac.compare_digest(proposed_sha256, actual_prop_hash):
+                    raise ScopeError(
+                        "proposed_sha256_mismatch",
+                        "per-change proposed_sha256 does not match proposed goal file (Item 25)",
+                    )
+
             # Narrow Item 18 hold-window override reject!
-            # PR #159 Astra M2: check family alignment against baseline AND held proposal BEFORE any mutation.
+            # PR #159 Astra M1/M2: check family alignment against baseline AND authoritative held proposal BEFORE any mutation.
             if verdict == "reject" and proposed_sha256 in state["pending_holds"]:
                 pending_hold = state["pending_holds"][proposed_sha256]
+                held_sv = pending_hold.get("proposed_schema_version")
+                base_sv = baseline_goal.get("schema_version") if isinstance(baseline_goal, dict) else None
+                if held_sv is None:
+                    if proposed_goal is not None:
+                        held_sv = proposed_goal.get("schema_version")
+                    elif isinstance(base_sv, int) and base_sv < 11:
+                        # Legacy pre-v11 hold record without stored proposed_schema_version on a <11 baseline:
+                        # require hash-bound proposed_goal when the held proposal's schema family is ambiguous.
+                        raise MalformedRecordError(
+                            "held_proposal_version_ambiguous",
+                            "pending hold lacks stored proposed_schema_version; supply hash-bound proposed_goal to reject",
+                        )
                 _check_record_goal_version_alignment(
                     record["schema_version"],
                     baseline_goal,
                     proposed_goal,
-                    held_schema_version=pending_hold.get("proposed_schema_version"),
+                    held_schema_version=held_sv,
                 )
                 hold = state["pending_holds"].pop(proposed_sha256)
                 state["persisted_rejects"][proposed_sha256] = {
@@ -4667,14 +4722,6 @@ class ApprovalEnforcer:
                             "briefing_sha256_mismatch",
                             "per-change briefing_sha256 does not match device-rendered briefing digest (O-2)",
                         )
-
-            if proposed_goal is not None:
-                actual_prop_hash = canonical_sha256(proposed_goal)
-                if not hmac.compare_digest(proposed_sha256, actual_prop_hash):
-                    raise ScopeError(
-                        "proposed_sha256_mismatch",
-                        "per-change proposed_sha256 does not match proposed goal file (Item 25)",
-                    )
 
             if is_first_adoption:
                 assert proposed_goal is not None

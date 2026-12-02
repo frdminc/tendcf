@@ -51,15 +51,40 @@ V11_TRUST_TIERS = frozenset({"operator", "managed", "consented"})
 V11_ADVISOR_ROLES = frozenset({"owner", "covered-signer"})
 V11_CONFLICT_POLICIES = frozenset({"refuse", "backup", "overwrite"})
 V11_LINK_WRITERS = frozenset({"paseo", "homebrew", "mise", "apple", "third-party"})
+V11_UNIT_WRITERS = frozenset(
+    {"cfengine", "mise", "nix-darwin", "tendcf-install", "homebrew", "apple", "third-party"}
+)
+V11_LAUNCHD_DOMAINS = frozenset({"system", "user-gui", "user-background"})
+V11_SYSTEMD_RESTARTS = frozenset({"no", "on-failure", "always"})
 FORBIDDEN_HOME_USER_NAMES_FOLDED = frozenset(
     {"root", "shared", "guest", "deleted users", "nobody", "daemon"}
 )
 
 IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
+RELEASE_STAMP_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
 UNIX_NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]*\Z")
 KEY_ID_RE = re.compile(r"^ed25519:[0-9a-f]{64}\Z")
 SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+EMBEDDED_TRUST_LITERAL_RE = re.compile(r"(?:ed25519|sha256):[0-9a-f]{64}", re.IGNORECASE)
 FILE_MODE_RE = re.compile(r"^0[0-7]{3}\Z")
+SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]{0,127}\Z")
+SERVICE_ARG_FORBIDDEN_RE = re.compile(r"[\u0000-\u001f\u007f\ufffe\uffff]")
+SYSTEMD_CMD0_RE = re.compile(r'^/[^"\\$%\u0000-\u001f\u007f\ufffe\uffff]*[^/"\\$%\u0000-\u001f\u007f\ufffe\uffff]\Z')
+SYSTEMD_ARG_RE = re.compile(r'^[^"\\$%\u0000-\u001f\u007f\ufffe\uffff]+\Z')
+SYSTEMD_WORKDIR_RE = re.compile(r"^(?:/|(?:/[A-Za-z0-9._+@:-]+)+)\Z")
+SYSTEMD_TARGET_RE = re.compile(r"^[a-z][a-z0-9-]*\.target\Z")
+ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*\Z")
+INTERLOCK_CMD0_RE = re.compile(r"^/[A-Za-z0-9._+@:=,/-]+\Z")
+INTERLOCK_ARG_RE = re.compile(r"^[A-Za-z0-9._+@:=,/-]+\Z")
+DEFINES_CLASS_RE = re.compile(r"^[a-z][a-z0-9_]*\Z")
+UNIT_WRITER_ID_RE = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9._-]*@?\.(?:service|socket|timer|path)|[A-Za-z0-9._-]+[.-]\*)"
+    r"|[a-z][a-z0-9]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+)\Z"
+)
+UNIT_PACKAGE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+\Z")
+ABS_PATH_INCLUDING_ROOT_RE = re.compile(
+    r"^(?:/|(?!.*/\.\.?(?:/|\Z))(?:/[^/\u0000-\u001f\u007f\ufffe\uffff]+)+)\Z"
+)
 NON_ROOT_ABS_PATH_RE = re.compile(
     r"^(?!.*/\.\.?(?:/|\Z))(?:/[^/\u0000-\u001f\u007f\ufffe\uffff]+)+\Z"
 )
@@ -352,16 +377,24 @@ def _is_at_or_under_rel(rel: str, targets: tuple[str, ...]) -> bool:
 
 
 def _is_safe_user_home_dir(pw_dir: Any) -> str | None:
-    """Return canonical `darwin_norm_key(pw_dir)` iff `pw_dir` is a valid non-system, non-shared user home root."""
+    """Return canonical `darwin_norm_key(pw_dir)` iff `pw_dir` is an exact non-system, non-shared user home root (`/Users/<user>` or `/home/<user>`).
+
+    Note for custom `pw_dir_resolver` callers: any injected resolver MUST also
+    apply `default_os_pw_dir_resolver`'s cross-account overlap refusal (returning
+    `None` for any user whose home directory shares, contains, or sits inside
+    another account's home directory).
+    """
     if not isinstance(pw_dir, str) or not NON_ROOT_ABS_PATH_RE.match(pw_dir) or is_darwin_unresolved_alias(pw_dir):
         return None
     norm_pw = darwin_norm_key(pw_dir)
     if norm_pw in HOME_ROOT_ANCESTORS_FOLDED:
         return None
-    m = HOME_USER_RE.match(norm_pw)
-    if not m:
+    # PR #159 Fable N2: require exact two-segment `/users/<seg>` or `/home/<seg>` (reject nested homes
+    # like `/Users/victim/nest` for BOTH OS and injected resolvers so nested homes always fail closed).
+    parts = norm_pw.strip("/").split("/")
+    if len(parts) != 2 or parts[0] not in ("users", "home"):
         return None
-    home_top = m.group(1)
+    home_top = parts[1]
     if not home_top or home_top in FORBIDDEN_HOME_USER_NAMES_FOLDED or home_top.startswith("_"):
         return None
     return norm_pw
@@ -880,8 +913,9 @@ def _validate_v11_trust_domain(dt: Any, errors: list[tuple[str, str]]) -> None:
     if missing_req:
         errors.append(("missing_trust_kinds", f"device-trust missing required kinds: {sorted(missing_req)}"))
 
-    pt = entries.get("policy-tree")
-    if pt is not None:
+    # PR #159 Astra L1: validate every PRESENT bucket (including explicit `null`, never skipping on `is not None`).
+    if "policy-tree" in entries:
+        pt = entries["policy-tree"]
         if not isinstance(pt, dict) or set(pt) != {"tree"}:
             errors.append(("invalid_policy_tree", "device-trust/policy-tree must contain exact key 'tree'"))
         else:
@@ -895,8 +929,9 @@ def _validate_v11_trust_domain(dt: Any, errors: list[tuple[str, str]]) -> None:
             ):
                 errors.append(("invalid_policy_tree_entry", "device-trust/policy-tree/tree invalid"))
 
-    tp = entries.get("trust-policy")
-    if tp is not None:
+    local_yes_required = False
+    if "trust-policy" in entries:
+        tp = entries["trust-policy"]
         if not isinstance(tp, dict) or set(tp) != {"consent"}:
             errors.append(("invalid_trust_policy", "device-trust/trust-policy must contain exact key 'consent'"))
         else:
@@ -911,9 +946,11 @@ def _validate_v11_trust_domain(dt: Any, errors: list[tuple[str, str]]) -> None:
                 or not isinstance(c.get("local_yes_required"), bool)
             ):
                 errors.append(("invalid_trust_policy_entry", "device-trust/trust-policy/consent invalid"))
+            else:
+                local_yes_required = c["local_yes_required"]
 
-    ag = entries.get("agent")
-    if ag is not None:
+    if "agent" in entries:
+        ag = entries["agent"]
         if not isinstance(ag, dict) or set(ag) != {"tendcf-agent"}:
             errors.append(("invalid_agent_map", "device-trust/agent must contain exact key 'tendcf-agent'"))
         else:
@@ -923,14 +960,14 @@ def _validate_v11_trust_domain(dt: Any, errors: list[tuple[str, str]]) -> None:
                 or set(a) != {"state", "version", "sha256"}
                 or a.get("state") != "present"
                 or not isinstance(a.get("version"), str)
-                or not a["version"]
+                or not RELEASE_STAMP_RE.match(a["version"])
                 or not isinstance(a.get("sha256"), str)
                 or not SHA256_RE.match(a["sha256"])
             ):
                 errors.append(("invalid_agent_entry", "device-trust/agent/tendcf-agent invalid"))
 
-    sup = entries.get("supervisor")
-    if sup is not None:
+    if "supervisor" in entries:
+        sup = entries["supervisor"]
         if not isinstance(sup, dict) or set(sup) != {"host"}:
             errors.append(("invalid_supervisor_map", "device-trust/supervisor must contain exact key 'host'"))
         else:
@@ -945,8 +982,9 @@ def _validate_v11_trust_domain(dt: Any, errors: list[tuple[str, str]]) -> None:
             ):
                 errors.append(("invalid_supervisor_entry", "device-trust/supervisor/host invalid"))
 
-    ak = entries.get("advisor-key")
-    if ak is not None:
+    has_present_owner = False
+    if "advisor-key" in entries:
+        ak = entries["advisor-key"]
         if not isinstance(ak, dict) or not ak:
             errors.append(("invalid_advisor_key_map", "device-trust/advisor-key must be a non-empty object"))
         else:
@@ -961,6 +999,63 @@ def _validate_v11_trust_domain(dt: Any, errors: list[tuple[str, str]]) -> None:
                     errors.append(("invalid_advisor_key_state", f"advisor-key/{kid!r} invalid state {st!r}"))
                 if not isinstance(role, str) or role not in V11_ADVISOR_ROLES:
                     errors.append(("invalid_advisor_key_role", f"advisor-key/{kid!r} invalid role {role!r}"))
+                if st == "present" and role == "owner":
+                    has_present_owner = True
+
+    # PR #159 Astra M2 (schema/v11/goal-file.schema.json:1001-1052):
+    # local_yes_required == true structurally requires at least one present owner advisor-key.
+    if local_yes_required and not has_present_owner:
+        errors.append(
+            (
+                "missing_required_owner_key",
+                "device-trust/trust-policy/consent.local_yes_required=true requires at least one present owner advisor-key",
+            )
+        )
+
+
+def _validate_service_unit(
+    dom_name: str, eid: str, unit: Any, sup_name: str | None, errors: list[tuple[str, str]]
+) -> str | None:
+    if not isinstance(unit, dict) or len(unit) != 1:
+        errors.append(("invalid_service_unit", f"{dom_name}/service/{eid!r} must carry single-key unit object"))
+        return None
+    flavour = next(iter(unit))
+    body = unit[flavour]
+    if flavour not in ("launchd", "systemd", "runit"):
+        errors.append(("invalid_service_unit", f"{dom_name}/service/{eid!r} unknown unit flavour {flavour!r}"))
+        return None
+    if sup_name in ("launchd", "systemd", "runit") and flavour != sup_name:
+        errors.append(("service_supervisor_mismatch", f"{dom_name}/service/{eid!r} unit {flavour!r} != supervisor {sup_name!r}"))
+    if not isinstance(body, dict):
+        errors.append(("invalid_service_unit", f"{dom_name}/service/{eid!r} unit/{flavour} must be an object"))
+        return flavour
+    if flavour == "launchd":
+        dom_val = body.get("domain")
+        if (
+            set(body) != {"domain", "run_at_load", "keep_alive"}
+            or not isinstance(dom_val, str)
+            or dom_val not in V11_LAUNCHD_DOMAINS
+            or not isinstance(body.get("run_at_load"), bool)
+            or not isinstance(body.get("keep_alive"), bool)
+        ):
+            errors.append(("invalid_service_unit", f"{dom_name}/service/{eid!r} invalid launchd unit body"))
+    elif flavour == "systemd":
+        rst = body.get("restart")
+        wb = body.get("wanted_by")
+        if (
+            set(body) != {"enabled", "restart", "wanted_by"}
+            or not isinstance(body.get("enabled"), bool)
+            or not isinstance(rst, str)
+            or rst not in V11_SYSTEMD_RESTARTS
+            or not isinstance(wb, str)
+            or len(wb) > 64
+            or not SYSTEMD_TARGET_RE.match(wb)
+        ):
+            errors.append(("invalid_service_unit", f"{dom_name}/service/{eid!r} invalid systemd unit body"))
+    elif flavour == "runit":
+        if set(body) != {"enabled"} or not isinstance(body.get("enabled"), bool):
+            errors.append(("invalid_service_unit", f"{dom_name}/service/{eid!r} invalid runit unit body"))
+    return flavour
 
 
 def _validate_legacy_state_bucket(
@@ -968,6 +1063,8 @@ def _validate_legacy_state_bucket(
 ) -> None:
     if sup_name == "nixos":
         errors.append(("nixos_forbids_unit_kind", f"nixos host forbids {kind_name!r} in domain {dom_name!r}"))
+    if kind_name == "unit-package" and sup_name is not None and sup_name != "systemd":
+        errors.append(("unit_package_requires_systemd", f"{dom_name}/unit-package requires systemd supervisor, got {sup_name!r}"))
     for eid, body in kbucket.items():
         if not isinstance(eid, str) or not eid:
             errors.append(("invalid_entry_id", f"{dom_name}/{kind_name}/{eid!r} invalid id"))
@@ -976,19 +1073,122 @@ def _validate_legacy_state_bucket(
             errors.append(("invalid_entry_body", f"{dom_name}/{kind_name}/{eid!r} must be an object"))
             continue
         st = body.get("state")
-        if kind_name in ("unit-writer", "unit-package"):
+
+        if kind_name == "interlock":
+            # schema/v11/goal-file.schema.json:839-895 (present-only, full closed body)
+            if not is_valid_identifier(eid):
+                errors.append(("invalid_interlock_id", f"{dom_name}/interlock/{eid!r} invalid identifier"))
+            req_keys = {"state", "bundle", "pre_action", "defines_class", "blocks", "report"}
+            if set(body) != req_keys:
+                errors.append(("invalid_interlock_entry", f"{dom_name}/interlock/{eid!r} must have exact keys {sorted(req_keys)}"))
+                continue
             if st != "present":
-                errors.append(("invalid_entry_state", f"{dom_name}/{kind_name}/{eid!r} must have state=present"))
-        elif not isinstance(st, str) or st not in ("present", "absent"):
-            errors.append(("invalid_entry_state", f"{dom_name}/{kind_name}/{eid!r} invalid state {st!r}"))
-        elif st == "absent" and set(body) != {"state"}:
-            errors.append(("invalid_tombstone", f"{dom_name}/{kind_name}/{eid!r} absent tombstone carries extra fields"))
-        elif kind_name == "service" and st == "present":
-            unit = body.get("unit")
-            if not isinstance(unit, dict) or len(unit) != 1:
-                errors.append(("invalid_service_unit", f"{dom_name}/service/{eid!r} must carry single-key unit object"))
-            elif sup_name in ("launchd", "systemd", "runit") and sup_name not in unit:
-                errors.append(("service_supervisor_mismatch", f"{dom_name}/service/{eid!r} unit does not match supervisor {sup_name!r}"))
+                errors.append(("invalid_interlock_state", f"{dom_name}/interlock/{eid!r} must have state=present"))
+            if not is_valid_identifier(body["bundle"]):
+                errors.append(("invalid_interlock_bundle", f"{dom_name}/interlock/{eid!r} invalid bundle"))
+            dc = body["defines_class"]
+            if not isinstance(dc, str) or not DEFINES_CLASS_RE.match(dc):
+                errors.append(("invalid_interlock_class", f"{dom_name}/interlock/{eid!r} invalid defines_class"))
+            if body["blocks"] != "enclosing-bundle" or body["report"] is not True:
+                errors.append(("invalid_interlock_consts", f"{dom_name}/interlock/{eid!r} blocks/report const mismatch"))
+            pa = body["pre_action"]
+            if not isinstance(pa, dict) or set(pa) != {"command", "expect_exit", "timeout_seconds"}:
+                errors.append(("invalid_interlock_pre_action", f"{dom_name}/interlock/{eid!r} invalid pre_action keys"))
+            else:
+                cmd = pa["command"]
+                if (
+                    not isinstance(cmd, list)
+                    or not cmd
+                    or not isinstance(cmd[0], str)
+                    or not INTERLOCK_CMD0_RE.match(cmd[0])
+                    or any(not isinstance(arg, str) or not INTERLOCK_ARG_RE.match(arg) for arg in cmd[1:])
+                ):
+                    errors.append(("invalid_interlock_command", f"{dom_name}/interlock/{eid!r} invalid pre_action.command"))
+                elif any(EMBEDDED_TRUST_LITERAL_RE.search(arg) for arg in cmd):
+                    errors.append(("embedded_trust_literal", f"{dom_name}/interlock/{eid!r} pre_action.command embeds trust literal"))
+                ex = pa["expect_exit"]
+                if not _is_exact_int(ex) or ex < 0 or ex > 255:
+                    errors.append(("invalid_interlock_exit", f"{dom_name}/interlock/{eid!r} invalid expect_exit"))
+                ts = pa["timeout_seconds"]
+                if not _is_exact_int(ts) or ts < 1 or ts > 3600:
+                    errors.append(("invalid_interlock_timeout", f"{dom_name}/interlock/{eid!r} invalid timeout_seconds"))
+
+        elif kind_name == "unit-writer":
+            # schema/v11/goal-file.schema.json:897-936
+            if not UNIT_WRITER_ID_RE.match(eid):
+                errors.append(("invalid_unit_writer_id", f"{dom_name}/unit-writer/{eid!r} invalid key"))
+            w = body.get("writer")
+            if (
+                set(body) != {"state", "writer"}
+                or st != "present"
+                or not isinstance(w, str)
+                or w not in V11_UNIT_WRITERS
+            ):
+                errors.append(("invalid_unit_writer_entry", f"{dom_name}/unit-writer/{eid!r} invalid state or writer"))
+
+        elif kind_name == "unit-package":
+            # schema/v11/goal-file.schema.json:937-966
+            if not UNIT_PACKAGE_ID_RE.match(eid):
+                errors.append(("invalid_unit_package_id", f"{dom_name}/unit-package/{eid!r} invalid binary package name"))
+            if set(body) != {"state", "writer"} or st != "present" or body.get("writer") != "dpkg":
+                errors.append(("invalid_unit_package_entry", f"{dom_name}/unit-package/{eid!r} requires state=present and writer=dpkg"))
+
+        elif kind_name == "service":
+            # schema/v11/goal-file.schema.json:609-828
+            if not SERVICE_ID_RE.match(eid):
+                errors.append(("invalid_service_id", f"{dom_name}/service/{eid!r} invalid service id"))
+            if st == "absent":
+                if set(body) != {"state"}:
+                    errors.append(("invalid_tombstone", f"{dom_name}/service/{eid!r} absent tombstone carries extra fields"))
+            elif st == "present":
+                req_keys = {"state", "bundle", "run_as", "command", "working_dir", "unit"}
+                extra_keys = set(body) - (req_keys | {"env"})
+                missing_keys = req_keys - set(body)
+                if missing_keys or extra_keys:
+                    errors.append(("invalid_service_entry", f"{dom_name}/service/{eid!r} invalid keys"))
+                    continue
+                if not is_valid_identifier(body["bundle"]):
+                    errors.append(("invalid_service_bundle", f"{dom_name}/service/{eid!r} invalid bundle"))
+                if not is_valid_unix_name(body["run_as"]):
+                    errors.append(("invalid_service_run_as", f"{dom_name}/service/{eid!r} invalid run_as"))
+                flavour = _validate_service_unit(dom_name, eid, body["unit"], sup_name, errors)
+                cmd = body["command"]
+                if (
+                    not isinstance(cmd, list)
+                    or not cmd
+                    or any(not isinstance(a, str) or not a or SERVICE_ARG_FORBIDDEN_RE.search(a) for a in cmd)
+                ):
+                    errors.append(("invalid_service_command", f"{dom_name}/service/{eid!r} invalid command"))
+                else:
+                    if flavour == "systemd":
+                        if not SYSTEMD_CMD0_RE.match(cmd[0]) or any(not SYSTEMD_ARG_RE.match(a) for a in cmd[1:]):
+                            errors.append(("invalid_service_command", f"{dom_name}/service/{eid!r} command violates systemd safe alphabet"))
+                    if any(EMBEDDED_TRUST_LITERAL_RE.search(a) for a in cmd):
+                        errors.append(("embedded_trust_literal", f"{dom_name}/service/{eid!r} command embeds trust literal"))
+                wd = body["working_dir"]
+                if not isinstance(wd, str) or not ABS_PATH_INCLUDING_ROOT_RE.match(wd):
+                    errors.append(("invalid_service_working_dir", f"{dom_name}/service/{eid!r} invalid working_dir"))
+                else:
+                    if flavour == "systemd" and not SYSTEMD_WORKDIR_RE.match(wd):
+                        errors.append(("invalid_service_working_dir", f"{dom_name}/service/{eid!r} working_dir violates systemd safe alphabet"))
+                    if EMBEDDED_TRUST_LITERAL_RE.search(wd):
+                        errors.append(("embedded_trust_literal", f"{dom_name}/service/{eid!r} working_dir embeds trust literal"))
+                if "env" in body:
+                    env = body["env"]
+                    if (
+                        not isinstance(env, dict)
+                        or not env
+                        or any(
+                            not isinstance(ek, str)
+                            or not ENV_KEY_RE.match(ek)
+                            or not isinstance(ev, str)
+                            or not ENV_KEY_RE.match(ev)
+                            for ek, ev in env.items()
+                        )
+                    ):
+                        errors.append(("invalid_service_env", f"{dom_name}/service/{eid!r} invalid env map"))
+            else:
+                errors.append(("invalid_entry_state", f"{dom_name}/service/{eid!r} invalid state {st!r}"))
 
 
 def validate_v11_goal_structure(goal_file: Any) -> list[tuple[str, str]]:
@@ -1005,6 +1205,21 @@ def validate_v11_goal_structure(goal_file: Any) -> list[tuple[str, str]]:
     rep_err = check_v11_repertoire_and_nfc(goal_file)
     if rep_err is not None:
         errors.append(rep_err)
+
+    # PR #159 Astra M2: enforce top-level closed keys, schema_version == 11, and host key format.
+    if set(goal_file) != {"schema_version", "host", "domains"}:
+        errors.append(
+            (
+                "invalid_goal_top_level_keys",
+                f"v11 goal file must have exact top-level keys ['domains', 'host', 'schema_version'], got {sorted(goal_file)}",
+            )
+        )
+    sv = goal_file.get("schema_version")
+    if not _is_exact_int(sv) or sv != 11:
+        errors.append(("invalid_goal_schema_version", f"v11 goal file schema_version must be 11, got {sv!r}"))
+    host = goal_file.get("host")
+    if not isinstance(host, str) or not KEY_ID_RE.match(host):
+        errors.append(("invalid_goal_host", f"v11 goal file host must be ed25519:<64-hex>, got {host!r}"))
 
     domains = goal_file.get("domains")
     if not isinstance(domains, dict):
@@ -1098,6 +1313,8 @@ def validate_v11_goal_structure(goal_file: Any) -> list[tuple[str, str]]:
             if not is_valid_non_root_abs_path(fpath):
                 errors.append(("invalid_file_path", f"{dom_name}/file/{fpath!r} invalid non-root abs path"))
             else:
+                if EMBEDDED_TRUST_LITERAL_RE.search(fpath):
+                    errors.append(("embedded_trust_literal", f"{dom_name}/file/{fpath!r} path embeds trust literal"))
                 all_managed_paths.append((dom_name, "file", fpath))
             if not isinstance(fbody, dict):
                 errors.append(("invalid_file_entry", f"{dom_name}/file/{fpath!r} must be an object"))
@@ -1142,6 +1359,8 @@ def validate_v11_goal_structure(goal_file: Any) -> list[tuple[str, str]]:
             if not is_valid_non_root_abs_path(spath):
                 errors.append(("invalid_symlink_path", f"{dom_name}/symlink/{spath!r} invalid non-root abs path"))
             else:
+                if EMBEDDED_TRUST_LITERAL_RE.search(spath):
+                    errors.append(("embedded_trust_literal", f"{dom_name}/symlink/{spath!r} path embeds trust literal"))
                 all_managed_paths.append((dom_name, "symlink", spath))
             if not isinstance(sbody, dict):
                 errors.append(("invalid_symlink_entry", f"{dom_name}/symlink/{spath!r} must be an object"))
@@ -1175,11 +1394,15 @@ def validate_v11_goal_structure(goal_file: Any) -> list[tuple[str, str]]:
                         referenced_trees.add(tid)
                     if not is_valid_rel_path(target["relpath"]):
                         errors.append(("invalid_symlink_relpath", f"{dom_name}/symlink/{spath!r} invalid relpath"))
+                    elif EMBEDDED_TRUST_LITERAL_RE.search(target["relpath"]):
+                        errors.append(("embedded_trust_literal", f"{dom_name}/symlink/{spath!r} relpath embeds trust literal"))
                 elif set(target) == {"dev_path"}:
                     if cov == "comprehensive":
                         errors.append(("comprehensive_dev_path", f"comprehensive domain {dom_name!r} forbids dev_path on {spath!r}"))
                     if not is_valid_non_root_abs_path(target["dev_path"]):
                         errors.append(("invalid_symlink_dev_path", f"{dom_name}/symlink/{spath!r} invalid dev_path"))
+                    elif EMBEDDED_TRUST_LITERAL_RE.search(target["dev_path"]):
+                        errors.append(("embedded_trust_literal", f"{dom_name}/symlink/{spath!r} dev_path embeds trust literal"))
                 else:
                     errors.append(("invalid_symlink_target", f"{dom_name}/symlink/{spath!r} target must be {{tree, relpath}} or {{dev_path}}"))
             else:

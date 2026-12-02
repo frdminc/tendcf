@@ -616,21 +616,46 @@ class TestV11ApprovalEnforce(unittest.TestCase):
             )
         )
 
-        # Astra H2 + Fable M4 part 2: nested home /Users/alice/nest computes floor relative to norm_pw!
-        nested_resolver = lambda u: "/Users/alice/nest" if u == "alice" else None
+        # Astra H2 + Fable M4 + Fable N2: nested home `/Users/alice/nest` fails closed to privileged
+        # even for injected resolvers, and `default_os_pw_dir_resolver` also refuses overlapping accounts!
+        nested_resolver = lambda u: {"alice": "/Users/alice/nest", "victim": "/Users/victim", "nest": "/Users/victim/nest"}.get(u)
         for priv_lw in (
             "/Users/alice/nest/.zshrc",
             "/Users/alice/nest/.claude/skills/paseo*",
             "/Users/alice/nest/.cl*",
             "/Users/alice/nest/.local/bin/tool*",
+            "/Users/alice/nest/Documents/notes*",
         ):
             self.assertTrue(
                 V11C.is_privileged_link_writer_key(priv_lw, pw_dir_resolver=nested_resolver),
                 f"expected nested home link-writer carved out: {priv_lw}",
             )
+        self.assertTrue(
+            V11C.is_privileged_path(
+                "/Users/victim/nest/.zshrc", owner="nest", pw_dir_resolver=nested_resolver
+            )
+        )
+        # Shipped default_os_pw_dir_resolver refuses victim when nest's home sits under /Users/victim/nest!
+        overlap_pw = {
+            "victim": _FakePasswd("victim", 501, "/Users/victim"),
+            "nest": _FakePasswd("nest", 502, "/Users/victim/nest"),
+        }
+        with mock.patch.object(V11C.pwd, "getpwnam", side_effect=lambda u: overlap_pw[u]), mock.patch.object(
+            V11C.pwd, "getpwall", return_value=list(overlap_pw.values())
+        ):
+            self.assertTrue(
+                V11C.is_privileged_link_writer_key(
+                    "/Users/victim/nest/.zshrc", pw_dir_resolver=V11C.default_os_pw_dir_resolver
+                )
+            )
+            self.assertTrue(
+                V11C.is_privileged_link_writer_key(
+                    "/Users/victim/nest/.z*", pw_dir_resolver=V11C.default_os_pw_dir_resolver
+                )
+            )
         self.assertFalse(
             V11C.is_privileged_link_writer_key(
-                "/Users/alice/nest/Documents/notes*", pw_dir_resolver=nested_resolver
+                "/Users/victim/Documents/notes*", pw_dir_resolver=nested_resolver
             )
         )
 
@@ -741,6 +766,102 @@ class TestV11ApprovalEnforce(unittest.TestCase):
         self.assertEqual(ctx_hr.exception.code, "schema_version_family_mismatch")
         self.assertEqual(enforcer.store.write_count, writes_before)
         self.assertIn(AE.canonical_sha256(prop), enforcer.store.snapshot()["pending_holds"])
+
+        # 3. Astra R2 M1: v9 baseline with a pending v11 migration hold!
+        # An authenticated v9 reject MUST NOT cancel/override the v11 hold even if caller passes
+        # an unrelated v9 proposed_goal or omits proposed_goal!
+        base_v9 = {"schema_version": 9, "host": KEY_HOST, "domains": {"device-trust": _full_trust_domain()}}
+        store_mig = AE.ReplayStore.provision(
+            self.tmp_path / "mig-hold-store",
+            KEY_HOST,
+            anchor=AE.InMemoryRollbackAnchor(),
+            baseline_goal=base_v9,
+        )
+        enf_mig = AE.ApprovalEnforcer(KEY_HOST, store_mig, pw_dir_resolver=_fake_pw_dir)
+        enonce_mig = self._enroll_standing(
+            enf_mig,
+            grant_id="mig-hold-g",
+            grant_class="baseline",
+            mode="hold-window",
+            hold_seconds=300,
+            schema_version=9,
+        )
+        prop_v11 = copy.deepcopy(base_v9)
+        prop_v11["schema_version"] = 11
+        prop_v11_sha = AE.canonical_sha256(prop_v11)
+        app_mig = {
+            "schema_version": 11,
+            "record_kind": "standing-application",
+            "host": KEY_HOST,
+            "signer": KEY_COVERED,
+            "sig_alg": "ed25519",
+            "grant_id": "mig-hold-g",
+            "generation": 1,
+            "application_seq": 1,
+            "enrollment_nonce": enonce_mig,
+            "baseline_sha256": AE.canonical_sha256(base_v9),
+            "proposed_sha256": prop_v11_sha,
+            "ceremony_class": "baseline",
+        }
+        res_mig_hold = enf_mig.process_standing_application(
+            _sign_record(app_mig, SEED_COVERED),
+            proposed_goal=prop_v11,
+            now_utc=T0,
+            now_mono=10.0,
+            boot_epoch="boot-1",
+            display_confirmed=True,
+            migrate_fn=lambda d, v: {**copy.deepcopy(d), "schema_version": v},
+            device_trust_comparable=True,
+        )
+        self.assertEqual(res_mig_hold.decision, "held")
+        mig_writes = enf_mig.store.write_count
+
+        bad_v9_mig_rej = {
+            "schema_version": 9,
+            "record_kind": "per-change",
+            "host": KEY_HOST,
+            "signer": KEY_OWNER,
+            "sig_alg": "ed25519",
+            "baseline_sha256": AE.canonical_sha256(base_v9),
+            "proposed_sha256": prop_v11_sha,
+            "nonce": "m" * 24,
+            "approval_seq": 1,
+            "verdict": "reject",
+            "refused": ["version_bump"],
+            "ceremony_class": "baseline",
+        }
+        # Supplying an unrelated v9 proposed_goal MUST fail with proposed_sha256_mismatch & zero writes!
+        with self.assertRaises(AE.ScopeError) as ctx_unrel:
+            enf_mig.process_per_change(_sign_record(bad_v9_mig_rej, SEED_OWNER), proposed_goal=base_v9, now_utc=T0)
+        self.assertEqual(ctx_unrel.exception.code, "proposed_sha256_mismatch")
+        self.assertEqual(enf_mig.store.write_count, mig_writes)
+        self.assertIn(prop_v11_sha, enf_mig.store.snapshot()["pending_holds"])
+
+        # Omitting proposed_goal with v9 record MUST fail via authoritative held_schema_version==11 & zero writes!
+        with self.assertRaises(AE.ScopeError) as ctx_v9_none:
+            enf_mig.process_per_change(_sign_record(bad_v9_mig_rej, SEED_OWNER), now_utc=T0)
+        self.assertEqual(ctx_v9_none.exception.code, "schema_version_family_mismatch")
+        self.assertEqual(enf_mig.store.write_count, mig_writes)
+        self.assertIn(prop_v11_sha, enf_mig.store.snapshot()["pending_holds"])
+
+        # Legacy hold missing proposed_schema_version on v9 baseline requires hash-bound proposed_goal!
+        with enf_mig.store.locked():
+            st_raw = enf_mig.store.load_verified_unlocked()
+            st_raw["pending_holds"][prop_v11_sha].pop("proposed_schema_version", None)
+            enf_mig.store.commit_unlocked(st_raw)
+        mig_writes_legacy = enf_mig.store.write_count
+        with self.assertRaises(AE.MalformedRecordError) as ctx_ambig:
+            enf_mig.process_per_change(_sign_record(bad_v9_mig_rej, SEED_OWNER), now_utc=T0)
+        self.assertEqual(ctx_ambig.exception.code, "held_proposal_version_ambiguous")
+        self.assertEqual(enf_mig.store.write_count, mig_writes_legacy)
+
+        # Valid v11 reject with hash-bound prop_v11 cancels the legacy hold cleanly!
+        ok_v11_mig_rej = dict(bad_v9_mig_rej, schema_version=11)
+        res_ok_rej = enf_mig.process_per_change(
+            _sign_record(ok_v11_mig_rej, SEED_OWNER), proposed_goal=prop_v11, now_utc=T0
+        )
+        self.assertEqual(res_ok_rej.decision, "rejected")
+        self.assertNotIn(prop_v11_sha, enf_mig.store.snapshot()["pending_holds"])
 
     def test_per_change_reject_without_proposed_goal_binds_diff_version_and_derives_g1(self) -> None:
         base = _base_v11_goal(11)
@@ -860,6 +981,86 @@ class TestV11ApprovalEnforce(unittest.TestCase):
         self.assertIsNone(V11C.extract_supervisor_name(bad_nested))
         errs2 = V11C.validate_v11_goal_structure(bad_nested)
         self.assertTrue(errs2)
+
+        # 7. Astra R2 M2 + L1: local_yes_required->owner, null trust buckets, legacy body rules, top-level keys!
+        no_owner = _base_v11_goal(11)
+        no_owner["domains"]["device-trust"]["entries"]["advisor-key"] = {
+            KEY_COVERED: {"role": "covered-signer", "state": "present"}
+        }
+        self.assertTrue(
+            any(c == "missing_required_owner_key" for c, _ in V11C.validate_v11_goal_structure(no_owner))
+        )
+
+        for bucket in ("policy-tree", "trust-policy", "agent", "supervisor", "advisor-key"):
+            null_b = _base_v11_goal(11)
+            null_b["domains"]["device-trust"]["entries"][bucket] = None
+            errs_n = V11C.validate_v11_goal_structure(null_b)
+            self.assertTrue(errs_n, f"expected error for null device-trust/{bucket}")
+
+        # Absent/incomplete interlock refused!
+        bad_il = _base_v11_goal(11)
+        bad_il["domains"]["supervision"] = {
+            "coverage": "not-yet-migrated",
+            "entries": {"interlock": {"g1": {"state": "absent"}}},
+        }
+        self.assertTrue(V11C.validate_v11_goal_structure(bad_il))
+
+        # unit-package without writer refused!
+        bad_up = _base_v11_goal(11, supervisor="systemd")
+        del bad_up["domains"]["docs"]
+        bad_up["domains"]["supervision"] = {
+            "coverage": "not-yet-migrated",
+            "entries": {"unit-package": {"nginx": {"state": "present"}}},
+        }
+        self.assertTrue(V11C.validate_v11_goal_structure(bad_up))
+
+        # Extra top-level key / bad host / wrong version refused directly by validate_v11_goal_structure!
+        bad_top = _base_v11_goal(11)
+        bad_top["extra"] = 1
+        self.assertTrue(
+            any(c == "invalid_goal_top_level_keys" for c, _ in V11C.validate_v11_goal_structure(bad_top))
+        )
+
+    def test_legacy_four_file_v9_bundle_imports_and_runs_without_v11_contract(self) -> None:
+        # Astra R2 M4: isolated 4-file v9 verifier bundle (without v11_contract.py) MUST still
+        # import approval_enforce.py & tuf_release.py cleanly for v9, and fail closed on v11!
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for name in ("tendcf_validate.py", "approval_enforce.py", "tuf_release.py", "projector.py"):
+                shutil.copy2(REPO / "tools" / name, td_path / name)
+            probe = (
+                "import importlib.util, pathlib, sys\n"
+                "td = pathlib.Path(sys.argv[1])\n"
+                "def load(n, f):\n"
+                "    s = importlib.util.spec_from_file_location(n, td / f)\n"
+                "    m = importlib.util.module_from_spec(s); sys.modules[n] = m; s.loader.exec_module(m); return m\n"
+                "ae = load('_p_ae', 'approval_enforce.py')\n"
+                "tuf = load('_p_tuf', 'tuf_release.py')\n"
+                "host = 'ed25519:' + '11'*32\n"
+                "v9 = {'schema_version': 9, 'host': host, 'domains': {'device-trust': {'coverage': 'comprehensive', 'entries': {"
+                "'agent': {'tendcf-agent': {'sha256': 'sha256:' + '22'*32, 'state': 'present', 'version': '0.1.0'}},"
+                "'policy-tree': {'tree': {'sha256': 'sha256:' + '33'*32, 'state': 'present'}},"
+                "'supervisor': {'host': {'name': 'launchd', 'state': 'present'}},"
+                "'trust-policy': {'consent': {'local_yes_required': False, 'state': 'present', 'tier': 'operator'}}}}}}\n"
+                "ae.validate_goal_file_basics(v9, host)\n"
+                "v11 = dict(v9, schema_version=11)\n"
+                "try:\n"
+                "    ae.validate_goal_file_basics(v11, host)\n"
+                "    raise SystemExit('expected missing_v11_contract')\n"
+                "except ae.MalformedRecordError as e:\n"
+                "    assert e.code == 'missing_v11_contract', e.code\n"
+                "print('FOUR_FILE_V9_OK')\n"
+            )
+            r = subprocess.run(
+                [sys.executable, "-I", "-S", "-W", "error", "-c", probe, str(td_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
+            self.assertIn("FOUR_FILE_V9_OK", r.stdout)
 
 
 if __name__ == "__main__":

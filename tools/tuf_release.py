@@ -1202,7 +1202,13 @@ def verify_v11_goal_targets(
         raise TufReleaseError(f"REFUSED: v11 goal_doc failed structural validation ({code}): {msg}")
 
     domains = goal_doc["domains"]
-    pinned_policy_sha = domains["device-trust"]["entries"]["policy-tree"]["tree"]["sha256"]
+    dt = domains.get("device-trust")
+    dt_entries = dt.get("entries") if isinstance(dt, dict) else None
+    pt_bucket = dt_entries.get("policy-tree") if isinstance(dt_entries, dict) else None
+    pt_tree = pt_bucket.get("tree") if isinstance(pt_bucket, dict) else None
+    pinned_policy_sha = pt_tree.get("sha256") if isinstance(pt_tree, dict) else None
+    if not isinstance(pinned_policy_sha, str) or not PREFIXED_SHA256_RE.match(pinned_policy_sha):
+        raise TufReleaseError("REFUSED: v11 goal device-trust/policy-tree/tree/sha256 missing or invalid")
     pinned_policy_hex = pinned_policy_sha.split(":", 1)[1]
     if not hmac.compare_digest(policy_entry.sha256, pinned_policy_hex):
         raise TufReleaseError(
