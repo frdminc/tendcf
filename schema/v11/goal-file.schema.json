@@ -1233,20 +1233,20 @@
       "maxLength": 32
     },
     "non_root_abs_path": {
-      "description": "Canonical non-root absolute path: no bare `/`, no `//`, no trailing slash, no `.` or `..` segments, no ASCII control chars or XML 1.0 noncharacters U+FFFE/U+FFFF. Used for `file` destinations, `symlink` destinations, and `dev_path` targets (none of which can legally be `/`). Also forbids NEL (U+0085), zero-width/bidi spoofing characters (U+200B\u2013U+200F, U+2028\u2013U+202E, U+2066\u2013U+2069, U+FEFF), and BMP noncharacters (U+FDD0\u2013U+FDEF, U+FFFE\u2013U+FFFF).",
+      "description": "Canonical non-root absolute path: no bare `/`, no `//`, no trailing slash, no `.` or `..` segments, no ASCII control chars or XML 1.0 noncharacters U+FFFE/U+FFFF. Used for `file` destinations, `symlink` destinations, and `dev_path` targets (none of which can legally be `/`). Also forbids NEL (U+0085), soft hyphen (U+00AD), Arabic letter mark (U+061C), zero-width/bidi spoofing characters (U+200B\u2013U+200F, U+2028\u2013U+202E, U+2066\u2013U+2069, U+FEFF), and all Unicode noncharacters (U+FDD0\u2013U+FDEF, U+FFFE\u2013U+FFFF, and astral planes U+nFFFE/U+nFFFF).",
       "type": "string",
       "pattern": "^(?!.*/\\.\\.?(?:/|$))(?:/[^/\\u0000-\\u001f\\u007f\\ufffe\\uffff]+)+$",
       "not": {
-        "pattern": "[\\u0000-\\u001f\\u007f\\u0085\\u200b-\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufdd0-\\ufdef\\ufeff\\ufffe\\uffff]"
+        "pattern": "[\u0000-\u001f\u007f\u0085\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufdd0-\ufdef\ufeff\ufffe\uffff\ud83f\udffe\ud83f\udfff\ud87f\udffe\ud87f\udfff\ud8bf\udffe\ud8bf\udfff\ud8ff\udffe\ud8ff\udfff\ud93f\udffe\ud93f\udfff\ud97f\udffe\ud97f\udfff\ud9bf\udffe\ud9bf\udfff\ud9ff\udffe\ud9ff\udfff\uda3f\udffe\uda3f\udfff\uda7f\udffe\uda7f\udfff\udabf\udffe\udabf\udfff\udaff\udffe\udaff\udfff\udb3f\udffe\udb3f\udfff\udb7f\udffe\udb7f\udfff\udbbf\udffe\udbbf\udfff\udbff\udffe\udbff\udfff]"
       },
       "maxLength": 1024
     },
     "rel_path": {
-      "description": "Normalized relative path inside an `artifact-tree`: no leading `/`, no trailing `/`, no `//`, no `.` or `..` segments, no ASCII control chars or XML 1.0 noncharacters U+FFFE/U+FFFF. Also forbids NEL (U+0085), zero-width/bidi spoofing characters (U+200B\u2013U+200F, U+2028\u2013U+202E, U+2066\u2013U+2069, U+FEFF), and BMP noncharacters (U+FDD0\u2013U+FDEF, U+FFFE\u2013U+FFFF).",
+      "description": "Normalized relative path inside an `artifact-tree`: no leading `/`, no trailing `/`, no `//`, no `.` or `..` segments, no ASCII control chars or XML 1.0 noncharacters U+FFFE/U+FFFF. Also forbids NEL (U+0085), soft hyphen (U+00AD), Arabic letter mark (U+061C), zero-width/bidi spoofing characters (U+200B\u2013U+200F, U+2028\u2013U+202E, U+2066\u2013U+2069, U+FEFF), and all Unicode noncharacters (U+FDD0\u2013U+FDEF, U+FFFE\u2013U+FFFF, and astral planes U+nFFFE/U+nFFFF).",
       "type": "string",
       "pattern": "^(?!.*(?:^|/)\\.\\.?(?:/|$))[^/\\u0000-\\u001f\\u007f\\ufffe\\uffff]+(?:/[^/\\u0000-\\u001f\\u007f\\ufffe\\uffff]+)*$",
       "not": {
-        "pattern": "[\\u0000-\\u001f\\u007f\\u0085\\u200b-\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufdd0-\\ufdef\\ufeff\\ufffe\\uffff]"
+        "pattern": "[\u0000-\u001f\u007f\u0085\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufdd0-\ufdef\ufeff\ufffe\uffff\ud83f\udffe\ud83f\udfff\ud87f\udffe\ud87f\udfff\ud8bf\udffe\ud8bf\udfff\ud8ff\udffe\ud8ff\udfff\ud93f\udffe\ud93f\udfff\ud97f\udffe\ud97f\udfff\ud9bf\udffe\ud9bf\udfff\ud9ff\udffe\ud9ff\udfff\uda3f\udffe\uda3f\udfff\uda7f\udffe\uda7f\udfff\udabf\udffe\udabf\udfff\udaff\udffe\udaff\udfff\udb3f\udffe\udb3f\udfff\udb7f\udffe\udb7f\udfff\udbbf\udffe\udbbf\udfff\udbff\udffe\udbff\udfff]"
       },
       "maxLength": 1024
     },
@@ -1462,11 +1462,11 @@
       "additionalProperties": false
     },
     "link_writer_key": {
-      "description": "Exact canonical non-root path OR single-directory basename-prefix `<abs_dir>/<prefix>*` (e.g. `/Users/djbclark/.claude/skills/paseo*`). Forbids bare `/`, whole-directory `/*`, dotfile wildcards `/.*` or `/..*`, intermediate `*`, `.`/`..` segments, trailing `/`, and control/noncharacter bytes. Also forbids NEL (U+0085), zero-width/bidi spoofing characters (U+200B\u2013U+200F, U+2028\u2013U+202E, U+2066\u2013U+2069, U+FEFF), and BMP noncharacters (U+FDD0\u2013U+FDEF, U+FFFE\u2013U+FFFF).",
+      "description": "Exact canonical non-root path OR single-directory basename-prefix `<abs_dir>/<prefix>*` (e.g. `/Users/djbclark/.claude/skills/paseo*`). Forbids bare `/`, whole-directory `/*`, dotfile wildcards `/.*` or `/..*`, intermediate `*`, `.`/`..` segments, trailing `/`, and control/noncharacter bytes. Also forbids NEL (U+0085), soft hyphen (U+00AD), Arabic letter mark (U+061C), zero-width/bidi spoofing characters (U+200B\u2013U+200F, U+2028\u2013U+202E, U+2066\u2013U+2069, U+FEFF), and all Unicode noncharacters (U+FDD0\u2013U+FDEF, U+FFFE\u2013U+FFFF, and astral planes U+nFFFE/U+nFFFF).",
       "type": "string",
       "pattern": "^(?!.*/\\.\\.?(?:/|\\*|$))(?:/[^/*\\u0000-\\u001f\\u007f\\ufffe\\uffff]+)+(?:\\*)?$",
       "not": {
-        "pattern": "[\\u0000-\\u001f\\u007f\\u0085\\u200b-\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufdd0-\\ufdef\\ufeff\\ufffe\\uffff]"
+        "pattern": "[\u0000-\u001f\u007f\u0085\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufdd0-\ufdef\ufeff\ufffe\uffff\ud83f\udffe\ud83f\udfff\ud87f\udffe\ud87f\udfff\ud8bf\udffe\ud8bf\udfff\ud8ff\udffe\ud8ff\udfff\ud93f\udffe\ud93f\udfff\ud97f\udffe\ud97f\udfff\ud9bf\udffe\ud9bf\udfff\ud9ff\udffe\ud9ff\udfff\uda3f\udffe\uda3f\udfff\uda7f\udffe\uda7f\udfff\udabf\udffe\udabf\udfff\udaff\udffe\udaff\udfff\udb3f\udffe\udb3f\udfff\udb7f\udffe\udb7f\udfff\udbbf\udffe\udbbf\udfff\udbff\udffe\udbff\udfff]"
       },
       "maxLength": 1024
     },

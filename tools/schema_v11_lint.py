@@ -122,10 +122,11 @@ V11_ORDINARY_FAMILY_FILES = frozenset(
         "ordinary-goal-diff.json",
         "approval-enrollment.json",
         "approval-application.json",
+        "approval-revocation.json",
     }
 )
 
-EXPECTED_V11_BROKEN = 41
+EXPECTED_V11_BROKEN = 46
 
 FORBIDDEN_REFS = frozenset(
     {
@@ -198,9 +199,25 @@ class V11Finding:
     claims: frozenset[str] = frozenset()
 
 
-def darwin_norm_key(path: str) -> str:
-    """Canonical Darwin comparison key (NFC + casefold + /etc,/var,/tmp -> /private/...)."""
+SYSTEM_VALIDATOR_STATE_PATHS_FOLDED = (
+    "/opt/tendcf",
+    "/private/etc/tendcf",
+)
+
+DARWIN_DATA_VOLUME_PREFIX = "/system/volumes/data"
+
+
+def _is_darwin_unresolved_alias(path: str) -> bool:
+    """True iff `path` uses a macOS Data-volume firmlink prefix (`/System/Volumes/Data...`)."""
     norm = unicodedata.normalize("NFC", path).casefold()
+    return norm == DARWIN_DATA_VOLUME_PREFIX or norm.startswith(DARWIN_DATA_VOLUME_PREFIX + "/")
+
+
+def darwin_norm_key(path: str) -> str:
+    """Canonical Darwin comparison key (NFC + casefold + strip /System/Volumes/Data + /etc,/var,/tmp -> /private/...)."""
+    norm = unicodedata.normalize("NFC", path).casefold()
+    if norm.startswith(DARWIN_DATA_VOLUME_PREFIX + "/"):
+        norm = norm[len(DARWIN_DATA_VOLUME_PREFIX) :]
     for alias in ("/etc", "/var", "/tmp"):
         if norm == alias or norm.startswith(alias + "/"):
             return "/private" + norm
@@ -226,9 +243,11 @@ def _is_at_or_under_rel(rel: str, targets: tuple[str, ...]) -> bool:
 
 
 def _is_validator_state_path(path: str) -> bool:
+    """True iff `path` equals, sits inside, OR is a proper ancestor of any system or home validator state dir."""
     norm = darwin_norm_key(path)
-    if norm == "/opt/tendcf" or norm.startswith("/opt/tendcf/") or norm == "/private/etc/tendcf" or norm.startswith("/private/etc/tendcf/"):
-        return True
+    for sp in SYSTEM_VALIDATOR_STATE_PATHS_FOLDED:
+        if norm == sp or norm.startswith(sp + "/") or sp.startswith(norm + "/"):
+            return True
     m = HOME_USER_RE.match(norm)
     if not m:
         return False
@@ -241,32 +260,44 @@ def _is_validator_state_path(path: str) -> bool:
     return False
 
 
+def _is_path_on_privileged_surface(path: str) -> bool:
+    """True iff `path` lies outside any non-root user home OR hits/ancestors the home privileged floor."""
+    norm = darwin_norm_key(path)
+    m = HOME_USER_RE.match(norm)
+    if not m:
+        return True
+    path_user, rel = m.group(1), m.group(2) or ""
+    if path_user == "root" or not rel:
+        return True
+    for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
+        if rel == hrel or rel.startswith(hrel + "/") or hrel.startswith(rel + "/"):
+            return True
+    return False
+
+
 def is_privileged_path(path: str, *, owner: str | None = None) -> bool:
     """Offline v11 privileged-path check (D6 + H5 + L2 + Darwin APFS folding).
 
-    Default-privileged rule (PR #158 operator ruling Fable H5):
+    Default-privileged rule (PR #158 operator ruling Fable H5 + Astra R2 H2 / Fable R2 M1):
+    - Missing `owner` (`owner is None`, e.g. ownerless first-adoption tombstones)
+      fails closed to `privileged` because same-owner home scope cannot be established.
     - `owner == "root"` is ALWAYS privileged.
-    - ANY path outside `/Users/<owner>/...` or `/home/<owner>/...` (or outside
-      any non-root user home when `owner` is None, e.g. tombstones / exact
-      `link-writer` keys) is privileged by default. This automatically covers
-      `/etc`, `/private/etc`, `/Library/LaunchAgents`, `/Applications`,
-      `/opt/homebrew`, `/usr/bin`, `/var/root`, `/Users`, `/home`, `/private`.
+    - ANY path outside `/Users/<owner>/...` or `/home/<owner>/...` is privileged
+      by default. This automatically covers `/etc`, `/private/etc`,
+      `/Library/LaunchAgents`, `/Applications`, `/opt/homebrew`, `/usr/bin`,
+      `/var/root`, `/Users`, `/home`, `/private`, and other users' homes.
     - Inside the owner's home, any path equal to, inside, OR a proper ancestor
       of any entry in `HOME_PRIVILEGED_RELPATHS_FOLDED` (including the home
       root itself) is privileged.
     """
-    if owner is not None and owner.casefold() == "root":
+    if owner is None or owner.casefold() == "root":
         return True
     norm = darwin_norm_key(path)
     m = HOME_USER_RE.match(norm)
     if not m:
-        # Outside any non-root user home (includes /Users, /home, /private, /etc, /Library, /Applications, ...)
         return True
     path_user, rel = m.group(1), m.group(2) or ""
-    if path_user == "root":
-        return True
-    if owner is not None and path_user != owner.casefold():
-        # Writing into another user's home is outside owner's home -> privileged
+    if path_user == "root" or path_user != owner.casefold():
         return True
     if not rel:
         return True
@@ -277,26 +308,22 @@ def is_privileged_path(path: str, *, owner: str | None = None) -> bool:
 
 
 def is_privileged_link_writer_key(lw_key: str) -> bool:
-    """Return True iff a `link-writer` key (exact or prefix) can intersect any privileged path."""
+    """Return True iff a `link-writer` key (exact or prefix) can intersect any privileged surface (D4 R1 carve-out)."""
     if not lw_key.endswith("*"):
-        return is_privileged_path(lw_key)
+        return _is_path_on_privileged_surface(lw_key)
     norm_key = darwin_norm_key(lw_key)
     parent, _, base_prefix = norm_key.rpartition("/")
     prefix_no_star = base_prefix[:-1]
     if not parent:
-        # Top-level wildcard like `/U*`, `/h*`, `/p*`, `/e*` -> outside any user home -> privileged!
         return True
     m = HOME_USER_RE.match(parent)
     if not m:
-        # Parent is outside a concrete user home (e.g. `/Users/dj*`, `/private/e*`, `/Library/foo*`) -> privileged!
         return True
     path_user, parent_rel = m.group(1), m.group(2) or ""
     if path_user == "root":
         return True
-    # If parent itself sits at or inside a privileged subtree (e.g. ~/.claude/skills), any child prefix is privileged
     if parent_rel and _is_at_or_under_rel(parent_rel, HOME_PRIVILEGED_RELPATHS_FOLDED):
         return True
-    # Check if `<parent_rel>/<prefix_no_star>*` can match any privileged path or its ancestor component
     for hrel in HOME_PRIVILEGED_RELPATHS_FOLDED:
         parts = hrel.split("/")
         cur_rel = ""
@@ -531,6 +558,10 @@ def _extract_primary_claims(err: Any) -> frozenset[str]:
     for part in err.schema_path:
         if isinstance(part, str) and part in ("allOf", "propertyNames", "patternProperties", "required", "pattern", "enum", "maximum", "minimum", "not"):
             tokens.add(part)
+    if err.validator == "required" and isinstance(err.validator_value, list) and isinstance(err.instance, dict):
+        for req_key in err.validator_value:
+            if req_key not in err.instance:
+                tokens.add(f"missing:{req_key}")
     if err.validator == "oneOf" and getattr(err, "context", None):
         # Filter out trivial `absent` branch rejections when instance declares `state: "present"`
         is_present = isinstance(err.instance, dict) and err.instance.get("state") == "present"
@@ -542,6 +573,10 @@ def _extract_primary_claims(err: Any) -> frozenset[str]:
                 continue
             if isinstance(sub.validator, str):
                 tokens.add(sub.validator)
+            if sub.validator == "required" and isinstance(sub.validator_value, list) and isinstance(sub.instance, dict):
+                for req_key in sub.validator_value:
+                    if req_key not in sub.instance:
+                        tokens.add(f"missing:{req_key}")
             sub_path = "/" + "/".join(str(p) for p in sub.absolute_path) if sub.absolute_path else "/"
             tokens.add(f"path:{sub_path}")
     return frozenset(tokens)
@@ -604,6 +639,24 @@ def check_v11_goal_cross_file(doc: dict[str, Any], label: str, out: list[V11Find
 
         for lw_key in link_writers:
             all_link_writers.append((dom_name, lw_key))
+
+    # 0. Refuse unresolved Darwin Data-volume firmlink aliases (`/System/Volumes/Data/...`)
+    for dom_m, kind_m, mpath in all_managed_paths:
+        if _is_darwin_unresolved_alias(mpath):
+            out.append(
+                V11Finding(
+                    "goal cross-file (darwin-alias)",
+                    f"{label}: {dom_m}/{kind_m}/{mpath} uses unresolved Darwin Data-volume firmlink alias",
+                )
+            )
+    for dom_lw, lw_key in all_link_writers:
+        if _is_darwin_unresolved_alias(lw_key):
+            out.append(
+                V11Finding(
+                    "goal cross-file (darwin-alias)",
+                    f"{label}: {dom_lw}/link-writer/{lw_key} uses unresolved Darwin Data-volume firmlink alias",
+                )
+            )
 
     # 1. Strict cross-directory link-writer disjointness (Darwin comparison key)
     for i, (d1, k1) in enumerate(all_link_writers):
@@ -689,15 +742,18 @@ def derive_v11_hunk_class(
             return "privileged"
         old_owner = (old_entry or {}).get("owner")
         new_owner = (new_entry or {}).get("owner")
-        if old_entry is not None and is_privileged_path(entry_id, owner=old_owner):
+        # Astra R2 H2 / Fable R2 M1: ownerless entries (e.g. first-adoption tombstones None -> absent)
+        # cannot prove same-owner home scope under H5 -> fail closed to privileged.
+        if old_owner is None and new_owner is None:
             return "privileged"
-        if new_entry is not None and is_privileged_path(entry_id, owner=new_owner):
+        if old_owner is not None and is_privileged_path(entry_id, owner=old_owner):
             return "privileged"
-        if old_entry is None and new_entry is None and is_privileged_path(entry_id):
+        if new_owner is not None and is_privileged_path(entry_id, owner=new_owner):
             return "privileged"
         return "ordinary"
     if kind == "link-writer":
-        return "privileged" if is_privileged_link_writer_key(entry_id) else "ordinary"
+        # Astra R2 H2 / Fable R2 M1: `link-writer` has no `owner` field -> fail closed to privileged under H5.
+        return "privileged"
     if kind == "artifact-tree":
         return "privileged" if _tree_backs_privileged_path(domain, entry_id, baseline, proposed) else "ordinary"
     return "ordinary"
@@ -959,7 +1015,19 @@ def check_v11_target_cross_file(
                     )
                 )
 
-    # 3. Proposed goal-file bytes must match a *.goal.json target in TUF targets
+    # 3. Mandatory policy-tree archive must be present with non-zero length (Astra R2 M4 / tools/tuf_release.py:1337)
+    policy_entry = tuf_targets.get("targets/policy-tree.tar")
+    if not isinstance(policy_entry, dict) or not (
+        isinstance(policy_entry.get("length"), int) and policy_entry["length"] >= 1
+    ):
+        out.append(
+            V11Finding(
+                "v11 target cross-file (missing-policy-tree)",
+                "tuf-targets.json is missing mandatory targets/policy-tree.tar release archive",
+            )
+        )
+
+    # 4. Proposed goal-file bytes must match a *.goal.json target in TUF targets
     goal_hex = hashlib.sha256(goal_raw).hexdigest()
     goal_len = len(goal_raw)
     goal_matched = any(
@@ -976,7 +1044,7 @@ def check_v11_target_cross_file(
             )
         )
 
-    # 4. Every present file blob and artifact-tree in goal-file.json must exist with exact length
+    # 5. Every present file blob and artifact-tree in goal-file.json must exist with exact length
     for dom_name, dom in (goal_doc.get("domains") or {}).items():
         if dom_name == "device-trust":
             continue
@@ -1020,6 +1088,36 @@ def check_v11_target_cross_file(
                 )
 
 
+def _validate_version_bump(
+    base: dict[str, Any], prop: dict[str, Any], diff: dict[str, Any], out: list[V11Finding]
+) -> None:
+    vb = diff["version_bump"]
+    old_v, new_v = vb.get("old"), vb.get("new")
+    if old_v != base.get("schema_version") or new_v != prop.get("schema_version"):
+        out.append(
+            V11Finding(
+                "family (version-bump)",
+                f"version_bump {old_v}->{new_v} disagrees with actual goal headers {base.get('schema_version')}->{prop.get('schema_version')}",
+            )
+        )
+    if not (isinstance(old_v, int) and isinstance(new_v, int) and new_v > old_v):
+        out.append(
+            V11Finding(
+                "family (version-bump)",
+                f"version_bump must be strictly increasing (new > old), got {old_v}->{new_v}",
+            )
+        )
+    base_body = {k: v for k, v in base.items() if k != "schema_version"}
+    prop_body = {k: v for k, v in prop.items() if k != "schema_version"}
+    if rfc8785.dumps(base_body) != rfc8785.dumps(prop_body):
+        out.append(
+            V11Finding(
+                "family (version-bump)",
+                "version_bump diff requires baseline and proposed to be identical outside schema_version",
+            )
+        )
+
+
 def check_v11_family(
     loaded: dict[str, Any], raw_bytes: dict[str, bytes], out: list[V11Finding]
 ) -> None:
@@ -1035,6 +1133,28 @@ def check_v11_family(
     ):
         if fname in loaded and loaded[fname].get("host") != expected_host:
             out.append(V11Finding("family (host)", f"{fname}: host disagrees with goal-file-baseline.json"))
+
+    # Assert exact approval event kind & verdict (Astra R2 M3)
+    if "approval-record.json" in loaded:
+        rec = loaded["approval-record.json"]
+        if rec.get("record_kind") != "per-change" or rec.get("verdict") != "accept":
+            out.append(
+                V11Finding(
+                    "family (event-kind)",
+                    f"approval-record.json must be per-change accept, got ({rec.get('record_kind')!r}, {rec.get('verdict')!r})",
+                    claims=frozenset({"approval-record.json"}),
+                )
+            )
+    if "approval-record-reject.json" in loaded:
+        rej = loaded["approval-record-reject.json"]
+        if rej.get("record_kind") != "per-change" or rej.get("verdict") != "reject":
+            out.append(
+                V11Finding(
+                    "family (event-kind)",
+                    f"approval-record-reject.json must be per-change reject, got ({rej.get('record_kind')!r}, {rej.get('verdict')!r})",
+                    claims=frozenset({"approval-record-reject.json"}),
+                )
+            )
 
     advisor = ((base.get("domains") or {}).get("device-trust") or {}).get("entries", {}).get("advisor-key", {})
     owner_keys = {k for k, v in advisor.items() if v.get("state") == "present" and v.get("role") == "owner"}
@@ -1052,31 +1172,7 @@ def check_v11_family(
         out.append(V11Finding("family (hash)", "goal-diff.json proposed_sha256 mismatch"))
 
     if "version_bump" in diff:
-        vb = diff["version_bump"]
-        old_v, new_v = vb.get("old"), vb.get("new")
-        if old_v != base.get("schema_version") or new_v != prop.get("schema_version"):
-            out.append(
-                V11Finding(
-                    "family (version-bump)",
-                    f"version_bump {old_v}->{new_v} disagrees with actual goal headers {base.get('schema_version')}->{prop.get('schema_version')}",
-                )
-            )
-        if not (isinstance(old_v, int) and isinstance(new_v, int) and new_v > old_v):
-            out.append(
-                V11Finding(
-                    "family (version-bump)",
-                    f"version_bump must be strictly increasing (new > old), got {old_v}->{new_v}",
-                )
-            )
-        base_body = {k: v for k, v in base.items() if k != "schema_version"}
-        prop_body = {k: v for k, v in prop.items() if k != "schema_version"}
-        if rfc8785.dumps(base_body) != rfc8785.dumps(prop_body):
-            out.append(
-                V11Finding(
-                    "family (version-bump)",
-                    "version_bump diff requires baseline and proposed to be identical outside schema_version",
-                )
-            )
+        _validate_version_bump(base, prop, diff, out)
     else:
         applied = _apply_diff_v11(base, diff, "goal-diff.json", out)
         if applied is not None and rfc8785.dumps(applied) != raw_bytes["goal-file.json"]:
@@ -1109,6 +1205,32 @@ def check_v11_standing_family(
     enroll = loaded["approval-enrollment.json"]
     app = loaded["approval-application.json"]
     rev = loaded.get("approval-revocation.json")
+
+    # Assert exact standing approval event kinds & states (Astra R2 M3)
+    if enroll.get("record_kind") != "standing-enrollment" or enroll.get("grant_state") != "active":
+        out.append(
+            V11Finding(
+                "family (event-kind)",
+                f"approval-enrollment.json must be active standing-enrollment, got ({enroll.get('record_kind')!r}, {enroll.get('grant_state')!r})",
+                claims=frozenset({"approval-enrollment.json"}),
+            )
+        )
+    if app.get("record_kind") != "standing-application":
+        out.append(
+            V11Finding(
+                "family (event-kind)",
+                f"approval-application.json must be standing-application, got {app.get('record_kind')!r}",
+                claims=frozenset({"approval-application.json"}),
+            )
+        )
+    if rev is not None and (rev.get("record_kind") != "standing-enrollment" or rev.get("grant_state") != "revoked"):
+        out.append(
+            V11Finding(
+                "family (event-kind)",
+                f"approval-revocation.json must be revoked standing-enrollment, got ({rev.get('record_kind')!r}, {rev.get('grant_state')!r})",
+                claims=frozenset({"approval-revocation.json"}),
+            )
+        )
 
     expected_host = base.get("host")
     for fname, doc in (
@@ -1163,20 +1285,6 @@ def check_v11_standing_family(
     if app.get("baseline_sha256") != base_sha or app.get("proposed_sha256") != prop_sha:
         out.append(V11Finding("family (hash)", "approval-application.json hash mismatch"))
 
-    if "version_bump" in diff:
-        out.append(
-            V11Finding(
-                "family (ceremony)",
-                "approval-application.json: version_bump derives baseline and is not eligible for standing approval",
-                claims=frozenset({"approval-application.json"}),
-            )
-        )
-        return
-
-    applied = _apply_diff_v11(base, diff, "ordinary-goal-diff.json", out)
-    if applied is not None and rfc8785.dumps(applied) != raw_bytes["ordinary-goal-file.json"]:
-        out.append(V11Finding("family (apply)", "applying ordinary-goal-diff.json does not reproduce ordinary-goal-file.json"))
-
     grant_class = enroll.get("class")
     if app.get("ceremony_class") != grant_class:
         out.append(
@@ -1186,6 +1294,25 @@ def check_v11_standing_family(
                 claims=frozenset({"approval-application.json"}),
             )
         )
+
+    if "version_bump" in diff:
+        # Astra R2 M5: allow an eligible `baseline` standing grant to cover a valid pure version_bump
+        # (matching schema/v11/approval-record.schema.json:87), while refusing non-baseline grants.
+        _validate_version_bump(base, prop, diff, out)
+        derived = derive_v11_ceremony_class(diff, base, prop)
+        if derived != grant_class:
+            out.append(
+                V11Finding(
+                    "family (ceremony)",
+                    f"approval-application.json: version_bump derives {derived!r} != grant class {grant_class!r}",
+                    claims=frozenset({"approval-application.json"}),
+                )
+            )
+        return
+
+    applied = _apply_diff_v11(base, diff, "ordinary-goal-diff.json", out)
+    if applied is not None and rfc8785.dumps(applied) != raw_bytes["ordinary-goal-file.json"]:
+        out.append(V11Finding("family (apply)", "applying ordinary-goal-diff.json does not reproduce ordinary-goal-file.json"))
 
     # Every individual hunk & coverage change must derive grant_class AND not hit R1 carve-out!
     for dom_name, change in (diff.get("coverage_changes") or {}).items():
@@ -1239,23 +1366,105 @@ def _check_v11_trust_inexpressible(
             out.append(V11Finding("schema meta", f"v11 trust_domain admitted valid state kind {state_kind!r}"))
 
 
-def _read_v11_broken_readme(out: list[V11Finding]) -> dict[str, tuple[str, str | None]]:
+def _select_example_schema(
+    fname: str,
+    doc: dict[str, Any],
+    v11_schemas: dict[str, dict[str, Any]],
+    v9_schemas: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Unified baseline schema dispatcher for both positive and negative loaders (Astra R2 M5)."""
+    if fname in ("goal-file-baseline.json", "ordinary-goal-file-baseline.json") and doc.get("schema_version") == 9:
+        return v9_schemas["goal-file.schema.json"]
+    return v11_schemas[V11_EXAMPLES[fname]]
+
+
+def _read_v11_broken_readme(out: list[V11Finding]) -> dict[str, tuple[str, frozenset[str]]]:
     readme = V11_BROKEN_DIR / "README.md"
     if not readme.is_file():
         out.append(V11Finding("pairing", "examples/v11/broken/README.md missing"))
         return {}
-    declared: dict[str, tuple[str, str | None]] = {}
+    declared: dict[str, tuple[str, frozenset[str]]] = {}
     row_re = re.compile(r"^\|\s*`([^`]+)`\s*\|\s*([^|]+?)\s*\|")
     for line in readme.read_text(encoding="utf-8").splitlines():
         m = row_re.match(line)
         if not m:
             continue
         case_name, raw_caught = m.group(1), m.group(2).strip()
-        claim_m = re.search(r"\(`([^`]+)`\)\s*$", raw_caught)
-        claim = claim_m.group(1) if claim_m else None
-        rule_head = re.sub(r"\s*\(`[^`]+`\)\s*$", "", raw_caught).strip()
-        declared[case_name] = (rule_head, claim)
+        # Support one or more backtick-quoted claims inside trailing `(...)`, e.g. `schema (`path:/...`, `required`)`
+        claims_m = re.search(r"\((`[^`]+`(?:\s*,\s*`[^`]+`)*)\)\s*$", raw_caught)
+        if claims_m:
+            claims = frozenset(re.findall(r"`([^`]+)`", claims_m.group(1)))
+            rule_head = raw_caught[: claims_m.start()].strip()
+        else:
+            claims = frozenset()
+            rule_head = raw_caught
+        declared[case_name] = (rule_head, claims)
     return declared
+
+
+def _check_broken_case_findings(
+    case_findings: list[V11Finding], want_rule: str, want_claims: frozenset[str]
+) -> bool:
+    """Strict exact discriminator (Astra R2 M6): non-empty, EVERY finding matches want_rule AND want_claims."""
+    if not case_findings:
+        return False
+    return all(f.rule == want_rule and want_claims.issubset(f.claims) for f in case_findings)
+
+
+def validate_v11_example_set(
+    example_dir: Path,
+    schemas: dict[str, dict[str, Any]],
+    v9_schemas: dict[str, dict[str, Any]],
+    registry: Registry,
+    out: list[V11Finding],
+    *,
+    label_prefix: str = "examples/v11",
+    run_trust_probe: bool = True,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Load and validate a positive v11 example directory using the unified baseline schema dispatcher."""
+    loaded: dict[str, Any] = {}
+    raw_bytes: dict[str, bytes] = {}
+    on_disk_ex = {p.name for p in example_dir.glob("*.json")}
+    if on_disk_ex != set(V11_EXAMPLES):
+        out.append(
+            V11Finding(
+                "pairing",
+                f"{label_prefix}/*.json mismatch: got {sorted(on_disk_ex)}, expected {sorted(V11_EXAMPLES)}",
+            )
+        )
+        return loaded, raw_bytes
+
+    for fname, sname in sorted(V11_EXAMPLES.items()):
+        raw = (example_dir / fname).read_bytes()
+        raw_bytes[fname] = raw
+        doc = _parse_no_dupes(raw, f"{label_prefix}/{fname}", out)
+        if doc is not None:
+            loaded[fname] = doc
+            sdoc = _select_example_schema(fname, doc, schemas, v9_schemas)
+            _validate_schema(doc, sdoc, sname, registry, f"{label_prefix}/{fname}", out)
+
+    if not out:
+        for gf in (
+            "goal-file-baseline.json",
+            "goal-file.json",
+            "ordinary-goal-file-baseline.json",
+            "ordinary-goal-file.json",
+        ):
+            if loaded[gf].get("schema_version") == 11:
+                check_v11_goal_cross_file(loaded[gf], f"{label_prefix}/{gf}", out)
+        check_v11_family(loaded, raw_bytes, out)
+        check_v11_standing_family(loaded, raw_bytes, out)
+        check_v11_target_cross_file(
+            loaded["tuf-targets.json"],
+            loaded["job-a-manifest.json"],
+            loaded["goal-file.json"],
+            raw_bytes["goal-file.json"],
+            out,
+        )
+        if run_trust_probe and loaded["goal-file-baseline.json"].get("schema_version") == 11:
+            _check_v11_trust_inexpressible(loaded["goal-file-baseline.json"], schemas, registry, out)
+
+    return loaded, raw_bytes
 
 
 def run_v11_lint(*, live_dollar_guard: Any | None = None) -> tuple[list[V11Finding], int, int]:
@@ -1273,44 +1482,9 @@ def run_v11_lint(*, live_dollar_guard: Any | None = None) -> tuple[list[V11Findi
         common_schema=v9_schemas.get("common.schema.json"),
     )
 
-    on_disk_ex = {p.name for p in V11_EXAMPLE_DIR.glob("*.json")}
-    if on_disk_ex != set(V11_EXAMPLES):
-        out.append(
-            V11Finding(
-                "pairing",
-                f"examples/v11/*.json mismatch: got {sorted(on_disk_ex)}, expected {sorted(V11_EXAMPLES)}",
-            )
-        )
+    loaded, raw_bytes = validate_v11_example_set(V11_EXAMPLE_DIR, schemas, v9_schemas, registry, out)
+    if not loaded:
         return out, len(schemas), 0
-
-    loaded: dict[str, Any] = {}
-    raw_bytes: dict[str, bytes] = {}
-    for fname, sname in sorted(V11_EXAMPLES.items()):
-        raw = (V11_EXAMPLE_DIR / fname).read_bytes()
-        raw_bytes[fname] = raw
-        doc = _parse_no_dupes(raw, f"examples/v11/{fname}", out)
-        if doc is not None:
-            loaded[fname] = doc
-            _validate_schema(doc, schemas[sname], sname, registry, f"examples/v11/{fname}", out)
-
-    if not out:
-        for gf in (
-            "goal-file-baseline.json",
-            "goal-file.json",
-            "ordinary-goal-file-baseline.json",
-            "ordinary-goal-file.json",
-        ):
-            check_v11_goal_cross_file(loaded[gf], f"examples/v11/{gf}", out)
-        check_v11_family(loaded, raw_bytes, out)
-        check_v11_standing_family(loaded, raw_bytes, out)
-        check_v11_target_cross_file(
-            loaded["tuf-targets.json"],
-            loaded["job-a-manifest.json"],
-            loaded["goal-file.json"],
-            raw_bytes["goal-file.json"],
-            out,
-        )
-        _check_v11_trust_inexpressible(loaded["goal-file-baseline.json"], schemas, registry, out)
 
     declared = _read_v11_broken_readme(out)
     on_disk_cases = {p.name for p in V11_BROKEN_DIR.iterdir() if p.is_dir()} if V11_BROKEN_DIR.is_dir() else set()
@@ -1332,7 +1506,7 @@ def run_v11_lint(*, live_dollar_guard: Any | None = None) -> tuple[list[V11Findi
     caught = 0
     if not out:
         for case_name in sorted(on_disk_cases):
-            want_rule, want_claim = declared[case_name]
+            want_rule, want_claims = declared[case_name]
             cdir = V11_BROKEN_DIR / case_name
             case_loaded = copy.deepcopy(loaded)
             case_raw = dict(raw_bytes)
@@ -1349,11 +1523,7 @@ def run_v11_lint(*, live_dollar_guard: Any | None = None) -> tuple[list[V11Findi
                 if doc is not None:
                     case_loaded[fname] = doc
                     sname = V11_EXAMPLES[fname]
-                    # For migration fixtures, validate baseline against its declared schema_version (Astra M5)
-                    if fname == "goal-file-baseline.json" and doc.get("schema_version") == 9:
-                        sdoc = v9_schemas["goal-file.schema.json"]
-                    else:
-                        sdoc = schemas[sname]
+                    sdoc = _select_example_schema(fname, doc, schemas, v9_schemas)
                     _validate_schema(doc, sdoc, sname, registry, f"{case_name}/{fname}", case_findings)
 
             if not case_findings:
@@ -1370,7 +1540,13 @@ def run_v11_lint(*, live_dollar_guard: Any | None = None) -> tuple[list[V11Findi
                 ):
                     check_v11_family(case_loaded, case_raw, case_findings)
                 if overlaid_set & V11_ORDINARY_FAMILY_FILES and (
-                    "approval-application.json" in overlaid_set or "ordinary-goal-diff.json" in overlaid_set
+                    overlaid_set
+                    & {
+                        "approval-application.json",
+                        "ordinary-goal-diff.json",
+                        "approval-enrollment.json",
+                        "approval-revocation.json",
+                    }
                 ):
                     check_v11_standing_family(case_loaded, case_raw, case_findings)
                 if overlaid_set & {"tuf-targets.json", "job-a-manifest.json"}:
@@ -1382,18 +1558,12 @@ def run_v11_lint(*, live_dollar_guard: Any | None = None) -> tuple[list[V11Findi
                         case_findings,
                     )
 
-            matched = [
-                f
-                for f in case_findings
-                if f.rule == want_rule and (want_claim is None or want_claim in f.claims)
-            ]
-            unexpected = [f for f in case_findings if f.rule != want_rule]
-            if not matched or unexpected:
+            if not _check_broken_case_findings(case_findings, want_rule, want_claims):
                 got = [(f.rule, sorted(f.claims), f.message) for f in case_findings]
                 out.append(
                     V11Finding(
                         "lint discriminator",
-                        f"examples/v11/broken/{case_name}: expected only ({want_rule!r}, {want_claim!r}), got {got!r}",
+                        f"examples/v11/broken/{case_name}: expected ONLY ({want_rule!r}, {sorted(want_claims)!r}), got {got!r}",
                     )
                 )
             else:
