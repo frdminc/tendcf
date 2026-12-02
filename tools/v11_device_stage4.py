@@ -7,52 +7,59 @@ lazily loaded by `tools/tendcf_validate.py` ONLY when Schema v11 releases or
 self-contained).
 
 Implements:
-  1. Quarantine/retain content verification (`verify_and_quarantine_v11_targets`):
-     verifies every required TUF blob (`targets/blobs/sha256-<hex>`) and
-     deterministic `artifact-tree` archive (`targets/trees/sha256-<hex>.tar`)
-     against exact signed length, SHA-256, `file_count`, safe UCD 14.0/NFC
-     repertoire, Darwin-casefold uniqueness, and declared `symlink` relpaths,
-     staging unapproved content strictly under `<state_dir>/quarantine/`.
-  2. Deterministic generation extraction & blob promotion
-     (`stage_v11_release_content`): promotes verified blobs to
-     `<state_dir>/blobs/sha256-<hex>` (`0444`) and extracts verified
-     `artifact-tree` tarballs via `dir_fd` + `O_NOFOLLOW` into immutable
-     `<state_dir>/generations/sha256-<hex>/` (`0555`/`0444`, zero setuid/
-     setgid/sticky, zero hardlinks/symlinks) with full post-extract digest
-     re-verification before atomic activation.
-  3. Unified UTF-8 briefing renderer (`render_v11_briefing_annotations`):
-     renders bounded deterministic unified diffs between retained baseline and
-     quarantined proposed files/trees (O-1, G-2), labels every `dev_path`
-     symlink with literal `"content not bound"` (G-4), and labels every
-     dropped generation-bound symlink with literal
-     `"will be removed (skipped if repointed)"` (D5) prior to `briefing_sha256`
-     hashing (O-2).
-  4. Normative Darwin `O_NOFOLLOW` + `F_GETPATH` / `(st_dev, st_ino)` parent
-     resolution (`open_parent_nofollow_verified`): defeats intermediate symlink
-     aliasing (`~/foo -> ~/.ssh`), verifies kernel-canonical paths on macOS via
-     `fcntl.F_GETPATH`, and blocks any path aliasing validator state or
-     escalating from ordinary to privileged.
-  5. Safe user-scope actuation, `managed-links.tsv` double-lock, D5 convergent
-     sweep (`activate -> sweep -> ledger -> GC`), `<state_dir>/backups/` (G-5),
-     `overwrite` refusing real directories (M7), and G-6 symlink-only tombstones.
-  6. Read-only `doctor` (`run_v11_doctor`): zero-mutation live drift, orphan,
-     and target-based `comprehensive` extra-managed-link audit (`exit 0` / `1`).
+  1. Strict raw-USTAR + deterministic `artifact-tree` archive validation
+     (`parse_and_validate_tree_archive`, M1/M2): raw 512-byte header prescan
+     rejecting PAX/GNU extensions, trailing non-NUL garbage, links, devices,
+     FIFOs, special bits, world-writable input modes, UCD 14.0/NFC violations,
+     and unified Darwin-casefold collisions across all explicit members AND
+     implicit parent directory components.
+  2. Pinned-descriptor quarantine/retain content store (`verify_and_quarantine_v11_targets`,
+     `stage_v11_release_content`, H5/H6/M5): bounded aggregate release budget,
+     file-backed quarantine, pinned `state_dfd -> child_dfd` chain with
+     `(st_dev, mnt_id)` mount-boundary checks, immutable `0555`/`0444` generation
+     extraction via pinned `dir_fd`s, and mount-aware `dir_fd`-only cleanup.
+  3. Bounded unified UTF-8 briefing renderer (`render_v11_briefing_annotations`,
+     O-1/O-2/G-2/G-4/D5/M4/M5): line-ending-preserving incremental diffs with
+     strict memory/output caps, literal `"content not bound"` for `dev_path`,
+     and literal `"will be removed (skipped if repointed)"` for dropped
+     generation-bound symlinks.
+  4. Normative Darwin `O_NOFOLLOW` + `fcntl.F_GETPATH` (1024-byte returned buffer,
+     H1) + `(st_dev, st_ino)` parent verification (`open_parent_nofollow_verified`,
+     H3): real OS `pwd.getpwnam` home resolution, per-entry anti-escalation check
+     (`declared ordinary` -> `resolved privileged` always refused), and
+     validator-state protection before any `mkdir`.
+  5. Safe user-scope actuation (`apply_v11_user_entries`, H2/H4/H7/H8/M3/M7/M9):
+     numeric `owner`/`group` resolution and `fchown`/`lchown` before publish,
+     ancestor traversability verification for cross-user generation targets,
+     claim-then-reverify-then-unlink for G-6 symlink tombstones / file tombstones /
+     D5 sweep, WAL pre-publish `managed-links.tsv` durability before `os.replace`,
+     identity-preserving chunk-streamed cross-device backups strictly under
+     `<state_dir>/backups/`, `overwrite` refusing real directories, missing-parent
+     tombstone convergence, guarded sweep retaining unresolved rows & hashes, and
+     retained-generation-aware GC.
+  6. Strictly read-only `doctor` (`run_v11_doctor`, zero mutation, exit `0`/`1`):
+     verifies type, hardlink count, numeric owner/group, mode, content SHA-256,
+     symlink target, generation traversability, tombstones, orphaned ledger rows,
+     and target-based `comprehensive` extra-managed-link audit respecting
+     `link-writer` claims and ignoring foreign links.
 """
 
 from __future__ import annotations
 
+import ctypes
 import datetime
 import difflib
 import errno
 import fcntl
+import grp
 import hashlib
 import hmac
 import importlib.util
 import io
 import os
+import pwd
 import re
 import secrets
-import shutil
 import stat
 import sys
 import tarfile
@@ -95,8 +102,11 @@ _TUF = _load_sibling("_tendcf_tuf_release", "tuf_release.py")
 
 MAX_DIFF_LINES_PER_FILE = 200
 MAX_DIFF_BYTES_PER_FILE = 16 * 1024
+MAX_DIFF_INPUT_BYTES = 256 * 1024
 MAX_BRIEFING_TOTAL_DIFF_BYTES = 128 * 1024
 MAX_MANAGED_LINKS_BYTES = 8 * 1024 * 1024
+MAX_BACKUP_FILE_BYTES = 64 * 1024 * 1024
+MAX_RELEASE_V11_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_TREE_MEMBERS = 65536
 MAX_TREE_DEPTH = 64
 GEN_DIR_BASENAME_RE = re.compile(r"^sha256-([0-9a-f]{64})\Z")
@@ -104,10 +114,16 @@ BLOB_BASENAME_RE = re.compile(r"^sha256-([0-9a-f]{64})\Z")
 
 DEV_PATH_UNBOUND_LABEL = "content not bound"
 SWEEP_REMOVAL_LABEL = "will be removed (skipped if repointed)"
-MANAGED_LINKS_HEADER = "# tendcf-managed-links-v1\tdest_path\tdomain\ttree_id\ttree_sha256\trelpath\texpected_target"
+MANAGED_LINKS_HEADER = (
+    "# tendcf-managed-links-v1\tdest_path\tdomain\ttree_id\ttree_sha256\trelpath\texpected_target\towner"
+)
 
 _F_GETPATH = getattr(fcntl, "F_GETPATH", 50 if sys.platform == "darwin" else None)
 _F_FULLFSYNC = getattr(fcntl, "F_FULLFSYNC", 51 if sys.platform == "darwin" else None)
+_DARWIN_MAXPATHLEN = 1024
+_DARWIN_RENAME_EXCL = 0x00000004
+_LINUX_RENAME_NOREPLACE = 1
+
 _O_DIR_NOFOLLOW = (
     os.O_RDONLY
     | getattr(os, "O_DIRECTORY", 0)
@@ -118,8 +134,31 @@ _O_FILE_NOFOLLOW = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_C
 
 
 # ---------------------------------------------------------------------------
-# Durability & dirfd helpers
+# OS resolvers, mount-boundary, durability, & pinned-dirfd helpers (H1/H2/H3/H5/H6)
 # ---------------------------------------------------------------------------
+
+
+def default_pw_dir_resolver(owner: str) -> str | None:
+    """Resolve real OS account home directory via `pwd.getpwnam` (returns None if unknown -> fail-closed)."""
+    if not isinstance(owner, str) or not owner:
+        return None
+    try:
+        return pwd.getpwnam(owner).pw_dir
+    except KeyError:
+        return None
+
+
+def default_owner_group_resolver(owner: str, group: str) -> tuple[int, int]:
+    """Resolve numeric `(uid, gid)` via OS `pwd`/`grp` databases (fail-closed if unknown)."""
+    try:
+        pw = pwd.getpwnam(owner)
+    except KeyError as exc:
+        raise V11Stage4Error(f"unknown owner account {owner!r}", code="unknown_owner_or_group") from exc
+    try:
+        gr = grp.getgrnam(group)
+    except KeyError as exc:
+        raise V11Stage4Error(f"unknown group {group!r}", code="unknown_owner_or_group") from exc
+    return pw.pw_uid, gr.gr_gid
 
 
 def _fsync_fd(fd: int) -> None:
@@ -132,69 +171,136 @@ def _fsync_fd(fd: int) -> None:
     os.fsync(fd)
 
 
-def _fsync_dir_path(path: Path) -> None:
-    fd = os.open(os.fspath(path), _O_DIR_NOFOLLOW)
+def _read_linux_fd_mount_id(fd: int) -> int | None:
+    if not sys.platform.startswith("linux"):
+        return None
     try:
-        _fsync_fd(fd)
-    finally:
-        os.close(fd)
+        with open(f"/proc/self/fdinfo/{fd}", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("mnt_id:"):
+                    return int(line.split(":", 1)[1].strip())
+    except (OSError, ValueError):
+        return None
+    return None
 
 
-def _ensure_private_dir(parent: Path, name: str, *, mode: int = 0o700) -> Path:
-    parent_fd = os.open(os.fspath(parent), _O_DIR_NOFOLLOW)
+def _assert_same_mount(
+    parent_dev: int,
+    parent_mnt_id: int | None,
+    child_dfd: int,
+    *,
+    label: str,
+) -> tuple[int, int | None]:
+    cst = os.fstat(child_dfd)
+    if cst.st_dev != parent_dev:
+        raise V11Stage4Error(f"{label} crosses filesystem boundary (dev {cst.st_dev} != {parent_dev})", code="integrity_error")
+    c_mnt = _read_linux_fd_mount_id(child_dfd)
+    if parent_mnt_id is not None and c_mnt is not None and c_mnt != parent_mnt_id:
+        raise V11Stage4Error(f"{label} crosses Linux mount boundary (mnt_id {c_mnt} != {parent_mnt_id})", code="integrity_error")
+    return cst.st_dev, c_mnt
+
+
+def _open_trusted_root_dfd(path: Path, *, label: str, require_private: bool = False) -> tuple[int, os.stat_result, int | None]:
+    """Walk every component of `path` with `O_NOFOLLOW | O_DIRECTORY` and verify ownership/mode."""
+    raw = os.fspath(path)
+    if not raw.startswith("/") or "\x00" in raw:
+        raise V11Stage4Error(f"invalid root path {raw!r} for {label}", code="invalid_path")
+    parts = [p for p in raw.split("/") if p]
+    cur_fd = os.open("/", _O_DIR_NOFOLLOW)
     try:
+        for comp in parts:
+            try:
+                nxt_fd = os.open(comp, _O_DIR_NOFOLLOW, dir_fd=cur_fd)
+            except OSError as exc:
+                raise V11Stage4Error(f"cannot safely open {label} ({raw!r}): {exc}", code="integrity_error") from exc
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise V11Stage4Error(f"{label} ({raw!r}) is not a directory", code="integrity_error")
+        if st.st_uid != os.geteuid() or (st.st_mode & 0o022):
+            raise V11Stage4Error(f"{label} ({raw!r}) has untrusted owner or group/world write bits", code="integrity_error")
+        if require_private and (st.st_mode & 0o077):
+            raise V11Stage4Error(f"{label} ({raw!r}) is not private (mode {oct(st.st_mode)})", code="integrity_error")
+        mnt_id = _read_linux_fd_mount_id(cur_fd)
+        return cur_fd, st, mnt_id
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _assert_live_dir_identity(path: Path, expected_st: os.stat_result, *, label: str) -> None:
+    try:
+        cur = os.lstat(os.fspath(path))
+    except OSError as exc:
+        raise V11Stage4Error(f"{label} unavailable: {exc}", code="integrity_error") from exc
+    if not stat.S_ISDIR(cur.st_mode) or cur.st_dev != expected_st.st_dev or cur.st_ino != expected_st.st_ino:
+        raise V11Stage4Error(f"{label} directory identity diverged concurrently", code="integrity_error")
+
+
+def _open_or_create_subdir_at_dfd(
+    parent_dfd: int,
+    name: str,
+    *,
+    mode: int = 0o700,
+    expected_dev: int,
+    expected_mnt_id: int | None,
+    label: str,
+    create: bool = True,
+) -> tuple[int, os.stat_result]:
+    if "/" in name or name in ("", ".", ".."):
+        raise V11Stage4Error(f"invalid subdir name {name!r}", code="invalid_path")
+    if create:
         try:
-            os.mkdir(name, mode, dir_fd=parent_fd)
-            _fsync_fd(parent_fd)
+            os.mkdir(name, mode, dir_fd=parent_dfd)
+            _fsync_fd(parent_dfd)
         except FileExistsError:
             pass
-        child_fd = os.open(name, _O_DIR_NOFOLLOW, dir_fd=parent_fd)
-        try:
-            st = os.fstat(child_fd)
-            if not stat.S_ISDIR(st.st_mode):
-                raise V11Stage4Error(f"{parent / name} is not a directory", code="integrity_error")
-            if st.st_uid != os.geteuid() or (st.st_mode & 0o022):
-                raise V11Stage4Error(f"{parent / name} has untrusted owner or group/world write bits", code="integrity_error")
-        finally:
-            os.close(child_fd)
-    finally:
-        os.close(parent_fd)
-    return parent / name
+    try:
+        child_fd = os.open(name, _O_DIR_NOFOLLOW, dir_fd=parent_dfd)
+    except OSError as exc:
+        raise V11Stage4Error(f"cannot open {label}: {exc}", code="integrity_error") from exc
+    try:
+        st = os.fstat(child_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise V11Stage4Error(f"{label} is not a directory", code="integrity_error")
+        if st.st_uid != os.geteuid() or (st.st_mode & 0o022):
+            raise V11Stage4Error(f"{label} has untrusted owner or group/world write bits", code="integrity_error")
+        _assert_same_mount(expected_dev, expected_mnt_id, child_fd, label=label)
+        return child_fd, st
+    except BaseException:
+        os.close(child_fd)
+        raise
 
 
-def _atomic_write_bytes_in_dir(dir_path: Path, filename: str, data: bytes, *, mode: int = 0o444) -> Path:
+def _atomic_write_bytes_at_dfd(dfd: int, filename: str, data: bytes, *, mode: int = 0o444) -> None:
     if "/" in filename or filename in ("", ".", ".."):
         raise V11Stage4Error(f"invalid filename {filename!r}", code="invalid_path")
-    dfd = os.open(os.fspath(dir_path), _O_DIR_NOFOLLOW)
     tmp_name = f".tmp-{filename}-{os.getpid()}-{secrets.token_hex(6)}"
+    wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(tmp_name, wflags, 0o600, dir_fd=dfd)
     try:
-        wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        fd = os.open(tmp_name, wflags, 0o600, dir_fd=dfd)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(errno.EIO, "short write")
+            written += n
+        os.fchmod(fd, mode)
+        _fsync_fd(fd)
+    except BaseException:
         try:
-            view = memoryview(data)
-            written = 0
-            while written < len(view):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise OSError(errno.EIO, "short write")
-                written += n
-            os.fchmod(fd, mode)
-            _fsync_fd(fd)
-        except BaseException:
+            os.close(fd)
+        finally:
             try:
-                os.close(fd)
-            finally:
-                try:
-                    os.unlink(tmp_name, dir_fd=dfd)
-                except OSError:
-                    pass
-            raise
-        os.close(fd)
-        os.replace(tmp_name, filename, src_dir_fd=dfd, dst_dir_fd=dfd)
-        _fsync_fd(dfd)
-    finally:
-        os.close(dfd)
-    return dir_path / filename
+                os.unlink(tmp_name, dir_fd=dfd)
+            except OSError:
+                pass
+        raise
+    os.close(fd)
+    os.replace(tmp_name, filename, src_dir_fd=dfd, dst_dir_fd=dfd)
+    _fsync_fd(dfd)
 
 
 def _read_regular_file_at_dfd(dfd: int, filename: str, *, max_bytes: int, label: str | None = None) -> bytes:
@@ -224,54 +330,326 @@ def _read_regular_file_at_dfd(dfd: int, filename: str, *, max_bytes: int, label:
 def _read_regular_file_nofollow(
     dir_path: Path, filename: str, *, max_bytes: int, require_owned_dir: bool = False
 ) -> bytes:
-    dfd = os.open(os.fspath(dir_path), _O_DIR_NOFOLLOW)
+    if require_owned_dir:
+        dfd, _st, _mnt = _open_trusted_root_dfd(dir_path, label=os.fspath(dir_path))
+    else:
+        dfd = os.open(os.fspath(dir_path), _O_DIR_NOFOLLOW)
     try:
-        if require_owned_dir:
-            dst = os.fstat(dfd)
-            if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != os.geteuid() or (dst.st_mode & 0o022):
-                raise V11Stage4Error(f"{dir_path} has untrusted owner or group/world write bits", code="integrity_error")
         return _read_regular_file_at_dfd(dfd, filename, max_bytes=max_bytes, label=os.fspath(dir_path / filename))
     finally:
         os.close(dfd)
 
 
-def _fchmod_regular_file_at_dfd(dfd: int, filename: str, mode: int, *, label: str | None = None) -> None:
-    desc = label or filename
-    fd = os.open(filename, _O_FILE_NOFOLLOW, dir_fd=dfd)
+def _apply_ownership_and_mode_on_fd(
+    fd: int,
+    *,
+    target_uid: int,
+    target_gid: int,
+    mode: int,
+    label: str,
+) -> None:
+    """Apply numeric `(uid, gid)` and mode on an already-opened regular file fd, failing closed on EPERM (H2)."""
+    st = os.fstat(fd)
+    if st.st_uid != target_uid or st.st_gid != target_gid:
+        try:
+            os.fchown(fd, target_uid, target_gid)
+        except OSError as exc:
+            raise V11Stage4Error(
+                f"cannot set ownership {target_uid}:{target_gid} on {label}: {exc}",
+                code="ownership_apply_failed",
+            ) from exc
+    os.fchmod(fd, mode)
+    st_after = os.fstat(fd)
+    if st_after.st_uid != target_uid or st_after.st_gid != target_gid or (st_after.st_mode & 0o7777) != mode:
+        raise V11Stage4Error(
+            f"post-apply ownership/mode verification failed on {label}",
+            code="ownership_apply_failed",
+        )
+
+
+def _apply_symlink_ownership_at_dfd(
+    dfd: int,
+    name: str,
+    *,
+    target_uid: int,
+    target_gid: int,
+    label: str,
+) -> None:
+    """Apply numeric `(uid, gid)` on a symlink without following it, failing closed on EPERM (H2)."""
+    st = os.lstat(name, dir_fd=dfd)
+    if not stat.S_ISLNK(st.st_mode):
+        raise V11Stage4Error(f"{label} is not a symlink", code="integrity_error")
+    if st.st_uid != target_uid or st.st_gid != target_gid:
+        try:
+            os.chown(name, target_uid, target_gid, dir_fd=dfd, follow_symlinks=False)
+        except OSError as exc:
+            raise V11Stage4Error(
+                f"cannot set symlink ownership {target_uid}:{target_gid} on {label}: {exc}",
+                code="ownership_apply_failed",
+            ) from exc
+    st_after = os.lstat(name, dir_fd=dfd)
+    if st_after.st_uid != target_uid or st_after.st_gid != target_gid:
+        raise V11Stage4Error(f"post-apply symlink ownership verification failed on {label}", code="ownership_apply_failed")
+
+
+def _renameat_noreplace(src_dfd: int, src: str, dst_dfd: int, dst: str) -> bool:
+    """Atomically rename `src` -> `dst` ONLY if `dst` does not exist; returns True on success, False on EEXIST/unsupported."""
+    if sys.platform == "darwin":
+        try:
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            fn = libc.renameatx_np
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            ctypes.set_errno(0)
+            rc = fn(src_dfd, os.fsencode(src), dst_dfd, os.fsencode(dst), _DARWIN_RENAME_EXCL)
+            return rc == 0
+        except Exception:
+            return False
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            fn = libc.renameat2
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            ctypes.set_errno(0)
+            rc = fn(src_dfd, os.fsencode(src), dst_dfd, os.fsencode(dst), _LINUX_RENAME_NOREPLACE)
+            return rc == 0
+        except Exception:
+            return False
+    return False
+
+
+def _rmtree_at_dfd_readonly(
+    parent_dfd: int,
+    name: str,
+    *,
+    expected_dev: int,
+    expected_mnt_id: int | None = None,
+    expected_root_ino: int | None = None,
+    _depth: int = 0,
+) -> bool:
+    """Mount-aware, descriptor-only removal of read-only directory trees (H5: NEVER chmods regular files!).
+
+    Returns True iff `name` was completely removed; leaves unexpected mounts or mismatched inodes intact.
+    """
+    if _depth > MAX_TREE_DEPTH + 4 or "/" in name or name in ("", ".", ".."):
+        return False
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-            raise V11Stage4Error(f"{desc} is not a single-link regular file", code="integrity_error")
-        os.fchmod(fd, mode)
-    finally:
-        os.close(fd)
-
-
-def _rmtree_readonly_safe(path: Path) -> None:
-    """Remove a directory tree owned by us even when dirs/files are mode 0555/0444."""
-    if not os.path.lexists(os.fspath(path)):
-        return
-    st = os.lstat(os.fspath(path))
+        st = os.lstat(name, dir_fd=parent_dfd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if st.st_dev != expected_dev:
+        return False
+    if expected_root_ino is not None and st.st_ino != expected_root_ino:
+        return False
     if not stat.S_ISDIR(st.st_mode):
-        os.unlink(os.fspath(path))
-        return
-    os.chmod(os.fspath(path), 0o700)
-    for root, dirs, files in os.walk(os.fspath(path), topdown=True, followlinks=False):
-        os.chmod(root, 0o700)
-        for d in dirs:
-            dp = os.path.join(root, d)
-            if not os.path.islink(dp):
-                os.chmod(dp, 0o700)
-        for f in files:
-            fp = os.path.join(root, f)
-            if not os.path.islink(fp):
-                os.chmod(fp, 0o600)
-    shutil.rmtree(os.fspath(path))
+        try:
+            os.unlink(name, dir_fd=parent_dfd)
+            return True
+        except OSError:
+            return False
+
+    try:
+        child_dfd = os.open(name, _O_DIR_NOFOLLOW, dir_fd=parent_dfd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+    complete = True
+    try:
+        cst = os.fstat(child_dfd)
+        if not stat.S_ISDIR(cst.st_mode) or cst.st_dev != expected_dev or cst.st_ino != st.st_ino:
+            return False
+        if cst.st_uid != os.geteuid():
+            return False
+        c_mnt = _read_linux_fd_mount_id(child_dfd)
+        if expected_mnt_id is not None and c_mnt is not None and c_mnt != expected_mnt_id:
+            return False
+        # Make ONLY verified directory descriptor writable so children can be unlinked; NEVER chmod regular files!
+        if (cst.st_mode & 0o700) != 0o700:
+            try:
+                os.fchmod(child_dfd, 0o700)
+            except OSError:
+                return False
+        for entry in list(os.listdir(child_dfd)):
+            try:
+                est = os.lstat(entry, dir_fd=child_dfd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                complete = False
+                continue
+            if stat.S_ISDIR(est.st_mode):
+                if not _rmtree_at_dfd_readonly(
+                    child_dfd,
+                    entry,
+                    expected_dev=expected_dev,
+                    expected_mnt_id=expected_mnt_id,
+                    expected_root_ino=est.st_ino,
+                    _depth=_depth + 1,
+                ):
+                    complete = False
+            else:
+                # Unlinking a regular file or symlink requires write perm on child_dfd only, never on the file itself!
+                try:
+                    os.unlink(entry, dir_fd=child_dfd)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    complete = False
+    finally:
+        os.close(child_dfd)
+
+    if complete:
+        try:
+            os.rmdir(name, dir_fd=parent_dfd)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            complete = False
+    return complete
+
+
+def _check_user_can_traverse_path(
+    target_dir: Path,
+    *,
+    target_uid: int,
+    target_gid: int,
+) -> tuple[bool, str]:
+    """Verify POSIX traverse (`+x`) on every ancestor and read (`+r/+x`) on `target_dir` for `(target_uid, target_gid)`."""
+    if target_uid == 0 or target_uid == os.geteuid():
+        return True, ""
+    raw = os.fspath(target_dir)
+    if not raw.startswith("/"):
+        return False, f"non-absolute generation path {raw!r}"
+    parts = [p for p in raw.split("/") if p]
+    cur = Path("/")
+    for idx, comp in enumerate(parts):
+        cur = cur / comp
+        try:
+            st = os.lstat(os.fspath(cur))
+        except OSError as exc:
+            return False, f"cannot stat ancestor {cur}: {exc}"
+        if not stat.S_ISDIR(st.st_mode):
+            return False, f"ancestor {cur} is not a directory"
+        mode = stat.S_IMODE(st.st_mode)
+        is_leaf = idx == len(parts) - 1
+        need_u = 0o500 if is_leaf else 0o100
+        need_g = 0o050 if is_leaf else 0o010
+        need_o = 0o005 if is_leaf else 0o001
+        if st.st_uid == target_uid:
+            ok = (mode & need_u) == need_u
+        elif st.st_gid == target_gid:
+            ok = (mode & need_g) == need_g
+        else:
+            ok = (mode & need_o) == need_o
+        if not ok:
+            return False, f"directory {cur} (mode {oct(mode)}, uid={st.st_uid}, gid={st.st_gid}) blocks access for uid={target_uid}:gid={target_gid}"
+    return True, ""
 
 
 # ---------------------------------------------------------------------------
-# 1. Deterministic `artifact-tree` archive validation & parsing
+# 1. Raw USTAR Prescan & Deterministic `artifact-tree` Archive Validation (M1/M2)
 # ---------------------------------------------------------------------------
+
+
+def _parse_ustar_octal_field(raw: bytes, *, label: str) -> int:
+    s = raw.rstrip(b"\x00 ").lstrip(b" ")
+    if not s:
+        return 0
+    if s[0] & 0x80:
+        raise V11Stage4Error(f"base-256 GNU numeric encoding forbidden in {label}", code="tar_unsafe")
+    try:
+        return int(s.decode("ascii"), 8)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise V11Stage4Error(f"invalid octal header field in {label}", code="tar_unsafe") from exc
+
+
+def _prescan_raw_ustar_tree_archive(tar_bytes: bytes) -> None:
+    """Strict 512-byte raw USTAR header prescan BEFORE `tarfile.open` (M1).
+
+    Enforces:
+      - Exact 512-byte block framing and >= 2 trailing zero EOF blocks with zero non-NUL trailing garbage.
+      - Valid USTAR magic (`b'ustar\\x00'` or `b'ustar '`) and exact header checksum.
+      - Typeflags strictly in `(b'0', b'\\x00', b'5')` (rejects PAX `x`/`g`, GNU `L`/`K`, symlinks, hardlinks, devices, FIFOs).
+      - Rejects setuid/setgid/sticky (`0o7000`) AND world-writable (`0o0002`) input modes per schema/v11/goal-file.schema.json:1262.
+      - Caps total headers (`MAX_TREE_MEMBERS`) and total extracted payload (`MAX_TREE_ARCHIVE_BYTES`).
+    """
+    n = len(tar_bytes)
+    if n < 1024 or (n % 512) != 0:
+        raise V11Stage4Error("artifact-tree tar is not valid 512-byte USTAR block framing", code="tar_unsafe")
+    zero_block = b"\x00" * 512
+    off = 0
+    headers = 0
+    total_payload = 0
+    eof_seen = False
+
+    while off < n:
+        blk = tar_bytes[off : off + 512]
+        if blk == zero_block:
+            # All remaining bytes from the first EOF zero block onward MUST be pure zero padding (at least 2 blocks).
+            rem = tar_bytes[off:]
+            if len(rem) < 1024 or any(b != 0 for b in rem):
+                raise V11Stage4Error("artifact-tree tar has non-NUL trailing data or incomplete EOF blocks", code="tar_unsafe")
+            eof_seen = True
+            break
+        headers += 1
+        if headers > MAX_TREE_MEMBERS:
+            raise V11Stage4Error(f"artifact-tree tar exceeds {MAX_TREE_MEMBERS} members", code="tar_unsafe")
+
+        magic = blk[257:263]
+        if magic not in (b"ustar\x00", b"ustar "):
+            raise V11Stage4Error(f"artifact-tree tar header #{headers} lacks USTAR magic", code="tar_unsafe")
+        stored_chk = _parse_ustar_octal_field(blk[148:156], label=f"header #{headers} checksum")
+        calc_chk = sum(blk[:148]) + (8 * 32) + sum(blk[156:])
+        if stored_chk != calc_chk:
+            raise V11Stage4Error(f"artifact-tree tar header #{headers} checksum mismatch", code="tar_unsafe")
+
+        typeflag = blk[156:157]
+        if typeflag not in (b"0", b"\x00", b"5"):
+            raise V11Stage4Error(
+                f"artifact-tree tar header #{headers} has forbidden typeflag {typeflag!r} (PAX/GNU/links/devices banned)",
+                code="tar_unsafe",
+            )
+        linkname = blk[157:257].rstrip(b"\x00")
+        if linkname:
+            raise V11Stage4Error(f"artifact-tree tar header #{headers} has forbidden linkname", code="tar_unsafe")
+        mode_val = _parse_ustar_octal_field(blk[100:108], label=f"header #{headers} mode")
+        if mode_val & 0o7000:
+            raise V11Stage4Error(f"artifact-tree tar header #{headers} has forbidden setuid/setgid/sticky bits", code="tar_unsafe")
+        if mode_val & 0o0002:
+            raise V11Stage4Error(f"artifact-tree tar header #{headers} has forbidden world-writable mode {oct(mode_val)}", code="tar_unsafe")
+
+        size_val = _parse_ustar_octal_field(blk[124:136], label=f"header #{headers} size")
+        if typeflag == b"5" and size_val != 0:
+            raise V11Stage4Error(f"artifact-tree tar directory header #{headers} has non-zero size", code="tar_unsafe")
+        if size_val < 0 or size_val > _V11C.MAX_TREE_ARCHIVE_BYTES:
+            raise V11Stage4Error(f"artifact-tree tar header #{headers} size out of bounds", code="tar_unsafe")
+        total_payload += size_val
+        if total_payload > _V11C.MAX_TREE_ARCHIVE_BYTES:
+            raise V11Stage4Error("artifact-tree tar total extracted payload exceeds 512 MiB cap", code="tar_unsafe")
+
+        padded_size = ((size_val + 511) // 512) * 512
+        off += 512 + padded_size
+        if off > n:
+            raise V11Stage4Error(f"artifact-tree tar header #{headers} payload truncated", code="tar_unsafe")
+
+    if not eof_seen:
+        raise V11Stage4Error("artifact-tree tar missing mandatory zero EOF blocks", code="tar_unsafe")
+
+
+@dataclass(frozen=True)
+class ParsedTreeManifest:
+    """Memory-bounded manifest of a validated `artifact-tree` archive (M5: digests/modes without duplicating payloads)."""
+
+    sha256_prefixed: str
+    sha256_hex: str
+    tar_size: int
+    file_entries: dict[str, tuple[int, int, str]]  # relpath -> (sanitized_mode, size, sha256_hex)
+    dirs: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -282,16 +660,28 @@ class ParsedTreeArchive:
     files: dict[str, tuple[int, bytes]]  # relpath -> (sanitized_mode, content_bytes)
     dirs: tuple[str, ...]
 
+    def to_manifest(self) -> ParsedTreeManifest:
+        return ParsedTreeManifest(
+            sha256_prefixed=self.sha256_prefixed,
+            sha256_hex=self.sha256_hex,
+            tar_size=len(self.tar_bytes),
+            file_entries={
+                rel: (mode, len(payload), hashlib.sha256(payload).hexdigest())
+                for rel, (mode, payload) in self.files.items()
+            },
+            dirs=self.dirs,
+        )
 
-def parse_and_validate_tree_archive(
+
+def _validate_tree_archive_stream(
     tar_bytes: bytes,
     *,
     expected_sha256: str,
     expected_file_count: int,
     expected_total_bytes: int,
     required_relpaths: Collection[str] = (),
-) -> ParsedTreeArchive:
-    """Strictly parse and validate a deterministic v11 `artifact-tree` tar archive."""
+    retain_payloads: bool = True,
+) -> tuple[ParsedTreeManifest, dict[str, tuple[int, bytes]]]:
     if not isinstance(expected_sha256, str) or not _V11C.SHA256_RE.match(expected_sha256):
         raise V11Stage4Error(f"invalid expected tree sha256 {expected_sha256!r}", code="invalid_tree_sha256")
     if len(tar_bytes) != expected_total_bytes:
@@ -309,10 +699,39 @@ def parse_and_validate_tree_archive(
             code="tree_digest_mismatch",
         )
 
-    files: dict[str, tuple[int, bytes]] = {}
+    # M1: Raw 512-byte USTAR prescan BEFORE tarfile parsing!
+    _prescan_raw_ustar_tree_archive(tar_bytes)
+
+    files_meta: dict[str, tuple[int, int, str]] = {}
+    files_payload: dict[str, tuple[int, bytes]] = {}
     dirs_set: set[str] = set()
-    seen_norm: dict[str, str] = {}
+    # M2: Unified normalized namespace covering ALL explicit members AND ALL implicit parent dirs!
+    seen_norm: dict[str, tuple[str, str]] = {}  # norm_key -> ("file"|"dir", exact_spelling)
     extracted_total = 0
+
+    def _register_dir_chain(dir_rel: str, *, explicit: bool) -> None:
+        parts = dir_rel.split("/")
+        for idx in range(1, len(parts) + 1):
+            sub = "/".join(parts[:idx])
+            nkey = _V11C.darwin_norm_key("/" + sub)
+            prev = seen_norm.get(nkey)
+            if prev is not None:
+                prev_kind, prev_spell = prev
+                if prev_kind != "dir":
+                    raise V11Stage4Error(
+                        f"tree path {sub!r} collides with file {prev_spell!r} under Darwin normalization",
+                        code="tar_unsafe",
+                    )
+                if prev_spell != sub:
+                    raise V11Stage4Error(
+                        f"case-variant parent directory collision {sub!r} vs {prev_spell!r} (M2)",
+                        code="tar_unsafe",
+                    )
+                if explicit and idx == len(parts) and sub in dirs_set:
+                    raise V11Stage4Error(f"duplicate directory member {sub!r}", code="tar_unsafe")
+            else:
+                seen_norm[nkey] = ("dir", sub)
+            dirs_set.add(sub)
 
     try:
         tf = tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:")
@@ -340,9 +759,9 @@ def parse_and_validate_tree_archive(
                     f"artifact-tree member {member.name!r} has forbidden type {member.type!r}",
                     code="tar_unsafe",
                 )
-            if member.linkname or (member.mode & 0o7000):
+            if member.linkname or (member.mode & 0o7002):
                 raise V11Stage4Error(
-                    f"artifact-tree member {member.name!r} has forbidden linkname or special mode bits",
+                    f"artifact-tree member {member.name!r} has forbidden linkname, special bits, or world-write mode",
                     code="tar_unsafe",
                 )
             raw_name = member.name
@@ -360,20 +779,22 @@ def parse_and_validate_tree_archive(
             if rep_err is not None:
                 raise V11Stage4Error(f"tree member {raw_name!r} failed repertoire/NFC: {rep_err[1]}", code="tar_unsafe")
 
+            if member.isdir():
+                _register_dir_chain(raw_name, explicit=True)
+                continue
+
+            parts = raw_name.split("/")
+            if len(parts) > 1:
+                _register_dir_chain("/".join(parts[:-1]), explicit=False)
+
             norm_rel = _V11C.darwin_norm_key("/" + raw_name)
             if norm_rel in seen_norm:
+                prev_kind, prev_spell = seen_norm[norm_rel]
                 raise V11Stage4Error(
-                    f"duplicate or Darwin-casefold-colliding tree member {raw_name!r} vs {seen_norm[norm_rel]!r}",
+                    f"duplicate or Darwin-casefold-colliding tree member {raw_name!r} vs {prev_kind} {prev_spell!r}",
                     code="tar_unsafe",
                 )
-            seen_norm[norm_rel] = raw_name
-
-            if member.isdir():
-                dirs_set.add(raw_name)
-                parts = raw_name.split("/")
-                for idx in range(1, len(parts)):
-                    dirs_set.add("/".join(parts[:idx]))
-                continue
+            seen_norm[norm_rel] = ("file", raw_name)
 
             if member.size < 0 or member.size > _V11C.MAX_TREE_ARCHIVE_BYTES:
                 raise V11Stage4Error(f"tree member {raw_name!r} size {member.size} out of bounds", code="tar_unsafe")
@@ -384,55 +805,87 @@ def parse_and_validate_tree_archive(
             ef = tf.extractfile(member)
             if ef is None:
                 raise V11Stage4Error(f"cannot read tree member {raw_name!r}", code="tar_unsafe")
-            payload = ef.read(member.size + 1)
-            if len(payload) != member.size:
-                raise V11Stage4Error(f"tree member {raw_name!r} truncated or oversized", code="tar_unsafe")
+            hasher = hashlib.sha256()
+            read_total = 0
+            chunks: list[bytes] = []
+            while True:
+                chunk = ef.read(65536)
+                if not chunk:
+                    break
+                read_total += len(chunk)
+                if read_total > member.size:
+                    raise V11Stage4Error(f"tree member {raw_name!r} exceeded declared size", code="tar_unsafe")
+                hasher.update(chunk)
+                if retain_payloads:
+                    chunks.append(chunk)
+            if read_total != member.size:
+                raise V11Stage4Error(f"tree member {raw_name!r} truncated", code="tar_unsafe")
 
-            # Strip all write bits and setuid/setgid/sticky bits; preserve owner-exec bit only.
             sanitized_mode = 0o555 if (member.mode & 0o100) else 0o444
-            files[raw_name] = (sanitized_mode, payload)
+            files_meta[raw_name] = (sanitized_mode, member.size, hasher.hexdigest())
+            if retain_payloads:
+                files_payload[raw_name] = (sanitized_mode, b"".join(chunks))
 
-            # Register implicit parent directories so relpaths targeting dirs validate cleanly.
-            parts = raw_name.split("/")
-            for idx in range(1, len(parts)):
-                dirs_set.add("/".join(parts[:idx]))
-
-    # Reject file/directory path collisions (e.g. file "a" and file "a/b").
-    for fpath in files:
-        if fpath in dirs_set:
-            raise V11Stage4Error(f"tree path {fpath!r} collides as both file and directory", code="tar_unsafe")
-
-    if len(files) != expected_file_count:
+    if len(files_meta) != expected_file_count:
         raise V11Stage4Error(
-            f"tree regular file count {len(files)} != declared file_count {expected_file_count}",
+            f"tree regular file count {len(files_meta)} != declared file_count {expected_file_count}",
             code="tree_file_count_mismatch",
         )
 
     for rel in required_relpaths:
-        if rel not in files and rel not in dirs_set:
+        if rel not in files_meta and rel not in dirs_set:
             raise V11Stage4Error(
                 f"declared symlink relpath {rel!r} does not exist in artifact-tree {expected_sha256}",
                 code="missing_tree_relpath",
             )
 
-    return ParsedTreeArchive(
+    manifest = ParsedTreeManifest(
         sha256_prefixed=expected_sha256,
         sha256_hex=expected_hex,
-        tar_bytes=tar_bytes,
-        files=files,
+        tar_size=len(tar_bytes),
+        file_entries=files_meta,
         dirs=tuple(sorted(dirs_set)),
+    )
+    return manifest, files_payload
+
+
+def parse_and_validate_tree_archive(
+    tar_bytes: bytes,
+    *,
+    expected_sha256: str,
+    expected_file_count: int,
+    expected_total_bytes: int,
+    required_relpaths: Collection[str] = (),
+) -> ParsedTreeArchive:
+    """Strictly parse and validate a deterministic v11 `artifact-tree` tar archive."""
+    manifest, files_payload = _validate_tree_archive_stream(
+        tar_bytes,
+        expected_sha256=expected_sha256,
+        expected_file_count=expected_file_count,
+        expected_total_bytes=expected_total_bytes,
+        required_relpaths=required_relpaths,
+        retain_payloads=True,
+    )
+    return ParsedTreeArchive(
+        sha256_prefixed=manifest.sha256_prefixed,
+        sha256_hex=manifest.sha256_hex,
+        tar_bytes=tar_bytes,
+        files=files_payload,
+        dirs=manifest.dirs,
     )
 
 
 # ---------------------------------------------------------------------------
-# 2. Quarantine & Retain Content Store (O-1 / D3 / G-2)
+# 2. Pinned-Descriptor Quarantine & Retain Content Store (O-1 / D3 / G-2 / H6 / M5)
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class QuarantinedV11Release:
-    blobs: dict[str, bytes]  # "sha256:<hex>" -> verified bytes
-    trees: dict[str, ParsedTreeArchive]  # "sha256:<hex>" -> parsed & verified archive
+    """File-backed verified v11 content references (M5: avoids holding duplicate full tar+member buffers in RAM)."""
+
+    blob_sources: dict[str, tuple[Path, str, int]]  # "sha256:<hex>" -> (dir_path, filename, size_bytes)
+    tree_sources: dict[str, tuple[Path, str, ParsedTreeManifest]]  # "sha256:<hex>" -> (dir_path, filename, manifest)
     quarantine_blob_paths: dict[str, str]
     quarantine_tree_paths: dict[str, str]
 
@@ -463,7 +916,7 @@ def _collect_goal_v11_refs(goal_doc: Mapping[str, Any]) -> tuple[
             fc = tbody["file_count"]
             tb = tbody["total_bytes"]
             if tsha in tree_refs:
-                prev_fc, prev_tb, rels = tree_refs[tsha]
+                prev_fc, prev_tb, _rels = tree_refs[tsha]
                 if prev_fc != fc or prev_tb != tb:
                     raise V11Stage4Error(
                         f"conflicting artifact-tree metadata for {tsha}",
@@ -504,7 +957,7 @@ def verify_and_quarantine_v11_targets(
     goal_raw: bytes | None = None,
     write_quarantine: bool = True,
 ) -> QuarantinedV11Release:
-    """Verify all TUF-signed v11 blobs & artifact-trees and optionally stage into `<state_dir>/quarantine/`."""
+    """Verify all TUF-signed v11 blobs & artifact-trees via pinned descriptors and file-backed quarantine (H6/M5)."""
     targets_map = (
         verified_targets.targets
         if hasattr(verified_targets, "targets") and isinstance(verified_targets.targets, Mapping)
@@ -516,93 +969,144 @@ def verify_and_quarantine_v11_targets(
         raise V11Stage4Error(str(exc), code="tuf_v11_target_error") from exc
 
     blob_refs, tree_refs = _collect_goal_v11_refs(goal_doc)
-    blobs_map: dict[str, bytes] = {}
-    trees_map: dict[str, ParsedTreeArchive] = {}
+
+    # M5: Preflight aggregate signed target byte budget BEFORE reading ANY target bytes!
+    aggregate_bytes = 0
+    for bsha, size_bytes in blob_refs.items():
+        tentry = targets_map[f"targets/blobs/sha256-{bsha.split(':', 1)[1]}"]
+        if tentry.length != size_bytes or size_bytes > _V11C.MAX_FILE_BLOB_BYTES:
+            raise V11Stage4Error(f"blob {bsha} signed length out of bounds", code="blob_size_mismatch")
+        aggregate_bytes += tentry.length
+    for tsha, (_fc, tb, _rels) in tree_refs.items():
+        tentry = targets_map[f"targets/trees/sha256-{tsha.split(':', 1)[1]}.tar"]
+        if tentry.length != tb or tb > _V11C.MAX_TREE_ARCHIVE_BYTES:
+            raise V11Stage4Error(f"tree {tsha} signed length out of bounds", code="tree_size_mismatch")
+        aggregate_bytes += tentry.length
+    if aggregate_bytes > MAX_RELEASE_V11_TOTAL_BYTES:
+        raise V11Stage4Error(
+            f"aggregate v11 release target size {aggregate_bytes} exceeds cap {MAX_RELEASE_V11_TOTAL_BYTES}",
+            code="size_cap_exceeded",
+        )
+
+    blob_sources: dict[str, tuple[Path, str, int]] = {}
+    tree_sources: dict[str, tuple[Path, str, ParsedTreeManifest]] = {}
     q_blob_paths: dict[str, str] = {}
     q_tree_paths: dict[str, str] = {}
 
-    q_blobs_dir: Path | None = None
-    q_trees_dir: Path | None = None
-    if write_quarantine:
-        q_root = _ensure_private_dir(state_dir, "quarantine", mode=0o700)
-        q_blobs_dir = _ensure_private_dir(q_root, "blobs", mode=0o700)
-        q_trees_dir = _ensure_private_dir(q_root, "trees", mode=0o700)
+    state_dfd: int | None = None
+    q_root_dfd: int | None = None
+    q_blobs_dfd: int | None = None
+    q_trees_dfd: int | None = None
+    q_blobs_path = state_dir / "quarantine" / "blobs"
+    q_trees_path = state_dir / "quarantine" / "trees"
+    try:
+        if write_quarantine:
+            # H6: Pin state_dfd -> quarantine_dfd -> {blobs_dfd, trees_dfd} within state_dir's mount!
+            state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+            q_root_dfd, _qst = _open_or_create_subdir_at_dfd(
+                state_dfd, "quarantine", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt, label="quarantine"
+            )
+            q_blobs_dfd, _qbst = _open_or_create_subdir_at_dfd(
+                q_root_dfd, "blobs", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt, label="quarantine/blobs"
+            )
+            q_trees_dfd, _qtst = _open_or_create_subdir_at_dfd(
+                q_root_dfd, "trees", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt, label="quarantine/trees"
+            )
 
-    for bsha, size_bytes in sorted(blob_refs.items()):
-        bhex = bsha.split(":", 1)[1]
-        tpath = f"targets/blobs/sha256-{bhex}"
-        tentry = targets_map[tpath]
-        try:
-            raw = _TUF.read_file_in_dir_nofollow(
-                release_dir,
-                ("targets", "blobs", f"sha256-{bhex}"),
-                max_bytes=tentry.length,
-                label=tpath,
-            )
-        except _TUF.TufReleaseError as exc:
-            raise V11Stage4Error(str(exc), code="blob_read_error") from exc
-        if len(raw) != tentry.length or len(raw) != size_bytes:
-            raise V11Stage4Error(
-                f"blob {tpath} length {len(raw)} != signed {tentry.length} / goal {size_bytes}",
-                code="blob_size_mismatch",
-            )
-        actual_hex = hashlib.sha256(raw).hexdigest()
-        if not hmac.compare_digest(actual_hex, bhex) or not hmac.compare_digest(actual_hex, tentry.sha256):
-            raise V11Stage4Error(f"blob {tpath} digest mismatch", code="blob_digest_mismatch")
-        blobs_map[bsha] = raw
-        if q_blobs_dir is not None:
-            qp = _atomic_write_bytes_in_dir(q_blobs_dir, f"sha256-{bhex}", raw, mode=0o444)
-            q_blob_paths[bsha] = os.fspath(qp)
+        for bsha, size_bytes in sorted(blob_refs.items()):
+            bhex = bsha.split(":", 1)[1]
+            fname = f"sha256-{bhex}"
+            tpath = f"targets/blobs/{fname}"
+            tentry = targets_map[tpath]
+            try:
+                raw = _TUF.read_file_in_dir_nofollow(
+                    release_dir,
+                    ("targets", "blobs", fname),
+                    max_bytes=tentry.length,
+                    label=tpath,
+                )
+            except _TUF.TufReleaseError as exc:
+                raise V11Stage4Error(str(exc), code="blob_read_error") from exc
+            if len(raw) != tentry.length or len(raw) != size_bytes:
+                raise V11Stage4Error(
+                    f"blob {tpath} length {len(raw)} != signed {tentry.length} / goal {size_bytes}",
+                    code="blob_size_mismatch",
+                )
+            actual_hex = hashlib.sha256(raw).hexdigest()
+            if not hmac.compare_digest(actual_hex, bhex) or not hmac.compare_digest(actual_hex, tentry.sha256):
+                raise V11Stage4Error(f"blob {tpath} digest mismatch", code="blob_digest_mismatch")
+            if q_blobs_dfd is not None:
+                _atomic_write_bytes_at_dfd(q_blobs_dfd, fname, raw, mode=0o444)
+                qp = q_blobs_path / fname
+                q_blob_paths[bsha] = os.fspath(qp)
+                blob_sources[bsha] = (q_blobs_path, fname, size_bytes)
+            else:
+                blob_sources[bsha] = (release_dir / "targets" / "blobs", fname, size_bytes)
 
-    for tsha, (fc, tb, req_rels) in sorted(tree_refs.items()):
-        thex = tsha.split(":", 1)[1]
-        tpath = f"targets/trees/sha256-{thex}.tar"
-        tentry = targets_map[tpath]
-        try:
-            raw = _TUF.read_file_in_dir_nofollow(
-                release_dir,
-                ("targets", "trees", f"sha256-{thex}.tar"),
-                max_bytes=tentry.length,
-                label=tpath,
+        for tsha, (fc, tb, req_rels) in sorted(tree_refs.items()):
+            thex = tsha.split(":", 1)[1]
+            tname = f"sha256-{thex}.tar"
+            tpath = f"targets/trees/{tname}"
+            tentry = targets_map[tpath]
+            try:
+                raw = _TUF.read_file_in_dir_nofollow(
+                    release_dir,
+                    ("targets", "trees", tname),
+                    max_bytes=tentry.length,
+                    label=tpath,
+                )
+            except _TUF.TufReleaseError as exc:
+                raise V11Stage4Error(str(exc), code="tree_read_error") from exc
+            if len(raw) != tentry.length:
+                raise V11Stage4Error(f"tree {tpath} length {len(raw)} != signed {tentry.length}", code="tree_size_mismatch")
+            # M5: Stream-validate into compact ParsedTreeManifest (never retaining decoded member copies in RAM!).
+            manifest, _empty = _validate_tree_archive_stream(
+                raw,
+                expected_sha256=tsha,
+                expected_file_count=fc,
+                expected_total_bytes=tb,
+                required_relpaths=req_rels,
+                retain_payloads=False,
             )
-        except _TUF.TufReleaseError as exc:
-            raise V11Stage4Error(str(exc), code="tree_read_error") from exc
-        if len(raw) != tentry.length:
-            raise V11Stage4Error(f"tree {tpath} length {len(raw)} != signed {tentry.length}", code="tree_size_mismatch")
-        parsed = parse_and_validate_tree_archive(
-            raw,
-            expected_sha256=tsha,
-            expected_file_count=fc,
-            expected_total_bytes=tb,
-            required_relpaths=req_rels,
-        )
-        trees_map[tsha] = parsed
-        if q_trees_dir is not None:
-            qp = _atomic_write_bytes_in_dir(q_trees_dir, f"sha256-{thex}.tar", raw, mode=0o444)
-            q_tree_paths[tsha] = os.fspath(qp)
+            if q_trees_dfd is not None:
+                _atomic_write_bytes_at_dfd(q_trees_dfd, tname, raw, mode=0o444)
+                qp = q_trees_path / tname
+                q_tree_paths[tsha] = os.fspath(qp)
+                tree_sources[tsha] = (q_trees_path, tname, manifest)
+            else:
+                tree_sources[tsha] = (release_dir / "targets" / "trees", tname, manifest)
+
+        if state_dfd is not None:
+            _assert_live_dir_identity(state_dir, state_st, label="state_dir")
+    finally:
+        for fd in (q_trees_dfd, q_blobs_dfd, q_root_dfd, state_dfd):
+            if fd is not None:
+                os.close(fd)
 
     return QuarantinedV11Release(
-        blobs=blobs_map,
-        trees=trees_map,
+        blob_sources=blob_sources,
+        tree_sources=tree_sources,
         quarantine_blob_paths=q_blob_paths,
         quarantine_tree_paths=q_tree_paths,
     )
 
 
 # ---------------------------------------------------------------------------
-# 3. Deterministic generation extraction & blob promotion
+# 3. Pinned-Descriptor Generation Extraction & Blob Promotion (H5/H6)
 # ---------------------------------------------------------------------------
 
 
-def _verify_extracted_generation_dir(gen_dir: Path, parsed: ParsedTreeArchive) -> None:
-    """Re-verify every dir, file, mode, and exact file set of an extracted immutable generation dir via dir_fd."""
+def _verify_extracted_generation_dfd(
+    root_fd: int,
+    manifest: ParsedTreeManifest,
+    *,
+    expected_dev: int,
+    expected_mnt_id: int | None,
+) -> None:
+    """Re-verify every dir, file, mode, link count, mount boundary, and SHA-256 strictly via `dir_fd`."""
     found_files: set[str] = set()
     found_dirs: set[str] = set()
     euid = os.geteuid()
-    try:
-        root_fd = os.open(os.fspath(gen_dir), _O_DIR_NOFOLLOW)
-    except OSError as exc:
-        raise V11Stage4Error(f"generation dir {gen_dir} missing or symlinked: {exc}", code="generation_tampered") from exc
 
     def _walk_dfd(dfd: int, prefix: str, depth: int) -> None:
         if depth > MAX_TREE_DEPTH:
@@ -613,6 +1117,7 @@ def _verify_extracted_generation_dir(gen_dir: Path, parsed: ParsedTreeArchive) -
                 f"generation dir {prefix or '.'!r} has unsafe owner/mode {oct(dst.st_mode)}",
                 code="generation_tampered",
             )
+        _assert_same_mount(expected_dev, expected_mnt_id, dfd, label=f"generation/{prefix or '.'}")
         for name in sorted(os.listdir(dfd)):
             rel = f"{prefix}/{name}" if prefix else name
             try:
@@ -622,7 +1127,7 @@ def _verify_extracted_generation_dir(gen_dir: Path, parsed: ParsedTreeArchive) -
             if stat.S_ISLNK(cst.st_mode):
                 raise V11Stage4Error(f"unexpected symlink {rel!r} inside generation dir", code="generation_tampered")
             if stat.S_ISDIR(cst.st_mode):
-                if rel not in parsed.dirs:
+                if rel not in manifest.dirs:
                     raise V11Stage4Error(f"unexpected extra dir {rel!r} in generation dir", code="generation_tampered")
                 found_dirs.add(rel)
                 sub_fd = os.open(name, _O_DIR_NOFOLLOW, dir_fd=dfd)
@@ -633,66 +1138,113 @@ def _verify_extracted_generation_dir(gen_dir: Path, parsed: ParsedTreeArchive) -
             elif stat.S_ISREG(cst.st_mode):
                 if cst.st_uid != euid or cst.st_nlink != 1 or (cst.st_mode & 0o7022):
                     raise V11Stage4Error(f"generation file {rel!r} invalid owner/links/mode", code="generation_tampered")
-                if rel not in parsed.files:
+                if rel not in manifest.file_entries:
                     raise V11Stage4Error(f"unexpected extra file {rel!r} in generation dir", code="generation_tampered")
-                exp_mode, exp_bytes = parsed.files[rel]
-                if (cst.st_mode & 0o7777) != exp_mode:
-                    raise V11Stage4Error(f"generation file {rel!r} mode mismatch", code="generation_tampered")
-                actual_bytes = _read_regular_file_at_dfd(dfd, name, max_bytes=len(exp_bytes) + 1, label=rel)
-                if len(actual_bytes) != len(exp_bytes) or not hmac.compare_digest(
-                    hashlib.sha256(actual_bytes).digest(), hashlib.sha256(exp_bytes).digest()
-                ):
-                    raise V11Stage4Error(f"generation file {rel!r} digest mismatch", code="generation_tampered")
+                exp_mode, exp_size, exp_hex = manifest.file_entries[rel]
+                if (cst.st_mode & 0o7777) != exp_mode or cst.st_size != exp_size:
+                    raise V11Stage4Error(f"generation file {rel!r} mode or size mismatch", code="generation_tampered")
+                ffd = os.open(name, _O_FILE_NOFOLLOW, dir_fd=dfd)
+                try:
+                    fst = os.fstat(ffd)
+                    if not stat.S_ISREG(fst.st_mode) or fst.st_dev != expected_dev or fst.st_nlink != 1:
+                        raise V11Stage4Error(f"generation file {rel!r} identity diverged", code="generation_tampered")
+                    hasher = hashlib.sha256()
+                    total = 0
+                    while True:
+                        chunk = os.read(ffd, 65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > exp_size:
+                            raise V11Stage4Error(f"generation file {rel!r} grew past expected size", code="generation_tampered")
+                        hasher.update(chunk)
+                    if total != exp_size or not hmac.compare_digest(hasher.hexdigest(), exp_hex):
+                        raise V11Stage4Error(f"generation file {rel!r} digest mismatch", code="generation_tampered")
+                finally:
+                    os.close(ffd)
                 found_files.add(rel)
             else:
                 raise V11Stage4Error(f"unexpected special entry {rel!r} in generation dir", code="generation_tampered")
 
-    try:
-        _walk_dfd(root_fd, "", 0)
-    finally:
-        os.close(root_fd)
-
-    if found_files != set(parsed.files.keys()) or found_dirs != set(parsed.dirs):
+    _walk_dfd(root_fd, "", 0)
+    if found_files != set(manifest.file_entries.keys()) or found_dirs != set(manifest.dirs):
         raise V11Stage4Error("extracted generation file/dir set does not match archive", code="generation_tampered")
 
 
-def extract_tree_to_generation_dir(state_dir: Path, parsed: ParsedTreeArchive) -> Path:
-    """Deterministically extract `parsed` into `<state_dir>/generations/sha256-<hex>/` (`0555`/`0444`)."""
-    gens_root = _ensure_private_dir(state_dir, "generations", mode=0o755)
-    # Keep state_dir/generations owned by euid with no group/world write bits;
-    # 0755 allows user-scope symlinks pointing into generations to traverse cleanly.
-    gen_name = f"sha256-{parsed.sha256_hex}"
-    final_dir = gens_root / gen_name
-    if os.path.lexists(os.fspath(final_dir)):
-        _verify_extracted_generation_dir(final_dir, parsed)
+def _verify_extracted_generation_dir(gen_dir: Path, parsed_or_manifest: ParsedTreeArchive | ParsedTreeManifest) -> None:
+    manifest = parsed_or_manifest.to_manifest() if isinstance(parsed_or_manifest, ParsedTreeArchive) else parsed_or_manifest
+    dfd, st, mnt_id = _open_trusted_root_dfd(gen_dir, label=os.fspath(gen_dir))
+    try:
+        _verify_extracted_generation_dfd(dfd, manifest, expected_dev=st.st_dev, expected_mnt_id=mnt_id)
+    finally:
+        os.close(dfd)
+
+
+def _extract_tar_bytes_into_gens_dfd(
+    gens_dfd: int,
+    gens_path: Path,
+    gens_st: os.stat_result,
+    gens_mnt: int | None,
+    tar_bytes: bytes,
+    manifest: ParsedTreeManifest,
+) -> Path:
+    """Deterministically extract `tar_bytes` under pinned `gens_dfd` (`0555`/`0444`, zero pathname chmods, H5/H6)."""
+    gen_name = f"sha256-{manifest.sha256_hex}"
+    final_dir = gens_path / gen_name
+    try:
+        existing_fd = os.open(gen_name, _O_DIR_NOFOLLOW, dir_fd=gens_dfd)
+    except FileNotFoundError:
+        existing_fd = None
+    except OSError as exc:
+        raise V11Stage4Error(f"cannot inspect existing generation {final_dir}: {exc}", code="generation_tampered") from exc
+
+    if existing_fd is not None:
+        try:
+            _assert_same_mount(gens_st.st_dev, gens_mnt, existing_fd, label=gen_name)
+            _verify_extracted_generation_dfd(existing_fd, manifest, expected_dev=gens_st.st_dev, expected_mnt_id=gens_mnt)
+        finally:
+            os.close(existing_fd)
         return final_dir
 
     tmp_name = f".tmp-{gen_name}-{os.getpid()}-{secrets.token_hex(6)}"
-    tmp_dir = gens_root / tmp_name
-    gens_dfd = os.open(os.fspath(gens_root), _O_DIR_NOFOLLOW)
+    os.mkdir(tmp_name, 0o700, dir_fd=gens_dfd)
+    tmp_dfd = os.open(tmp_name, _O_DIR_NOFOLLOW, dir_fd=gens_dfd)
+    tmp_st = os.fstat(tmp_dfd)
     try:
-        os.mkdir(tmp_name, 0o700, dir_fd=gens_dfd)
-        try:
-            # Create directories top-down with 0o700 while populating.
-            for rel_d in sorted(parsed.dirs, key=lambda s: (s.count("/"), s)):
-                parts = rel_d.split("/")
-                cur_fd = os.open(tmp_name, _O_DIR_NOFOLLOW, dir_fd=gens_dfd)
-                try:
-                    for part in parts:
-                        try:
-                            os.mkdir(part, 0o700, dir_fd=cur_fd)
-                        except FileExistsError:
-                            pass
-                        nxt_fd = os.open(part, _O_DIR_NOFOLLOW, dir_fd=cur_fd)
-                        os.close(cur_fd)
-                        cur_fd = nxt_fd
-                finally:
-                    os.close(cur_fd)
+        _assert_same_mount(gens_st.st_dev, gens_mnt, tmp_dfd, label=tmp_name)
 
-            # Write regular files strictly via O_NOFOLLOW + O_EXCL + fsync + readonly mode.
-            for rel_f, (fmode, payload) in sorted(parsed.files.items()):
+        # Create directories top-down strictly via dir_fd!
+        for rel_d in sorted(manifest.dirs, key=lambda s: (s.count("/"), s)):
+            parts = rel_d.split("/")
+            cur_fd = os.dup(tmp_dfd)
+            try:
+                for part in parts:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=cur_fd)
+                    except FileExistsError:
+                        pass
+                    nxt_fd = os.open(part, _O_DIR_NOFOLLOW, dir_fd=cur_fd)
+                    os.close(cur_fd)
+                    cur_fd = nxt_fd
+                    _assert_same_mount(gens_st.st_dev, gens_mnt, cur_fd, label=rel_d)
+            finally:
+                os.close(cur_fd)
+
+        # Stream regular files directly from validated tar into dir_fd + O_EXCL + fchmod + fsync!
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+            while True:
+                member = tf.next()
+                if member is None:
+                    break
+                if not member.isfile():
+                    continue
+                rel_f = member.name[2:] if member.name.startswith("./") else member.name
+                fmode, fsize, _fhex = manifest.file_entries[rel_f]
+                ef = tf.extractfile(member)
+                if ef is None:
+                    raise V11Stage4Error(f"cannot read tree member {rel_f!r}", code="tar_unsafe")
                 parts = rel_f.split("/")
-                cur_fd = os.open(tmp_name, _O_DIR_NOFOLLOW, dir_fd=gens_dfd)
+                cur_fd = os.dup(tmp_dfd)
                 try:
                     for part in parts[:-1]:
                         nxt_fd = os.open(part, _O_DIR_NOFOLLOW, dir_fd=cur_fd)
@@ -708,13 +1260,21 @@ def extract_tree_to_generation_dir(state_dir: Path, parsed: ParsedTreeArchive) -
                     )
                     ffd = os.open(leaf, wflags, 0o600, dir_fd=cur_fd)
                     try:
-                        view = memoryview(payload)
-                        off = 0
-                        while off < len(view):
-                            n = os.write(ffd, view[off:])
-                            if n <= 0:
-                                raise OSError(errno.EIO, "short write")
-                            off += n
+                        written = 0
+                        while True:
+                            chunk = ef.read(65536)
+                            if not chunk:
+                                break
+                            view = memoryview(chunk)
+                            off = 0
+                            while off < len(view):
+                                n = os.write(ffd, view[off:])
+                                if n <= 0:
+                                    raise OSError(errno.EIO, "short write")
+                                off += n
+                            written += len(chunk)
+                        if written != fsize:
+                            raise V11Stage4Error(f"short extract for {rel_f!r}", code="tar_unsafe")
                         os.fchmod(ffd, fmode)
                         _fsync_fd(ffd)
                     finally:
@@ -723,91 +1283,192 @@ def extract_tree_to_generation_dir(state_dir: Path, parsed: ParsedTreeArchive) -
                 finally:
                     os.close(cur_fd)
 
-            # Seal all directories bottom-up to 0o555 (immutable read-only tree).
-            for rel_d in sorted(parsed.dirs, key=lambda s: (-s.count("/"), s)):
-                os.chmod(os.fspath(tmp_dir / rel_d), 0o555)
-            os.chmod(os.fspath(tmp_dir), 0o555)
+        # H6: Seal all subdirectories bottom-up strictly via pinned dir_fd + fchmod (NEVER pathname chmod)!
+        for rel_d in sorted(manifest.dirs, key=lambda s: (-s.count("/"), s)):
+            parts = rel_d.split("/")
+            cur_fd = os.dup(tmp_dfd)
+            try:
+                for part in parts:
+                    nxt_fd = os.open(part, _O_DIR_NOFOLLOW, dir_fd=cur_fd)
+                    os.close(cur_fd)
+                    cur_fd = nxt_fd
+                os.fchmod(cur_fd, 0o555)
+                _fsync_fd(cur_fd)
+            finally:
+                os.close(cur_fd)
+        os.fchmod(tmp_dfd, 0o555)
+        _fsync_fd(tmp_dfd)
 
-            # Re-verify every extracted file BEFORE atomic publish into generations/sha256-<hex>/.
-            _verify_extracted_generation_dir(tmp_dir, parsed)
+        # Re-verify every extracted file/dir on held tmp_dfd BEFORE atomic publish!
+        _verify_extracted_generation_dfd(tmp_dfd, manifest, expected_dev=gens_st.st_dev, expected_mnt_id=gens_mnt)
+        _assert_live_dir_identity(gens_path, gens_st, label="generations_root")
 
+        # Publish atomically without clobbering an existing directory (using renameat_noreplace where available).
+        published = _renameat_noreplace(gens_dfd, tmp_name, gens_dfd, gen_name)
+        if published:
+            _fsync_fd(gens_dfd)
+        else:
             try:
                 os.rename(tmp_name, gen_name, src_dir_fd=gens_dfd, dst_dir_fd=gens_dfd)
                 _fsync_fd(gens_dfd)
             except OSError:
-                if os.path.lexists(os.fspath(final_dir)):
-                    _verify_extracted_generation_dir(final_dir, parsed)
-                    _rmtree_readonly_safe(tmp_dir)
-                else:
-                    raise
-        except BaseException:
-            _rmtree_readonly_safe(tmp_dir)
-            raise
+                ex_fd = os.open(gen_name, _O_DIR_NOFOLLOW, dir_fd=gens_dfd)
+                try:
+                    _verify_extracted_generation_dfd(ex_fd, manifest, expected_dev=gens_st.st_dev, expected_mnt_id=gens_mnt)
+                finally:
+                    os.close(ex_fd)
+                _rmtree_at_dfd_readonly(
+                    gens_dfd, tmp_name, expected_dev=gens_st.st_dev, expected_mnt_id=gens_mnt, expected_root_ino=tmp_st.st_ino
+                )
+    except BaseException:
+        os.close(tmp_dfd)
+        tmp_dfd = -1
+        _rmtree_at_dfd_readonly(
+            gens_dfd, tmp_name, expected_dev=gens_st.st_dev, expected_mnt_id=gens_mnt, expected_root_ino=tmp_st.st_ino
+        )
+        raise
     finally:
-        os.close(gens_dfd)
+        if tmp_dfd >= 0:
+            os.close(tmp_dfd)
 
     return final_dir
+
+
+def extract_tree_to_generation_dir(
+    state_dir: Path,
+    parsed: ParsedTreeArchive,
+    *,
+    generations_root: Path | None = None,
+) -> Path:
+    """Deterministically extract `parsed` into `<generations_root>/sha256-<hex>/` (`0555`/`0444`)."""
+    manifest = parsed.to_manifest()
+    if generations_root is not None:
+        gens_dfd, gens_st, gens_mnt = _open_trusted_root_dfd(generations_root, label="generations_root")
+        try:
+            return _extract_tar_bytes_into_gens_dfd(gens_dfd, generations_root, gens_st, gens_mnt, parsed.tar_bytes, manifest)
+        finally:
+            os.close(gens_dfd)
+
+    state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+    try:
+        gens_dfd, gens_st = _open_or_create_subdir_at_dfd(
+            state_dfd, "generations", mode=0o755, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt, label="generations"
+        )
+        try:
+            return _extract_tar_bytes_into_gens_dfd(
+                gens_dfd, state_dir / "generations", gens_st, state_mnt, parsed.tar_bytes, manifest
+            )
+        finally:
+            os.close(gens_dfd)
+    finally:
+        os.close(state_dfd)
 
 
 def stage_v11_release_content(
     state_dir: Path,
     quarantined: QuarantinedV11Release,
+    *,
+    generations_root: Path | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Promote verified blobs and extract verified trees into active content store for projection.
-
-    Returns `(staged_blobs, staged_trees)` with exact `sha256-<hex>` basenames strictly
-    contained inside `state_dir`.
-    """
-    blobs_root = _ensure_private_dir(state_dir, "blobs", mode=0o755)
-    trees_tar_root = _ensure_private_dir(state_dir, "trees", mode=0o700)
+    """Promote verified blobs & extract immutable trees strictly through pinned `dir_fd`s (H6)."""
     staged_blobs: dict[str, str] = {}
     staged_trees: dict[str, str] = {}
+    eff_gens_path = generations_root if generations_root is not None else (state_dir / "generations")
 
-    for bsha, raw in sorted(quarantined.blobs.items()):
-        bhex = bsha.split(":", 1)[1]
-        fname = f"sha256-{bhex}"
-        dest = blobs_root / fname
-        if os.path.lexists(os.fspath(dest)):
-            existing = _read_regular_file_nofollow(blobs_root, fname, max_bytes=len(raw) + 1)
-            if not hmac.compare_digest(hashlib.sha256(existing).hexdigest(), bhex):
-                raise V11Stage4Error(f"retained blob {dest} digest tampered", code="integrity_error")
+    state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+    blobs_dfd: int | None = None
+    trees_dfd: int | None = None
+    gens_dfd: int | None = None
+    try:
+        blobs_dfd, _bst = _open_or_create_subdir_at_dfd(
+            state_dfd, "blobs", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt, label="blobs"
+        )
+        trees_dfd, _tst = _open_or_create_subdir_at_dfd(
+            state_dfd, "trees", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt, label="trees"
+        )
+        if generations_root is not None:
+            gens_dfd, gens_st, gens_mnt = _open_trusted_root_dfd(generations_root, label="generations_root")
         else:
-            _atomic_write_bytes_in_dir(blobs_root, fname, raw, mode=0o444)
-        staged_blobs[bsha] = os.fspath(dest)
-
-    for tsha, parsed in sorted(quarantined.trees.items()):
-        # Retain verified tar alongside extracted generation for future O-1/G-2 briefing diffs.
-        tname = f"sha256-{parsed.sha256_hex}.tar"
-        tdest = trees_tar_root / tname
-        if os.path.lexists(os.fspath(tdest)):
-            existing_tar = _read_regular_file_nofollow(
-                trees_tar_root, tname, max_bytes=len(parsed.tar_bytes) + 1, require_owned_dir=True
+            gens_dfd, gens_st = _open_or_create_subdir_at_dfd(
+                state_dfd, "generations", mode=0o755, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt, label="generations"
             )
-            if len(existing_tar) != len(parsed.tar_bytes) or not hmac.compare_digest(
-                hashlib.sha256(existing_tar).hexdigest(), parsed.sha256_hex
-            ):
-                raise V11Stage4Error(f"retained tree archive {tdest} digest tampered", code="integrity_error")
-        else:
-            _atomic_write_bytes_in_dir(trees_tar_root, tname, parsed.tar_bytes, mode=0o444)
-        gen_dir = extract_tree_to_generation_dir(state_dir, parsed)
-        staged_trees[tsha] = os.fspath(gen_dir)
+            gens_mnt = state_mnt
+
+        for bsha, (src_dir, src_name, expected_size) in sorted(quarantined.blob_sources.items()):
+            bhex = bsha.split(":", 1)[1]
+            fname = f"sha256-{bhex}"
+            raw = _read_regular_file_nofollow(src_dir, src_name, max_bytes=expected_size + 1)
+            if len(raw) != expected_size or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), bhex):
+                raise V11Stage4Error(f"quarantined blob {src_dir / src_name} tampered before promotion", code="integrity_error")
+            try:
+                os.lstat(fname, dir_fd=blobs_dfd)
+                exists = True
+            except FileNotFoundError:
+                exists = False
+            if exists:
+                existing = _read_regular_file_at_dfd(blobs_dfd, fname, max_bytes=expected_size + 1, label=f"blobs/{fname}")
+                if len(existing) != expected_size or not hmac.compare_digest(hashlib.sha256(existing).hexdigest(), bhex):
+                    raise V11Stage4Error(f"retained blob blobs/{fname} digest tampered", code="integrity_error")
+            else:
+                _atomic_write_bytes_at_dfd(blobs_dfd, fname, raw, mode=0o444)
+            staged_blobs[bsha] = os.fspath(state_dir / "blobs" / fname)
+
+        for tsha, (src_dir, src_name, manifest) in sorted(quarantined.tree_sources.items()):
+            thex = manifest.sha256_hex
+            tname = f"sha256-{thex}.tar"
+            tar_bytes = _read_regular_file_nofollow(src_dir, src_name, max_bytes=manifest.tar_size + 1)
+            if len(tar_bytes) != manifest.tar_size or not hmac.compare_digest(hashlib.sha256(tar_bytes).hexdigest(), thex):
+                raise V11Stage4Error(f"quarantined tree {src_dir / src_name} tampered before promotion", code="integrity_error")
+            try:
+                os.lstat(tname, dir_fd=trees_dfd)
+                t_exists = True
+            except FileNotFoundError:
+                t_exists = False
+            if t_exists:
+                existing_tar = _read_regular_file_at_dfd(trees_dfd, tname, max_bytes=manifest.tar_size + 1, label=f"trees/{tname}")
+                if len(existing_tar) != manifest.tar_size or not hmac.compare_digest(
+                    hashlib.sha256(existing_tar).hexdigest(), thex
+                ):
+                    raise V11Stage4Error(f"retained tree archive trees/{tname} digest tampered", code="integrity_error")
+            else:
+                _atomic_write_bytes_at_dfd(trees_dfd, tname, tar_bytes, mode=0o444)
+            gen_dir = _extract_tar_bytes_into_gens_dfd(gens_dfd, eff_gens_path, gens_st, gens_mnt, tar_bytes, manifest)
+            staged_trees[tsha] = os.fspath(gen_dir)
+
+        _assert_live_dir_identity(state_dir, state_st, label="state_dir")
+    finally:
+        for fd in (gens_dfd, trees_dfd, blobs_dfd, state_dfd):
+            if fd is not None:
+                os.close(fd)
 
     return staged_blobs, staged_trees
 
 
 # ---------------------------------------------------------------------------
-# 4. Unified UTF-8 Briefing Annotations (O-1 / O-2 / G-2 / G-4 / D5)
+# 4. Bounded Line-Ending-Preserving Unified UTF-8 Briefing Renderer (O-1/G-2/G-4/D5/M4/M5)
 # ---------------------------------------------------------------------------
 
 
-def _decode_utf8_text_or_none(data: bytes) -> list[str] | None:
+def _decode_utf8_lines_keepends(data: bytes) -> list[str] | None:
     if b"\x00" in data:
         return None
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return None
-    return text.splitlines(keepends=False)
+    # M4: Preserve line endings (LF vs CRLF vs missing trailing newline)!
+    raw_lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    for ln in raw_lines:
+        if ln.endswith("\r\n"):
+            out.append(ln[:-2] + "<CRLF>\n")
+        elif ln.endswith("\r"):
+            out.append(ln[:-1] + "<CR>\n")
+        elif ln.endswith("\n"):
+            out.append(ln)
+        else:
+            out.append(ln + "\n\\ No newline at end of file\n")
+    return out
 
 
 def _format_unified_diff_bounded(
@@ -817,50 +1478,94 @@ def _format_unified_diff_bounded(
     label: str,
     budget_remaining: int,
 ) -> tuple[str, int]:
+    """Render deterministic bounded unified UTF-8 diff preserving line endings and strictly honoring budget (M4/M5)."""
+    if old_bytes == new_bytes:
+        return "", 0
     if budget_remaining <= 0:
-        return f"--- {label}: <diff truncated: briefing budget exceeded>", 0
-    old_lines = _decode_utf8_text_or_none(old_bytes) if old_bytes is not None else []
-    new_lines = _decode_utf8_text_or_none(new_bytes) if new_bytes is not None else []
+        return "", 0
+
+    o_len = len(old_bytes) if old_bytes is not None else 0
+    n_len = len(new_bytes) if new_bytes is not None else 0
+    if o_len > MAX_DIFF_INPUT_BYTES or n_len > MAX_DIFF_INPUT_BYTES:
+        o_desc = f"{o_len}B sha256:{hashlib.sha256(old_bytes).hexdigest()[:12]}" if old_bytes is not None else "absent"
+        n_desc = f"{n_len}B sha256:{hashlib.sha256(new_bytes).hexdigest()[:12]}" if new_bytes is not None else "absent"
+        msg = f"large-file {label}: {o_desc} -> {n_desc}"
+        raw_m = msg.encode("utf-8")
+        if len(raw_m) > budget_remaining:
+            return "", 0
+        return msg, len(raw_m)
+
+    old_lines = _decode_utf8_lines_keepends(old_bytes) if old_bytes is not None else []
+    new_lines = _decode_utf8_lines_keepends(new_bytes) if new_bytes is not None else []
     if (old_bytes is not None and old_lines is None) or (new_bytes is not None and new_lines is None):
-        o_desc = f"{len(old_bytes)}B sha256:{hashlib.sha256(old_bytes).hexdigest()[:12]}" if old_bytes is not None else "absent"
-        n_desc = f"{len(new_bytes)}B sha256:{hashlib.sha256(new_bytes).hexdigest()[:12]}" if new_bytes is not None else "absent"
+        o_desc = f"{o_len}B sha256:{hashlib.sha256(old_bytes).hexdigest()[:12]}" if old_bytes is not None else "absent"
+        n_desc = f"{n_len}B sha256:{hashlib.sha256(new_bytes).hexdigest()[:12]}" if new_bytes is not None else "absent"
         msg = f"binary {label}: {o_desc} -> {n_desc}"
-        return msg, len(msg.encode("utf-8"))
+        raw_m = msg.encode("utf-8")
+        if len(raw_m) > budget_remaining:
+            return "", 0
+        return msg, len(raw_m)
 
     assert old_lines is not None and new_lines is not None
-    diff_lines = list(
-        difflib.unified_diff(
-            old_lines,
-            new_lines,
-            fromfile=f"a/{label.lstrip('/')}",
-            tofile=f"b/{label.lstrip('/')}",
-            lineterm="",
-            n=2,
-        )
-    )
-    if not diff_lines:
-        return "", 0
-    truncated = False
-    if len(diff_lines) > MAX_DIFF_LINES_PER_FILE:
-        diff_lines = diff_lines[:MAX_DIFF_LINES_PER_FILE]
-        truncated = True
-    rendered = "\n".join(diff_lines)
     cap = min(MAX_DIFF_BYTES_PER_FILE, budget_remaining)
-    raw = rendered.encode("utf-8")
-    if len(raw) > cap:
-        rendered = raw[:cap].decode("utf-8", errors="ignore")
-        truncated = True
+    trunc_suffix = "\n... <diff truncated>"
+    trunc_bytes = len(trunc_suffix.encode("utf-8"))
+
+    # M5: Stream from difflib.unified_diff generator incrementally instead of materializing full list!
+    collected: list[str] = []
+    used_bytes = 0
+    truncated = False
+    diff_iter = difflib.unified_diff(
+        old_lines,
+        new_lines,
+        fromfile=f"a/{label.lstrip('/')}\n",
+        tofile=f"b/{label.lstrip('/')}\n",
+        n=2,
+    )
+    for idx, line in enumerate(diff_iter):
+        clean_line = line.rstrip("\n")
+        if idx >= MAX_DIFF_LINES_PER_FILE:
+            truncated = True
+            break
+        piece = (("\n" if collected else "") + clean_line).encode("utf-8")
+        if used_bytes + len(piece) > cap:
+            truncated = True
+            break
+        collected.append(clean_line)
+        used_bytes += len(piece)
+
+    if not collected:
+        # M4: Guarantee unequal byte inputs NEVER render as an empty diff!
+        o_desc = f"{o_len}B sha256:{hashlib.sha256(old_bytes).hexdigest()[:12]}" if old_bytes is not None else "absent"
+        n_desc = f"{n_len}B sha256:{hashlib.sha256(new_bytes).hexdigest()[:12]}" if new_bytes is not None else "absent"
+        msg = f"changed {label}: {o_desc} -> {n_desc}"
+        raw_m = msg.encode("utf-8")
+        if len(raw_m) > cap:
+            return "", 0
+        return msg, len(raw_m)
+
+    rendered = "\n".join(collected)
     if truncated:
-        rendered += "\n... <diff truncated>"
-    return rendered, len(rendered.encode("utf-8"))
+        while rendered and len(rendered.encode("utf-8")) + trunc_bytes > cap:
+            rendered = rendered.rsplit("\n", 1)[0] if "\n" in rendered else ""
+        if len(rendered.encode("utf-8")) + trunc_bytes <= cap:
+            rendered = (rendered + trunc_suffix) if rendered else trunc_suffix.lstrip("\n")
+    raw_out = rendered.encode("utf-8")
+    return rendered, len(raw_out)
 
 
 def _load_retained_blob(state_dir: Path, bsha: str, quarantined: QuarantinedV11Release | None) -> bytes | None:
-    if quarantined is not None and bsha in quarantined.blobs:
-        return quarantined.blobs[bsha]
     if not isinstance(bsha, str) or not _V11C.SHA256_RE.match(bsha):
         return None
     bhex = bsha.split(":", 1)[1]
+    if quarantined is not None and bsha in quarantined.blob_sources:
+        sdir, sname, ssize = quarantined.blob_sources[bsha]
+        try:
+            raw = _read_regular_file_nofollow(sdir, sname, max_bytes=ssize + 1)
+            if len(raw) == ssize and hmac.compare_digest(hashlib.sha256(raw).hexdigest(), bhex):
+                return raw
+        except (OSError, V11Stage4Error):
+            pass
     fname = f"sha256-{bhex}"
     for sub in ("blobs", "quarantine/blobs"):
         d = state_dir / sub
@@ -874,45 +1579,76 @@ def _load_retained_blob(state_dir: Path, bsha: str, quarantined: QuarantinedV11R
     return None
 
 
-def _load_retained_tree_files(
+def _load_tree_tar_path_for_diff(
     state_dir: Path, tsha: str, quarantined: QuarantinedV11Release | None
-) -> dict[str, bytes] | None:
-    if quarantined is not None and tsha in quarantined.trees:
-        return {rel: payload for rel, (_m, payload) in quarantined.trees[tsha].files.items()}
+) -> tuple[Path, str, int] | None:
     if not isinstance(tsha, str) or not _V11C.SHA256_RE.match(tsha):
         return None
     thex = tsha.split(":", 1)[1]
+    if quarantined is not None and tsha in quarantined.tree_sources:
+        sdir, sname, manifest = quarantined.tree_sources[tsha]
+        return sdir, sname, manifest.tar_size
+    tname = f"sha256-{thex}.tar"
     for sub in ("trees", "quarantine/trees"):
         td = state_dir / sub
-        tname = f"sha256-{thex}.tar"
         if os.path.lexists(os.fspath(td / tname)):
             try:
-                raw = _read_regular_file_nofollow(td, tname, max_bytes=_V11C.MAX_TREE_ARCHIVE_BYTES)
-                if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), thex):
-                    continue
-                with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
-                    out: dict[str, bytes] = {}
-                    total_ext = 0
-                    cnt = 0
-                    while True:
-                        m = tf.next()
-                        if m is None:
-                            break
-                        cnt += 1
-                        if cnt > MAX_TREE_MEMBERS:
-                            break
-                        if m.isfile() and 0 <= m.size <= _V11C.MAX_TREE_ARCHIVE_BYTES:
-                            total_ext += m.size
-                            if total_ext > _V11C.MAX_TREE_ARCHIVE_BYTES:
-                                break
-                            nm = m.name[2:] if m.name.startswith("./") else m.name
-                            ef = tf.extractfile(m)
-                            if ef is not None:
-                                out[nm] = ef.read(m.size)
-                    return out
-            except (OSError, tarfile.TarError, V11Stage4Error):
+                st = os.lstat(os.fspath(td / tname))
+                if stat.S_ISREG(st.st_mode) and st.st_size <= _V11C.MAX_TREE_ARCHIVE_BYTES:
+                    return td, tname, st.st_size
+            except OSError:
                 continue
     return None
+
+
+def _read_bounded_tree_members_for_diff(
+    tar_dir: Path, tar_name: str, expected_hex: str, max_size: int
+) -> dict[str, tuple[int, str, bytes | None]] | None:
+    """Return `relpath -> (size, sha256_hex, bytes_if_small_else_None)` with bounded RAM (M5)."""
+    try:
+        raw = _read_regular_file_nofollow(tar_dir, tar_name, max_bytes=max_size + 1)
+    except (OSError, V11Stage4Error):
+        return None
+    if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), expected_hex):
+        return None
+    out: dict[str, tuple[int, str, bytes | None]] = {}
+    total_small = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+            cnt = 0
+            while True:
+                m = tf.next()
+                if m is None:
+                    break
+                cnt += 1
+                if cnt > MAX_TREE_MEMBERS:
+                    break
+                if not m.isfile() or m.size < 0 or m.size > _V11C.MAX_TREE_ARCHIVE_BYTES:
+                    continue
+                nm = m.name[2:] if m.name.startswith("./") else m.name
+                ef = tf.extractfile(m)
+                if ef is None:
+                    continue
+                h = hashlib.sha256()
+                keep_bytes = m.size <= MAX_DIFF_INPUT_BYTES and (total_small + m.size) <= (4 * MAX_BRIEFING_TOTAL_DIFF_BYTES)
+                buf: list[bytes] = []
+                read_n = 0
+                while True:
+                    c = ef.read(65536)
+                    if not c:
+                        break
+                    read_n += len(c)
+                    h.update(c)
+                    if keep_bytes:
+                        buf.append(c)
+                if keep_bytes:
+                    total_small += read_n
+                    out[nm] = (read_n, h.hexdigest(), b"".join(buf))
+                else:
+                    out[nm] = (read_n, h.hexdigest(), None)
+    except (tarfile.TarError, OSError):
+        return None
+    return out
 
 
 def _extract_present_tree_symlinks(goal_doc: Mapping[str, Any] | None) -> dict[str, tuple[str, str, str]]:
@@ -973,14 +1709,13 @@ def render_v11_briefing_annotations(
     sweep_removals: list[dict[str, str]] = []
     summary_lines: list[str] = []
 
-    # 1. File diffs (O-1): inspect either diff hunks or first-adoption proposed files.
     prop_domains = proposed_goal.get("domains") or {}
-    base_domains = (baseline_goal.get("domains") or {}) if isinstance(baseline_goal, Mapping) else {}
-
     file_targets: list[tuple[str, str, Mapping[str, Any] | None, Mapping[str, Any] | None]] = []
     tree_targets: list[tuple[str, str, Mapping[str, Any] | None, Mapping[str, Any] | None]] = []
 
-    if diff is not None and isinstance(diff.get("hunks"), Mapping):
+    has_diff_hunks = diff is not None and isinstance(diff.get("hunks"), Mapping) and bool(diff.get("hunks"))
+    if has_diff_hunks:
+        assert diff is not None
         for dom_name in sorted(diff["hunks"].keys()):
             kinds = diff["hunks"][dom_name]
             if not isinstance(kinds, Mapping):
@@ -1025,22 +1760,38 @@ def render_v11_briefing_annotations(
             file_diffs[key] = rendered
             summary_lines.append(f"  [file-diff] {key} ({used}B unified diff)")
 
-    # 2. Artifact-tree per-file diffs (G-2): compare old retained tree vs quarantined new tree.
     for dom_name, tid, old_t, new_t in tree_targets:
         old_sha = old_t.get("sha256") if isinstance(old_t, Mapping) and old_t.get("state") == "present" else None
         new_sha = new_t.get("sha256") if isinstance(new_t, Mapping) and new_t.get("state") == "present" else None
         if old_sha == new_sha:
             continue
-        old_files = _load_retained_tree_files(state_dir, old_sha, None) if old_sha else {}
-        new_files = _load_retained_tree_files(state_dir, new_sha, quarantined) if new_sha else {}
-        old_files = old_files or {}
-        new_files = new_files or {}
+        old_files: dict[str, tuple[int, str, bytes | None]] = {}
+        new_files: dict[str, tuple[int, str, bytes | None]] = {}
+        if old_sha:
+            o_loc = _load_tree_tar_path_for_diff(state_dir, old_sha, None)
+            if o_loc is not None:
+                old_files = _read_bounded_tree_members_for_diff(o_loc[0], o_loc[1], old_sha.split(":", 1)[1], o_loc[2]) or {}
+        if new_sha:
+            n_loc = _load_tree_tar_path_for_diff(state_dir, new_sha, quarantined)
+            if n_loc is not None:
+                new_files = _read_bounded_tree_members_for_diff(n_loc[0], n_loc[1], new_sha.split(":", 1)[1], n_loc[2]) or {}
         per_rel: dict[str, str] = {}
         for rel in sorted(set(old_files) | set(new_files)):
-            ob = old_files.get(rel)
-            nb = new_files.get(rel)
-            if ob == nb:
+            o_ent = old_files.get(rel)
+            n_ent = new_files.get(rel)
+            if o_ent is not None and n_ent is not None and o_ent[1] == n_ent[1] and o_ent[0] == n_ent[0]:
                 continue
+            if (o_ent is not None and o_ent[2] is None) or (n_ent is not None and n_ent[2] is None):
+                o_d = f"{o_ent[0]}B sha256:{o_ent[1][:12]}" if o_ent else "absent"
+                n_d = f"{n_ent[0]}B sha256:{n_ent[1][:12]}" if n_ent else "absent"
+                msg = f"large-file {tid}/{rel}: {o_d} -> {n_d}"
+                mb = len(msg.encode("utf-8"))
+                if mb <= budget:
+                    budget -= mb
+                    per_rel[rel] = msg
+                continue
+            ob = o_ent[2] if o_ent is not None else None
+            nb = n_ent[2] if n_ent is not None else None
             rendered, used = _format_unified_diff_bounded(
                 ob, nb, label=f"{tid}/{rel}", budget_remaining=budget
             )
@@ -1052,7 +1803,7 @@ def render_v11_briefing_annotations(
             tree_diffs[tkey] = per_rel
             summary_lines.append(f"  [tree-diff] {tkey}: {len(per_rel)} changed file(s)")
 
-    # 3. Developer Link Mode `dev_path` warnings (G-4): ALWAYS label "content not bound"!
+    # G-4: Label every `dev_path` symlink with literal `"content not bound"`.
     for dom_name in sorted(prop_domains.keys()):
         if dom_name == "device-trust":
             continue
@@ -1077,10 +1828,10 @@ def render_v11_briefing_annotations(
                     f"  [dev-link] {dom_name}/{spath} -> {tgt['dev_path']} ({DEV_PATH_UNBOUND_LABEL})"
                 )
 
-    # 4. D5 generation-bound symlink sweep notices: ALWAYS label "will be removed (skipped if repointed)"!
+    # D5: Label every dropped generation-bound symlink with literal `"will be removed (skipped if repointed)"`.
     prop_declared_norm = _extract_declared_dest_norm_keys(proposed_goal)
     prior_candidates: dict[str, str] = {}
-    for p, (dom_name, _tid, _rel) in _extract_present_tree_symlinks(baseline_goal).items():
+    for p in _extract_present_tree_symlinks(baseline_goal):
         prior_candidates[_V11C.darwin_norm_key(p)] = p
     if ledger_rows is None:
         ledger_rows = read_managed_links_ledger(state_dir)
@@ -1103,7 +1854,7 @@ def render_v11_briefing_annotations(
 
 
 # ---------------------------------------------------------------------------
-# 5. Normative Darwin O_NOFOLLOW + F_GETPATH / (st_dev, st_ino) Verification
+# 5. Normative Darwin O_NOFOLLOW + F_GETPATH (1024B) / (st_dev, st_ino) Verification (H1/H3)
 # ---------------------------------------------------------------------------
 
 
@@ -1118,15 +1869,22 @@ class VerifiedParentHandle:
 
 
 def _kernel_path_from_fd(fd: int, fallback: str) -> str:
+    """Resolve kernel-canonical path of an opened directory fd on Darwin via `fcntl.F_GETPATH` (H1: fail closed!)."""
     if sys.platform == "darwin" and _F_GETPATH is not None:
-        buf = bytearray(4096)
         try:
-            fcntl.fcntl(fd, _F_GETPATH, buf)
-            raw = bytes(buf).split(b"\x00", 1)[0]
-            if raw:
-                return raw.decode("utf-8", errors="surrogateescape")
-        except OSError as exc:
+            # H1: Darwin F_GETPATH takes a 1024-byte (MAXPATHLEN) buffer and RETURNS bytes containing the NUL-terminated path!
+            res = fcntl.fcntl(fd, _F_GETPATH, b"\x00" * _DARWIN_MAXPATHLEN)
+        except (OSError, ValueError) as exc:
             raise V11Stage4Error(f"Darwin F_GETPATH failed on opened parent fd: {exc}", code="f_getpath_failed") from exc
+        if not isinstance(res, (bytes, bytearray)):
+            raise V11Stage4Error("Darwin F_GETPATH returned non-bytes result", code="f_getpath_failed")
+        raw = bytes(res).split(b"\x00", 1)[0]
+        if not raw:
+            raise V11Stage4Error("Darwin F_GETPATH returned empty path", code="f_getpath_failed")
+        decoded = raw.decode("utf-8", errors="surrogateescape")
+        if not decoded.startswith("/"):
+            raise V11Stage4Error(f"Darwin F_GETPATH returned non-absolute path {decoded!r}", code="f_getpath_failed")
+        return decoded
     return fallback
 
 
@@ -1146,23 +1904,26 @@ def open_parent_nofollow_verified(
     Refuses:
       - Any symlink in ANY intermediate parent component (defeats `~/foo -> ~/.ssh`).
       - Any resolved kernel path targeting validator state directories or their ancestors.
-      - Any resolved kernel path that escalates into a privileged path when `allow_privileged=False`.
+      - Any resolved kernel path that targets a privileged surface when `allow_privileged=False`,
+        OR that escalates from a syntactically ordinary `dest_path` to a privileged kernel path (H3)!
     """
     if not _V11C.is_valid_non_root_abs_path(dest_path) or _V11C.is_darwin_unresolved_alias(dest_path):
         raise V11Stage4Error(f"invalid or aliased destination path {dest_path!r}", code="invalid_path")
 
+    eff_pw = pw_dir_resolver if pw_dir_resolver is not None else default_pw_dir_resolver
     all_extra = tuple(dict.fromkeys([*extra_state_dirs, os.fspath(state_dir), os.path.realpath(os.fspath(state_dir))]))
-    if _V11C.is_validator_state_path(
-        dest_path, owner=owner, pw_dir_resolver=pw_dir_resolver, extra_state_dirs=all_extra
-    ):
+
+    if _V11C.is_validator_state_path(dest_path, owner=owner, pw_dir_resolver=eff_pw, extra_state_dirs=all_extra):
         raise V11Stage4Error(f"destination {dest_path!r} intersects validator state directory", code="validator_state_protected")
-    if not allow_privileged and _V11C.is_privileged_path(
-        dest_path, owner=owner, pw_dir_resolver=pw_dir_resolver, extra_state_dirs=all_extra
-    ):
+
+    declared_priv = _V11C.is_privileged_path(dest_path, owner=owner, pw_dir_resolver=eff_pw, extra_state_dirs=all_extra)
+    if not allow_privileged and declared_priv:
         raise V11Stage4Error(
             f"destination {dest_path!r} targets privileged surface while allow_privileged=False (R20)",
             code="aliased_privileged_path",
         )
+    # H3: An entry declared at an ordinary path may NEVER escalate to a privileged kernel path!
+    effective_allow_priv = bool(allow_privileged and declared_priv)
 
     parts = dest_path.strip("/").split("/")
     parent_parts = parts[:-1]
@@ -1173,7 +1934,7 @@ def open_parent_nofollow_verified(
     cur_fd = os.open("/", _O_DIR_NOFOLLOW)
     walked: list[str] = []
     try:
-        for idx, comp in enumerate(parent_parts):
+        for comp in parent_parts:
             try:
                 nxt_fd = os.open(comp, _O_DIR_NOFOLLOW, dir_fd=cur_fd)
             except FileNotFoundError:
@@ -1185,17 +1946,17 @@ def open_parent_nofollow_verified(
                 cur_kernel = _kernel_path_from_fd(cur_fd, "/" + "/".join(walked) if walked else "/").rstrip("/") or "/"
                 next_kernel = f"{cur_kernel}/{comp}" if cur_kernel != "/" else f"/{comp}"
                 if _V11C.is_validator_state_path(
-                    next_kernel, owner=owner, pw_dir_resolver=pw_dir_resolver, extra_state_dirs=all_extra
+                    next_kernel, owner=owner, pw_dir_resolver=eff_pw, extra_state_dirs=all_extra
                 ):
                     raise V11Stage4Error(
                         f"creating parent {next_kernel!r} intersects validator state directory",
                         code="validator_state_protected",
                     )
-                if not allow_privileged and _V11C.is_privileged_path(
-                    next_kernel, owner=owner, pw_dir_resolver=pw_dir_resolver, extra_state_dirs=all_extra
+                if not effective_allow_priv and _V11C.is_privileged_path(
+                    next_kernel, owner=owner, pw_dir_resolver=eff_pw, extra_state_dirs=all_extra
                 ):
                     raise V11Stage4Error(
-                        f"creating parent {next_kernel!r} escalated to privileged surface (R20)",
+                        f"creating parent {next_kernel!r} escalated to privileged surface (R20/H3)",
                         code="aliased_privileged_path",
                     )
                 os.mkdir(comp, parent_mode, dir_fd=cur_fd)
@@ -1220,23 +1981,21 @@ def open_parent_nofollow_verified(
         kernel_parent = _kernel_path_from_fd(cur_fd, syntactic_parent).rstrip("/") or "/"
         kernel_full = f"{kernel_parent}/{leaf}" if kernel_parent != "/" else f"/{leaf}"
 
-        # Re-check kernel-canonical F_GETPATH path against validator state & privilege surface!
         if _V11C.is_validator_state_path(
-            kernel_full, owner=owner, pw_dir_resolver=pw_dir_resolver, extra_state_dirs=all_extra
+            kernel_full, owner=owner, pw_dir_resolver=eff_pw, extra_state_dirs=all_extra
         ):
             raise V11Stage4Error(
                 f"kernel-resolved path {kernel_full!r} intersects validator state directory",
                 code="validator_state_protected",
             )
-        if not allow_privileged and _V11C.is_privileged_path(
-            kernel_full, owner=owner, pw_dir_resolver=pw_dir_resolver, extra_state_dirs=all_extra
+        if not effective_allow_priv and _V11C.is_privileged_path(
+            kernel_full, owner=owner, pw_dir_resolver=eff_pw, extra_state_dirs=all_extra
         ):
             raise V11Stage4Error(
-                f"kernel-resolved path {kernel_full!r} escalated to privileged surface (R20)",
+                f"kernel-resolved path {kernel_full!r} escalated to privileged surface (R20/H3)",
                 code="aliased_privileged_path",
             )
 
-        # Verify (st_dev, st_ino) of kernel_parent matches the held dir_fd!
         try:
             k_st = os.lstat(kernel_parent)
         except OSError as exc:
@@ -1261,7 +2020,7 @@ def open_parent_nofollow_verified(
 
 
 # ---------------------------------------------------------------------------
-# 6. `managed-links.tsv` Ledger, Double-Lock, Backups, & D5 Convergent Sweep
+# 6. `managed-links.tsv` Ledger, Double-Lock, Claim-Safe Removal, Backups, & D5 Sweep
 # ---------------------------------------------------------------------------
 
 
@@ -1273,14 +2032,22 @@ class ManagedLinkRow:
     tree_sha256: str
     relpath: str
     expected_target: str
+    owner: str = ""
 
 
 def read_managed_links_ledger(state_dir: Path) -> list[ManagedLinkRow]:
-    """Read `<state_dir>/managed-links.tsv` strictly via `O_NOFOLLOW` (empty list if absent)."""
+    """Read `<state_dir>/managed-links.tsv` strictly via pinned `state_dfd` (empty list if absent)."""
     ledger_path = state_dir / "managed-links.tsv"
     if not os.path.lexists(os.fspath(ledger_path)):
         return []
-    raw = _read_regular_file_nofollow(state_dir, "managed-links.tsv", max_bytes=MAX_MANAGED_LINKS_BYTES)
+    state_dfd, _st, _mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+    try:
+        try:
+            raw = _read_regular_file_at_dfd(state_dfd, "managed-links.tsv", max_bytes=MAX_MANAGED_LINKS_BYTES)
+        except FileNotFoundError:
+            return []
+    finally:
+        os.close(state_dfd)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -1290,9 +2057,10 @@ def read_managed_links_ledger(state_dir: Path) -> list[ManagedLinkRow]:
         if not line or line.startswith("#"):
             continue
         cols = line.split("\t")
-        if len(cols) != 6:
-            raise V11Stage4Error(f"managed-links.tsv:{lineno} expected 6 tab columns", code="ledger_corrupt")
-        dest_path, domain, tree_id, tree_sha, relpath, expected_target = cols
+        if len(cols) not in (6, 7):
+            raise V11Stage4Error(f"managed-links.tsv:{lineno} expected 6 or 7 tab columns", code="ledger_corrupt")
+        dest_path, domain, tree_id, tree_sha, relpath, expected_target = cols[:6]
+        owner = cols[6] if len(cols) == 7 else ""
         if not _V11C.is_valid_non_root_abs_path(dest_path) or not _V11C.SHA256_RE.match(tree_sha):
             raise V11Stage4Error(f"managed-links.tsv:{lineno} invalid row values", code="ledger_corrupt")
         rows.append(
@@ -1303,33 +2071,47 @@ def read_managed_links_ledger(state_dir: Path) -> list[ManagedLinkRow]:
                 tree_sha256=tree_sha,
                 relpath=relpath,
                 expected_target=expected_target,
+                owner=owner,
             )
         )
     return rows
 
 
 def write_managed_links_ledger(state_dir: Path, rows: Sequence[ManagedLinkRow]) -> Path:
-    """Atomically write canonical sorted `<state_dir>/managed-links.tsv` (`0600` + fsync)."""
+    """Atomically write canonical sorted `<state_dir>/managed-links.tsv` (`0600` + fsync) via pinned `state_dfd`."""
     lines = [MANAGED_LINKS_HEADER]
     for r in sorted(rows, key=lambda x: (_V11C.darwin_norm_key(x.dest_path), x.dest_path)):
-        for field in (r.dest_path, r.domain, r.tree_id, r.tree_sha256, r.relpath, r.expected_target):
+        for field in (r.dest_path, r.domain, r.tree_id, r.tree_sha256, r.relpath, r.expected_target, r.owner):
             if "\t" in field or "\n" in field or "\r" in field:
                 raise V11Stage4Error(f"invalid control char in managed-links row {r.dest_path!r}", code="ledger_corrupt")
         lines.append(
-            f"{r.dest_path}\t{r.domain}\t{r.tree_id}\t{r.tree_sha256}\t{r.relpath}\t{r.expected_target}"
+            f"{r.dest_path}\t{r.domain}\t{r.tree_id}\t{r.tree_sha256}\t{r.relpath}\t{r.expected_target}\t{r.owner}"
         )
     data = ("\n".join(lines) + "\n").encode("utf-8")
-    return _atomic_write_bytes_in_dir(state_dir, "managed-links.tsv", data, mode=0o600)
+    state_dfd, _st, _mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+    try:
+        _atomic_write_bytes_at_dfd(state_dfd, "managed-links.tsv", data, mode=0o600)
+    finally:
+        os.close(state_dfd)
+    return state_dir / "managed-links.tsv"
 
 
-def is_target_inside_generations_root(link_target: str, state_dir: Path) -> bool:
-    """True iff `link_target` resolves strictly inside `<state_dir>/generations/sha256-<64-hex>/...`."""
+def is_target_inside_generations_root(
+    link_target: str,
+    state_dir: Path,
+    *,
+    generations_root: Path | None = None,
+) -> bool:
+    """True iff `link_target` resolves strictly inside `<generations_root>/sha256-<64-hex>/...`."""
     if not isinstance(link_target, str) or not link_target.startswith("/") or "/../" in link_target or link_target.endswith("/.."):
         return False
-    gen_roots = {
+    gen_roots: set[str] = {
         os.fspath((state_dir / "generations").resolve()).rstrip("/"),
         os.fspath(state_dir / "generations").rstrip("/"),
     }
+    if generations_root is not None:
+        gen_roots.add(os.fspath(generations_root).rstrip("/"))
+        gen_roots.add(os.fspath(generations_root.resolve()).rstrip("/"))
     for gr in gen_roots:
         prefix = gr + "/"
         if link_target.startswith(prefix):
@@ -1340,6 +2122,79 @@ def is_target_inside_generations_root(link_target: str, state_dir: Path) -> bool
     return False
 
 
+def _claim_verify_and_unlink(
+    handle: VerifiedParentHandle,
+    *,
+    expected_kind: str,  # "symlink" | "reg" | "managed_gen_symlink"
+    state_dir: Path,
+    generations_root: Path | None = None,
+    dest_label: str,
+) -> bool:
+    """TOCTOU-safe conditional removal via rename-claim -> reverify -> unlink (or non-clobbering restore on mismatch, H4).
+
+    Returns True if entry was removed, False if already absent.
+    Raises `V11Stage4Error` on type/target mismatch without destroying a concurrently swapped entry!
+    """
+    try:
+        pre_st = os.lstat(handle.leaf, dir_fd=handle.dir_fd)
+    except FileNotFoundError:
+        return False
+
+    # Fast pre-check before renaming so obvious non-matching entries are never even temporarily moved!
+    if expected_kind == "reg":
+        if not stat.S_ISREG(pre_st.st_mode):
+            raise V11Stage4Error(f"file tombstone {dest_label!r} refuses to delete non-regular entry", code="tombstone_refuses_non_file")
+    elif expected_kind in ("symlink", "managed_gen_symlink"):
+        if not stat.S_ISLNK(pre_st.st_mode):
+            raise V11Stage4Error(
+                f"symlink removal {dest_label!r} refuses to delete regular file or directory (G-6)",
+                code="tombstone_refuses_non_symlink",
+            )
+        if expected_kind == "managed_gen_symlink":
+            pre_t = os.readlink(handle.leaf, dir_fd=handle.dir_fd)
+            if not is_target_inside_generations_root(pre_t, state_dir, generations_root=generations_root):
+                raise V11Stage4Error(f"symlink {dest_label!r} repointed outside managed generations", code="symlink_repointed")
+
+    claim_name = f".tendcf-claim-{os.getpid()}-{secrets.token_hex(16)}"
+    try:
+        os.rename(handle.leaf, claim_name, src_dir_fd=handle.dir_fd, dst_dir_fd=handle.dir_fd)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise V11Stage4Error(f"cannot claim {dest_label!r} for conditional removal: {exc}", code="io_error") from exc
+
+    # Re-verify the exact claimed inode BEFORE unlinking!
+    try:
+        cst = os.lstat(claim_name, dir_fd=handle.dir_fd)
+        ok = False
+        err_code = "tombstone_refuses_non_symlink"
+        err_msg = f"concurrent entry replacement detected at {dest_label!r}"
+        if expected_kind == "reg":
+            ok = stat.S_ISREG(cst.st_mode) and cst.st_dev == pre_st.st_dev and cst.st_ino == pre_st.st_ino
+            err_code = "tombstone_refuses_non_file"
+        elif expected_kind == "symlink":
+            ok = stat.S_ISLNK(cst.st_mode) and cst.st_dev == pre_st.st_dev and cst.st_ino == pre_st.st_ino
+            err_code = "tombstone_refuses_non_symlink"
+        elif expected_kind == "managed_gen_symlink":
+            if stat.S_ISLNK(cst.st_mode) and cst.st_dev == pre_st.st_dev and cst.st_ino == pre_st.st_ino:
+                live_t = os.readlink(claim_name, dir_fd=handle.dir_fd)
+                ok = is_target_inside_generations_root(live_t, state_dir, generations_root=generations_root)
+            err_code = "symlink_repointed"
+        if not ok:
+            # Non-clobbering restore: put the swapped entry back if leaf is free; otherwise preserve at claim_name!
+            _renameat_noreplace(handle.dir_fd, claim_name, handle.dir_fd, handle.leaf)
+            _fsync_fd(handle.dir_fd)
+            raise V11Stage4Error(err_msg, code=err_code)
+        os.unlink(claim_name, dir_fd=handle.dir_fd)
+        _fsync_fd(handle.dir_fd)
+        return True
+    except V11Stage4Error:
+        raise
+    except OSError as exc:
+        _renameat_noreplace(handle.dir_fd, claim_name, handle.dir_fd, handle.leaf)
+        raise V11Stage4Error(f"conditional unlink failed for {dest_label!r}: {exc}", code="io_error") from exc
+
+
 def _backup_displaced_entry(
     state_dir: Path,
     handle: VerifiedParentHandle,
@@ -1347,17 +2202,23 @@ def _backup_displaced_entry(
     *,
     now: datetime.datetime,
 ) -> str:
-    """Atomically move displaced entry into `<state_dir>/backups/<ts>-<sha8>/` (G-5; NEVER beside destination!)."""
-    backups_root = _ensure_private_dir(state_dir, "backups", mode=0o700)
+    """Atomically move displaced entry strictly into `<state_dir>/backups/<ts>-<sha8>/` (G-5/H6/M9)."""
     ts = now.astimezone(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     tag = hashlib.sha256(dest_path.encode("utf-8")).hexdigest()[:8]
     slot_name = f"{ts}-{tag}-{secrets.token_hex(3)}"
-    slot_dir = _ensure_private_dir(backups_root, slot_name, mode=0o700)
     backup_leaf = handle.leaf
-    backup_dst = slot_dir / backup_leaf
+    backup_dst = state_dir / "backups" / slot_name / backup_leaf
 
-    slot_dfd = os.open(os.fspath(slot_dir), _O_DIR_NOFOLLOW)
+    state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+    backups_dfd: int | None = None
+    slot_dfd: int | None = None
     try:
+        backups_dfd, _bst = _open_or_create_subdir_at_dfd(
+            state_dfd, "backups", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt, label="backups"
+        )
+        slot_dfd, _sst = _open_or_create_subdir_at_dfd(
+            backups_dfd, slot_name, mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt, label=f"backups/{slot_name}"
+        )
         try:
             os.rename(handle.leaf, backup_leaf, src_dir_fd=handle.dir_fd, dst_dir_fd=slot_dfd)
             _fsync_fd(handle.dir_fd)
@@ -1366,37 +2227,82 @@ def _backup_displaced_entry(
         except OSError as exc:
             if exc.errno != errno.EXDEV:
                 raise V11Stage4Error(f"backup move failed for {dest_path!r}: {exc}", code="backup_failed") from exc
-        # Cross-device fallback (e.g. /tmp -> /var): copy safely without following symlinks, then unlink.
-        st = os.lstat(handle.leaf, dir_fd=handle.dir_fd)
-        if stat.S_ISLNK(st.st_mode):
-            raw_t = os.readlink(handle.leaf, dir_fd=handle.dir_fd)
-            os.symlink(raw_t, backup_leaf, dir_fd=slot_dfd)
-            _fsync_fd(slot_dfd)
-            os.unlink(handle.leaf, dir_fd=handle.dir_fd)
-            _fsync_fd(handle.dir_fd)
-        elif stat.S_ISREG(st.st_mode):
-            fd = os.open(handle.leaf, _O_FILE_NOFOLLOW, dir_fd=handle.dir_fd)
-            try:
-                chunks: list[bytes] = []
-                while True:
-                    c = os.read(fd, 65536)
-                    if not c:
-                        break
-                    chunks.append(c)
-                raw_data = b"".join(chunks)
-            finally:
-                os.close(fd)
-            _atomic_write_bytes_in_dir(slot_dir, backup_leaf, raw_data, mode=(st.st_mode & 0o777))
-            os.unlink(handle.leaf, dir_fd=handle.dir_fd)
-            _fsync_fd(handle.dir_fd)
-        else:
+
+        # M9: Cross-device fallback — claim entry on destination fs FIRST, then stream-copy bounded 64 KiB chunks!
+        claim_name = f".tendcf-bak-{os.getpid()}-{secrets.token_hex(12)}"
+        try:
+            os.rename(handle.leaf, claim_name, src_dir_fd=handle.dir_fd, dst_dir_fd=handle.dir_fd)
+        except OSError as exc:
+            raise V11Stage4Error(f"cross-device backup claim failed for {dest_path!r}: {exc}", code="backup_failed") from exc
+        try:
+            st = os.lstat(claim_name, dir_fd=handle.dir_fd)
+            if stat.S_ISLNK(st.st_mode):
+                raw_t = os.readlink(claim_name, dir_fd=handle.dir_fd)
+                os.symlink(raw_t, backup_leaf, dir_fd=slot_dfd)
+                _fsync_fd(slot_dfd)
+                os.unlink(claim_name, dir_fd=handle.dir_fd)
+                _fsync_fd(handle.dir_fd)
+                return os.fspath(backup_dst)
+            if stat.S_ISREG(st.st_mode):
+                if st.st_size > MAX_BACKUP_FILE_BYTES:
+                    raise V11Stage4Error(
+                        f"cross-device backup of {dest_path!r} exceeds cap {MAX_BACKUP_FILE_BYTES} bytes",
+                        code="backup_failed",
+                    )
+                src_fd = os.open(claim_name, _O_FILE_NOFOLLOW, dir_fd=handle.dir_fd)
+                tmp_dst = f".tmp-{backup_leaf}-{os.getpid()}-{secrets.token_hex(6)}"
+                wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                dst_fd = os.open(tmp_dst, wflags, 0o600, dir_fd=slot_dfd)
+                try:
+                    copied = 0
+                    while True:
+                        chunk = os.read(src_fd, 65536)
+                        if not chunk:
+                            break
+                        copied += len(chunk)
+                        if copied > MAX_BACKUP_FILE_BYTES:
+                            raise V11Stage4Error(
+                                f"cross-device backup of {dest_path!r} grew past cap {MAX_BACKUP_FILE_BYTES} bytes",
+                                code="backup_failed",
+                            )
+                        view = memoryview(chunk)
+                        off = 0
+                        while off < len(view):
+                            n = os.write(dst_fd, view[off:])
+                            if n <= 0:
+                                raise OSError(errno.EIO, "short write")
+                            off += n
+                    os.fchmod(dst_fd, st.st_mode & 0o777)
+                    _fsync_fd(dst_fd)
+                except BaseException:
+                    os.close(dst_fd)
+                    dst_fd = -1
+                    try:
+                        os.unlink(tmp_dst, dir_fd=slot_dfd)
+                    except OSError:
+                        pass
+                    raise
+                finally:
+                    os.close(src_fd)
+                    if dst_fd >= 0:
+                        os.close(dst_fd)
+                os.replace(tmp_dst, backup_leaf, src_dir_fd=slot_dfd, dst_dir_fd=slot_dfd)
+                _fsync_fd(slot_dfd)
+                os.unlink(claim_name, dir_fd=handle.dir_fd)
+                _fsync_fd(handle.dir_fd)
+                return os.fspath(backup_dst)
             raise V11Stage4Error(
                 f"cross-device backup of directory/special {dest_path!r} refused",
                 code="backup_failed",
             )
-        return os.fspath(backup_dst)
+        except BaseException:
+            _renameat_noreplace(handle.dir_fd, claim_name, handle.dir_fd, handle.leaf)
+            _fsync_fd(handle.dir_fd)
+            raise
     finally:
-        os.close(slot_dfd)
+        for fd in (slot_dfd, backups_dfd, state_dfd):
+            if fd is not None:
+                os.close(fd)
 
 
 def apply_v11_user_entries(
@@ -1405,17 +2311,31 @@ def apply_v11_user_entries(
     *,
     staged_blobs: Mapping[str, str],
     staged_trees: Mapping[str, str],
+    generations_root: Path | None = None,
     now: datetime.datetime | None = None,
     pw_dir_resolver: Callable[[str], str | None] | None = None,
+    owner_group_resolver: Callable[[str, str], tuple[int, int]] | None = None,
     extra_state_dirs: Collection[str] = (),
     allow_privileged: bool = True,
     create_missing_parents: bool = True,
     gc_keep_hashes: Collection[str] = (),
 ) -> dict[str, Any]:
-    """Apply Schema v11 `file` and `symlink` entries following strict D5 order: activate -> sweep -> ledger -> GC."""
+    """Apply Schema v11 `file` and `symlink` entries following strict D5 order: WAL -> activate -> sweep -> ledger -> GC."""
     now_dt = now or datetime.datetime.now(datetime.timezone.utc)
+    eff_pw = pw_dir_resolver if pw_dir_resolver is not None else default_pw_dir_resolver
+    eff_og = owner_group_resolver if owner_group_resolver is not None else default_owner_group_resolver
+    all_extra = tuple(
+        dict.fromkeys(
+            [
+                *extra_state_dirs,
+                *([os.fspath(generations_root), os.path.realpath(os.fspath(generations_root))] if generations_root is not None else []),
+            ]
+        )
+    )
+
     prev_rows = read_managed_links_ledger(state_dir)
     prev_by_norm = {_V11C.darwin_norm_key(r.dest_path): r for r in prev_rows}
+    live_ledger_by_norm: dict[str, ManagedLinkRow] = dict(prev_by_norm)
 
     backups_created: list[dict[str, str]] = []
     files_applied: list[str] = []
@@ -1423,261 +2343,300 @@ def apply_v11_user_entries(
     tombstones_removed: list[str] = []
     swept_links: list[str] = []
     skipped_repointed: list[str] = []
+    unresolved_sweep: list[dict[str, str]] = []
     new_ledger_rows: list[ManagedLinkRow] = []
 
     domains = goal_doc.get("domains") or {}
 
     # Phase 1: ACTIVATE declared present `file` and `symlink` entries and explicit tombstones!
-    try:
-        for dom_name in sorted(domains.keys()):
-            if dom_name == "device-trust":
-                continue
-            dom = domains[dom_name]
-            if not isinstance(dom, Mapping):
-                continue
-            entries = dom.get("entries")
-            if not isinstance(entries, Mapping):
-                continue
-            trees = entries.get("artifact-tree") or {}
-            files = entries.get("file") or {}
-            symlinks = entries.get("symlink") or {}
+    for dom_name in sorted(domains.keys()):
+        if dom_name == "device-trust":
+            continue
+        dom = domains[dom_name]
+        if not isinstance(dom, Mapping):
+            continue
+        entries = dom.get("entries")
+        if not isinstance(entries, Mapping):
+            continue
+        trees = entries.get("artifact-tree") or {}
+        files = entries.get("file") or {}
+        symlinks = entries.get("symlink") or {}
 
-            # 1a. Regular files & file tombstones
-            for fpath, fbody in sorted(files.items()):
-                st_val = fbody["state"]
-                owner = fbody.get("owner") if st_val == "present" else None
+        # 1a. Regular files & file tombstones
+        for fpath, fbody in sorted(files.items()):
+            st_val = fbody["state"]
+            owner = fbody.get("owner") if st_val == "present" else None
+            group = fbody.get("group") if st_val == "present" else None
+            target_uid: int | None = None
+            target_gid: int | None = None
+            if st_val == "present":
+                assert isinstance(owner, str) and isinstance(group, str)
+                target_uid, target_gid = eff_og(owner, group)
+            try:
                 handle = open_parent_nofollow_verified(
                     fpath,
                     state_dir=state_dir,
                     owner=owner,
-                    pw_dir_resolver=pw_dir_resolver,
-                    extra_state_dirs=extra_state_dirs,
+                    pw_dir_resolver=eff_pw,
+                    extra_state_dirs=all_extra,
                     allow_privileged=allow_privileged,
                     create_missing_parents=(create_missing_parents and st_val == "present"),
                 )
-                try:
-                    try:
-                        live_st = os.lstat(handle.leaf, dir_fd=handle.dir_fd)
-                    except FileNotFoundError:
-                        live_st = None
-
-                    if st_val == "absent":
-                        if live_st is None:
-                            continue
-                        if not stat.S_ISREG(live_st.st_mode):
-                            raise V11Stage4Error(
-                                f"file tombstone {fpath!r} refuses to delete non-regular entry",
-                                code="tombstone_refuses_non_file",
-                            )
-                        os.unlink(handle.leaf, dir_fd=handle.dir_fd)
-                        _fsync_fd(handle.dir_fd)
+            except V11Stage4Error as exc:
+                # M7: A verified missing parent means an absent tombstone is already converged!
+                if st_val == "absent" and exc.code == "missing_parent":
+                    continue
+                raise
+            try:
+                if st_val == "absent":
+                    # H4: TOCTOU-safe claim-verify-unlink for file tombstone!
+                    if _claim_verify_and_unlink(
+                        handle, expected_kind="reg", state_dir=state_dir, generations_root=generations_root, dest_label=fpath
+                    ):
                         tombstones_removed.append(fpath)
-                        continue
+                    continue
 
-                    bsha = fbody["content"]["blob"]["sha256"]
-                    bhex = bsha.split(":", 1)[1]
-                    src_path = Path(staged_blobs[bsha])
-                    payload = _read_regular_file_nofollow(src_path.parent, src_path.name, max_bytes=_V11C.MAX_FILE_BLOB_BYTES)
-                    if not hmac.compare_digest(hashlib.sha256(payload).hexdigest(), bhex):
-                        raise V11Stage4Error(f"staged blob {src_path} digest mismatch before apply", code="blob_digest_mismatch")
-                    mode_int = int(fbody["mode"], 8)
-                    if mode_int & ~0o0777:
-                        raise V11Stage4Error(f"file mode {fbody['mode']!r} violates v11 ^0[0-7]{{3}}$ cap", code="invalid_file_mode")
-                    cp = fbody["conflict_policy"]
+                assert target_uid is not None and target_gid is not None
+                bsha = fbody["content"]["blob"]["sha256"]
+                bhex = bsha.split(":", 1)[1]
+                src_path = Path(staged_blobs[bsha])
+                payload = _read_regular_file_nofollow(
+                    src_path.parent, src_path.name, max_bytes=_V11C.MAX_FILE_BLOB_BYTES, require_owned_dir=True
+                )
+                if not hmac.compare_digest(hashlib.sha256(payload).hexdigest(), bhex):
+                    raise V11Stage4Error(f"staged blob {src_path} digest mismatch before apply", code="blob_digest_mismatch")
+                mode_int = int(fbody["mode"], 8)
+                if mode_int & ~0o0777:
+                    raise V11Stage4Error(f"file mode {fbody['mode']!r} violates v11 ^0[0-7]{{3}}$ cap", code="invalid_file_mode")
+                cp = fbody["conflict_policy"]
 
-                    if live_st is not None:
-                        if stat.S_ISDIR(live_st.st_mode):
-                            if cp == "overwrite":
-                                raise V11Stage4Error(
-                                    f"conflict_policy='overwrite' refuses to replace real directory {fpath!r} (M7)",
-                                    code="overwrite_refuses_directory",
-                                )
-                            if cp == "refuse":
-                                raise V11Stage4Error(f"directory exists at {fpath!r}", code="unmanaged_target_conflict")
+                try:
+                    live_st = os.lstat(handle.leaf, dir_fd=handle.dir_fd)
+                except FileNotFoundError:
+                    live_st = None
+
+                if live_st is not None:
+                    if stat.S_ISDIR(live_st.st_mode):
+                        if cp == "overwrite":
+                            raise V11Stage4Error(
+                                f"conflict_policy='overwrite' refuses to replace real directory {fpath!r} (M7)",
+                                code="overwrite_refuses_directory",
+                            )
+                        if cp == "refuse":
+                            raise V11Stage4Error(f"directory exists at {fpath!r}", code="unmanaged_target_conflict")
+                        bpath = _backup_displaced_entry(state_dir, handle, fpath, now=now_dt)
+                        backups_created.append({"source": fpath, "backup": bpath})
+                    elif stat.S_ISREG(live_st.st_mode):
+                        live_raw = _read_regular_file_at_dfd(
+                            handle.dir_fd,
+                            handle.leaf,
+                            max_bytes=max(len(payload), _V11C.MAX_FILE_BLOB_BYTES),
+                            label=fpath,
+                        )
+                        if live_st.st_nlink == 1 and hmac.compare_digest(hashlib.sha256(live_raw).hexdigest(), bhex):
+                            # H2: Verify/apply numeric uid/gid & mode on held O_NOFOLLOW fd!
+                            if (
+                                live_st.st_uid != target_uid
+                                or live_st.st_gid != target_gid
+                                or (live_st.st_mode & 0o7777) != mode_int
+                            ):
+                                ffd_exist = os.open(handle.leaf, _O_FILE_NOFOLLOW, dir_fd=handle.dir_fd)
+                                try:
+                                    _apply_ownership_and_mode_on_fd(
+                                        ffd_exist, target_uid=target_uid, target_gid=target_gid, mode=mode_int, label=fpath
+                                    )
+                                finally:
+                                    os.close(ffd_exist)
+                            files_applied.append(fpath)
+                            continue
+                        if cp == "refuse":
+                            raise V11Stage4Error(f"existing file differs at {fpath!r}", code="unmanaged_target_conflict")
+                        if cp == "backup":
                             bpath = _backup_displaced_entry(state_dir, handle, fpath, now=now_dt)
                             backups_created.append({"source": fpath, "backup": bpath})
-                        elif stat.S_ISREG(live_st.st_mode):
-                            # Already exact match? Check content digest & mode strictly via held dir_fd.
-                            live_raw = _read_regular_file_at_dfd(
-                                handle.dir_fd,
-                                handle.leaf,
-                                max_bytes=max(len(payload), _V11C.MAX_FILE_BLOB_BYTES),
-                                label=fpath,
-                            )
-                            if live_st.st_nlink == 1 and hmac.compare_digest(hashlib.sha256(live_raw).hexdigest(), bhex):
-                                if (live_st.st_mode & 0o7777) != mode_int:
-                                    _fchmod_regular_file_at_dfd(handle.dir_fd, handle.leaf, mode_int, label=fpath)
-                                files_applied.append(fpath)
-                                continue
-                            if cp == "refuse":
-                                raise V11Stage4Error(f"existing file differs at {fpath!r}", code="unmanaged_target_conflict")
-                            if cp == "backup":
-                                bpath = _backup_displaced_entry(state_dir, handle, fpath, now=now_dt)
-                                backups_created.append({"source": fpath, "backup": bpath})
-                        else:
-                            # Existing symlink or special file at file destination
-                            if cp == "refuse":
-                                raise V11Stage4Error(f"existing non-regular entry at {fpath!r}", code="unmanaged_target_conflict")
-                            if cp == "backup":
-                                bpath = _backup_displaced_entry(state_dir, handle, fpath, now=now_dt)
-                                backups_created.append({"source": fpath, "backup": bpath})
+                    else:
+                        if cp == "refuse":
+                            raise V11Stage4Error(f"existing non-regular entry at {fpath!r}", code="unmanaged_target_conflict")
+                        if cp == "backup":
+                            bpath = _backup_displaced_entry(state_dir, handle, fpath, now=now_dt)
+                            backups_created.append({"source": fpath, "backup": bpath})
 
-                    # Atomic temp write + fchmod + fsync + replace via parent dir_fd!
-                    tmp_leaf = f".tendcf-tmp-{handle.leaf}-{os.getpid()}-{secrets.token_hex(6)}"
-                    wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-                    ffd = os.open(tmp_leaf, wflags, 0o600, dir_fd=handle.dir_fd)
+                # Atomic temp write + H2 ownership + fchmod + fsync + replace via parent dir_fd!
+                tmp_leaf = f".tendcf-tmp-{handle.leaf}-{os.getpid()}-{secrets.token_hex(6)}"
+                wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                ffd = os.open(tmp_leaf, wflags, 0o600, dir_fd=handle.dir_fd)
+                try:
+                    view = memoryview(payload)
+                    off = 0
+                    while off < len(view):
+                        n = os.write(ffd, view[off:])
+                        if n <= 0:
+                            raise OSError(errno.EIO, "short write")
+                        off += n
+                    _apply_ownership_and_mode_on_fd(
+                        ffd, target_uid=target_uid, target_gid=target_gid, mode=mode_int, label=fpath
+                    )
+                    _fsync_fd(ffd)
+                except BaseException:
                     try:
-                        view = memoryview(payload)
-                        off = 0
-                        while off < len(view):
-                            n = os.write(ffd, view[off:])
-                            if n <= 0:
-                                raise OSError(errno.EIO, "short write")
-                            off += n
-                        os.fchmod(ffd, mode_int)
-                        _fsync_fd(ffd)
-                    except BaseException:
+                        os.close(ffd)
+                    finally:
                         try:
-                            os.close(ffd)
-                        finally:
-                            try:
-                                os.unlink(tmp_leaf, dir_fd=handle.dir_fd)
-                            except OSError:
-                                pass
-                        raise
-                    os.close(ffd)
-                    os.replace(tmp_leaf, handle.leaf, src_dir_fd=handle.dir_fd, dst_dir_fd=handle.dir_fd)
-                    _fsync_fd(handle.dir_fd)
-                    files_applied.append(fpath)
-                finally:
-                    os.close(handle.dir_fd)
+                            os.unlink(tmp_leaf, dir_fd=handle.dir_fd)
+                        except OSError:
+                            pass
+                    raise
+                os.close(ffd)
+                os.replace(tmp_leaf, handle.leaf, src_dir_fd=handle.dir_fd, dst_dir_fd=handle.dir_fd)
+                _fsync_fd(handle.dir_fd)
+                files_applied.append(fpath)
+            finally:
+                os.close(handle.dir_fd)
 
-            # 1b. Symlinks & explicit symlink tombstones (G-6: removes symlinks ONLY!)
-            for spath, sbody in sorted(symlinks.items()):
-                st_val = sbody["state"]
-                owner = sbody.get("owner") if st_val == "present" else None
+        # 1b. Symlinks & explicit symlink tombstones (G-6: removes symlinks ONLY!)
+        for spath, sbody in sorted(symlinks.items()):
+            st_val = sbody["state"]
+            owner = sbody.get("owner") if st_val == "present" else None
+            group = sbody.get("group") if st_val == "present" else None
+            target_uid = None
+            target_gid = None
+            if st_val == "present":
+                assert isinstance(owner, str) and isinstance(group, str)
+                target_uid, target_gid = eff_og(owner, group)
+            try:
                 handle = open_parent_nofollow_verified(
                     spath,
                     state_dir=state_dir,
                     owner=owner,
-                    pw_dir_resolver=pw_dir_resolver,
-                    extra_state_dirs=extra_state_dirs,
+                    pw_dir_resolver=eff_pw,
+                    extra_state_dirs=all_extra,
                     allow_privileged=allow_privileged,
                     create_missing_parents=(create_missing_parents and st_val == "present"),
                 )
-                try:
-                    try:
-                        live_st = os.lstat(handle.leaf, dir_fd=handle.dir_fd)
-                    except FileNotFoundError:
-                        live_st = None
-
-                    if st_val == "absent":
-                        if live_st is None:
-                            continue
-                        if not stat.S_ISLNK(live_st.st_mode):
-                            raise V11Stage4Error(
-                                f"symlink tombstone {spath!r} refuses to delete regular file or directory (G-6)",
-                                code="tombstone_refuses_non_symlink",
-                            )
-                        os.unlink(handle.leaf, dir_fd=handle.dir_fd)
-                        _fsync_fd(handle.dir_fd)
+            except V11Stage4Error as exc:
+                # M7: Verified missing parent means absent symlink tombstone is already converged!
+                if st_val == "absent" and exc.code == "missing_parent":
+                    continue
+                raise
+            try:
+                if st_val == "absent":
+                    # H4: TOCTOU-safe claim-verify-unlink for G-6 symlink tombstone!
+                    if _claim_verify_and_unlink(
+                        handle, expected_kind="symlink", state_dir=state_dir, generations_root=generations_root, dest_label=spath
+                    ):
                         tombstones_removed.append(spath)
-                        continue
+                    continue
 
-                    tgt = sbody["target"]
-                    cp = sbody["conflict_policy"]
-                    is_tree_link = "tree" in tgt
-                    if is_tree_link:
-                        tid = tgt["tree"]
-                        relpath = tgt["relpath"]
-                        tsha = trees[tid]["sha256"]
-                        gen_dir = staged_trees[tsha].rstrip("/")
-                        expected_target = f"{gen_dir}/{relpath}"
-                    else:
-                        tid = ""
-                        relpath = ""
-                        tsha = ""
-                        expected_target = tgt["dev_path"]
+                assert target_uid is not None and target_gid is not None and isinstance(owner, str)
+                tgt = sbody["target"]
+                cp = sbody["conflict_policy"]
+                is_tree_link = "tree" in tgt
+                if is_tree_link:
+                    tid = tgt["tree"]
+                    relpath = tgt["relpath"]
+                    tsha = trees[tid]["sha256"]
+                    gen_dir = staged_trees[tsha].rstrip("/")
+                    # Verify generation directory is traversable by declared non-root owner!
+                    trav_ok, trav_reason = _check_user_can_traverse_path(
+                        Path(gen_dir), target_uid=target_uid, target_gid=target_gid
+                    )
+                    if not trav_ok:
+                        raise V11Stage4Error(
+                            f"generation dir {gen_dir!r} is not traversable by {owner}:{group}: {trav_reason} "
+                            "(configure --generations-root outside 0700 state_dir for cross-user links)",
+                            code="generation_not_traversable",
+                        )
+                    expected_target = f"{gen_dir}/{relpath}"
+                else:
+                    tid = ""
+                    relpath = ""
+                    tsha = ""
+                    expected_target = tgt["dev_path"]
 
-                    norm_s = _V11C.darwin_norm_key(spath)
-                    if live_st is not None:
-                        if stat.S_ISDIR(live_st.st_mode):
-                            if cp == "overwrite":
-                                raise V11Stage4Error(
-                                    f"conflict_policy='overwrite' refuses to replace real directory {spath!r} (M7)",
-                                    code="overwrite_refuses_directory",
-                                )
-                            if cp == "refuse":
-                                raise V11Stage4Error(f"real directory exists at symlink {spath!r}", code="unmanaged_target_conflict")
-                            bpath = _backup_displaced_entry(state_dir, handle, spath, now=now_dt)
-                            backups_created.append({"source": spath, "backup": bpath})
-                        elif stat.S_ISLNK(live_st.st_mode):
-                            live_target = os.readlink(handle.leaf, dir_fd=handle.dir_fd)
-                            if live_target == expected_target:
-                                symlinks_applied.append(spath)
-                                if is_tree_link:
-                                    new_ledger_rows.append(
-                                        ManagedLinkRow(spath, dom_name, tid, tsha, relpath, expected_target)
-                                    )
-                                continue
-                            # Double-lock check for conflict_policy='refuse': allow seamless generation update ONLY
-                            # when BOTH ledgered AND live readlink resolves strictly inside <state_dir>/generations/sha256-*/!
-                            double_locked = (
-                                norm_s in prev_by_norm and is_target_inside_generations_root(live_target, state_dir)
+                norm_s = _V11C.darwin_norm_key(spath)
+                try:
+                    live_st = os.lstat(handle.leaf, dir_fd=handle.dir_fd)
+                except FileNotFoundError:
+                    live_st = None
+
+                if live_st is not None:
+                    if stat.S_ISDIR(live_st.st_mode):
+                        if cp == "overwrite":
+                            raise V11Stage4Error(
+                                f"conflict_policy='overwrite' refuses to replace real directory {spath!r} (M7)",
+                                code="overwrite_refuses_directory",
                             )
-                            if not double_locked:
-                                if cp == "refuse":
-                                    raise V11Stage4Error(
-                                        f"unmanaged or repointed symlink at {spath!r} (-> {live_target!r})",
-                                        code="unmanaged_target_conflict",
-                                    )
-                                if cp == "backup":
-                                    bpath = _backup_displaced_entry(state_dir, handle, spath, now=now_dt)
-                                    backups_created.append({"source": spath, "backup": bpath})
-                        else:
-                            # Regular file or special entry at symlink path
+                        if cp == "refuse":
+                            raise V11Stage4Error(f"real directory exists at symlink {spath!r}", code="unmanaged_target_conflict")
+                        bpath = _backup_displaced_entry(state_dir, handle, spath, now=now_dt)
+                        backups_created.append({"source": spath, "backup": bpath})
+                    elif stat.S_ISLNK(live_st.st_mode):
+                        live_target = os.readlink(handle.leaf, dir_fd=handle.dir_fd)
+                        if live_target == expected_target:
+                            _apply_symlink_ownership_at_dfd(
+                                handle.dir_fd, handle.leaf, target_uid=target_uid, target_gid=target_gid, label=spath
+                            )
+                            symlinks_applied.append(spath)
+                            if is_tree_link:
+                                row = ManagedLinkRow(spath, dom_name, tid, tsha, relpath, expected_target, owner)
+                                new_ledger_rows.append(row)
+                                live_ledger_by_norm[norm_s] = row
+                            continue
+                        double_locked = norm_s in prev_by_norm and is_target_inside_generations_root(
+                            live_target, state_dir, generations_root=generations_root
+                        )
+                        if not double_locked:
                             if cp == "refuse":
-                                raise V11Stage4Error(f"existing file at symlink path {spath!r}", code="unmanaged_target_conflict")
+                                raise V11Stage4Error(
+                                    f"unmanaged or repointed symlink at {spath!r} (-> {live_target!r})",
+                                    code="unmanaged_target_conflict",
+                                )
                             if cp == "backup":
                                 bpath = _backup_displaced_entry(state_dir, handle, spath, now=now_dt)
                                 backups_created.append({"source": spath, "backup": bpath})
+                    else:
+                        if cp == "refuse":
+                            raise V11Stage4Error(f"existing file at symlink path {spath!r}", code="unmanaged_target_conflict")
+                        if cp == "backup":
+                            bpath = _backup_displaced_entry(state_dir, handle, spath, now=now_dt)
+                            backups_created.append({"source": spath, "backup": bpath})
 
-                    tmp_lnk = f".tendcf-lnk-{handle.leaf}-{os.getpid()}-{secrets.token_hex(6)}"
-                    os.symlink(expected_target, tmp_lnk, dir_fd=handle.dir_fd)
+                # H7: WAL — persist generation-bound link intent into managed-links.tsv BEFORE publishing os.replace!
+                planned_row: ManagedLinkRow | None = None
+                if is_tree_link:
+                    planned_row = ManagedLinkRow(spath, dom_name, tid, tsha, relpath, expected_target, owner)
+                    live_ledger_by_norm[norm_s] = planned_row
+                    write_managed_links_ledger(state_dir, list(live_ledger_by_norm.values()))
+
+                tmp_lnk = f".tendcf-lnk-{handle.leaf}-{os.getpid()}-{secrets.token_hex(6)}"
+                os.symlink(expected_target, tmp_lnk, dir_fd=handle.dir_fd)
+                try:
+                    _apply_symlink_ownership_at_dfd(
+                        handle.dir_fd, tmp_lnk, target_uid=target_uid, target_gid=target_gid, label=spath
+                    )
+                    os.replace(tmp_lnk, handle.leaf, src_dir_fd=handle.dir_fd, dst_dir_fd=handle.dir_fd)
+                    _fsync_fd(handle.dir_fd)
+                except BaseException:
                     try:
-                        os.replace(tmp_lnk, handle.leaf, src_dir_fd=handle.dir_fd, dst_dir_fd=handle.dir_fd)
-                        _fsync_fd(handle.dir_fd)
-                    except BaseException:
-                        try:
-                            os.unlink(tmp_lnk, dir_fd=handle.dir_fd)
-                        except OSError:
-                            pass
-                        raise
-                    symlinks_applied.append(spath)
-                    if is_tree_link:
-                        new_ledger_rows.append(
-                            ManagedLinkRow(spath, dom_name, tid, tsha, relpath, expected_target)
-                        )
-                finally:
-                    os.close(handle.dir_fd)
+                        os.unlink(tmp_lnk, dir_fd=handle.dir_fd)
+                    except OSError:
+                        pass
+                    raise
+                symlinks_applied.append(spath)
+                if planned_row is not None:
+                    new_ledger_rows.append(planned_row)
+            finally:
+                os.close(handle.dir_fd)
 
-    except BaseException:
-        if new_ledger_rows:
-            partial_norm = {_V11C.darwin_norm_key(r.dest_path): r for r in new_ledger_rows}
-            partial_union = list(new_ledger_rows) + [r for nk, r in prev_by_norm.items() if nk not in partial_norm]
-            try:
-                write_managed_links_ledger(state_dir, partial_union)
-            except Exception:
-                pass
-        raise
-
-    # Record union ledger BEFORE sweep so a crash mid-sweep stays convergent on retry (D5)!
+    # Ensure union ledger is durable before sweep.
     new_by_norm = {_V11C.darwin_norm_key(r.dest_path): r for r in new_ledger_rows}
     declared_dest_norm = _extract_declared_dest_norm_keys(goal_doc)
     union_rows = list(new_ledger_rows) + [r for nk, r in prev_by_norm.items() if nk not in new_by_norm]
     write_managed_links_ledger(state_dir, union_rows)
 
-    # Phase 2: SWEEP dropped generation-bound symlinks (`prev \ declared`, double-locked by live readlink!)
+    # Phase 2: SWEEP dropped generation-bound symlinks (`prev \ declared`, double-locked & TOCTOU-safe, H4/M3)!
+    retained_unresolved_rows: list[ManagedLinkRow] = []
+    unresolved_tree_shas: set[str] = set()
     for nk, old_row in sorted(prev_by_norm.items()):
         if nk in new_by_norm or nk in declared_dest_norm:
             continue
@@ -1685,40 +2644,51 @@ def apply_v11_user_entries(
             handle = open_parent_nofollow_verified(
                 old_row.dest_path,
                 state_dir=state_dir,
-                pw_dir_resolver=pw_dir_resolver,
-                extra_state_dirs=extra_state_dirs,
+                owner=(old_row.owner or None),
+                pw_dir_resolver=eff_pw,
+                extra_state_dirs=all_extra,
                 allow_privileged=allow_privileged,
                 create_missing_parents=False,
             )
-        except V11Stage4Error:
-            skipped_repointed.append(old_row.dest_path)
+        except V11Stage4Error as exc:
+            # M3: ONLY `missing_parent` proves absence! Any other failure retains the row & its target generation!
+            if exc.code == "missing_parent":
+                continue
+            retained_unresolved_rows.append(old_row)
+            unresolved_tree_shas.add(old_row.tree_sha256)
+            unresolved_sweep.append({"path": old_row.dest_path, "code": exc.code, "detail": exc.detail})
             continue
         try:
             try:
-                live_st = os.lstat(handle.leaf, dir_fd=handle.dir_fd)
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISLNK(live_st.st_mode):
-                skipped_repointed.append(old_row.dest_path)
-                continue
-            live_target = os.readlink(handle.leaf, dir_fd=handle.dir_fd)
-            if not is_target_inside_generations_root(live_target, state_dir):
-                # Operator repointed symlink outside managed generations: SKIP (never delete!).
-                skipped_repointed.append(old_row.dest_path)
-                continue
-            os.unlink(handle.leaf, dir_fd=handle.dir_fd)
-            _fsync_fd(handle.dir_fd)
-            swept_links.append(old_row.dest_path)
+                removed = _claim_verify_and_unlink(
+                    handle,
+                    expected_kind="managed_gen_symlink",
+                    state_dir=state_dir,
+                    generations_root=generations_root,
+                    dest_label=old_row.dest_path,
+                )
+                if removed:
+                    swept_links.append(old_row.dest_path)
+            except V11Stage4Error as exc:
+                if exc.code in ("symlink_repointed", "tombstone_refuses_non_symlink"):
+                    # Operator repointed or replaced with non-symlink: proven no longer pointing into generations -> SKIP!
+                    skipped_repointed.append(old_row.dest_path)
+                else:
+                    retained_unresolved_rows.append(old_row)
+                    unresolved_tree_shas.add(old_row.tree_sha256)
+                    unresolved_sweep.append({"path": old_row.dest_path, "code": exc.code, "detail": exc.detail})
         finally:
             os.close(handle.dir_fd)
 
-    # Phase 3: Commit active ledger rows & GC unreferenced generations/blobs!
-    write_managed_links_ledger(state_dir, new_ledger_rows)
+    # Phase 3: Commit active + retained-unresolved ledger rows & GC unreferenced generations/blobs (H8/M3)!
+    final_ledger_rows = list(new_ledger_rows) + retained_unresolved_rows
+    write_managed_links_ledger(state_dir, final_ledger_rows)
     keep_blobs, keep_trees = _collect_goal_v11_refs(goal_doc)
     gc_result = gc_v11_content_store(
         state_dir,
         keep_blob_shas=set(keep_blobs.keys()) | set(gc_keep_hashes),
-        keep_tree_shas=set(keep_trees.keys()) | set(gc_keep_hashes),
+        keep_tree_shas=set(keep_trees.keys()) | set(gc_keep_hashes) | unresolved_tree_shas,
+        generations_root=generations_root,
     )
 
     return {
@@ -1727,6 +2697,8 @@ def apply_v11_user_entries(
         "tombstones_removed": tombstones_removed,
         "swept_links": swept_links,
         "skipped_repointed": skipped_repointed,
+        "unresolved_sweep": unresolved_sweep,
+        "sweep_complete": not bool(unresolved_sweep),
         "backups_created": backups_created,
         "gc": gc_result,
     }
@@ -1737,42 +2709,88 @@ def gc_v11_content_store(
     *,
     keep_blob_shas: Collection[str],
     keep_tree_shas: Collection[str],
+    generations_root: Path | None = None,
 ) -> dict[str, list[str]]:
-    """Garbage-collect unreferenced `<state_dir>/generations/sha256-*/`, `trees/`, and `blobs/`."""
+    """Mount-aware, descriptor-only GC of unreferenced generations, trees, and blobs (H5/H8)."""
     keep_blob_hex = {s.split(":", 1)[1] if ":" in s else s for s in keep_blob_shas}
     keep_tree_hex = {s.split(":", 1)[1] if ":" in s else s for s in keep_tree_shas}
     removed_gens: list[str] = []
     removed_blobs: list[str] = []
 
-    gens_root = state_dir / "generations"
-    if os.path.isdir(os.fspath(gens_root)) and not os.path.islink(os.fspath(gens_root)):
-        for name in sorted(os.listdir(os.fspath(gens_root))):
-            m = GEN_DIR_BASENAME_RE.match(name)
-            if m and m.group(1) not in keep_tree_hex:
-                _rmtree_readonly_safe(gens_root / name)
-                removed_gens.append(name)
-
-    trees_root = state_dir / "trees"
-    if os.path.isdir(os.fspath(trees_root)) and not os.path.islink(os.fspath(trees_root)):
-        for name in sorted(os.listdir(os.fspath(trees_root))):
-            if name.startswith("sha256-") and name.endswith(".tar"):
-                hex_part = name[len("sha256-") : -len(".tar")]
-                if hex_part not in keep_tree_hex:
-                    try:
-                        os.unlink(os.fspath(trees_root / name))
-                    except OSError:
-                        pass
-
-    blobs_root = state_dir / "blobs"
-    if os.path.isdir(os.fspath(blobs_root)) and not os.path.islink(os.fspath(blobs_root)):
-        for name in sorted(os.listdir(os.fspath(blobs_root))):
-            m = BLOB_BASENAME_RE.match(name)
-            if m and m.group(1) not in keep_blob_hex:
+    state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+    try:
+        # 1. Generations GC
+        if generations_root is not None and os.path.isdir(os.fspath(generations_root)):
+            g_dfd, g_st, g_mnt = _open_trusted_root_dfd(generations_root, label="generations_root")
+            try:
+                for name in sorted(os.listdir(g_dfd)):
+                    m = GEN_DIR_BASENAME_RE.match(name)
+                    if m and m.group(1) not in keep_tree_hex:
+                        if _rmtree_at_dfd_readonly(g_dfd, name, expected_dev=g_st.st_dev, expected_mnt_id=g_mnt):
+                            removed_gens.append(name)
+            finally:
+                os.close(g_dfd)
+        else:
+            try:
+                g_dfd, g_st = _open_or_create_subdir_at_dfd(
+                    state_dfd, "generations", mode=0o755, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
+                    label="generations", create=False,
+                )
+            except V11Stage4Error:
+                g_dfd = -1
+            if g_dfd >= 0:
                 try:
-                    os.unlink(os.fspath(blobs_root / name))
-                    removed_blobs.append(name)
-                except OSError:
-                    pass
+                    for name in sorted(os.listdir(g_dfd)):
+                        m = GEN_DIR_BASENAME_RE.match(name)
+                        if m and m.group(1) not in keep_tree_hex:
+                            if _rmtree_at_dfd_readonly(g_dfd, name, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt):
+                                removed_gens.append(name)
+                finally:
+                    os.close(g_dfd)
+
+        # 2. Retained tree tars GC
+        try:
+            t_dfd, _tst = _open_or_create_subdir_at_dfd(
+                state_dfd, "trees", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
+                label="trees", create=False,
+            )
+        except V11Stage4Error:
+            t_dfd = -1
+        if t_dfd >= 0:
+            try:
+                for name in sorted(os.listdir(t_dfd)):
+                    if name.startswith("sha256-") and name.endswith(".tar"):
+                        hex_part = name[len("sha256-") : -len(".tar")]
+                        if hex_part not in keep_tree_hex:
+                            try:
+                                os.unlink(name, dir_fd=t_dfd)
+                            except OSError:
+                                pass
+            finally:
+                os.close(t_dfd)
+
+        # 3. Blobs GC
+        try:
+            b_dfd, _bst = _open_or_create_subdir_at_dfd(
+                state_dfd, "blobs", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
+                label="blobs", create=False,
+            )
+        except V11Stage4Error:
+            b_dfd = -1
+        if b_dfd >= 0:
+            try:
+                for name in sorted(os.listdir(b_dfd)):
+                    m = BLOB_BASENAME_RE.match(name)
+                    if m and m.group(1) not in keep_blob_hex:
+                        try:
+                            os.unlink(name, dir_fd=b_dfd)
+                            removed_blobs.append(name)
+                        except OSError:
+                            pass
+            finally:
+                os.close(b_dfd)
+    finally:
+        os.close(state_dfd)
 
     return {"removed_generations": removed_gens, "removed_blobs": removed_blobs}
 
@@ -1786,7 +2804,9 @@ def run_v11_doctor(
     state_dir: Path,
     *,
     goal_doc: Mapping[str, Any],
+    generations_root: Path | None = None,
     pw_dir_resolver: Callable[[str], str | None] | None = None,
+    owner_group_resolver: Callable[[str, str], tuple[int, int]] | None = None,
     extra_state_dirs: Collection[str] = (),
 ) -> dict[str, Any]:
     """Strictly read-only audit of live disk state vs active v11 goal, `managed-links.tsv`, and `link-writer` claims.
@@ -1795,13 +2815,24 @@ def run_v11_doctor(
     Returns `{"status": "ok" | "findings", "findings": [...]}` (caller maps to exit 0 / 1).
     """
     findings: list[dict[str, str]] = []
+    eff_pw = pw_dir_resolver if pw_dir_resolver is not None else default_pw_dir_resolver
+    eff_og = owner_group_resolver if owner_group_resolver is not None else default_owner_group_resolver
+    eff_gens_root = generations_root if generations_root is not None else (state_dir / "generations")
+    all_extra = tuple(
+        dict.fromkeys(
+            [
+                *extra_state_dirs,
+                *([os.fspath(generations_root), os.path.realpath(os.fspath(generations_root))] if generations_root is not None else []),
+            ]
+        )
+    )
     ledger_rows = read_managed_links_ledger(state_dir)
 
     domains = goal_doc.get("domains") or {}
     declared_norm_paths: set[str] = set()
     declared_present_tree_links: set[str] = set()
     all_link_writers: list[str] = []
-    comprehensive_watched_dirs: dict[str, str] = {}  # norm_dir -> syntactic_dir
+    comprehensive_watched_dirs: dict[str, str] = {}
 
     for dom_name in sorted(domains.keys()):
         if dom_name == "device-trust":
@@ -1830,8 +2861,8 @@ def run_v11_doctor(
                     fpath,
                     state_dir=state_dir,
                     owner=fbody.get("owner") if fbody.get("state") == "present" else None,
-                    pw_dir_resolver=pw_dir_resolver,
-                    extra_state_dirs=extra_state_dirs,
+                    pw_dir_resolver=eff_pw,
+                    extra_state_dirs=all_extra,
                     allow_privileged=True,
                     create_missing_parents=False,
                 )
@@ -1855,6 +2886,20 @@ def run_v11_doctor(
                     continue
                 if st.st_nlink != 1:
                     findings.append({"code": "hardlinked_entry", "domain": dom_name, "path": fpath, "detail": f"regular file has st_nlink={st.st_nlink} != 1"})
+                # H2: Verify numeric uid/gid!
+                try:
+                    exp_uid, exp_gid = eff_og(fbody["owner"], fbody["group"])
+                    if st.st_uid != exp_uid or st.st_gid != exp_gid:
+                        findings.append(
+                            {
+                                "code": "ownership_mismatch",
+                                "domain": dom_name,
+                                "path": fpath,
+                                "detail": f"live owner {st.st_uid}:{st.st_gid} != expected {exp_uid}:{exp_gid} ({fbody['owner']}:{fbody['group']})",
+                            }
+                        )
+                except V11Stage4Error as exc:
+                    findings.append({"code": exc.code, "domain": dom_name, "path": fpath, "detail": exc.detail})
                 exp_mode = int(fbody["mode"], 8)
                 if (st.st_mode & 0o7777) != exp_mode:
                     findings.append(
@@ -1887,8 +2932,8 @@ def run_v11_doctor(
                     spath,
                     state_dir=state_dir,
                     owner=sbody.get("owner") if sbody.get("state") == "present" else None,
-                    pw_dir_resolver=pw_dir_resolver,
-                    extra_state_dirs=extra_state_dirs,
+                    pw_dir_resolver=eff_pw,
+                    extra_state_dirs=all_extra,
                     allow_privileged=True,
                     create_missing_parents=False,
                 )
@@ -1905,17 +2950,39 @@ def run_v11_doctor(
                         findings.append({"code": "missing_entry", "domain": dom_name, "path": spath, "detail": "declared symlink is absent"})
                     continue
                 if sbody.get("state") == "absent":
-                    findings.append({"code": "tombstone_present", "domain": dom_name, "path": spath, "detail": "absent symlink tombstone still exists"})
+                    detail = (
+                        "absent symlink tombstone still exists"
+                        if stat.S_ISLNK(st.st_mode)
+                        else "non-symlink entry blocks absent symlink tombstone"
+                    )
+                    findings.append({"code": "tombstone_present", "domain": dom_name, "path": spath, "detail": detail})
                     continue
                 if not stat.S_ISLNK(st.st_mode):
                     findings.append({"code": "type_mismatch", "domain": dom_name, "path": spath, "detail": "expected symlink"})
                     continue
+                # H2: Verify numeric symlink uid/gid!
+                exp_uid_s: int | None = None
+                exp_gid_s: int | None = None
+                try:
+                    exp_uid_s, exp_gid_s = eff_og(sbody["owner"], sbody["group"])
+                    if st.st_uid != exp_uid_s or st.st_gid != exp_gid_s:
+                        findings.append(
+                            {
+                                "code": "ownership_mismatch",
+                                "domain": dom_name,
+                                "path": spath,
+                                "detail": f"live symlink owner {st.st_uid}:{st.st_gid} != expected {exp_uid_s}:{exp_gid_s}",
+                            }
+                        )
+                except V11Stage4Error as exc:
+                    findings.append({"code": exc.code, "domain": dom_name, "path": spath, "detail": exc.detail})
                 live_target = os.readlink(handle.leaf, dir_fd=handle.dir_fd)
                 tgt = sbody["target"]
                 if "tree" in tgt:
                     tsha = trees[tgt["tree"]]["sha256"].split(":", 1)[1]
-                    exp_t = f"{os.fspath(state_dir / 'generations' / f'sha256-{tsha}')}/{tgt['relpath']}"
-                    exp_t_real = f"{os.fspath((state_dir / 'generations').resolve() / f'sha256-{tsha}')}/{tgt['relpath']}"
+                    exp_gen = eff_gens_root / f"sha256-{tsha}"
+                    exp_t = f"{os.fspath(exp_gen)}/{tgt['relpath']}"
+                    exp_t_real = f"{os.fspath(eff_gens_root.resolve() / f'sha256-{tsha}')}/{tgt['relpath']}"
                     if live_target not in (exp_t, exp_t_real):
                         findings.append(
                             {
@@ -1925,6 +2992,19 @@ def run_v11_doctor(
                                 "detail": f"live target {live_target!r} != expected {exp_t!r}",
                             }
                         )
+                    elif exp_uid_s is not None and exp_gid_s is not None:
+                        trav_ok, trav_reason = _check_user_can_traverse_path(
+                            exp_gen, target_uid=exp_uid_s, target_gid=exp_gid_s
+                        )
+                        if not trav_ok:
+                            findings.append(
+                                {
+                                    "code": "generation_not_traversable",
+                                    "domain": dom_name,
+                                    "path": spath,
+                                    "detail": trav_reason,
+                                }
+                            )
                 else:
                     if live_target != tgt["dev_path"]:
                         findings.append(
@@ -1947,8 +3027,9 @@ def run_v11_doctor(
             handle = open_parent_nofollow_verified(
                 row.dest_path,
                 state_dir=state_dir,
-                pw_dir_resolver=pw_dir_resolver,
-                extra_state_dirs=extra_state_dirs,
+                owner=(row.owner or None),
+                pw_dir_resolver=eff_pw,
+                extra_state_dirs=all_extra,
                 allow_privileged=True,
                 create_missing_parents=False,
             )
@@ -1961,7 +3042,7 @@ def run_v11_doctor(
                 continue
             if stat.S_ISLNK(st.st_mode):
                 live_t = os.readlink(handle.leaf, dir_fd=handle.dir_fd)
-                if is_target_inside_generations_root(live_t, state_dir):
+                if is_target_inside_generations_root(live_t, state_dir, generations_root=generations_root):
                     findings.append(
                         {
                             "code": "orphaned_managed_link",
@@ -1973,9 +3054,7 @@ def run_v11_doctor(
         finally:
             os.close(handle.dir_fd)
 
-    # Target-based comprehensive extra-entry detection (D4): report live symlinks in watched
-    # comprehensive parent dirs that point into <state_dir>/generations/sha256-*/ and are neither
-    # declared nor covered by any link-writer claim (foreign links never false-alarm!).
+    # Target-based comprehensive extra-entry detection (D4)
     for _norm_dir, wdir in sorted(comprehensive_watched_dirs.items()):
         if wdir == "/":
             continue
@@ -1983,8 +3062,8 @@ def run_v11_doctor(
             wh = open_parent_nofollow_verified(
                 f"{wdir.rstrip('/')}/.tendcf-doctor-probe",
                 state_dir=state_dir,
-                pw_dir_resolver=pw_dir_resolver,
-                extra_state_dirs=extra_state_dirs,
+                pw_dir_resolver=eff_pw,
+                extra_state_dirs=all_extra,
                 allow_privileged=True,
                 create_missing_parents=False,
             )
@@ -2008,7 +3087,7 @@ def run_v11_doctor(
                         ct = os.readlink(child, dir_fd=dfd)
                     except OSError:
                         continue
-                    if is_target_inside_generations_root(ct, state_dir):
+                    if is_target_inside_generations_root(ct, state_dir, generations_root=generations_root):
                         findings.append(
                             {
                                 "code": "extra_managed_link",

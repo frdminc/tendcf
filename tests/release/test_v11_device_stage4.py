@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import datetime
+import errno
+import grp
 import hashlib
 import importlib.util
 import io
 import json
 import os
+import pwd
 import shutil
 import stat
 import subprocess
@@ -17,6 +20,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -44,6 +48,10 @@ SEED_HOST = bytes([0x41] * 32)
 SEED_OWNER = bytes([0x42] * 32)
 HOST_KEY = "ed25519:" + _SIGNER.public_key_from_seed(SEED_HOST).hex()
 OWNER_KEY = "ed25519:" + _SIGNER.public_key_from_seed(SEED_OWNER).hex()
+CUR_UID = os.geteuid()
+CUR_GID = os.getegid()
+CUR_USER = pwd.getpwuid(CUR_UID).pw_name
+CUR_GROUP = grp.getgrgid(CUR_GID).gr_name
 
 
 def _mk_tuf_signer(seed_byte: int) -> tuple[Any, str]:
@@ -507,7 +515,9 @@ class TestV11DarwinParentGuardsAndActuation(unittest.TestCase):
                 files={
                     os.fspath(real_dir): {
                         "state": "present",
-                        "owner": "alice",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
                         "mode": "0644",
                         "conflict_policy": "overwrite",
                         "content": {"blob": {"sha256": bsha_a, "size_bytes": len(blob_a)}},
@@ -527,7 +537,9 @@ class TestV11DarwinParentGuardsAndActuation(unittest.TestCase):
                 files={
                     os.fspath(existing_f): {
                         "state": "present",
-                        "owner": "alice",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
                         "mode": "0644",
                         "conflict_policy": "backup",
                         "content": {"blob": {"sha256": bsha_a, "size_bytes": len(blob_a)}},
@@ -551,7 +563,9 @@ class TestV11DarwinParentGuardsAndActuation(unittest.TestCase):
                 files={
                     os.fspath(unmanaged): {
                         "state": "present",
-                        "owner": "alice",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
                         "mode": "0644",
                         "conflict_policy": "refuse",
                         "content": {"blob": {"sha256": bsha_a, "size_bytes": len(blob_a)}},
@@ -643,8 +657,8 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                     f_dest: {
                         "state": "present",
                         "bundle": "dotfiles",
-                        "owner": "alice",
-                        "group": "staff",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
                         "mode": "0644",
                         "conflict_policy": "refuse",
                         "content": {"blob": {"sha256": bsha1, "size_bytes": len(file_v1)}},
@@ -654,16 +668,16 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                     s_alpha: {
                         "state": "present",
                         "bundle": "dotfiles",
-                        "owner": "alice",
-                        "group": "staff",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
                         "conflict_policy": "refuse",
                         "target": {"tree": "skills", "relpath": "alpha"},
                     },
                     s_beta: {
                         "state": "present",
                         "bundle": "dotfiles",
-                        "owner": "alice",
-                        "group": "staff",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
                         "conflict_policy": "refuse",
                         "target": {"tree": "skills", "relpath": "beta"},
                     },
@@ -829,8 +843,8 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                     f_dest: {
                         "state": "present",
                         "bundle": "dotfiles",
-                        "owner": "alice",
-                        "group": "staff",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
                         "mode": "0644",
                         "conflict_policy": "overwrite",
                         "content": {"blob": {"sha256": bsha2, "size_bytes": len(file_v2)}},
@@ -840,8 +854,8 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                     s_alpha: {
                         "state": "present",
                         "bundle": "dotfiles",
-                        "owner": "alice",
-                        "group": "staff",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
                         "conflict_policy": "refuse",
                         "target": {"tree": "skills", "relpath": "alpha"},
                     },
@@ -850,8 +864,8 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                     s_dev: {
                         "state": "present",
                         "bundle": "dev-links",
-                        "owner": "alice",
-                        "group": "staff",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
                         "conflict_policy": "refuse",
                         "target": {"dev_path": os.fspath(dev_target)},
                     },
@@ -914,16 +928,16 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
             )
             self.assertEqual(acc2["status"], "applied")
 
-            # Actuate v2: updates s_alpha under double-lock, creates s_dev, sweeps s_beta, GCs gen1 & blob1!
+            # Actuate v2: updates s_alpha under double-lock, creates s_dev, sweeps s_beta!
+            # H8: Because gen/1-* is still retained under MAX_RETAINED_GENERATIONS=2, GC MUST preserve gen1 & blob1!
             app_u2 = _DV.apply_v11_user_state(state, allow_same_fs_anchor=True, now=NOW)
             self.assertEqual(app_u2["swept_links"], [s_beta])
             self.assertFalse(os.path.lexists(s_beta))
             self.assertEqual(os.readlink(s_alpha), f"{state}/generations/sha256-{tsha2.split(':', 1)[1]}/alpha")
             self.assertEqual(os.readlink(s_dev), os.fspath(dev_target))
             self.assertEqual(Path(f_dest).read_bytes(), file_v2)
-            self.assertIn(f"sha256-{tsha1.split(':', 1)[1]}", app_u2["gc"]["removed_generations"])
-            self.assertIn(f"sha256-{bsha1.split(':', 1)[1]}", app_u2["gc"]["removed_blobs"])
-            self.assertFalse((state / "generations" / f"sha256-{tsha1.split(':', 1)[1]}").exists())
+            self.assertTrue((state / "generations" / f"sha256-{tsha1.split(':', 1)[1]}").is_dir(), "H8: retained gen1 tree must survive GC")
+            self.assertTrue((state / "blobs" / f"sha256-{bsha1.split(':', 1)[1]}").is_file(), "H8: retained gen1 blob must survive GC")
 
             # 6. Drift injection + Read-only `doctor` CLI (exit 1, ZERO disk/ledger mutation)!
             #    - mutate f_dest content (content_mismatch)
@@ -970,8 +984,8 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                 policy_tar_bytes=pol,
                 trees={"sk": {"state": "present", "sha256": tsha1, "file_count": 2, "total_bytes": len(t1)}},
                 symlinks={
-                    s1: {"state": "present", "owner": "alice", "conflict_policy": "refuse", "target": {"tree": "sk", "relpath": "s1"}},
-                    s2: {"state": "present", "owner": "alice", "conflict_policy": "refuse", "target": {"tree": "sk", "relpath": "s2"}},
+                    s1: {"state": "present", "bundle": "dotfiles", "owner": CUR_USER, "group": CUR_GROUP, "conflict_policy": "refuse", "target": {"tree": "sk", "relpath": "s1"}},
+                    s2: {"state": "present", "bundle": "dotfiles", "owner": CUR_USER, "group": CUR_GROUP, "conflict_policy": "refuse", "target": {"tree": "sk", "relpath": "s2"}},
                 },
             )
             _V11S4.apply_v11_user_entries(state, goal1, staged_blobs={}, staged_trees={tsha1: os.fspath(gdir1)}, now=NOW)
@@ -1042,8 +1056,8 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                     f_missing: {
                         "state": "present",
                         "bundle": "dotfiles",
-                        "owner": "alice",
-                        "group": "staff",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
                         "mode": "0644",
                         "conflict_policy": "refuse",
                         "content": {"blob": {"sha256": bsha, "size_bytes": len(blob)}},
@@ -1051,8 +1065,8 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                     f_mode: {
                         "state": "present",
                         "bundle": "dotfiles",
-                        "owner": "alice",
-                        "group": "staff",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
                         "mode": "0644",
                         "conflict_policy": "refuse",
                         "content": {"blob": {"sha256": bsha, "size_bytes": len(blob)}},
@@ -1060,8 +1074,8 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                     f_hard: {
                         "state": "present",
                         "bundle": "dotfiles",
-                        "owner": "alice",
-                        "group": "staff",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
                         "mode": "0644",
                         "conflict_policy": "refuse",
                         "content": {"blob": {"sha256": bsha, "size_bytes": len(blob)}},
@@ -1071,8 +1085,8 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                     s_wrong: {
                         "state": "present",
                         "bundle": "dotfiles",
-                        "owner": "alice",
-                        "group": "staff",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
                         "conflict_policy": "refuse",
                         "target": {"tree": "sk", "relpath": "s1"},
                     },
@@ -1118,21 +1132,73 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
             self.assertEqual(cm.exception.code, "version_above_ceiling")
             self.assertEqual(cm.exception.exit_code, _DV.EXIT_VERSION_ABOVE_CEILING)
 
-            # 2. Isolated 4-file v9 verifier bundle (WITHOUT v11_contract.py or v11_device_stage4.py)
-            #    MUST import cleanly under `python3 -I -S -W error`, validate v9, and fail closed on v11!
+            # 2. L1: Isolated 4-file v9 verifier bundle (WITHOUT v11_contract.py or v11_device_stage4.py)
+            #    MUST import cleanly under `python3 -I -S -W error`, actually commit a signed v9 release,
+            #    re-verify active generation, run doctor (ok), AND fail closed on v11!
             bundle_dir = root / "four-file-v9"
             bundle_dir.mkdir()
             for fname in ("tendcf_validate.py", "approval_enforce.py", "projector.py", "tuf_release.py"):
                 shutil.copy2(REPO / "tools" / fname, bundle_dir / fname)
 
+            v9_goal = {
+                "schema_version": 9,
+                "host": HOST_KEY,
+                "domains": {
+                    "device-trust": {
+                        "coverage": "comprehensive",
+                        "entries": {
+                            "agent": {
+                                "tendcf-agent": {
+                                    "sha256": "sha256:" + "d" * 64,
+                                    "state": "present",
+                                    "version": "ops-v1.0.0",
+                                }
+                            },
+                            "policy-tree": {"tree": {"sha256": _sha256_pref(pol), "state": "present"}},
+                            "supervisor": {"host": {"name": "launchd", "state": "present"}},
+                            "trust-policy": {
+                                "consent": {"local_yes_required": False, "state": "present", "tier": "operator"}
+                            },
+                        },
+                    },
+                    "supervision": {
+                        "coverage": "comprehensive",
+                        "entries": {
+                            "service": {
+                                "com.tendcf.demo.main": {
+                                    "bundle": "demo",
+                                    "command": ["/usr/bin/true"],
+                                    "working_dir": "/",
+                                    "unit": {"launchd": {"domain": "system", "keep_alive": True, "run_at_load": True}},
+                                    "run_as": "demo",
+                                    "state": "present",
+                                }
+                            }
+                        },
+                    },
+                },
+            }
+            rel9 = root / "rel9"
+            _write_v11_release_dir(rel9, kr=kr, version=1, host_id="mac-v9", policy_tar_bytes=pol, goal_doc=v9_goal)
+            state_iso = root / "state-iso-v9"
+
             probe = (
-                "import importlib.util, sys\n"
+                "import datetime, importlib.util, sys\n"
                 "from pathlib import Path\n"
-                "p = Path(sys.argv[1])\n"
+                "p, rel_dir, st_dir = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])\n"
                 "spec = importlib.util.spec_from_file_location('_dv4', p / 'tendcf_validate.py')\n"
                 "mod = importlib.util.module_from_spec(spec)\n"
                 "sys.modules['_dv4'] = mod\n"
                 "spec.loader.exec_module(mod)\n"
+                "now = datetime.datetime(2026, 12, 2, 16, 0, 0, tzinfo=datetime.timezone.utc)\n"
+                "mod.init_device_state(st_dir, bootstrap_root_bytes=(rel_dir / 'root.json').read_bytes(), "
+                "host_id='mac-v9', host_key=sys.argv[4], expected_supervisor='launchd', now=now)\n"
+                "rep = mod.verify_and_apply_release(st_dir, release_source=rel_dir, now=now)\n"
+                "assert rep['status'] == 'applied', rep\n"
+                "st = mod.get_device_status(st_dir, now=now)\n"
+                "assert st['status'] == 'ok' and st['integrity_verified'] is True, st\n"
+                "doc = mod.doctor_device_state(st_dir)\n"
+                "assert doc['status'] == 'ok' and doc['schema_version'] == 9, doc\n"
                 "try:\n"
                 "    mod._get_v11_contract()\n"
                 "    raise SystemExit('expected missing_v11_contract')\n"
@@ -1146,13 +1212,483 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                 "print('STANDALONE_V9_OK')\n"
             )
             res = subprocess.run(
-                [sys.executable, "-I", "-S", "-W", "error", "-c", probe, os.fspath(bundle_dir)],
+                [sys.executable, "-I", "-S", "-W", "error", "-c", probe, os.fspath(bundle_dir), os.fspath(rel9), os.fspath(state_iso), HOST_KEY],
                 capture_output=True,
                 text=True,
                 check=False,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn("STANDALONE_V9_OK", res.stdout)
+
+
+class TestV11Stage4R2SecurityHardening(unittest.TestCase):
+    """Targeted regression tests for PR #160 R1 Astra (H1-H8, M1-M10) & codex-bot (P1/P2) findings."""
+
+    def test_h1_darwin_f_getpath_returns_real_kernel_path_not_fallback(self) -> None:
+        if sys.platform != "darwin":
+            self.skipTest("Darwin-specific F_GETPATH regression test")
+        with tempfile.TemporaryDirectory() as td:
+            real_dir = Path(td).resolve()
+            fd = os.open(os.fspath(real_dir), _V11S4._O_DIR_NOFOLLOW)
+            try:
+                got = _V11S4._kernel_path_from_fd(fd, "/deliberately/wrong/fallback")
+            finally:
+                os.close(fd)
+            self.assertEqual(got, os.fspath(real_dir))
+            self.assertNotEqual(got, "/deliberately/wrong/fallback")
+
+    def test_h2_and_codex_p1_ownership_and_generations_root_traversability(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            home = root / "home"
+            home.mkdir()
+            pol = _build_tar({"promises.cf": (0o644, b"# ok\n")}, prefix="policy/")
+            blob = b"secret\n"
+            bsha = _sha256_pref(blob)
+            (state / "blobs").mkdir(mode=0o700)
+            bpath = state / "blobs" / f"sha256-{bsha.split(':', 1)[1]}"
+            bpath.write_bytes(blob)
+
+            # 1. H2: Unprivileged caller requesting unreachable uid/gid fails closed with ownership_apply_failed!
+            goal_f = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={
+                    os.fspath(home / "priv.txt"): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "staff",
+                        "mode": "0600",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": bsha, "size_bytes": len(blob)}},
+                    }
+                },
+            )
+            with self.assertRaises(_V11S4.V11Stage4Error) as cm:
+                _V11S4.apply_v11_user_entries(
+                    state,
+                    goal_f,
+                    staged_blobs={bsha: os.fspath(bpath)},
+                    staged_trees={},
+                    owner_group_resolver=lambda _u, _g: (0, 0) if CUR_UID != 0 else (65534, 65534),
+                    now=NOW,
+                )
+            if CUR_UID != 0:
+                self.assertEqual(cm.exception.code, "ownership_apply_failed")
+
+            # 2. H2: Doctor reports ownership_mismatch when file uid/gid differs from declared owner:group!
+            live_f = home / "priv.txt"
+            live_f.write_bytes(blob)
+            os.chmod(live_f, 0o600)
+            rep_doc = _V11S4.run_v11_doctor(
+                state,
+                goal_doc=goal_f,
+                owner_group_resolver=lambda _u, _g: (CUR_UID + 1, CUR_GID),
+            )
+            self.assertIn("ownership_mismatch", {f["code"] for f in rep_doc["findings"]})
+
+            # 3. codex-bot P1 #2: Cross-user symlink into 0700 state_dir/generations fails with generation_not_traversable,
+            #    while traversable 0755 generations_root strictly outside 0700 state_dir succeeds!
+            t1 = _build_tar({"a/SKILL.md": (0o644, b"ok\n")})
+            tsha1 = _sha256_pref(t1)
+            parsed1 = _V11S4.parse_and_validate_tree_archive(
+                t1, expected_sha256=tsha1, expected_file_count=1, expected_total_bytes=len(t1)
+            )
+            gdir_priv = _V11S4.extract_tree_to_generation_dir(state, parsed1)
+            goal_sym = _build_v11_goal(
+                policy_tar_bytes=pol,
+                trees={"sk": {"state": "present", "sha256": tsha1, "file_count": 1, "total_bytes": len(t1)}},
+                symlinks={
+                    os.fspath(home / "a"): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "staff",
+                        "conflict_policy": "refuse",
+                        "target": {"tree": "sk", "relpath": "a"},
+                    }
+                },
+            )
+            with self.assertRaises(_V11S4.V11Stage4Error) as cm_trav:
+                _V11S4.apply_v11_user_entries(
+                    state,
+                    goal_sym,
+                    staged_blobs={},
+                    staged_trees={tsha1: os.fspath(gdir_priv)},
+                    owner_group_resolver=lambda _u, _g: (CUR_UID + 10, CUR_GID + 10),
+                    now=NOW,
+                )
+            self.assertEqual(cm_trav.exception.code, "generation_not_traversable")
+
+            # Now test traversable --generations-root outside 0700 state_dir!
+            kr = _make_tuf_keyring()
+            state_pub = root / "state-pub"
+            gens_pub = root / "public-generations"
+            _DV.init_device_state(
+                state_pub,
+                bootstrap_root_bytes=kr["root_v1"],
+                host_id="mac-pub",
+                host_key=HOST_KEY,
+                max_schema_version=11,
+                expected_supervisor="launchd",
+                generations_root=gens_pub,
+                now=NOW,
+            )
+            self.assertEqual(stat.S_IMODE(os.lstat(state_pub).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(gens_pub).st_mode), 0o755)
+            goal_pub = _build_v11_goal(
+                policy_tar_bytes=pol,
+                trees={"sk": {"state": "present", "sha256": tsha1, "file_count": 1, "total_bytes": len(t1)}},
+                symlinks={
+                    os.fspath(home / "a-pub"): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "conflict_policy": "refuse",
+                        "target": {"tree": "sk", "relpath": "a"},
+                    }
+                },
+                tier="operator",
+                local_yes_required=False,
+            )
+            rel_pub = root / "rel-pub"
+            _write_v11_release_dir(
+                rel_pub, kr=kr, version=1, host_id="mac-pub", policy_tar_bytes=pol, goal_doc=goal_pub, trees={tsha1: t1}
+            )
+            acc_pub = _DV.verify_and_apply_release(state_pub, release_source=rel_pub, now=NOW)
+            self.assertEqual(acc_pub["status"], "applied")
+            self.assertTrue((gens_pub / f"sha256-{tsha1.split(':', 1)[1]}" / "a" / "SKILL.md").is_file())
+            self.assertFalse((state_pub / "generations").exists())
+            app_pub = _DV.apply_v11_user_state(state_pub, now=NOW)
+            self.assertEqual(app_pub["status"], "applied")
+            self.assertEqual(os.readlink(home / "a-pub"), os.fspath(gens_pub / f"sha256-{tsha1.split(':', 1)[1]}" / "a"))
+            self.assertEqual(_DV.doctor_device_state(state_pub)["status"], "ok")
+
+    def test_h4_h5_m1_m2_m3_m4_m5_m7_m9_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            home = root / "home"
+            home.mkdir()
+            pol = _build_tar({"promises.cf": (0o644, b"# ok\n")}, prefix="policy/")
+
+            # M1: Reject world-writable mode (0666), GNU longname ('L'), and trailing non-NUL garbage!
+            ww_tar = _build_tar({"a.txt": (0o666, b"hi")})
+            with self.assertRaises(_V11S4.V11Stage4Error) as cm_ww:
+                _V11S4.parse_and_validate_tree_archive(
+                    ww_tar, expected_sha256=_sha256_pref(ww_tar), expected_file_count=1, expected_total_bytes=len(ww_tar)
+                )
+            self.assertEqual(cm_ww.exception.code, "tar_unsafe")
+
+            good_tar = _build_tar({"a.txt": (0o644, b"hi")})
+            garb_tar = good_tar[:-1] + b"X"
+            with self.assertRaises(_V11S4.V11Stage4Error) as cm_g:
+                _V11S4.parse_and_validate_tree_archive(
+                    garb_tar, expected_sha256=_sha256_pref(garb_tar), expected_file_count=1, expected_total_bytes=len(garb_tar)
+                )
+            self.assertEqual(cm_g.exception.code, "tar_unsafe")
+
+            # M2: Reject case-variant implicit parent directory spellings (`Skills/a.md` + `skills/b.md`)!
+            case_parent_tar = _build_tar({"Skills/a.md": (0o644, b"1"), "skills/b.md": (0o644, b"2")})
+            with self.assertRaises(_V11S4.V11Stage4Error) as cm_m2:
+                _V11S4.parse_and_validate_tree_archive(
+                    case_parent_tar,
+                    expected_sha256=_sha256_pref(case_parent_tar),
+                    expected_file_count=2,
+                    expected_total_bytes=len(case_parent_tar),
+                )
+            self.assertEqual(cm_m2.exception.code, "tar_unsafe")
+
+            # M4: Line-ending-only (CRLF vs LF) and trailing-newline-only diffs MUST be non-empty!
+            d_crlf, _ = _V11S4._format_unified_diff_bounded(b"a\nb\n", b"a\r\nb\r\n", label="f.txt", budget_remaining=4096)
+            self.assertTrue(d_crlf and "<CRLF>" in d_crlf, d_crlf)
+            d_nl, _ = _V11S4._format_unified_diff_bounded(b"hello\n", b"hello", label="f.txt", budget_remaining=4096)
+            self.assertTrue(d_nl and "No newline at end of file" in d_nl, d_nl)
+
+            # M5: Truncation notices strictly fit within budget_remaining!
+            big_a = "\n".join(f"line-{i}" for i in range(400)).encode("utf-8")
+            big_b = "\n".join(f"changed-{i}" for i in range(400)).encode("utf-8")
+            d_trunc, used_trunc = _V11S4._format_unified_diff_bounded(big_a, big_b, label="big.txt", budget_remaining=200)
+            self.assertLessEqual(used_trunc, 200)
+            self.assertLessEqual(len(d_trunc.encode("utf-8")), 200)
+
+            # H5: _rmtree_at_dfd_readonly deletes read-only tree WITHOUT chmodding surviving external hardlink!
+            ext_file = root / "external-survivor.txt"
+            ext_file.write_bytes(b"keep mode")
+            os.chmod(ext_file, 0o444)
+            ro_dir = root / "ro-gen"
+            ro_dir.mkdir(mode=0o700)
+            os.link(ext_file, ro_dir / "linked.txt")
+            os.chmod(ro_dir, 0o555)
+            p_dfd = os.open(os.fspath(root), _V11S4._O_DIR_NOFOLLOW)
+            try:
+                p_st = os.fstat(p_dfd)
+                ok_rm = _V11S4._rmtree_at_dfd_readonly(
+                    p_dfd, "ro-gen", expected_dev=p_st.st_dev, expected_mnt_id=_V11S4._read_linux_fd_mount_id(p_dfd)
+                )
+            finally:
+                os.close(p_dfd)
+            self.assertTrue(ok_rm)
+            self.assertFalse(ro_dir.exists())
+            self.assertEqual(stat.S_IMODE(os.lstat(ext_file).st_mode), 0o444, "H5: external hardlink mode must not change")
+
+            # M7 + codex-bot P2 #3: Absent file & symlink tombstones with missing parent succeed cleanly!
+            goal_m7 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={os.fspath(home / "no-such-dir" / "gone.txt"): {"state": "absent"}},
+                symlinks={os.fspath(home / "no-such-dir" / "gone-link"): {"state": "absent"}},
+            )
+            rep_m7 = _V11S4.apply_v11_user_entries(state, goal_m7, staged_blobs={}, staged_trees={}, now=NOW)
+            self.assertEqual(rep_m7["tombstones_removed"], [])
+
+            # M3: Guarded sweep retains ledger row & target tree when parent verification fails (symlinked parent)!
+            t1 = _build_tar({"s1/SKILL.md": (0o644, b"1")})
+            tsha1 = _sha256_pref(t1)
+            parsed1 = _V11S4.parse_and_validate_tree_archive(
+                t1, expected_sha256=tsha1, expected_file_count=1, expected_total_bytes=len(t1)
+            )
+            gdir1 = _V11S4.extract_tree_to_generation_dir(state, parsed1)
+            real_sub = home / "real-sub"
+            real_sub.mkdir()
+            sym_parent = home / "sym-parent"
+            sym_parent.symlink_to(real_sub)
+            _V11S4.write_managed_links_ledger(
+                state,
+                [_V11S4.ManagedLinkRow(os.fspath(sym_parent / "s1"), "dotfiles", "sk", tsha1, "s1", f"{gdir1}/s1", CUR_USER)],
+            )
+            rep_m3 = _V11S4.apply_v11_user_entries(
+                state, _build_v11_goal(policy_tar_bytes=pol), staged_blobs={}, staged_trees={}, now=NOW
+            )
+            self.assertFalse(rep_m3["sweep_complete"])
+            self.assertEqual(len(rep_m3["unresolved_sweep"]), 1)
+            self.assertTrue(gdir1.is_dir(), "M3: unresolved sweep row must protect its generation tree from GC")
+            self.assertEqual(len(_V11S4.read_managed_links_ledger(state)), 1)
+
+            # M9: Simulated cross-device (EXDEV) backup claims & stream-copies file cleanly!
+            exdev_f = home / "exdev.txt"
+            exdev_f.write_bytes(b"cross-device-payload\n")
+            handle = _V11S4.open_parent_nofollow_verified(os.fspath(exdev_f), state_dir=state)
+            orig_rename = os.rename
+            def _fake_exdev(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+                if src_dir_fd != dst_dir_fd:
+                    raise OSError(errno.EXDEV, "Invalid cross-device link")
+                return orig_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+            try:
+                with mock.patch.object(os, "rename", side_effect=_fake_exdev):
+                    bak_str = _V11S4._backup_displaced_entry(state, handle, os.fspath(exdev_f), now=NOW)
+            finally:
+                os.close(handle.dir_fd)
+            self.assertFalse(exdev_f.exists())
+            self.assertEqual(Path(bak_str).read_bytes(), b"cross-device-payload\n")
+
+    def test_m6_ordinary_v11_accept_without_briefing_sha_m8_bundle_inventory_and_m10_readoption_scope(self) -> None:
+        kr = _make_tuf_keyring()
+        pol = _build_tar({"promises.cf": (0o644, b"# ok\n")}, prefix="policy/")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            state = root / "state"
+            anchor = root / "anchor.json"
+            _DV.init_device_state(
+                state,
+                bootstrap_root_bytes=kr["root_v1"],
+                host_id="mac-m6",
+                host_key=HOST_KEY,
+                max_schema_version=11,
+                expected_supervisor="launchd",
+                bootstrap_owner_keys=(OWNER_KEY,),
+                rollback_anchor_path=anchor,
+                now=NOW,
+            )
+            # M10: First adopt v9 baseline with a service, then re-adopt v11 changing that service!
+            v9_base = {
+                "schema_version": 9,
+                "host": HOST_KEY,
+                "domains": {
+                    "device-trust": {
+                        "coverage": "comprehensive",
+                        "entries": {
+                            "advisor-key": {OWNER_KEY: {"role": "owner", "state": "present"}},
+                            "agent": {"tendcf-agent": {"sha256": "sha256:" + "d" * 64, "state": "present", "version": "ops-v1.0.0"}},
+                            "policy-tree": {"tree": {"sha256": _sha256_pref(pol), "state": "present"}},
+                            "supervisor": {"host": {"name": "launchd", "state": "present"}},
+                            "trust-policy": {"consent": {"local_yes_required": True, "state": "present", "tier": "consented"}},
+                        },
+                    },
+                    "supervision": {
+                        "coverage": "comprehensive",
+                        "entries": {
+                            "service": {
+                                "com.tendcf.demo.main": {
+                                    "bundle": "demo",
+                                    "command": ["/usr/bin/old-demo"],
+                                    "working_dir": "/",
+                                    "unit": {"launchd": {"domain": "system", "keep_alive": True, "run_at_load": True}},
+                                    "run_as": "demo",
+                                    "state": "present",
+                                }
+                            }
+                        },
+                    },
+                },
+            }
+            rel_v9 = root / "rel-v9"
+            _write_v11_release_dir(rel_v9, kr=kr, version=1, host_id="mac-m6", policy_tar_bytes=pol, goal_doc=v9_base)
+            p1 = _DV.propose_release(
+                state, release_source=rel_v9, confirmed_domains=["device-trust", "supervision"], allow_same_fs_anchor=True, now=NOW
+            )
+            r1 = _sign_approval_record(
+                {
+                    "schema_version": 9,
+                    "record_kind": "per-change",
+                    "host": HOST_KEY,
+                    "signer": OWNER_KEY,
+                    "sig_alg": "ed25519",
+                    "nonce": p1["nonce"],
+                    "approval_seq": 1,
+                    "proposed_sha256": p1["proposed_sha256"],
+                    "verdict": "accept",
+                    "ceremony_class": "baseline",
+                },
+                SEED_OWNER,
+            )
+            _DV.accept_release(
+                state, release_source=rel_v9, record_bytes=r1, confirmed_domains=["device-trust", "supervision"],
+                allow_same_fs_anchor=True, now=NOW,
+            )
+
+            # M8: A v9 bundle smuggling a targets/blobs/* file MUST be refused!
+            b_v9_bad = io.BytesIO()
+            good_b9 = _DV.bundle_host_release(rel_v9, host_id="mac-m6")
+            with tarfile.open(fileobj=io.BytesIO(good_b9), mode="r:") as src_tf, tarfile.open(
+                fileobj=b_v9_bad, mode="w", format=tarfile.USTAR_FORMAT
+            ) as dst_tf:
+                for m in src_tf.getmembers():
+                    ef = src_tf.extractfile(m)
+                    assert ef is not None
+                    dst_tf.addfile(m, io.BytesIO(ef.read()))
+                extra = tarfile.TarInfo(name="targets/blobs/sha256-" + "f" * 64)
+                extra.type = tarfile.REGTYPE
+                extra.mode = 0o644
+                extra.size = 4
+                dst_tf.addfile(extra, io.BytesIO(b"evil"))
+            with self.assertRaises(_DV.DeviceValidateError) as cm_m8:
+                _DV._unpack_host_bundle_safely(b_v9_bad.getvalue(), host_id="mac-m6", dest_dir=root / "unp-m8")
+            self.assertEqual(cm_m8.exception.code, "tar_unsafe")
+
+            # M10: Re-adopt 9 -> 11 changing com.tendcf.demo.main command AND adding an ordinary user file!
+            f_v1 = b"notes v1\n"
+            bsha1 = _sha256_pref(f_v1)
+            ord_path = f"/Users/{CUR_USER}/tendcf-test-ordinary-notes.txt"
+            v11_ro = {
+                "schema_version": 11,
+                "host": HOST_KEY,
+                "domains": {
+                    "device-trust": v9_base["domains"]["device-trust"],
+                    "supervision": {
+                        "coverage": "comprehensive",
+                        "entries": {
+                            "service": {
+                                "com.tendcf.demo.main": {
+                                    "bundle": "demo",
+                                    "command": ["/usr/bin/new-demo"],
+                                    "working_dir": "/",
+                                    "unit": {"launchd": {"domain": "system", "keep_alive": True, "run_at_load": True}},
+                                    "run_as": "demo",
+                                    "state": "present",
+                                }
+                            }
+                        },
+                    },
+                    "dotfiles": {
+                        "coverage": "comprehensive",
+                        "entries": {
+                            "file": {
+                                ord_path: {
+                                    "state": "present",
+                                    "bundle": "dotfiles",
+                                    "owner": CUR_USER,
+                                    "group": CUR_GROUP,
+                                    "mode": "0644",
+                                    "conflict_policy": "refuse",
+                                    "content": {"blob": {"sha256": bsha1, "size_bytes": len(f_v1)}},
+                                }
+                            }
+                        },
+                    },
+                },
+            }
+            rel_v11_ro = root / "rel-v11-ro"
+            _write_v11_release_dir(
+                rel_v11_ro, kr=kr, version=2, host_id="mac-m6", policy_tar_bytes=pol, goal_doc=v11_ro, blobs={bsha1: f_v1}
+            )
+            p2 = _DV.propose_release(state, release_source=rel_v11_ro, is_readoption=True, allow_same_fs_anchor=True, now=NOW)
+            ro_scope = p2["briefing"].get("readoption_scope")
+            self.assertIsNotNone(ro_scope, "M10: cross-version re-adoption must include readoption_scope")
+            self.assertTrue(
+                any(ch["id"] == "com.tendcf.demo.main" and ch["op"] == "modify" for ch in ro_scope["entry_changes"]),
+                ro_scope,
+            )
+            r2 = _sign_approval_record(
+                {
+                    "schema_version": 11,
+                    "record_kind": "per-change",
+                    "host": HOST_KEY,
+                    "signer": OWNER_KEY,
+                    "sig_alg": "ed25519",
+                    "nonce": p2["nonce"],
+                    "approval_seq": 2,
+                    "baseline_sha256": p2["baseline_sha256"],
+                    "proposed_sha256": p2["proposed_sha256"],
+                    "briefing_sha256": p2["briefing_sha256"],
+                    "verdict": "accept",
+                    "ceremony_class": "baseline",
+                },
+                SEED_OWNER,
+            )
+            _DV.accept_release(
+                state, release_source=rel_v11_ro, record_bytes=r2, is_readoption=True, allow_same_fs_anchor=True, now=NOW
+            )
+
+            # M6: Ordinary v11 update under `/Users/<CUR_USER>/...` (with real pwd home!) omitting optional briefing_sha256 SUCCEEDS!
+            cur_home = pwd.getpwuid(CUR_UID).pw_dir
+            if cur_home == f"/Users/{CUR_USER}":
+                f_v2 = b"notes v2\n"
+                bsha2 = _sha256_pref(f_v2)
+                v11_ord = json.loads(json.dumps(v11_ro))
+                v11_ord["domains"]["dotfiles"]["entries"]["file"][ord_path]["content"]["blob"] = {
+                    "sha256": bsha2,
+                    "size_bytes": len(f_v2),
+                }
+                rel_v11_ord = root / "rel-v11-ord"
+                _write_v11_release_dir(
+                    rel_v11_ord, kr=kr, version=3, host_id="mac-m6", policy_tar_bytes=pol, goal_doc=v11_ord, blobs={bsha2: f_v2}
+                )
+                p3 = _DV.propose_release(state, release_source=rel_v11_ord, allow_same_fs_anchor=True, now=NOW)
+                self.assertEqual(p3["ceremony_class"], "ordinary")
+                r3_no_brief = _sign_approval_record(
+                    {
+                        "schema_version": 11,
+                        "record_kind": "per-change",
+                        "host": HOST_KEY,
+                        "signer": OWNER_KEY,
+                        "sig_alg": "ed25519",
+                        "nonce": p3["nonce"],
+                        "approval_seq": 3,
+                        "baseline_sha256": p3["baseline_sha256"],
+                        "proposed_sha256": p3["proposed_sha256"],
+                        "verdict": "accept",
+                        "ceremony_class": "ordinary",
+                    },
+                    SEED_OWNER,
+                )
+                acc3 = _DV.accept_release(
+                    state, release_source=rel_v11_ord, record_bytes=r3_no_brief, allow_same_fs_anchor=True, now=NOW
+                )
+                self.assertEqual(acc3["status"], "applied")
 
 
 if __name__ == "__main__":

@@ -55,6 +55,7 @@ import io
 import json
 import math
 import os
+import pwd
 import re
 import secrets
 import select
@@ -129,22 +130,37 @@ def _map_v11_stage4_error(exc: Exception) -> DeviceValidateError:
     return DeviceValidateError(f"REFUSED: {exc}", code=code)
 
 
-def _state_dir_extra_paths(abs_state: Path) -> tuple[str, ...]:
-    s1 = os.fspath(abs_state)
-    s2 = os.path.realpath(s1)
-    return (s1,) if s1 == s2 else (s1, s2)
+def _default_pw_dir_resolver(owner: str) -> str | None:
+    """Resolve real OS account home directory via `pwd.getpwnam` (returns None if unknown -> fail-closed)."""
+    if not isinstance(owner, str) or not owner:
+        return None
+    try:
+        return pwd.getpwnam(owner).pw_dir
+    except KeyError:
+        return None
+
+
+def _state_dir_extra_paths(abs_state: Path, cfg: "DeviceConfig | None" = None) -> tuple[str, ...]:
+    items: list[str] = [os.fspath(abs_state), os.path.realpath(os.fspath(abs_state))]
+    if cfg is not None and cfg.generations_root is not None:
+        items.append(cfg.generations_root)
+        items.append(os.path.realpath(cfg.generations_root))
+    return tuple(dict.fromkeys(items))
 
 
 def _build_v11_active_staged_maps(
     abs_state: Path,
     goal_doc: Mapping[str, Any],
+    *,
+    generations_root: Path | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Compute deterministic active `<state_dir>/{blobs,generations}/sha256-<hex>` maps for v11 projection."""
+    """Compute deterministic active staged blob & generation-dir maps for v11 projection."""
     v11s4 = _get_v11_stage4()
     try:
         blob_refs, tree_refs = v11s4._collect_goal_v11_refs(goal_doc)
     except Exception as exc:
         raise _map_v11_stage4_error(exc) from exc
+    eff_gens = generations_root if generations_root is not None else (abs_state / "generations")
     staged_blobs: dict[str, str] = {}
     staged_trees: dict[str, str] = {}
     for bsha in sorted(blob_refs.keys()):
@@ -152,7 +168,7 @@ def _build_v11_active_staged_maps(
         staged_blobs[bsha] = os.fspath(abs_state / "blobs" / f"sha256-{bhex}")
     for tsha in sorted(tree_refs.keys()):
         thex = tsha.split(":", 1)[1]
-        staged_trees[tsha] = os.fspath(abs_state / "generations" / f"sha256-{thex}")
+        staged_trees[tsha] = os.fspath(eff_gens / f"sha256-{thex}")
     return staged_blobs, staged_trees
 
 
@@ -245,6 +261,7 @@ class DeviceConfig:
     created_at: str
     bootstrap_owner_keys: tuple[str, ...] = ()
     rollback_anchor_path: str | None = None
+    generations_root: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -260,6 +277,8 @@ class DeviceConfig:
             out["bootstrap_owner_keys"] = list(self.bootstrap_owner_keys)
         if self.rollback_anchor_path is not None:
             out["rollback_anchor_path"] = self.rollback_anchor_path
+        if self.generations_root is not None:
+            out["generations_root"] = self.generations_root
         return out
 
     @classmethod
@@ -277,6 +296,7 @@ class DeviceConfig:
             "expected_supervisor",
             "bootstrap_owner_keys",
             "rollback_anchor_path",
+            "generations_root",
         }
         required = {"schema_version", "host_id", "host_key", "max_schema_version", "created_at"}
         if not required.issubset(doc.keys()) or not set(doc.keys()).issubset(allowed):
@@ -332,6 +352,15 @@ class DeviceConfig:
                     code="integrity_error",
                 )
             anchor_path_str = raw_anchor
+        raw_gens = doc.get("generations_root")
+        gens_root_str: str | None = None
+        if raw_gens is not None:
+            if not isinstance(raw_gens, str) or not raw_gens.startswith("/") or raw_gens == "/" or "\x00" in raw_gens:
+                raise DeviceValidateError(
+                    "REFUSED: device-config.generations_root must be a non-root absolute path string",
+                    code="integrity_error",
+                )
+            gens_root_str = raw_gens.rstrip("/")
         created_at = doc["created_at"]
         try:
             _TUF.parse_utc_timestamp(created_at, label="device-config.created_at")
@@ -345,6 +374,7 @@ class DeviceConfig:
             created_at=created_at,
             bootstrap_owner_keys=boot_keys,
             rollback_anchor_path=anchor_path_str,
+            generations_root=gens_root_str,
         )
 
 
@@ -1998,6 +2028,7 @@ def validate_device_goal_file(
     staged_blobs: Mapping[str, str] | None = None,
     staged_trees: Mapping[str, str] | None = None,
     staged_root: str | None = None,
+    staged_generations_root: str | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     """Validate canonical per-host goal file against v9 or v11 schema + device trust invariants and project `host_specific.json`."""
     if len(goal_bytes) > MAX_GOAL_FILE_BYTES:
@@ -2215,6 +2246,7 @@ def validate_device_goal_file(
                 staged_blobs=staged_blobs,
                 staged_trees=staged_trees,
                 staged_root=staged_root,
+                staged_generations_root=staged_generations_root,
             )
         else:
             projection_bytes = _PROJECTOR.project(goal_doc)
@@ -2240,6 +2272,7 @@ def init_device_state(
     expected_supervisor: str | None = None,
     bootstrap_owner_keys: Sequence[str] = (),
     rollback_anchor_path: Path | None = None,
+    generations_root: Path | None = None,
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
     """Initialize device `<state_dir>` (`0700`, owned by `geteuid()`) with verified `trusted-root.json` and `device-config.json`.
@@ -2315,6 +2348,39 @@ def init_device_state(
                 exit_code=EXIT_USAGE,
             )
         normalized_anchor_str = os.fspath(resolved_anchor)
+    normalized_gens_str: str | None = None
+    if generations_root is not None:
+        if not generations_root.is_absolute() or "\x00" in os.fspath(generations_root) or os.fspath(generations_root) == "/":
+            raise DeviceValidateError(
+                "REFUSED: --generations-root must be a non-root absolute path",
+                code="usage_error",
+                exit_code=EXIT_USAGE,
+            )
+        if os.path.lexists(os.fspath(generations_root)) and os.path.islink(os.fspath(generations_root)):
+            raise DeviceValidateError("REFUSED: --generations-root must not be a symlink", code="integrity_error")
+        gp_parent = generations_root.parent
+        abs_gp_parent = Path(os.path.realpath(os.fspath(gp_parent))) if gp_parent.exists() else gp_parent.resolve(strict=False)
+        resolved_gens = abs_gp_parent / generations_root.name
+        if resolved_gens == abs_state or resolved_gens.is_relative_to(abs_state):
+            raise DeviceValidateError(
+                "REFUSED: --generations-root must live strictly outside private 0700 state_dir",
+                code="usage_error",
+                exit_code=EXIT_USAGE,
+            )
+        _check_privileged_ancestors(resolved_gens.parent, label="parent of generations_root")
+        try:
+            os.mkdir(os.fspath(resolved_gens), 0o755)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise DeviceValidateError(f"REFUSED: cannot create --generations-root {resolved_gens}: {exc}", code="io_error") from exc
+        gst = os.lstat(os.fspath(resolved_gens))
+        if not stat.S_ISDIR(gst.st_mode) or gst.st_uid != os.geteuid() or (gst.st_mode & 0o022):
+            raise DeviceValidateError(
+                f"REFUSED: --generations-root {resolved_gens} must be a directory owned by euid with no group/world write bits",
+                code="integrity_error",
+            )
+        normalized_gens_str = os.fspath(resolved_gens).rstrip("/")
     _check_privileged_ancestors(abs_state.parent, label="parent of state_dir")
     _ensure_owned_private_dir(abs_state, mode=0o700, label="state_dir")
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=30.0):
@@ -2352,6 +2418,7 @@ def init_device_state(
             created_at=_TUF.format_utc_timestamp(current_time),
             bootstrap_owner_keys=boot_keys_tuple,
             rollback_anchor_path=normalized_anchor_str,
+            generations_root=normalized_gens_str,
         )
         _atomic_write_file_strict(abs_state / "roots" / f"{verified_root.version}.root.json", verified_root.raw_bytes, mode=0o600)
         _atomic_write_file_strict(root_path, verified_root.raw_bytes, mode=0o600)
@@ -2489,6 +2556,11 @@ def bundle_host_release(release_dir: Path, *, host_id: str, out_bundle_path: Pat
     if len(optional_roots) > MAX_ROOT_ROTATION_STEPS + 1:
         raise DeviceValidateError("REFUSED: too many root metadata files in release_dir", code="tuf_error")
 
+    # M8: Preflight member count AND total USTAR byte overhead BEFORE buffering v11 payloads!
+    def _ustar_member_bytes(sz: int) -> int:
+        return 512 + (((sz + 511) // 512) * 512)
+
+    planned_count = len(optional_roots) + len(required_files)
     entries: list[tuple[str, bytes]] = []
     for rname in optional_roots:
         try:
@@ -2524,6 +2596,22 @@ def bundle_host_release(release_dir: Path, *, host_id: str, out_bundle_path: Pat
                 blob_refs_b, tree_refs_b = v11s4._collect_goal_v11_refs(goal_peek)
             except Exception as exc:
                 raise _map_v11_stage4_error(exc) from exc
+            planned_count += len(blob_refs_b) + len(tree_refs_b)
+            if planned_count > MAX_BUNDLE_MEMBERS:
+                raise DeviceValidateError(
+                    f"REFUSED: host bundle requires {planned_count} members, exceeding cap {MAX_BUNDLE_MEMBERS}",
+                    code="io_error",
+                )
+            est_total = 1024 + sum(_ustar_member_bytes(len(d)) for _, d in entries)
+            for _bsha, bsize in blob_refs_b.items():
+                est_total += _ustar_member_bytes(bsize)
+            for _tsha, (_fc, tsize, _rels) in tree_refs_b.items():
+                est_total += _ustar_member_bytes(tsize)
+            if est_total > MAX_BUNDLE_BYTES:
+                raise DeviceValidateError(
+                    f"REFUSED: host bundle estimated size {est_total} exceeds cap {MAX_BUNDLE_BYTES}",
+                    code="io_error",
+                )
             for bsha, bsize in sorted(blob_refs_b.items()):
                 bhex = bsha.split(":", 1)[1]
                 tpath = f"targets/blobs/sha256-{bhex}"
@@ -2531,7 +2619,7 @@ def bundle_host_release(release_dir: Path, *, host_id: str, out_bundle_path: Pat
                     raw_t = _TUF.read_file_in_dir_nofollow(
                         release_dir,
                         ("targets", "blobs", f"sha256-{bhex}"),
-                        max_bytes=max(bsize, v11c.MAX_FILE_BLOB_BYTES),
+                        max_bytes=bsize,
                         label=tpath,
                     )
                 except _TUF.TufReleaseError as exc:
@@ -2544,12 +2632,14 @@ def bundle_host_release(release_dir: Path, *, host_id: str, out_bundle_path: Pat
                     raw_t = _TUF.read_file_in_dir_nofollow(
                         release_dir,
                         ("targets", "trees", f"sha256-{thex}.tar"),
-                        max_bytes=max(tsize, v11c.MAX_TREE_ARCHIVE_BYTES),
+                        max_bytes=tsize,
                         label=tpath,
                     )
                 except _TUF.TufReleaseError as exc:
                     raise DeviceValidateError(str(exc), code="io_error") from exc
                 entries.append((tpath, raw_t))
+    elif planned_count > MAX_BUNDLE_MEMBERS:
+        raise DeviceValidateError(f"REFUSED: host bundle exceeds {MAX_BUNDLE_MEMBERS} members", code="io_error")
 
     entries.sort(key=lambda item: item[0])
     buf = io.BytesIO()
@@ -2665,6 +2755,44 @@ def _unpack_host_bundle_safely(
                 check_parent_owner=True,
                 check_privileged_ancestors=check_privileged_ancestors,
             )
+
+    # M8: Enforce exact per-host content inventory (v9 bundles forbid blobs/trees; v11 bundles must match goal refs!).
+    unpacked_content = {n for n in seen if BUNDLE_BLOB_TARGET_RE.match(n) or BUNDLE_TREE_TARGET_RE.match(n)}
+    host_goal_key = f"targets/{host_id}.goal.json"
+    if host_goal_key in seen:
+        goal_unpacked_bytes = _TUF.read_file_in_dir_nofollow(
+            dest_dir, ("targets", f"{host_id}.goal.json"), max_bytes=MAX_GOAL_FILE_BYTES, label=host_goal_key
+        )
+        try:
+            goal_unpacked = _TUF.parse_canonical_json_bytes(goal_unpacked_bytes, label=host_goal_key)
+        except _TUF.TufReleaseError:
+            goal_unpacked = None
+        if isinstance(goal_unpacked, dict):
+            gsv = goal_unpacked.get("schema_version")
+            if gsv == 11:
+                v11s4 = _get_v11_stage4()
+                try:
+                    b_refs_u, t_refs_u = v11s4._collect_goal_v11_refs(goal_unpacked)
+                except Exception as exc:
+                    raise DeviceValidateError(
+                        f"REFUSED: malformed v11 goal target refs in host bundle: {exc}", code="tar_unsafe"
+                    ) from exc
+                expected_content = {
+                    *(f"targets/blobs/sha256-{bsha.split(':', 1)[1]}" for bsha in b_refs_u),
+                    *(f"targets/trees/sha256-{tsha.split(':', 1)[1]}.tar" for tsha in t_refs_u),
+                }
+                if unpacked_content != expected_content:
+                    raise DeviceValidateError(
+                        "REFUSED: host bundle v11 content inventory does not match host goal references",
+                        code="tar_unsafe",
+                    )
+            elif unpacked_content:
+                raise DeviceValidateError(
+                    f"REFUSED: unexpected v11 blob/tree entries in schema v{gsv!r} host bundle",
+                    code="tar_unsafe",
+                )
+    elif unpacked_content:
+        raise DeviceValidateError("REFUSED: host bundle contains v11 content without host goal file", code="tar_unsafe")
 
 
 # ---------------------------------------------------------------------------
@@ -3084,17 +3212,22 @@ def _verify_generation_at_dfd(
     staged_blobs_cur: dict[str, str] | None = None
     staged_trees_cur: dict[str, str] | None = None
     staged_root_cur: str | None = None
+    staged_gens_root_cur: str | None = None
     abs_state_cur = policy_dir_label.parents[2]
+    eff_gens_root_cur = Path(cfg.generations_root) if cfg.generations_root is not None else None
     try:
         goal_peek_cur = _TUF.parse_canonical_json_bytes(goal_bytes, label="goal.json")
     except _TUF.TufReleaseError as exc:
         raise DeviceValidateError(str(exc), code=err_code) from exc
     if isinstance(goal_peek_cur, dict) and goal_peek_cur.get("schema_version") == 11:
         try:
-            staged_blobs_cur, staged_trees_cur = _build_v11_active_staged_maps(abs_state_cur, goal_peek_cur)
+            staged_blobs_cur, staged_trees_cur = _build_v11_active_staged_maps(
+                abs_state_cur, goal_peek_cur, generations_root=eff_gens_root_cur
+            )
         except (ValueError, DeviceValidateError) as exc:
             raise DeviceValidateError(f"REFUSED: invalid v11 active generation references: {exc}", code=err_code) from exc
         staged_root_cur = os.fspath(abs_state_cur)
+        staged_gens_root_cur = os.fspath(eff_gens_root_cur) if eff_gens_root_cur is not None else None
         # Re-verify that active v11 staged blobs & extracted immutable generation dirs still match digests.
         v11s4 = _get_v11_stage4()
         try:
@@ -3116,16 +3249,17 @@ def _verify_generation_at_dfd(
                 )
                 if not hmac.compare_digest(hashlib.sha256(raw_t).hexdigest(), thex):
                     raise DeviceValidateError(f"REFUSED: active v11 tree archive {tar_name} digest tampered", code=err_code)
-                blob_refs_cur, tree_refs_cur = v11s4._collect_goal_v11_refs(goal_peek_cur)
+                _blob_refs_cur, tree_refs_cur = v11s4._collect_goal_v11_refs(goal_peek_cur)
                 fc_cur, tb_cur, rels_cur = tree_refs_cur[tsha]
-                parsed_cur = v11s4.parse_and_validate_tree_archive(
+                manifest_cur, _empty_cur = v11s4._validate_tree_archive_stream(
                     raw_t,
                     expected_sha256=tsha,
                     expected_file_count=fc_cur,
                     expected_total_bytes=tb_cur,
                     required_relpaths=rels_cur,
+                    retain_payloads=False,
                 )
-                v11s4._verify_extracted_generation_dir(td_path, parsed_cur)
+                v11s4._verify_extracted_generation_dir(td_path, manifest_cur)
         except DeviceValidateError:
             raise
         except Exception as exc:
@@ -3141,6 +3275,7 @@ def _verify_generation_at_dfd(
         staged_blobs=staged_blobs_cur,
         staged_trees=staged_trees_cur,
         staged_root=staged_root_cur,
+        staged_generations_root=staged_gens_root_cur,
     )
     if not hmac.compare_digest(_TUF.sha256_hex(projection_bytes), meta.projection_sha256):
         raise DeviceValidateError("REFUSED: re-projected host_specific.json SHA-256 mismatches release-meta.json", code=err_code)
@@ -9618,6 +9753,8 @@ def _verify_release_under_lock(
     staged_blobs_rel: dict[str, str] | None = None
     staged_trees_rel: dict[str, str] | None = None
     staged_root_rel: str | None = None
+    staged_gens_root_rel: str | None = None
+    eff_gens_root_rel = Path(cfg.generations_root) if cfg.generations_root is not None else None
     try:
         goal_pre = _TUF.parse_canonical_json_bytes(goal_bytes, label="goal.json")
     except _TUF.TufReleaseError as exc:
@@ -9644,8 +9781,11 @@ def _verify_release_under_lock(
             )
         except Exception as exc:
             raise _map_v11_stage4_error(exc) from exc
-        staged_blobs_rel, staged_trees_rel = _build_v11_active_staged_maps(abs_state, goal_pre)
+        staged_blobs_rel, staged_trees_rel = _build_v11_active_staged_maps(
+            abs_state, goal_pre, generations_root=eff_gens_root_rel
+        )
         staged_root_rel = os.fspath(abs_state)
+        staged_gens_root_rel = os.fspath(eff_gens_root_rel) if eff_gens_root_rel is not None else None
 
     goal_doc, projection_bytes = validate_device_goal_file(
         goal_bytes,
@@ -9658,6 +9798,7 @@ def _verify_release_under_lock(
         staged_blobs=staged_blobs_rel,
         staged_trees=staged_trees_rel,
         staged_root=staged_root_rel,
+        staged_generations_root=staged_gens_root_rel,
     )
 
     goal_sha = _TUF.sha256_hex(goal_bytes)
@@ -10127,8 +10268,9 @@ def _commit_verified_generation_locked(
             if vc.v11_quarantined is not None:
                 _assert_state_identity_unchanged(abs_state, state_st, phase="before v11 content staging")
                 v11s4 = _get_v11_stage4()
+                eff_gens_commit = Path(vc.cfg.generations_root) if vc.cfg.generations_root is not None else None
                 try:
-                    v11s4.stage_v11_release_content(abs_state, vc.v11_quarantined)
+                    v11s4.stage_v11_release_content(abs_state, vc.v11_quarantined, generations_root=eff_gens_commit)
                 except Exception as exc:
                     raise _map_v11_stage4_error(exc) from exc
             gen_meta = GenerationMeta(
@@ -10457,6 +10599,51 @@ def render_change_briefing(
         if len(hunk_items) > 32:
             summary_lines.append(f"  ... ({len(hunk_items) - 32} more hunk(s))")
     goal_sv = int(vc.goal_doc["schema_version"])
+    # M10: For cross-version body-changing re-adoption (e.g. v9 -> v11), compute a deterministic display-only
+    # structural comparison so legacy service/interlock/domain changes are never obscured by a version-only diff!
+    readoption_scope: dict[str, Any] | None = None
+    if (
+        is_readoption
+        and baseline_goal is not None
+        and int(baseline_goal.get("schema_version", goal_sv)) != goal_sv
+    ):
+        old_doms = baseline_goal.get("domains") or {}
+        new_doms = vc.goal_doc.get("domains") or {}
+        cov_changes_ro: dict[str, dict[str, Any]] = {}
+        entry_changes_ro: list[dict[str, str]] = []
+        for dname in sorted(set(old_doms.keys()) | set(new_doms.keys())):
+            od = old_doms.get(dname) if isinstance(old_doms.get(dname), Mapping) else None
+            nd = new_doms.get(dname) if isinstance(new_doms.get(dname), Mapping) else None
+            ocov = od.get("coverage") if od else None
+            ncov = nd.get("coverage") if nd else None
+            if ocov != ncov:
+                cov_changes_ro[dname] = {"old": ocov, "new": ncov}
+                summary_lines.append(f"  [readoption-coverage] {dname}: {ocov} -> {ncov}")
+            o_ent = (od.get("entries") or {}) if od else {}
+            n_ent = (nd.get("entries") or {}) if nd else {}
+            for kname in sorted(set(o_ent.keys()) | set(n_ent.keys())):
+                okm = o_ent.get(kname) if isinstance(o_ent.get(kname), Mapping) else {}
+                nkm = n_ent.get(kname) if isinstance(n_ent.get(kname), Mapping) else {}
+                for eid in sorted(set(okm.keys()) | set(nkm.keys())):
+                    ov = okm.get(eid)
+                    nv = nkm.get(eid)
+                    if ov is None and nv is not None:
+                        op = "add"
+                    elif ov is not None and nv is None:
+                        op = "remove"
+                    elif not _AE.jcs_equal(ov, nv):
+                        op = "modify"
+                    else:
+                        continue
+                    entry_changes_ro.append({"domain": dname, "kind": kname, "id": eid, "op": op})
+                    summary_lines.append(f"  [readoption-{op}] {dname}/{kname}:{eid}")
+        readoption_scope = {
+            "old_schema_version": int(baseline_goal["schema_version"]),
+            "new_schema_version": goal_sv,
+            "coverage_changes": cov_changes_ro,
+            "entry_changes": entry_changes_ro,
+        }
+
     v11_annotations: dict[str, Any] | None = None
     if goal_sv >= 11:
         if vc.state_dir is None:
@@ -10493,6 +10680,8 @@ def render_change_briefing(
         "diff": diff,
         "summary": summary_lines,
     }
+    if readoption_scope is not None:
+        briefing_doc["readoption_scope"] = readoption_scope
     if v11_annotations is not None:
         briefing_doc["v11_briefing"] = v11_annotations
     if briefing_format_version >= 2:
@@ -10750,7 +10939,8 @@ def propose_release(
                         diff,
                         baseline_goal=baseline_goal,
                         proposed_goal=vc.goal_doc,
-                        extra_state_dirs=_state_dir_extra_paths(abs_state),
+                        pw_dir_resolver=_default_pw_dir_resolver,
+                        extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
                     )
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
@@ -10773,7 +10963,10 @@ def propose_release(
                 _check_approval_parity(store, vc.prior_goal_doc, current_hwm=vc.prev_hwm, allow_pending=False)
 
             enforcer = _AE.ApprovalEnforcer(
-                vc.cfg.host_key, store, extra_state_dirs=_state_dir_extra_paths(abs_state)
+                vc.cfg.host_key,
+                store,
+                pw_dir_resolver=_default_pw_dir_resolver,
+                extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
             )
             updates_recovery_owners = _will_update_pinned_owners(
                 vc,
@@ -10984,6 +11177,7 @@ def accept_release(
 
                 # H2, H3, H4, M5: Pre-consumption verification for per-change records (preserving Item 18 hold-override reject!).
                 expected_briefing_sha: str | None = None
+                expected_cc: str | None = None
                 is_hold_override_reject = False
                 if record_kind == "per-change":
                     is_hold_override_reject = (
@@ -11016,7 +11210,8 @@ def accept_release(
                                     authoritative_diff,
                                     baseline_goal=vc.prior_goal_doc,
                                     proposed_goal=vc.goal_doc,
-                                    extra_state_dirs=_state_dir_extra_paths(abs_state),
+                                    pw_dir_resolver=_default_pw_dir_resolver,
+                                    extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
                                 )
                             except _AE.EnforcementError as exc:
                                 raise _map_enforcement_error(exc) from exc
@@ -11091,7 +11286,8 @@ def accept_release(
                             authoritative_diff,
                             baseline_goal=vc.prior_goal_doc,
                             proposed_goal=vc.goal_doc,
-                            extra_state_dirs=_state_dir_extra_paths(abs_state),
+                            pw_dir_resolver=_default_pw_dir_resolver,
+                            extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
                         )
                     except _AE.EnforcementError as exc:
                         raise _map_enforcement_error(exc) from exc
@@ -11170,17 +11366,23 @@ def accept_release(
                     vc.cfg.host_key,
                     store,
                     apply_callback=_actuate_verified,
-                    extra_state_dirs=_state_dir_extra_paths(abs_state),
+                    pw_dir_resolver=_default_pw_dir_resolver,
+                    extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
                 )
 
                 try:
                     if record_kind == "per-change":
+                        # M6 (O-2): Require briefing_sha256 on v11 privileged/baseline accepts, and verify whenever
+                        # supplied on any record; ordinary v11 accepts may omit optional briefing_sha256 per schema.
                         enforce_briefing_sha = (
                             expected_briefing_sha
                             if (
                                 not is_hold_override_reject
                                 and expected_briefing_sha is not None
-                                and (int(vc.goal_doc["schema_version"]) >= 11 or "briefing_sha256" in rec_shape)
+                                and (
+                                    "briefing_sha256" in rec_shape
+                                    or (int(vc.goal_doc["schema_version"]) >= 11 and expected_cc in ("privileged", "baseline"))
+                                )
                             )
                             else None
                         )
@@ -11503,7 +11705,8 @@ def render_hold_briefing_for_device(
                         diff,
                         baseline_goal=vc.prior_goal_doc,
                         proposed_goal=vc.goal_doc,
-                        extra_state_dirs=_state_dir_extra_paths(abs_state),
+                        pw_dir_resolver=_default_pw_dir_resolver,
+                        extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
                     )
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
@@ -11594,7 +11797,8 @@ def confirm_hold_display_for_device(
                         diff,
                         baseline_goal=vc.prior_goal_doc,
                         proposed_goal=vc.goal_doc,
-                        extra_state_dirs=_state_dir_extra_paths(abs_state),
+                        pw_dir_resolver=_default_pw_dir_resolver,
+                        extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
                     )
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
@@ -11616,7 +11820,10 @@ def confirm_hold_display_for_device(
             # H7: Sample production monotonic clock & boot epoch INSIDE lock AFTER all verification!
             eff_mono, eff_epoch = _resolve_mono_and_boot_epoch(now_mono, boot_epoch)
             enforcer = _AE.ApprovalEnforcer(
-                vc.cfg.host_key, store, extra_state_dirs=_state_dir_extra_paths(abs_state)
+                vc.cfg.host_key,
+                store,
+                pw_dir_resolver=_default_pw_dir_resolver,
+                extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
             )
             try:
                 confirmed_hold_id = enforcer.confirm_hold_displayed(
@@ -11710,7 +11917,8 @@ def complete_hold_for_device(
                         authoritative_diff,
                         baseline_goal=vc.prior_goal_doc,
                         proposed_goal=vc.goal_doc,
-                        extra_state_dirs=_state_dir_extra_paths(abs_state),
+                        pw_dir_resolver=_default_pw_dir_resolver,
+                        extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
                     )
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
@@ -11819,7 +12027,8 @@ def complete_hold_for_device(
                     vc.cfg.host_key,
                     store,
                     apply_callback=_actuate_verified,
-                    extra_state_dirs=_state_dir_extra_paths(abs_state),
+                    pw_dir_resolver=_default_pw_dir_resolver,
+                    extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
                 )
                 try:
                     app_res = enforcer.complete_hold_window(
@@ -15374,12 +15583,53 @@ def get_device_status(
         }
 
 
+def _collect_retained_v11_generation_hashes_locked(abs_state: Path) -> set[str]:
+    """Collect every v11 blob and tree SHA-256 referenced by ANY retained or `.prepared-*` generation under `gen/` (H8)."""
+    keep: set[str] = set()
+    v11s4 = _get_v11_stage4()
+    state_dfd = _open_owned_dir_fd(abs_state, label="state_dir")
+    try:
+        try:
+            gen_dfd = _open_owned_subdir_at(state_dfd, "gen", label="gen", require_private=False, create_if_missing=False)
+        except DeviceValidateError:
+            return keep
+        try:
+            for entry_name in sorted(os.listdir(gen_dfd)):
+                if not (GEN_DIR_NAME_RE.match(entry_name) or entry_name.startswith(".prepared-")):
+                    continue
+                try:
+                    leaf_dfd = _open_owned_subdir_at(
+                        gen_dfd, entry_name, label=f"gen/{entry_name}", require_private=False, create_if_missing=False
+                    )
+                except DeviceValidateError:
+                    continue
+                try:
+                    raw_goal = _read_owned_regular_file_at_dfd(
+                        leaf_dfd, "goal.json", max_bytes=MAX_GOAL_FILE_BYTES, label=f"gen/{entry_name}/goal.json"
+                    )
+                    gdoc = _TUF.parse_canonical_json_bytes(raw_goal, label=f"gen/{entry_name}/goal.json")
+                    if isinstance(gdoc, dict) and gdoc.get("schema_version") == 11:
+                        brefs, trefs = v11s4._collect_goal_v11_refs(gdoc)
+                        keep.update(brefs.keys())
+                        keep.update(trefs.keys())
+                except (DeviceValidateError, _TUF.TufReleaseError, ValueError, OSError):
+                    continue
+                finally:
+                    os.close(leaf_dfd)
+        finally:
+            os.close(gen_dfd)
+    finally:
+        os.close(state_dfd)
+    return keep
+
+
 def apply_v11_user_state(
     state_dir: Path,
     *,
     allow_privileged: bool = True,
     create_missing_parents: bool = True,
     pw_dir_resolver: Any | None = None,
+    owner_group_resolver: Any | None = None,
     rollback_anchor: Any | None = None,
     rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
@@ -15440,7 +15690,10 @@ def apply_v11_user_state(
                 read_only=True,
             )
             _check_approval_parity(store, goal_doc, current_hwm=hwm, allow_pending=False, read_only=True)
-        staged_blobs, staged_trees = _build_v11_active_staged_maps(abs_state, goal_doc)
+        eff_gens = Path(cfg.generations_root) if cfg.generations_root is not None else None
+        staged_blobs, staged_trees = _build_v11_active_staged_maps(abs_state, goal_doc, generations_root=eff_gens)
+        # H8: Preserve blobs & generations referenced by EVERY retained or prepared generation under gen/!
+        retained_hashes = _collect_retained_v11_generation_hashes_locked(abs_state)
         v11s4 = _get_v11_stage4()
         try:
             rep = v11s4.apply_v11_user_entries(
@@ -15448,16 +15701,19 @@ def apply_v11_user_state(
                 goal_doc,
                 staged_blobs=staged_blobs,
                 staged_trees=staged_trees,
+                generations_root=eff_gens,
                 now=now or datetime.datetime.now(datetime.timezone.utc),
-                pw_dir_resolver=pw_dir_resolver,
-                extra_state_dirs=_state_dir_extra_paths(abs_state),
+                pw_dir_resolver=pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver,
+                owner_group_resolver=owner_group_resolver,
+                extra_state_dirs=_state_dir_extra_paths(abs_state, cfg),
                 allow_privileged=allow_privileged,
                 create_missing_parents=create_missing_parents,
+                gc_keep_hashes=retained_hashes,
             )
         except Exception as exc:
             raise _map_v11_stage4_error(exc) from exc
         return {
-            "status": "applied",
+            "status": "applied" if rep.get("sweep_complete", True) else "incomplete",
             "state_dir": str(abs_state),
             "host_id": cfg.host_id,
             "generation": gen_name,
@@ -15469,6 +15725,7 @@ def doctor_device_state(
     state_dir: Path,
     *,
     pw_dir_resolver: Any | None = None,
+    owner_group_resolver: Any | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only v11 `doctor` audit (zero mutation; returns `status: 'ok' | 'findings'`, exit `0` / `1`)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
@@ -15506,13 +15763,16 @@ def doctor_device_state(
                 "finding_count": 0,
                 "findings": [],
             }
+        eff_gens = Path(cfg.generations_root) if cfg.generations_root is not None else None
         v11s4 = _get_v11_stage4()
         try:
             rep = v11s4.run_v11_doctor(
                 abs_state,
                 goal_doc=goal_doc,
-                pw_dir_resolver=pw_dir_resolver,
-                extra_state_dirs=_state_dir_extra_paths(abs_state),
+                generations_root=eff_gens,
+                pw_dir_resolver=pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver,
+                owner_group_resolver=owner_group_resolver,
+                extra_state_dirs=_state_dir_extra_paths(abs_state, cfg),
             )
         except Exception as exc:
             raise _map_v11_stage4_error(exc) from exc
@@ -19338,6 +19598,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Absolute path to independent rollback anchor file strictly outside state-dir",
     )
+    p_init.add_argument(
+        "--generations-root",
+        type=Path,
+        default=None,
+        help="Optional traversable 0755 root strictly outside private 0700 state-dir for cross-user v11 generation trees",
+    )
     p_init.add_argument("--now", default=None)
 
     p_cfg = sub.add_parser(
@@ -19591,6 +19857,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_supervisor=args.expected_supervisor,
                 bootstrap_owner_keys=args.bootstrap_owner_key,
                 rollback_anchor_path=args.rollback_anchor,
+                generations_root=args.generations_root,
                 now=_parse_cli_now(args.now),
             )
             print(json.dumps(rep, sort_keys=True))
@@ -19871,7 +20138,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 now=_parse_cli_now(args.now),
             )
             print(json.dumps(rep, sort_keys=True))
-            return EXIT_OK
+            return EXIT_OK if rep.get("status") == "applied" else EXIT_REFUSED
 
         if args.cmd == "bundle-host":
             b_bytes = bundle_host_release(args.release_dir, host_id=args.host_id, out_bundle_path=args.out)
