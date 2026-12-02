@@ -10,15 +10,23 @@ Harnesses and committed records for two checks in the
   (`linux_vm_obs1_apply_drift.py`, real PID 1 `systemd`), both running the
   pinned CFEngine fork build as `root` against real service managers and
   `cf-execd` with independent read-only observers.
-- **Observation 2 (interrupted accept/refuse)** (`obs2_interrupt.py`) remains a
-  same-machine fixture only: no VM, Android device or human reader took part,
-  and its queue box remains open pending Step 9.
+- **Observation 2 (interrupted accept/refuse, real power-off/reboot, separate-disk anchor)**
+  now has both the unprivileged same-machine fixture (`obs2_interrupt.py`) and a
+  live disposable macOS state-1 VM runner (`vm_obs2_reboot_interrupt.py`) driving
+  real Step 9 `tools/tendcf_validate.py` (`init`, `configure-consent`, `propose`,
+  `accept`, `reconcile --applied auto`, `status`, `run`, `recover-nonce`,
+  `recover`) with real abrupt VM power-offs (`tart stop --timeout 0` /
+  `VZVirtualMachine.stop`), verified cold reboots (`kern.bootsessionuuid`), a
+  dedicated secondary virtual APFS disk (`--disk=<anchor.img>:sync=full`,
+  `/Volumes/TendcfAnchor`, pinned in `/etc/tendcf/rollback-anchor.path`, zero
+  `TENDCF_ALLOW_SIMULATED_ANCHOR=1`), and real pinned `/opt/tendcf/bin/cf-agent`.
 
 Nothing in `obs1_apply_drift.py`, `obs2_interrupt.py`, `smoke.py` or
 `selftest.py` runs in CI, starts a service, uses root, or touches a live host.
-`vm_obs1_apply_drift.py` is operator-invoked only; it never runs in CI and
-operates exclusively on a fresh disposable `tart` clone of `state1-golden`
-(stopped and deleted in `finally:`) via `deploy/darwin/state1-vm/state1_vm.py`.
+`vm_obs1_apply_drift.py` and `vm_obs2_reboot_interrupt.py` are operator-invoked
+only; they never run in CI and operate exclusively on a fresh disposable `tart`
+clone of `state1-golden` (stopped and deleted in `finally:`) via
+`deploy/darwin/state1-vm/state1_vm.py`.
 `linux_vm_obs1_apply_drift.py` runs only on disposable Linux `systemd` VMs
 (requiring explicit `--allow-system-mutation` plus clean-state pre-flight
 refusals) and executes on the `ubuntu-24.04` VM leg of `.github/workflows/linux.yml`.
@@ -33,16 +41,19 @@ python3 -I -B tests/evidence/device/selftest.py    # harness safety: driver deat
 python3 -I -B tests/evidence/device/obs1_apply_drift.py --bindir ~/opt/cfengine-dev/bin --out OUT1.json
 python3 -I -B tests/evidence/device/obs2_interrupt.py --out OUT2.json
 python3 -I -B tests/evidence/device/vm_obs1_apply_drift.py --artifact-run <RUN_ID> --out OUT1_VM.json
+python3 -I -B tests/evidence/device/vm_obs2_reboot_interrupt.py --artifact-run <RUN_ID> --out OUT2_VM.json
 python3 -I -B tests/evidence/device/linux_vm_obs1_apply_drift.py --allow-system-mutation --reset-workdir --out OUT1_LINUX_VM.json
 ```
 
 On the project Mac, put `~/ops/site-private/bin/bgrun` in front of the macOS and
 same-machine runners (`linux_vm_obs1_apply_drift.py` skips with exit `3` on
 macOS).
-`vm_obs1_apply_drift.py` requires an existing `state1-golden` VM prepared per
-`deploy/darwin/state1-vm/README.md` and a `macos-fork-build.yml` workflow run ID
-(or `--tarball` + `--sha256`). Hermetic unit tests for the macOS VM runner live in
-`tests/darwin/test_vm_obs1_apply_drift.py` and run without Tart, VMs, or
+`vm_obs1_apply_drift.py` and `vm_obs2_reboot_interrupt.py` require an existing
+`state1-golden` VM prepared per `deploy/darwin/state1-vm/README.md` and a
+`macos-fork-build.yml` workflow run ID (or `--tarball` + `--sha256`). Hermetic
+unit tests for the macOS VM runners live in
+`tests/darwin/test_vm_obs1_apply_drift.py` and
+`tests/darwin/test_vm_obs2_reboot_interrupt.py` and run without Tart, VMs, or
 network access. `linux_vm_obs1_apply_drift.py` requires a disposable Linux host
 booted by `systemd` (PID 1) with the pinned CFEngine fork build installed at
 root-owned `/opt/tendcf` and passwordless `sudo -n` (pass `--reset-workdir` to
@@ -68,12 +79,12 @@ it exits after `--block-limit` seconds (default 120).
 
 ## What is real
 
-| | Observation 1 (local fixture) | Observation 1 (disposable macOS state-1 VM) | Observation 1 (disposable Linux `systemd` VM) | Observation 2: interrupted accept/refuse (local fixture) |
-| --- | --- | --- | --- | --- |
-| Real | `cf-agent` (local dev build), `policy/tendcf_services.cf`, `tools/projector.py` | disposable macOS 27.2 VM (`state1-golden` clone), pinned CFEngine fork build (`b1d8b36522`), `deploy/darwin/tendcf-install.sh`, `policy/tendcf_services.cf`, real `root` `/bin/launchctl` (system domain), real `/opt/tendcf/bin/cf-execd --once` and `org.tendcf.execd` | disposable Ubuntu 24.04.5 LTS VM (PID 1 `systemd 255`), pinned CFEngine fork build (`b1d8b36522`) at root-owned `/opt/tendcf`, `deploy/linux/tendcf-install.sh`, `policy/tendcf_services.cf`, real `root` `/usr/bin/systemctl` & `/usr/bin/systemd-analyze`, real `/opt/tendcf/bin/cf-execd --once` and `tendcf-execd.service` | `tools/approval_enforce.py`, `tools/projector.py`, process `SIGKILL` |
-| Stand-in | logging `launchctl` stub, scratch LaunchDaemons directory, direct call of `tendcf_services_apply` | none for Observation 1 (canary command is `/bin/sleep 86400`) | none for Observation 1 (canary command is `/usr/bin/sleep infinity`) | apply step and reload counter, owner signing with public test seeds, ordinary-file rollback anchor, the caller that decides `applied_on_device` |
-| Managed file | the rendered plist in scratch | `/Library/LaunchDaemons/com.tendcf.canary.main.plist` (`root:wheel 0644`) | `/etc/systemd/system/tendcf.canary.service` (`root:root 0644`) | the projected `host_specific.json` |
-| Reload / restart counter | stub `bootstrap`/`bootout` calls | host-side observation of `launchctl print system/com.tendcf.canary.main` (`loaded`, `state`, `pid`, `runs`) across SSH | independent read-only subprocess observing `systemctl show tendcf.canary.service` (`ActiveState`, `SubState`, `MainPID`, `InvocationID`, `ExecMainStartTimestampMonotonic`) | lines appended by a separate shim process |
+| | Observation 1 (local fixture) | Observation 1 (disposable macOS state-1 VM) | Observation 1 (disposable Linux `systemd` VM) | Observation 2 (local fixture) | Observation 2 (disposable macOS state-1 VM) |
+| --- | --- | --- | --- | --- | --- |
+| Real | `cf-agent` (local dev build), `policy/tendcf_services.cf`, `tools/projector.py` | disposable macOS 27.2 VM (`state1-golden` clone), pinned CFEngine fork build (`b1d8b36522`), `deploy/darwin/tendcf-install.sh`, `policy/tendcf_services.cf`, real `root` `/bin/launchctl` (system domain), real `/opt/tendcf/bin/cf-execd --once` and `org.tendcf.execd` | disposable Ubuntu 24.04.5 LTS VM (PID 1 `systemd 255`), pinned CFEngine fork build (`b1d8b36522`) at root-owned `/opt/tendcf`, `deploy/linux/tendcf-install.sh`, `policy/tendcf_services.cf`, real `root` `/usr/bin/systemctl` & `/usr/bin/systemd-analyze`, real `/opt/tendcf/bin/cf-execd --once` and `tendcf-execd.service` | `tools/approval_enforce.py`, `tools/projector.py`, process `SIGKILL` | disposable macOS 27.2 VM (`state1-golden` clone), real abrupt VM power-offs (`tart stop --timeout 0` / `VZVirtualMachine.stop`) + cold reboots (`kern.bootsessionuuid`), separate virtual APFS anchor disk (`/Volumes/TendcfAnchor`, `sync=full` on root & anchor disk, pinned `/etc/tendcf/rollback-anchor.path`), real Step 9 `tools/tendcf_validate.py` + `approval_enforce.py` + `tuf_release.py` + `projector.py`, pinned CFEngine fork build (`b1d8b36522`) invoked as `/opt/tendcf/bin/cf-agent` |
+| Stand-in | logging `launchctl` stub, scratch LaunchDaemons directory, direct call of `tendcf_services_apply` | none for Observation 1 (canary command is `/bin/sleep 86400`) | none for Observation 1 (canary command is `/usr/bin/sleep infinity`) | apply step and reload counter, owner signing with public test seeds, ordinary-file rollback anchor, the caller that decides `applied_on_device` | TUF release signing and owner approval/recovery signing use public test seeds (`tests/approval/_ed25519_test_signer.py`); minimal marker policy inside `policy-tree.tar`; `accept_release` hook arguments pause immediately before host pulls virtual power |
+| Managed file | the rendered plist in scratch | `/Library/LaunchDaemons/com.tendcf.canary.main.plist` (`root:wheel 0644`) | `/etc/systemd/system/tendcf.canary.service` (`root:root 0644`) | the projected `host_specific.json` | Step 9 `<state_dir>` (`hwm.json`, `current`, `gen/`, `approval/replay-store/`), separate-disk `/Volumes/TendcfAnchor/<scenario>/anchor.json`, private verified `host_specific.json` + `inputs` symlink |
+| Reload / restart counter | stub `bootstrap`/`bootout` calls | host-side observation of `launchctl print system/com.tendcf.canary.main` (`loaded`, `state`, `pid`, `runs`) across SSH | independent read-only subprocess observing `systemctl show tendcf.canary.service` (`ActiveState`, `SubState`, `MainPID`, `InvocationID`, `ExecMainStartTimestampMonotonic`) | lines appended by a separate shim process | host-side SSH observation of `kern.bootsessionuuid`, `st_dev` separation, `hwm.json`, `current`, `replay-store.vN.json`, separate-disk `anchor.json` digest/epoch, and real `cf-agent` marker output |
 
 Observer:
 - For the same-machine fixtures: `observe.py`, a separate process that imports
@@ -133,6 +144,7 @@ Committed record sets:
 | `2026-11-30-macos-local-after-r1` | same-machine fixture | `a4d3054` | 29, 74 | local fixture rerun after Astra R1 fixes |
 | `2026-11-30-macos-state1-vm` | disposable macOS 27.2 state-1 VM (`state1-golden` clone, pinned fork `b1d8b36522` from `macos-fork-build.yml` run `46329395667`) | `05e6887` (`dirty_paths: []`) | 54 (0 failed), n/a | live disposable VM Observation 1 evidence (companion baseline: `state1_vm.py check --artifact-run 46329395667` passed 25/25 on `4e4543de`) |
 | `2026-12-01-linux-systemd-vm` | disposable Ubuntu 24.04.5 LTS VM (PID 1 `systemd 255`, pinned fork `b1d8b36522` built at `/opt/tendcf` in `linux.yml` `workflow_dispatch` run `46759174377`) | `19a2874` (`dirty_paths: []`, tree `872691f`) | 59 (0 failed), n/a | live disposable Linux `systemd` root VM Observation 1 evidence |
+| `2026-12-01-macos-state1-vm-obs2` | disposable macOS 27.2 state-1 VM (`state1-golden` clone + separate 256 MiB APFS anchor disk `/Volumes/TendcfAnchor`, `sync=full` on both disks, pinned fork `b1d8b36522` from `macos-fork-build.yml` run `46329395667`) | `d63614d` (`dirty_paths: []`) | n/a, 71 (0 failed) | live disposable macOS VM Observation 2 evidence (9 real abrupt power-offs & cold reboots, real Step 9 `tendcf_validate.py` + `reconcile --applied auto` + real `/opt/tendcf/bin/cf-agent` + separate-disk rollback detection & owner recovery) |
 
 ## Results and limits
 
@@ -318,6 +330,84 @@ Observation 2:
   (`tests/approval/test_approval_enforce.py`); these runs use killed processes
   and an outside observer.
 
+Observation 2 (disposable macOS 27.2 state-1 VM, `vm_obs2_reboot_interrupt.py`,
+`records/2026-12-01-macos-state1-vm-obs2/obs2.json`, commit `d63614d`, pinned
+fork build `CFEngine Core 3.30.0a.b1d8b3652`, 71/71 checks passed across 10
+scenarios and 9 real abrupt VM power-offs / 10 distinct `kern.bootsessionuuid`
+boots):
+
+- **Two real macOS production bugs uncovered and fixed before the passing capture:**
+  1. **Darwin APFS `os.fsync` vs `fcntl.F_FULLFSYNC`:** the first live abrupt
+     power-off (`tart stop --timeout 0` / `VZVirtualMachine.stop`) lost
+     already-committed, `os.fsync()`'d files on both the root APFS volume and
+     the separate APFS anchor disk (`anchor.json`, `hwm.json`, `current`,
+     `gen/`, `/etc/tendcf/rollback-anchor.path`), because POSIX `os.fsync()` on
+     macOS APFS does not flush the APFS transaction barrier or disk write cache.
+     Fixed by routing durability syncs in `tools/tuf_release.py`,
+     `tools/approval_enforce.py`, and `tools/tendcf_validate.py` through
+     `_durable_fsync_fd()` (`os.fsync` + Darwin `F_FULLFSYNC`, propagating real
+     I/O errors and falling back only on unsupported-FS errnos) and attaching
+     both VM disks with `sync=full` (`VZDiskImageSynchronizationMode.full`).
+  2. **Compiled CFEngine (`cf-key`, `cf-agent`, `cf-promises`) on Darwin
+     `/.vol/<dev>/<ino>`:** real `/opt/tendcf/bin/cf-key` failed
+     `mkdir("/.vol/<dev>")` with `EPERM`, and real `/opt/tendcf/bin/cf-agent` /
+     `cf-promises` failed inside CFEngine's `safe_open()` because XNU volfs
+     returns `ENOENT` on `openat(open("/.vol"), "<dev>")`. Fixed in
+     `tools/tendcf_validate.py` by pre-creating CFEngine's standard empty
+     workdir subdirs inside `.cfkey-init` via `scratch_dfd` **after** publishing
+     `.cfkey-init` (so unpublished `.cfkey-init-prep-*` dirs remain empty for
+     `rmdir` reclamation and `cf-key` succeeds on `/.vol/...`), and on Darwin
+     `euid == 0` when `cf-promises` rejects `/.vol/...`, resolving
+     `F_GETPATH(run_dfd)`, verifying every ancestor from `/` is root-owned
+     non-group/world-writable and resolves to the exact pinned `(st_dev, st_ino)`,
+     re-verifying with `cf-promises` before publishing outputs, rechecking
+     `F_GETPATH(run_dfd)` immediately before launch, and reporting
+     `"darwin_root_canonical_workdir": true` in the `run` report (non-root
+     `/.vol/...` enforcement is unchanged, so non-root `run` of compiled
+     `cf-agent` on macOS remains refused).
+- **Real abrupt power-off + cold reboot across every Step 9 crash boundary:**
+  - `accept-control`: `init` -> `configure-consent` -> `propose`/`accept` v1 & v2
+    against real separate-disk APFS anchor (`/Volumes/TendcfAnchor`,
+    `anchor_dev=16777242 != state_dev=16777233`, zero `TENDCF_ALLOW_SIMULATED_ANCHOR=1`),
+    then `tendcf_validate.py run` executed real pinned `/opt/tendcf/bin/cf-agent`
+    (`darwin_root_canonical_workdir: true`) and verified it read the approved v2
+    `host_specific.json` (`86401`) from this scenario's workdir.
+  - `accept-poweroff-before-anchor`: unanchored `replay-store.v(N+1).json`
+    survived on disk while the separate-disk anchor stayed at `N`; redelivery
+    after cold boot applied v2 cleanly once.
+  - `accept-poweroff-before-apply`: `pending_actuation` survived cold boot;
+    redelivery (`pending_actuation_unreconciled`) and `run` both failed closed;
+    `reconcile --applied auto` verified intact v1 and cleanly aborted
+    (`status: "aborted"`, `applied_on_device: false`); old record was refused
+    (`unknown_or_consumed_nonce`); fresh `seq=3` ceremony succeeded.
+  - `accept-poweroff-after-hwm`, `accept-poweroff-after-current-swap`, and
+    `accept-poweroff-before-publish`: `reconcile --applied auto` after each
+    cold boot idempotently rolled forward the verified prepared generation /
+    completed projection / promoted baseline to v2 (`status: "promoted"`,
+    `applied_on_device: true`), and real `/opt/tendcf/bin/cf-agent` ran v2
+    cleanly afterward (`after-hwm`, `darwin_root_canonical_workdir: true`);
+    redelivery after promote was refused (`empty_diff`).
+  - `accept-poweroff-after-return`: v2 remained completely published across
+    cold boot despite the lost response; redelivery was refused (`empty_diff`).
+  - `refuse-poweroff-before-anchor` and `refuse-poweroff-after-return`:
+    unanchored refusal redelivered cleanly with zero activation; anchored
+    refusal persisted across cold boot despite lost response and rejected
+    redelivery (`unknown_or_consumed_nonce`).
+  - `separate-disk-rollback-detection-and-recovery`: simulating a state-volume
+    rollback by restoring a pre-v2 `state_dir` copy over `state_dir` while
+    `/Volumes/TendcfAnchor` remained at v2 and pulling virtual power caused
+    `status` to fail closed with `store_missing_rollback` (anchored v6 store
+    absent) and `run` to fail closed with `anchor_authority_mismatch` (v1
+    state-instance token rejected locally without voiding the separate-disk
+    anchor); restoring intact v2 state with `approval/replay-store` wiped caused
+    `status` to fail closed with `approval_store_lost`, after which
+    owner-signed `recover-nonce` (`migrate_authority_pin: false`) + `recover`
+    advanced `recovery_epoch` (`0 -> 2`), restored anchor parity, and allowed
+    `status` and real `/opt/tendcf/bin/cf-agent` (`darwin_root_canonical_workdir: true`)
+    to pass again.
+  - **Verified cleanup:** disposable Tart clone `state1-check-obs2-20261202t015723z-5cb0`
+    stopped and deleted (`vm_cleanup.removed: true`, `error: null`).
+
 ## Not covered: the device path
 
 1. [PR 138](https://github.com/frdminc/tendcf/pull/138), merged as
@@ -372,11 +462,19 @@ Observation 2:
    out-of-band `--recovery-owner-key` authority (rather than trusting
    state-volume `current/goal.json`) whenever the independent witness itself is
    missing or corrupt, and never silently re-provisions.
-3. What remains open for Observation 2 on the device path: running Observation 2
-   through `tools/tendcf_validate.py` (`propose`/`accept`/`reconcile`/`run`) on
-   a reserved disposable VM with a real reboot or power-off as the interruption
-   and host-side SSH observation (plus hardware/separate-domain rollback anchor
-   validation beyond ordinary power-loss durability).
+3. Observation 2 on the device path is now covered on a live disposable macOS
+   27.2 VM (`vm_obs2_reboot_interrupt.py`,
+   `records/2026-12-01-macos-state1-vm-obs2/obs2.json`) through real Step 9
+   `tools/tendcf_validate.py` (`init`, `configure-consent`, `propose`, `accept`,
+   `reconcile --applied auto`, `status`, `run`, `recover-nonce`, `recover`) with
+   real abrupt VM power-offs, verified cold reboots, real pinned
+   `/opt/tendcf/bin/cf-agent`, and a separate virtual APFS anchor disk pinned
+   via `/etc/tendcf/rollback-anchor.path`. What remains outside this scope: a
+   physical power cut (a VM stop loses the guest kernel and guest page cache
+   but not the host's storage cache, so it is weaker than cutting physical
+   power), a physical hardware monotonic counter / TPM NV / Secure Enclave
+   anchor, production non-test signing keys (KMS / YubiKey / Touch ID), and a
+   live Linux power-off Observation 2 twin.
 4. Observation 1 is now covered on live disposable root VMs for both macOS
    `launchd` (`vm_obs1_apply_drift.py`, `records/2026-11-30-macos-state1-vm/obs1.json`)
    and Linux `systemd` (`linux_vm_obs1_apply_drift.py`,

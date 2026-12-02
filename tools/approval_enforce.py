@@ -901,6 +901,23 @@ class InMemoryRollbackAnchor(RollbackAnchor):
         self._state = state
 
 
+def _durable_fsync_fd(fd: int) -> None:
+    """Flush file or directory state to durable storage (`os.fsync` + Darwin `F_FULLFSYNC`)."""
+    os.fsync(fd)
+    fullsync = getattr(fcntl, "F_FULLFSYNC", None)
+    if fullsync is not None:
+        try:
+            fcntl.fcntl(fd, fullsync)
+        except OSError as exc:
+            if exc.errno not in (
+                errno.ENOTSUP,
+                getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+                errno.EINVAL,
+                errno.ENOTTY,
+            ):
+                raise
+
+
 def _atomic_write_file(
     path: Path,
     data: bytes,
@@ -919,7 +936,7 @@ def _atomic_write_file(
                 if written <= 0:
                     raise OSError("short write")
                 view = view[written:]
-            os.fsync(fd)
+            _durable_fsync_fd(fd)
         finally:
             os.close(fd)
         if before_replace_hook is not None:
@@ -927,7 +944,7 @@ def _atomic_write_file(
         os.replace(tmp_path, path)
         dir_fd = os.open(str(path.parent), os.O_RDONLY)
         try:
-            os.fsync(dir_fd)
+            _durable_fsync_fd(dir_fd)
         finally:
             os.close(dir_fd)
     except BaseException:
@@ -961,13 +978,13 @@ def _atomic_write_file_at_dfd(
                 if written <= 0:
                     raise OSError("short write")
                 view = view[written:]
-            os.fsync(fd)
+            _durable_fsync_fd(fd)
         finally:
             os.close(fd)
         if before_replace_hook is not None:
             before_replace_hook()
         os.replace(tmp_name, fname, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        os.fsync(dir_fd)
+        _durable_fsync_fd(dir_fd)
     except BaseException:
         try:
             os.unlink(tmp_name, dir_fd=dir_fd)
@@ -1745,7 +1762,7 @@ class ReplayStore:
                     pass
         if removed:
             try:
-                os.fsync(dfd)
+                _durable_fsync_fd(dfd)
             except OSError:
                 pass
 
