@@ -354,12 +354,15 @@ def _open_or_create_subdir_at_dfd(
     except OSError as exc:
         raise V11Stage4Error(f"cannot open {label}: {exc}", code="integrity_error") from exc
     try:
-        st = os.fstat(child_fd)
-        if not stat.S_ISDIR(st.st_mode):
-            raise V11Stage4Error(f"{label} is not a directory", code="integrity_error")
-        if st.st_uid != os.geteuid() or (st.st_mode & 0o022):
-            raise V11Stage4Error(f"{label} has untrusted owner or group/world write bits", code="integrity_error")
-        _assert_same_mount(expected_dev, expected_mnt_id, child_fd, label=label)
+        try:
+            st = os.fstat(child_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise V11Stage4Error(f"{label} is not a directory", code="integrity_error")
+            if st.st_uid != os.geteuid() or (st.st_mode & 0o022):
+                raise V11Stage4Error(f"{label} has untrusted owner or group/world write bits", code="integrity_error")
+            _assert_same_mount(expected_dev, expected_mnt_id, child_fd, label=label)
+        except OSError as exc:
+            raise V11Stage4Error(f"cannot inspect {label}: {exc}", code="io_error") from exc
         return child_fd, st
     except BaseException:
         os.close(child_fd)
@@ -4413,13 +4416,22 @@ def gc_v11_content_store(
         except OSError as exc:
             gc_errors.append({"path": "generations", "error": str(exc)})
             return
-        # Astra R10 M1: First retry any previously staged `.gc-sha256-*` deletions left by a prior failed GC!
-        for name in g_names:
-            if _GEN_GC_STAGING_RE.fullmatch(name) is not None:
-                if _rmtree_at_dfd_readonly(g_dfd, name, expected_dev=expected_dev, expected_mnt_id=expected_mnt_id):
-                    removed_gens.append(name)
-                else:
-                    gc_errors.append({"path": f"generations/{name}", "error": "rmtree incomplete"})
+        # Astra R10 M1 + R11 M1: Flush the verified parent directory ONCE before deleting any previously staged
+        # `.gc-sha256-*` entries so staged trees are never deleted before their rename-aside is durable!
+        staged_names = [name for name in g_names if _GEN_GC_STAGING_RE.fullmatch(name) is not None]
+        if staged_names:
+            try:
+                _fsync_fd(g_dfd)
+                staged_sync_ok = True
+            except OSError as exc:
+                gc_errors.append({"path": "generations", "error": f"dir fsync failed before staged cleanup: {exc}"})
+                staged_sync_ok = False
+            if staged_sync_ok:
+                for name in staged_names:
+                    if _rmtree_at_dfd_readonly(g_dfd, name, expected_dev=expected_dev, expected_mnt_id=expected_mnt_id):
+                        removed_gens.append(name)
+                    else:
+                        gc_errors.append({"path": f"generations/{name}", "error": "rmtree incomplete"})
         # Atomically rename unreferenced canonical `sha256-<digest>` dirs aside BEFORE chmod/delete so a mid-GC
         # failure NEVER leaves a damaged 0700 tree at the canonical digest path blocking future re-promotion!
         for name in g_names:
@@ -4434,7 +4446,9 @@ def gc_v11_content_store(
             try:
                 _fsync_fd(g_dfd)
             except OSError as exc:
+                # Astra R11 M1: Leave staged tree completely untouched at 0555 when the post-rename barrier fails!
                 gc_errors.append({"path": f"generations/{gc_stage_name}", "error": f"dir fsync failed: {exc}"})
+                continue
             if _rmtree_at_dfd_readonly(g_dfd, gc_stage_name, expected_dev=expected_dev, expected_mnt_id=expected_mnt_id):
                 removed_gens.append(name)
             else:

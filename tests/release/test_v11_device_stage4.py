@@ -4867,6 +4867,66 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
                 doc_l1_r10,
             )
 
+            # --- Astra R11 L1: fstat EIO on quarantine/blobs becomes io_error finding AND still reports quarantine/trees claim ---
+            q_blobs_r11 = st_m2 / "quarantine" / "blobs"
+            q_blobs_r11.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(q_blobs_r11, 0o700)
+            q_blobs_r11_ino = os.lstat(q_blobs_r11).st_ino
+
+            def _eio_qblobs_fstat(fd: int) -> os.stat_result:
+                st = real_fstat(fd)
+                if st.st_ino == q_blobs_r11_ino:
+                    raise OSError(errno.EIO, "simulated quarantine/blobs fstat EIO")
+                return st
+
+            with mock.patch.object(_V11S4.os, "fstat", side_effect=_eio_qblobs_fstat):
+                doc_r11_l1 = _V11S4.run_v11_doctor(st_m2, goal_doc=g_doc_l1_r10)
+            self.assertEqual(doc_r11_l1["status"], "findings")
+            r11_l1_pairs = {(f["code"], f["path"]) for f in doc_r11_l1["findings"]}
+            self.assertIn(("io_error", os.fspath(q_blobs_r11)), r11_l1_pairs)
+            self.assertIn(("legacy_quarantine_claim", os.fspath(leg_qc)), r11_l1_pairs)
+
+            # --- Astra R11 M1: Two consecutive generations-dir flush failures preserve staged tree mode 0555 & bytes; 3rd succeeds ---
+            st_r11_m1 = root / "st-r11-m1"
+            st_r11_m1.mkdir(mode=0o700)
+            os.chmod(st_r11_m1, 0o700)
+            _V11S4.stage_v11_release_content(st_r11_m1, m2_q)
+            gens_r11_dir = st_r11_m1 / "generations"
+            gens_r11_ino = os.lstat(gens_r11_dir).st_ino
+            real_stage4_fsync = _V11S4._fsync_fd
+            fail_gens_sync = [True]
+            gens_sync_calls = [0]
+
+            def _flaky_gens_fsync(fd: int) -> None:
+                if real_fstat(fd).st_ino == gens_r11_ino:
+                    gens_sync_calls[0] += 1
+                    if fail_gens_sync[0]:
+                        raise OSError(errno.EIO, "simulated generations dir fsync EIO")
+                real_stage4_fsync(fd)
+
+            with mock.patch.object(_V11S4, "_fsync_fd", side_effect=_flaky_gens_fsync):
+                # 1st GC: renames canonical tree aside, dir fsync fails -> MUST NOT chmod or delete staged tree!
+                gc_r11_1 = _V11S4.gc_v11_content_store(st_r11_m1, keep_blob_shas=set(), keep_tree_shas=set())
+                self.assertFalse(gc_r11_1["gc_complete"])
+                self.assertEqual(gc_r11_1["removed_generations"], [])
+                staged_r11 = [p for p in gens_r11_dir.iterdir() if p.name.startswith(f".gc-{stale_gen_name}-")]
+                self.assertEqual(len(staged_r11), 1)
+                self.assertEqual(stat.S_IMODE(os.lstat(staged_r11[0]).st_mode), 0o555)
+                self.assertEqual((staged_r11[0] / "nested-sub" / "file.txt").read_bytes(), b"nested\n")
+                # 2nd GC with fault STILL active: pre-retry dir fsync fails -> staged tree STILL untouched at 0555!
+                gc_r11_2 = _V11S4.gc_v11_content_store(st_r11_m1, keep_blob_shas=set(), keep_tree_shas=set())
+                self.assertFalse(gc_r11_2["gc_complete"])
+                self.assertEqual(gc_r11_2["removed_generations"], [])
+                self.assertEqual(gens_sync_calls[0], 2)
+                self.assertEqual(stat.S_IMODE(os.lstat(staged_r11[0]).st_mode), 0o555)
+                self.assertEqual((staged_r11[0] / "nested-sub" / "file.txt").read_bytes(), b"nested\n")
+                # 3rd GC once flush recovers: flushes parent, deletes staged tree cleanly, reports gc_complete=True!
+                fail_gens_sync[0] = False
+                gc_r11_3 = _V11S4.gc_v11_content_store(st_r11_m1, keep_blob_shas=set(), keep_tree_shas=set())
+                self.assertTrue(gc_r11_3["gc_complete"], gc_r11_3)
+                self.assertEqual(gens_sync_calls[0], 3)
+                self.assertEqual(os.listdir(gens_r11_dir), [])
+
             # --- Astra R9 M3: Equal st_dev + distinct Linux mnt_id refuses BEFORE first mkdir for file AND symlink ---
             st_m3 = root / "st-m3"
             st_m3.mkdir(mode=0o700)
