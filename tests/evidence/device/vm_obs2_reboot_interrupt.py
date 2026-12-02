@@ -444,7 +444,8 @@ if os.path.ismount(mount_point):
     sys.stdout.write(json.dumps({"formatted": False, "mount": mount_point, "uid": st.st_uid, "mode": oct(stat.S_IMODE(st.st_mode)), "dev": st.st_dev}) + "\n")
     sys.exit(0)
 
-# List all whole disks and find the single unformatted secondary disk matching expected_size (never disk0).
+# List all whole disks and find the single unformatted secondary disk matching expected_size
+# (note: Tart --disk VirtIO devices can enumerate as disk0 ahead of the 50 GB GPT boot disk).
 r = subprocess.run(["/usr/sbin/diskutil", "list", "-plist"], capture_output=True, check=True, timeout=30)
 pl = plistlib.loads(r.stdout)
 candidates = []
@@ -455,8 +456,9 @@ for d in pl.get("AllDisksAndPartitions", []):
     parts = d.get("Partitions") or []
     apfs = d.get("APFSPhysicalStores") or []
     vols = d.get("APFSVolumes") or []
-    summary.append((dev, size, len(parts), len(apfs), len(vols), d.get("Content"), d.get("OSInternal")))
-    if dev == "disk0" or d.get("OSInternal"):
+    content = d.get("Content") or ""
+    summary.append((dev, size, len(parts), len(apfs), len(vols), content, d.get("OSInternal")))
+    if d.get("OSInternal") or content:
         continue
     if not parts and not apfs and not vols and size == expected_size:
         candidates.append((dev, size))
