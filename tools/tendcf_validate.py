@@ -2424,224 +2424,18 @@ def init_device_state(
                     f"REFUSED: device state directory {abs_state} already contains a different trusted-root.json",
                     code="already_initialized",
                 )
-        # H3: Atomically bind an empty external --generations-root exclusively to this persistent state identity!
+        # H3/M3/M5/L4: Atomically bind an empty external --generations-root via the single canonical Stage 4 binder!
         if resolved_gens_path is not None:
-            state_st_init = os.lstat(os.fspath(abs_state))
-            gens_dflags = (
-                os.O_RDONLY
-                | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-            )
+            v11s4_bind = _get_v11_stage4()
             try:
-                gens_dfd = os.open(os.fspath(resolved_gens_path), gens_dflags)
-            except OSError as exc:
-                raise DeviceValidateError(
-                    f"REFUSED: cannot open --generations-root {resolved_gens_path}: {exc}", code="integrity_error"
-                ) from exc
-            try:
-                gst_fd = os.fstat(gens_dfd)
-                if not stat.S_ISDIR(gst_fd.st_mode) or gst_fd.st_uid != os.geteuid() or (gst_fd.st_mode & 0o022):
-                    raise DeviceValidateError(
-                        f"REFUSED: --generations-root {resolved_gens_path} has untrusted owner/mode",
-                        code="integrity_error",
-                    )
-                owner_name = ".tendcf-generations-owner.json"
-                journal_name = ".generations-bind-journal.json"
-                expected_gens_real = os.path.realpath(os.fspath(resolved_gens_path))
-                # M5/M8: Read exact recorded temp staging name & directory/object identity from trusted 0700 state_dir
-                # BEFORE inspecting gens_dfd; NEVER unlink anything unless directory AND object identities match!
-                recorded_tmp_name: str | None = None
-                recorded_tmp_dev: int | None = None
-                recorded_tmp_ino: int | None = None
-                try:
-                    j_raw = _read_owned_state_file(abs_state, (journal_name,), max_bytes=4096, label=journal_name)
-                    j_doc = _TUF.parse_canonical_json_bytes(j_raw, label=journal_name)
-                    j_gdev = j_doc.get("generations_root_dev") if isinstance(j_doc, dict) else None
-                    j_gino = j_doc.get("generations_root_ino") if isinstance(j_doc, dict) else None
-                    j_tdev = j_doc.get("tmp_dev") if isinstance(j_doc, dict) else None
-                    j_tino = j_doc.get("tmp_ino") if isinstance(j_doc, dict) else None
-                    if (
-                        isinstance(j_doc, dict)
-                        and j_doc.get("schema_version") == 1
-                        and j_doc.get("state_dir_dev") == state_st_init.st_dev
-                        and j_doc.get("state_dir_ino") == state_st_init.st_ino
-                        and isinstance(j_gdev, int)
-                        and not isinstance(j_gdev, bool)
-                        and j_gdev == gst_fd.st_dev
-                        and isinstance(j_gino, int)
-                        and not isinstance(j_gino, bool)
-                        and j_gino == gst_fd.st_ino
-                        and isinstance(j_doc.get("generations_root"), str)
-                        and os.path.realpath(j_doc["generations_root"]) == expected_gens_real
-                        and isinstance(j_doc.get("tmp_name"), str)
-                        and _GEN_BIND_TMP_NAME_RE.match(j_doc["tmp_name"]) is not None
-                        and (j_tdev is None or (isinstance(j_tdev, int) and not isinstance(j_tdev, bool)))
-                        and (j_tino is None or (isinstance(j_tino, int) and not isinstance(j_tino, bool)))
-                    ):
-                        recorded_tmp_name = j_doc["tmp_name"]
-                        recorded_tmp_dev = j_tdev
-                        recorded_tmp_ino = j_tino
-                except (DeviceValidateError, _TUF.TufReleaseError, FileNotFoundError, OSError):
-                    recorded_tmp_name = None
-                    recorded_tmp_dev = None
-                    recorded_tmp_ino = None
-
-                existing_gens_entries = sorted(os.listdir(gens_dfd))
-                unexpected_entries = [e for e in existing_gens_entries if e != owner_name and e != recorded_tmp_name]
-                if unexpected_entries:
-                    raise DeviceValidateError(
-                        f"REFUSED: external --generations-root {resolved_gens_path} must be empty before exclusive binding",
-                        code="generations_root_not_empty",
-                    )
-
-                owner_doc = {
-                    "schema_version": 1,
-                    "host_id": host_id,
-                    "host_key": host_key,
-                    "state_dir": os.path.realpath(os.fspath(abs_state)),
-                    "state_dir_dev": state_st_init.st_dev,
-                    "state_dir_ino": state_st_init.st_ino,
-                }
-                if owner_name in existing_gens_entries:
-                    try:
-                        raw_own = _read_owned_regular_file_at_dfd(
-                            gens_dfd, owner_name, max_bytes=8192, label=f"{resolved_gens_path}/{owner_name}"
-                        )
-                        parsed_own = _TUF.parse_canonical_json_bytes(raw_own, label=owner_name)
-                    except (DeviceValidateError, _TUF.TufReleaseError, OSError) as exc:
-                        raise DeviceValidateError(
-                            f"REFUSED: --generations-root {resolved_gens_path} has unreadable owner marker: {exc}",
-                            code="generations_root_owner_mismatch",
-                        ) from exc
-                    if parsed_own != owner_doc:
-                        raise DeviceValidateError(
-                            f"REFUSED: --generations-root {resolved_gens_path} is already bound to a different validator state",
-                            code="generations_root_owner_mismatch",
-                        )
-                    if recorded_tmp_name is not None and recorded_tmp_name in existing_gens_entries:
-                        ost = os.lstat(owner_name, dir_fd=gens_dfd)
-                        tst = os.lstat(recorded_tmp_name, dir_fd=gens_dfd)
-                        id_match = (
-                            stat.S_ISREG(tst.st_mode)
-                            and tst.st_uid == os.geteuid()
-                            and tst.st_dev == ost.st_dev
-                            and tst.st_ino == ost.st_ino
-                            and (recorded_tmp_dev is None or tst.st_dev == recorded_tmp_dev)
-                            and (recorded_tmp_ino is None or tst.st_ino == recorded_tmp_ino)
-                        )
-                        if not id_match:
-                            raise DeviceValidateError(
-                                f"REFUSED: recorded bind staging file {recorded_tmp_name!r} does not match owner marker inode; preserving",
-                                code="generations_root_bind_incomplete",
-                            )
-                        os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
-                        _fsync_dir_fd_strict(gens_dfd, label="generations_root")
-                    try:
-                        os.unlink(os.fspath(abs_state / journal_name))
-                    except FileNotFoundError:
-                        pass
-                else:
-                    if recorded_tmp_name is not None and recorded_tmp_name in existing_gens_entries:
-                        if recorded_tmp_dev is None or recorded_tmp_ino is None:
-                            raise DeviceValidateError(
-                                f"REFUSED: interrupted bind staging file {recorded_tmp_name!r} lacks recorded object identity; preserving",
-                                code="generations_root_bind_incomplete",
-                            )
-                        tst = os.lstat(recorded_tmp_name, dir_fd=gens_dfd)
-                        if (
-                            not stat.S_ISREG(tst.st_mode)
-                            or tst.st_uid != os.geteuid()
-                            or tst.st_dev != recorded_tmp_dev
-                            or tst.st_ino != recorded_tmp_ino
-                        ):
-                            raise DeviceValidateError(
-                                f"REFUSED: recorded bind staging file {recorded_tmp_name!r} identity/owner mismatch; preserving",
-                                code="generations_root_bind_incomplete",
-                            )
-                        os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
-                        _fsync_dir_fd_strict(gens_dfd, label="generations_root")
-                    # M4/M5/M8: Record exact staging name & dir/object identity in trusted 0700 state_dir, then publish exclusively via os.link!
-                    tmp_owner_name = (
-                        f".tendcf-generations-owner.tmp-{state_st_init.st_dev}-{state_st_init.st_ino}-"
-                        f"{os.getpid()}-{secrets.token_hex(6)}"
-                    )
-
-                    def _write_init_bind_journal(t_dev: int | None, t_ino: int | None) -> None:
-                        j_doc_w = {
-                            "schema_version": 1,
-                            "generations_root": expected_gens_real,
-                            "generations_root_dev": gst_fd.st_dev,
-                            "generations_root_ino": gst_fd.st_ino,
-                            "tmp_name": tmp_owner_name,
-                            "tmp_dev": t_dev,
-                            "tmp_ino": t_ino,
-                            "state_dir_dev": state_st_init.st_dev,
-                            "state_dir_ino": state_st_init.st_ino,
-                        }
-                        _atomic_write_file_strict(abs_state / journal_name, _TUF.jcs_bytes(j_doc_w), mode=0o600)
-
-                    _write_init_bind_journal(None, None)
-                    wflags_own = (
-                        os.O_WRONLY
-                        | os.O_CREAT
-                        | os.O_EXCL
-                        | getattr(os, "O_NOFOLLOW", 0)
-                        | getattr(os, "O_CLOEXEC", 0)
-                    )
-                    ofd = os.open(tmp_owner_name, wflags_own, 0o644, dir_fd=gens_dfd)
-                    try:
-                        tmp_own_st = os.fstat(ofd)
-                        own_bytes = _TUF.jcs_bytes(owner_doc)
-                        view = memoryview(own_bytes)
-                        off = 0
-                        while off < len(view):
-                            n = os.write(ofd, view[off:])
-                            if n <= 0:
-                                raise OSError(errno.EIO, "short write")
-                            off += n
-                        os.fchmod(ofd, 0o644)
-                        _fsync_fd_strict(ofd, label=tmp_owner_name)
-                        _fsync_dir_fd_strict(gens_dfd, label="generations_root")
-                        _write_init_bind_journal(tmp_own_st.st_dev, tmp_own_st.st_ino)
-                    except BaseException:
-                        try:
-                            os.close(ofd)
-                        finally:
-                            try:
-                                os.unlink(tmp_owner_name, dir_fd=gens_dfd)
-                            except OSError:
-                                pass
-                        raise
-                    os.close(ofd)
-                    try:
-                        os.link(tmp_owner_name, owner_name, src_dir_fd=gens_dfd, dst_dir_fd=gens_dfd)
-                    except FileExistsError as exc:
-                        try:
-                            os.unlink(tmp_owner_name, dir_fd=gens_dfd)
-                        except OSError:
-                            pass
-                        raise DeviceValidateError(
-                            f"REFUSED: external --generations-root {resolved_gens_path} was concurrently claimed",
-                            code="generations_root_owner_mismatch",
-                        ) from exc
-                    except BaseException:
-                        try:
-                            os.unlink(tmp_owner_name, dir_fd=gens_dfd)
-                        except OSError:
-                            pass
-                        raise
-                    try:
-                        os.unlink(tmp_owner_name, dir_fd=gens_dfd)
-                    except OSError:
-                        pass
-                    _fsync_dir_fd_strict(gens_dfd, label="generations_root")
-                    try:
-                        os.unlink(os.fspath(abs_state / journal_name))
-                    except FileNotFoundError:
-                        pass
-            finally:
-                os.close(gens_dfd)
+                v11s4_bind.bind_external_generations_root(
+                    abs_state,
+                    resolved_gens_path,
+                    host_id=host_id,
+                    host_key=host_key,
+                )
+            except Exception as exc:
+                raise _map_v11_stage4_error(exc) from exc
         _ensure_owned_private_dir(abs_state / "gen", mode=0o700, label="gen")
         _ensure_owned_private_dir(abs_state / "roots", mode=0o700, label="roots")
         _ensure_owned_private_dir(abs_state / "rejects", mode=0o700, label="rejects")
@@ -9930,6 +9724,7 @@ def configure_device_consent(
             created_at=cfg.created_at,
             bootstrap_owner_keys=new_boot_keys,
             rollback_anchor_path=new_anchor_str,
+            generations_root=cfg.generations_root,
         )
         # R9 M4 + R8 M1 + R6 H3/H4: Inspect the independent anchor BEFORE updating config (still refusing enrolled/foreign/corrupt witnesses!).
         # Only write immutable `provisioning_pending: true` intent once at least one eligible owner exists;
@@ -12831,6 +12626,25 @@ def refresh_metadata_for_device(
                 if decision_time > verify_time:
                     _recheck_release_freshness_at_decision(vc, decision_time)
 
+                # R6 M2: Verify active v11 tombstone context & predecessor against enrolled store/witness BEFORE choosing
+                # the same-generation refresh path (including unchanged redelivery, before any output publication)!
+                active_verified_tctx_ref: dict[str, Any] | None = None
+                if store is not None and int(vc.goal_doc["schema_version"]) >= 11:
+                    active_gen_name_pre = f"{vc.prior_meta.release_version}-{vc.prior_meta.targets_sha256[:16]}"
+                    active_verified_tctx_ref = _read_v11_tombstone_context_locked(
+                        abs_state,
+                        gen_name=active_gen_name_pre,
+                        goal_doc=vc.prior_goal_doc,
+                        expected_goal_sha256=vc.prior_meta.goal_sha256,
+                        expected_ctx_sha256=vc.prior_meta.v11_tombstone_context_sha256,
+                        extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
+                        required=True,
+                    )
+                    assert active_verified_tctx_ref is not None
+                    _verify_v11_tombstone_context_against_anchor(
+                        store, meta=vc.prior_meta, tombstone_ctx=active_verified_tctx_ref
+                    )
+
                 # R6 H1: Route EVERY changed full HWM (including same-target timestamp/snapshot refresh!)
                 # through the anchored transaction so pre-refresh snapshot restores cannot roll back TUF floors!
                 hwm_changed = not _hwm_matches_dict(vc.prev_hwm, vc.verified.next_high_water_mark.to_dict())
@@ -12855,23 +12669,10 @@ def refresh_metadata_for_device(
                     if int(vc.goal_doc["schema_version"]) >= 11:
                         if is_same_gen_refresh:
                             # R5 H1: Same-generation metadata refresh keeps the active generation & sidecar unchanged!
-                            # Verify and preserve the active generation's existing context and ACTUAL predecessor!
-                            active_gen_name = f"{vc.prior_meta.release_version}-{vc.prior_meta.targets_sha256[:16]}"
-                            active_tctx = _read_v11_tombstone_context_locked(
-                                abs_state,
-                                gen_name=active_gen_name,
-                                goal_doc=vc.prior_goal_doc,
-                                expected_goal_sha256=vc.prior_meta.goal_sha256,
-                                expected_ctx_sha256=vc.prior_meta.v11_tombstone_context_sha256,
-                                extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
-                                required=True,
-                            )
-                            assert active_tctx is not None
-                            _verify_v11_tombstone_context_against_anchor(
-                                store, meta=vc.prior_meta, tombstone_ctx=active_tctx
-                            )
+                            # Preserve the already-verified active generation's existing context and ACTUAL predecessor!
+                            assert active_verified_tctx_ref is not None
                             v11_tctx_sha_ref = vc.prior_meta.v11_tombstone_context_sha256
-                            raw_pg = active_tctx.get("prior_goal_sha256")
+                            raw_pg = active_verified_tctx_ref.get("prior_goal_sha256")
                             v11_prior_sha_ref = raw_pg if isinstance(raw_pg, str) else None
                         else:
                             v11_tctx_ref = _compute_v11_tombstone_context_for_vc(abs_state, vc, store=store)
@@ -14877,6 +14678,8 @@ def recover_approval_store(
                 seed_consumed_nonces=merged_prior_consumed,
                 pinned_store_dir_sha256=dest_sdir_pin,
                 pinned_state_instance_sha256=dest_inst_pin,
+                pinned_v11_tombstone_context_sha256=rec_v11_tctx_sha_c,
+                pinned_prior_goal_sha256=rec_v11_prior_sha_c,
                 migrate_authority_pin=migrate_authority_pin,
             )
         except _AE.EnforcementError as exc:
@@ -16571,13 +16374,42 @@ def _read_v11_tombstone_context_locked(
                 os.close(fd)
 
 
+def _verify_file_witness_caller_authority_readonly(
+    anchor: _StrictFileRollbackAnchor,
+    witness: dict[str, Any],
+) -> None:
+    """Strictly non-mutating read-only verification that this state directory is authorized by the independent file witness (Astra R6 H1)."""
+    if not (witness.get("enrolled") is True or witness.get("store_generation") is not None):
+        return
+    try:
+        if not anchor._is_witness_authority_pinned(witness):
+            if anchor._has_any_authority_pin(witness) and not anchor._caller_matches_available_pins(witness, strict=True):
+                raise DeviceValidateError(
+                    "REFUSED: local refusal only: rollback anchor is bound to a different active state directory; shared anchor was not voided",
+                    code="anchor_authority_mismatch",
+                )
+            raise DeviceValidateError(
+                "REFUSED: enrolled rollback anchor lacks state-directory authority pin; run explicit owner-signed "
+                "`recover-nonce --migrate-authority-pin` + `recover` before resuming v11 operations",
+                code="anchor_authority_unpinned",
+            )
+        if not anchor._caller_matches_pinned_authority_strict(witness):
+            raise DeviceValidateError(
+                "REFUSED: local refusal only: rollback anchor is bound to a different active state directory or volume instance; "
+                "shared anchor was not voided",
+                code="anchor_authority_mismatch",
+            )
+    except _AE.EnforcementError as exc:
+        raise _map_enforcement_error(exc) from exc
+
+
 def _verify_v11_tombstone_context_against_anchor(
     store: Any | None,
     *,
     meta: GenerationMeta,
     tombstone_ctx: Mapping[str, Any],
 ) -> None:
-    """Verify active v11 tombstone context & predecessor digest against committed ReplayStore AND independent witness (H2/M3)."""
+    """Verify active v11 tombstone context, predecessor digest, AND file-witness caller authority (H2/M3/R6 H1)."""
     if store is None:
         return
     ctx_prior = tombstone_ctx.get("prior_goal_sha256")
@@ -16608,7 +16440,7 @@ def _verify_v11_tombstone_context_against_anchor(
             "REFUSED: active v11 tombstone context prior_goal_sha256 mismatches anchor-attested ReplayStore state",
             code="integrity_error",
         )
-    # Also verify independent witness pin directly when backed by _StrictFileRollbackAnchor!
+    # Also verify independent witness caller authority AND pin directly when backed by _StrictFileRollbackAnchor!
     if isinstance(getattr(store, "anchor", None), _StrictFileRollbackAnchor):
         try:
             witness = store.anchor.read_witness()
@@ -16622,6 +16454,7 @@ def _verify_v11_tombstone_context_against_anchor(
                 "REFUSED: independent rollback anchor witness is missing for active v11 generation",
                 code="integrity_error",
             )
+        _verify_file_witness_caller_authority_readonly(store.anchor, witness)
         pin_ctx = witness.get("pinned_v11_tombstone_context_sha256")
         if pin_ctx is None:
             raise DeviceValidateError(
@@ -16854,6 +16687,7 @@ def apply_v11_user_state(
             )
         store_apply: Any | None = None
         pending_act_apply: Mapping[str, Any] | None = None
+        has_pending_holds = False
         if approval_present:
             store_apply = _open_approval_store(
                 abs_state,
@@ -16865,8 +16699,11 @@ def apply_v11_user_state(
                 read_only=True,
             )
             snap_apply = _check_approval_parity(store_apply, goal_doc, current_hwm=hwm, allow_pending=False, read_only=True)
-            if isinstance(snap_apply, Mapping) and isinstance(snap_apply.get("pending_actuation"), Mapping):
-                pending_act_apply = snap_apply["pending_actuation"]
+            if isinstance(snap_apply, Mapping):
+                if isinstance(snap_apply.get("pending_actuation"), Mapping):
+                    pending_act_apply = snap_apply["pending_actuation"]
+                if isinstance(snap_apply.get("pending_holds"), Mapping) and snap_apply["pending_holds"]:
+                    has_pending_holds = True
         eff_gens = Path(cfg.generations_root) if cfg.generations_root is not None else None
         staged_blobs, staged_trees = _build_v11_active_staged_maps(abs_state, goal_doc, generations_root=eff_gens)
         eff_pw_apply = pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver
@@ -16911,15 +16748,19 @@ def apply_v11_user_state(
                 tombstone_context=tombstone_ctx,
                 skip_gc=bool(uncertain_gens),
                 skip_gc_reason=("uncertain_retained_generations" if uncertain_gens else None),
+                sweep_quarantine=(not has_pending_holds),
             )
         except Exception as exc:
             raise _map_v11_stage4_error(exc) from exc
-        is_complete = bool(rep.get("sweep_complete", True)) and not bool(uncertain_gens)
+        # Fable R6 L2: Activation & sweep success returns `status: "applied"` even when GC was safely skipped for
+        # retention uncertainty (e.g. post-root-rotation historical generation), reporting the warning explicitly!
+        is_complete = bool(rep.get("sweep_complete", True))
         return {
             "status": "applied" if is_complete else "incomplete",
             "state_dir": str(abs_state),
             "host_id": cfg.host_id,
             "generation": gen_name,
+            "gc_skipped_uncertain": bool(uncertain_gens),
             "uncertain_generations": uncertain_gens,
             **rep,
         }

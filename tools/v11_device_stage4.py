@@ -33,7 +33,7 @@ Implements:
      ancestor traversability verification for cross-user generation targets,
      claim-then-reverify-then-unlink for G-6 symlink tombstones / file tombstones /
      D5 sweep, WAL pre-publish `managed-links.tsv` durability before `os.replace`,
-     identity-preserving chunk-streamed cross-device backups strictly under
+     same-device identity-verified backups strictly under
      `<state_dir>/backups/`, `overwrite` refusing real directories, missing-parent
      tombstone convergence, guarded sweep retaining unresolved rows & hashes, and
      retained-generation-aware GC.
@@ -107,7 +107,6 @@ MAX_DIFF_INPUT_BYTES = 256 * 1024
 MAX_BRIEFING_TOTAL_DIFF_BYTES = 128 * 1024
 MAX_MANAGED_LINKS_BYTES = 8 * 1024 * 1024
 MAX_TOMBSTONE_CONTEXT_BYTES = 16 * 1024 * 1024
-MAX_BACKUP_FILE_BYTES = 64 * 1024 * 1024
 MAX_RELEASE_V11_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_TREE_MEMBERS = 65536
 MAX_TREE_DEPTH = 64
@@ -141,7 +140,12 @@ _O_DIR_NOFOLLOW = (
     | getattr(os, "O_NOFOLLOW", 0)
     | getattr(os, "O_CLOEXEC", 0)
 )
-_O_FILE_NOFOLLOW = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+_O_FILE_NOFOLLOW = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
 
 
 # ---------------------------------------------------------------------------
@@ -295,21 +299,45 @@ def bind_external_generations_root(
     try:
         gens_dfd, gens_st, _gens_mnt = _open_trusted_root_dfd(generations_root, label="generations_root")
         expected_gens_real = os.path.realpath(os.fspath(generations_root))
-        # M5/M8: Read exact recorded temp staging name & directory/object identity from trusted 0700 state_dir
-        # BEFORE inspecting gens_dfd; NEVER unlink anything unless directory AND object identities match!
+        # M3/M5/M8: Distinguish an ABSENT bind journal from a PRESENT journal with mismatched directory/state
+        # identity or corrupt contents: NEVER overwrite an unresolved journal when an empty replacement directory
+        # appears at the same path! Preserve the journal and refuse with manual recovery instructions.
+        _RECOVERY_HINT = (
+            " (manual recovery: inspect the external generations_root and original directory for stale "
+            f"{GENERATIONS_OWNER_FILENAME!r}/.tendcf-generations-owner.tmp-* files, resolve them, "
+            f"then remove <state_dir>/{GENERATIONS_BIND_JOURNAL_FILENAME} before retrying)"
+        )
         recorded_tmp_name: str | None = None
         recorded_tmp_dev: int | None = None
         recorded_tmp_ino: int | None = None
+        journal_present = False
         try:
-            j_raw = _read_regular_file_at_dfd(
-                state_dfd, GENERATIONS_BIND_JOURNAL_FILENAME, max_bytes=4096, label=GENERATIONS_BIND_JOURNAL_FILENAME
-            )
-            j_doc = json.loads(j_raw.decode("utf-8"))
+            os.lstat(GENERATIONS_BIND_JOURNAL_FILENAME, dir_fd=state_dfd)
+            journal_present = True
+        except FileNotFoundError:
+            journal_present = False
+        except OSError as exc:
+            raise V11Stage4Error(
+                f"unable to inspect {GENERATIONS_BIND_JOURNAL_FILENAME}: {exc}{_RECOVERY_HINT}",
+                code="generations_root_bind_incomplete",
+            ) from exc
+
+        if journal_present:
+            try:
+                j_raw = _read_regular_file_at_dfd(
+                    state_dfd, GENERATIONS_BIND_JOURNAL_FILENAME, max_bytes=4096, label=GENERATIONS_BIND_JOURNAL_FILENAME
+                )
+                j_doc = json.loads(j_raw.decode("utf-8"))
+            except (OSError, ValueError, V11Stage4Error) as exc:
+                raise V11Stage4Error(
+                    f"unresolved or unreadable {GENERATIONS_BIND_JOURNAL_FILENAME}: {exc}{_RECOVERY_HINT}",
+                    code="generations_root_bind_incomplete",
+                ) from exc
             j_gdev = j_doc.get("generations_root_dev") if isinstance(j_doc, dict) else None
             j_gino = j_doc.get("generations_root_ino") if isinstance(j_doc, dict) else None
             j_tdev = j_doc.get("tmp_dev") if isinstance(j_doc, dict) else None
             j_tino = j_doc.get("tmp_ino") if isinstance(j_doc, dict) else None
-            if (
+            if not (
                 isinstance(j_doc, dict)
                 and j_doc.get("schema_version") == 1
                 and j_doc.get("state_dir_dev") == state_st.st_dev
@@ -327,13 +355,14 @@ def bind_external_generations_root(
                 and (j_tdev is None or (isinstance(j_tdev, int) and not isinstance(j_tdev, bool)))
                 and (j_tino is None or (isinstance(j_tino, int) and not isinstance(j_tino, bool)))
             ):
-                recorded_tmp_name = j_doc["tmp_name"]
-                recorded_tmp_dev = j_tdev
-                recorded_tmp_ino = j_tino
-        except (FileNotFoundError, OSError, ValueError, V11Stage4Error):
-            recorded_tmp_name = None
-            recorded_tmp_dev = None
-            recorded_tmp_ino = None
+                raise V11Stage4Error(
+                    f"unresolved {GENERATIONS_BIND_JOURNAL_FILENAME} disagrees with current external generations_root "
+                    f"directory identity (refusing to overwrite journal or bind replacement directory){_RECOVERY_HINT}",
+                    code="generations_root_bind_incomplete",
+                )
+            recorded_tmp_name = j_doc["tmp_name"]
+            recorded_tmp_dev = j_tdev
+            recorded_tmp_ino = j_tino
 
         entries = sorted(os.listdir(gens_dfd))
         unexpected = [e for e in entries if e != GENERATIONS_OWNER_FILENAME and e != recorded_tmp_name]
@@ -343,7 +372,7 @@ def bind_external_generations_root(
                 code="generations_root_not_empty",
             )
 
-        payload = json.dumps(
+        payload = _TUF.jcs_bytes(
             {
                 "schema_version": 1,
                 "host_id": host_id,
@@ -351,14 +380,14 @@ def bind_external_generations_root(
                 "state_dir": os.path.realpath(os.fspath(state_dir)),
                 "state_dir_dev": state_st.st_dev,
                 "state_dir_ino": state_st.st_ino,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8") + b"\n"
+            }
+        )
 
         if GENERATIONS_OWNER_FILENAME in entries:
-            # Verify existing owner marker belongs to THIS state FIRST (before touching recorded_tmp_name!).
-            verify_external_generations_root_owner(gens_dfd, state_dir, state_st, generations_root=generations_root)
+            # Verify existing owner marker belongs to THIS state & host FIRST (before touching recorded_tmp_name!).
+            verify_external_generations_root_owner(
+                gens_dfd, state_dir, state_st, generations_root=generations_root, host_id=host_id, host_key=host_key
+            )
             if recorded_tmp_name is not None and recorded_tmp_name in entries:
                 ost = os.lstat(GENERATIONS_OWNER_FILENAME, dir_fd=gens_dfd)
                 tst = os.lstat(recorded_tmp_name, dir_fd=gens_dfd)
@@ -373,7 +402,7 @@ def bind_external_generations_root(
                 )
                 if not id_match:
                     raise V11Stage4Error(
-                        f"recorded bind staging entry {recorded_tmp_name!r} does not match owner marker inode; preserving",
+                        f"recorded bind staging entry {recorded_tmp_name!r} does not match owner marker inode; preserving{_RECOVERY_HINT}",
                         code="generations_root_bind_incomplete",
                     )
                 os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
@@ -390,7 +419,7 @@ def bind_external_generations_root(
         if recorded_tmp_name is not None and recorded_tmp_name in entries:
             if recorded_tmp_dev is None or recorded_tmp_ino is None:
                 raise V11Stage4Error(
-                    f"interrupted bind staging entry {recorded_tmp_name!r} lacks recorded object identity; preserving",
+                    f"interrupted bind staging entry {recorded_tmp_name!r} lacks recorded object identity; preserving{_RECOVERY_HINT}",
                     code="generations_root_bind_incomplete",
                 )
             tst = os.lstat(recorded_tmp_name, dir_fd=gens_dfd)
@@ -401,7 +430,7 @@ def bind_external_generations_root(
                 or tst.st_ino != recorded_tmp_ino
             ):
                 raise V11Stage4Error(
-                    f"recorded bind staging entry {recorded_tmp_name!r} identity/owner mismatch; preserving",
+                    f"recorded bind staging entry {recorded_tmp_name!r} identity/owner mismatch; preserving{_RECOVERY_HINT}",
                     code="generations_root_bind_incomplete",
                 )
             os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
@@ -410,23 +439,18 @@ def bind_external_generations_root(
         tmp_name = f".tendcf-generations-owner.tmp-{state_st.st_dev}-{state_st.st_ino}-{os.getpid()}-{secrets.token_hex(6)}"
 
         def _write_bind_journal(t_dev: int | None, t_ino: int | None) -> None:
-            j_bytes = (
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "generations_root": expected_gens_real,
-                        "generations_root_dev": gens_st.st_dev,
-                        "generations_root_ino": gens_st.st_ino,
-                        "tmp_name": tmp_name,
-                        "tmp_dev": t_dev,
-                        "tmp_ino": t_ino,
-                        "state_dir_dev": state_st.st_dev,
-                        "state_dir_ino": state_st.st_ino,
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-                + b"\n"
+            j_bytes = _TUF.jcs_bytes(
+                {
+                    "schema_version": 1,
+                    "generations_root": expected_gens_real,
+                    "generations_root_dev": gens_st.st_dev,
+                    "generations_root_ino": gens_st.st_ino,
+                    "tmp_name": tmp_name,
+                    "tmp_dev": t_dev,
+                    "tmp_ino": t_ino,
+                    "state_dir_dev": state_st.st_dev,
+                    "state_dir_ino": state_st.st_ino,
+                }
             )
             _atomic_write_bytes_at_dfd(state_dfd, GENERATIONS_BIND_JOURNAL_FILENAME, j_bytes, mode=0o600)
 
@@ -498,6 +522,8 @@ def verify_external_generations_root_owner(
     state_st: os.stat_result,
     *,
     generations_root: Path,
+    host_id: str | None = None,
+    host_key: str | None = None,
 ) -> None:
     """Verify external `generations_root` carries a valid owner binding matching this exact `state_dir` (H3)."""
     _assert_no_state_gens_overlap(state_dir, generations_root)
@@ -533,6 +559,8 @@ def verify_external_generations_root_owner(
         or owner_ino != state_st.st_ino
         or not isinstance(owner_path, str)
         or os.path.realpath(owner_path) != expected_real
+        or (host_id is not None and doc.get("host_id") != host_id)
+        or (host_key is not None and doc.get("host_key") != host_key)
     ):
         raise V11Stage4Error(
             f"external generations_root {generations_root!r} is bound to a different validator state",
@@ -989,6 +1017,14 @@ def _prescan_raw_ustar_tree_archive(tar_bytes: bytes) -> None:
                 f"artifact-tree tar header #{headers} has forbidden typeflag {typeflag!r} (PAX/GNU/links/devices banned)",
                 code="tar_unsafe",
             )
+        # Fable R6 M2: Python tarfile treats a NUL-typeflag member ending with '/' as a directory without
+        # skipping payload blocks; reject ANY trailing-'/' name unless typeflag is explicitly b"5"!
+        raw_hdr_name = blk[0:100].split(b"\x00", 1)[0]
+        if raw_hdr_name.endswith(b"/") and typeflag != b"5":
+            raise V11Stage4Error(
+                f"artifact-tree tar header #{headers} has trailing '/' with non-directory typeflag {typeflag!r}",
+                code="tar_unsafe",
+            )
         linkname = blk[157:257].rstrip(b"\x00")
         if linkname:
             raise V11Stage4Error(f"artifact-tree tar header #{headers} has forbidden linkname", code="tar_unsafe")
@@ -1155,6 +1191,8 @@ def _validate_tree_archive_stream(
                 raise V11Stage4Error(f"tree member {raw_name!r} failed repertoire/NFC: {rep_err[1]}", code="tar_unsafe")
 
             if member.isdir():
+                if member.size != 0:
+                    raise V11Stage4Error(f"artifact-tree directory member {member.name!r} has non-zero size", code="tar_unsafe")
                 _register_dir_chain(raw_name, explicit=True)
                 continue
 
@@ -1848,6 +1886,21 @@ def stage_v11_release_content(
             staged_trees[tsha] = os.fspath(gen_dir)
 
         _assert_live_dir_identity(state_dir, state_st, label="state_dir")
+
+        # Fable R6 L3: Clean up promoted quarantine files under <state_dir>/quarantine/{blobs,trees} after commit!
+        q_root_real = os.path.realpath(os.fspath(state_dir / "quarantine"))
+        for _bsha, (src_dir, src_name, _expected_size) in sorted(quarantined.blob_sources.items()):
+            if os.path.realpath(os.fspath(src_dir)) == os.path.join(q_root_real, "blobs"):
+                try:
+                    os.unlink(os.fspath(src_dir / src_name))
+                except OSError:
+                    pass
+        for _tsha, (src_dir, src_name, _manifest) in sorted(quarantined.tree_sources.items()):
+            if os.path.realpath(os.fspath(src_dir)) == os.path.join(q_root_real, "trees"):
+                try:
+                    os.unlink(os.fspath(src_dir / src_name))
+                except OSError:
+                    pass
     finally:
         for fd in (gens_dfd, trees_dfd, blobs_dfd, state_dfd):
             if fd is not None:
@@ -2448,6 +2501,8 @@ def open_parent_nofollow_verified(
     allow_privileged: bool = True,
     create_missing_parents: bool = False,
     parent_mode: int = 0o755,
+    parent_uid: int | None = None,
+    parent_gid: int | None = None,
 ) -> VerifiedParentHandle:
     """Walk every parent component of `dest_path` with `O_NOFOLLOW`, verifying Darwin `F_GETPATH` & `(st_dev, st_ino)`.
 
@@ -2512,6 +2567,23 @@ def open_parent_nofollow_verified(
                 os.mkdir(comp, parent_mode, dir_fd=cur_fd)
                 _fsync_fd(cur_fd)
                 nxt_fd = os.open(comp, _O_DIR_NOFOLLOW, dir_fd=cur_fd)
+                # Fable R6 M1: When creating missing parent dirs as root for an ordinary-scope user entry,
+                # assign ownership via fchown on the newly opened O_NOFOLLOW fd so the user owns their dirs!
+                if (
+                    not declared_priv
+                    and parent_uid is not None
+                    and parent_gid is not None
+                    and os.geteuid() == 0
+                ):
+                    try:
+                        os.fchown(nxt_fd, parent_uid, parent_gid)
+                        _fsync_fd(nxt_fd)
+                    except OSError as exc:
+                        os.close(nxt_fd)
+                        raise V11Stage4Error(
+                            f"failed to fchown newly created parent {next_kernel!r} to {parent_uid}:{parent_gid}: {exc}",
+                            code="io_error",
+                        ) from exc
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise V11Stage4Error(
@@ -3623,6 +3695,7 @@ def apply_v11_user_entries(
     prior_goal_doc: Mapping[str, Any] | None = None,
     skip_gc: bool = False,
     skip_gc_reason: str | None = None,
+    sweep_quarantine: bool = True,
 ) -> dict[str, Any]:
     """Apply Schema v11 `file` and `symlink` entries following strict D5 order: recover claims -> WAL -> activate -> sweep -> ledger -> GC."""
     now_dt = now or datetime.datetime.now(datetime.timezone.utc)
@@ -3775,6 +3848,8 @@ def apply_v11_user_entries(
                         extra_state_dirs=all_extra,
                         allow_privileged=entry_allow_priv,
                         create_missing_parents=(create_missing_parents and st_val == "present"),
+                        parent_uid=target_uid,
+                        parent_gid=target_gid,
                     )
                 except V11Stage4Error as exc:
                     # M7: A verified missing parent means an absent tombstone is already converged!
@@ -4010,6 +4085,8 @@ def apply_v11_user_entries(
                         extra_state_dirs=all_extra,
                         allow_privileged=entry_allow_priv,
                         create_missing_parents=(create_missing_parents and st_val == "present"),
+                        parent_uid=target_uid,
+                        parent_gid=target_gid,
                     )
                 except V11Stage4Error as exc:
                     # M7: Verified missing parent means absent symlink tombstone is already converged!
@@ -4287,6 +4364,7 @@ def apply_v11_user_entries(
             keep_tree_shas=set(keep_trees.keys()) | set(gc_keep_hashes) | unresolved_tree_shas,
             generations_root=generations_root,
             expected_gens_identity=verified_gens_identity,
+            sweep_quarantine=sweep_quarantine,
         )
         gc_result = {"skipped": False, **gc_res}
 
@@ -4312,12 +4390,14 @@ def gc_v11_content_store(
     keep_tree_shas: Collection[str],
     generations_root: Path | None = None,
     expected_gens_identity: tuple[int, int, int | None] | None = None,
+    sweep_quarantine: bool = True,
 ) -> dict[str, list[str]]:
-    """Mount-aware, descriptor-only GC of unreferenced generations, trees, and blobs (H3/H5/H8/M2)."""
+    """Mount-aware, descriptor-only GC of unreferenced generations, trees, blobs, and quarantine files (H3/H5/H8/M2/L3)."""
     keep_blob_hex = {s.split(":", 1)[1] if ":" in s else s for s in keep_blob_shas}
     keep_tree_hex = {s.split(":", 1)[1] if ":" in s else s for s in keep_tree_shas}
     removed_gens: list[str] = []
     removed_blobs: list[str] = []
+    removed_quarantine: list[str] = []
 
     state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
     try:
@@ -4397,10 +4477,51 @@ def gc_v11_content_store(
                             pass
             finally:
                 os.close(b_dfd)
+        # 4. Quarantine GC (Fable R6 L3: remove unreferenced quarantine/{blobs,trees} when no pending holds/actuations)
+        if sweep_quarantine:
+            try:
+                q_dfd, _qst = _open_or_create_subdir_at_dfd(
+                    state_dfd, "quarantine", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
+                    label="quarantine", create=False,
+                )
+            except V11Stage4Error:
+                q_dfd = -1
+            if q_dfd >= 0:
+                try:
+                    for sub, pat in (("blobs", BLOB_BASENAME_RE), ("trees", None)):
+                        try:
+                            s_dfd, _sst = _open_or_create_subdir_at_dfd(
+                                q_dfd, sub, mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
+                                label=f"quarantine/{sub}", create=False,
+                            )
+                        except V11Stage4Error:
+                            s_dfd = -1
+                        if s_dfd >= 0:
+                            try:
+                                for name in sorted(os.listdir(s_dfd)):
+                                    if pat is not None:
+                                        m = pat.match(name)
+                                        if not m:
+                                            continue
+                                    elif not (name.startswith("sha256-") and name.endswith(".tar")):
+                                        continue
+                                    try:
+                                        os.unlink(name, dir_fd=s_dfd)
+                                        removed_quarantine.append(f"{sub}/{name}")
+                                    except OSError:
+                                        pass
+                            finally:
+                                os.close(s_dfd)
+                finally:
+                    os.close(q_dfd)
     finally:
         os.close(state_dfd)
 
-    return {"removed_generations": removed_gens, "removed_blobs": removed_blobs}
+    return {
+        "removed_generations": removed_gens,
+        "removed_blobs": removed_blobs,
+        "removed_quarantine": removed_quarantine,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -4553,9 +4674,16 @@ def run_v11_doctor(
                         }
                     )
                 exp_sha = fbody["content"]["blob"]["sha256"].split(":", 1)[1]
-                live_raw = _read_regular_file_at_dfd(
-                    handle.dir_fd, handle.leaf, max_bytes=_V11C.MAX_FILE_BLOB_BYTES, label=fpath
-                )
+                try:
+                    live_raw = _read_regular_file_at_dfd(
+                        handle.dir_fd, handle.leaf, max_bytes=_V11C.MAX_FILE_BLOB_BYTES, label=fpath
+                    )
+                except V11Stage4Error as exc:
+                    findings.append({"code": exc.code, "domain": dom_name, "path": fpath, "detail": exc.detail})
+                    continue
+                except OSError as exc:
+                    findings.append({"code": "io_error", "domain": dom_name, "path": fpath, "detail": str(exc)})
+                    continue
                 if not hmac.compare_digest(hashlib.sha256(live_raw).hexdigest(), exp_sha):
                     findings.append({"code": "content_mismatch", "domain": dom_name, "path": fpath, "detail": "live file SHA-256 differs"})
             finally:
@@ -4625,7 +4753,11 @@ def run_v11_doctor(
                         )
                 except V11Stage4Error as exc:
                     findings.append({"code": exc.code, "domain": dom_name, "path": spath, "detail": exc.detail})
-                live_target = os.readlink(handle.leaf, dir_fd=handle.dir_fd)
+                try:
+                    live_target = os.readlink(handle.leaf, dir_fd=handle.dir_fd)
+                except OSError as exc:
+                    findings.append({"code": "io_error", "domain": dom_name, "path": spath, "detail": str(exc)})
+                    continue
                 tgt = sbody["target"]
                 if "tree" in tgt:
                     tsha = trees[tgt["tree"]]["sha256"].split(":", 1)[1]
@@ -4641,23 +4773,34 @@ def run_v11_doctor(
                                 "detail": f"live target {live_target!r} != expected {exp_t!r}",
                             }
                         )
-                    elif exp_uid_s is not None and exp_gid_s is not None:
-                        try:
-                            owner_gids_s = eff_ugids(sbody["owner"], exp_uid_s)
-                            trav_ok, trav_reason = _check_user_can_traverse_path(
-                                exp_gen, target_uid=exp_uid_s, target_gids=owner_gids_s
-                            )
-                        except V11Stage4Error as exc:
-                            trav_ok, trav_reason = False, exc.detail
-                        if not trav_ok:
+                    else:
+                        # Fable R6 L5: Verify extracted generation target <generation>/<relpath> actually exists!
+                        if not os.path.lexists(exp_t):
                             findings.append(
                                 {
-                                    "code": "generation_not_traversable",
+                                    "code": "missing_generation_target",
                                     "domain": dom_name,
                                     "path": spath,
-                                    "detail": trav_reason,
+                                    "detail": f"extracted generation target {exp_t!r} does not exist",
                                 }
                             )
+                        if exp_uid_s is not None and exp_gid_s is not None:
+                            try:
+                                owner_gids_s = eff_ugids(sbody["owner"], exp_uid_s)
+                                trav_ok, trav_reason = _check_user_can_traverse_path(
+                                    exp_gen, target_uid=exp_uid_s, target_gids=owner_gids_s
+                                )
+                            except V11Stage4Error as exc:
+                                trav_ok, trav_reason = False, exc.detail
+                            if not trav_ok:
+                                findings.append(
+                                    {
+                                        "code": "generation_not_traversable",
+                                        "domain": dom_name,
+                                        "path": spath,
+                                        "detail": trav_reason,
+                                    }
+                                )
                 else:
                     if live_target != tgt["dev_path"]:
                         findings.append(
@@ -4694,7 +4837,11 @@ def run_v11_doctor(
             except FileNotFoundError:
                 continue
             if stat.S_ISLNK(st.st_mode):
-                live_t = os.readlink(handle.leaf, dir_fd=handle.dir_fd)
+                try:
+                    live_t = os.readlink(handle.leaf, dir_fd=handle.dir_fd)
+                except OSError as exc:
+                    findings.append({"code": "io_error", "domain": row.domain, "path": row.dest_path, "detail": str(exc)})
+                    continue
                 if is_target_inside_generations_root(live_t, state_dir, generations_root=generations_root):
                     findings.append(
                         {
@@ -4706,6 +4853,76 @@ def run_v11_doctor(
                     )
         finally:
             os.close(handle.dir_fd)
+
+    # Fable R6 L5: Report leftover interrupted claim slots under <state_dir>/claims/ or backups under <state_dir>/backups/!
+    try:
+        st_dfd_doc, st_st_doc, st_mnt_doc = _open_trusted_root_dfd(state_dir, label="state_dir")
+    except V11Stage4Error as exc:
+        findings.append({"code": exc.code, "domain": "device-trust", "path": os.fspath(state_dir), "detail": exc.detail})
+        st_dfd_doc = -1
+    if st_dfd_doc >= 0:
+        try:
+            for sub_name, find_code, label_desc in (
+                ("claims", "interrupted_claim_slot", "interrupted claim slot awaiting recovery"),
+                ("backups", "leftover_backup", "displaced user-entry backup retained in validator state"),
+            ):
+                try:
+                    os.lstat(sub_name, dir_fd=st_dfd_doc)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    findings.append(
+                        {
+                            "code": "io_error",
+                            "domain": "device-trust",
+                            "path": os.fspath(state_dir / sub_name),
+                            "detail": str(exc),
+                        }
+                    )
+                    continue
+                try:
+                    sub_dfd, _sst = _open_or_create_subdir_at_dfd(
+                        st_dfd_doc,
+                        sub_name,
+                        mode=0o700,
+                        expected_dev=st_st_doc.st_dev,
+                        expected_mnt_id=st_mnt_doc,
+                        label=sub_name,
+                        create=False,
+                    )
+                except V11Stage4Error as exc:
+                    findings.append(
+                        {
+                            "code": exc.code,
+                            "domain": "device-trust",
+                            "path": os.fspath(state_dir / sub_name),
+                            "detail": exc.detail,
+                        }
+                    )
+                    continue
+                try:
+                    for entry_name in sorted(os.listdir(sub_dfd)):
+                        findings.append(
+                            {
+                                "code": find_code,
+                                "domain": "device-trust",
+                                "path": os.fspath(state_dir / sub_name / entry_name),
+                                "detail": f"{label_desc}: {sub_name}/{entry_name}",
+                            }
+                        )
+                except OSError as exc:
+                    findings.append(
+                        {
+                            "code": "io_error",
+                            "domain": "device-trust",
+                            "path": os.fspath(state_dir / sub_name),
+                            "detail": str(exc),
+                        }
+                    )
+                finally:
+                    os.close(sub_dfd)
+        finally:
+            os.close(st_dfd_doc)
 
     # Target-based comprehensive extra-entry detection (D4)
     for _norm_dir, wdir in sorted(comprehensive_watched_dirs.items()):
