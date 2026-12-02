@@ -90,11 +90,82 @@ _TUF = _load_sibling_tool("_tendcf_validate_tuf", "tuf_release.py")
 _PROJECTOR = _load_sibling_tool("_tendcf_validate_projector", "projector.py")
 _AE = _load_sibling_tool("_tendcf_validate_approval", "approval_enforce.py")
 
+_V11_CONTRACT_CACHE: Any | None = None
+_V11_STAGE4_CACHE: Any | None = None
+
+
+def _get_v11_contract() -> Any:
+    """Lazily load `v11_contract.py` only on Schema v11 / doctor paths (keeps standalone v9 bundles intact)."""
+    global _V11_CONTRACT_CACHE
+    if _V11_CONTRACT_CACHE is None:
+        try:
+            _V11_CONTRACT_CACHE = _load_sibling_tool("_tendcf_v11_contract", "v11_contract.py")
+        except Exception as exc:
+            raise DeviceValidateError(
+                f"REFUSED: Schema v11 support requires sibling v11_contract.py: {exc}",
+                code="missing_v11_contract",
+            ) from exc
+    return _V11_CONTRACT_CACHE
+
+
+def _get_v11_stage4() -> Any:
+    """Lazily load `v11_device_stage4.py` only on Schema v11 / doctor paths (keeps standalone v9 bundles intact)."""
+    global _V11_STAGE4_CACHE
+    if _V11_STAGE4_CACHE is None:
+        try:
+            _V11_STAGE4_CACHE = _load_sibling_tool("_tendcf_v11_device_stage4", "v11_device_stage4.py")
+        except Exception as exc:
+            raise DeviceValidateError(
+                f"REFUSED: Schema v11 Stage 4 support requires sibling v11_device_stage4.py: {exc}",
+                code="missing_v11_stage4",
+            ) from exc
+    return _V11_STAGE4_CACHE
+
+
+def _map_v11_stage4_error(exc: Exception) -> DeviceValidateError:
+    code = getattr(exc, "code", None)
+    if not isinstance(code, str) or not code:
+        code = "v11_stage4_error"
+    return DeviceValidateError(f"REFUSED: {exc}", code=code)
+
+
+def _state_dir_extra_paths(abs_state: Path) -> tuple[str, ...]:
+    s1 = os.fspath(abs_state)
+    s2 = os.path.realpath(s1)
+    return (s1,) if s1 == s2 else (s1, s2)
+
+
+def _build_v11_active_staged_maps(
+    abs_state: Path,
+    goal_doc: Mapping[str, Any],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Compute deterministic active `<state_dir>/{blobs,generations}/sha256-<hex>` maps for v11 projection."""
+    v11s4 = _get_v11_stage4()
+    try:
+        blob_refs, tree_refs = v11s4._collect_goal_v11_refs(goal_doc)
+    except Exception as exc:
+        raise _map_v11_stage4_error(exc) from exc
+    staged_blobs: dict[str, str] = {}
+    staged_trees: dict[str, str] = {}
+    for bsha in sorted(blob_refs.keys()):
+        bhex = bsha.split(":", 1)[1]
+        staged_blobs[bsha] = os.fspath(abs_state / "blobs" / f"sha256-{bhex}")
+    for tsha in sorted(tree_refs.keys()):
+        thex = tsha.split(":", 1)[1]
+        staged_trees[tsha] = os.fspath(abs_state / "generations" / f"sha256-{thex}")
+    return staged_blobs, staged_trees
+
+
 SUPPORTED_GOAL_SCHEMA_VERSION = 9
+MAX_SUPPORTED_GOAL_SCHEMA_VERSION = 11
+SUPPORTED_GOAL_SCHEMA_VERSIONS = frozenset({9, 11})
+ALLOWED_DEVICE_MAX_SCHEMA_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 11})
 MAX_GOAL_FILE_BYTES = 5 * 1024 * 1024
 MAX_APPROVAL_RECORD_BYTES = 1024 * 1024
 MAX_BUNDLE_BYTES = 128 * 1024 * 1024
-MAX_BUNDLE_MEMBERS = 64
+MAX_BUNDLE_MEMBERS = 256
+BUNDLE_BLOB_TARGET_RE = re.compile(r"^targets/blobs/sha256-([0-9a-f]{64})\Z")
+BUNDLE_TREE_TARGET_RE = re.compile(r"^targets/trees/sha256-([0-9a-f]{64})\.tar\Z")
 MAX_POLICY_TAR_MEMBERS = 4096
 MAX_POLICY_TAR_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_POLICY_TAR_FILE_BYTES = 16 * 1024 * 1024
@@ -218,11 +289,10 @@ class DeviceConfig:
         if (
             isinstance(max_sv, bool)
             or not isinstance(max_sv, int)
-            or max_sv < 1
-            or max_sv > SUPPORTED_GOAL_SCHEMA_VERSION
+            or max_sv not in ALLOWED_DEVICE_MAX_SCHEMA_VERSIONS
         ):
             raise DeviceValidateError(
-                f"REFUSED: device-config.max_schema_version must be in 1..{SUPPORTED_GOAL_SCHEMA_VERSION}",
+                f"REFUSED: device-config.max_schema_version must be in {sorted(ALLOWED_DEVICE_MAX_SCHEMA_VERSIONS)}",
                 code="integrity_error",
             )
         exp_sup = doc.get("expected_supervisor")
@@ -1925,8 +1995,11 @@ def validate_device_goal_file(
     expected_supervisor: str | None = None,
     prior_goal_doc: Mapping[str, Any] | None = None,
     enforce_push_only_consent: bool = True,
+    staged_blobs: Mapping[str, str] | None = None,
+    staged_trees: Mapping[str, str] | None = None,
+    staged_root: str | None = None,
 ) -> tuple[dict[str, Any], bytes]:
-    """Validate canonical per-host goal file against full v9 schema + device trust invariants and project `host_specific.json`."""
+    """Validate canonical per-host goal file against v9 or v11 schema + device trust invariants and project `host_specific.json`."""
     if len(goal_bytes) > MAX_GOAL_FILE_BYTES:
         raise DeviceValidateError(
             f"REFUSED: goal file exceeds {MAX_GOAL_FILE_BYTES} bytes ({len(goal_bytes)})",
@@ -1937,8 +2010,8 @@ def validate_device_goal_file(
     except _TUF.TufReleaseError as exc:
         raise DeviceValidateError(str(exc), code="schema_invalid") from exc
 
-    # 1. Dispatch on schema_version FIRST, clamping device ceiling to SUPPORTED_GOAL_SCHEMA_VERSION (Fable L4).
-    effective_ceiling = min(max_schema_version, SUPPORTED_GOAL_SCHEMA_VERSION)
+    # 1. Dispatch on schema_version FIRST, clamping device ceiling to MAX_SUPPORTED_GOAL_SCHEMA_VERSION (Fable L4).
+    effective_ceiling = min(max_schema_version, MAX_SUPPORTED_GOAL_SCHEMA_VERSION)
     sv = goal_doc.get("schema_version")
     if isinstance(sv, bool) or not isinstance(sv, int) or sv < 1:
         raise DeviceValidateError("REFUSED: goal.json schema_version must be a positive integer", code="schema_invalid")
@@ -1948,9 +2021,9 @@ def validate_device_goal_file(
             code="version_above_ceiling",
             exit_code=EXIT_VERSION_ABOVE_CEILING,
         )
-    if sv != SUPPORTED_GOAL_SCHEMA_VERSION:
+    if sv not in SUPPORTED_GOAL_SCHEMA_VERSIONS:
         raise DeviceValidateError(
-            f"REFUSED: goal.json schema_version {sv} != supported version {SUPPORTED_GOAL_SCHEMA_VERSION}",
+            f"REFUSED: goal.json schema_version {sv} not in supported versions {sorted(SUPPORTED_GOAL_SCHEMA_VERSIONS)}",
             code="schema_invalid",
         )
 
@@ -2073,7 +2146,17 @@ def validate_device_goal_file(
                 "REFUSED: nixos host requires domains.supervision with coverage='deliberately-unmanaged' and no entries",
                 code="schema_invalid",
             )
-    _validate_state_domains_v9(domains, supervisor=sup_name)
+    if sv == 11:
+        v11c = _get_v11_contract()
+        v11_errors = v11c.validate_v11_goal_structure(goal_doc)
+        if v11_errors:
+            err_code_v11, err_msg_v11 = v11_errors[0]
+            raise DeviceValidateError(
+                f"REFUSED: v11 goal.json schema validation failed ({err_code_v11}): {err_msg_v11}",
+                code="schema_invalid",
+            )
+    else:
+        _validate_state_domains_v9(domains, supervisor=sup_name)
 
     # 8. Step 6 operator-tier push-only consent gate (Astra H4: baseline authentication sets
     # enforce_push_only_consent=False so an existing signed consented baseline is authenticated
@@ -2126,7 +2209,15 @@ def validate_device_goal_file(
 
     # 9. Pure projection & N-series validation (tools/projector.py).
     try:
-        projection_bytes = _PROJECTOR.project(goal_doc)
+        if sv == 11:
+            projection_bytes = _PROJECTOR.project(
+                goal_doc,
+                staged_blobs=staged_blobs,
+                staged_trees=staged_trees,
+                staged_root=staged_root,
+            )
+        else:
+            projection_bytes = _PROJECTOR.project(goal_doc)
     except Exception as exc:
         raise DeviceValidateError(f"REFUSED: goal.json projection failed: {exc}", code="projection_error") from exc
     if not isinstance(projection_bytes, bytes):
@@ -2175,11 +2266,10 @@ def init_device_state(
     if (
         isinstance(max_schema_version, bool)
         or not isinstance(max_schema_version, int)
-        or max_schema_version < 1
-        or max_schema_version > SUPPORTED_GOAL_SCHEMA_VERSION
+        or max_schema_version not in ALLOWED_DEVICE_MAX_SCHEMA_VERSIONS
     ):
         raise DeviceValidateError(
-            f"REFUSED: max_schema_version must be an integer in 1..{SUPPORTED_GOAL_SCHEMA_VERSION}",
+            f"REFUSED: max_schema_version must be an integer in {sorted(ALLOWED_DEVICE_MAX_SCHEMA_VERSIONS)}",
             code="usage_error",
             exit_code=EXIT_USAGE,
         )
@@ -2406,12 +2496,60 @@ def bundle_host_release(release_dir: Path, *, host_id: str, out_bundle_path: Pat
         except _TUF.TufReleaseError as exc:
             raise DeviceValidateError(str(exc), code="io_error") from exc
         entries.append((rname, raw))
+    goal_raw: bytes | None = None
     for arcname, parts, cap in required_files:
         try:
             raw = _TUF.read_file_in_dir_nofollow(release_dir, parts, max_bytes=cap, label=arcname)
         except _TUF.TufReleaseError as exc:
             raise DeviceValidateError(str(exc), code="io_error") from exc
         entries.append((arcname, raw))
+        if arcname == host_goal_rel:
+            goal_raw = raw
+
+    if goal_raw is not None:
+        try:
+            goal_peek = _TUF.parse_canonical_json_bytes(goal_raw, label=host_goal_rel)
+        except _TUF.TufReleaseError:
+            goal_peek = None
+        if isinstance(goal_peek, dict) and goal_peek.get("schema_version") == 11:
+            v11c = _get_v11_contract()
+            v11_errs = v11c.validate_v11_goal_structure(goal_peek)
+            if v11_errs:
+                raise DeviceValidateError(
+                    f"REFUSED: invalid v11 goal for host bundle ({v11_errs[0][0]}): {v11_errs[0][1]}",
+                    code="schema_invalid",
+                )
+            v11s4 = _get_v11_stage4()
+            try:
+                blob_refs_b, tree_refs_b = v11s4._collect_goal_v11_refs(goal_peek)
+            except Exception as exc:
+                raise _map_v11_stage4_error(exc) from exc
+            for bsha, bsize in sorted(blob_refs_b.items()):
+                bhex = bsha.split(":", 1)[1]
+                tpath = f"targets/blobs/sha256-{bhex}"
+                try:
+                    raw_t = _TUF.read_file_in_dir_nofollow(
+                        release_dir,
+                        ("targets", "blobs", f"sha256-{bhex}"),
+                        max_bytes=max(bsize, v11c.MAX_FILE_BLOB_BYTES),
+                        label=tpath,
+                    )
+                except _TUF.TufReleaseError as exc:
+                    raise DeviceValidateError(str(exc), code="io_error") from exc
+                entries.append((tpath, raw_t))
+            for tsha, (_fc, tsize, _rels) in sorted(tree_refs_b.items()):
+                thex = tsha.split(":", 1)[1]
+                tpath = f"targets/trees/sha256-{thex}.tar"
+                try:
+                    raw_t = _TUF.read_file_in_dir_nofollow(
+                        release_dir,
+                        ("targets", "trees", f"sha256-{thex}.tar"),
+                        max_bytes=max(tsize, v11c.MAX_TREE_ARCHIVE_BYTES),
+                        label=tpath,
+                    )
+                except _TUF.TufReleaseError as exc:
+                    raise DeviceValidateError(str(exc), code="io_error") from exc
+                entries.append((tpath, raw_t))
 
     entries.sort(key=lambda item: item[0])
     buf = io.BytesIO()
@@ -2490,7 +2628,12 @@ def _unpack_host_bundle_safely(
             name = info.name
             if "\x00" in name or name.startswith("/") or "\\" in name:
                 raise DeviceValidateError(f"REFUSED: unsafe entry name {name!r} in host bundle", code="tar_unsafe")
-            if name not in allowed_exact and not ROOT_UPDATE_NAME_RE.match(name):
+            if (
+                name not in allowed_exact
+                and not ROOT_UPDATE_NAME_RE.match(name)
+                and not BUNDLE_BLOB_TARGET_RE.match(name)
+                and not BUNDLE_TREE_TARGET_RE.match(name)
+            ):
                 raise DeviceValidateError(
                     f"REFUSED: unexpected entry {name!r} in host bundle for {host_id!r}",
                     code="tar_unsafe",
@@ -2498,7 +2641,8 @@ def _unpack_host_bundle_safely(
             if name in seen:
                 raise DeviceValidateError(f"REFUSED: duplicate entry {name!r} in host bundle", code="tar_unsafe")
             seen.add(name)
-            if info.size < 0 or info.size > MAX_POLICY_TAR_TOTAL_BYTES:
+            member_cap = MAX_BUNDLE_BYTES if BUNDLE_TREE_TARGET_RE.match(name) else MAX_POLICY_TAR_TOTAL_BYTES
+            if info.size < 0 or info.size > member_cap:
                 raise DeviceValidateError(f"REFUSED: oversized entry {name!r} in host bundle", code="tar_unsafe")
             total_bytes += info.size
             if total_bytes > MAX_BUNDLE_BYTES:
@@ -2509,6 +2653,10 @@ def _unpack_host_bundle_safely(
             data = fh.read(info.size + 1)
             if len(data) != info.size:
                 raise DeviceValidateError(f"REFUSED: truncated entry {name!r} in host bundle", code="tar_unsafe")
+            if BUNDLE_BLOB_TARGET_RE.match(name):
+                _ensure_owned_private_dir(dest_dir / "targets" / "blobs", mode=0o700, label="bundle blobs dir")
+            elif BUNDLE_TREE_TARGET_RE.match(name):
+                _ensure_owned_private_dir(dest_dir / "targets" / "trees", mode=0o700, label="bundle trees dir")
             out_path = dest_dir / Path(*name.split("/"))
             _atomic_write_file_strict(
                 out_path,
@@ -2933,6 +3081,56 @@ def _verify_generation_at_dfd(
     ):
         raise DeviceValidateError("REFUSED: generation goal.json mismatches signed targets.json or release-meta.json", code=err_code)
 
+    staged_blobs_cur: dict[str, str] | None = None
+    staged_trees_cur: dict[str, str] | None = None
+    staged_root_cur: str | None = None
+    abs_state_cur = policy_dir_label.parents[2]
+    try:
+        goal_peek_cur = _TUF.parse_canonical_json_bytes(goal_bytes, label="goal.json")
+    except _TUF.TufReleaseError as exc:
+        raise DeviceValidateError(str(exc), code=err_code) from exc
+    if isinstance(goal_peek_cur, dict) and goal_peek_cur.get("schema_version") == 11:
+        try:
+            staged_blobs_cur, staged_trees_cur = _build_v11_active_staged_maps(abs_state_cur, goal_peek_cur)
+        except (ValueError, DeviceValidateError) as exc:
+            raise DeviceValidateError(f"REFUSED: invalid v11 active generation references: {exc}", code=err_code) from exc
+        staged_root_cur = os.fspath(abs_state_cur)
+        # Re-verify that active v11 staged blobs & extracted immutable generation dirs still match digests.
+        v11s4 = _get_v11_stage4()
+        try:
+            for bsha, bpath_str in sorted(staged_blobs_cur.items()):
+                bhex = bsha.split(":", 1)[1]
+                bp = Path(bpath_str)
+                raw_b = v11s4._read_regular_file_nofollow(
+                    bp.parent, bp.name, max_bytes=_get_v11_contract().MAX_FILE_BLOB_BYTES, require_owned_dir=True
+                )
+                if not hmac.compare_digest(hashlib.sha256(raw_b).hexdigest(), bhex):
+                    raise DeviceValidateError(f"REFUSED: active v11 blob {bp} digest tampered", code=err_code)
+            for tsha, tdir_str in sorted(staged_trees_cur.items()):
+                thex = tsha.split(":", 1)[1]
+                td_path = Path(tdir_str)
+                tar_dir = abs_state_cur / "trees"
+                tar_name = f"sha256-{thex}.tar"
+                raw_t = v11s4._read_regular_file_nofollow(
+                    tar_dir, tar_name, max_bytes=_get_v11_contract().MAX_TREE_ARCHIVE_BYTES, require_owned_dir=True
+                )
+                if not hmac.compare_digest(hashlib.sha256(raw_t).hexdigest(), thex):
+                    raise DeviceValidateError(f"REFUSED: active v11 tree archive {tar_name} digest tampered", code=err_code)
+                blob_refs_cur, tree_refs_cur = v11s4._collect_goal_v11_refs(goal_peek_cur)
+                fc_cur, tb_cur, rels_cur = tree_refs_cur[tsha]
+                parsed_cur = v11s4.parse_and_validate_tree_archive(
+                    raw_t,
+                    expected_sha256=tsha,
+                    expected_file_count=fc_cur,
+                    expected_total_bytes=tb_cur,
+                    required_relpaths=rels_cur,
+                )
+                v11s4._verify_extracted_generation_dir(td_path, parsed_cur)
+        except DeviceValidateError:
+            raise
+        except Exception as exc:
+            raise DeviceValidateError(f"REFUSED: active v11 content store verification failed: {exc}", code=err_code) from exc
+
     goal_doc, projection_bytes = validate_device_goal_file(
         goal_bytes,
         expected_host_key=cfg.host_key,
@@ -2940,6 +3138,9 @@ def _verify_generation_at_dfd(
         max_schema_version=cfg.max_schema_version,
         expected_supervisor=cfg.expected_supervisor,
         enforce_push_only_consent=False,
+        staged_blobs=staged_blobs_cur,
+        staged_trees=staged_trees_cur,
+        staged_root=staged_root_cur,
     )
     if not hmac.compare_digest(_TUF.sha256_hex(projection_bytes), meta.projection_sha256):
         raise DeviceValidateError("REFUSED: re-projected host_specific.json SHA-256 mismatches release-meta.json", code=err_code)
@@ -9214,6 +9415,8 @@ class _VerifiedRelease:
     same_release_as_hwm: bool
     current_already_matches: bool
     result_base: dict[str, Any]
+    state_dir: Path | None = None
+    v11_quarantined: Any | None = None
 
 
 @contextlib.contextmanager
@@ -9274,8 +9477,9 @@ def _verify_release_under_lock(
     revoked_versions: Sequence[int],
     current_time: datetime.datetime,
     enforce_push_only_consent: bool,
+    write_quarantine: bool = True,
 ) -> _VerifiedRelease:
-    """Execute full TUF + policy-tree + v9 goal-file verification while holding `<state_dir>/lock`."""
+    """Execute full TUF + policy-tree + v9/v11 goal-file verification while holding `<state_dir>/lock`."""
     cfg = _load_device_config(abs_state)
     if cfg.host_id != cfg_pre.host_id:
         raise DeviceValidateError("REFUSED: device-config host_id changed concurrently", code="integrity_error")
@@ -9410,6 +9614,39 @@ def _verify_release_under_lock(
 
     _parse_and_validate_policy_tar_bytes(policy_tar_bytes)
 
+    v11_quarantined: Any | None = None
+    staged_blobs_rel: dict[str, str] | None = None
+    staged_trees_rel: dict[str, str] | None = None
+    staged_root_rel: str | None = None
+    try:
+        goal_pre = _TUF.parse_canonical_json_bytes(goal_bytes, label="goal.json")
+    except _TUF.TufReleaseError as exc:
+        raise DeviceValidateError(str(exc), code="schema_invalid") from exc
+    eff_ceil_pre = min(cfg.max_schema_version, MAX_SUPPORTED_GOAL_SCHEMA_VERSION)
+    sv_pre = goal_pre.get("schema_version")
+    if isinstance(sv_pre, int) and not isinstance(sv_pre, bool) and sv_pre == 11 and sv_pre <= eff_ceil_pre:
+        v11c = _get_v11_contract()
+        v11_errs_pre = v11c.validate_v11_goal_structure(goal_pre)
+        if v11_errs_pre:
+            raise DeviceValidateError(
+                f"REFUSED: v11 goal.json schema validation failed ({v11_errs_pre[0][0]}): {v11_errs_pre[0][1]}",
+                code="schema_invalid",
+            )
+        v11s4 = _get_v11_stage4()
+        try:
+            v11_quarantined = v11s4.verify_and_quarantine_v11_targets(
+                abs_state,
+                release_dir,
+                goal_pre,
+                verified.targets,
+                goal_raw=goal_bytes,
+                write_quarantine=write_quarantine,
+            )
+        except Exception as exc:
+            raise _map_v11_stage4_error(exc) from exc
+        staged_blobs_rel, staged_trees_rel = _build_v11_active_staged_maps(abs_state, goal_pre)
+        staged_root_rel = os.fspath(abs_state)
+
     goal_doc, projection_bytes = validate_device_goal_file(
         goal_bytes,
         expected_host_key=cfg.host_key,
@@ -9418,6 +9655,9 @@ def _verify_release_under_lock(
         expected_supervisor=cfg.expected_supervisor,
         prior_goal_doc=prior_goal_doc,
         enforce_push_only_consent=enforce_push_only_consent,
+        staged_blobs=staged_blobs_rel,
+        staged_trees=staged_trees_rel,
+        staged_root=staged_root_rel,
     )
 
     goal_sha = _TUF.sha256_hex(goal_bytes)
@@ -9481,6 +9721,8 @@ def _verify_release_under_lock(
         same_release_as_hwm=same_release_as_hwm,
         current_already_matches=current_already_matches,
         result_base=result_base,
+        state_dir=abs_state,
+        v11_quarantined=v11_quarantined,
     )
 
 
@@ -9882,6 +10124,13 @@ def _commit_verified_generation_locked(
                 parent_dfd=stage_dfd,
                 subdir_name="policy",
             )
+            if vc.v11_quarantined is not None:
+                _assert_state_identity_unchanged(abs_state, state_st, phase="before v11 content staging")
+                v11s4 = _get_v11_stage4()
+                try:
+                    v11s4.stage_v11_release_content(abs_state, vc.v11_quarantined)
+                except Exception as exc:
+                    raise _map_v11_stage4_error(exc) from exc
             gen_meta = GenerationMeta(
                 host_id=vc.cfg.host_id,
                 host_key=vc.cfg.host_key,
@@ -10072,6 +10321,7 @@ def verify_and_apply_release(
                     revoked_versions=revoked_versions,
                     current_time=current_time,
                     enforce_push_only_consent=True,
+                    write_quarantine=(not dry_run),
                 )
                 if dry_run:
                     return {
@@ -10206,8 +10456,26 @@ def render_change_briefing(
         summary_lines.extend(hunk_items[:32])
         if len(hunk_items) > 32:
             summary_lines.append(f"  ... ({len(hunk_items) - 32} more hunk(s))")
+    goal_sv = int(vc.goal_doc["schema_version"])
+    v11_annotations: dict[str, Any] | None = None
+    if goal_sv >= 11:
+        if vc.state_dir is None:
+            raise DeviceValidateError("REFUSED: v11 briefing requires verified state_dir", code="internal_error")
+        v11s4 = _get_v11_stage4()
+        try:
+            v11_annotations, v11_summary = v11s4.render_v11_briefing_annotations(
+                vc.state_dir,
+                baseline_goal=baseline_goal,
+                proposed_goal=vc.goal_doc,
+                diff=diff,
+                quarantined=vc.v11_quarantined,
+            )
+        except Exception as exc:
+            raise _map_v11_stage4_error(exc) from exc
+        summary_lines.extend(v11_summary)
+
     briefing_doc: dict[str, Any] = {
-        "schema_version": SUPPORTED_GOAL_SCHEMA_VERSION,
+        "schema_version": goal_sv,
         "host": vc.cfg.host_key,
         "host_id": vc.cfg.host_id,
         "old_release_version": vc.prev_hwm.targets_version if vc.prev_hwm is not None else None,
@@ -10225,6 +10493,8 @@ def render_change_briefing(
         "diff": diff,
         "summary": summary_lines,
     }
+    if v11_annotations is not None:
+        briefing_doc["v11_briefing"] = v11_annotations
     if briefing_format_version >= 2:
         briefing_doc["is_readoption"] = bool(is_readoption)
         briefing_doc["updates_recovery_owners"] = bool(updates_recovery_owners)
@@ -10476,7 +10746,12 @@ def propose_release(
             else:
                 try:
                     diff = _AE.compute_authoritative_diff(baseline_goal, vc.goal_doc, vc.cfg.host_key)
-                    ceremony_class, _classes = _AE.analyze_diff_classes(diff)
+                    ceremony_class, _classes = _AE.analyze_diff_classes(
+                        diff,
+                        baseline_goal=baseline_goal,
+                        proposed_goal=vc.goal_doc,
+                        extra_state_dirs=_state_dir_extra_paths(abs_state),
+                    )
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
 
@@ -10497,7 +10772,9 @@ def propose_release(
                 )
                 _check_approval_parity(store, vc.prior_goal_doc, current_hwm=vc.prev_hwm, allow_pending=False)
 
-            enforcer = _AE.ApprovalEnforcer(vc.cfg.host_key, store)
+            enforcer = _AE.ApprovalEnforcer(
+                vc.cfg.host_key, store, extra_state_dirs=_state_dir_extra_paths(abs_state)
+            )
             updates_recovery_owners = _will_update_pinned_owners(
                 vc,
                 is_readoption=is_readoption,
@@ -10706,6 +10983,8 @@ def accept_release(
                 )
 
                 # H2, H3, H4, M5: Pre-consumption verification for per-change records (preserving Item 18 hold-override reject!).
+                expected_briefing_sha: str | None = None
+                is_hold_override_reject = False
                 if record_kind == "per-change":
                     is_hold_override_reject = (
                         rec_shape["verdict"] == "reject"
@@ -10733,7 +11012,12 @@ def accept_release(
                         else:
                             assert authoritative_diff is not None
                             try:
-                                expected_cc, _classes = _AE.analyze_diff_classes(authoritative_diff)
+                                expected_cc, _classes = _AE.analyze_diff_classes(
+                                    authoritative_diff,
+                                    baseline_goal=vc.prior_goal_doc,
+                                    proposed_goal=vc.goal_doc,
+                                    extra_state_dirs=_state_dir_extra_paths(abs_state),
+                                )
                             except _AE.EnforcementError as exc:
                                 raise _map_enforcement_error(exc) from exc
 
@@ -10803,7 +11087,12 @@ def accept_release(
                             code="first_adoption_disallowed",
                         )
                     try:
-                        st_cc, _classes = _AE.analyze_diff_classes(authoritative_diff)
+                        st_cc, _classes = _AE.analyze_diff_classes(
+                            authoritative_diff,
+                            baseline_goal=vc.prior_goal_doc,
+                            proposed_goal=vc.goal_doc,
+                            extra_state_dirs=_state_dir_extra_paths(abs_state),
+                        )
                     except _AE.EnforcementError as exc:
                         raise _map_enforcement_error(exc) from exc
                     _st_brief, exp_st_brief_sha = render_change_briefing(
@@ -10881,10 +11170,20 @@ def accept_release(
                     vc.cfg.host_key,
                     store,
                     apply_callback=_actuate_verified,
+                    extra_state_dirs=_state_dir_extra_paths(abs_state),
                 )
 
                 try:
                     if record_kind == "per-change":
+                        enforce_briefing_sha = (
+                            expected_briefing_sha
+                            if (
+                                not is_hold_override_reject
+                                and expected_briefing_sha is not None
+                                and (int(vc.goal_doc["schema_version"]) >= 11 or "briefing_sha256" in rec_shape)
+                            )
+                            else None
+                        )
                         res = enforcer.process_per_change(
                             record_bytes,
                             proposed_goal=vc.goal_doc,
@@ -10892,6 +11191,7 @@ def accept_release(
                             now_utc=decision_time,
                             bootstrap_owner_keys=vc.cfg.bootstrap_owner_keys,
                             is_readoption=is_readoption,
+                            expected_briefing_sha256=enforce_briefing_sha,
                             device_tx=device_tx,
                             before_replace_hook=before_replace_hook,
                             before_anchor_hook=before_anchor_hook,
@@ -11175,6 +11475,7 @@ def render_hold_briefing_for_device(
                 revoked_versions=revoked_versions,
                 current_time=current_time,
                 enforce_push_only_consent=False,
+                write_quarantine=False,
             )
             store = _open_approval_store(
                 abs_state,
@@ -11198,7 +11499,12 @@ def render_hold_briefing_for_device(
             if vc.prior_goal_doc is not None:
                 try:
                     diff = _AE.compute_authoritative_diff(vc.prior_goal_doc, vc.goal_doc, vc.cfg.host_key)
-                    ceremony_class, _classes = _AE.analyze_diff_classes(diff)
+                    ceremony_class, _classes = _AE.analyze_diff_classes(
+                        diff,
+                        baseline_goal=vc.prior_goal_doc,
+                        proposed_goal=vc.goal_doc,
+                        extra_state_dirs=_state_dir_extra_paths(abs_state),
+                    )
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
             briefing_doc, briefing_sha = render_change_briefing(
@@ -11284,7 +11590,12 @@ def confirm_hold_display_for_device(
             if vc.prior_goal_doc is not None:
                 try:
                     diff = _AE.compute_authoritative_diff(vc.prior_goal_doc, vc.goal_doc, vc.cfg.host_key)
-                    ceremony_class, _classes = _AE.analyze_diff_classes(diff)
+                    ceremony_class, _classes = _AE.analyze_diff_classes(
+                        diff,
+                        baseline_goal=vc.prior_goal_doc,
+                        proposed_goal=vc.goal_doc,
+                        extra_state_dirs=_state_dir_extra_paths(abs_state),
+                    )
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
             briefing_doc, expected_briefing_sha = render_change_briefing(
@@ -11304,7 +11615,9 @@ def confirm_hold_display_for_device(
                 _recheck_release_freshness_at_decision(vc, decision_time)
             # H7: Sample production monotonic clock & boot epoch INSIDE lock AFTER all verification!
             eff_mono, eff_epoch = _resolve_mono_and_boot_epoch(now_mono, boot_epoch)
-            enforcer = _AE.ApprovalEnforcer(vc.cfg.host_key, store)
+            enforcer = _AE.ApprovalEnforcer(
+                vc.cfg.host_key, store, extra_state_dirs=_state_dir_extra_paths(abs_state)
+            )
             try:
                 confirmed_hold_id = enforcer.confirm_hold_displayed(
                     proposed_sha,
@@ -11393,7 +11706,12 @@ def complete_hold_for_device(
                     authoritative_diff = _AE.compute_authoritative_diff(
                         vc.prior_goal_doc, vc.goal_doc, vc.cfg.host_key
                     )
-                    ceremony_class, _classes = _AE.analyze_diff_classes(authoritative_diff)
+                    ceremony_class, _classes = _AE.analyze_diff_classes(
+                        authoritative_diff,
+                        baseline_goal=vc.prior_goal_doc,
+                        proposed_goal=vc.goal_doc,
+                        extra_state_dirs=_state_dir_extra_paths(abs_state),
+                    )
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
                 proposed_sha = _AE.canonical_sha256(vc.goal_doc)
@@ -11497,7 +11815,12 @@ def complete_hold_for_device(
                             update_hwm=True,
                         )
 
-                enforcer = _AE.ApprovalEnforcer(vc.cfg.host_key, store, apply_callback=_actuate_verified)
+                enforcer = _AE.ApprovalEnforcer(
+                    vc.cfg.host_key,
+                    store,
+                    apply_callback=_actuate_verified,
+                    extra_state_dirs=_state_dir_extra_paths(abs_state),
+                )
                 try:
                     app_res = enforcer.complete_hold_window(
                         proposed_sha,
@@ -15048,6 +15371,157 @@ def get_device_status(
             "current_meta": current[1].to_dict() if current is not None else None,
             "approval_store": approval_summary,
             "integrity_verified": integrity_ok,
+        }
+
+
+def apply_v11_user_state(
+    state_dir: Path,
+    *,
+    allow_privileged: bool = True,
+    create_missing_parents: bool = True,
+    pw_dir_resolver: Any | None = None,
+    rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
+    allow_same_fs_anchor: bool = False,
+    lock_timeout: float = 30.0,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Re-verify the active committed v11 generation & Step 9 approval parity under `<state_dir>/lock`, then actuate user entries."""
+    abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+        cfg = _load_device_config(abs_state)
+        hwm_path = abs_state / "hwm.json"
+        if not os.path.lexists(os.fspath(hwm_path)):
+            raise DeviceValidateError("REFUSED: no committed generation (missing hwm.json)", code="no_active_generation")
+        hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+        try:
+            hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+        except _TUF.TufReleaseError as exc:
+            raise DeviceValidateError(str(exc), code="integrity_error") from exc
+        current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
+        if current is None:
+            raise DeviceValidateError("REFUSED: no active generation to actuate", code="no_active_generation")
+        gen_name, _meta, goal_doc, _goal_bytes, _proj_bytes = current
+        if int(goal_doc.get("schema_version", 0)) < 11:
+            raise DeviceValidateError(
+                f"REFUSED: apply-user requires active Schema v11 generation (got v{goal_doc.get('schema_version')})",
+                code="unsupported_schema_version",
+            )
+        # Step 9 "approved equals applied" gate before actuating user entries on consented/enrolled devices.
+        witness_state = _inspect_independent_witness_state(
+            abs_state,
+            cfg,
+            rollback_anchor=rollback_anchor,
+            rollback_anchor_path=rollback_anchor_path,
+            allow_same_fs_anchor=allow_same_fs_anchor,
+        )
+        prov_pending = witness_state == "pending"
+        indep_enrolled = witness_state == "enrolled"
+        consent_enrolled = (_verify_consent_enrolled_marker(abs_state, cfg) is not None) or indep_enrolled
+        approval_present = _is_approval_store_present(abs_state)
+        if prov_pending and not approval_present:
+            raise DeviceValidateError(
+                "REFUSED: Step 9 first provisioning is incomplete; cannot actuate v11 user state",
+                code="approval_provisioning_incomplete",
+            )
+        if (_goal_requires_local_consent(goal_doc) or consent_enrolled) and not approval_present:
+            raise DeviceValidateError(
+                "REFUSED: active consented/enrolled device is missing its Step 9 approval store",
+                code="approval_store_lost" if consent_enrolled else "consent_required",
+            )
+        if approval_present:
+            store = _open_approval_store(
+                abs_state,
+                cfg,
+                create_if_missing=False,
+                rollback_anchor=rollback_anchor,
+                rollback_anchor_path=rollback_anchor_path,
+                allow_same_fs_anchor=allow_same_fs_anchor,
+                read_only=True,
+            )
+            _check_approval_parity(store, goal_doc, current_hwm=hwm, allow_pending=False, read_only=True)
+        staged_blobs, staged_trees = _build_v11_active_staged_maps(abs_state, goal_doc)
+        v11s4 = _get_v11_stage4()
+        try:
+            rep = v11s4.apply_v11_user_entries(
+                abs_state,
+                goal_doc,
+                staged_blobs=staged_blobs,
+                staged_trees=staged_trees,
+                now=now or datetime.datetime.now(datetime.timezone.utc),
+                pw_dir_resolver=pw_dir_resolver,
+                extra_state_dirs=_state_dir_extra_paths(abs_state),
+                allow_privileged=allow_privileged,
+                create_missing_parents=create_missing_parents,
+            )
+        except Exception as exc:
+            raise _map_v11_stage4_error(exc) from exc
+        return {
+            "status": "applied",
+            "state_dir": str(abs_state),
+            "host_id": cfg.host_id,
+            "generation": gen_name,
+            **rep,
+        }
+
+
+def doctor_device_state(
+    state_dir: Path,
+    *,
+    pw_dir_resolver: Any | None = None,
+) -> dict[str, Any]:
+    """Strictly read-only v11 `doctor` audit (zero mutation; returns `status: 'ok' | 'findings'`, exit `0` / `1`)."""
+    abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    with _acquire_state_lock_readonly(abs_state) as locked:
+        if not locked:
+            return {
+                "status": "busy",
+                "state_dir": str(abs_state),
+                "finding_count": 1,
+                "findings": [
+                    {"code": "state_busy", "domain": "device-trust", "path": str(abs_state), "detail": "state lock held"}
+                ],
+            }
+        cfg = _load_device_config(abs_state)
+        hwm_path = abs_state / "hwm.json"
+        if not os.path.lexists(os.fspath(hwm_path)):
+            raise DeviceValidateError("REFUSED: doctor requires an active committed generation", code="no_active_generation")
+        hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+        try:
+            hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+        except _TUF.TufReleaseError as exc:
+            raise DeviceValidateError(str(exc), code="integrity_error") from exc
+        current = verify_current_generation(abs_state, config=cfg, hwm=hwm, require_hwm_match=True)
+        if current is None:
+            raise DeviceValidateError("REFUSED: doctor requires an active committed generation", code="no_active_generation")
+        gen_name, _meta, goal_doc, _goal_bytes, _proj_bytes = current
+        sv = int(goal_doc.get("schema_version", 0))
+        if sv < 11:
+            return {
+                "status": "ok",
+                "state_dir": str(abs_state),
+                "host_id": cfg.host_id,
+                "generation": gen_name,
+                "schema_version": sv,
+                "finding_count": 0,
+                "findings": [],
+            }
+        v11s4 = _get_v11_stage4()
+        try:
+            rep = v11s4.run_v11_doctor(
+                abs_state,
+                goal_doc=goal_doc,
+                pw_dir_resolver=pw_dir_resolver,
+                extra_state_dirs=_state_dir_extra_paths(abs_state),
+            )
+        except Exception as exc:
+            raise _map_v11_stage4_error(exc) from exc
+        return {
+            "state_dir": str(abs_state),
+            "host_id": cfg.host_id,
+            "generation": gen_name,
+            "schema_version": sv,
+            **rep,
         }
 
 
@@ -19076,6 +19550,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_status.add_argument("--rollback-anchor", type=Path, default=None)
     p_status.add_argument("--now", default=None)
 
+    p_doctor = sub.add_parser(
+        "doctor",
+        help="Strictly read-only v11 drift, tombstone, orphan-ledger, and comprehensive extra-entry audit (exit 0/1)",
+    )
+    p_doctor.add_argument("--state-dir", type=Path, required=True)
+
+    p_apply_user = sub.add_parser(
+        "apply-user",
+        help="Re-verify active committed v11 generation and actuate user entries in D5 order (activate -> sweep -> ledger -> GC)",
+    )
+    p_apply_user.add_argument("--state-dir", type=Path, required=True)
+    p_apply_user.add_argument("--rollback-anchor", type=Path, default=None)
+    p_apply_user.add_argument("--lock-timeout", type=float, default=30.0)
+    p_apply_user.add_argument("--now", default=None)
+
     p_bundle = sub.add_parser("bundle-host", help="Package a per-host scoped release bundle (no sibling hosts)")
     p_bundle.add_argument("--release-dir", type=Path, required=True)
     p_bundle.add_argument("--host-id", required=True)
@@ -19368,6 +19857,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print(json.dumps(rep, sort_keys=True))
             return EXIT_OK if rep.get("status") in ("ok", "busy") else EXIT_REFUSED
+
+        if args.cmd == "doctor":
+            rep = doctor_device_state(args.state_dir)
+            print(json.dumps(rep, sort_keys=True))
+            return EXIT_OK if rep.get("status") == "ok" else EXIT_REFUSED
+
+        if args.cmd == "apply-user":
+            rep = apply_v11_user_state(
+                args.state_dir,
+                rollback_anchor_path=args.rollback_anchor,
+                lock_timeout=args.lock_timeout,
+                now=_parse_cli_now(args.now),
+            )
+            print(json.dumps(rep, sort_keys=True))
+            return EXIT_OK
 
         if args.cmd == "bundle-host":
             b_bytes = bundle_host_release(args.release_dir, host_id=args.host_id, out_bundle_path=args.out)
