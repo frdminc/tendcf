@@ -16518,27 +16518,6 @@ def _stage_cfengine_runtime(
                             )
                         _assert_child_dir_same_mount(run_dfd, scratch_dfd, label=f"cf-key scratch dir {prep_name}")
                         os.fchmod(scratch_dfd, 0o700)
-                        # Pre-create CFEngine's standard workdir subdirectories strictly via pinned `scratch_dfd`
-                        # so real macOS `cf-key` does not invoke `mkdir("/.vol/<dev>")` (which XNU volfs rejects with EPERM).
-                        for _cf_sub in (
-                            "inputs",
-                            "bin",
-                            "outputs",
-                            "modules",
-                            "state",
-                            "ppkeys",
-                            "reports",
-                            "plugins",
-                            "log",
-                            "lastseen",
-                            "masterfiles",
-                        ):
-                            os.mkdir(_cf_sub, 0o700, dir_fd=scratch_dfd)
-                        _out_dfd = os.open("outputs", dflags, dir_fd=scratch_dfd)
-                        try:
-                            os.mkdir("spooled_reports", 0o700, dir_fd=_out_dfd)
-                        finally:
-                            os.close(_out_dfd)
                         scratch_ino = scratch_st.st_ino
                         # Durably register `cfkey_scratch_ino` in `.tendcf-run-v2.json` BEFORE publishing `.cfkey-init`!
                         if on_scratch_ino is not None:
@@ -16576,6 +16555,28 @@ def _stage_cfengine_runtime(
                                 "REFUSED: published cf-key scratch dir leaf does not match opened prep inode",
                                 code="integrity_error",
                             )
+                        # Only AFTER publishing `.cfkey-init` (so unpublished prep dirs stay strictly empty for `rmdir`
+                        # reclamation!), pre-create CFEngine's standard empty workdir subdirectories via pinned `scratch_dfd`
+                        # so real macOS `cf-key` does not invoke `mkdir("/.vol/<dev>")` (which XNU volfs rejects with EPERM).
+                        for _cf_sub in (
+                            "inputs",
+                            "bin",
+                            "outputs",
+                            "modules",
+                            "state",
+                            "ppkeys",
+                            "reports",
+                            "plugins",
+                            "log",
+                            "lastseen",
+                            "masterfiles",
+                        ):
+                            os.mkdir(_cf_sub, 0o700, dir_fd=scratch_dfd)
+                        _out_dfd = os.open("outputs", dflags, dir_fd=scratch_dfd)
+                        try:
+                            os.mkdir("spooled_reports", 0o700, dir_fd=_out_dfd)
+                        finally:
+                            os.close(_out_dfd)
                         vol_scratch = Path(f"/.vol/{scratch_st.st_dev}/{scratch_ino}")
                         vol_ok = False
                         try:
@@ -17683,7 +17684,7 @@ def run_converge(
                 return outer, inner, run_proj_file, cf_bins
 
             def _publish_durable_outputs_and_launch() -> None:
-                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r, launch_cancel_attempted, command_started, unconfirmed_cancel_details, unconfirmed_cancel_exc, unconfirmed_cancel_base_msg
+                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r, launch_cancel_attempted, command_started, unconfirmed_cancel_details, unconfirmed_cancel_exc, unconfirmed_cancel_base_msg, darwin_root_canonical_workdir
                 is_cf_agent = bool(command) and Path(command[0]).name == "cf-agent"
                 # R32 H4/H5/H6 + R31 H4 + R30 H2: Verify effective input binding BEFORE staging or launching!
                 _, pol_argv_bound, proj_argv_bound, conflict_wd, conflict_pol = _rewrite_run_command_args(
@@ -17902,7 +17903,6 @@ def run_converge(
                 # R36 M1 + R35 H1: On non-Linux platforms (Darwin volfs), verify direct `cf-agent`'s pre-validator
                 # (`cf-promises`) can actually open `child_wd_view` using pinned `GenericAgentArePromisesValid`
                 # semantics (`-b` omits `-c`, forwards `--ignore-preferred-augments`) BEFORE publishing outputs!
-                darwin_root_canonical_workdir = False
                 if is_cf_agent and sys.platform != "linux":
                     cf_promises_bin = cf_bins.get("cf-promises")
                     probe_argv = (
@@ -18045,6 +18045,19 @@ def run_converge(
                     child_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(child_wd_view)
                 # R32 H7: Final namespace & run-dir identity verification immediately before Popen!
                 _assert_run_staging_identity_unchanged()
+                if darwin_root_canonical_workdir and run_dfd is not None:
+                    try:
+                        _recheck_gp = fcntl.fcntl(run_dfd, fcntl.F_GETPATH, b"\x00" * 1024)
+                    except OSError as exc:
+                        raise DeviceValidateError(
+                            f"REFUSED: Darwin root canonical workdir F_GETPATH recheck failed before launch: {exc}",
+                            code="integrity_error",
+                        ) from exc
+                    if b"\x00" not in _recheck_gp or os.fsdecode(_recheck_gp.split(b"\x00", 1)[0]) != os.fspath(child_wd_view):
+                        raise DeviceValidateError(
+                            "REFUSED: Darwin root canonical workdir path moved before launch",
+                            code="integrity_error",
+                        )
                 _install_fwd_handlers()
                 if pin_ctrl_w is not None and pin_ack_r is not None:
                     # R37 H1 + M2 + M3 + R36 H1: Post-exec gate launcher that restores Popen's default signal

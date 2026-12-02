@@ -25824,6 +25824,217 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual(rc, 141, f"expected SIGPIPE exit 141 (not 42), got rc={rc}, rep={rep!r}")
         self.assertFalse(rep["complete"])
 
+    def test_obs2_darwin_root_canonical_workdir_fallback_and_refusals(self) -> None:
+        import fcntl as _fcntl
+        from unittest import mock
+
+        if sys.platform != "darwin":
+            self.skipTest("Darwin F_GETPATH canonical workdir fallback is Darwin-specific")
+
+        st, _ = self._init_consented_device("state_obs2_darwin_canon")
+        pt = _policy_tar(b"# obs2 darwin canon policy\n")
+        g1 = _goal_bytes(policy_tar_bytes=pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "obs2_dc_r1", kr=self.kr, release_version=1, policy_tar_bytes=pt, goal_bytes=g1)
+        orig_wd = self.td / "obs2_dc_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700, exist_ok=True)
+        (orig_wd / "ppkeys").mkdir(parents=True, mode=0o700, exist_ok=True)
+        (orig_wd / "ppkeys" / "localhost.priv").write_bytes(b"PRIV")
+        os.chmod(orig_wd / "ppkeys" / "localhost.priv", 0o600)
+        (orig_wd / "ppkeys" / "localhost.pub").write_bytes(b"PUB")
+        os.chmod(orig_wd / "ppkeys" / "localhost.pub", 0o644)
+        proj = orig_wd / "data" / "host_specific.json"
+        pol_link = orig_wd / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        # Fake cf-promises that rejects /.vol/ paths (mirroring compiled CFEngine safe_open on XNU volfs)
+        # and accepts canonical paths; fake cf-agent records --workdir.
+        seen_wd = self.td / "obs2_dc_seen_wd.txt"
+        fake_bin = self.td / "obs2_dc_bin"
+        fake_bin.mkdir(mode=0o755)
+        os.chmod(fake_bin, 0o755)
+        (fake_bin / "cf-promises").write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "if os.environ.get('CFENGINE_TEST_OVERRIDE_WORKDIR', '').startswith('/.vol/') or any(a.startswith('/.vol/') for a in sys.argv[1:]):\n"
+            "    sys.exit(1)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_bin / "cf-promises", 0o755)
+        (fake_bin / "cf-agent").write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            "wd = sys.argv[sys.argv.index('--workdir') + 1] if '--workdir' in sys.argv else ''\n"
+            f"pathlib.Path({str(seen_wd)!r}).write_text(wd, encoding='utf-8')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_bin / "cf-agent", 0o755)
+
+        # Subcase A: non-root MUST refuse /.vol/ failure BEFORE publishing outputs.
+        proj_a = orig_wd / "data" / "unpub_a.json"
+        pol_a = orig_wd / "inputs_a"
+        with (
+            mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+            self.assertRaises(_DV.DeviceValidateError) as cm_a,
+        ):
+            _DV.run_converge(
+                st,
+                projection_out=proj_a,
+                policy_symlink=pol_a,
+                command=[os.fspath(fake_bin / "cf-agent"), "--workdir", str(orig_wd), "-f", str(pol_a / "tendcf_services.cf")],
+                allow_same_fs_anchor=True,
+            )
+        self.assertEqual(cm_a.exception.code, "integrity_error")
+        self.assertFalse(os.path.lexists(proj_a))
+        self.assertFalse(os.path.lexists(pol_a))
+
+        # Simulate root euid=0 on temp dirs owned by the test user (still exercising real F_GETPATH + identity checks).
+        real_euid = os.geteuid()
+        real_stat_result = os.stat
+        real_fstat = os.fstat
+        real_lstat = os.lstat
+
+        class _RootStatProxy:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            @property
+            def st_uid(self) -> int:
+                return 0 if self._inner.st_uid == real_euid else self._inner.st_uid
+
+            @property
+            def st_mode(self) -> int:
+                # Mask group/world write bits on test TMPDIR ancestors so privileged-ancestor check exercises real logic
+                return self._inner.st_mode & ~0o022 if stat.S_ISDIR(self._inner.st_mode) else self._inner.st_mode
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        with (
+            mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+            mock.patch.object(_DV.os, "geteuid", return_value=0),
+            mock.patch.object(_DV._AE.os, "geteuid", return_value=0),
+            mock.patch.object(_DV.os, "stat", side_effect=lambda *a, **kw: _RootStatProxy(real_stat_result(*a, **kw))),
+            mock.patch.object(_DV.os, "fstat", side_effect=lambda *a, **kw: _RootStatProxy(real_fstat(*a, **kw))),
+            mock.patch.object(_DV.os, "lstat", side_effect=lambda *a, **kw: _RootStatProxy(real_lstat(*a, **kw))),
+            mock.patch.object(_DV._AE.os, "fstat", side_effect=lambda *a, **kw: _RootStatProxy(real_fstat(*a, **kw))),
+            mock.patch.object(_DV._AE.os, "lstat", side_effect=lambda *a, **kw: _RootStatProxy(real_lstat(*a, **kw))),
+        ):
+            rc_b, rep_b = _DV.run_converge(
+                st,
+                projection_out=proj,
+                policy_symlink=pol_link,
+                command=[os.fspath(fake_bin / "cf-agent"), "--workdir", str(orig_wd), "-f", str(pol_link / "tendcf_services.cf")],
+                allow_same_fs_anchor=True,
+            )
+            self.assertEqual(rc_b, 0)
+            self.assertTrue(rep_b.get("darwin_root_canonical_workdir"), f"expected flag in report: {rep_b!r}")
+            wd_used = seen_wd.read_text(encoding="utf-8")
+            self.assertFalse(wd_used.startswith("/.vol/"))
+            self.assertIn("tendcf-run-v2-uid0", wd_used)
+
+            # Subcase C: euid==0 with cf-promises rejecting BOTH /.vol/ and canonical path MUST refuse BEFORE publishing!
+            bad_bin = self.td / "obs2_dc_bad_bin"
+            bad_bin.mkdir(mode=0o755)
+            os.chmod(bad_bin, 0o755)
+            (bad_bin / "cf-promises").write_text("#!/bin/sh\nexit 1\n", encoding="ascii")
+            os.chmod(bad_bin / "cf-promises", 0o755)
+            (bad_bin / "cf-agent").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            os.chmod(bad_bin / "cf-agent", 0o755)
+            proj_c = orig_wd / "data" / "unpub_c.json"
+            pol_c = orig_wd / "inputs_c"
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(bad_bin)}, clear=False),
+                self.assertRaises(_DV.DeviceValidateError) as cm_c,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj_c,
+                    policy_symlink=pol_c,
+                    command=[os.fspath(bad_bin / "cf-agent"), "--workdir", str(orig_wd), "-f", str(pol_c / "tendcf_services.cf")],
+                    allow_same_fs_anchor=True,
+                )
+            self.assertEqual(cm_c.exception.code, "integrity_error")
+            self.assertFalse(os.path.lexists(proj_c))
+            self.assertFalse(os.path.lexists(pol_c))
+
+            # Subcase D: euid==0 with F_GETPATH returning a different directory MUST refuse BEFORE publishing!
+            decoy_dir = self.td / "obs2_dc_decoy"
+            decoy_dir.mkdir(mode=0o700)
+            orig_fcntl = _fcntl.fcntl
+
+            def _wrong_getpath(fd: int, op: int, *args: Any) -> Any:
+                if op == _fcntl.F_GETPATH:
+                    return os.fsencode(os.fspath(decoy_dir)) + b"\x00"
+                return orig_fcntl(fd, op, *args)
+
+            proj_d = orig_wd / "data" / "unpub_d.json"
+            pol_d = orig_wd / "inputs_d"
+            with (
+                mock.patch.object(_DV.fcntl, "fcntl", side_effect=_wrong_getpath),
+                self.assertRaises(_DV.DeviceValidateError) as cm_d,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj_d,
+                    policy_symlink=pol_d,
+                    command=[os.fspath(fake_bin / "cf-agent"), "--workdir", str(orig_wd), "-f", str(pol_d / "tendcf_services.cf")],
+                    allow_same_fs_anchor=True,
+                )
+            self.assertEqual(cm_d.exception.code, "integrity_error")
+            self.assertFalse(os.path.lexists(proj_d))
+            self.assertFalse(os.path.lexists(pol_d))
+
+    def test_obs2_darwin_cfkey_prep_dir_stays_empty_and_reclaimed_on_publish_failure(self) -> None:
+        from unittest import mock
+
+        if sys.platform != "darwin":
+            self.skipTest("Darwin cf-key prep-dir publish failure test is Darwin-specific")
+
+        st, _ = self._init_consented_device("state_obs2_prep_fail")
+        pt = _policy_tar(b"# obs2 prep fail policy\n")
+        g1 = _goal_bytes(policy_tar_bytes=pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
+        r1 = _cut_release(self.td / "obs2_pf_r1", kr=self.kr, release_version=1, policy_tar_bytes=pt, goal_bytes=g1)
+        orig_wd = self.td / "obs2_pf_wd"
+        (orig_wd / "data").mkdir(parents=True, mode=0o700, exist_ok=True)
+        proj = orig_wd / "data" / "host_specific.json"
+        pol_link = orig_wd / "inputs"
+        self._adopt_v1(st, rel_dir=r1, proj_out=proj, pol_link=pol_link)
+
+        staging_root = self.td / "obs2_pf_staging"
+        staging_root.mkdir(mode=0o700)
+        ns_dir = staging_root / f"tendcf-run-v2-uid{os.geteuid()}"
+        fake_bin = self.td / "obs2_pf_bin"
+        fake_bin.mkdir(mode=0o755)
+        os.chmod(fake_bin, 0o755)
+        for name in ("cf-promises", "cf-agent", "cf-key"):
+            (fake_bin / name).write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            os.chmod(fake_bin / name, 0o755)
+
+        # Inject rename failure right at publish: prep dir MUST still be empty so rmdir succeeds and run dir is reclaimed!
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin), "TENDCF_RUN_STAGING_ROOT": os.fspath(staging_root)},
+                clear=False,
+            ),
+            mock.patch.object(_DV, "_darwin_renameat_noreplace", side_effect=FileExistsError("simulated publish collision")),
+            self.assertRaises(_DV.DeviceValidateError) as cm_pub,
+        ):
+            _DV.run_converge(
+                st,
+                projection_out=proj,
+                policy_symlink=pol_link,
+                command=[os.fspath(fake_bin / "cf-agent"), "--workdir", str(orig_wd), "-f", str(pol_link / "tendcf_services.cf")],
+                allow_same_fs_anchor=True,
+            )
+        self.assertEqual(cm_pub.exception.code, "integrity_error")
+        leftovers = [p.name for p in ns_dir.iterdir()] if ns_dir.is_dir() else []
+        self.assertEqual(leftovers, [], f"expected empty staging namespace after prep-dir publish failure, got {leftovers!r}")
+        preserved = _DV._reclaim_abandoned_run_staging_dirs(ns_dir)
+        self.assertEqual(preserved, [])
+
 
 if __name__ == "__main__":
     unittest.main()

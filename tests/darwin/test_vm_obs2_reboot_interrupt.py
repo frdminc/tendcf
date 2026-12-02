@@ -198,10 +198,14 @@ class FakeStep9Guest:
                             "-B",
                             "-c",
                             (
-                                "import os, pathlib, sys; "
+                                "import fcntl, os, pathlib, sys; "
                                 "p = os.environ['TENDCF_VERIFIED_PROJECTION_FILE']; "
                                 "w = os.environ['TENDCF_VERIFIED_WORKDIR']; "
-                                "pathlib.Path(sys.argv[1]).write_text(w + '|' + pathlib.Path(p).read_text())"
+                                "gp = getattr(fcntl, 'F_GETPATH', None); "
+                                "fd = os.open(w, os.O_RDONLY | os.O_DIRECTORY); "
+                                "canon = os.fsdecode(fcntl.fcntl(fd, gp, b'\\x00'*1024).split(b'\\x00', 1)[0]) if gp is not None else os.path.realpath(w); "
+                                "os.close(fd); "
+                                "pathlib.Path(sys.argv[1]).write_text(canon + '|' + pathlib.Path(p).read_text())"
                             ),
                             marker_host,
                         ]
@@ -209,11 +213,17 @@ class FakeStep9Guest:
                     break
                 mapped_val.append(self.map_path(tok))
                 i += 1
+            run_env = self._validate_env()
+            if mapped_val and mapped_val[0] == "run" and "--projection-out" in mapped_val:
+                proj_dir = Path(mapped_val[mapped_val.index("--projection-out") + 1]).parent
+                st_root = proj_dir / ".tendcf-run-staging"
+                st_root.mkdir(mode=0o700, exist_ok=True)
+                run_env["TENDCF_RUN_STAGING_ROOT"] = str(st_root)
             r = subprocess.run(
                 [sys.executable, "-I", "-S", "-B", str(self.tools_dir / "tendcf_validate.py"), *mapped_val],
                 capture_output=True,
                 text=True,
-                env=self._validate_env(),
+                env=run_env,
                 timeout=60,
             )
             return drv.Result(r.returncode, r.stdout, r.stderr)
@@ -667,32 +677,34 @@ class TestVmObs2RebootInterrupt(unittest.TestCase):
         ae = lib.load_module("tendcf_vm_obs2_unit_ae", REPO / "tools" / "approval_enforce.py")
         tuf = lib.load_module("tendcf_vm_obs2_unit_tuf", REPO / "tools" / "tuf_release.py")
 
-        fullsync_const = getattr(_fcntl, "F_FULLFSYNC", None)
+        fullsync_const = getattr(_fcntl, "F_FULLFSYNC", 51)
         for mod in (dv, ae, tuf):
             calls: list[tuple[str, int]] = []
             with (
+                mock.patch.object(mod.fcntl, "F_FULLFSYNC", fullsync_const, create=True),
                 mock.patch.object(mod.os, "fsync", side_effect=lambda fd: calls.append(("fsync", fd))),
                 mock.patch.object(mod.fcntl, "fcntl", side_effect=lambda fd, op: calls.append(("fcntl", op))),
             ):
                 mod._durable_fsync_fd(42)
-            self.assertEqual(calls[0], ("fsync", 42))
-            if fullsync_const is not None:
-                self.assertEqual(calls[1], ("fcntl", fullsync_const))
+            self.assertEqual(calls, [("fsync", 42), ("fcntl", fullsync_const)])
 
-            # Unsupported errno (ENOTSUP) falls back cleanly after os.fsync
-            if fullsync_const is not None:
+            # Unsupported errnos (ENOTSUP, EINVAL, ENOTTY) fall back cleanly after os.fsync
+            for ok_err in (_errno.ENOTSUP, _errno.EINVAL, _errno.ENOTTY):
                 with (
+                    mock.patch.object(mod.fcntl, "F_FULLFSYNC", fullsync_const, create=True),
                     mock.patch.object(mod.os, "fsync", return_value=None),
-                    mock.patch.object(mod.fcntl, "fcntl", side_effect=OSError(_errno.ENOTSUP, "not supported")),
+                    mock.patch.object(mod.fcntl, "fcntl", side_effect=OSError(ok_err, "unsupported")),
                 ):
                     mod._durable_fsync_fd(42)
-                # Real I/O error (EIO) MUST propagate!
-                with (
-                    mock.patch.object(mod.os, "fsync", return_value=None),
-                    mock.patch.object(mod.fcntl, "fcntl", side_effect=OSError(_errno.EIO, "disk failure")),
-                    self.assertRaises(OSError),
-                ):
-                    mod._durable_fsync_fd(42)
+
+            # Real I/O error (EIO) MUST propagate!
+            with (
+                mock.patch.object(mod.fcntl, "F_FULLFSYNC", fullsync_const, create=True),
+                mock.patch.object(mod.os, "fsync", return_value=None),
+                mock.patch.object(mod.fcntl, "fcntl", side_effect=OSError(_errno.EIO, "disk failure")),
+                self.assertRaises(OSError),
+            ):
+                mod._durable_fsync_fd(42)
 
 
 if __name__ == "__main__":

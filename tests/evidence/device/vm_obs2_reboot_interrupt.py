@@ -4,14 +4,14 @@
 Runs on a throwaway clone of `state1-golden` using `deploy/darwin/state1-vm/state1_vm.py`'s
 driver lock, two-VM cap, pinned SSH host key (`vmssh`), artifact provenance check, and
 always-delete clone cleanup — plus a dedicated virtual secondary disk attached via
-`tart run --disk=<anchor.img>:sync=fsync` (formatted as APFS `/Volumes/TendcfAnchor` and
+`tart run --root-disk-opts=sync=full --disk=<anchor.img>:sync=full` (formatted as APFS `/Volumes/TendcfAnchor` and
 pinned in `/etc/tendcf/rollback-anchor.path`, with ZERO `TENDCF_ALLOW_SIMULATED_ANCHOR=1`).
 
 REAL:
   - Disposable macOS 27.2 VM (`state1-golden` clone), `root` execution
   - Real abrupt VM power-offs (`tart stop --timeout 0` -> `VZVirtualMachine.stop`, kernel &
     page cache lost) followed by cold reboots (verified via `sysctl -n kern.bootsessionuuid`)
-  - Dedicated secondary virtual block device (`--disk=<anchor.img>:sync=fsync`, APFS
+  - Dedicated secondary virtual block device (`--disk=<anchor.img>:sync=full`, APFS
     `/Volumes/TendcfAnchor`, `st_dev != state_dir.st_dev`) pinned in `/etc/tendcf/rollback-anchor.path`
   - Real Step 9 device path: `tools/tendcf_validate.py` (`init`, `propose`, `accept`,
     `reconcile --applied auto`, `status`, `run`, `recover-nonce`, `recover`),
@@ -1011,44 +1011,63 @@ class Obs2VmHost:
             stderr=subprocess.PIPE,
             env=vmssh.ssh_env(self.t),
         )
-        assert proc.stdin is not None
-        proc.stdin.write(GUEST_BLOCKED_ACCEPT_PY.encode("utf-8"))
-        proc.stdin.close()
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(GUEST_BLOCKED_ACCEPT_PY.encode("utf-8"))
+            proc.stdin.close()
+            # Clear closed stdin handle before communicate() so Python 3.12 does not raise ValueError on flush.
+            proc.stdin = None
 
-        reached = False
-        deadline = self.monotonic_fn() + 90.0
-        while self.monotonic_fn() < deadline and proc.poll() is None:
-            chk = drv.rssh(self.ctx, self.t, ["sudo", "-n", "/bin/test", "-f", sc["boundary_marker"]], timeout=30)
-            if chk.rc == 0:
-                reached = True
-                break
-            self.sleep_fn(0.25)
+            reached = False
+            deadline = self.monotonic_fn() + 90.0
+            while self.monotonic_fn() < deadline and proc.poll() is None:
+                chk = drv.rssh(self.ctx, self.t, ["sudo", "-n", "/bin/test", "-f", sc["boundary_marker"]], timeout=30)
+                if chk.rc == 0:
+                    reached = True
+                    break
+                self.sleep_fn(0.25)
 
-        if not reached:
+            if not reached:
+                try:
+                    out_b, err_b = proc.communicate(timeout=10)
+                except Exception:
+                    proc.kill()
+                    out_b, err_b = proc.communicate(timeout=10)
+                self.rec.check(
+                    f"boundary {boundary!r} reached before power-off",
+                    True,
+                    f"not reached (rc={proc.returncode}, stderr={err_b.decode('utf-8', errors='replace')[-300:]})",
+                )
+                raise drv.StepFail(f"blocked accept did not reach boundary {boundary!r}")
+
+            self.rec.check(f"boundary {boundary!r} reached and fsynced before power-off", True, True)
+            # Pull virtual power immediately while accept_release is paused at the boundary!
+            _new_boot, poweroff_at = self.hard_poweroff_and_cold_boot(
+                f"REAL POWER-OFF at {boundary}", before_boot_uuid
+            )
             try:
-                out_b, err_b = proc.communicate(timeout=10)
+                out_b, err_b = proc.communicate(timeout=15)
             except Exception:
                 proc.kill()
                 out_b, err_b = proc.communicate(timeout=10)
-            self.rec.check(
-                f"boundary {boundary!r} reached before power-off",
-                True,
-                f"not reached (rc={proc.returncode}, stderr={err_b.decode('utf-8', errors='replace')[-300:]})",
-            )
-            raise drv.StepFail(f"blocked accept did not reach boundary {boundary!r}")
-
-        self.rec.check(f"boundary {boundary!r} reached and fsynced before power-off", True, True)
-        # Pull virtual power immediately while accept_release is paused at the boundary!
-        _new_boot, poweroff_at = self.hard_poweroff_and_cold_boot(
-            f"REAL POWER-OFF at {boundary}", before_boot_uuid
-        )
-        try:
-            out_b, err_b = proc.communicate(timeout=15)
-        except Exception:
-            proc.kill()
-            out_b, err_b = proc.communicate(timeout=10)
-        self.rec.check("no accept_release JSON report emitted across power-off", "", out_b.decode("utf-8", errors="replace").strip())
-        return poweroff_at
+            self.rec.check("no accept_release JSON report emitted across power-off", "", out_b.decode("utf-8", errors="replace").strip())
+            return poweroff_at
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
     def setup_scenario(self, name: str, boundary: str) -> tuple[dict[str, str], dict[str, Any]]:
         """Create fresh isolated state_dir, workdir, and separate-disk anchor for one scenario and adopt v1."""
@@ -1227,7 +1246,9 @@ class Obs2VmHost:
         return rec_path, p2["parsed"]
 
     def run_cf_agent_validated(self, label: str, sc: dict[str, str]) -> dict[str, Any]:
-        drv.rssh(self.ctx, self.t, ["sudo", "-n", "/bin/rm", "-f", sc["marker_path"]], timeout=30)
+        rm_r = drv.rssh(self.ctx, self.t, ["sudo", "-n", "/bin/rm", "-f", sc["marker_path"]], timeout=30)
+        if rm_r.rc != 0:
+            raise drv.StepFail(f"failed removing stale cf marker {sc['marker_path']} (rc {rm_r.rc}): {drv.clip(rm_r.stderr, 200)}")
         return self.run_validate_cli(
             label,
             [
@@ -1312,9 +1333,10 @@ def scenarios(rec: lib.Recorder, host: Obs2VmHost) -> None:
     host.check_state(obs_v2, "v2 active and published", hwm=2, proj="v2", baseline="v2", pending=False, seq=2)
     run_res = host.run_cf_agent_validated("run real pinned cf-agent on v2", sc)
     obs_run = host.observe("after real cf-agent run", sc)
-    rec.check("tendcf_validate run exits 0 and cf-agent loaded v2 (86401)", [0, True], [
+    rec.check("tendcf_validate run exits 0 and cf-agent loaded v2 (86401) from scenario workdir", [0, True, True], [
         run_res["rc"],
         obs_run["cf_marker"]["exists"] and "86401" in (obs_run["cf_marker"].get("text") or ""),
+        sc["name"] in (obs_run["cf_marker"].get("text") or ""),
     ])
 
     # 2. Power-off BEFORE anchor advance (unanchored v2 store file on disk; anchor still v1)
@@ -1442,9 +1464,10 @@ def scenarios(rec: lib.Recorder, host: Obs2VmHost) -> None:
     host.check_state(obs_rf, "v2 rolled forward, projected, and promoted", hwm=2, proj="v2", baseline="v2", pending=False, seq=2)
     run_rf = host.run_cf_agent_validated("run real cf-agent after after-hwm roll-forward", sc)
     obs_rf_run = host.observe("after cf-agent run post roll-forward", sc)
-    rec.check("cf-agent runs v2 (86401) cleanly after roll-forward", [0, True], [
+    rec.check("cf-agent runs v2 (86401) cleanly after roll-forward from scenario workdir", [0, True, True], [
         run_rf["rc"],
         obs_rf_run["cf_marker"]["exists"] and "86401" in (obs_rf_run["cf_marker"].get("text") or ""),
+        sc["name"] in (obs_rf_run["cf_marker"].get("text") or ""),
     ])
 
     # 5. Power-off AFTER current symlink swap (current->v2, projection still v1 -> auto reconcile completes projection!)
@@ -1606,18 +1629,18 @@ def scenarios(rec: lib.Recorder, host: Obs2VmHost) -> None:
     obs_rb = host.observe("after cold boot with rolled-back state volume", sc)
     rec.check("separate-disk anchor detects digest mismatch after root rollback", False, obs_rb["store"]["anchor_digest_matches"])
     st_rb = host.run_validate_cli("status fails closed on state-volume rollback", ["status", "--state-dir", sc["state_dir"]])
-    rec.check("status refuses rolled-back state volume", [True, True], [st_rb["rc"] != 0, bool(st_rb["code"])])
+    rec.check("status refuses rolled-back state volume", [True, "store_missing_rollback"], [st_rb["rc"] != 0, st_rb["code"]])
     run_rb = host.run_cf_agent_validated("run fails closed on state-volume rollback", sc)
-    rec.check("run refuses rolled-back state volume", True, run_rb["rc"] != 0)
+    rec.check("run refuses rolled-back state volume", [True, "anchor_authority_mismatch"], [run_rb["rc"] != 0, run_rb["code"]])
 
     # 10b: Restore intact v2 state with approval store wiped (legitimate store loss) -> owner recovery!
     drv.rssh(host.ctx, host.t, ["sudo", "-n", "/bin/rm", "-rf", sc["state_dir"]], timeout=60)
     drv.rssh(host.ctx, host.t, ["sudo", "-n", "/bin/cp", "-pRP", snap_v2, sc["state_dir"]], timeout=60)
     drv.rssh(host.ctx, host.t, ["sudo", "-n", "/bin/rm", "-rf", f"{sc['state_dir']}/approval/replay-store"], timeout=60)
     st_lost = host.run_validate_cli("status fails closed after store loss", ["status", "--state-dir", sc["state_dir"]])
-    rec.check("status refuses missing approval store", True, st_lost["rc"] != 0)
+    rec.check("status refuses missing approval store", [True, "approval_store_lost"], [st_lost["rc"] != 0, st_lost["code"]])
     rn = host.run_validate_cli("recover-nonce against separate-disk anchor", ["recover-nonce", "--state-dir", sc["state_dir"]])
-    rec.check("recover-nonce succeeds", 0, rn["rc"])
+    rec.check("recover-nonce succeeds without authority-pin migration", [0, False], [rn["rc"], rn["parsed"].get("migrate_authority_pin")])
     recov_bytes = sign_approval_record(
         SEED_OWNER,
         {
@@ -1657,9 +1680,10 @@ def scenarios(rec: lib.Recorder, host: Obs2VmHost) -> None:
     rec.check("status exits 0 after recovery", 0, st_ok["rc"])
     run_ok = host.run_cf_agent_validated("run real pinned cf-agent passes after recovery", sc)
     obs_ok = host.observe("after cf-agent run post recovery", sc)
-    rec.check("cf-agent runs v2 (86401) cleanly after recovery", [0, True], [
+    rec.check("cf-agent runs v2 (86401) cleanly after recovery from scenario workdir", [0, True, True], [
         run_ok["rc"],
         obs_ok["cf_marker"]["exists"] and "86401" in (obs_ok["cf_marker"].get("text") or ""),
+        sc["name"] in (obs_ok["cf_marker"].get("text") or ""),
     ])
 
 
@@ -1857,6 +1881,7 @@ def run_vm_obs2(
                         "TUF release signing and owner approval/recovery signing use public test seeds (tests/approval/_ed25519_test_signer.py)",
                         "policy-tree.tar uses a minimal marker CFEngine policy proving real cf-agent loaded the private verified host_specific.json",
                         "crash boundaries pause via accept_release hook arguments immediately before host-initiated hard power-off",
+                        "Scenario 10 simulates a state-volume rollback by restoring a pre-v2 state_dir copy over state_dir (while /Volumes/TendcfAnchor stays at v2) before hard power-off",
                     ],
                 },
             )
@@ -1907,12 +1932,12 @@ def run_vm_obs2(
                 return rec.finish(ws, out_path)
         finally:
             with drv.signals_ignored():
+                if cloned and not teardown_attempted and vm is not None:
+                    drv.remove_vm(ctx, clone, vm.proc)
                 if artifact_tmpdir is not None:
                     shutil.rmtree(artifact_tmpdir, ignore_errors=True)
                 if work_tmpdir is not None:
                     shutil.rmtree(work_tmpdir, ignore_errors=True)
-                if cloned and not teardown_attempted and vm is not None:
-                    drv.remove_vm(ctx, clone, vm.proc)
 
 
 def main(argv: list[str] | None = None, ctx: drv.Ctx | None = None) -> int:
