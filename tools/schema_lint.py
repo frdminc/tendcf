@@ -3635,9 +3635,14 @@ def main() -> int:
     v11_schemas_count = v11_caught = 0
     v11_mod = _load_v11_lint()
     if v11_mod is not None and args.schemas_only:
-        v11_schemas, _ = v11_mod.load_v11_schemas()
+        v11_schemas, v9_schemas_for_v11, _ = v11_mod.load_v11_schemas()
         v11_meta_findings: list[Any] = []
-        v11_mod._check_v11_schema_meta(v11_schemas, v11_meta_findings)
+        v11_mod._check_v11_schema_meta(
+            v11_schemas,
+            v11_meta_findings,
+            live_dollar_guard=check_schema_dollar_newline_guards,
+            common_schema=v9_schemas_for_v11.get("common.schema.json"),
+        )
         for vf in v11_meta_findings:
             fail(vf.message, rule=RULE_SCHEMA_META)
         v11_schemas_count = len(v11_schemas)
@@ -3669,7 +3674,9 @@ def main() -> int:
             check_declaration_coverage(declared, on_disk)
             check_class_coverage(declared)
         if v11_mod is not None:
-            v11_findings, v11_schemas_count, v11_caught = v11_mod.run_v11_lint()
+            v11_findings, v11_schemas_count, v11_caught = v11_mod.run_v11_lint(
+                live_dollar_guard=check_schema_dollar_newline_guards
+            )
             for vf in v11_findings:
                 fail(f"[v11] {vf.message}", rule=RULE_SCHEMA)
 

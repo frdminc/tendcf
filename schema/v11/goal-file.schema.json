@@ -1233,25 +1233,25 @@
       "maxLength": 32
     },
     "non_root_abs_path": {
-      "description": "Canonical non-root absolute path: no bare `/`, no `//`, no trailing slash, no `.` or `..` segments, no ASCII control chars or XML 1.0 noncharacters U+FFFE/U+FFFF. Used for `file` destinations, `symlink` destinations, and `dev_path` targets (none of which can legally be `/`).",
+      "description": "Canonical non-root absolute path: no bare `/`, no `//`, no trailing slash, no `.` or `..` segments, no ASCII control chars or XML 1.0 noncharacters U+FFFE/U+FFFF. Used for `file` destinations, `symlink` destinations, and `dev_path` targets (none of which can legally be `/`). Also forbids NEL (U+0085), zero-width/bidi spoofing characters (U+200B\u2013U+200F, U+2028\u2013U+202E, U+2066\u2013U+2069, U+FEFF), and BMP noncharacters (U+FDD0\u2013U+FDEF, U+FFFE\u2013U+FFFF).",
       "type": "string",
       "pattern": "^(?!.*/\\.\\.?(?:/|$))(?:/[^/\\u0000-\\u001f\\u007f\\ufffe\\uffff]+)+$",
       "not": {
-        "pattern": "\\n"
+        "pattern": "[\\u0000-\\u001f\\u007f\\u0085\\u200b-\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufdd0-\\ufdef\\ufeff\\ufffe\\uffff]"
       },
       "maxLength": 1024
     },
     "rel_path": {
-      "description": "Normalized relative path inside an `artifact-tree`: no leading `/`, no trailing `/`, no `//`, no `.` or `..` segments, no ASCII control chars or XML 1.0 noncharacters U+FFFE/U+FFFF.",
+      "description": "Normalized relative path inside an `artifact-tree`: no leading `/`, no trailing `/`, no `//`, no `.` or `..` segments, no ASCII control chars or XML 1.0 noncharacters U+FFFE/U+FFFF. Also forbids NEL (U+0085), zero-width/bidi spoofing characters (U+200B\u2013U+200F, U+2028\u2013U+202E, U+2066\u2013U+2069, U+FEFF), and BMP noncharacters (U+FDD0\u2013U+FDEF, U+FFFE\u2013U+FFFF).",
       "type": "string",
       "pattern": "^(?!.*(?:^|/)\\.\\.?(?:/|$))[^/\\u0000-\\u001f\\u007f\\ufffe\\uffff]+(?:/[^/\\u0000-\\u001f\\u007f\\ufffe\\uffff]+)*$",
       "not": {
-        "pattern": "\\n"
+        "pattern": "[\\u0000-\\u001f\\u007f\\u0085\\u200b-\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufdd0-\\ufdef\\ufeff\\ufffe\\uffff]"
       },
       "maxLength": 1024
     },
     "conflict_policy": {
-      "description": "Explicit per-entry conflict handling when an unmanaged file, directory, or repointed symlink occupies the destination (issue #156 item 2; never a global flag, never defaulted). `refuse`: fail closed and report `unmanaged_target_conflict`. `backup`: atomically move the displaced entry into `<state_dir>/backups/` (never beside the destination in loaded skill or PATH directories, consult G-5). `overwrite`: replace only with explicit consent (elevated to `privileged` on privileged paths).",
+      "description": "Explicit per-entry conflict handling when an unmanaged regular file, symlink, or repointed symlink occupies the destination (issue #156 item 2; never a global flag, never defaulted). `refuse`: fail closed and report `unmanaged_target_conflict`. `backup`: atomically move the displaced entry into `<state_dir>/backups/` (never beside the destination in loaded skill or PATH directories). `overwrite`: replaces regular files and symlinks ONLY \u2014 NEVER replaces a real directory (real directories always refuse fail-closed, matching D5's tombstone guarantee) \u2014 AND elevates any hunk setting `conflict_policy: \"overwrite\"` to `privileged` even on otherwise-ordinary paths (operator ruling 2026-12-01, PR #158 Fable M7).",
       "enum": [
         "refuse",
         "backup",
@@ -1259,7 +1259,7 @@
       ]
     },
     "artifact_tree_map": {
-      "description": "Digest-bound immutable generation archives shipped as content-addressed TUF targets (`targets/trees/sha256-<hex>.tar`, D2 + G-8). Present-only; lint requires every declared `artifact-tree` to be referenced by at least one same-domain `symlink` and every `symlink` `target.tree` to resolve to a same-domain `artifact-tree`. Privilege propagation (G-1): an `artifact-tree` hunk derives `privileged` whenever ANY baseline or proposed `symlink` referencing it sits under a validator-held privileged path. Briefing diffs (G-2): the archive carries a canonical per-entry manifest so the device briefing renders unified UTF-8 text diffs between retained baseline and quarantined proposed trees.",
+      "description": "Digest-bound immutable generation archives shipped as content-addressed TUF targets (`targets/trees/sha256-<hex>.tar`, D2). Present-only; lint requires every declared `artifact-tree` to be referenced by at least one same-domain `symlink`, every `symlink` `target.tree` to resolve to a same-domain `artifact-tree`, and the release's `targets/trees/sha256-<hex>.tar` entry to carry the exact matching `sha256` and `length == total_bytes`. Stage 4 extraction contract (PR #158 Fable M3): deterministic tar archive matching `policy-tree.tar` serialization, containing regular files and directories ONLY (symlinks, hardlinks, FIFOs, devices, sparse entries, absolute paths, and `..` segments are refused fail-closed at extraction); every member mode capped to `^0[0-7]{3}$` with no world-writable bit (`mode & 0o002 == 0`), extracted read-only (`0444`/`0555`) owned by the invoking user; member paths MUST be NFC and case-insensitively unique on Darwin; and the archive carries a deterministic per-entry member table/manifest so the device briefing renders unified UTF-8 text diffs between retained baseline and quarantined proposed trees. Privilege propagation: an `artifact-tree` hunk derives `privileged` (and joins the R1 standing-grant carve-out, operator ruling 2026-12-01 Fable M5) whenever ANY baseline or proposed `symlink` referencing it sits under a validator-held privileged path or outside its owner's home.",
       "type": "object",
       "propertyNames": {
         "$ref": "../common.schema.json#/$defs/identifier"
@@ -1281,12 +1281,12 @@
         "file_count": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 9007199254740991
+          "maximum": 65536
         },
         "total_bytes": {
-          "description": "Bounded pre-consent archive byte cap (512 MiB in v11, O-3).",
+          "description": "Exact byte length of the deterministic `targets/trees/sha256-<hex>.tar` archive (1 byte to 512 MiB cap in v11; must equal the TUF target's `length`).",
           "type": "integer",
-          "minimum": 0,
+          "minimum": 1,
           "maximum": 536870912
         }
       },
@@ -1299,7 +1299,7 @@
       "additionalProperties": false
     },
     "file_map": {
-      "description": "Regular files placed with digest-bound TUF release blobs (D3, operator ruling 2026-12-01). Keyed by canonical non-root destination `abs_path`. Supports `state: \"absent\"` tombstones (strict \u00a79.8 removal-as-state: bare deletion stops managing and leaves the file on disk).",
+      "description": "Regular files placed with digest-bound TUF release blobs (D3, operator ruling 2026-12-01). Keyed by canonical non-root destination `abs_path`. Supports `state: \"absent\"` tombstones (strict \u00a79.8 removal-as-state: bare deletion stops managing and leaves the file on disk). Darwin comparison key: path uniqueness, ancestor overlap, `link-writer` disjointness, and privilege derivation fold Unicode NFC + casefold and normalize macOS `/etc`, `/var`, `/tmp` aliases to `/private/{etc,var,tmp}`. Any destination outside the entry's `owner` home (or with `owner: \"root\"`) derives `privileged` by default (operator ruling 2026-12-01, Fable H5); privileged `file` content hunks are on the R1 standing-grant carve-out (Fable M5).",
       "type": "object",
       "propertyNames": {
         "$ref": "#/$defs/non_root_abs_path"
@@ -1383,7 +1383,7 @@
       "additionalProperties": false
     },
     "symlink_map": {
-      "description": "Managed symlinks keyed by canonical non-root destination `abs_path` (D2 + D5, operator rulings 2026-12-01). In `comprehensive` domains every present entry MUST bind to an `artifact-tree` (`{tree, relpath}`); dropping a generation-bound symlink from the goal file triggers a convergent intent-log sweep (`managed-links.tsv` rows minus declared present entries, proven by live `readlink` resolving inside `<state_dir>/generations/sha256-*/` with `O_NOFOLLOW` parent walks, ordered activate -> sweep -> GC; briefed as 'will be removed (skipped if repointed)', amending \u00a79.8 for generation-bound symlinks only). `dev_path` symlinks (only in `not-yet-migrated` domains) and explicit legacy/foreign symlink removals (G-6) use `state: \"absent\"` tombstones, defined as 'remove a symlink at this path whatever its target; never remove a regular file or directory'.",
+      "description": "Managed symlinks keyed by canonical non-root destination `abs_path` (D2 + D5, operator rulings 2026-12-01). In `comprehensive` domains every present entry MUST bind to an `artifact-tree` (`{tree, relpath}`); dropping a generation-bound symlink from the goal file triggers a convergent intent-log sweep (`managed-links.tsv` rows minus declared present entries, proven by live `readlink` resolving inside `<state_dir>/generations/sha256-*/` with `O_NOFOLLOW` parent walks, ordered activate -> sweep -> GC; briefed as 'will be removed (skipped if repointed)', amending \u00a79.8 for generation-bound symlinks only). `dev_path` symlinks (only in `not-yet-migrated` domains) and explicit legacy/foreign symlink removals (G-6) use `state: \"absent\"` tombstones, defined as 'remove a symlink at this path whatever its target; never remove a regular file or directory'. Darwin comparison key (NFC + casefold + `/private/{etc,var,tmp}` alias normalization) governs uniqueness, ancestor overlap, `link-writer` disjointness, and privilege derivation. Any destination outside the entry's `owner` home (or with `owner: \"root\"`) derives `privileged` by default (Fable H5). Briefings MUST label every `dev_path` entry 'content not bound' every time shown.",
       "type": "object",
       "propertyNames": {
         "$ref": "#/$defs/non_root_abs_path"
@@ -1462,16 +1462,16 @@
       "additionalProperties": false
     },
     "link_writer_key": {
-      "description": "Exact canonical non-root path OR single-directory basename-prefix `<abs_dir>/<prefix>*` (e.g. `/Users/djbclark/.claude/skills/paseo*`). Forbids bare `/`, whole-directory `/*`, dotfile wildcards `/.*` or `/..*`, intermediate `*`, `.`/`..` segments, trailing `/`, and control/noncharacter bytes.",
+      "description": "Exact canonical non-root path OR single-directory basename-prefix `<abs_dir>/<prefix>*` (e.g. `/Users/djbclark/.claude/skills/paseo*`). Forbids bare `/`, whole-directory `/*`, dotfile wildcards `/.*` or `/..*`, intermediate `*`, `.`/`..` segments, trailing `/`, and control/noncharacter bytes. Also forbids NEL (U+0085), zero-width/bidi spoofing characters (U+200B\u2013U+200F, U+2028\u2013U+202E, U+2066\u2013U+2069, U+FEFF), and BMP noncharacters (U+FDD0\u2013U+FDEF, U+FFFE\u2013U+FFFF).",
       "type": "string",
       "pattern": "^(?!.*/\\.\\.?(?:/|\\*|$))(?:/[^/*\\u0000-\\u001f\\u007f\\ufffe\\uffff]+)+(?:\\*)?$",
       "not": {
-        "pattern": "\\n"
+        "pattern": "[\\u0000-\\u001f\\u007f\\u0085\\u200b-\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufdd0-\\ufdef\\ufeff\\ufffe\\uffff]"
       },
       "maxLength": 1024
     },
     "link_writer_map": {
-      "description": "Non-`cfengine` co-writers in shared link directories (D4, operator ruling 2026-12-01). Detector and compile-time collision data (never projected to `host_specific.json`). Present-only. Paired with target-based `comprehensive` extra-entry detection: `comprehensive` for a link domain means every tendcf-owned link (live `readlink` inside `<state_dir>/generations/` or ledgered) is described, while foreign unclaimed entries remain informational in `doctor`. Lint enforces that no two `link-writer` keys overlap and no `file` or `symlink` key (present or absent) matches any `link-writer` key across any domain. Any `link-writer` hunk intersecting a validator-held privileged path is `privileged` and on the R1 standing-grant carve-out.",
+      "description": "Non-`cfengine` co-writers in shared link directories (D4, operator ruling 2026-12-01). Detector and compile-time collision data (never projected to `host_specific.json`). Present-only. Paired with target-based `comprehensive` extra-entry detection: `comprehensive` for a link domain means every tendcf-owned link (live `readlink` inside `<state_dir>/generations/` or ledgered) is described, while foreign unclaimed entries remain informational in `doctor`. Lint enforces that no two `link-writer` keys overlap and no `file` or `symlink` key (present or absent) matches any `link-writer` key across any domain. Any `link-writer` hunk intersecting a validator-held privileged path is `privileged` and on the R1 standing-grant carve-out. Strict cross-directory disjointness (PR #158 Astra M1 / Fable M1): using the Darwin comparison key (NFC + casefold + `/private/{etc,var,tmp}`), no two `link-writer` keys may overlap (same directory or ancestor/descendant), no `link-writer` key may match any `file`/`symlink` path or any proper ancestor of one, and no `file`/`symlink` path may be a proper ancestor of any `link-writer` key (preventing a foreign writer from writing through a managed directory symlink into `generations/`).",
       "type": "object",
       "propertyNames": {
         "$ref": "#/$defs/link_writer_key"
