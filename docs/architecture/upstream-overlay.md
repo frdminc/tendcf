@@ -362,6 +362,30 @@ CMDB unit test + `TimeOut()` comment/snapshot/sentinel test, Decisions 35 &
 tests reference that upstream acceptance path). The `overlay/` patch stack
 itself is unchanged.
 
+**Errata (2026-12-01, CFEngine fork re-pin for `safe_open`, `LinkOrCopy`, and Termux `ps` fixes).** The
+fork pin in `overlay/fork.json` moved from
+`b1d8b3652240143241abd184fdca2e5f583c6572` to
+`62e441a9cb1be47fabb65e2275896455b742b1f4` (fast-forward +8 commits on
+`djbclark/core` `tendcf-integration`; `libntech` submodule bumped from
+`03b1320b9fa38c50dd4a825d58f9f3fdc9cd3910` to
+`48eba4a9ab342d3cf6a0b0220ac02cf4a55f4a93`). This re-pin lands the fixes from
+[djbclark/libntech#18](https://github.com/djbclark/libntech/pull/18)
+(`safe_open` / `safe_open_true_parent_dir()` traversal + `uid_t p_uid` fix) and
+[djbclark/core#108](https://github.com/djbclark/core/pull/108) /
+[djbclark/core#109](https://github.com/djbclark/core/pull/109) (Android
+link-before-copy, Termux CI alignment, and `LD_PRELOAD`-free Termux `ps`
+resolution/parsing). Three of those changes also affect Linux and macOS:
+`safe_open` opens intermediate directories with `O_PATH | O_DIRECTORY` on Linux
+and `O_RDONLY | O_DIRECTORY` on macOS (exercised by root `cf-agent` `files:`
+promises), `p_uid` changes from `bool` to `uid_t` (fixing non-root user-owned
+symlink checks; root uid 0 is unchanged), and `LoadProcessTable()` now fails on
+non-zero `ps` exit and accepts `ARGS` (not exercised by shipped `tendcf`
+policy). All three fork PRs report adversary Round 3 approval on their merged
+heads, and the `cfengine-all` lead reported green coupled-tip verification on
+`62e441a9cb1b` / `48eba4a9ab34` (Linux `--enable-debug` unit + simulate gates
+and non-root macOS unit tests; per-branch fork PR bodies report the narrower
+per-PR counts). The `overlay/` patch stack itself is unchanged.
+
 **What is verified and what is not.** The tree equalities above and the
 `apply`/`check` runs are mechanical and were run. The patched tree builds and
 the loader's tests pass in the `overlay-build` job (`cmdb_test`, `json_test`,
