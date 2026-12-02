@@ -27,6 +27,11 @@ import vm_obs1_apply_drift as obs1_vm  # noqa: E402
 import vmssh  # noqa: E402
 
 
+def _pinned_cf_version() -> str:
+    pin = json.loads((REPO / "overlay" / "fork.json").read_bytes())["core"]["commit"]
+    return f"CFEngine Core 3.30.0a.{pin[:9]}"
+
+
 class FakeGuest:
     """In-memory simulator of the disposable macOS state-1 guest for vm_obs1_apply_drift."""
 
@@ -514,7 +519,7 @@ class TestVmObs1ApplyDrift(unittest.TestCase):
                 Path(td),
                 artifact_run="46329395667",
                 tarball=None,
-                cf_version="CFEngine Core 3.30.0a.b1d8b3652",
+                cf_version=_pinned_cf_version(),
                 remove_vm_side_effect=RuntimeError("tart delete failed"),
             )
             self.assertEqual(rc, 1)
@@ -544,7 +549,7 @@ class TestVmObs1ApplyDrift(unittest.TestCase):
                 td2,
                 artifact_run=None,
                 tarball=tb,
-                cf_version="CFEngine Core 3.30.0a.b1d8b3652",
+                cf_version=_pinned_cf_version(),
             )
             self.assertEqual(rc2, 0)
             self.assertTrue(doc2["cf_agent_is_pinned_build"])
@@ -568,7 +573,7 @@ class TestVmObs1ApplyDrift(unittest.TestCase):
                 if len(cmd) >= 2 and cmd[0].endswith("tendcf-install.sh") and cmd[1] == "workdir":
                     return drv.Result(0, "/opt/tendcf/var/libntech\n", "")
                 if cmd == [f"{drv.TENDCF_PREFIX}/bin/cf-agent", "--version"]:
-                    return drv.Result(0, "CFEngine Core 3.30.0a.b1d8b3652\n", "")
+                    return drv.Result(0, f"{_pinned_cf_version()}\n", "")
                 if cmd == ["/usr/bin/sw_vers"]:
                     return drv.Result(0, "ProductName:\tmacOS\nProductVersion:\t27.2\nBuildVersion:\t26B123\n", "")
                 return guest.handle_rssh(c, t, argv, input_bytes=input_bytes, **kw)
