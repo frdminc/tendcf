@@ -225,34 +225,51 @@ DARWIN_UNRESOLVED_ALIAS_PREFIXES = (
     "/.vol",
 )
 
-# Systematic invisible / format / noncharacter / non-ASCII space / variation-selector guard (Fable R3 L2)
-UNSAFE_PATH_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cn", "Co", "Cs", "Zl", "Zp"})
-UNSAFE_PATH_EXTRA_CODEPOINTS = frozenset(
-    {
-        0x00A0,  # NBSP
-        0x034F,  # COMBINING GRAPHEME JOINER
-        0x115F,  # HANGUL CHOSEONG FILLER
-        0x1160,  # HANGUL JUNGSEONG FILLER
-        0x180E,  # MONGOLIAN VOWEL SEPARATOR
-        0x202F,  # NARROW NO-BREAK SPACE
-        0x205F,  # MEDIUM MATHEMATICAL SPACE
-        0x3000,  # IDEOGRAPHIC SPACE
-        0x3164,  # HANGUL FILLER
-        0xFFA0,  # HALFWIDTH HANGUL FILLER
-        *range(0x2000, 0x200B),  # EN QUAD .. HAIR SPACE
-        *range(0xFE00, 0xFE10),  # VARIATION SELECTORS
-        *range(0xE0100, 0xE01F0),  # VARIATION SELECTORS SUPPLEMENT
-    }
+# Version-independent fixed codepoint ranges for unsafe path characters (Astra R4 M1/L2, Fable R3 L2/R4 L2).
+# Deliberately avoids runtime `unicodedata.category()` so identical v11 goal bytes get identical
+# verdicts across Python 3.11..3.14+ and non-Python validator implementations (one acceptance set per schema version).
+UNSAFE_PATH_FIXED_RANGES: tuple[tuple[int, int, str], ...] = (
+    (0x0000, 0x001F, "C0 control"),
+    (0x007F, 0x009F, "DEL/C1 control"),
+    (0x00A0, 0x00A0, "NBSP"),
+    (0x00AD, 0x00AD, "soft hyphen"),
+    (0x034F, 0x034F, "combining grapheme joiner"),
+    (0x061C, 0x061C, "Arabic letter mark"),
+    (0x115F, 0x1160, "Hangul filler"),
+    (0x1680, 0x1680, "Ogham space mark"),
+    (0x17B4, 0x17B5, "Khmer inherent vowel"),
+    (0x180B, 0x180F, "Mongolian free variation selector / MVS"),
+    (0x2000, 0x200F, "non-ASCII space / zero-width / bidi mark"),
+    (0x2028, 0x202F, "line/para separator / bidi override / NNBSP"),
+    (0x205F, 0x206F, "MMSP / word joiner / invisible operator / bidi isolate"),
+    (0x2800, 0x2800, "Braille pattern blank"),
+    (0x3000, 0x3000, "ideographic space"),
+    (0x3164, 0x3164, "Hangul filler"),
+    (0xD800, 0xDFFF, "surrogate"),
+    (0xE000, 0xF8FF, "BMP private use"),
+    (0xFDD0, 0xFDEF, "BMP noncharacter"),
+    (0xFE00, 0xFE0F, "variation selector"),
+    (0xFEFF, 0xFEFF, "BOM / ZWNBSP"),
+    (0xFFA0, 0xFFA0, "halfwidth Hangul filler"),
+    (0xFFF9, 0xFFFB, "interlinear annotation control"),
+    (0x1BCA0, 0x1BCA3, "shorthand format control"),
+    (0x1D173, 0x1D17A, "musical symbol format control"),
+    (0xE0000, 0xE007F, "tag character"),
+    (0xE0100, 0xE01EF, "variation selector supplement"),
+    (0xF0000, 0xFFFFD, "Plane 15 private use"),
+    (0x100000, 0x10FFFD, "Plane 16 private use"),
 )
 
 
 def _find_unsafe_path_char(path: str) -> str | None:
-    """Return the first unsafe Unicode control/format/invisible/noncharacter codepoint label in `path`, else None."""
+    """Return the first unsafe codepoint label in `path` using fixed version-independent ranges, else None."""
     for ch in path:
         cp = ord(ch)
-        cat = unicodedata.category(ch)
-        if cat in UNSAFE_PATH_UNICODE_CATEGORIES or cp in UNSAFE_PATH_EXTRA_CODEPOINTS:
-            return f"U+{cp:04X} ({cat})"
+        if (cp & 0xFFFF) in (0xFFFE, 0xFFFF):
+            return f"U+{cp:04X} (noncharacter)"
+        for lo, hi, desc in UNSAFE_PATH_FIXED_RANGES:
+            if lo <= cp <= hi:
+                return f"U+{cp:04X} ({desc})"
     return None
 
 
@@ -1508,37 +1525,53 @@ def _select_example_schema(
     return v11_schemas[V11_EXAMPLES[fname]]
 
 
-def _read_v11_broken_readme(out: list[V11Finding]) -> dict[str, tuple[str, frozenset[str]]]:
+def _read_v11_broken_readme(out: list[V11Finding]) -> dict[str, tuple[str, tuple[frozenset[str], ...]]]:
     readme = V11_BROKEN_DIR / "README.md"
     if not readme.is_file():
         out.append(V11Finding("pairing", "examples/v11/broken/README.md missing"))
         return {}
-    declared: dict[str, tuple[str, frozenset[str]]] = {}
+    declared: dict[str, tuple[str, tuple[frozenset[str], ...]]] = {}
     row_re = re.compile(r"^\|\s*`([^`]+)`\s*\|\s*([^|]+?)\s*\|")
     for line in readme.read_text(encoding="utf-8").splitlines():
         m = row_re.match(line)
         if not m:
             continue
         case_name, raw_caught = m.group(1), m.group(2).strip()
-        # Support one or more backtick-quoted claims inside trailing `(...)`, e.g. `schema (`path:/...`, `required`)`
-        claims_m = re.search(r"\((`[^`]+`(?:\s*,\s*`[^`]+`)*)\)\s*$", raw_caught)
+        # Support one or more semicolon-separated claim-sets inside trailing `(...)`,
+        # e.g. `schema (`path:/...`, `required`, `missing:blob`; `path:/...`, `additionalProperties`)`
+        claims_m = re.search(r"\((`[^`]+`(?:(?:\s*,\s*|\s*;\s*)`[^`]+`)*)\)\s*$", raw_caught)
         if claims_m:
-            claims = frozenset(re.findall(r"`([^`]+)`", claims_m.group(1)))
+            groups = claims_m.group(1).split(";")
+            claim_sets = tuple(frozenset(re.findall(r"`([^`]+)`", g)) for g in groups)
             rule_head = raw_caught[: claims_m.start()].strip()
         else:
-            claims = frozenset()
+            claim_sets = (frozenset(),)
             rule_head = raw_caught
-        declared[case_name] = (rule_head, claims)
+        declared[case_name] = (rule_head, claim_sets)
     return declared
 
 
 def _check_broken_case_findings(
-    case_findings: list[V11Finding], want_rule: str, want_claims: frozenset[str]
+    case_findings: list[V11Finding],
+    want_rule: str,
+    want_claims: frozenset[str] | tuple[frozenset[str], ...],
 ) -> bool:
-    """Strict exact discriminator (Astra R2 M6): non-empty, EVERY finding matches want_rule AND want_claims."""
+    """Strict exact discriminator (Astra R2 M6 + R3 M2 + Fable R4 L1).
+
+    Requires:
+    - `case_findings` is non-empty,
+    - EVERY finding matches `want_rule` AND at least one declared claim-set in `want_claims`, AND
+    - EVERY declared claim-set in `want_claims` is matched by at least one finding.
+    """
     if not case_findings:
         return False
-    return all(f.rule == want_rule and want_claims.issubset(f.claims) for f in case_findings)
+    claim_sets = (want_claims,) if isinstance(want_claims, frozenset) else want_claims
+    if not all(
+        f.rule == want_rule and any(cs.issubset(f.claims) for cs in claim_sets)
+        for f in case_findings
+    ):
+        return False
+    return all(any(cs.issubset(f.claims) for f in case_findings) for cs in claim_sets)
 
 
 def validate_v11_example_set(
@@ -1690,10 +1723,11 @@ def run_v11_lint(*, live_dollar_guard: Any | None = None) -> tuple[list[V11Findi
 
             if not _check_broken_case_findings(case_findings, want_rule, want_claims):
                 got = [(f.rule, sorted(f.claims), f.message) for f in case_findings]
+                expected_sets = [sorted(cs) for cs in want_claims]
                 out.append(
                     V11Finding(
                         "lint discriminator",
-                        f"examples/v11/broken/{case_name}: expected ONLY ({want_rule!r}, {sorted(want_claims)!r}), got {got!r}",
+                        f"examples/v11/broken/{case_name}: expected ONLY ({want_rule!r}, {expected_sets!r}), got {got!r}",
                     )
                 )
             else:

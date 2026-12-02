@@ -92,13 +92,36 @@ class SchemaV11HelpersTests(unittest.TestCase):
         ):
             self.assertTrue(self.mod._is_darwin_unresolved_alias(alias), f"expected darwin alias: {alias}")
 
-        # Fable R3 L2: systematic Unicode format / invisible / filler / non-ASCII space check
-        for bad_ch in ("\u2060", "\u206a", "\u180e", "\u034f", "\u3164", "\ufe0f", "\U000e0020", "\u00a0", "\u3000"):
+        # Astra R4 M1/L2 + Fable R3 L2/R4 L2: version-independent fixed codepoint ranges (no interpreter Cn drift!)
+        for bad_ch in (
+            "\u00a0",  # NBSP
+            "\u00ad",  # soft hyphen
+            "\u034f",  # CGJ
+            "\u061c",  # Arabic letter mark
+            "\u1680",  # Ogham space mark (Astra R4 L2)
+            "\u17b4",  # Khmer inherent vowel (Fable R4 L2)
+            "\u17b5",  # Khmer inherent vowel
+            "\u180b",  # Mongolian free variation selector 1 (Astra R4 L2)
+            "\u180e",  # MVS
+            "\u180f",  # Mongolian free variation selector 4
+            "\u2060",  # WJ
+            "\u206a",  # inhibit symmetric swapping
+            "\u2800",  # Braille pattern blank (Fable R4 L2)
+            "\u3000",  # ideographic space
+            "\u3164",  # Hangul filler
+            "\ufe0f",  # variation selector 16
+            "\U000e0020",  # tag space
+            "\U0001fffe",  # astral noncharacter
+            "\U0010ffff",  # astral noncharacter
+        ):
             self.assertIsNotNone(
                 self.mod._find_unsafe_path_char(f"/Users/djbclark/Documents/a{bad_ch}b"),
                 f"expected unsafe path char for U+{ord(bad_ch):04X}",
             )
+        # Astra R4 M1: Unicode 15.0+ codepoint U+1FAE8 (Cn in Python 3.11 / Unicode 14.0, So in Python 3.14 / Unicode 16.0)
+        # MUST yield identical verdict (accepted) across all Python versions!
         self.assertIsNone(self.mod._find_unsafe_path_char("/Users/djbclark/Documents/caf\u00e9-notes.txt"))
+        self.assertIsNone(self.mod._find_unsafe_path_char("/Users/djbclark/Documents/note-\U0001fae8.txt"))
 
     def test_privileged_paths_cover_d6_l2_h5_ownerless_and_darwin_case_variants(self) -> None:
         # Ownerless fail-closed (Astra R2 H2 / Fable R2 M1)
