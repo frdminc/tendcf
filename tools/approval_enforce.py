@@ -1259,9 +1259,14 @@ def _validate_store_shape(doc: Any, expected_host: str) -> dict[str, Any]:
                     or set(vrec) != {"recorded_utc", "refused", "signer"}
                     or not isinstance(vrec["recorded_utc"], str)
                     or not isinstance(vrec["refused"], list)
+                    or not all(isinstance(r, str) for r in vrec["refused"])
                     or not isinstance(vrec["signer"], str)
                 ):
                     raise StoreRollbackError("store_corrupt", "invalid pending_legacy_vetoes family record")
+                try:
+                    _parse_internal_utc_timestamp(vrec["recorded_utc"], field="pending_legacy_vetoes.recorded_utc")
+                except MalformedRecordError as exc:
+                    raise StoreRollbackError("store_corrupt", f"invalid pending_legacy_vetoes timestamp: {exc}") from exc
     if not _is_exact_int(doc["store_version"]) or doc["store_version"] != 2:
         raise StoreRollbackError(
             "store_corrupt", f"unsupported store_version {doc['store_version']!r}"
@@ -3251,8 +3256,8 @@ class ApprovalEnforcer:
             return True
         return now_dt > (issued_dt + datetime.timedelta(seconds=ttl_seconds))
 
-    @classmethod
-    def _clear_pending_legacy_veto_unlocked(self, state: dict[str, Any], proposed_sha256: str) -> bool:
+    @staticmethod
+    def _clear_pending_legacy_veto_unlocked(state: dict[str, Any], proposed_sha256: str) -> bool:
         plv = state.get("pending_legacy_vetoes")
         if isinstance(plv, dict) and proposed_sha256 in plv:
             del plv[proposed_sha256]
@@ -3291,6 +3296,7 @@ class ApprovalEnforcer:
             return True
         return False
 
+    @classmethod
     def _prune_expired_nonces_unlocked(
         cls,
         state: dict[str, Any],
@@ -4741,24 +4747,30 @@ class ApprovalEnforcer:
                     if proposed_goal is not None:
                         held_sv = proposed_goal.get("schema_version")
                     elif isinstance(base_sv, int) and base_sv < 11:
-                        # PR #159 Astra R4 M1: legacy pre-v11 hold lacks stored proposed_schema_version.
-                        # Preserve the authenticated owner's family-scoped veto durably until hash-bound
-                        # bytes resolve the proposal's true family (survives hold pruning and blocks
-                        # fresh standing intake if the family matches), while still refusing immediate
-                        # cancellation without hash-bound evidence.
+                        # PR #159 Astra R4 M1 + R5 L1: preserve authenticated owner's family-scoped
+                        # veto durably until hash-bound bytes resolve the proposal's true family;
+                        # redelivery of equivalent signer/refused evidence is idempotent (zero writes).
                         rec_family = "v11" if record["schema_version"] >= 11 else "v9"
                         plv = state.setdefault("pending_legacy_vetoes", {})
-                        plv.setdefault(proposed_sha256, {})[rec_family] = {
-                            "recorded_utc": format_utc_timestamp(now_dt),
-                            "refused": list(record["refused"]),
-                            "signer": record["signer"],
-                        }
-                        self._advance_utc_clock(state, now_dt)
-                        self.store.commit_unlocked(
-                            state,
-                            before_replace_hook=before_replace_hook,
-                            before_anchor_hook=before_anchor_hook,
-                        )
+                        fam_map = plv.setdefault(proposed_sha256, {})
+                        existing_veto = fam_map.get(rec_family)
+                        refused_list = list(record["refused"])
+                        if not (
+                            isinstance(existing_veto, dict)
+                            and existing_veto.get("signer") == record["signer"]
+                            and existing_veto.get("refused") == refused_list
+                        ):
+                            fam_map[rec_family] = {
+                                "recorded_utc": format_utc_timestamp(now_dt),
+                                "refused": refused_list,
+                                "signer": record["signer"],
+                            }
+                            self._advance_utc_clock(state, now_dt)
+                            self.store.commit_unlocked(
+                                state,
+                                before_replace_hook=before_replace_hook,
+                                before_anchor_hook=before_anchor_hook,
+                            )
                         raise MalformedRecordError(
                             "held_proposal_version_ambiguous",
                             "pending hold lacks stored proposed_schema_version; veto preserved pending hash-bound proposal resolution",

@@ -968,6 +968,21 @@ class TestV11ApprovalEnforce(unittest.TestCase):
                     enf_v9.process_per_change(_sign_record(v9_veto, SEED_OWNER), now_utc=T0)
                 self.assertEqual(ctx_v9_amb.exception.code, "held_proposal_version_ambiguous")
 
+                # Astra R5 L1: redelivering equivalent veto evidence performs ZERO writes and preserves original receipt!
+                snap_after_first = enf_v9.store.snapshot()
+                first_receipt = copy.deepcopy(snap_after_first["pending_legacy_vetoes"][prop_v9_sha]["v9"])
+                writes_after_first = enf_v9.store.write_count
+                gen_after_first = snap_after_first["store_generation"]
+                with self.assertRaises(AE.MalformedRecordError) as ctx_v9_dup:
+                    enf_v9.process_per_change(
+                        _sign_record(v9_veto, SEED_OWNER), now_utc=T0 + datetime.timedelta(seconds=5)
+                    )
+                self.assertEqual(ctx_v9_dup.exception.code, "held_proposal_version_ambiguous")
+                snap_after_dup = enf_v9.store.snapshot()
+                self.assertEqual(enf_v9.store.write_count, writes_after_first)
+                self.assertEqual(snap_after_dup["store_generation"], gen_after_first)
+                self.assertEqual(snap_after_dup["pending_legacy_vetoes"][prop_v9_sha]["v9"], first_receipt)
+
                 if mode_label == "via_completion_then_fresh_intake":
                     # Completion resolves hash-bound v9 proposal against preserved v9 veto -> persisted_reject_active!
                     with self.assertRaises(AE.ReplayError) as ctx_c:
