@@ -1233,6 +1233,14 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                 "host_id='mac-v9', host_key=sys.argv[4], expected_supervisor='launchd', now=now)\n"
                 "rep = mod.verify_and_apply_release(st_dir, release_source=rel_dir, now=now)\n"
                 "assert rep['status'] == 'applied', rep\n"
+                "# Astra R7 M2: 4-file standalone v9 init with external --generations-root MUST succeed without v11_device_stage4.py!\n"
+                "st_ext9 = st_dir.parent / 'state-iso-v9-ext'\n"
+                "gens_ext9 = st_dir.parent / 'gens-iso-v9-ext'\n"
+                "gens_ext9.mkdir(mode=0o755)\n"
+                "init_ext9 = mod.init_device_state(st_ext9, bootstrap_root_bytes=(rel_dir / 'root.json').read_bytes(), "
+                "host_id='mac-v9', host_key=sys.argv[4], expected_supervisor='launchd', generations_root=gens_ext9, now=now)\n"
+                "assert init_ext9['status'] == 'initialized', init_ext9\n"
+                "assert (gens_ext9 / '.tendcf-generations-owner.json').is_file()\n"
                 "st = mod.get_device_status(st_dir, now=now)\n"
                 "assert st['status'] == 'ok' and st['integrity_verified'] is True, st\n"
                 "doc = mod.doctor_device_state(st_dir)\n"
@@ -3527,9 +3535,12 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
                 )
             )
             os.chmod(st_m3 / _V11S4.GENERATIONS_BIND_JOURNAL_FILENAME, 0o600)
-            # Replace gens_orig with a brand-new EMPTY directory at the exact same pathname (different inode!):
-            gens_orig.rmdir()
+            # Replace gens_orig with a brand-new EMPTY directory at the exact same pathname while keeping
+            # the original directory alive so Linux ext4 cannot reuse its inode number!
+            gens_orig_aside = root / "gens-m3-orig-aside"
+            os.rename(gens_orig, gens_orig_aside)
             gens_orig.mkdir(mode=0o755)
+            self.assertNotEqual(os.lstat(gens_orig).st_ino, gens_orig_st.st_ino)
             j_before = (st_m3 / _V11S4.GENERATIONS_BIND_JOURNAL_FILENAME).read_bytes()
             with self.assertRaises(_V11S4.V11Stage4Error) as cm_m3_bind:
                 _V11S4.bind_external_generations_root(st_m3, gens_orig, host_id="mac-m3", host_key=HOST_KEY)
@@ -3556,7 +3567,24 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             fake_home_str = os.fspath(fake_home)
             ord_dest = os.fspath(fake_home / "newdir" / "sub" / "item.txt")
             fchown_calls: list[tuple[int, int]] = []
+            _real_euid_r6 = os.geteuid()
+            _real_fstat_r6 = os.fstat
+
+            class _RootStatR6:
+                def __init__(self, st: os.stat_result) -> None:
+                    self._st = st
+                    self.st_uid = 0
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._st, name)
+
+            def _root_fstat_r6(fd: int) -> Any:
+                st = _real_fstat_r6(fd)
+                return _RootStatR6(st) if st.st_uid == _real_euid_r6 else st
+
             with mock.patch.object(_V11S4.os, "geteuid", return_value=0), mock.patch.object(
+                _V11S4.os, "fstat", side_effect=_root_fstat_r6
+            ), mock.patch.object(
                 _V11S4.os, "fchown", side_effect=lambda fd, u, g: fchown_calls.append((u, g))
             ), mock.patch.object(
                 _V11S4._V11C,
@@ -3893,7 +3921,467 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             self.assertIn("missing_entry", l1_codes)
             self.assertIn("missing_generation_target", l1_codes)
             self.assertIn("interrupted_claim_slot", l1_codes)
-            self.assertIn("leftover_backup", l1_codes)
+            # Fable R7 N2: backups are surfaced in a non-failing `backups` field so converged devices keep status=='ok'!
+            self.assertNotIn("leftover_backup", l1_codes)
+            self.assertEqual(rep_doc_l1["backup_count"], 1)
+            self.assertEqual([b["name"] for b in rep_doc_l1["backups"]], ["old.bak"])
+            # Converged device with ONLY a backup file under <state_dir>/backups/ MUST return status=='ok':
+            st_doc_ok = root / "st-doc-ok"
+            st_doc_ok.mkdir(mode=0o700)
+            os.chmod(st_doc_ok, 0o700)
+            (st_doc_ok / "backups").mkdir(mode=0o700)
+            (st_doc_ok / "backups" / "legit.bak").write_bytes(b"backup")
+            g_doc_empty = _build_v11_goal(policy_tar_bytes=pol, tier="managed", local_yes_required=False)
+            rep_doc_ok = _V11S4.run_v11_doctor(st_doc_ok, goal_doc=g_doc_empty)
+            self.assertEqual(rep_doc_ok["status"], "ok")
+            self.assertEqual(rep_doc_ok["finding_count"], 0)
+            self.assertEqual(rep_doc_ok["backup_count"], 1)
+
+    def test_r7_astra_and_fable_r8_hardening(self) -> None:
+        """Unconditional regression tests for ALL Astra R7 (H1/M1/M2/M3/L1/L2/L3) & Fable R7 (N1/N2) fixes."""
+        kr = _make_tuf_keyring()
+        pol = _build_tar({"policy/promises.cf": (0o644, b"body common control {}\n")})
+        tree_bytes = _build_tar({"skills/a/SKILL.md": (0o644, b"# skill a\n")})
+        tree_sha = _sha256_pref(tree_bytes)
+        b1 = b"r8-blob-payload\n"
+        b1_sha = _sha256_pref(b1)
+
+        with tempfile.TemporaryDirectory(prefix="tendcf-r8-") as td:
+            root = Path(td).resolve()
+
+            # --- Astra R7 M3: 64-bit decimal-string fs_ids across 2^53 boundary + legacy int compat ---
+            for v in (0, 42, (1 << 53) - 1, 1 << 53, (1 << 63) + 7, (1 << 64) - 1):
+                enc = _TUF.encode_fs_id(v)
+                self.assertIsInstance(enc, str)
+                self.assertEqual(_TUF.decode_fs_id(enc), v)
+                self.assertEqual(_TUF.decode_fs_id(v), v)
+            for bad in (-1, 1 << 64, True, False, "01", "-5", "abc", 1.5, None):
+                self.assertIsNone(_TUF.decode_fs_id(bad))
+            with self.assertRaises(_TUF.ExternalGenerationsRootBindError):
+                _TUF.encode_fs_id(1 << 64)
+
+            st_m3 = root / "st-m3-wide"
+            st_m3.mkdir(mode=0o700)
+            os.chmod(st_m3, 0o700)
+            gens_m3 = root / "gens-m3-wide"
+            gens_m3.mkdir(mode=0o755)
+            # Simulate wide 64-bit inode > 2^53 via os.fstat wrapper during bind:
+            wide_ino = (1 << 53) + 98765
+            real_fstat = os.fstat
+            real_lstat = os.lstat
+
+            class _WideStat:
+                def __init__(self, st: os.stat_result, ino_override: int) -> None:
+                    self._st = st
+                    self.st_ino = ino_override
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._st, name)
+
+            real_st_m3_ino = os.lstat(st_m3).st_ino
+            real_gens_m3_ino = os.lstat(gens_m3).st_ino
+
+            def _fake_fstat_wide(fd: int) -> Any:
+                st = real_fstat(fd)
+                if st.st_ino == real_gens_m3_ino:
+                    return _WideStat(st, wide_ino)
+                if st.st_ino == real_st_m3_ino:
+                    return _WideStat(st, (1 << 53) + 11111)
+                return st
+
+            with mock.patch.object(_TUF.os, "fstat", side_effect=_fake_fstat_wide):
+                owner_p = _V11S4.bind_external_generations_root(st_m3, gens_m3, host_id="mac-wide", host_key=HOST_KEY)
+            owner_doc = json.loads(owner_p.read_text(encoding="utf-8"))
+            self.assertEqual(owner_doc["state_dir_ino"], str((1 << 53) + 11111))
+            self.assertIsInstance(owner_doc["state_dir_dev"], str)
+            # Legacy integer owner marker MUST remain readable & verified against real fstat:
+            gens_leg = root / "gens-m3-legacy"
+            gens_leg.mkdir(mode=0o755)
+            st_m3_real_st = os.lstat(st_m3)
+            (gens_leg / _V11S4.GENERATIONS_OWNER_FILENAME).write_bytes(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "host_id": "mac-wide",
+                        "host_key": HOST_KEY,
+                        "state_dir": os.path.realpath(os.fspath(st_m3)),
+                        "state_dir_dev": st_m3_real_st.st_dev,
+                        "state_dir_ino": st_m3_real_st.st_ino,
+                    }
+                ).encode("utf-8")
+            )
+            gleg_fd = os.open(os.fspath(gens_leg), _V11S4._O_DIR_NOFOLLOW)
+            try:
+                _V11S4.verify_external_generations_root_owner(
+                    gleg_fd, st_m3, st_m3_real_st, generations_root=gens_leg, host_id="mac-wide", host_key=HOST_KEY
+                )
+            finally:
+                os.close(gleg_fd)
+
+            # --- Astra R7 H1 (= Fable R7 N1): Staged fchown + atomic no-replace publication, interruption, EEXIST, & swap ---
+            fake_home = root / "fake-home-h1"
+            fake_home.mkdir(mode=0o755)
+            fake_home_str = os.fspath(fake_home)
+            real_euid_r8 = os.geteuid()
+
+            class _RootStatR8:
+                def __init__(self, st: os.stat_result) -> None:
+                    self._st = st
+                    self.st_uid = 0
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._st, name)
+
+            def _root_fstat_r8(fd: int) -> Any:
+                st = real_fstat(fd)
+                return _RootStatR8(st) if st.st_uid == real_euid_r8 else st
+
+            # (a) Interruption before no-replace publish leaves ZERO directory under user home & cleans claims staging!
+            dest_int = os.fspath(fake_home / "interrupted-dir" / "item.txt")
+            with mock.patch.object(_V11S4.os, "geteuid", return_value=0), mock.patch.object(
+                _V11S4.os, "fstat", side_effect=_root_fstat_r8
+            ), mock.patch.object(
+                _V11S4.os, "fchown", return_value=None
+            ), mock.patch.object(
+                _V11S4._V11C,
+                "_is_safe_user_home_dir",
+                side_effect=lambda p: _V11S4._V11C.darwin_norm_key(p) if p == fake_home_str else None,
+            ), mock.patch.object(
+                _V11S4, "_renameat_noreplace", return_value=(False, errno.EIO)
+            ):
+                with self.assertRaises(_V11S4.V11Stage4Error) as cm_int:
+                    _V11S4.open_parent_nofollow_verified(
+                        dest_int,
+                        state_dir=st_m3,
+                        owner="alice",
+                        pw_dir_resolver=lambda _u: fake_home_str,
+                        allow_privileged=True,
+                        create_missing_parents=True,
+                        parent_uid=501,
+                        parent_gid=20,
+                    )
+                self.assertEqual(cm_int.exception.code, "io_error")
+            self.assertFalse((fake_home / "interrupted-dir").exists())
+            self.assertEqual(os.listdir(st_m3 / "claims"), [])
+
+            # (b) Competing destination (EEXIST during no-replace publish): opens competing dir WITHOUT fchowning it!
+            competing = fake_home / "competing-dir"
+            fchown_comp: list[tuple[int, int]] = []
+            real_rename_nr = _V11S4._renameat_noreplace
+
+            def _eexist_race(s_dfd: int, s_name: str, d_dfd: int, d_name: str) -> tuple[bool, int]:
+                competing.mkdir(mode=0o755)
+                return real_rename_nr(s_dfd, s_name, d_dfd, d_name)
+
+            with mock.patch.object(_V11S4.os, "geteuid", return_value=0), mock.patch.object(
+                _V11S4.os, "fstat", side_effect=_root_fstat_r8
+            ), mock.patch.object(
+                _V11S4.os, "fchown", side_effect=lambda fd, u, g: fchown_comp.append((real_fstat(fd).st_ino, u))
+            ), mock.patch.object(
+                _V11S4._V11C,
+                "_is_safe_user_home_dir",
+                side_effect=lambda p: _V11S4._V11C.darwin_norm_key(p) if p == fake_home_str else None,
+            ), mock.patch.object(
+                _V11S4, "_renameat_noreplace", side_effect=_eexist_race
+            ):
+                h_comp = _V11S4.open_parent_nofollow_verified(
+                    os.fspath(competing / "item.txt"),
+                    state_dir=st_m3,
+                    owner="alice",
+                    pw_dir_resolver=lambda _u: fake_home_str,
+                    allow_privileged=True,
+                    create_missing_parents=True,
+                    parent_uid=501,
+                    parent_gid=20,
+                )
+                comp_ino = real_fstat(h_comp.dir_fd).st_ino
+                os.close(h_comp.dir_fd)
+            self.assertEqual(comp_ino, os.lstat(competing).st_ino)
+            # fchown was ONLY called on the staged dir (different inode), NEVER on the competing directory!
+            self.assertTrue(all(ino != comp_ino for ino, _u in fchown_comp), fchown_comp)
+            self.assertEqual(os.listdir(st_m3 / "claims"), [])
+
+            # (c) Post-publish identity disagreement (swapped dir immediately after publish): refuses cleanly!
+            swapped_dir = fake_home / "swapped-dir"
+            swapped_alt = fake_home / "swapped-alt"
+            swapped_alt.mkdir(mode=0o755)
+
+            def _swap_after_publish(s_dfd: int, s_name: str, d_dfd: int, d_name: str) -> tuple[bool, int]:
+                ok, err = real_rename_nr(s_dfd, s_name, d_dfd, d_name)
+                if ok:
+                    os.rename(swapped_dir, fake_home / "swapped-published-away")
+                    os.rename(swapped_alt, swapped_dir)
+                return ok, err
+
+            with mock.patch.object(_V11S4.os, "geteuid", return_value=0), mock.patch.object(
+                _V11S4.os, "fstat", side_effect=_root_fstat_r8
+            ), mock.patch.object(
+                _V11S4.os, "fchown", return_value=None
+            ), mock.patch.object(
+                _V11S4._V11C,
+                "_is_safe_user_home_dir",
+                side_effect=lambda p: _V11S4._V11C.darwin_norm_key(p) if p == fake_home_str else None,
+            ), mock.patch.object(
+                _V11S4, "_renameat_noreplace", side_effect=_swap_after_publish
+            ):
+                with self.assertRaises(_V11S4.V11Stage4Error) as cm_swap:
+                    _V11S4.open_parent_nofollow_verified(
+                        os.fspath(swapped_dir / "item.txt"),
+                        state_dir=st_m3,
+                        owner="alice",
+                        pw_dir_resolver=lambda _u: fake_home_str,
+                        allow_privileged=True,
+                        create_missing_parents=True,
+                        parent_uid=501,
+                        parent_gid=20,
+                    )
+                self.assertEqual(cm_swap.exception.code, "parent_symlink_escape")
+
+            # --- Astra R7 M1: Pinned quarantine cleanup refuses to unlink mismatched/ambiguous inode ---
+            st_q = root / "st-q-m1"
+            st_q.mkdir(mode=0o700)
+            os.chmod(st_q, 0o700)
+            q_blobs = st_q / "quarantine" / "blobs"
+            q_blobs.mkdir(parents=True, mode=0o700)
+            os.chmod(st_q / "quarantine", 0o700)
+            os.chmod(q_blobs, 0o700)
+            b1_name = f"sha256-{b1_sha.split(':', 1)[1]}"
+            q_file = q_blobs / b1_name
+            q_file.write_bytes(b1)
+            q_dir_st = os.lstat(q_blobs)
+            q_file_st = os.lstat(q_file)
+            # Supply a WRONG file inode in provenance (simulating concurrent replacement) -> promotion succeeds, unlink skipped!
+            q_ambig = _V11S4.QuarantinedV11Release(
+                blob_sources={b1_sha: (q_blobs, b1_name, len(b1))},
+                tree_sources={},
+                quarantine_blob_paths={b1_sha: os.fspath(q_file)},
+                quarantine_tree_paths={},
+                quarantine_blob_ids={b1_sha: (b1_name, q_dir_st.st_dev, q_dir_st.st_ino, q_file_st.st_dev, q_file_st.st_ino + 999)},
+                quarantine_tree_ids={},
+            )
+            _V11S4.stage_v11_release_content(st_q, q_ambig)
+            self.assertTrue(q_file.exists(), "Astra R7 M1: mismatched quarantine inode must NOT be unlinked!")
+            # Exact matching provenance -> pinned dir_fd unlink removes it!
+            q_exact = _V11S4.QuarantinedV11Release(
+                blob_sources={b1_sha: (q_blobs, b1_name, len(b1))},
+                tree_sources={},
+                quarantine_blob_paths={b1_sha: os.fspath(q_file)},
+                quarantine_tree_paths={},
+                quarantine_blob_ids={b1_sha: (b1_name, q_dir_st.st_dev, q_dir_st.st_ino, q_file_st.st_dev, q_file_st.st_ino)},
+                quarantine_tree_ids={},
+            )
+            _V11S4.stage_v11_release_content(st_q, q_exact)
+            self.assertFalse(q_file.exists())
+
+            # --- Astra R7 L3: Quarantine tree GC preserves near-match filenames & reports unlink errors honestly ---
+            q_trees = st_q / "quarantine" / "trees"
+            q_trees.mkdir(parents=True, mode=0o700)
+            os.chmod(q_trees, 0o700)
+            near_match = q_trees / "sha256-not-a-digest.tar"
+            near_match.write_bytes(b"keep-me")
+            elig_tree = q_trees / ("sha256-" + "a" * 64 + ".tar")
+            elig_tree.write_bytes(b"remove-me")
+            real_unlink = os.unlink
+
+            def _fail_elig_unlink(path: Any, *, dir_fd: int | None = None) -> None:
+                if path == elig_tree.name:
+                    raise PermissionError(errno.EACCES, "simulated unlink denial")
+                if dir_fd is not None:
+                    real_unlink(path, dir_fd=dir_fd)
+                else:
+                    real_unlink(path)
+
+            with mock.patch.object(_V11S4.os, "unlink", side_effect=_fail_elig_unlink):
+                gc_rep = _V11S4.gc_v11_content_store(st_q, keep_blob_shas=set(), keep_tree_shas=set(), sweep_quarantine=True)
+            self.assertTrue(near_match.exists(), "Astra R7 L3: non-canonical near-match tree name must be preserved")
+            self.assertTrue(elig_tree.exists())
+            self.assertFalse(gc_rep["gc_complete"])
+            self.assertEqual(len(gc_rep["quarantine_gc_errors"]), 1)
+            self.assertIn(elig_tree.name, gc_rep["quarantine_gc_errors"][0]["path"])
+            # Cleanup with real unlink removes ONLY the canonical eligible tree, STILL preserving near_match!
+            gc_ok = _V11S4.gc_v11_content_store(st_q, keep_blob_shas=set(), keep_tree_shas=set(), sweep_quarantine=True)
+            self.assertTrue(near_match.exists())
+            self.assertFalse(elig_tree.exists())
+            self.assertTrue(gc_ok["gc_complete"])
+
+            # --- Astra R7 L2: Per-entry doctor OSError at lstat & watched-dir listdir becomes finding and continues! ---
+            st_l2 = root / "st-l2"
+            st_l2.mkdir(mode=0o700)
+            os.chmod(st_l2, 0o700)
+            l2_dir = root / "l2-dir"
+            l2_dir.mkdir(mode=0o755)
+            f_first = l2_dir / "a_err.txt"
+            f_second = l2_dir / "z_missing.txt"
+            f_first.write_bytes(b1)
+            g_l2 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                domain_coverage="comprehensive",
+                files={
+                    os.fspath(f_first): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                    },
+                    os.fspath(f_second): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                    },
+                },
+                tier="managed",
+                local_yes_required=False,
+            )
+
+            def _err_lstat(path: Any, *, dir_fd: int | None = None) -> os.stat_result:
+                if path == "a_err.txt":
+                    raise PermissionError(errno.EACCES, "simulated lstat permission denied")
+                return real_lstat(path, dir_fd=dir_fd) if dir_fd is not None else real_lstat(path)
+
+            real_listdir = os.listdir
+            l2_dir_ino = os.lstat(l2_dir).st_ino
+
+            def _err_listdir(path: Any = ".") -> list[str]:
+                if isinstance(path, int) and os.fstat(path).st_ino == l2_dir_ino:
+                    raise PermissionError(errno.EACCES, "simulated listdir permission denied")
+                return real_listdir(path)
+
+            with mock.patch.object(_V11S4.os, "lstat", side_effect=_err_lstat), mock.patch.object(
+                _V11S4.os, "listdir", side_effect=_err_listdir
+            ):
+                rep_l2 = _V11S4.run_v11_doctor(st_l2, goal_doc=g_l2, pw_dir_resolver=lambda _u: os.fspath(root))
+            self.assertEqual(rep_l2["status"], "findings")
+            l2_pairs = {(f["code"], f["path"]) for f in rep_l2["findings"]}
+            self.assertIn(("io_error", os.fspath(f_first)), l2_pairs)
+            self.assertIn(("missing_entry", os.fspath(f_second)), l2_pairs)
+            self.assertIn(("io_error", os.fspath(l2_dir)), l2_pairs)
+
+            # --- Astra R7 L1: Unconditional candidate missing-sidecar + reader/writer context-size boundaries ---
+            # Runs unconditionally even when account home is unrecognized!
+            st_l1 = root / "st-l1-uncond"
+            anc_l1 = root / "anc-l1.json"
+            l1_dir = root / "l1-target"
+            l1_dir.mkdir(mode=0o755)
+            l1_long = os.fspath(l1_dir / (("l1_" * 30) + "file.txt"))
+            with mock.patch.object(_V11S4, "default_pw_dir_resolver", side_effect=lambda _u: "/nonexistent/unrecognized-home"):
+                _DV.init_device_state(
+                    st_l1,
+                    bootstrap_root_bytes=kr["root_v1"],
+                    host_id="mac-l1",
+                    host_key=HOST_KEY,
+                    max_schema_version=11,
+                    bootstrap_owner_keys=(OWNER_KEY,),
+                    rollback_anchor_path=anc_l1,
+                    now=NOW,
+                )
+                g_l1_v1 = _build_v11_goal(
+                    policy_tar_bytes=pol,
+                    files={
+                        l1_long: {
+                            "state": "present",
+                            "bundle": "dotfiles",
+                            "owner": CUR_USER,
+                            "group": CUR_GROUP,
+                            "mode": "0644",
+                            "conflict_policy": "refuse",
+                            "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                        }
+                    },
+                    tier="consented",
+                    local_yes_required=True,
+                )
+                r_l1_v1 = root / "rel-l1-v1"
+                _write_v11_release_dir(
+                    r_l1_v1, kr=kr, version=1, host_id="mac-l1", policy_tar_bytes=pol, goal_doc=g_l1_v1, blobs={b1_sha: b1}
+                )
+                p_l1_1 = _DV.propose_release(st_l1, release_source=r_l1_v1, allow_same_fs_anchor=True, now=NOW)
+                rec_l1_1 = _sign_approval_record(
+                    {
+                        "schema_version": 11,
+                        "record_kind": "per-change",
+                        "host": HOST_KEY,
+                        "signer": OWNER_KEY,
+                        "sig_alg": "ed25519",
+                        "nonce": p_l1_1["nonce"],
+                        "approval_seq": 1,
+                        "proposed_sha256": p_l1_1["proposed_sha256"],
+                        "briefing_sha256": p_l1_1["briefing_sha256"],
+                        "verdict": "accept",
+                        "ceremony_class": p_l1_1["ceremony_class"],
+                    },
+                    SEED_OWNER,
+                )
+                _DV.accept_release(
+                    st_l1,
+                    release_source=r_l1_v1,
+                    record_bytes=rec_l1_1,
+                    confirmed_domains=("device-trust", "dotfiles"),
+                    allow_same_fs_anchor=True,
+                    now=NOW,
+                )
+                gen_l1 = st_l1 / os.readlink(st_l1 / "current")
+                orig_l1_tctx = (gen_l1 / _V11S4.TOMBSTONE_CONTEXT_FILENAME).read_bytes()
+                cfg_l1 = _DV._load_device_config(st_l1)
+                hwm_l1 = _DV._TUF.HighWaterMarkState.from_bytes((st_l1 / "hwm.json").read_bytes())
+                g1_loaded = json.loads((gen_l1 / "goal.json").read_bytes().decode("utf-8"))
+                # (1) Candidate verification with missing v11-tombstone-context.json fails closed:
+                (gen_l1 / _V11S4.TOMBSTONE_CONTEXT_FILENAME).unlink()
+                with self.assertRaises(_DV.DeviceValidateError) as cm_l1_cand:
+                    _DV._verify_candidate_generation_dir(
+                        st_l1,
+                        cfg=cfg_l1,
+                        hwm=hwm_l1,
+                        rel_dir_name=gen_l1.name,
+                        expected_gen_name=gen_l1.name,
+                        expected_proposed_sha=_DV._AE.canonical_sha256(g1_loaded),
+                    )
+                self.assertEqual(cm_l1_cand.exception.code, "reconcile_ambiguous")
+                (gen_l1 / _V11S4.TOMBSTONE_CONTEXT_FILENAME).write_bytes(orig_l1_tctx)
+                # (2) Reader context-size boundary:
+                with mock.patch.object(_DV, "MAX_TOMBSTONE_CONTEXT_BYTES", 32):
+                    with self.assertRaises(_DV.DeviceValidateError) as cm_l1_rd:
+                        _DV.verify_current_generation(st_l1, config=cfg_l1, hwm=hwm_l1, require_hwm_match=True)
+                    self.assertEqual(cm_l1_rd.exception.code, "integrity_error")
+                # (3) Writer context-size boundary:
+                g_l1_v2 = _build_v11_goal(
+                    policy_tar_bytes=pol,
+                    files={l1_long: {"state": "absent"}},
+                    tier="consented",
+                    local_yes_required=True,
+                )
+                r_l1_v2 = root / "rel-l1-v2"
+                _write_v11_release_dir(r_l1_v2, kr=kr, version=2, host_id="mac-l1", policy_tar_bytes=pol, goal_doc=g_l1_v2)
+                with mock.patch.object(_DV, "MAX_TOMBSTONE_CONTEXT_BYTES", len(orig_l1_tctx) + 16):
+                    p_l1_2 = _DV.propose_release(st_l1, release_source=r_l1_v2, allow_same_fs_anchor=True, now=NOW)
+                    rec_l1_2 = _sign_approval_record(
+                        {
+                            "schema_version": 11,
+                            "record_kind": "per-change",
+                            "host": HOST_KEY,
+                            "signer": OWNER_KEY,
+                            "sig_alg": "ed25519",
+                            "nonce": p_l1_2["nonce"],
+                            "approval_seq": 2,
+                            "baseline_sha256": p_l1_2["baseline_sha256"],
+                            "proposed_sha256": p_l1_2["proposed_sha256"],
+                            "briefing_sha256": p_l1_2["briefing_sha256"],
+                            "verdict": "accept",
+                            "ceremony_class": p_l1_2["ceremony_class"],
+                        },
+                        SEED_OWNER,
+                    )
+                    with self.assertRaises(_DV.DeviceValidateError) as cm_l1_wr:
+                        _DV.accept_release(
+                            st_l1, release_source=r_l1_v2, record_bytes=rec_l1_2, allow_same_fs_anchor=True, now=NOW
+                        )
+                    self.assertEqual(cm_l1_wr.exception.code, "tombstone_context_too_large")
 
 
 if __name__ == "__main__":

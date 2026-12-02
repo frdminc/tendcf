@@ -2424,18 +2424,18 @@ def init_device_state(
                     f"REFUSED: device state directory {abs_state} already contains a different trusted-root.json",
                     code="already_initialized",
                 )
-        # H3/M3/M5/L4: Atomically bind an empty external --generations-root via the single canonical Stage 4 binder!
+        # H3/M3/M5/L4 + R7 M2/M3: Atomically bind an empty external --generations-root via the single shared binder
+        # in tuf_release.py (keeping 4-file standalone v9 init self-contained without importing v11_device_stage4.py!).
         if resolved_gens_path is not None:
-            v11s4_bind = _get_v11_stage4()
             try:
-                v11s4_bind.bind_external_generations_root(
+                _TUF.bind_external_generations_root(
                     abs_state,
                     resolved_gens_path,
                     host_id=host_id,
                     host_key=host_key,
                 )
-            except Exception as exc:
-                raise _map_v11_stage4_error(exc) from exc
+            except _TUF.ExternalGenerationsRootBindError as exc:
+                raise DeviceValidateError(f"REFUSED: {exc.detail}", code=exc.code) from exc
         _ensure_owned_private_dir(abs_state / "gen", mode=0o700, label="gen")
         _ensure_owned_private_dir(abs_state / "roots", mode=0o700, label="roots")
         _ensure_owned_private_dir(abs_state / "rejects", mode=0o700, label="rejects")

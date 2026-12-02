@@ -34,6 +34,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -1816,6 +1817,470 @@ def refresh_online_metadata(
         atomic_write_bytes(release_dir / "timestamp.json", ts_bytes, mode=0o644)
         atomic_write_bytes(hwm_path, jcs_bytes(refreshed.next_high_water_mark.to_dict()), mode=0o600)
         return refreshed
+
+
+# ---------------------------------------------------------------------------
+# Shared External `generations_root` Exclusive Binder (4-file v9 + Stage 4 v11)
+# ---------------------------------------------------------------------------
+
+GENERATIONS_OWNER_FILENAME = ".tendcf-generations-owner.json"
+GENERATIONS_BIND_JOURNAL_FILENAME = ".generations-bind-journal.json"
+GEN_BIND_TMP_NAME_RE = re.compile(r"^\.tendcf-generations-owner\.tmp-[0-9]+-[0-9]+-[0-9]+-[0-9a-f]{12}$")
+FS_ID_MAX = (1 << 64) - 1
+_CANONICAL_UINT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+
+_BIND_O_DIR_NOFOLLOW = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_BIND_O_FILE_NOFOLLOW = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+)
+
+
+class ExternalGenerationsRootBindError(ValueError):
+    """Structured fail-closed error raised by the shared external generations_root binder."""
+
+    def __init__(self, message: str, *, code: str = "integrity_error") -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.detail = message
+
+
+def encode_fs_id(val: int, *, label: str = "fs_id") -> str:
+    """Encode an unsigned 64-bit filesystem identifier (`st_dev`/`st_ino`) as a canonical decimal string for JCS."""
+    if not isinstance(val, int) or isinstance(val, bool) or val < 0 or val > FS_ID_MAX:
+        raise ExternalGenerationsRootBindError(f"filesystem identifier {label} out of uint64 bounds: {val!r}", code="integrity_error")
+    return str(val)
+
+
+def decode_fs_id(raw: Any) -> int | None:
+    """Decode an unsigned 64-bit filesystem identifier from canonical decimal string OR legacy JSON integer."""
+    if isinstance(raw, str):
+        if _CANONICAL_UINT_RE.match(raw) is None:
+            return None
+        val = int(raw, 10)
+        return val if 0 <= val <= FS_ID_MAX else None
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw if 0 <= raw <= FS_ID_MAX else None
+    return None
+
+
+def _bind_fsync_fd(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EROFS, errno.EBADF):
+            raise
+
+
+def _bind_read_linux_fd_mount_id(fd: int) -> int | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", "r", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("mnt_id:"):
+                    return int(line.split(":", 1)[1].strip())
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _bind_open_trusted_root_dfd(path: Path, *, label: str, require_private: bool = False) -> tuple[int, os.stat_result, int | None]:
+    raw = os.fspath(path)
+    if not raw.startswith("/") or "\x00" in raw:
+        raise ExternalGenerationsRootBindError(f"invalid root path {raw!r} for {label}", code="invalid_path")
+    parts = [p for p in raw.split("/") if p]
+    cur_fd = os.open("/", _BIND_O_DIR_NOFOLLOW)
+    try:
+        for comp in parts:
+            try:
+                nxt_fd = os.open(comp, _BIND_O_DIR_NOFOLLOW, dir_fd=cur_fd)
+            except OSError as exc:
+                raise ExternalGenerationsRootBindError(f"cannot safely open {label} ({raw!r}): {exc}", code="integrity_error") from exc
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ExternalGenerationsRootBindError(f"{label} ({raw!r}) is not a directory", code="integrity_error")
+        if st.st_uid != os.geteuid() or (st.st_mode & 0o022):
+            raise ExternalGenerationsRootBindError(
+                f"{label} ({raw!r}) has untrusted owner or group/world write bits", code="integrity_error"
+            )
+        if require_private and (st.st_mode & 0o077):
+            raise ExternalGenerationsRootBindError(
+                f"{label} ({raw!r}) is not private (mode {oct(st.st_mode)})", code="integrity_error"
+            )
+        mnt_id = _bind_read_linux_fd_mount_id(cur_fd)
+        if sys.platform.startswith("linux") and mnt_id is None:
+            raise ExternalGenerationsRootBindError(
+                f"{label} ({raw!r}) Linux mount identity unavailable (fail-closed)", code="integrity_error"
+            )
+        return cur_fd, st, mnt_id
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _bind_read_regular_file_at_dfd(parent_dfd: int, name: str, *, max_bytes: int, label: str) -> bytes:
+    if "/" in name or name in ("", ".", ".."):
+        raise ExternalGenerationsRootBindError(f"invalid filename {name!r} for {label}", code="invalid_path")
+    fd = os.open(name, _BIND_O_FILE_NOFOLLOW, dir_fd=parent_dfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ExternalGenerationsRootBindError(f"{label} is not a regular file", code="integrity_error")
+        if st.st_size > max_bytes:
+            raise ExternalGenerationsRootBindError(
+                f"{label} size {st.st_size} exceeds {max_bytes}-byte cap", code="size_cap_exceeded"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ExternalGenerationsRootBindError(f"{label} exceeded {max_bytes}-byte cap while reading", code="size_cap_exceeded")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _bind_atomic_write_bytes_at_dfd(parent_dfd: int, name: str, data: bytes, *, mode: int = 0o600) -> None:
+    if "/" in name or name in ("", ".", ".."):
+        raise ExternalGenerationsRootBindError(f"invalid atomic write target {name!r}", code="invalid_path")
+    tmp = f".tmp-{name}-{os.getpid()}-{secrets.token_hex(6)}"
+    wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(tmp, wflags, mode, dir_fd=parent_dfd)
+    try:
+        view = memoryview(data)
+        off = 0
+        while off < len(view):
+            n = os.write(fd, view[off:])
+            if n <= 0:
+                raise OSError(errno.EIO, "short write")
+            off += n
+        os.fchmod(fd, mode)
+        _bind_fsync_fd(fd)
+    except BaseException:
+        try:
+            os.close(fd)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=parent_dfd)
+            except OSError:
+                pass
+        raise
+    os.close(fd)
+    try:
+        os.replace(tmp, name, src_dir_fd=parent_dfd, dst_dir_fd=parent_dfd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=parent_dfd)
+        except OSError:
+            pass
+        raise
+    _bind_fsync_fd(parent_dfd)
+
+
+def assert_no_state_gens_overlap(state_dir: Path, generations_root: Path) -> None:
+    """Reject ancestor overlap between `state_dir` and external `generations_root` in BOTH directions."""
+    s_real = Path(os.path.realpath(os.fspath(state_dir)))
+    g_real = Path(os.path.realpath(os.fspath(generations_root)))
+    if g_real == s_real or g_real.is_relative_to(s_real) or s_real.is_relative_to(g_real):
+        raise ExternalGenerationsRootBindError(
+            f"external generations_root {generations_root!r} overlaps state_dir {state_dir!r}",
+            code="generations_root_overlap",
+        )
+
+
+def verify_external_generations_root_owner(
+    gens_dfd: int,
+    state_dir: Path,
+    state_st: os.stat_result,
+    *,
+    generations_root: Path,
+    host_id: str | None = None,
+    host_key: str | None = None,
+) -> None:
+    """Verify external `generations_root` carries a valid owner binding matching this exact `state_dir`."""
+    assert_no_state_gens_overlap(state_dir, generations_root)
+    try:
+        raw = _bind_read_regular_file_at_dfd(
+            gens_dfd, GENERATIONS_OWNER_FILENAME, max_bytes=8192, label=f"{generations_root}/{GENERATIONS_OWNER_FILENAME}"
+        )
+    except (OSError, ExternalGenerationsRootBindError) as exc:
+        raise ExternalGenerationsRootBindError(
+            f"external generations_root {generations_root!r} missing valid {GENERATIONS_OWNER_FILENAME}: {exc}",
+            code="generations_root_owner_mismatch",
+        ) from exc
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ExternalGenerationsRootBindError(
+            f"corrupt {GENERATIONS_OWNER_FILENAME} in {generations_root!r}",
+            code="generations_root_owner_mismatch",
+        ) from exc
+    if not isinstance(doc, dict) or doc.get("schema_version") != 1:
+        raise ExternalGenerationsRootBindError(
+            f"invalid {GENERATIONS_OWNER_FILENAME} schema in {generations_root!r}",
+            code="generations_root_owner_mismatch",
+        )
+    owner_dev = decode_fs_id(doc.get("state_dir_dev"))
+    owner_ino = decode_fs_id(doc.get("state_dir_ino"))
+    owner_path = doc.get("state_dir")
+    expected_real = os.path.realpath(os.fspath(state_dir))
+    if (
+        owner_dev is None
+        or owner_ino is None
+        or owner_dev != state_st.st_dev
+        or owner_ino != state_st.st_ino
+        or not isinstance(owner_path, str)
+        or os.path.realpath(owner_path) != expected_real
+        or (host_id is not None and doc.get("host_id") != host_id)
+        or (host_key is not None and doc.get("host_key") != host_key)
+    ):
+        raise ExternalGenerationsRootBindError(
+            f"external generations_root {generations_root!r} is bound to a different validator state",
+            code="generations_root_owner_mismatch",
+        )
+
+
+def bind_external_generations_root(
+    state_dir: Path,
+    generations_root: Path,
+    *,
+    host_id: str,
+    host_key: str,
+) -> Path:
+    """Atomically bind an empty external `generations_root` exclusively to one `state_dir` via journaled temp+link.
+
+    Lives in `tuf_release.py` so BOTH the 4-file standalone v9 verifier bundle and Stage 4 v11 share one single
+    canonical implementation (zero duplication) and serialize 64-bit `st_dev`/`st_ino` as canonical unsigned decimal
+    strings for RFC 8785 JCS compatibility while reading legacy integer records compatibly.
+    """
+    assert_no_state_gens_overlap(state_dir, generations_root)
+    state_dfd, state_st, _state_mnt = _bind_open_trusted_root_dfd(state_dir, label="state_dir")
+    gens_dfd: int | None = None
+    try:
+        gens_dfd, gens_st, _gens_mnt = _bind_open_trusted_root_dfd(generations_root, label="generations_root")
+        expected_gens_real = os.path.realpath(os.fspath(generations_root))
+        _recovery_hint = (
+            " (manual recovery: inspect the external generations_root and original directory for stale "
+            f"{GENERATIONS_OWNER_FILENAME!r}/.tendcf-generations-owner.tmp-* files, resolve them, "
+            f"then remove <state_dir>/{GENERATIONS_BIND_JOURNAL_FILENAME} before retrying)"
+        )
+        recorded_tmp_name: str | None = None
+        recorded_tmp_dev: int | None = None
+        recorded_tmp_ino: int | None = None
+        journal_present = False
+        try:
+            os.lstat(GENERATIONS_BIND_JOURNAL_FILENAME, dir_fd=state_dfd)
+            journal_present = True
+        except FileNotFoundError:
+            journal_present = False
+        except OSError as exc:
+            raise ExternalGenerationsRootBindError(
+                f"unable to inspect {GENERATIONS_BIND_JOURNAL_FILENAME}: {exc}{_recovery_hint}",
+                code="generations_root_bind_incomplete",
+            ) from exc
+
+        if journal_present:
+            try:
+                j_raw = _bind_read_regular_file_at_dfd(
+                    state_dfd, GENERATIONS_BIND_JOURNAL_FILENAME, max_bytes=4096, label=GENERATIONS_BIND_JOURNAL_FILENAME
+                )
+                j_doc = json.loads(j_raw.decode("utf-8"))
+            except (OSError, ValueError, ExternalGenerationsRootBindError) as exc:
+                raise ExternalGenerationsRootBindError(
+                    f"unresolved or unreadable {GENERATIONS_BIND_JOURNAL_FILENAME}: {exc}{_recovery_hint}",
+                    code="generations_root_bind_incomplete",
+                ) from exc
+            j_sdev = decode_fs_id(j_doc.get("state_dir_dev")) if isinstance(j_doc, dict) else None
+            j_sino = decode_fs_id(j_doc.get("state_dir_ino")) if isinstance(j_doc, dict) else None
+            j_gdev = decode_fs_id(j_doc.get("generations_root_dev")) if isinstance(j_doc, dict) else None
+            j_gino = decode_fs_id(j_doc.get("generations_root_ino")) if isinstance(j_doc, dict) else None
+            j_tdev_raw = j_doc.get("tmp_dev") if isinstance(j_doc, dict) else None
+            j_tino_raw = j_doc.get("tmp_ino") if isinstance(j_doc, dict) else None
+            j_tdev = None if j_tdev_raw is None else decode_fs_id(j_tdev_raw)
+            j_tino = None if j_tino_raw is None else decode_fs_id(j_tino_raw)
+            if not (
+                isinstance(j_doc, dict)
+                and j_doc.get("schema_version") == 1
+                and j_sdev == state_st.st_dev
+                and j_sino == state_st.st_ino
+                and j_gdev == gens_st.st_dev
+                and j_gino == gens_st.st_ino
+                and isinstance(j_doc.get("generations_root"), str)
+                and os.path.realpath(j_doc["generations_root"]) == expected_gens_real
+                and isinstance(j_doc.get("tmp_name"), str)
+                and GEN_BIND_TMP_NAME_RE.match(j_doc["tmp_name"]) is not None
+                and (j_tdev_raw is None or j_tdev is not None)
+                and (j_tino_raw is None or j_tino is not None)
+            ):
+                raise ExternalGenerationsRootBindError(
+                    f"unresolved {GENERATIONS_BIND_JOURNAL_FILENAME} disagrees with current external generations_root "
+                    f"directory identity (refusing to overwrite journal or bind replacement directory){_recovery_hint}",
+                    code="generations_root_bind_incomplete",
+                )
+            recorded_tmp_name = j_doc["tmp_name"]
+            recorded_tmp_dev = j_tdev
+            recorded_tmp_ino = j_tino
+
+        entries = sorted(os.listdir(gens_dfd))
+        unexpected = [e for e in entries if e != GENERATIONS_OWNER_FILENAME and e != recorded_tmp_name]
+        if unexpected:
+            raise ExternalGenerationsRootBindError(
+                f"external generations_root {generations_root!r} is non-empty and cannot be bound exclusively",
+                code="generations_root_not_empty",
+            )
+
+        payload = jcs_bytes(
+            {
+                "schema_version": 1,
+                "host_id": host_id,
+                "host_key": host_key,
+                "state_dir": os.path.realpath(os.fspath(state_dir)),
+                "state_dir_dev": encode_fs_id(state_st.st_dev, label="state_dir_dev"),
+                "state_dir_ino": encode_fs_id(state_st.st_ino, label="state_dir_ino"),
+            }
+        )
+
+        if GENERATIONS_OWNER_FILENAME in entries:
+            verify_external_generations_root_owner(
+                gens_dfd, state_dir, state_st, generations_root=generations_root, host_id=host_id, host_key=host_key
+            )
+            if recorded_tmp_name is not None and recorded_tmp_name in entries:
+                ost = os.lstat(GENERATIONS_OWNER_FILENAME, dir_fd=gens_dfd)
+                tst = os.lstat(recorded_tmp_name, dir_fd=gens_dfd)
+                id_match = (
+                    stat.S_ISREG(tst.st_mode)
+                    and tst.st_uid == os.geteuid()
+                    and tst.st_dev == ost.st_dev
+                    and tst.st_ino == ost.st_ino
+                    and (recorded_tmp_dev is None or tst.st_dev == recorded_tmp_dev)
+                    and (recorded_tmp_ino is None or tst.st_ino == recorded_tmp_ino)
+                )
+                if not id_match:
+                    raise ExternalGenerationsRootBindError(
+                        f"recorded bind staging entry {recorded_tmp_name!r} does not match owner marker inode; preserving{_recovery_hint}",
+                        code="generations_root_bind_incomplete",
+                    )
+                os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
+                _bind_fsync_fd(gens_dfd)
+            try:
+                os.unlink(GENERATIONS_BIND_JOURNAL_FILENAME, dir_fd=state_dfd)
+                _bind_fsync_fd(state_dfd)
+            except FileNotFoundError:
+                pass
+            return generations_root / GENERATIONS_OWNER_FILENAME
+
+        if recorded_tmp_name is not None and recorded_tmp_name in entries:
+            if recorded_tmp_dev is None or recorded_tmp_ino is None:
+                raise ExternalGenerationsRootBindError(
+                    f"interrupted bind staging entry {recorded_tmp_name!r} lacks recorded object identity; preserving{_recovery_hint}",
+                    code="generations_root_bind_incomplete",
+                )
+            tst = os.lstat(recorded_tmp_name, dir_fd=gens_dfd)
+            if (
+                not stat.S_ISREG(tst.st_mode)
+                or tst.st_uid != os.geteuid()
+                or tst.st_dev != recorded_tmp_dev
+                or tst.st_ino != recorded_tmp_ino
+            ):
+                raise ExternalGenerationsRootBindError(
+                    f"recorded bind staging entry {recorded_tmp_name!r} identity/owner mismatch; preserving{_recovery_hint}",
+                    code="generations_root_bind_incomplete",
+                )
+            os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
+            _bind_fsync_fd(gens_dfd)
+
+        tmp_name = f".tendcf-generations-owner.tmp-{state_st.st_dev}-{state_st.st_ino}-{os.getpid()}-{secrets.token_hex(6)}"
+
+        def _write_bind_journal(t_dev: int | None, t_ino: int | None) -> None:
+            j_bytes = jcs_bytes(
+                {
+                    "schema_version": 1,
+                    "generations_root": expected_gens_real,
+                    "generations_root_dev": encode_fs_id(gens_st.st_dev, label="generations_root_dev"),
+                    "generations_root_ino": encode_fs_id(gens_st.st_ino, label="generations_root_ino"),
+                    "tmp_name": tmp_name,
+                    "tmp_dev": None if t_dev is None else encode_fs_id(t_dev, label="tmp_dev"),
+                    "tmp_ino": None if t_ino is None else encode_fs_id(t_ino, label="tmp_ino"),
+                    "state_dir_dev": encode_fs_id(state_st.st_dev, label="state_dir_dev"),
+                    "state_dir_ino": encode_fs_id(state_st.st_ino, label="state_dir_ino"),
+                }
+            )
+            _bind_atomic_write_bytes_at_dfd(state_dfd, GENERATIONS_BIND_JOURNAL_FILENAME, j_bytes, mode=0o600)
+
+        _write_bind_journal(None, None)
+
+        wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        mfd = os.open(tmp_name, wflags, 0o644, dir_fd=gens_dfd)
+        try:
+            tmp_st = os.fstat(mfd)
+            view = memoryview(payload)
+            off = 0
+            while off < len(view):
+                n = os.write(mfd, view[off:])
+                if n <= 0:
+                    raise OSError(errno.EIO, "short write")
+                off += n
+            os.fchmod(mfd, 0o644)
+            _bind_fsync_fd(mfd)
+            _bind_fsync_fd(gens_dfd)
+            _write_bind_journal(tmp_st.st_dev, tmp_st.st_ino)
+        except BaseException:
+            try:
+                os.close(mfd)
+            finally:
+                try:
+                    os.unlink(tmp_name, dir_fd=gens_dfd)
+                except OSError:
+                    pass
+            raise
+        os.close(mfd)
+        try:
+            os.link(tmp_name, GENERATIONS_OWNER_FILENAME, src_dir_fd=gens_dfd, dst_dir_fd=gens_dfd)
+        except FileExistsError as exc:
+            try:
+                os.unlink(tmp_name, dir_fd=gens_dfd)
+            except OSError:
+                pass
+            raise ExternalGenerationsRootBindError(
+                f"external generations_root {generations_root!r} was concurrently claimed by another state",
+                code="generations_root_owner_mismatch",
+            ) from exc
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=gens_dfd)
+            except OSError:
+                pass
+            raise
+        try:
+            os.unlink(tmp_name, dir_fd=gens_dfd)
+        except OSError:
+            pass
+        _bind_fsync_fd(gens_dfd)
+        try:
+            os.unlink(GENERATIONS_BIND_JOURNAL_FILENAME, dir_fd=state_dfd)
+            _bind_fsync_fd(state_dfd)
+        except FileNotFoundError:
+            pass
+        return generations_root / GENERATIONS_OWNER_FILENAME
+    finally:
+        if gens_dfd is not None:
+            os.close(gens_dfd)
+        os.close(state_dfd)
 
 
 # ---------------------------------------------------------------------------
