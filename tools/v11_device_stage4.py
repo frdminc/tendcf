@@ -280,12 +280,20 @@ def bind_external_generations_root(
     host_id: str,
     host_key: str,
 ) -> Path:
-    """Atomically bind an empty external `generations_root` exclusively to one `state_dir` via `O_CREAT|O_EXCL` (H3)."""
+    """Atomically bind an empty external `generations_root` exclusively to one `state_dir` via temp+fsync+link (H3/M4)."""
     _assert_no_state_gens_overlap(state_dir, generations_root)
     state_dfd, state_st, _state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
     gens_dfd: int | None = None
     try:
         gens_dfd, _gens_st, _gens_mnt = _open_trusted_root_dfd(generations_root, label="generations_root")
+        own_tmp_prefix = f".tendcf-generations-owner.tmp-{state_st.st_dev}-{state_st.st_ino}-"
+        # M4: Clean up ONLY interrupted staging temp files belonging to THIS exact (st_dev, st_ino)!
+        for existing in sorted(os.listdir(gens_dfd)):
+            if existing.startswith(own_tmp_prefix):
+                try:
+                    os.unlink(existing, dir_fd=gens_dfd)
+                except OSError:
+                    pass
         entries = sorted(os.listdir(gens_dfd))
         payload = json.dumps(
             {
@@ -307,14 +315,9 @@ def bind_external_generations_root(
                 f"external generations_root {generations_root!r} is non-empty and cannot be bound exclusively",
                 code="generations_root_not_empty",
             )
+        tmp_name = f"{own_tmp_prefix}{os.getpid()}-{secrets.token_hex(6)}"
         wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        try:
-            mfd = os.open(GENERATIONS_OWNER_FILENAME, wflags, 0o644, dir_fd=gens_dfd)
-        except FileExistsError as exc:
-            raise V11Stage4Error(
-                f"external generations_root {generations_root!r} was concurrently claimed by another state",
-                code="generations_root_owner_mismatch",
-            ) from exc
+        mfd = os.open(tmp_name, wflags, 0o644, dir_fd=gens_dfd)
         try:
             view = memoryview(payload)
             off = 0
@@ -325,8 +328,38 @@ def bind_external_generations_root(
                 off += n
             os.fchmod(mfd, 0o644)
             _fsync_fd(mfd)
-        finally:
-            os.close(mfd)
+        except BaseException:
+            try:
+                os.close(mfd)
+            finally:
+                try:
+                    os.unlink(tmp_name, dir_fd=gens_dfd)
+                except OSError:
+                    pass
+            raise
+        os.close(mfd)
+        try:
+            # M4: POSIX os.link is atomic & strictly exclusive (EEXIST if concurrently claimed), publishing a complete fsynced file!
+            os.link(tmp_name, GENERATIONS_OWNER_FILENAME, src_dir_fd=gens_dfd, dst_dir_fd=gens_dfd)
+        except FileExistsError as exc:
+            try:
+                os.unlink(tmp_name, dir_fd=gens_dfd)
+            except OSError:
+                pass
+            raise V11Stage4Error(
+                f"external generations_root {generations_root!r} was concurrently claimed by another state",
+                code="generations_root_owner_mismatch",
+            ) from exc
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=gens_dfd)
+            except OSError:
+                pass
+            raise
+        try:
+            os.unlink(tmp_name, dir_fd=gens_dfd)
+        except OSError:
+            pass
         _fsync_fd(gens_dfd)
         return generations_root / GENERATIONS_OWNER_FILENAME
     finally:
@@ -1363,9 +1396,19 @@ def _verify_extracted_generation_dfd(
                     raise V11Stage4Error(f"generation file {rel!r} mode or size mismatch", code="generation_tampered")
                 ffd = os.open(name, _O_FILE_NOFOLLOW, dir_fd=dfd)
                 try:
+                    # M6: Verify file descriptor mount ID (fail-closed on Linux) AND ownership/mode/inode on ffd!
+                    _assert_same_mount(expected_dev, expected_mnt_id, ffd, label=f"generation file {rel!r}")
                     fst = os.fstat(ffd)
-                    if not stat.S_ISREG(fst.st_mode) or fst.st_dev != expected_dev or fst.st_nlink != 1:
-                        raise V11Stage4Error(f"generation file {rel!r} identity diverged", code="generation_tampered")
+                    if (
+                        not stat.S_ISREG(fst.st_mode)
+                        or fst.st_dev != expected_dev
+                        or fst.st_ino != cst.st_ino
+                        or fst.st_uid != euid
+                        or fst.st_nlink != 1
+                        or (fst.st_mode & 0o7777) != exp_mode
+                        or fst.st_size != exp_size
+                    ):
+                        raise V11Stage4Error(f"generation file {rel!r} identity or metadata diverged", code="generation_tampered")
                     hasher = hashlib.sha256()
                     total = 0
                     while True:
@@ -1848,15 +1891,15 @@ def _load_tree_tar_path_for_diff(
 
 def _read_bounded_tree_members_for_diff(
     tar_dir: Path, tar_name: str, expected_hex: str, max_size: int
-) -> dict[str, tuple[int, str, bytes | None]] | None:
-    """Return `relpath -> (size, sha256_hex, bytes_if_small_else_None)` with bounded RAM (M5)."""
+) -> dict[str, tuple[str, int, int, str, bytes | None]] | None:
+    """Return `relpath -> (kind, norm_mode, size, sha256_hex, bytes_if_small_else_None)` with bounded RAM (M5)."""
     try:
         raw = _read_regular_file_nofollow(tar_dir, tar_name, max_bytes=max_size + 1)
     except (OSError, V11Stage4Error):
         return None
     if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), expected_hex):
         return None
-    out: dict[str, tuple[int, str, bytes | None]] = {}
+    out: dict[str, tuple[str, int, int, str, bytes | None]] = {}
     total_small = 0
     try:
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
@@ -1868,12 +1911,24 @@ def _read_bounded_tree_members_for_diff(
                 cnt += 1
                 if cnt > MAX_TREE_MEMBERS:
                     return None
+                nm = m.name[2:] if m.name.startswith("./") else m.name
+                nm = nm.rstrip("/")
+                if not nm or nm == ".":
+                    continue
+                # Record implicit parent directories deterministically so manifest reflects materialized dirs (M5).
+                parts = nm.split("/")
+                for pi in range(1, len(parts)):
+                    pdir = "/".join(parts[:pi])
+                    out.setdefault(pdir, ("dir", 0o555, 0, "", None))
+                if m.isdir():
+                    out[nm] = ("dir", 0o555, 0, "", None)
+                    continue
                 if not m.isfile() or m.size < 0 or m.size > _V11C.MAX_TREE_ARCHIVE_BYTES:
                     continue
-                nm = m.name[2:] if m.name.startswith("./") else m.name
+                fmode = 0o555 if (m.mode & 0o111) else 0o444
                 ef = tf.extractfile(m)
                 if ef is None:
-                    continue
+                    return None
                 h = hashlib.sha256()
                 keep_bytes = m.size <= MAX_DIFF_INPUT_BYTES and (total_small + m.size) <= (4 * MAX_BRIEFING_TOTAL_DIFF_BYTES)
                 buf: list[bytes] = []
@@ -1888,9 +1943,9 @@ def _read_bounded_tree_members_for_diff(
                         buf.append(c)
                 if keep_bytes:
                     total_small += read_n
-                    out[nm] = (read_n, h.hexdigest(), b"".join(buf))
+                    out[nm] = ("file", fmode, read_n, h.hexdigest(), b"".join(buf))
                 else:
-                    out[nm] = (read_n, h.hexdigest(), None)
+                    out[nm] = ("file", fmode, read_n, h.hexdigest(), None)
     except (tarfile.TarError, OSError):
         return None
     return out
@@ -2042,8 +2097,8 @@ def render_v11_briefing_annotations(
         new_sha = new_t.get("sha256") if isinstance(new_t, Mapping) and new_t.get("state") == "present" else None
         if old_sha == new_sha:
             continue
-        old_files: dict[str, tuple[int, str, bytes | None]] = {}
-        new_files: dict[str, tuple[int, str, bytes | None]] = {}
+        old_files: dict[str, tuple[str, int, int, str, bytes | None]] = {}
+        new_files: dict[str, tuple[str, int, int, str, bytes | None]] = {}
         if old_sha is not None:
             o_loc = _load_tree_tar_path_for_diff(state_dir, old_sha, None)
             if o_loc is None:
@@ -2080,12 +2135,41 @@ def render_v11_briefing_annotations(
         for rel in sorted(set(old_files) | set(new_files)):
             o_ent = old_files.get(rel)
             n_ent = new_files.get(rel)
-            if o_ent is not None and n_ent is not None and o_ent[1] == n_ent[1] and o_ent[0] == n_ent[0]:
+            # M5: Compare entry type, normalized mode (0444/0555), size, AND content digest (including directories)!
+            if o_ent is not None and n_ent is not None and o_ent[:4] == n_ent[:4]:
                 continue
             t_total += 1
-            if (o_ent is not None and o_ent[2] is None) or (n_ent is not None and n_ent[2] is None):
-                o_d = f"{o_ent[0]}B sha256:{o_ent[1][:12]}" if o_ent else "absent"
-                n_d = f"{n_ent[0]}B sha256:{n_ent[1][:12]}" if n_ent else "absent"
+            o_kind = o_ent[0] if o_ent is not None else "absent"
+            n_kind = n_ent[0] if n_ent is not None else "absent"
+            if o_kind == "dir" or n_kind == "dir":
+                o_desc = f"{o_kind}({oct(o_ent[1])})" if o_ent is not None else "absent"
+                n_desc = f"{n_kind}({oct(n_ent[1])})" if n_ent is not None else "absent"
+                msg = f"dir-change {tid}/{rel}: {o_desc} -> {n_desc}"
+                mb = len(msg.encode("utf-8"))
+                if mb <= budget:
+                    budget -= mb
+                    per_rel[rel] = msg
+                    t_displayed += 1
+                else:
+                    t_omitted += 1
+                continue
+            # Both absent/file (at least one is "file"). Check mode-only change on identical content!
+            if o_ent is not None and n_ent is not None and o_ent[2] == n_ent[2] and o_ent[3] == n_ent[3]:
+                msg = f"mode-change {tid}/{rel}: {oct(o_ent[1])} -> {oct(n_ent[1])}"
+                mb = len(msg.encode("utf-8"))
+                if mb <= budget:
+                    budget -= mb
+                    per_rel[rel] = msg
+                    t_displayed += 1
+                else:
+                    t_omitted += 1
+                continue
+            mode_note = ""
+            if o_ent is not None and n_ent is not None and o_ent[1] != n_ent[1]:
+                mode_note = f" [mode {oct(o_ent[1])} -> {oct(n_ent[1])}]"
+            if (o_ent is not None and o_ent[4] is None) or (n_ent is not None and n_ent[4] is None):
+                o_d = f"{o_ent[2]}B {oct(o_ent[1])} sha256:{o_ent[3][:12]}" if o_ent else "absent"
+                n_d = f"{n_ent[2]}B {oct(n_ent[1])} sha256:{n_ent[3][:12]}" if n_ent else "absent"
                 msg = f"large-file {tid}/{rel}: {o_d} -> {n_d}"
                 mb = len(msg.encode("utf-8"))
                 if mb <= budget:
@@ -2095,14 +2179,18 @@ def render_v11_briefing_annotations(
                 else:
                     t_omitted += 1
                 continue
-            ob = o_ent[2] if o_ent is not None else None
-            nb = n_ent[2] if n_ent is not None else None
+            ob = o_ent[4] if o_ent is not None else None
+            nb = n_ent[4] if n_ent is not None else None
+            mode_prefix = (f"# mode-change {tid}/{rel}: {oct(o_ent[1])} -> {oct(n_ent[1])}\n" if mode_note else "")
+            prefix_b = len(mode_prefix.encode("utf-8"))
+            eff_budget = budget - prefix_b if mode_prefix else budget
             rendered, used, was_trunc = _format_unified_diff_bounded(
-                ob, nb, label=f"{tid}/{rel}", budget_remaining=budget
+                ob, nb, label=f"{tid}/{rel}", budget_remaining=max(0, eff_budget)
             )
-            budget = max(0, budget - used)
             if rendered:
-                per_rel[rel] = rendered
+                full_r = mode_prefix + rendered
+                budget = max(0, budget - (prefix_b + used))
+                per_rel[rel] = full_r
                 t_displayed += 1
                 if was_trunc:
                     t_partial_trunc += 1
@@ -2460,23 +2548,99 @@ def is_target_inside_generations_root(
     return False
 
 
+def _collect_goal_explicit_tombstone_keys(goal_doc: Mapping[str, Any]) -> set[tuple[str, str, str]]:
+    """Return exact set of `(domain, kind, dest_path)` for every explicit `state == 'absent'` file/symlink in `goal_doc`."""
+    out: set[tuple[str, str, str]] = set()
+    domains = goal_doc.get("domains") or {}
+    for dom_name, dom in domains.items():
+        if dom_name == "device-trust" or not isinstance(dom, Mapping):
+            continue
+        entries = dom.get("entries")
+        if not isinstance(entries, Mapping):
+            continue
+        for kind in ("file", "symlink"):
+            kmap = entries.get(kind) or {}
+            if not isinstance(kmap, Mapping):
+                continue
+            for dest_path, body in kmap.items():
+                if isinstance(dest_path, str) and isinstance(body, Mapping) and body.get("state") == "absent":
+                    out.add((dom_name, kind, dest_path))
+    return out
+
+
+def validate_v11_tombstone_context(
+    ctx: Mapping[str, Any],
+    goal_doc: Mapping[str, Any],
+    *,
+    expected_goal_sha256: str | None = None,
+    pw_dir_resolver: Callable[[str], str | None] | None = None,
+    extra_state_dirs: Collection[str] = (),
+) -> None:
+    """Validate canonical `v11-tombstone-context.json` structure, digest binding, exact coverage, and scope invariants (H1)."""
+    if not isinstance(ctx, Mapping) or ctx.get("schema_version") != 1:
+        raise V11Stage4Error("invalid tombstone context schema_version", code="tombstone_context_mismatch")
+    if expected_goal_sha256 is not None:
+        gsha = ctx.get("goal_sha256")
+        if not isinstance(gsha, str) or not hmac.compare_digest(gsha, expected_goal_sha256):
+            raise V11Stage4Error("tombstone context goal_sha256 mismatch", code="tombstone_context_mismatch")
+    entries = ctx.get("entries")
+    if not isinstance(entries, Mapping):
+        raise V11Stage4Error("tombstone context missing entries mapping", code="tombstone_context_mismatch")
+    eff_pw = pw_dir_resolver if pw_dir_resolver is not None else default_pw_dir_resolver
+
+    expected_keys = _collect_goal_explicit_tombstone_keys(goal_doc)
+    actual_keys: set[tuple[str, str, str]] = set()
+    for dom_name, dom_map in entries.items():
+        if not isinstance(dom_name, str) or not isinstance(dom_map, Mapping):
+            raise V11Stage4Error("invalid domain entry in tombstone context", code="tombstone_context_mismatch")
+        for kind, kind_map in dom_map.items():
+            if kind not in ("file", "symlink") or not isinstance(kind_map, Mapping):
+                raise V11Stage4Error(f"invalid kind {kind!r} in tombstone context", code="tombstone_context_mismatch")
+            for dest_path, rec in kind_map.items():
+                if not isinstance(dest_path, str) or not isinstance(rec, Mapping):
+                    raise V11Stage4Error("invalid tombstone context record", code="tombstone_context_mismatch")
+                if set(rec.keys()) != {"previous_owner", "authorized_scope"}:
+                    raise V11Stage4Error(f"unexpected keys in tombstone context for {dest_path!r}", code="tombstone_context_mismatch")
+                prev_owner = rec["previous_owner"]
+                scope = rec["authorized_scope"]
+                if prev_owner is not None and (not isinstance(prev_owner, str) or not prev_owner):
+                    raise V11Stage4Error(f"invalid previous_owner in tombstone context for {dest_path!r}", code="tombstone_context_mismatch")
+                if scope not in ("ordinary", "privileged"):
+                    raise V11Stage4Error(f"invalid authorized_scope {scope!r} for {dest_path!r}", code="tombstone_context_mismatch")
+                if scope == "ordinary":
+                    if prev_owner is None:
+                        raise V11Stage4Error(f"ordinary tombstone {dest_path!r} missing previous_owner", code="tombstone_context_mismatch")
+                    if _V11C.is_privileged_path(
+                        dest_path, owner=prev_owner, pw_dir_resolver=eff_pw, extra_state_dirs=extra_state_dirs
+                    ):
+                        raise V11Stage4Error(
+                            f"tombstone context claims ordinary scope for privileged path {dest_path!r}",
+                            code="tombstone_context_mismatch",
+                        )
+                actual_keys.add((dom_name, kind, dest_path))
+
+    if actual_keys != expected_keys:
+        raise V11Stage4Error(
+            f"tombstone context coverage mismatch (missing={len(expected_keys - actual_keys)}, extra={len(actual_keys - expected_keys)})",
+            code="tombstone_context_mismatch",
+        )
+
+
 def build_v11_tombstone_context(
     goal_doc: Mapping[str, Any],
     *,
     prior_goal_doc: Mapping[str, Any] | None = None,
     prior_tombstone_context: Mapping[str, Any] | None = None,
     goal_sha256: str | None = None,
+    prior_goal_sha256: str | None = None,
     pw_dir_resolver: Callable[[str], str | None] | None = None,
     extra_state_dirs: Collection[str] = (),
 ) -> dict[str, Any]:
-    """Capture authenticated previous owner & authorized scope for every explicit v11 tombstone (H4).
+    """Capture authenticated previous owner & authorized scope for every explicit v11 tombstone (H1/H4).
 
-    - Present -> absent ordinary transitions retain `previous_owner` and `authorized_scope="ordinary"`
-      (allowed in restricted mode, and barred from privileged kernel escalation even in default mode).
-    - Carried-forward absent -> absent tombstones inherit `previous_owner` and `authorized_scope` from
-      `prior_tombstone_context` so deletion privilege parity survives generation pruning & recovery.
-    - First-adoption / ownerless tombstones (no prior present owner) retain `previous_owner=None` and
-      `authorized_scope="privileged"`.
+    - Present -> absent ordinary transitions retain `previous_owner` and `authorized_scope="ordinary"`.
+    - Carried-forward absent -> absent tombstones MUST inherit from `prior_tombstone_context` (fail closed if missing!).
+    - First-adoption / ownerless tombstones (no prior entry) retain `previous_owner=None` and `authorized_scope="privileged"`.
     """
     eff_pw = pw_dir_resolver if pw_dir_resolver is not None else default_pw_dir_resolver
     prior_domains = (prior_goal_doc.get("domains") or {}) if isinstance(prior_goal_doc, Mapping) else {}
@@ -2527,18 +2691,29 @@ def build_v11_tombstone_context(
                     else:
                         auth_scope = "privileged"
                 elif isinstance(old_entry, Mapping) and old_entry.get("state") == "absent":
+                    # H1: Carried-forward absent->absent tombstones MUST have authenticated inherited scope (fail closed)!
                     inherited = prior_ctx_k.get(dest_path) if isinstance(prior_ctx_k, Mapping) else None
-                    if isinstance(inherited, Mapping):
-                        inh_owner = inherited.get("previous_owner")
-                        prev_owner = inh_owner if isinstance(inh_owner, str) and inh_owner else None
-                        if inherited.get("authorized_scope") == "ordinary" and prev_owner is not None:
-                            if not _V11C.is_privileged_path(
-                                dest_path,
-                                owner=prev_owner,
-                                pw_dir_resolver=eff_pw,
-                                extra_state_dirs=extra_state_dirs,
-                            ):
-                                auth_scope = "ordinary"
+                    if not isinstance(inherited, Mapping) or inherited.get("authorized_scope") not in ("ordinary", "privileged"):
+                        raise V11Stage4Error(
+                            f"cannot establish inherited authorization scope for carried-forward tombstone {dom_name}/{kind}:{dest_path}",
+                            code="tombstone_context_incomplete",
+                        )
+                    inh_owner = inherited.get("previous_owner")
+                    prev_owner = inh_owner if isinstance(inh_owner, str) and inh_owner else None
+                    if inherited.get("authorized_scope") == "ordinary":
+                        if prev_owner is None or _V11C.is_privileged_path(
+                            dest_path,
+                            owner=prev_owner,
+                            pw_dir_resolver=eff_pw,
+                            extra_state_dirs=extra_state_dirs,
+                        ):
+                            raise V11Stage4Error(
+                                f"invalid inherited ordinary scope for tombstone {dom_name}/{kind}:{dest_path}",
+                                code="tombstone_context_incomplete",
+                            )
+                        auth_scope = "ordinary"
+                    else:
+                        auth_scope = "privileged"
                 entries_out.setdefault(dom_name, {}).setdefault(kind, {})[dest_path] = {
                     "previous_owner": prev_owner,
                     "authorized_scope": auth_scope,
@@ -2546,6 +2721,15 @@ def build_v11_tombstone_context(
     out: dict[str, Any] = {"schema_version": 1, "entries": entries_out}
     if goal_sha256 is not None:
         out["goal_sha256"] = goal_sha256
+    if prior_goal_sha256 is not None:
+        out["prior_goal_sha256"] = prior_goal_sha256
+    validate_v11_tombstone_context(
+        out,
+        goal_doc,
+        expected_goal_sha256=goal_sha256,
+        pw_dir_resolver=eff_pw,
+        extra_state_dirs=extra_state_dirs,
+    )
     return out
 
 
@@ -2558,8 +2742,9 @@ def _inspect_claimed_object_matches_kind(
     generations_root: Path | None,
     expected_dev: int | None = None,
     expected_ino: int | None = None,
+    expected_target: str | None = None,
 ) -> tuple[bool, str]:
-    """Inspect a claimed entry strictly inside validator-owned `0700` `slot_dfd` (H2)."""
+    """Inspect a claimed entry strictly inside validator-owned `0700` `slot_dfd` (H2/H3)."""
     cst = os.lstat(claimed_name, dir_fd=slot_dfd)
     if expected_dev is not None and cst.st_dev != expected_dev:
         return False, "integrity_error"
@@ -2568,16 +2753,33 @@ def _inspect_claimed_object_matches_kind(
     if expected_kind == "reg":
         return stat.S_ISREG(cst.st_mode), "tombstone_refuses_non_file"
     if expected_kind == "symlink":
-        return stat.S_ISLNK(cst.st_mode), "tombstone_refuses_non_symlink"
+        if not stat.S_ISLNK(cst.st_mode):
+            return False, "tombstone_refuses_non_symlink"
+        if expected_target is not None:
+            return os.readlink(claimed_name, dir_fd=slot_dfd) == expected_target, "unmanaged_target_conflict"
+        return True, "tombstone_refuses_non_symlink"
     if expected_kind == "managed_gen_symlink":
         if not stat.S_ISLNK(cst.st_mode):
             return False, "tombstone_refuses_non_symlink"
         live_t = os.readlink(claimed_name, dir_fd=slot_dfd)
+        if expected_target is not None and live_t != expected_target:
+            return False, "symlink_repointed"
         return is_target_inside_generations_root(live_t, state_dir, generations_root=generations_root), "symlink_repointed"
     return False, "integrity_error"
 
 
 def _cleanup_claim_slot(claims_dfd: int, slot_name: str, slot_dfd: int) -> None:
+    """Clean up a claim slot ONLY after verifying `"entry"` has already been durably disposed (M1)."""
+    try:
+        os.lstat("entry", dir_fd=slot_dfd)
+        entry_still_present = True
+    except FileNotFoundError:
+        entry_still_present = False
+    if entry_still_present:
+        raise V11Stage4Error(
+            f"refusing to remove claim metadata for {slot_name!r} while claimed entry is still present",
+            code="pending_claim_recovery_required",
+        )
     try:
         os.unlink("meta.json", dir_fd=slot_dfd)
     except FileNotFoundError:
@@ -2587,18 +2789,46 @@ def _cleanup_claim_slot(claims_dfd: int, slot_name: str, slot_dfd: int) -> None:
     _fsync_fd(claims_dfd)
 
 
+def _resolve_tombstone_auth_from_map(
+    tombstone_entries_map: Mapping[str, Any],
+    dom_n: str,
+    kind_n: str,
+    dest_p: str,
+    *,
+    allow_privileged: bool,
+) -> tuple[str | None, str, bool]:
+    """Return `(owner_for_check, authorized_scope, entry_allow_privileged)` for an explicit tombstone (H4/H5)."""
+    d_m = tombstone_entries_map.get(dom_n)
+    k_m = d_m.get(kind_n) if isinstance(d_m, Mapping) else None
+    tinfo = k_m.get(dest_p) if isinstance(k_m, Mapping) else None
+    if isinstance(tinfo, Mapping):
+        raw_prev_owner = tinfo.get("previous_owner")
+        prev_owner = raw_prev_owner if isinstance(raw_prev_owner, str) and raw_prev_owner else None
+        if tinfo.get("authorized_scope") == "ordinary" and prev_owner is not None:
+            return prev_owner, "ordinary", False
+        return prev_owner, "privileged", allow_privileged
+    return None, "privileged", allow_privileged
+
+
 def _reconcile_interrupted_claims(
     state_dir: Path,
     goal_doc: Mapping[str, Any],
     *,
+    tombstone_entries_map: Mapping[str, Any],
+    prev_by_norm: Mapping[str, ManagedLinkRow],
+    staged_trees: Mapping[str, str],
     generations_root: Path | None,
     pw_dir_resolver: Callable[[str], str | None],
     extra_state_dirs: Collection[str],
     allow_privileged: bool,
 ) -> list[str]:
-    """Reconcile any leftover exclusive claim slots under `<state_dir>/claims/` BEFORE retrying mutations (H2)."""
+    """Reconcile leftover exclusive claim slots under `<state_dir>/claims/` with full identity & authority checks (H2/H3/H5/M1)."""
     recovered: list[str] = []
-    present_norm_keys: set[str] = set()
+    declared_norm_keys = _extract_declared_dest_norm_keys(goal_doc)
+    # Build maps of explicit tombstones & present symlinks in current goal_doc for exact intent validation (H2/H3).
+    absent_files: dict[tuple[str, str], bool] = {}
+    absent_symlinks: dict[tuple[str, str], bool] = {}
+    present_symlink_targets: dict[str, str] = {}
     domains = goal_doc.get("domains") or {}
     for dom_name, dom in domains.items():
         if dom_name == "device-trust" or not isinstance(dom, Mapping):
@@ -2606,10 +2836,23 @@ def _reconcile_interrupted_claims(
         entries = dom.get("entries")
         if not isinstance(entries, Mapping):
             continue
-        for kind in ("file", "symlink"):
-            for p, body in (entries.get(kind) or {}).items():
-                if isinstance(p, str) and isinstance(body, Mapping) and body.get("state") == "present":
-                    present_norm_keys.add(_V11C.darwin_norm_key(p))
+        trees = entries.get("artifact-tree") or {}
+        for fpath, fbody in (entries.get("file") or {}).items():
+            if isinstance(fpath, str) and isinstance(fbody, Mapping) and fbody.get("state") == "absent":
+                absent_files[(dom_name, fpath)] = True
+        for spath, sbody in (entries.get("symlink") or {}).items():
+            if not isinstance(spath, str) or not isinstance(sbody, Mapping):
+                continue
+            if sbody.get("state") == "absent":
+                absent_symlinks[(dom_name, spath)] = True
+            elif sbody.get("state") == "present":
+                tgt = sbody.get("target") or {}
+                if isinstance(tgt, Mapping) and "tree" in tgt and tgt["tree"] in trees:
+                    tsha = trees[tgt["tree"]].get("sha256")
+                    if tsha in staged_trees:
+                        present_symlink_targets[spath] = f"{staged_trees[tsha].rstrip('/')}/{tgt['relpath']}"
+                elif isinstance(tgt, Mapping) and "dev_path" in tgt:
+                    present_symlink_targets[spath] = str(tgt["dev_path"])
 
     state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
     claims_dfd: int | None = None
@@ -2643,56 +2886,170 @@ def _reconcile_interrupted_claims(
                 create=False,
             )
             try:
+                slot_contents = sorted(os.listdir(slot_dfd))
+                # M1: Provably empty claim slot (crash right after mkdir or right after unlinking meta.json) recovers idempotently!
+                if not slot_contents:
+                    os.rmdir(slot_name, dir_fd=claims_dfd)
+                    _fsync_fd(claims_dfd)
+                    recovered.append(f"cleaned_empty:{slot_name}")
+                    continue
+                # M1: Only meta.json (no claimed entry — crash before rename or after entry unlink) cleans up safely!
+                if slot_contents == ["meta.json"]:
+                    _cleanup_claim_slot(claims_dfd, slot_name, slot_dfd)
+                    recovered.append(f"cleaned_meta:{slot_name}")
+                    continue
+
+                if "entry" not in slot_contents or "meta.json" not in slot_contents:
+                    raise V11Stage4Error(
+                        f"interrupted claim {slot_name!r} has incomplete or unexpected contents {slot_contents!r}",
+                        code="pending_claim_recovery_required",
+                    )
+
                 try:
-                    meta_raw = _read_regular_file_at_dfd(slot_dfd, "meta.json", max_bytes=8192, label=f"claims/{slot_name}/meta.json")
+                    meta_raw = _read_regular_file_at_dfd(
+                        slot_dfd, "meta.json", max_bytes=8192, label=f"claims/{slot_name}/meta.json"
+                    )
                     meta = json.loads(meta_raw.decode("utf-8"))
                 except (OSError, ValueError, V11Stage4Error) as exc:
                     raise V11Stage4Error(
                         f"interrupted claim {slot_name!r} has missing or corrupt meta.json: {exc}",
                         code="pending_claim_recovery_required",
                     ) from exc
-                if not isinstance(meta, dict) or meta.get("schema_version") != 1:
-                    raise V11Stage4Error(f"interrupted claim {slot_name!r} has invalid meta schema", code="pending_claim_recovery_required")
+                if not isinstance(meta, dict) or meta.get("schema_version") != 2:
+                    raise V11Stage4Error(
+                        f"interrupted claim {slot_name!r} has invalid or legacy meta schema",
+                        code="pending_claim_recovery_required",
+                    )
                 dest_path = meta.get("dest_path")
                 expected_kind = meta.get("expected_kind")
+                removal_intent = meta.get("removal_intent")
+                domain = meta.get("domain")
+                expected_dev = meta.get("expected_dev")
+                expected_ino = meta.get("expected_ino")
                 owner = meta.get("owner")
+                expected_target = meta.get("expected_target")
                 auth_allow_priv = bool(meta.get("allow_privileged", False))
                 if (
                     not isinstance(dest_path, str)
                     or not _V11C.is_valid_non_root_abs_path(dest_path)
                     or expected_kind not in ("reg", "symlink", "managed_gen_symlink")
+                    or removal_intent not in ("tombstone_file", "tombstone_symlink", "sweep_managed_symlink", "managed_symlink_update")
+                    or not isinstance(domain, str)
+                    or isinstance(expected_dev, bool)
+                    or not isinstance(expected_dev, int)
+                    or isinstance(expected_ino, bool)
+                    or not isinstance(expected_ino, int)
+                    or (expected_target is not None and not isinstance(expected_target, str))
                 ):
-                    raise V11Stage4Error(f"interrupted claim {slot_name!r} has invalid metadata", code="pending_claim_recovery_required")
+                    raise V11Stage4Error(
+                        f"interrupted claim {slot_name!r} has invalid identity/intent metadata",
+                        code="pending_claim_recovery_required",
+                    )
 
-                try:
-                    os.lstat("entry", dir_fd=slot_dfd)
-                    has_entry = True
-                except FileNotFoundError:
-                    has_entry = False
-
-                if not has_entry:
-                    # Claim was either never moved or already unlinked before crash; safe to finish slot cleanup.
-                    _cleanup_claim_slot(claims_dfd, slot_name, slot_dfd)
-                    recovered.append(f"cleaned:{dest_path}")
-                    continue
-
-                ok, _err_code = _inspect_claimed_object_matches_kind(
+                # H2: Re-verify BOTH (expected_dev, expected_ino) AND kind/target inside 0700 slot (exact parity with uninterrupted path)!
+                ok_identity, _err_code = _inspect_claimed_object_matches_kind(
                     slot_dfd,
                     "entry",
                     expected_kind=expected_kind,
                     state_dir=state_dir,
                     generations_root=generations_root,
+                    expected_dev=expected_dev,
+                    expected_ino=expected_ino,
+                    expected_target=expected_target,
                 )
-                still_removal_target = _V11C.darwin_norm_key(dest_path) not in present_norm_keys
-                if ok and still_removal_target:
+
+                still_authorized_to_unlink = False
+                if ok_identity:
+                    if removal_intent == "tombstone_file" and (domain, dest_path) in absent_files:
+                        cur_owner, cur_scope, cur_allow_priv = _resolve_tombstone_auth_from_map(
+                            tombstone_entries_map, domain, "file", dest_path, allow_privileged=allow_privileged
+                        )
+                        # H5: Enforce explicit privileged scope independently of pathname!
+                        if cur_scope == "ordinary" or allow_privileged:
+                            try:
+                                ph_chk = open_parent_nofollow_verified(
+                                    dest_path,
+                                    state_dir=state_dir,
+                                    owner=cur_owner,
+                                    pw_dir_resolver=pw_dir_resolver,
+                                    extra_state_dirs=extra_state_dirs,
+                                    allow_privileged=cur_allow_priv,
+                                    create_missing_parents=False,
+                                )
+                                os.close(ph_chk.dir_fd)
+                                still_authorized_to_unlink = True
+                            except V11Stage4Error:
+                                still_authorized_to_unlink = False
+                    elif removal_intent == "tombstone_symlink" and (domain, dest_path) in absent_symlinks:
+                        cur_owner, cur_scope, cur_allow_priv = _resolve_tombstone_auth_from_map(
+                            tombstone_entries_map, domain, "symlink", dest_path, allow_privileged=allow_privileged
+                        )
+                        if cur_scope == "ordinary" or allow_privileged:
+                            try:
+                                ph_chk = open_parent_nofollow_verified(
+                                    dest_path,
+                                    state_dir=state_dir,
+                                    owner=cur_owner,
+                                    pw_dir_resolver=pw_dir_resolver,
+                                    extra_state_dirs=extra_state_dirs,
+                                    allow_privileged=cur_allow_priv,
+                                    create_missing_parents=False,
+                                )
+                                os.close(ph_chk.dir_fd)
+                                still_authorized_to_unlink = True
+                            except V11Stage4Error:
+                                still_authorized_to_unlink = False
+                    elif removal_intent == "sweep_managed_symlink":
+                        norm_d = _V11C.darwin_norm_key(dest_path)
+                        if norm_d not in declared_norm_keys and norm_d in prev_by_norm:
+                            try:
+                                ph_chk = open_parent_nofollow_verified(
+                                    dest_path,
+                                    state_dir=state_dir,
+                                    owner=(prev_by_norm[norm_d].owner or None),
+                                    pw_dir_resolver=pw_dir_resolver,
+                                    extra_state_dirs=extra_state_dirs,
+                                    allow_privileged=allow_privileged,
+                                    create_missing_parents=False,
+                                )
+                                os.close(ph_chk.dir_fd)
+                                still_authorized_to_unlink = True
+                            except V11Stage4Error:
+                                still_authorized_to_unlink = False
+                    elif removal_intent == "managed_symlink_update":
+                        # H3: Only unlink claimed old symlink if live dest_path ALREADY points to the newly published target!
+                        exp_new_t = present_symlink_targets.get(dest_path)
+                        if exp_new_t is not None:
+                            try:
+                                ph_chk = open_parent_nofollow_verified(
+                                    dest_path,
+                                    state_dir=state_dir,
+                                    owner=owner if isinstance(owner, str) and owner else None,
+                                    pw_dir_resolver=pw_dir_resolver,
+                                    extra_state_dirs=extra_state_dirs,
+                                    allow_privileged=bool(allow_privileged and auth_allow_priv),
+                                    create_missing_parents=False,
+                                )
+                                try:
+                                    lst = os.lstat(ph_chk.leaf, dir_fd=ph_chk.dir_fd)
+                                    if stat.S_ISLNK(lst.st_mode) and os.readlink(ph_chk.leaf, dir_fd=ph_chk.dir_fd) == exp_new_t:
+                                        still_authorized_to_unlink = True
+                                except FileNotFoundError:
+                                    still_authorized_to_unlink = False
+                                finally:
+                                    os.close(ph_chk.dir_fd)
+                            except V11Stage4Error:
+                                still_authorized_to_unlink = False
+
+                if ok_identity and still_authorized_to_unlink:
                     os.unlink("entry", dir_fd=slot_dfd)
                     _fsync_fd(slot_dfd)
                     _cleanup_claim_slot(claims_dfd, slot_name, slot_dfd)
                     recovered.append(f"unlinked:{dest_path}")
                     continue
 
-                # Either the claimed object did NOT match expected_kind, or the new goal re-declared it present:
-                # restore via non-clobbering renameat_noreplace; if leaf was recreated, preserve & fail closed!
+                # Either identity did not match (swapped object), or current goal/privilege does not authorize deletion:
+                # restore via non-clobbering renameat_noreplace; if leaf is occupied or parent fails, PRESERVE & fail closed!
                 eff_allow_priv = bool(allow_privileged and auth_allow_priv)
                 try:
                     ph = open_parent_nofollow_verified(
@@ -2734,18 +3091,16 @@ def _claim_verify_and_unlink(
     handle: VerifiedParentHandle,
     *,
     expected_kind: str,  # "symlink" | "reg" | "managed_gen_symlink"
+    removal_intent: str = "tombstone_file",
+    domain: str = "",
     state_dir: Path,
     generations_root: Path | None = None,
     dest_label: str,
     owner: str | None = None,
+    authorized_scope: str = "privileged",
     allow_privileged: bool = False,
 ) -> bool:
-    """TOCTOU-safe conditional removal via exclusive `0700` `<state_dir>/claims/<slot>/` possession (H2).
-
-    Moves `handle.leaf` out of the shared parent into a private validator-owned `0700` claim slot on the
-    same filesystem (failing closed on `EXDEV` BEFORE moving), verifies type/inode/target strictly inside
-    the `0700` slot, and unlinks there (or restores via non-clobbering `_renameat_noreplace` on mismatch).
-    """
+    """TOCTOU-safe conditional removal via exclusive `0700` `<state_dir>/claims/<slot>/` possession (H2/M1)."""
     try:
         pre_st = os.lstat(handle.leaf, dir_fd=handle.dir_fd)
     except FileNotFoundError:
@@ -2802,15 +3157,20 @@ def _claim_verify_and_unlink(
             label=f"claims/{slot_name}",
             create=False,
         )
-        # Persist recovery metadata durably BEFORE moving the live entry into the exclusive 0700 slot!
+        # H2: Persist exact pre-claim (dev, ino) & removal intent durably BEFORE moving the live entry!
         meta_bytes = (
             json.dumps(
                 {
-                    "schema_version": 1,
+                    "schema_version": 2,
                     "dest_path": dest_label,
                     "leaf": handle.leaf,
                     "expected_kind": expected_kind,
+                    "removal_intent": removal_intent,
+                    "domain": domain,
+                    "expected_dev": pre_st.st_dev,
+                    "expected_ino": pre_st.st_ino,
                     "owner": owner,
+                    "authorized_scope": authorized_scope,
                     "allow_privileged": bool(allow_privileged),
                 },
                 sort_keys=True,
@@ -2820,10 +3180,9 @@ def _claim_verify_and_unlink(
         )
         _atomic_write_bytes_at_dfd(slot_dfd, "meta.json", meta_bytes, mode=0o600)
 
+        # M1: Separate os.rename from subsequent fsync so moved_into_slot is True IMMEDIATELY on successful move!
         try:
             os.rename(handle.leaf, "entry", src_dir_fd=handle.dir_fd, dst_dir_fd=slot_dfd)
-            _fsync_fd(slot_dfd)
-            _fsync_fd(handle.dir_fd)
             moved_into_slot = True
         except FileNotFoundError:
             _cleanup_claim_slot(claims_dfd, slot_name, slot_dfd)
@@ -2836,6 +3195,9 @@ def _claim_verify_and_unlink(
                     code="cross_device_unsupported",
                 ) from exc
             raise V11Stage4Error(f"cannot claim {dest_label!r} into private slot: {exc}", code="io_error") from exc
+
+        _fsync_fd(slot_dfd)
+        _fsync_fd(handle.dir_fd)
 
         # Strictly inside validator-owned 0700 slot_dfd (no co-writer possible!), verify & unlink or restore!
         ok, err_code = _inspect_claimed_object_matches_kind(
@@ -2861,14 +3223,154 @@ def _claim_verify_and_unlink(
     except V11Stage4Error:
         raise
     except OSError as exc:
+        # M1: NEVER delete meta.json while "entry" is still inside slot_dfd; preserve journal for recovery!
         if moved_into_slot and slot_dfd is not None and claims_dfd is not None:
             restored, _rerr = _renameat_noreplace(slot_dfd, "entry", handle.dir_fd, handle.leaf)
             if restored:
                 try:
+                    _fsync_fd(handle.dir_fd)
                     _cleanup_claim_slot(claims_dfd, slot_name, slot_dfd)
                 except OSError:
                     pass
         raise V11Stage4Error(f"conditional unlink failed for {dest_label!r}: {exc}", code="io_error") from exc
+    finally:
+        for fd in (slot_dfd, claims_dfd, state_dfd):
+            if fd is not None:
+                os.close(fd)
+
+
+def _replace_managed_symlink_via_claim(
+    handle: VerifiedParentHandle,
+    *,
+    work_dfd: int,
+    tmp_lnk: str,
+    live_st: os.stat_result,
+    expected_kind: str,  # "managed_gen_symlink" | "symlink"
+    expected_old_target: str | None,
+    domain: str,
+    state_dir: Path,
+    generations_root: Path | None,
+    dest_label: str,
+    owner: str,
+    allow_privileged: bool,
+) -> None:
+    """Update an observed managed/same-target symlink under `refuse`/`backup` without clobbering concurrent occupants (H3).
+
+    1. Claim the observed old symlink (`(live_st.st_dev, live_st.st_ino)`) into a private `0700` claim slot.
+    2. Verify inside the `0700` slot that it is STILL the observed symlink; if swapped before claim, restore non-clobbering & fail closed.
+    3. Publish `work_dfd / tmp_lnk` -> `handle.dir_fd / handle.leaf` with `_renameat_noreplace_strict`.
+    4. Only unlink the claimed old symlink AFTER no-replace publication succeeds; on `EEXIST` conflict, preserve BOTH the claim and the newer occupant!
+    """
+    state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+    if handle.parent_dev != state_st.st_dev:
+        os.close(state_dfd)
+        raise V11Stage4Error(
+            f"symlink destination {dest_label!r} is on a different filesystem than state_dir (EXDEV)",
+            code="cross_device_unsupported",
+        )
+    claims_dfd: int | None = None
+    slot_dfd: int | None = None
+    slot_name = f"claim-{os.getpid()}-{secrets.token_hex(12)}"
+    moved_into_slot = False
+    published = False
+    try:
+        claims_dfd, _cst = _open_or_create_subdir_at_dfd(
+            state_dfd,
+            "claims",
+            mode=0o700,
+            expected_dev=state_st.st_dev,
+            expected_mnt_id=state_mnt,
+            label="claims",
+            create=True,
+        )
+        os.mkdir(slot_name, 0o700, dir_fd=claims_dfd)
+        _fsync_fd(claims_dfd)
+        slot_dfd, _sst = _open_or_create_subdir_at_dfd(
+            claims_dfd,
+            slot_name,
+            mode=0o700,
+            expected_dev=state_st.st_dev,
+            expected_mnt_id=state_mnt,
+            label=f"claims/{slot_name}",
+            create=False,
+        )
+        meta_bytes = (
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "dest_path": dest_label,
+                    "leaf": handle.leaf,
+                    "expected_kind": expected_kind,
+                    "removal_intent": "managed_symlink_update",
+                    "domain": domain,
+                    "expected_dev": live_st.st_dev,
+                    "expected_ino": live_st.st_ino,
+                    "expected_target": expected_old_target,
+                    "owner": owner,
+                    "authorized_scope": "privileged" if allow_privileged else "ordinary",
+                    "allow_privileged": bool(allow_privileged),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            + b"\n"
+        )
+        _atomic_write_bytes_at_dfd(slot_dfd, "meta.json", meta_bytes, mode=0o600)
+
+        try:
+            os.rename(handle.leaf, "entry", src_dir_fd=handle.dir_fd, dst_dir_fd=slot_dfd)
+            moved_into_slot = True
+        except FileNotFoundError:
+            _cleanup_claim_slot(claims_dfd, slot_name, slot_dfd)
+            # Entry vanished concurrently; publish strictly with no-replace!
+            _renameat_noreplace_strict(work_dfd, tmp_lnk, handle.dir_fd, handle.leaf, label=dest_label)
+            return
+        except OSError as exc:
+            _cleanup_claim_slot(claims_dfd, slot_name, slot_dfd)
+            if exc.errno == errno.EXDEV:
+                raise V11Stage4Error(
+                    f"symlink destination {dest_label!r} crosses mount boundary (EXDEV)",
+                    code="cross_device_unsupported",
+                ) from exc
+            raise V11Stage4Error(f"cannot claim old symlink {dest_label!r}: {exc}", code="io_error") from exc
+
+        _fsync_fd(slot_dfd)
+        _fsync_fd(handle.dir_fd)
+
+        ok, _err_code = _inspect_claimed_object_matches_kind(
+            slot_dfd,
+            "entry",
+            expected_kind=expected_kind,
+            state_dir=state_dir,
+            generations_root=generations_root,
+            expected_dev=live_st.st_dev,
+            expected_ino=live_st.st_ino,
+            expected_target=expected_old_target,
+        )
+        if not ok:
+            restored, _rerr = _renameat_noreplace(slot_dfd, "entry", handle.dir_fd, handle.leaf)
+            _fsync_fd(handle.dir_fd)
+            if restored:
+                _cleanup_claim_slot(claims_dfd, slot_name, slot_dfd)
+            raise V11Stage4Error(
+                f"concurrent occupant swap detected at symlink {dest_label!r} before update",
+                code="unmanaged_target_conflict",
+            )
+
+        # H3: Publish new symlink strictly with no-replace! If a newer occupant appeared, preserve BOTH!
+        _renameat_noreplace_strict(work_dfd, tmp_lnk, handle.dir_fd, handle.leaf, label=dest_label)
+        published = True
+        _fsync_fd(handle.dir_fd)
+        _fsync_fd(work_dfd)
+
+        os.unlink("entry", dir_fd=slot_dfd)
+        _fsync_fd(slot_dfd)
+        _cleanup_claim_slot(claims_dfd, slot_name, slot_dfd)
+    except BaseException:
+        if moved_into_slot and not published:
+            # Leave slot intact if a newer occupant exists at handle.leaf (do NOT clobber newer occupant or delete claim!).
+            pass
+        raise
     finally:
         for fd in (slot_dfd, claims_dfd, state_dfd):
             if fd is not None:
@@ -2979,22 +3481,47 @@ def apply_v11_user_entries(
             else {"schema_version": 1, "entries": {}}
         )
     )
+    if tombstone_context is not None:
+        validate_v11_tombstone_context(
+            tombstone_context,
+            goal_doc,
+            pw_dir_resolver=eff_pw,
+            extra_state_dirs=all_extra,
+        )
     tombstone_entries_map = eff_tombstone_ctx.get("entries") if isinstance(eff_tombstone_ctx, Mapping) else {}
     if not isinstance(tombstone_entries_map, Mapping):
         tombstone_entries_map = {}
 
-    # H2: Reconcile any interrupted exclusive claims under `<state_dir>/claims/` BEFORE retrying mutations!
+    # M2: Verify external `generations_root` owner binding BEFORE the first mutation (claim recovery, activation, sweep, ledger, or GC)!
+    verified_gens_identity: tuple[int, int, int | None] | None = None
+    if generations_root is not None:
+        pre_s_dfd, pre_s_st, _pre_s_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+        pre_g_dfd: int | None = None
+        try:
+            pre_g_dfd, pre_g_st, pre_g_mnt = _open_trusted_root_dfd(generations_root, label="generations_root")
+            verify_external_generations_root_owner(pre_g_dfd, state_dir, pre_s_st, generations_root=generations_root)
+            verified_gens_identity = (pre_g_st.st_dev, pre_g_st.st_ino, pre_g_mnt)
+        finally:
+            if pre_g_dfd is not None:
+                os.close(pre_g_dfd)
+            os.close(pre_s_dfd)
+
+    prev_rows = read_managed_links_ledger(state_dir)
+    prev_by_norm = {_V11C.darwin_norm_key(r.dest_path): r for r in prev_rows}
+
+    # H2/H5/M1: Reconcile any interrupted exclusive claims under `<state_dir>/claims/` BEFORE retrying mutations!
     recovered_claims = _reconcile_interrupted_claims(
         state_dir,
         goal_doc,
+        tombstone_entries_map=tombstone_entries_map,
+        prev_by_norm=prev_by_norm,
+        staged_trees=staged_trees,
         generations_root=generations_root,
         pw_dir_resolver=eff_pw,
         extra_state_dirs=all_extra,
         allow_privileged=allow_privileged,
     )
 
-    prev_rows = read_managed_links_ledger(state_dir)
-    prev_by_norm = {_V11C.darwin_norm_key(r.dest_path): r for r in prev_rows}
     live_ledger_by_norm: dict[str, ManagedLinkRow] = dict(prev_by_norm)
 
     backups_created: list[dict[str, str]] = []
@@ -3008,20 +3535,10 @@ def apply_v11_user_entries(
 
     domains = goal_doc.get("domains") or {}
 
-    def _resolve_tombstone_auth(dom_n: str, kind_n: str, dest_p: str) -> tuple[str | None, bool]:
-        """Return `(owner_for_check, entry_allow_privileged)` for an explicit tombstone (H4)."""
-        d_m = tombstone_entries_map.get(dom_n)
-        k_m = d_m.get(kind_n) if isinstance(d_m, Mapping) else None
-        tinfo = k_m.get(dest_p) if isinstance(k_m, Mapping) else None
-        if isinstance(tinfo, Mapping):
-            raw_prev_owner = tinfo.get("previous_owner")
-            prev_owner = raw_prev_owner if isinstance(raw_prev_owner, str) and raw_prev_owner else None
-            if tinfo.get("authorized_scope") == "ordinary" and prev_owner is not None:
-                # Ordinary present->absent tombstone: permitted under restricted mode AND barred from privileged escalation!
-                return prev_owner, False
-            return prev_owner, allow_privileged
-        # Ownerless / first-adoption tombstone without ordinary prior context remains privileged!
-        return None, allow_privileged
+    def _resolve_tombstone_auth(dom_n: str, kind_n: str, dest_p: str) -> tuple[str | None, str, bool]:
+        return _resolve_tombstone_auth_from_map(
+            tombstone_entries_map, dom_n, kind_n, dest_p, allow_privileged=allow_privileged
+        )
 
     state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
     work_dfd: int | None = None
@@ -3053,6 +3570,7 @@ def apply_v11_user_entries(
             # 1a. Regular files & file tombstones
             for fpath, fbody in sorted(files.items()):
                 st_val = fbody["state"]
+                tomb_scope = "privileged"
                 if st_val == "present":
                     owner: str | None = fbody.get("owner")
                     group: str | None = fbody.get("group")
@@ -3062,7 +3580,13 @@ def apply_v11_user_entries(
                     target_uid, target_gid = eff_og(owner, group)
                     entry_allow_priv = allow_privileged
                 else:
-                    owner, entry_allow_priv = _resolve_tombstone_auth(dom_name, "file", fpath)
+                    owner, tomb_scope, entry_allow_priv = _resolve_tombstone_auth(dom_name, "file", fpath)
+                    # H5: Enforce explicit privileged scope independently of pathname classification!
+                    if tomb_scope == "privileged" and not allow_privileged:
+                        raise V11Stage4Error(
+                            f"file tombstone {fpath!r} requires privileged scope while allow_privileged=False",
+                            code="privileged_tombstone_refused",
+                        )
                     group = None
                     target_uid = None
                     target_gid = None
@@ -3083,14 +3607,17 @@ def apply_v11_user_entries(
                     raise
                 try:
                     if st_val == "absent":
-                        # H2/H4: Exclusive 0700 claim-verify-unlink for file tombstone!
+                        # H2/H4/H5: Exclusive 0700 claim-verify-unlink for file tombstone!
                         if _claim_verify_and_unlink(
                             handle,
                             expected_kind="reg",
+                            removal_intent="tombstone_file",
+                            domain=dom_name,
                             state_dir=state_dir,
                             generations_root=generations_root,
                             dest_label=fpath,
                             owner=owner,
+                            authorized_scope=tomb_scope,
                             allow_privileged=entry_allow_priv,
                         ):
                             tombstones_removed.append(fpath)
@@ -3127,8 +3654,9 @@ def apply_v11_user_entries(
                             bpath = _backup_displaced_entry(state_dir, handle, fpath, now=now_dt)
                             backups_created.append({"source": fpath, "backup": bpath})
                         elif stat.S_ISREG(live_st.st_mode):
-                            # H1: Open ONE O_NOFOLLOW|O_NONBLOCK fd, verify identity+nlink==1, hash on THAT fd,
-                            # and apply fchown/fchmod on THAT SAME fd (never reopen by name)!
+                            # H1 + H4: Open ONE O_NOFOLLOW|O_NONBLOCK fd, verify identity+nlink==1, hash on THAT fd.
+                            # NEVER in-place fchown/fchmod when changing uid/gid OR withdrawing ANY write bit (0o222),
+                            # because open writable fds from a prior principal survive POSIX chown/chmod!
                             open_flags = _O_FILE_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
                             matched_fast_path = False
                             try:
@@ -3162,11 +3690,28 @@ def apply_v11_user_entries(
                                             and fst_post.st_nlink == 1
                                             and hmac.compare_digest(hasher.hexdigest(), bhex)
                                         ):
-                                            if (
-                                                fst_post.st_uid != target_uid
-                                                or fst_post.st_gid != target_gid
-                                                or (fst_post.st_mode & 0o7777) != mode_int
-                                            ):
+                                            same_owner_group = (
+                                                fst_post.st_uid == target_uid and fst_post.st_gid == target_gid
+                                            )
+                                            cur_mode = fst_post.st_mode & 0o7777
+                                            withdraws_write = bool((cur_mode & 0o222) & ~(mode_int & 0o222))
+                                            if same_owner_group and cur_mode == mode_int:
+                                                # Fully converged; verify binding unchanged and skip mutation.
+                                                try:
+                                                    bind_st = os.lstat(handle.leaf, dir_fd=handle.dir_fd)
+                                                except OSError as exc:
+                                                    raise V11Stage4Error(
+                                                        f"file binding at {fpath!r} vanished concurrently: {exc}",
+                                                        code="integrity_error",
+                                                    ) from exc
+                                                if bind_st.st_dev != fst.st_dev or bind_st.st_ino != fst.st_ino:
+                                                    raise V11Stage4Error(
+                                                        f"file binding at {fpath!r} was replaced concurrently",
+                                                        code="integrity_error",
+                                                    )
+                                                matched_fast_path = True
+                                            elif same_owner_group and not withdraws_write:
+                                                # Safe non-withdrawing mode update on same owner/group inode.
                                                 _apply_ownership_and_mode_on_fd(
                                                     ffd_live,
                                                     target_uid=target_uid,
@@ -3177,20 +3722,21 @@ def apply_v11_user_entries(
                                                     expected_ino=fst.st_ino,
                                                 )
                                                 _fsync_fd(ffd_live)
-                                            # Verify directory entry STILL binds this exact verified inode!
-                                            try:
-                                                bind_st = os.lstat(handle.leaf, dir_fd=handle.dir_fd)
-                                            except OSError as exc:
-                                                raise V11Stage4Error(
-                                                    f"file binding at {fpath!r} vanished concurrently: {exc}",
-                                                    code="integrity_error",
-                                                ) from exc
-                                            if bind_st.st_dev != fst.st_dev or bind_st.st_ino != fst.st_ino:
-                                                raise V11Stage4Error(
-                                                    f"file binding at {fpath!r} was replaced concurrently",
-                                                    code="integrity_error",
-                                                )
-                                            matched_fast_path = True
+                                                try:
+                                                    bind_st = os.lstat(handle.leaf, dir_fd=handle.dir_fd)
+                                                except OSError as exc:
+                                                    raise V11Stage4Error(
+                                                        f"file binding at {fpath!r} vanished concurrently: {exc}",
+                                                        code="integrity_error",
+                                                    ) from exc
+                                                if bind_st.st_dev != fst.st_dev or bind_st.st_ino != fst.st_ino:
+                                                    raise V11Stage4Error(
+                                                        f"file binding at {fpath!r} was replaced concurrently",
+                                                        code="integrity_error",
+                                                    )
+                                                matched_fast_path = True
+                                            # Else (H4): ownership changed or write bits withdrawn -> fall through
+                                            # to stage authenticated bytes on a fresh private inode under conflict_policy!
                                 finally:
                                     os.close(ffd_live)
                             if matched_fast_path:
@@ -3261,6 +3807,7 @@ def apply_v11_user_entries(
             # 1b. Symlinks & explicit symlink tombstones (G-6: removes symlinks ONLY!)
             for spath, sbody in sorted(symlinks.items()):
                 st_val = sbody["state"]
+                tomb_scope_s = "privileged"
                 if st_val == "present":
                     owner = sbody.get("owner")
                     group = sbody.get("group")
@@ -3268,7 +3815,13 @@ def apply_v11_user_entries(
                     target_uid, target_gid = eff_og(owner, group)
                     entry_allow_priv = allow_privileged
                 else:
-                    owner, entry_allow_priv = _resolve_tombstone_auth(dom_name, "symlink", spath)
+                    owner, tomb_scope_s, entry_allow_priv = _resolve_tombstone_auth(dom_name, "symlink", spath)
+                    # H5: Enforce explicit privileged scope independently of pathname classification!
+                    if tomb_scope_s == "privileged" and not allow_privileged:
+                        raise V11Stage4Error(
+                            f"symlink tombstone {spath!r} requires privileged scope while allow_privileged=False",
+                            code="privileged_tombstone_refused",
+                        )
                     group = None
                     target_uid = None
                     target_gid = None
@@ -3289,14 +3842,17 @@ def apply_v11_user_entries(
                     raise
                 try:
                     if st_val == "absent":
-                        # H2/H4: Exclusive 0700 claim-verify-unlink for G-6 symlink tombstone!
+                        # H2/H4/H5: Exclusive 0700 claim-verify-unlink for G-6 symlink tombstone!
                         if _claim_verify_and_unlink(
                             handle,
                             expected_kind="symlink",
+                            removal_intent="tombstone_symlink",
+                            domain=dom_name,
                             state_dir=state_dir,
                             generations_root=generations_root,
                             dest_label=spath,
                             owner=owner,
+                            authorized_scope=tomb_scope_s,
                             allow_privileged=entry_allow_priv,
                         ):
                             tombstones_removed.append(spath)
@@ -3311,6 +3867,14 @@ def apply_v11_user_entries(
                         relpath = tgt["relpath"]
                         tsha = trees[tid]["sha256"]
                         gen_dir = staged_trees[tsha].rstrip("/")
+                        # M2: Confirm external generations_root identity has not diverged before publishing tree symlink!
+                        if generations_root is not None and verified_gens_identity is not None:
+                            cur_g_st = os.lstat(os.fspath(generations_root))
+                            if (cur_g_st.st_dev, cur_g_st.st_ino) != verified_gens_identity[:2]:
+                                raise V11Stage4Error(
+                                    f"external generations_root {generations_root!r} identity diverged concurrently",
+                                    code="generations_root_owner_mismatch",
+                                )
                         # M2: Resolve real primary + supplementary gids for `owner` (NEVER assume signed symlink group!)
                         owner_gids = eff_ugids(owner, target_uid)
                         trav_ok, trav_reason = _check_user_can_traverse_path(
@@ -3335,7 +3899,10 @@ def apply_v11_user_entries(
                     except FileNotFoundError:
                         live_st = None
 
-                    allow_replace_existing = cp == "overwrite"
+                    # H3: Under refuse/backup, managed/same-target symlink updates MUST claim+verify the observed old
+                    # symlink and publish via no-replace rather than calling overwriting os.replace!
+                    claim_update_kind: str | None = None
+                    claim_update_old_target: str | None = None
                     if live_st is not None:
                         if stat.S_ISDIR(live_st.st_mode):
                             if cp == "overwrite":
@@ -3358,15 +3925,18 @@ def apply_v11_user_entries(
                                         new_ledger_rows.append(row)
                                         live_ledger_by_norm[norm_s] = row
                                     continue
-                                # H1: Target matches, only ownership differs — NEVER chown by name in shared parent!
-                                # Stage a newly owned symlink in private 0700 work_dfd and atomically replace.
-                                allow_replace_existing = True
+                                # H1/H3: Target matches, only ownership differs — stage privately & claim-update under refuse/backup!
+                                if cp in ("refuse", "backup"):
+                                    claim_update_kind = "symlink"
+                                    claim_update_old_target = expected_target
                             else:
                                 double_locked = norm_s in prev_by_norm and is_target_inside_generations_root(
                                     live_target, state_dir, generations_root=generations_root
                                 )
                                 if double_locked:
-                                    allow_replace_existing = True
+                                    if cp in ("refuse", "backup"):
+                                        claim_update_kind = "managed_gen_symlink"
+                                        claim_update_old_target = live_target
                                 else:
                                     if cp == "refuse":
                                         raise V11Stage4Error(
@@ -3397,7 +3967,7 @@ def apply_v11_user_entries(
                         live_ledger_by_norm[norm_s] = planned_row
                         write_managed_links_ledger(state_dir, list(live_ledger_by_norm.values()))
 
-                    # H1/H2: Create & chown symlink strictly inside private 0700 `<state_dir>/work/`, then publish!
+                    # H1/H2/H3: Create & chown symlink strictly inside private 0700 `<state_dir>/work/`, then publish!
                     tmp_lnk = f".tendcf-lnk-{os.getpid()}-{secrets.token_hex(12)}"
                     os.symlink(expected_target, tmp_lnk, dir_fd=work_dfd)
                     try:
@@ -3410,13 +3980,31 @@ def apply_v11_user_entries(
                             label=spath,
                         )
                         _fsync_fd(work_dfd)
-                        if allow_replace_existing:
+                        if cp == "overwrite":
                             os.replace(tmp_lnk, handle.leaf, src_dir_fd=work_dfd, dst_dir_fd=handle.dir_fd)
+                            _fsync_fd(handle.dir_fd)
+                            _fsync_fd(work_dfd)
+                        elif claim_update_kind is not None:
+                            assert live_st is not None
+                            _replace_managed_symlink_via_claim(
+                                handle,
+                                work_dfd=work_dfd,
+                                tmp_lnk=tmp_lnk,
+                                live_st=live_st,
+                                expected_kind=claim_update_kind,
+                                expected_old_target=claim_update_old_target,
+                                domain=dom_name,
+                                state_dir=state_dir,
+                                generations_root=generations_root,
+                                dest_label=spath,
+                                owner=owner,
+                                allow_privileged=entry_allow_priv,
+                            )
                         else:
                             # H2: Absence is required under refuse/backup — MUST use atomic no-replace rename!
                             _renameat_noreplace_strict(work_dfd, tmp_lnk, handle.dir_fd, handle.leaf, label=spath)
-                        _fsync_fd(handle.dir_fd)
-                        _fsync_fd(work_dfd)
+                            _fsync_fd(handle.dir_fd)
+                            _fsync_fd(work_dfd)
                     except BaseException:
                         try:
                             os.unlink(tmp_lnk, dir_fd=work_dfd)
@@ -3480,10 +4068,13 @@ def apply_v11_user_entries(
                 removed = _claim_verify_and_unlink(
                     handle,
                     expected_kind="managed_gen_symlink",
+                    removal_intent="sweep_managed_symlink",
+                    domain=old_row.domain,
                     state_dir=state_dir,
                     generations_root=generations_root,
                     dest_label=old_row.dest_path,
                     owner=(old_row.owner or None),
+                    authorized_scope="privileged" if allow_privileged else "ordinary",
                     allow_privileged=allow_privileged,
                 )
                 if removed:
@@ -3499,7 +4090,7 @@ def apply_v11_user_entries(
         finally:
             os.close(handle.dir_fd)
 
-    # Phase 3: Commit active + retained-unresolved ledger rows & GC unreferenced generations/blobs (H8/M1/M3)!
+    # Phase 3: Commit active + retained-unresolved ledger rows & GC unreferenced generations/blobs (H8/M1/M2/M3)!
     final_ledger_rows = list(new_ledger_rows) + retained_unresolved_rows
     write_managed_links_ledger(state_dir, final_ledger_rows)
     if skip_gc:
@@ -3516,6 +4107,7 @@ def apply_v11_user_entries(
             keep_blob_shas=set(keep_blobs.keys()) | set(gc_keep_hashes),
             keep_tree_shas=set(keep_trees.keys()) | set(gc_keep_hashes) | unresolved_tree_shas,
             generations_root=generations_root,
+            expected_gens_identity=verified_gens_identity,
         )
         gc_result = {"skipped": False, **gc_res}
 
@@ -3540,8 +4132,9 @@ def gc_v11_content_store(
     keep_blob_shas: Collection[str],
     keep_tree_shas: Collection[str],
     generations_root: Path | None = None,
+    expected_gens_identity: tuple[int, int, int | None] | None = None,
 ) -> dict[str, list[str]]:
-    """Mount-aware, descriptor-only GC of unreferenced generations, trees, and blobs (H3/H5/H8)."""
+    """Mount-aware, descriptor-only GC of unreferenced generations, trees, and blobs (H3/H5/H8/M2)."""
     keep_blob_hex = {s.split(":", 1)[1] if ":" in s else s for s in keep_blob_shas}
     keep_tree_hex = {s.split(":", 1)[1] if ":" in s else s for s in keep_tree_shas}
     removed_gens: list[str] = []
@@ -3549,10 +4142,15 @@ def gc_v11_content_store(
 
     state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
     try:
-        # 1. Generations GC (H3: verify exclusive ownership binding BEFORE destructive collection on external generations_root!)
+        # 1. Generations GC (H3/M2: verify exclusive ownership & pinned identity BEFORE destructive collection!)
         if generations_root is not None and os.path.isdir(os.fspath(generations_root)):
             g_dfd, g_st, g_mnt = _open_trusted_root_dfd(generations_root, label="generations_root")
             try:
+                if expected_gens_identity is not None and (g_st.st_dev, g_st.st_ino, g_mnt) != expected_gens_identity:
+                    raise V11Stage4Error(
+                        f"external generations_root {generations_root!r} identity changed before GC",
+                        code="generations_root_owner_mismatch",
+                    )
                 verify_external_generations_root_owner(g_dfd, state_dir, state_st, generations_root=generations_root)
                 for name in sorted(os.listdir(g_dfd)):
                     m = GEN_DIR_BASENAME_RE.match(name)

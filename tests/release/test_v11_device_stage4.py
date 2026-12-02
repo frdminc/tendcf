@@ -1885,14 +1885,20 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             slot.mkdir(mode=0o700)
             claimed_victim = home / "restored-after-crash.txt"
             (slot / "entry").write_bytes(b"precious-user-file\n")
+            ent_st = os.lstat(slot / "entry")
             (slot / "meta.json").write_text(
                 json.dumps(
                     {
-                        "schema_version": 1,
+                        "schema_version": 2,
                         "dest_path": os.fspath(claimed_victim),
                         "leaf": claimed_victim.name,
                         "expected_kind": "symlink",  # mismatch -> must restore non-clobbering!
+                        "removal_intent": "tombstone_symlink",
+                        "domain": "dotfiles",
+                        "expected_dev": ent_st.st_dev,
+                        "expected_ino": ent_st.st_ino,
                         "owner": CUR_USER,
+                        "authorized_scope": "privileged",
                         "allow_privileged": True,
                     }
                 ),
@@ -2043,7 +2049,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
                             allow_privileged=False,
                             now=NOW,
                         )
-                    self.assertEqual(cm_ol.exception.code, "aliased_privileged_path")
+                    self.assertEqual(cm_ol.exception.code, "privileged_tombstone_refused")
                     self.assertTrue(ownerless_f.exists())
 
                     # M1: Corrupt a retained older generation's goal.json -> apply_v11_user_state MUST skip GC & return incomplete!
@@ -2126,6 +2132,382 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             self.assertTrue(tstats["truncated"])
             self.assertTrue(ann_m6["briefing_truncated"])
             self.assertTrue(any("briefing-truncated" in ln for ln in sum_m6), sum_m6)
+
+    def test_r3_astra_h1_h2_h3_h4_h5_m1_m2_m3_m4_m5_m6_hardening(self) -> None:
+        kr = _make_tuf_keyring()
+        pol = _build_tar({"promises.cf": (0o644, b"# ok\n")}, prefix="policy/")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            home = root / "home"
+            home.mkdir()
+            (state / "blobs").mkdir(mode=0o700)
+            b1 = b"same-content\n"
+            b1_sha = _sha256_pref(b1)
+            b1_path = state / "blobs" / f"sha256-{b1_sha.split(':', 1)[1]}"
+            b1_path.write_bytes(b1)
+
+            # H2: Interrupted claim with mismatched (dev, ino) OR merely omitted regular file MUST restore, NEVER delete!
+            claims_dir = state / "claims"
+            claims_dir.mkdir(mode=0o700)
+            slot_swap = claims_dir / "claim-swapped-ino"
+            slot_swap.mkdir(mode=0o700)
+            swapped_dest = home / "swapped-reg.txt"
+            (slot_swap / "entry").write_bytes(b"concurrent-replacement\n")
+            sw_st = os.lstat(slot_swap / "entry")
+            (slot_swap / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "dest_path": os.fspath(swapped_dest),
+                        "leaf": swapped_dest.name,
+                        "expected_kind": "reg",
+                        "removal_intent": "tombstone_file",
+                        "domain": "dotfiles",
+                        "expected_dev": sw_st.st_dev,
+                        "expected_ino": sw_st.st_ino + 999999,  # mismatched inode!
+                        "owner": CUR_USER,
+                        "authorized_scope": "privileged",
+                        "allow_privileged": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Also create a provably empty slot (M1: must clean idempotently without stranding!)
+            (claims_dir / "claim-empty-after-mkdir").mkdir(mode=0o700)
+            rep_h2 = _V11S4.apply_v11_user_entries(
+                state,
+                _build_v11_goal(policy_tar_bytes=pol, files={os.fspath(swapped_dest): {"state": "absent"}}),
+                staged_blobs={},
+                staged_trees={},
+                now=NOW,
+            )
+            self.assertIn(f"restored:{swapped_dest}", rep_h2["recovered_claims"])
+            self.assertIn("cleaned_empty:claim-empty-after-mkdir", rep_h2["recovered_claims"])
+            # Wait: after restoring swapped_dest, Phase 1 saw state=='absent' and removed it; test omitted-file case separately!
+            slot_omit = claims_dir / "claim-omitted-reg"
+            slot_omit.mkdir(mode=0o700)
+            omitted_dest = home / "omitted-reg.txt"
+            (slot_omit / "entry").write_bytes(b"do-not-delete-on-omit\n")
+            om_st = os.lstat(slot_omit / "entry")
+            (slot_omit / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "dest_path": os.fspath(omitted_dest),
+                        "leaf": omitted_dest.name,
+                        "expected_kind": "reg",
+                        "removal_intent": "tombstone_file",
+                        "domain": "dotfiles",
+                        "expected_dev": om_st.st_dev,
+                        "expected_ino": om_st.st_ino,
+                        "owner": CUR_USER,
+                        "authorized_scope": "privileged",
+                        "allow_privileged": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep_omit = _V11S4.apply_v11_user_entries(
+                state, _build_v11_goal(policy_tar_bytes=pol), staged_blobs={}, staged_trees={}, now=NOW
+            )
+            self.assertEqual(rep_omit["recovered_claims"], [f"restored:{omitted_dest}"])
+            self.assertEqual(omitted_dest.read_bytes(), b"do-not-delete-on-omit\n")
+
+            # H3: Managed symlink update under refuse MUST NOT clobber a concurrent new occupant!
+            t_old = _build_tar({"a/f.txt": (0o644, b"old")})
+            t_new = _build_tar({"a/f.txt": (0o644, b"new")})
+            sha_old, sha_new = _sha256_pref(t_old), _sha256_pref(t_new)
+            g_old = _V11S4.extract_tree_to_generation_dir(
+                state,
+                _V11S4.parse_and_validate_tree_archive(t_old, expected_sha256=sha_old, expected_file_count=1, expected_total_bytes=len(t_old)),
+            )
+            g_new = _V11S4.extract_tree_to_generation_dir(
+                state,
+                _V11S4.parse_and_validate_tree_archive(t_new, expected_sha256=sha_new, expected_file_count=1, expected_total_bytes=len(t_new)),
+            )
+            sym_h3 = home / "managed-h3"
+            sym_h3.symlink_to(f"{g_old}/a")
+            _V11S4.write_managed_links_ledger(
+                state, [_V11S4.ManagedLinkRow(os.fspath(sym_h3), "dotfiles", "sk", sha_old, "a", f"{g_old}/a", CUR_USER)]
+            )
+            goal_h3 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                trees={"sk": {"state": "present", "sha256": sha_new, "file_count": 1, "total_bytes": len(t_new)}},
+                symlinks={
+                    os.fspath(sym_h3): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "conflict_policy": "refuse",
+                        "target": {"tree": "sk", "relpath": "a"},
+                    }
+                },
+            )
+            orig_nr = _V11S4._renameat_noreplace
+            def _inject_new_occupant(src_dfd, src, dst_dfd, dst):
+                # Simulate concurrent user writing a regular file right after old symlink was claimed!
+                sym_h3.write_bytes(b"new-user-occupant\n")
+                return orig_nr(src_dfd, src, dst_dfd, dst)
+            with mock.patch.object(_V11S4, "_renameat_noreplace", side_effect=_inject_new_occupant):
+                with self.assertRaises(_V11S4.V11Stage4Error) as cm_h3:
+                    _V11S4.apply_v11_user_entries(state, goal_h3, staged_blobs={}, staged_trees={sha_new: os.fspath(g_new)}, now=NOW)
+            self.assertEqual(cm_h3.exception.code, "unmanaged_target_conflict")
+            self.assertFalse(sym_h3.is_symlink())
+            self.assertEqual(sym_h3.read_bytes(), b"new-user-occupant\n")
+            # Claimed old symlink is preserved in claims/ (not silently lost)!
+            leftover_slots = [p for p in (state / "claims").iterdir() if p.name.startswith("claim-")]
+            self.assertEqual(len(leftover_slots), 1)
+            self.assertTrue((leftover_slots[0] / "entry").is_symlink())
+            shutil.rmtree(leftover_slots[0])
+
+            # H4: Withdrawing write bits (0664 -> 0400) on matching-content file MUST stage a fresh inode (never in-place fchmod)!
+            b1_path.write_bytes(b1)
+            f_h4 = home / "tighten.txt"
+            f_h4.write_bytes(b1)
+            os.chmod(f_h4, 0o664)
+            old_ino = os.lstat(f_h4).st_ino
+            # Hold an open writable fd simulating a prior writer!
+            held_wfd = os.open(os.fspath(f_h4), os.O_WRONLY)
+            try:
+                goal_h4_bak = _build_v11_goal(
+                    policy_tar_bytes=pol,
+                    files={
+                        os.fspath(f_h4): {
+                            "state": "present",
+                            "bundle": "dotfiles",
+                            "owner": CUR_USER,
+                            "group": CUR_GROUP,
+                            "mode": "0400",
+                            "conflict_policy": "backup",
+                            "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                        }
+                    },
+                )
+                rep_h4 = _V11S4.apply_v11_user_entries(
+                    state, goal_h4_bak, staged_blobs={b1_sha: os.fspath(b1_path)}, staged_trees={}, now=NOW
+                )
+                self.assertEqual(len(rep_h4["backups_created"]), 1)
+                new_st = os.lstat(f_h4)
+                self.assertNotEqual(new_st.st_ino, old_ino, "H4: withdrawing write authority must publish a fresh inode")
+                self.assertEqual(stat.S_IMODE(new_st.st_mode), 0o400)
+                # Prior writer writing to held_wfd CANNOT alter the newly protected file!
+                os.write(held_wfd, b"TAMPERED")
+                self.assertEqual(f_h4.read_bytes(), b1)
+            finally:
+                os.close(held_wfd)
+
+            # H5: Explicit privileged tombstone scope on an ordinary home pathname (from prior overwrite policy)
+            # MUST be refused in restricted mode (allow_privileged=False) BEFORE touching disk!
+            cur_home = pwd.getpwuid(CUR_UID).pw_dir
+            if _V11S4._V11C._is_safe_user_home_dir(cur_home) is not None:
+                with tempfile.TemporaryDirectory(dir=cur_home, prefix="tendcf-h5-test-") as h5_td:
+                    h5_root = Path(h5_td).resolve()
+                    h5_state = h5_root / "state"
+                    h5_state.mkdir(mode=0o700)
+                    h5_file = h5_root / "ord-overwrite.txt"
+                    h5_file.write_bytes(b"keep-me\n")
+                    prior_ow = _build_v11_goal(
+                        policy_tar_bytes=pol,
+                        files={
+                            os.fspath(h5_file): {
+                                "state": "present",
+                                "bundle": "dotfiles",
+                                "owner": CUR_USER,
+                                "group": CUR_GROUP,
+                                "mode": "0644",
+                                "conflict_policy": "overwrite",
+                                "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                            }
+                        },
+                    )
+                    next_abs = _build_v11_goal(policy_tar_bytes=pol, files={os.fspath(h5_file): {"state": "absent"}})
+                    tctx_h5 = _V11S4.build_v11_tombstone_context(next_abs, prior_goal_doc=prior_ow)
+                    self.assertEqual(
+                        tctx_h5["entries"]["dotfiles"]["file"][os.fspath(h5_file)]["authorized_scope"], "privileged"
+                    )
+                    with self.assertRaises(_V11S4.V11Stage4Error) as cm_h5:
+                        _V11S4.apply_v11_user_entries(
+                            h5_state,
+                            next_abs,
+                            staged_blobs={},
+                            staged_trees={},
+                            tombstone_context=tctx_h5,
+                            allow_privileged=False,
+                            now=NOW,
+                        )
+                    self.assertEqual(cm_h5.exception.code, "privileged_tombstone_refused")
+                    self.assertTrue(h5_file.exists())
+
+            # M2: Foreign/unbound external generations_root fails BEFORE mutating any destination file (even with skip_gc=True)!
+            foreign_gens = root / "foreign-gens"
+            foreign_gens.mkdir(mode=0o755)
+            untouched_dst = home / "must-not-be-created.txt"
+            goal_m2 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={
+                    os.fspath(untouched_dst): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                    }
+                },
+            )
+            with self.assertRaises(_V11S4.V11Stage4Error) as cm_m2_pre:
+                _V11S4.apply_v11_user_entries(
+                    state,
+                    goal_m2,
+                    staged_blobs={b1_sha: os.fspath(b1_path)},
+                    staged_trees={},
+                    generations_root=foreign_gens,
+                    skip_gc=True,
+                    now=NOW,
+                )
+            self.assertEqual(cm_m2_pre.exception.code, "generations_root_owner_mismatch")
+            self.assertFalse(untouched_dst.exists(), "M2: invalid generations_root must fail BEFORE destination mutations")
+
+            # M4: Interrupted bind temp file for THIS state recovers cleanly on init retry!
+            m4_state = root / "m4-state"
+            m4_state.mkdir(mode=0o700)
+            m4_st = os.lstat(m4_state)
+            m4_gens = root / "m4-gens"
+            m4_gens.mkdir(mode=0o755)
+            (m4_gens / f".tendcf-generations-owner.tmp-{m4_st.st_dev}-{m4_st.st_ino}-999-abc").write_bytes(b"partial")
+            _DV.init_device_state(
+                m4_state,
+                bootstrap_root_bytes=kr["root_v1"],
+                host_id="mac-m4",
+                host_key=HOST_KEY,
+                max_schema_version=11,
+                generations_root=m4_gens,
+                now=NOW,
+            )
+            self.assertEqual(sorted(os.listdir(m4_gens)), [_V11S4.GENERATIONS_OWNER_FILENAME])
+
+            # M5: Content-identical 0444->0555 permission change AND added empty directory are BOTH reported in tree_diff_stats!
+            t_m5_old = _build_tar({"bin/tool.sh": (0o644, b"#!/bin/sh\necho hi\n")})
+            buf_new = io.BytesIO()
+            with tarfile.open(fileobj=buf_new, mode="w", format=tarfile.USTAR_FORMAT) as tf_n:
+                ti_f = tarfile.TarInfo(name="bin/tool.sh")
+                ti_f.mode = 0o755  # 0444 -> 0555 normalized mode change, identical bytes!
+                ti_f.size = len(b"#!/bin/sh\necho hi\n")
+                tf_n.addfile(ti_f, io.BytesIO(b"#!/bin/sh\necho hi\n"))
+                ti_d = tarfile.TarInfo(name="empty-dir/")
+                ti_d.type = tarfile.DIRTYPE
+                ti_d.mode = 0o755
+                tf_n.addfile(ti_d)
+            t_m5_new = buf_new.getvalue()
+            sha_m5_o, sha_m5_n = _sha256_pref(t_m5_old), _sha256_pref(t_m5_new)
+            (state / "trees").mkdir(mode=0o700, exist_ok=True)
+            (state / "trees" / f"sha256-{sha_m5_o.split(':', 1)[1]}.tar").write_bytes(t_m5_old)
+            (state / "trees" / f"sha256-{sha_m5_n.split(':', 1)[1]}.tar").write_bytes(t_m5_new)
+            g_m5_o = _build_v11_goal(
+                policy_tar_bytes=pol,
+                trees={"sk": {"state": "present", "sha256": sha_m5_o, "file_count": 1, "total_bytes": len(t_m5_old)}},
+            )
+            g_m5_n = _build_v11_goal(
+                policy_tar_bytes=pol,
+                trees={"sk": {"state": "present", "sha256": sha_m5_n, "file_count": 1, "total_bytes": len(t_m5_new)}},
+            )
+            diff_m5 = {
+                "hunks": {
+                    "dotfiles": {
+                        "artifact-tree": {
+                            "sk": {
+                                "old": g_m5_o["domains"]["dotfiles"]["entries"]["artifact-tree"]["sk"],
+                                "new": g_m5_n["domains"]["dotfiles"]["entries"]["artifact-tree"]["sk"],
+                            }
+                        }
+                    }
+                }
+            }
+            ann_m5, _sum_m5 = _V11S4.render_v11_briefing_annotations(
+                state, baseline_goal=g_m5_o, proposed_goal=g_m5_n, diff=diff_m5
+            )
+            self.assertEqual(ann_m5["tree_diff_stats"]["dotfiles/sk"]["total_changed"], 2)
+            self.assertIn("mode-change", ann_m5["tree_diffs"]["dotfiles/sk"]["bin/tool.sh"])
+            self.assertIn("dir-change", ann_m5["tree_diffs"]["dotfiles/sk"]["empty-dir"])
+
+            # M6: Linux file-level bind mount (different mnt_id on opened regular file fd) caught by _verify_extracted_generation_dir!
+            p_m6 = _V11S4.parse_and_validate_tree_archive(
+                t_old, expected_sha256=sha_old, expected_file_count=1, expected_total_bytes=len(t_old)
+            )
+            g_m6 = _V11S4.extract_tree_to_generation_dir(state, p_m6)
+            # Call sequence on Linux: parent_dfd (10), gen_dfd outer (10), gen_dfd walk (10), subdir 'a' (10), file ffd 'a/f.txt' (99!)
+            mnt_vals = iter([10, 10, 10, 10, 99])
+            with mock.patch.object(_V11S4.sys, "platform", "linux"):
+                with mock.patch.object(_V11S4, "_read_linux_fd_mount_id", side_effect=lambda _fd: next(mnt_vals)):
+                    with self.assertRaises(_V11S4.V11Stage4Error) as cm_m6_file:
+                        _V11S4._verify_extracted_generation_dir(g_m6, p_m6)
+            self.assertEqual(cm_m6_file.exception.code, "integrity_error")
+            self.assertIn("a/f.txt", cm_m6_file.exception.detail)
+
+            # H1 + M3: Tampered tombstone sidecar (preserving goal_sha256) fails release-meta SHA-256 auth,
+            # AND incomplete retained canonical goal (missing domains) skips GC!
+            state_h1 = root / "state-h1"
+            _DV.init_device_state(
+                state_h1,
+                bootstrap_root_bytes=kr["root_v1"],
+                host_id="mac-h1",
+                host_key=HOST_KEY,
+                max_schema_version=11,
+                expected_supervisor="launchd",
+                now=NOW,
+            )
+            rel_h1_v1 = root / "rel-h1-v1"
+            g_h1_v1 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={
+                    os.fspath(home / "h1.txt"): {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": CUR_USER,
+                        "group": CUR_GROUP,
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": b1_sha, "size_bytes": len(b1)}},
+                    }
+                },
+                tier="operator",
+                local_yes_required=False,
+            )
+            _write_v11_release_dir(
+                rel_h1_v1, kr=kr, version=1, host_id="mac-h1", policy_tar_bytes=pol, goal_doc=g_h1_v1, blobs={b1_sha: b1}
+            )
+            self.assertEqual(_DV.verify_and_apply_release(state_h1, release_source=rel_h1_v1, now=NOW)["status"], "applied")
+            rel_h1_v2 = root / "rel-h1-v2"
+            g_h1_v2 = _build_v11_goal(
+                policy_tar_bytes=pol,
+                files={os.fspath(home / "h1.txt"): {"state": "absent"}},
+                tier="operator",
+                local_yes_required=False,
+            )
+            _write_v11_release_dir(rel_h1_v2, kr=kr, version=2, host_id="mac-h1", policy_tar_bytes=pol, goal_doc=g_h1_v2)
+            self.assertEqual(_DV.verify_and_apply_release(state_h1, release_source=rel_h1_v2, now=NOW)["status"], "applied")
+            # H1: Tamper with v2's sidecar entry while preserving goal_sha256 -> MUST fail closed!
+            cur_gen_dir = state_h1 / os.readlink(state_h1 / "current")
+            tctx_file = cur_gen_dir / _V11S4.TOMBSTONE_CONTEXT_FILENAME
+            orig_tctx_bytes = tctx_file.read_bytes()
+            tampered_doc = json.loads(orig_tctx_bytes.decode("utf-8"))
+            tampered_doc["entries"]["dotfiles"]["file"][os.fspath(home / "h1.txt")]["authorized_scope"] = "ordinary"
+            tctx_file.write_bytes(json.dumps(tampered_doc, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+            with self.assertRaises(_DV.DeviceValidateError) as cm_h1_tamp:
+                _DV.apply_v11_user_state(state_h1, now=NOW)
+            self.assertEqual(cm_h1_tamp.exception.code, "integrity_error")
+            # Restore valid sidecar, then test M3: replace retained gen 1 goal.json with readable canonical incomplete JSON!
+            tctx_file.write_bytes(orig_tctx_bytes)
+            gen1_dir = sorted(d for d in (state_h1 / "gen").iterdir() if d.is_dir() and d.name.startswith("1-"))[0]
+            (gen1_dir / "goal.json").write_bytes(b'{"schema_version":11}')
+            app_m3 = _DV.apply_v11_user_state(state_h1, now=NOW)
+            self.assertEqual(app_m3["status"], "incomplete")
+            self.assertTrue(app_m3["gc"]["skipped"])
+            self.assertTrue((state_h1 / "blobs" / f"sha256-{b1_sha.split(':', 1)[1]}").is_file())
 
 
 if __name__ == "__main__":

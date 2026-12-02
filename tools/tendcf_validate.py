@@ -393,10 +393,11 @@ class GenerationMeta:
     schema_version: int
     applied_at: str
     custom: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+    v11_tombstone_context_sha256: str | None = None
 
     def to_persisted_dict(self) -> dict[str, Any]:
         """Bounded on-disk representation (omits unbounded `targets.custom`, which is derived from signed `targets.json`)."""
-        return {
+        out: dict[str, Any] = {
             "schema_version": 1,
             "host_id": self.host_id,
             "host_key": self.host_key,
@@ -411,6 +412,9 @@ class GenerationMeta:
             "goal_schema_version": self.schema_version,
             "applied_at": self.applied_at,
         }
+        if self.v11_tombstone_context_sha256 is not None:
+            out["v11_tombstone_context_sha256"] = self.v11_tombstone_context_sha256
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         out = self.to_persisted_dict()
@@ -438,8 +442,9 @@ class GenerationMeta:
             "goal_schema_version",
             "applied_at",
         }
+        optional_keys = {"custom", "v11_tombstone_context_sha256"}
         doc_keys = set(doc.keys())
-        if (doc_keys != base_keys and doc_keys != (base_keys | {"custom"})) or doc["schema_version"] != 1:
+        if not base_keys.issubset(doc_keys) or not doc_keys.issubset(base_keys | optional_keys) or doc["schema_version"] != 1:
             raise DeviceValidateError("REFUSED: invalid release-meta.json shape", code="integrity_error")
         host_id = _validate_host_id(doc["host_id"])
         host_key = _validate_ed25519_key(doc["host_key"], label="release-meta.host_key")
@@ -451,6 +456,9 @@ class GenerationMeta:
             sv = doc[sha_key]
             if not isinstance(sv, str) or not _TUF.RAW_SHA256_RE.match(sv):
                 raise DeviceValidateError(f"REFUSED: invalid release-meta.{sha_key}", code="integrity_error")
+        tomb_ctx_sha = doc.get("v11_tombstone_context_sha256")
+        if tomb_ctx_sha is not None and (not isinstance(tomb_ctx_sha, str) or not _TUF.RAW_SHA256_RE.match(tomb_ctx_sha)):
+            raise DeviceValidateError("REFUSED: invalid release-meta.v11_tombstone_context_sha256", code="integrity_error")
         try:
             _TUF.parse_utc_timestamp(doc["applied_at"], label="release-meta.applied_at")
         except _TUF.TufReleaseError as exc:
@@ -478,6 +486,7 @@ class GenerationMeta:
             schema_version=doc["goal_schema_version"],
             applied_at=doc["applied_at"],
             custom=resolved_custom,
+            v11_tombstone_context_sha256=tomb_ctx_sha,
         )
 
 
@@ -2436,6 +2445,14 @@ def init_device_state(
                         code="integrity_error",
                     )
                 owner_name = ".tendcf-generations-owner.json"
+                own_tmp_prefix = f".tendcf-generations-owner.tmp-{state_st_init.st_dev}-{state_st_init.st_ino}-"
+                # M4: Clean up ONLY interrupted staging temp files belonging to THIS exact (st_dev, st_ino)!
+                for existing_e in sorted(os.listdir(gens_dfd)):
+                    if existing_e.startswith(own_tmp_prefix):
+                        try:
+                            os.unlink(existing_e, dir_fd=gens_dfd)
+                        except OSError:
+                            pass
                 existing_gens_entries = sorted(os.listdir(gens_dfd))
                 owner_doc = {
                     "schema_version": 1,
@@ -2468,6 +2485,8 @@ def init_device_state(
                             code="generations_root_not_empty",
                         )
                 else:
+                    # M4: Write & fsync complete marker to per-state temp file FIRST, then publish atomically & exclusively via os.link!
+                    tmp_owner_name = f"{own_tmp_prefix}{os.getpid()}-{secrets.token_hex(6)}"
                     wflags_own = (
                         os.O_WRONLY
                         | os.O_CREAT
@@ -2475,13 +2494,7 @@ def init_device_state(
                         | getattr(os, "O_NOFOLLOW", 0)
                         | getattr(os, "O_CLOEXEC", 0)
                     )
-                    try:
-                        ofd = os.open(owner_name, wflags_own, 0o644, dir_fd=gens_dfd)
-                    except FileExistsError as exc:
-                        raise DeviceValidateError(
-                            f"REFUSED: external --generations-root {resolved_gens_path} was concurrently claimed",
-                            code="generations_root_owner_mismatch",
-                        ) from exc
+                    ofd = os.open(tmp_owner_name, wflags_own, 0o644, dir_fd=gens_dfd)
                     try:
                         own_bytes = _TUF.jcs_bytes(owner_doc)
                         view = memoryview(own_bytes)
@@ -2492,9 +2505,38 @@ def init_device_state(
                                 raise OSError(errno.EIO, "short write")
                             off += n
                         os.fchmod(ofd, 0o644)
-                        _fsync_fd_strict(ofd, label=owner_name)
-                    finally:
-                        os.close(ofd)
+                        _fsync_fd_strict(ofd, label=tmp_owner_name)
+                    except BaseException:
+                        try:
+                            os.close(ofd)
+                        finally:
+                            try:
+                                os.unlink(tmp_owner_name, dir_fd=gens_dfd)
+                            except OSError:
+                                pass
+                        raise
+                    os.close(ofd)
+                    try:
+                        os.link(tmp_owner_name, owner_name, src_dir_fd=gens_dfd, dst_dir_fd=gens_dfd)
+                    except FileExistsError as exc:
+                        try:
+                            os.unlink(tmp_owner_name, dir_fd=gens_dfd)
+                        except OSError:
+                            pass
+                        raise DeviceValidateError(
+                            f"REFUSED: external --generations-root {resolved_gens_path} was concurrently claimed",
+                            code="generations_root_owner_mismatch",
+                        ) from exc
+                    except BaseException:
+                        try:
+                            os.unlink(tmp_owner_name, dir_fd=gens_dfd)
+                        except OSError:
+                            pass
+                        raise
+                    try:
+                        os.unlink(tmp_owner_name, dir_fd=gens_dfd)
+                    except OSError:
+                        pass
                     _fsync_dir_fd_strict(gens_dfd, label="generations_root")
             finally:
                 os.close(gens_dfd)
@@ -10386,33 +10428,41 @@ def _commit_verified_generation_locked(
                     v11s4.stage_v11_release_content(abs_state, vc.v11_quarantined, generations_root=eff_gens_commit)
                 except Exception as exc:
                     raise _map_v11_stage4_error(exc) from exc
+            tombstone_ctx_sha: str | None = None
             if int(vc.goal_doc["schema_version"]) >= 11:
-                # H4: Persist authenticated tombstone previous-owner & authorized-scope context atomically in stage_dfd!
+                # H1/H4: Authenticate prior tombstone context (FAIL CLOSED on corruption/loss!) and bind canonical
+                # tombstone context SHA-256 directly into release-meta.json!
                 v11s4_tc = _get_v11_stage4()
                 prior_tombstone_ctx: dict[str, Any] | None = None
-                if vc.prior_meta is not None:
+                if vc.prior_meta is not None and vc.prior_meta.schema_version >= 11 and vc.prior_goal_doc is not None:
                     prior_gen_name = f"{vc.prior_meta.release_version}-{vc.prior_meta.targets_sha256[:16]}"
-                    try:
-                        prior_tombstone_ctx = _read_v11_tombstone_context_locked(
-                            abs_state,
-                            gen_name=prior_gen_name,
-                            expected_goal_sha256=vc.prior_meta.goal_sha256,
-                            required=False,
-                        )
-                    except DeviceValidateError:
-                        prior_tombstone_ctx = None
-                tombstone_ctx = v11s4_tc.build_v11_tombstone_context(
-                    vc.goal_doc,
-                    prior_goal_doc=vc.prior_goal_doc,
-                    prior_tombstone_context=prior_tombstone_ctx,
-                    goal_sha256=vc.goal_sha,
-                    pw_dir_resolver=_default_pw_dir_resolver,
-                    extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
-                )
+                    prior_tombstone_ctx = _read_v11_tombstone_context_locked(
+                        abs_state,
+                        gen_name=prior_gen_name,
+                        goal_doc=vc.prior_goal_doc,
+                        expected_goal_sha256=vc.prior_meta.goal_sha256,
+                        expected_ctx_sha256=vc.prior_meta.v11_tombstone_context_sha256,
+                        extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
+                        required=True,
+                    )
+                try:
+                    tombstone_ctx = v11s4_tc.build_v11_tombstone_context(
+                        vc.goal_doc,
+                        prior_goal_doc=vc.prior_goal_doc,
+                        prior_tombstone_context=prior_tombstone_ctx,
+                        goal_sha256=vc.goal_sha,
+                        prior_goal_sha256=(vc.prior_meta.goal_sha256 if vc.prior_meta is not None else None),
+                        pw_dir_resolver=_default_pw_dir_resolver,
+                        extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
+                    )
+                except Exception as exc:
+                    raise _map_v11_stage4_error(exc) from exc
+                tombstone_ctx_bytes = _TUF.jcs_bytes(tombstone_ctx)
+                tombstone_ctx_sha = _TUF.sha256_hex(tombstone_ctx_bytes)
                 _atomic_write_file_at_dfd(
                     stage_dfd,
                     v11s4_tc.TOMBSTONE_CONTEXT_FILENAME,
-                    _TUF.jcs_bytes(tombstone_ctx),
+                    tombstone_ctx_bytes,
                     mode=0o600,
                     label=v11s4_tc.TOMBSTONE_CONTEXT_FILENAME,
                 )
@@ -10430,6 +10480,7 @@ def _commit_verified_generation_locked(
                 schema_version=int(vc.goal_doc["schema_version"]),
                 applied_at=_TUF.format_utc_timestamp(current_time),
                 custom=vc.verified.targets.custom,
+                v11_tombstone_context_sha256=tombstone_ctx_sha,
             )
             _atomic_write_file_at_dfd(
                 stage_dfd,
@@ -15859,10 +15910,14 @@ def _read_v11_tombstone_context_locked(
     abs_state: Path,
     *,
     gen_name: str,
+    goal_doc: Mapping[str, Any],
     expected_goal_sha256: str,
+    expected_ctx_sha256: str | None,
+    pw_dir_resolver: Any | None = None,
+    extra_state_dirs: Collection[str] = (),
     required: bool,
 ) -> dict[str, Any] | None:
-    """Read and verify `gen/<gen_name>/v11-tombstone-context.json` bound to `expected_goal_sha256` (H4)."""
+    """Read, digest-authenticate, and coverage-validate `gen/<gen_name>/v11-tombstone-context.json` (H1/H4)."""
     fname = "v11-tombstone-context.json"
     state_dfd = _open_owned_dir_fd(abs_state, label="state_dir")
     gen_dfd: int | None = None
@@ -15878,28 +15933,39 @@ def _read_v11_tombstone_context_locked(
         except FileNotFoundError:
             exists = False
         if not exists:
-            if required:
+            if required or expected_ctx_sha256 is not None:
                 raise DeviceValidateError(
-                    f"REFUSED: active v11 generation {gen_name!r} with explicit tombstones is missing {fname}",
+                    f"REFUSED: v11 generation {gen_name!r} is missing authenticated {fname}",
                     code="integrity_error",
                 )
             return None
         raw = _read_owned_regular_file_at_dfd(leaf_dfd, fname, max_bytes=MAX_GOAL_FILE_BYTES, label=f"gen/{gen_name}/{fname}")
+        # H1: Authenticate exact canonical sidecar bytes against release-meta.v11_tombstone_context_sha256!
+        if expected_ctx_sha256 is None:
+            raise DeviceValidateError(
+                f"REFUSED: release-meta.json for {gen_name!r} is missing v11_tombstone_context_sha256 digest binding",
+                code="integrity_error",
+            )
+        if not hmac.compare_digest(_TUF.sha256_hex(raw), expected_ctx_sha256):
+            raise DeviceValidateError(
+                f"REFUSED: {fname} in {gen_name!r} failed release-meta SHA-256 authentication",
+                code="integrity_error",
+            )
         try:
             doc = _TUF.parse_canonical_json_bytes(raw, label=f"gen/{gen_name}/{fname}")
         except _TUF.TufReleaseError as exc:
             raise DeviceValidateError(f"REFUSED: corrupt {fname}: {exc}", code="integrity_error") from exc
-        if (
-            not isinstance(doc, dict)
-            or doc.get("schema_version") != 1
-            or not isinstance(doc.get("entries"), dict)
-            or not isinstance(doc.get("goal_sha256"), str)
-            or not hmac.compare_digest(doc["goal_sha256"], expected_goal_sha256)
-        ):
-            raise DeviceValidateError(
-                f"REFUSED: {fname} in {gen_name!r} does not match active goal_sha256",
-                code="integrity_error",
+        v11s4 = _get_v11_stage4()
+        try:
+            v11s4.validate_v11_tombstone_context(
+                doc,
+                goal_doc,
+                expected_goal_sha256=expected_goal_sha256,
+                pw_dir_resolver=pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver,
+                extra_state_dirs=extra_state_dirs,
             )
+        except Exception as exc:
+            raise _map_v11_stage4_error(exc) from exc
         return doc
     finally:
         for fd in (leaf_dfd, gen_dfd, state_dfd):
@@ -15907,11 +15973,17 @@ def _read_v11_tombstone_context_locked(
                 os.close(fd)
 
 
-def _collect_retained_v11_generation_hashes_locked(abs_state: Path) -> tuple[set[str], list[dict[str, str]]]:
-    """Collect v11 blob & tree SHA-256s across ALL retained & `.prepared-*` generations, tracking uncertain reads (H8/M1)."""
+def _collect_retained_v11_generation_hashes_locked(
+    abs_state: Path,
+    *,
+    cfg: DeviceConfig,
+) -> tuple[set[str], list[dict[str, str]]]:
+    """Authenticate and schema-validate ALL retained & `.prepared-*` generations under `gen/`, skipping GC on any uncertainty (H8/M1/M3)."""
     keep: set[str] = set()
     uncertain: list[dict[str, str]] = []
     v11s4 = _get_v11_stage4()
+    v11c = _get_v11_contract()
+    goal_target_key = f"targets/{cfg.host_id}.goal.json"
     state_dfd = _open_owned_dir_fd(abs_state, label="state_dir")
     try:
         try:
@@ -15931,13 +16003,63 @@ def _collect_retained_v11_generation_hashes_locked(abs_state: Path) -> tuple[set
                     uncertain.append({"generation": entry_name, "reason": str(exc)})
                     continue
                 try:
+                    # M3: Authenticate retained goal.json against release-meta.json & targets.json AND validate schema!
+                    meta_raw = _read_owned_regular_file_at_dfd(
+                        leaf_dfd, "release-meta.json", max_bytes=262144, label=f"gen/{entry_name}/release-meta.json"
+                    )
+                    meta = GenerationMeta.from_bytes(meta_raw)
+                    if meta.host_id != cfg.host_id or meta.host_key != cfg.host_key:
+                        uncertain.append({"generation": entry_name, "reason": "release-meta host mismatch"})
+                        continue
+                    if GEN_DIR_NAME_RE.match(entry_name) and entry_name != f"{meta.release_version}-{meta.targets_sha256[:16]}":
+                        uncertain.append({"generation": entry_name, "reason": "generation dir name mismatches release-meta"})
+                        continue
+                    raw_targets = _read_owned_regular_file_at_dfd(
+                        leaf_dfd, "targets.json", max_bytes=_TUF.MAX_METADATA_BYTES, label=f"gen/{entry_name}/targets.json"
+                    )
+                    if not hmac.compare_digest(_TUF.sha256_hex(raw_targets), meta.targets_sha256):
+                        uncertain.append({"generation": entry_name, "reason": "targets.json sha256 mismatch"})
+                        continue
+                    tgt_doc = _TUF.parse_canonical_json_bytes(raw_targets, label=f"gen/{entry_name}/targets.json")
+                    tgt_signed, _tgt_sigs = _TUF._validate_envelope(
+                        tgt_doc, expected_type="targets", label=f"gen/{entry_name}/targets.json"
+                    )
+                    tgt_entries = tgt_signed.get("targets") if isinstance(tgt_signed, dict) else None
+                    goal_t_ent = tgt_entries.get(goal_target_key) if isinstance(tgt_entries, dict) else None
                     raw_goal = _read_owned_regular_file_at_dfd(
                         leaf_dfd, "goal.json", max_bytes=MAX_GOAL_FILE_BYTES, label=f"gen/{entry_name}/goal.json"
                     )
+                    actual_goal_sha = _TUF.sha256_hex(raw_goal)
+                    if not hmac.compare_digest(actual_goal_sha, meta.goal_sha256):
+                        uncertain.append({"generation": entry_name, "reason": "goal.json sha256 mismatch against release-meta"})
+                        continue
+                    if (
+                        not isinstance(goal_t_ent, dict)
+                        or goal_t_ent.get("length") != len(raw_goal)
+                        or not isinstance(goal_t_ent.get("hashes"), dict)
+                        or not isinstance(goal_t_ent["hashes"].get("sha256"), str)
+                        or not hmac.compare_digest(goal_t_ent["hashes"]["sha256"], actual_goal_sha)
+                    ):
+                        uncertain.append({"generation": entry_name, "reason": "goal.json mismatches targets.json entry"})
+                        continue
                     gdoc = _TUF.parse_canonical_json_bytes(raw_goal, label=f"gen/{entry_name}/goal.json")
-                    if not isinstance(gdoc, dict) or not isinstance(gdoc.get("schema_version"), int):
+                    if not isinstance(gdoc, dict):
                         uncertain.append({"generation": entry_name, "reason": "malformed goal.json"})
-                    elif gdoc.get("schema_version") == 11:
+                        continue
+                    sv = gdoc.get("schema_version")
+                    if (
+                        isinstance(sv, bool)
+                        or not isinstance(sv, int)
+                        or sv != meta.schema_version
+                        or sv not in ALLOWED_DEVICE_MAX_SCHEMA_VERSIONS
+                    ):
+                        uncertain.append({"generation": entry_name, "reason": f"unsupported or mismatched schema_version {sv!r}"})
+                        continue
+                    if sv == 11:
+                        v11_errs = v11c.validate_v11_goal_structure(gdoc)
+                        if v11_errs:
+                            uncertain.append({"generation": entry_name, "reason": f"incomplete/invalid v11 goal: {v11_errs[0]}"})
+                            continue
                         brefs, trefs = v11s4._collect_goal_v11_refs(gdoc)
                         keep.update(brefs.keys())
                         keep.update(trefs.keys())
@@ -16022,15 +16144,21 @@ def apply_v11_user_state(
             _check_approval_parity(store, goal_doc, current_hwm=hwm, allow_pending=False, read_only=True)
         eff_gens = Path(cfg.generations_root) if cfg.generations_root is not None else None
         staged_blobs, staged_trees = _build_v11_active_staged_maps(abs_state, goal_doc, generations_root=eff_gens)
-        # H4: Load authenticated tombstone privilege context bound to active goal_sha256!
+        eff_pw_apply = pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver
+        extra_dirs_apply = _state_dir_extra_paths(abs_state, cfg)
+        # H1/H4: Authenticate tombstone context against release-meta SHA-256 & exact tombstone coverage!
         tombstone_ctx = _read_v11_tombstone_context_locked(
             abs_state,
             gen_name=gen_name,
+            goal_doc=goal_doc,
             expected_goal_sha256=meta.goal_sha256,
-            required=_goal_has_explicit_v11_tombstones(goal_doc),
+            expected_ctx_sha256=meta.v11_tombstone_context_sha256,
+            pw_dir_resolver=eff_pw_apply,
+            extra_state_dirs=extra_dirs_apply,
+            required=True,
         )
-        # H8/M1: Preserve blobs & generations referenced by EVERY retained/prepared generation; skip GC on uncertain reads!
-        retained_hashes, uncertain_gens = _collect_retained_v11_generation_hashes_locked(abs_state)
+        # H8/M1/M3: Authenticate & schema-validate EVERY retained/prepared generation; skip GC on any uncertainty!
+        retained_hashes, uncertain_gens = _collect_retained_v11_generation_hashes_locked(abs_state, cfg=cfg)
         v11s4 = _get_v11_stage4()
         try:
             rep = v11s4.apply_v11_user_entries(
@@ -16040,10 +16168,10 @@ def apply_v11_user_state(
                 staged_trees=staged_trees,
                 generations_root=eff_gens,
                 now=now or datetime.datetime.now(datetime.timezone.utc),
-                pw_dir_resolver=pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver,
+                pw_dir_resolver=eff_pw_apply,
                 owner_group_resolver=owner_group_resolver,
                 user_gids_resolver=user_gids_resolver,
-                extra_state_dirs=_state_dir_extra_paths(abs_state, cfg),
+                extra_state_dirs=extra_dirs_apply,
                 allow_privileged=allow_privileged,
                 create_missing_parents=create_missing_parents,
                 gc_keep_hashes=retained_hashes,
@@ -16108,11 +16236,17 @@ def doctor_device_state(
                 "findings": [],
             }
         eff_gens = Path(cfg.generations_root) if cfg.generations_root is not None else None
+        eff_pw_doc = pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver
+        extra_dirs_doc = _state_dir_extra_paths(abs_state, cfg)
         tombstone_ctx = _read_v11_tombstone_context_locked(
             abs_state,
             gen_name=gen_name,
+            goal_doc=goal_doc,
             expected_goal_sha256=meta.goal_sha256,
-            required=False,
+            expected_ctx_sha256=meta.v11_tombstone_context_sha256,
+            pw_dir_resolver=eff_pw_doc,
+            extra_state_dirs=extra_dirs_doc,
+            required=True,
         )
         v11s4 = _get_v11_stage4()
         try:
@@ -16120,11 +16254,11 @@ def doctor_device_state(
                 abs_state,
                 goal_doc=goal_doc,
                 generations_root=eff_gens,
-                pw_dir_resolver=pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver,
+                pw_dir_resolver=eff_pw_doc,
                 owner_group_resolver=owner_group_resolver,
                 user_gids_resolver=user_gids_resolver,
                 tombstone_context=tombstone_ctx,
-                extra_state_dirs=_state_dir_extra_paths(abs_state, cfg),
+                extra_state_dirs=extra_dirs_doc,
             )
         except Exception as exc:
             raise _map_v11_stage4_error(exc) from exc
