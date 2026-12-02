@@ -181,6 +181,13 @@ jobs:
             echo "site_repo=https://github.com/$GH_REPO"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Checkout immutable PR base read-only for TUF root verification (H1)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.inputs.outputs.base_commit }}
+          path: base
+          persist-credentials: false
+
       - name: Checkout exact candidate head_commit (NOT synthetic PR merge, no persisted credentials)
         uses: actions/checkout@v4
         with:
@@ -276,7 +283,7 @@ jobs:
               )
           '
 
-      - name: Compile fleet in strict release mode (Job A, zero secrets)
+      - name: Compile fleet in strict release mode or carry forward authenticated pin-only targets (Job A, zero secrets)
         env:
           SITE_REPO: ${{ steps.inputs.outputs.site_repo }}
           HEAD_COMMIT: ${{ steps.inputs.outputs.head_commit }}
@@ -285,16 +292,42 @@ jobs:
           JOB_A_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -eu
-          uv --project tendcf/compiler run --locked tendcf release compile-fleet \
-            --site head \
-            --fleet head/fleet.yml \
-            --site-lock head/site.lock \
-            --input-cache input-cache \
-            --output-dir job-a-out \
-            --site-repo "$SITE_REPO" \
-            --head-commit "$HEAD_COMMIT" \
-            --head-tree "$HEAD_TREE" \
-            --job-a-run-id "$JOB_A_RUN_ID"
+          use_carry_forward=$(python3 -I -S -c '
+          import json, os
+          t_path = "release-store/current/targets.json"
+          hwm_path = "release-store/hwm.json"
+          root_path = "base/tuf-root.json"
+          if not (os.path.isfile(t_path) and os.path.isfile(hwm_path) and os.path.isfile(root_path)):
+              print("no")
+              raise SystemExit(0)
+          prev_rev = json.load(open(t_path, encoding="utf-8")).get("signed", {}).get("custom", {}).get("tendcf_rev")
+          head_rev = json.load(open("head/site.lock", encoding="utf-8")).get("inputs", {}).get("tendcf", {}).get("rev")
+          print("yes" if (isinstance(prev_rev, str) and isinstance(head_rev, str) and prev_rev != head_rev) else "no")
+          ')
+          if [ "$use_carry_forward" = "yes" ]; then
+            python3 -I -S tendcf/tools/release_pipeline.py carry-forward-pin-only \
+              --previous-release-dir release-store/current \
+              --tuf-root base/tuf-root.json \
+              --previous-hwm release-store/hwm.json \
+              --site-lock head/site.lock \
+              --output-dir job-a-out \
+              --site-repo "$SITE_REPO" \
+              --head-commit "$HEAD_COMMIT" \
+              --head-tree "$HEAD_TREE" \
+              --job-a-run-id "$JOB_A_RUN_ID" \
+              --json
+          else
+            uv --project tendcf/compiler run --locked tendcf release compile-fleet \
+              --site head \
+              --fleet head/fleet.yml \
+              --site-lock head/site.lock \
+              --input-cache input-cache \
+              --output-dir job-a-out \
+              --site-repo "$SITE_REPO" \
+              --head-commit "$HEAD_COMMIT" \
+              --head-tree "$HEAD_TREE" \
+              --job-a-run-id "$JOB_A_RUN_ID"
+          fi
           python3 -I -S -c '
           import json, os
           with open("job-a-out/preflight-ref.json", "w", encoding="utf-8") as fh:

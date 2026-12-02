@@ -250,17 +250,14 @@ def _parse_no_dupes(raw: bytes, label: str, out: list[V11Finding]) -> Any | None
     return doc
 
 
-def _build_legacy_v9_goal_schema(live_v11_goal_schema: dict[str, Any]) -> dict[str, Any]:
-    """Synthesize a strict Schema v9 goal-file schema from the live v11 schema for v9->v11 migration tests."""
-    doc = copy.deepcopy(live_v11_goal_schema)
-    doc["$id"] = "https://github.com/frdminc/tendcf/schema/goal-file-v9-compat.schema.json"
-    doc["properties"]["schema_version"]["const"] = 9
-    state_entries = doc.get("$defs", {}).get("state_entries", {})
-    props = state_entries.get("properties")
-    if isinstance(props, dict):
-        for k in ("artifact-tree", "file", "symlink", "link-writer"):
-            props.pop(k, None)
-    return doc
+V9_COMPAT_GOAL_SCHEMA_PATH = SCHEMA_DIR / "compat" / "goal-file-v9.schema.json"
+
+
+def _load_legacy_v9_goal_schema() -> dict[str, Any]:
+    """Load the exact pinned historical Schema v9 goal-file schema from `schema/compat/goal-file-v9.schema.json` (PR #161 H2)."""
+    if not V9_COMPAT_GOAL_SCHEMA_PATH.is_file():
+        raise FileNotFoundError(f"missing pinned v9 compatibility schema: {V9_COMPAT_GOAL_SCHEMA_PATH}")
+    return json.loads(V9_COMPAT_GOAL_SCHEMA_PATH.read_text(encoding="utf-8"))
 
 
 def load_v11_schemas() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], Registry]:
@@ -275,10 +272,11 @@ def load_v11_schemas() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, A
         name: live_schemas[name] for name in sorted(EXPECTED_V11_SCHEMAS) if name in live_schemas
     }
     compat_schemas = dict(live_schemas)
-    if "goal-file.schema.json" in live_schemas:
-        v9_goal = _build_legacy_v9_goal_schema(live_schemas["goal-file.schema.json"])
+    if V9_COMPAT_GOAL_SCHEMA_PATH.is_file():
+        v9_goal = _load_legacy_v9_goal_schema()
         compat_schemas["goal-file.schema.json"] = v9_goal
-        resources.append((v9_goal["$id"], Resource.from_contents(v9_goal)))
+        if "$id" in v9_goal:
+            resources.append((v9_goal["$id"], Resource.from_contents(v9_goal)))
     return v11_schemas, compat_schemas, Registry().with_resources(resources)
 
 

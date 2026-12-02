@@ -53,6 +53,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import tokenize
@@ -7353,7 +7354,9 @@ def load_and_verify_job_a_artifacts(
             f"REFUSED: Job A targets/ mismatch against manifest (extra={extra!r}, missing={missing!r})"
         )
 
-    loaded_bytes: dict[str, bytes] = {}
+    # Pass 1 (metadata-only, PR #161 M2): validate all paths, entry shapes, per-kind length caps,
+    # content-addressed digest-name matches, required targets, and aggregate v11 budget BEFORE reading any bytes!
+    validated_entries: list[tuple[str, int, str]] = []
     has_policy = False
     goal_count = 0
     total_v11_bytes = 0
@@ -7397,6 +7400,20 @@ def load_and_verify_job_a_artifacts(
                 f"MAX_RELEASE_V11_TOTAL_BYTES ({MAX_RELEASE_V11_TOTAL_BYTES})"
             )
 
+        validated_entries.append((tpath, expected_len, expected_sha))
+        if tpath == "targets/policy-tree.tar":
+            has_policy = True
+        elif tpath.endswith(".goal.json"):
+            goal_count += 1
+
+    if not has_policy or goal_count < 1:
+        raise ReleasePipelineError(
+            "REFUSED: job-a-manifest must include 'targets/policy-tree.tar' and >=1 '*.goal.json'"
+        )
+
+    # Pass 2: read and verify every target file under strict O_NOFOLLOW bounds.
+    loaded_bytes: dict[str, bytes] = {}
+    for tpath, expected_len, expected_sha in validated_entries:
         try:
             data = _TUF.read_file_in_dir_nofollow(
                 artifacts_dir, tuple(tpath.split("/")), max_bytes=expected_len, label=f"Job A artifact {tpath}"
@@ -7411,16 +7428,179 @@ def load_and_verify_job_a_artifacts(
                 f"REFUSED: Job A artifact {tpath!r} SHA-256 {actual_sha} != manifest {expected_sha}"
             )
         loaded_bytes[tpath] = data
-        if tpath == "targets/policy-tree.tar":
-            has_policy = True
-        elif tpath.endswith(".goal.json"):
-            goal_count += 1
 
-    if not has_policy or goal_count < 1:
-        raise ReleasePipelineError(
-            "REFUSED: job-a-manifest must include 'targets/policy-tree.tar' and >=1 '*.goal.json'"
-        )
     return manifest, _TUF.sha256_prefixed(raw_manifest), loaded_bytes
+
+
+def _atomic_write_rel_nofollow(
+    root_dir: Path,
+    rel_parts: Sequence[str],
+    data: bytes,
+    *,
+    mode: int = 0o644,
+    label: str = "output target",
+) -> None:
+    """Create intermediate dirs and atomically write `rel_parts` strictly under `root_dir` via pinned `O_NOFOLLOW` dir-fds (PR #161 M3)."""
+    if not rel_parts:
+        raise ReleasePipelineError(f"REFUSED: empty relative path for {label}")
+    for part in rel_parts:
+        if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
+            raise ReleasePipelineError(f"REFUSED: unsafe path component {part!r} for {label}")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        st_root = os.lstat(os.fspath(root_dir))
+    except FileNotFoundError:
+        root_dir.mkdir(parents=True, exist_ok=True)
+        st_root = os.lstat(os.fspath(root_dir))
+    except OSError as exc:
+        raise ReleasePipelineError(f"REFUSED: cannot stat output root {root_dir}: {exc}") from exc
+    if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+        raise ReleasePipelineError(f"REFUSED: output root {root_dir} must be a real non-symlink directory")
+
+    try:
+        cur_fd = os.open(os.fspath(root_dir), dir_flags)
+    except OSError as exc:
+        raise ReleasePipelineError(f"REFUSED: cannot open output root {root_dir} with O_NOFOLLOW: {exc}") from exc
+    try:
+        for part in rel_parts[:-1]:
+            try:
+                os.mkdir(part, 0o755, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise ReleasePipelineError(f"REFUSED: cannot create directory {part!r} for {label}: {exc}") from exc
+            try:
+                nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                raise ReleasePipelineError(
+                    f"REFUSED: directory component {part!r} for {label} is a symlink or non-directory: {exc}"
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+
+        leaf = rel_parts[-1]
+        tmp_name = f".{leaf}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
+        file_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        fd = -1
+        try:
+            fd = os.open(tmp_name, file_flags, 0o600, dir_fd=cur_fd)
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError(errno.EIO, "short write")
+                written += n
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+            os.close(fd)
+            fd = -1
+            os.replace(tmp_name, leaf, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
+            try:
+                os.fsync(cur_fd)
+            except OSError:
+                pass
+        except BaseException as exc:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_name, dir_fd=cur_fd)
+            except OSError:
+                pass
+            if isinstance(exc, ReleasePipelineError):
+                raise
+            raise ReleasePipelineError(f"REFUSED: atomic write failed for {label}: {exc}") from exc
+    finally:
+        os.close(cur_fd)
+
+
+def carry_forward_pin_only_job_a(
+    *,
+    previous_release_dir: Path,
+    trusted_tuf_root_path: Path,
+    previous_hwm_path: Path,
+    site_lock_path: Path,
+    output_dir: Path,
+    site_repo: str,
+    head_commit: str,
+    head_tree: str,
+    job_a_run_id: str,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Emit Job A artifacts + manifest for a pin-only `tendcf` tools/schema bump by carrying forward authenticated prior release targets byte-for-byte (PR #161 H1)."""
+    if not site_repo.startswith("https://"):
+        raise ReleasePipelineError(f"REFUSED: --site-repo must be an https:// URL (got {site_repo!r})")
+    if not _TUF.GIT_HASH_RE.match(head_commit) or not _TUF.GIT_HASH_RE.match(head_tree):
+        raise ReleasePipelineError("REFUSED: --head-commit and --head-tree must be valid git hashes")
+    if not _TUF.RUN_ID_RE.match(job_a_run_id):
+        raise ReleasePipelineError(f"REFUSED: invalid --job-a-run-id {job_a_run_id!r}")
+
+    site_lock_doc, _, site_lock_sha256 = load_site_lock_plugin_free(site_lock_path)
+    tendcf_in = site_lock_doc["inputs"]["tendcf"]
+    try:
+        trusted_root_bytes = _TUF.read_regular_file_nofollow(
+            trusted_tuf_root_path, max_bytes=MAX_FILE_BYTES, label="trusted TUF root.json"
+        )
+    except _TUF.TufReleaseError as exc:
+        raise ReleasePipelineError(str(exc)) from exc
+    prev_hwm = _TUF.load_high_water_mark(previous_hwm_path)
+    if prev_hwm is None:
+        raise ReleasePipelineError(f"REFUSED: missing durable HWM at {previous_hwm_path}")
+
+    baseline = load_authenticated_previous_release(
+        previous_release_dir,
+        trusted_tuf_root_bytes=trusted_root_bytes,
+        previous_release_version=prev_hwm.targets_version,
+        previous_hwm=prev_hwm,
+        now=now,
+    )
+    assert baseline.verified_release is not None
+    artifacts_meta: dict[str, dict[str, Any]] = {}
+    for tpath in sorted(baseline.verified_release.targets.targets.keys()):
+        data = baseline.verified_release.target_bytes.get(tpath)
+        if data is None:
+            raise ReleasePipelineError(f"REFUSED: authenticated prior release missing target bytes for {tpath!r}")
+        _atomic_write_rel_nofollow(
+            output_dir,
+            tuple(tpath.split("/")),
+            data,
+            mode=0o644,
+            label=f"carry-forward {tpath}",
+        )
+        artifacts_meta[tpath] = {
+            "length": len(data),
+            "sha256": _TUF.sha256_prefixed(data),
+        }
+
+    manifest = {
+        "schema_version": 1,
+        "artifact_kind": "job-a-manifest",
+        "site_repo": site_repo,
+        "head_commit": head_commit,
+        "head_tree": head_tree,
+        "job_a_run_id": job_a_run_id,
+        "site_lock_sha256": site_lock_sha256,
+        "tendcf_rev": tendcf_in["rev"],
+        "tendcf_tree": tendcf_in["tree"],
+        "artifacts": artifacts_meta,
+    }
+    _atomic_write_rel_nofollow(
+        output_dir,
+        ("job-a-manifest.json",),
+        _TUF.jcs_bytes(manifest),
+        mode=0o644,
+        label="carry-forward job-a-manifest.json",
+    )
+    return manifest
 
 
 # ---------------------------------------------------------------------------
@@ -7946,28 +8126,124 @@ def _verify_migration_semantic_equivalence(
         )
 
 
-def _offline_v11_pw_dir_resolver(goal_doc: Mapping[str, Any]) -> Callable[[str], str | None]:
-    """Build deterministic off-device home resolver for CI Gate 5 v11 privilege classification.
+def _validate_host_v11_facts(
+    raw_facts: Any,
+) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
+    """Validate optional per-host v11 account & protected-path facts for Gate 5 (PR #161 H3).
 
-    CI runners do not host the target machine's `/etc/passwd`, so using `default_os_pw_dir_resolver`
-    would classify every non-local user path as privileged. For `launchd` (Darwin) goals, resolve
-    valid non-system Unix usernames to `/Users/<owner>`; fail closed (`None`) for forbidden/system
-    names and non-`launchd` supervisors. On-device validation (`tendcf_validate.py`) still enforces
-    real OS `pwd.getpwnam` on the target host.
+    Expected shape: `{host_key_or_target_path: {"user_homes": {owner: abs_pw_dir, ...}, "extra_state_dirs": [abs_path, ...]}}`.
+    Returns `(canonical_facts, canonical_sha256)` so Job B' and Job B bind identical facts into `preview_doc`.
+    When `raw_facts is None`, returns `(None, None)` and Gate 5 conservatively fails closed to `"privileged"`
+    for all v11 user-scope hunks (requiring a Gate 5 ceremony marker).
     """
+    if raw_facts is None:
+        return None, None
+    if not isinstance(raw_facts, Mapping):
+        raise ReleasePipelineError("REFUSED: host_v11_facts must be a JSON object mapping host -> facts")
+    v11c = _get_v11_contract()
+    canonical: dict[str, dict[str, Any]] = {}
+    for host_id, entry in sorted(raw_facts.items()):
+        if not isinstance(host_id, str) or not host_id:
+            raise ReleasePipelineError("REFUSED: host_v11_facts keys must be non-empty strings")
+        if not isinstance(entry, Mapping) or set(entry.keys()) != {"user_homes", "extra_state_dirs"}:
+            raise ReleasePipelineError(
+                f"REFUSED: host_v11_facts[{host_id!r}] must have exact keys 'user_homes' and 'extra_state_dirs'"
+            )
+        raw_homes = entry["user_homes"]
+        raw_extra = entry["extra_state_dirs"]
+        if not isinstance(raw_homes, Mapping):
+            raise ReleasePipelineError(f"REFUSED: host_v11_facts[{host_id!r}].user_homes must be an object")
+        homes_clean: dict[str, str] = {}
+        for uname, hdir in sorted(raw_homes.items()):
+            if not isinstance(uname, str) or not uname or not isinstance(hdir, str) or not hdir.startswith("/") or "\x00" in hdir:
+                raise ReleasePipelineError(
+                    f"REFUSED: host_v11_facts[{host_id!r}].user_homes[{uname!r}] invalid username or home path"
+                )
+            homes_clean[uname] = hdir
+        if not isinstance(raw_extra, (list, tuple)):
+            raise ReleasePipelineError(f"REFUSED: host_v11_facts[{host_id!r}].extra_state_dirs must be a list")
+        extra_clean: list[str] = []
+        for sp in raw_extra:
+            if not isinstance(sp, str) or not v11c.is_valid_non_root_abs_path(sp):
+                raise ReleasePipelineError(
+                    f"REFUSED: host_v11_facts[{host_id!r}].extra_state_dirs contains invalid path {sp!r}"
+                )
+            extra_clean.append(sp)
+        canonical[host_id] = {
+            "user_homes": homes_clean,
+            "extra_state_dirs": sorted(set(extra_clean)),
+        }
+    return canonical, _TUF.sha256_prefixed(_TUF.jcs_bytes(canonical))
+
+
+def _build_gate5_v11_host_context(
+    goal_doc: Mapping[str, Any],
+    tpath: str,
+    canonical_facts: Mapping[str, Mapping[str, Any]] | None,
+) -> tuple[Callable[[str], str | None], tuple[str, ...]]:
+    """Build conservative Gate 5 `(pw_dir_resolver, extra_state_dirs)` from authenticated per-host v11 facts (PR #161 H3).
+
+    Fails closed (`resolver -> None`, which classifies user-scope paths as `"privileged"`) whenever:
+      - per-host facts are unavailable,
+      - the supervisor is not `launchd`,
+      - the owner is absent from `user_homes`, forbidden, `_`-prefixed, or fails `_is_safe_user_home_dir`,
+      - the home path does not match `/Users/<owner>` on `launchd`, OR
+      - any two declared entries in `user_homes` share, contain, or overlap each other (matching `v11_contract.default_os_pw_dir_resolver`).
+    """
+    if canonical_facts is None:
+        return (lambda _owner: None), ()
+    host_key = goal_doc.get("host")
+    entry = canonical_facts.get(host_key) if isinstance(host_key, str) else None
+    if entry is None:
+        entry = canonical_facts.get(tpath)
+    if entry is None:
+        return (lambda _owner: None), ()
+
     v11c = _get_v11_contract()
     sup_name = v11c.extract_supervisor_name(goal_doc)
+    extra_dirs = tuple(entry["extra_state_dirs"])
+    if sup_name != "launchd":
+        return (lambda _owner: None), extra_dirs
+
+    user_homes: Mapping[str, str] = entry["user_homes"]
+    # Pre-compute normalized paths for ALL declared accounts so overlap checks match `pwd.getpwall()` in `v11_contract.py:440-452`.
+    norm_by_user: dict[str, tuple[str, str]] = {}
+    all_norms: list[tuple[str, str]] = []
+    for uname, raw_dir in user_homes.items():
+        if isinstance(raw_dir, str) and raw_dir.startswith("/") and raw_dir != "/":
+            all_norms.append((uname, v11c.darwin_norm_key(raw_dir.rstrip("/"))))
+        if not v11c.is_valid_unix_name(uname):
+            continue
+        uname_cf = v11c._canonical_casefold(uname)
+        if uname_cf in v11c.FORBIDDEN_HOME_USER_NAMES_FOLDED or uname.startswith("_"):
+            continue
+        norm_pw = v11c._is_safe_user_home_dir(raw_dir)
+        if norm_pw is None or norm_pw != f"/users/{uname_cf}":
+            continue
+        norm_by_user[uname] = (raw_dir, norm_pw)
+
+    valid_homes: dict[str, str] = {}
+    for uname, (raw_dir, norm_pw) in norm_by_user.items():
+        overlaps = False
+        for other_name, norm_other in all_norms:
+            if other_name == uname:
+                continue
+            if (
+                norm_other == norm_pw
+                or norm_other.startswith(norm_pw + "/")
+                or norm_pw.startswith(norm_other + "/")
+            ):
+                overlaps = True
+                break
+        if not overlaps:
+            valid_homes[uname] = raw_dir
 
     def _resolve(owner: str) -> str | None:
-        if sup_name != "launchd":
+        if not isinstance(owner, str):
             return None
-        if not isinstance(owner, str) or not v11c.is_valid_unix_name(owner):
-            return None
-        if v11c._canonical_casefold(owner) in v11c.FORBIDDEN_HOME_USER_NAMES_FOLDED or owner.startswith("_"):
-            return None
-        return f"/Users/{owner}"
+        return valid_homes.get(owner)
 
-    return _resolve
+    return _resolve, extra_dirs
 
 
 def _build_dry_run_v11_staged_maps(
@@ -7986,6 +8262,42 @@ def _build_dry_run_v11_staged_maps(
     return staged_blobs, staged_trees
 
 
+def _scan_tree_archive_for_secrets(
+    tar_bytes: bytes,
+    secret_bytes_list: Sequence[bytes],
+    *,
+    chunk_size: int = 65536,
+) -> bool:
+    """Stream regular member payloads of a validated USTAR archive checking for any secret across chunk boundaries (PR #161 H4)."""
+    if not secret_bytes_list:
+        return False
+    overlap = max(len(sb) for sb in secret_bytes_list) - 1
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                fh = tf.extractfile(member)
+                if fh is None:
+                    continue
+                try:
+                    tail = b""
+                    while True:
+                        chunk = fh.read(chunk_size)
+                        if not chunk:
+                            break
+                        window = tail + chunk
+                        for sb in secret_bytes_list:
+                            if sb in window:
+                                return True
+                        tail = window[-overlap:] if overlap > 0 else b""
+                finally:
+                    fh.close()
+    except (tarfile.TarError, OSError) as exc:
+        raise ReleasePipelineError(f"REFUSED: Gate 4 failed streaming artifact-tree for isolation check: {exc}") from exc
+    return False
+
+
 def _check_cross_host_isolation(
     goals_by_path: Mapping[str, Mapping[str, Any]],
     projections_by_path: Mapping[str, bytes],
@@ -7993,6 +8305,7 @@ def _check_cross_host_isolation(
     host_private_values: Mapping[str, Sequence[str]] | None = None,
     artifacts: Mapping[str, bytes] | None = None,
     host_blob_targets: Mapping[str, Sequence[str]] | None = None,
+    host_tree_targets: Mapping[str, Sequence[str]] | None = None,
 ) -> None:
     """Gate 4 cross-host leak check (`plugin-layout.md` §4 item 4, `M1`).
 
@@ -8074,6 +8387,19 @@ def _check_cross_host_isolation(
                                 f"REFUSED: Gate 4 cross-host isolation failure — private value owned by "
                                 f"{other_owner!r} leaked into {target_path} blob {bpath}"
                             )
+            if artifacts is not None and host_tree_targets is not None:
+                tree_paths = host_tree_targets.get(target_path, ())
+                if tree_paths:
+                    secret_bytes_list = [sv.encode("utf-8") for sv in exclusive_other]
+                    for tree_tpath in tree_paths:
+                        tdata = artifacts.get(tree_tpath)
+                        if not tdata:
+                            continue
+                        if _scan_tree_archive_for_secrets(tdata, secret_bytes_list):
+                            raise ReleasePipelineError(
+                                f"REFUSED: Gate 4 cross-host isolation failure — private value owned by "
+                                f"{other_owner!r} leaked into {target_path} artifact-tree {tree_tpath}"
+                            )
 
 
 def make_schema_lint_goal_validator(
@@ -8142,7 +8468,7 @@ def evaluate_gates_3_to_5(
     non_descendant_pins: Sequence[tuple[str, str, str]] = (),
     break_glass: bool = False,
     goal_validator: Callable[[str, Path], None] | None = None,
-    pw_dir_resolver: Callable[[str], str | None] | None = None,
+    host_v11_facts: Mapping[str, Mapping[str, Any]] | None = None,
     root_updates: Sequence[bytes] = (),
     now: datetime.datetime | None = None,
 ) -> GateEvaluationResult:
@@ -8299,6 +8625,7 @@ def evaluate_gates_3_to_5(
     )
 
     # 5. Gate 3 + Gate 4: canonical JCS, schema_version, mandatory ceilings, schema_lint, v11 target/tree checks, projector, cross-host isolation (`M1`).
+    canonical_v11_facts, v11_host_facts_sha256 = _validate_host_v11_facts(host_v11_facts)
     goals_by_path: dict[str, dict[str, Any]] = {}
     projections_by_path: dict[str, bytes] = {}
     artifact_target_entries: dict[str, _TUF.VerifiedTargetEntry] = {
@@ -8307,6 +8634,7 @@ def evaluate_gates_3_to_5(
     }
     referenced_v11_targets: set[str] = set()
     host_blob_targets: dict[str, tuple[str, ...]] = {}
+    host_tree_targets: dict[str, tuple[str, ...]] = {}
     tree_check_reqs: dict[str, tuple[int, int, set[str]]] = {}
     for tpath, raw_bytes in sorted(artifacts.items()):
         if not tpath.endswith(".goal.json"):
@@ -8376,6 +8704,9 @@ def evaluate_gates_3_to_5(
                 )
             host_blob_targets[tpath] = tuple(
                 f"targets/blobs/sha256-{bsha.split(':', 1)[1]}" for bsha in sorted(blob_refs)
+            )
+            host_tree_targets[tpath] = tuple(
+                f"targets/trees/sha256-{tsha.split(':', 1)[1]}.tar" for tsha in sorted(tree_refs)
             )
             for tsha, (fc, tb, rels) in tree_refs.items():
                 prev_req = tree_check_reqs.get(tsha)
@@ -8447,6 +8778,7 @@ def evaluate_gates_3_to_5(
         host_private_values=host_private_values,
         artifacts=artifacts,
         host_blob_targets=host_blob_targets,
+        host_tree_targets=host_tree_targets,
     )
 
     # 6. Gate 5: full authoritative per-host diffs embedded in preview (`H8`) + policy-tree diff + migration & privileged rules.
@@ -8488,16 +8820,18 @@ def evaluate_gates_3_to_5(
                 any_goal_changed = True
                 try:
                     diff_doc = _APPROVAL.compute_authoritative_diff(prev_goal, goal_doc, goal_doc["host"])
-                    eff_pw_resolver = (
-                        pw_dir_resolver
-                        if pw_dir_resolver is not None
-                        else (_offline_v11_pw_dir_resolver(goal_doc) if goal_doc.get("schema_version", 0) >= 11 else None)
-                    )
+                    if goal_doc.get("schema_version", 0) >= 11:
+                        eff_pw_resolver, eff_extra_state_dirs = _build_gate5_v11_host_context(
+                            goal_doc, tpath, canonical_v11_facts
+                        )
+                    else:
+                        eff_pw_resolver, eff_extra_state_dirs = None, ()
                     ceremony_class, _ = _APPROVAL.analyze_diff_classes(
                         diff_doc,
                         baseline_goal=prev_goal,
                         proposed_goal=goal_doc,
                         pw_dir_resolver=eff_pw_resolver,
+                        extra_state_dirs=eff_extra_state_dirs,
                     )
                 except Exception as exc:  # noqa: BLE001
                     raise ReleasePipelineError(
@@ -8586,6 +8920,7 @@ def evaluate_gates_3_to_5(
         "policy_tree_changed": policy_tree_changed,
         "workflow_or_signer_change_sha256": effective_workflow_change_sha,
         "migration": migration or schema_version_bumped,
+        "v11_host_facts_sha256": v11_host_facts_sha256,
         "recipe_verdicts": verified_recipe_verdicts,
         "removed_hosts": removed_hosts,
         "hosts": per_host_previews,
@@ -8726,7 +9061,7 @@ def run_job_b_prime(
     non_descendant_pins: Sequence[tuple[str, str, str]] = (),
     approval_ttl_seconds: int = 24 * 3600,
     goal_validator: Callable[[str, Path], None] | None = None,
-    pw_dir_resolver: Callable[[str], str | None] | None = None,
+    host_v11_facts: Mapping[str, Mapping[str, Any]] | None = None,
     now: datetime.datetime | None = None,
 ) -> tuple[GateEvaluationResult, bytes]:
     """Run plugin-free Job B': evaluate Gates 1/3–5, write `preview.json` and signed `job-b-prime-approval.json`."""
@@ -8796,7 +9131,7 @@ def run_job_b_prime(
         non_descendant_pins=non_descendant_pins,
         break_glass=False,
         goal_validator=goal_validator,
-        pw_dir_resolver=pw_dir_resolver,
+        host_v11_facts=host_v11_facts,
         now=current_time,
     )
 
@@ -8892,7 +9227,7 @@ def run_job_b(
     non_descendant_pins: Sequence[tuple[str, str, str]] = (),
     break_glass: bool = False,
     goal_validator: Callable[[str, Path], None] | None = None,
-    pw_dir_resolver: Callable[[str], str | None] | None = None,
+    host_v11_facts: Mapping[str, Mapping[str, Any]] | None = None,
     now: datetime.datetime | None = None,
 ) -> _TUF.VerifiedRelease:
     """Run protected plugin-free Job B: verify PR approval + merged tree (`C1`, `H3`–`H8`, `M3`), re-run Gates 3–5, sign TUF release."""
@@ -8967,7 +9302,7 @@ def run_job_b(
         non_descendant_pins=non_descendant_pins,
         break_glass=break_glass,
         goal_validator=goal_validator,
-        pw_dir_resolver=pw_dir_resolver,
+        host_v11_facts=host_v11_facts,
         now=current_time,
     )
 
@@ -9041,14 +9376,15 @@ def run_job_b(
         if signer_path != "break-glass":
             raise ReleasePipelineError("REFUSED: break_glass=True requires signer_path='break-glass'")
 
-    out_targets_dir = output_release_dir / "targets"
-    out_targets_dir.mkdir(parents=True, exist_ok=True)
     target_digests: dict[str, tuple[int, str]] = {}
     for tpath, data in sorted(eval_res.artifacts.items()):
-        rel_parts = tpath.split("/")[1:]
-        dest_path = out_targets_dir.joinpath(*rel_parts)
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        _TUF.atomic_write_bytes(dest_path, data, mode=0o644)
+        _atomic_write_rel_nofollow(
+            output_release_dir,
+            tuple(tpath.split("/")),
+            data,
+            mode=0o644,
+            label=f"Job B release {tpath}",
+        )
         target_digests[tpath] = (len(data), _TUF.sha256_hex(data))
 
     tendcf_in = site_lock_doc["inputs"]["tendcf"]
@@ -9392,6 +9728,7 @@ def _build_parser() -> argparse.ArgumentParser:
     bp.add_argument("--host-ceilings", type=Path, default=None)
     bp.add_argument("--require-host-ceilings", action="store_true")
     bp.add_argument("--host-private-values", type=Path, default=None)
+    bp.add_argument("--host-v11-facts", type=Path, default=None)
     bp.add_argument("--recipe-verdicts", type=Path, default=None)
     bp.add_argument("--recipe-entrypoint", action="append", default=[])
     bp.add_argument("--migration", action="store_true")
@@ -9443,6 +9780,7 @@ def _build_parser() -> argparse.ArgumentParser:
     jb.add_argument("--host-ceilings", type=Path, default=None)
     jb.add_argument("--require-host-ceilings", action="store_true")
     jb.add_argument("--host-private-values", type=Path, default=None)
+    jb.add_argument("--host-v11-facts", type=Path, default=None)
     jb.add_argument("--recipe-verdicts", type=Path, default=None)
     jb.add_argument("--recipe-entrypoint", action="append", default=[])
     jb.add_argument("--migration", action="store_true")
@@ -9453,6 +9791,22 @@ def _build_parser() -> argparse.ArgumentParser:
     jb.add_argument("--break-glass", action="store_true")
     jb.add_argument("--now", default=None)
     jb.add_argument("--json", action="store_true", dest="as_json")
+
+    cf = sub.add_parser(
+        "carry-forward-pin-only",
+        help="Emit pin-only Job A artifacts carrying forward authenticated prior release targets byte-for-byte.",
+    )
+    cf.add_argument("--previous-release-dir", type=Path, required=True)
+    cf.add_argument("--tuf-root", type=Path, required=True)
+    cf.add_argument("--previous-hwm", type=Path, required=True)
+    cf.add_argument("--site-lock", type=Path, required=True)
+    cf.add_argument("--output-dir", type=Path, required=True)
+    cf.add_argument("--site-repo", required=True)
+    cf.add_argument("--head-commit", required=True)
+    cf.add_argument("--head-tree", required=True)
+    cf.add_argument("--job-a-run-id", required=True)
+    cf.add_argument("--now", default=None)
+    cf.add_argument("--json", action="store_true", dest="as_json")
     return p
 
 
@@ -9717,6 +10071,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stdout.write(f"preflight: OK (pins={len(res.verified_git_pins)}, holds={len(res.hold_triggers)})\n")
             return 0
 
+        if args.cmd == "carry-forward-pin-only":
+            manifest = carry_forward_pin_only_job_a(
+                previous_release_dir=args.previous_release_dir,
+                trusted_tuf_root_path=args.tuf_root,
+                previous_hwm_path=args.previous_hwm,
+                site_lock_path=args.site_lock,
+                output_dir=args.output_dir,
+                site_repo=args.site_repo,
+                head_commit=args.head_commit,
+                head_tree=args.head_tree,
+                job_a_run_id=args.job_a_run_id,
+                now=now_dt,
+            )
+            payload = {
+                "ok": True,
+                "artifacts": sorted(manifest["artifacts"].keys()),
+                "tendcf_rev": manifest["tendcf_rev"],
+            }
+            if args.as_json:
+                sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            else:
+                sys.stdout.write(f"carry-forward-pin-only: OK ({len(payload['artifacts'])} target(s))\n")
+            return 0
+
         if args.cmd == "job-b-prime":
             att_signer = _TUF.OpenSSLEd25519Signer(args.attestation_key_pem)
             prev_hwm = _load_required_hwm_if_set(args.previous_hwm)
@@ -9757,6 +10135,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 host_ceilings=_load_ceilings_file(args.host_ceilings),
                 require_host_ceilings=args.require_host_ceilings,
                 host_private_values=_load_json_optional(args.host_private_values, label="--host-private-values"),
+                host_v11_facts=_load_json_optional(args.host_v11_facts, label="--host-v11-facts"),
                 recipe_verdicts=_load_json_optional(args.recipe_verdicts, label="--recipe-verdicts"),
                 recipe_entrypoints=_parse_recipe_entrypoints(args.recipe_entrypoint),
                 migration=args.migration,
@@ -9832,6 +10211,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 host_ceilings=_load_ceilings_file(args.host_ceilings),
                 require_host_ceilings=args.require_host_ceilings,
                 host_private_values=_load_json_optional(args.host_private_values, label="--host-private-values"),
+                host_v11_facts=_load_json_optional(args.host_v11_facts, label="--host-v11-facts"),
                 recipe_verdicts=_load_json_optional(args.recipe_verdicts, label="--recipe-verdicts"),
                 recipe_entrypoints=_parse_recipe_entrypoints(args.recipe_entrypoint),
                 migration=args.migration,

@@ -906,5 +906,56 @@ class SchemaV11HelpersTests(unittest.TestCase):
                 self.assertTrue(r_errs, f"expected v11_contract rejection for {name}")
 
 
+    def test_v9_and_v11_check_goal_file_cli_dispatch(self) -> None:
+        """PR #161 H2: keyless Gate 3 `tools/schema_lint.py --check-goal-file` validates both v9 and v11 and refuses v10/v12/v11-kinds-in-v9."""
+        if self.mod.rfc8785 is None or self.mod.Draft202012Validator is None:
+            self.skipTest("requires jsonschema/rfc8785 (run via uv run --with ...)")
+        import subprocess
+        import tempfile
+
+        lint_script = REPO_ROOT / "tools" / "schema_lint.py"
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            # 1. Canonical v9 linux canary goal (exact historical v9 shape) -> PASS
+            v9_doc = json.loads((REPO_ROOT / "deploy" / "linux" / "canary" / "goal-file.json").read_text(encoding="utf-8"))
+            v9_doc["schema_version"] = 9
+            v9_path = tdp / "linux-canary-v9.goal.json"
+            v9_path.write_bytes(self.mod.rfc8785.dumps(v9_doc))
+
+            # 2. v9 goal sneaking in v11 `file` kind -> REFUSED!
+            v9_bad = copy.deepcopy(v9_doc)
+            v9_bad["domains"]["supervision"]["entries"]["file"] = {"/Users/alice/x": {"state": "absent"}}
+            v9_bad_path = tdp / "v9-with-file.goal.json"
+            v9_bad_path.write_bytes(self.mod.rfc8785.dumps(v9_bad))
+
+            # 3. Reserved v10 goal -> REFUSED!
+            v10_doc = copy.deepcopy(v9_doc)
+            v10_doc["schema_version"] = 10
+            v10_path = tdp / "reserved-v10.goal.json"
+            v10_path.write_bytes(self.mod.rfc8785.dumps(v10_doc))
+
+            for ok_path in (
+                v9_path,
+                REPO_ROOT / "deploy" / "linux" / "canary" / "goal-file.json",
+                REPO_ROOT / "examples" / "v11" / "goal-file.json",
+            ):
+                res = subprocess.run(
+                    [sys.executable, "-I", str(lint_script), "--check-goal-file", str(ok_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, f"{ok_path}: {res.stdout}\n{res.stderr}")
+
+            for bad_path in (v9_bad_path, v10_path):
+                res = subprocess.run(
+                    [sys.executable, "-I", str(lint_script), "--check-goal-file", str(bad_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0, f"{bad_path} unexpectedly passed schema_lint --check-goal-file")
+
+
 if __name__ == "__main__":
     unittest.main()

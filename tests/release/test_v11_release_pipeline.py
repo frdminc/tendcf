@@ -738,7 +738,7 @@ class V11ReleasePipelineTests(unittest.TestCase):
                 now=NOW,
             )
 
-            # A. Ordinary change to non-floor user file passes WITHOUT ceremony marker even when user is absent from local /etc/passwd!
+            # A. Without authenticated host_v11_facts, Gate 5 conservatively fails closed to privileged (PR #161 H3)!
             b2 = b"v2-ordinary\n"
             b2_t = f"targets/blobs/sha256-{_TUF.sha256_hex(b2)}"
             g2_ord = copy.deepcopy(g1)
@@ -758,6 +758,40 @@ class V11ReleasePipelineTests(unittest.TestCase):
                 tendcf_tree=tree,
                 run_id="gha-ja-2-ord",
             )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "privileged_hunks_or_policy_tree_changed"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-2-nofacts",
+                    expected_job_a_run_id="gha-ja-2-ord",
+                    gate_tools_tendcf_rev=rev,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock_p,
+                    previous_site_lock_path=lock_p,
+                    manifest_path=m2_ord,
+                    artifacts_dir=ja2_ord,
+                    output_dir=d / "jbp-2-nofacts",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel1,
+                    previous_hwm=ver1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    pin_repos={"tendcf": d / "tendcf-git"},
+                    now=NOW,
+                )
+
+            # A2. With valid authenticated host_v11_facts (unique non-overlapping home + explicit extra_state_dirs=[]),
+            #     ordinary non-floor user file passes WITHOUT ceremony marker and binds v11_host_facts_sha256!
+            good_facts = {
+                HOST_KEY_A: {
+                    "user_homes": {"nonexistent_ci_user": "/Users/nonexistent_ci_user"},
+                    "extra_state_dirs": [],
+                }
+            }
             eval2_ord, _ = _RP.run_job_b_prime(
                 site_repo=SITE_REPO,
                 base_commit=MERGE_COMMIT,
@@ -780,12 +814,85 @@ class V11ReleasePipelineTests(unittest.TestCase):
                 plugins_toml_path=pl_p,
                 previous_plugins_toml_path=pl_p,
                 pin_repos={"tendcf": d / "tendcf-git"},
+                host_v11_facts=good_facts,
                 now=NOW,
             )
             self.assertFalse(eval2_ord.privileged_hunks_present)
             self.assertEqual(eval2_ord.preview_doc["hosts"]["targets/mac-a.goal.json"]["ceremony_class"], "ordinary")
+            self.assertIsNotNone(eval2_ord.preview_doc["v11_host_facts_sha256"])
 
-            # B. G-1 artifact-tree update backing privileged `.claude/skills` symlink MUST trigger privileged ceremony marker!
+            # A3. Same path when its parent is a configured external generations_root / state_dir in extra_state_dirs -> privileged!
+            state_dir_facts = {
+                HOST_KEY_A: {
+                    "user_homes": {"nonexistent_ci_user": "/Users/nonexistent_ci_user"},
+                    "extra_state_dirs": ["/Users/nonexistent_ci_user/.config/app"],
+                }
+            }
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "privileged_hunks_or_policy_tree_changed"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-2-extstate",
+                    expected_job_a_run_id="gha-ja-2-ord",
+                    gate_tools_tendcf_rev=rev,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock_p,
+                    previous_site_lock_path=lock_p,
+                    manifest_path=m2_ord,
+                    artifacts_dir=ja2_ord,
+                    output_dir=d / "jbp-2-extstate",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel1,
+                    previous_hwm=ver1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    pin_repos={"tendcf": d / "tendcf-git"},
+                    host_v11_facts=state_dir_facts,
+                    now=NOW,
+                )
+
+            # A4. Overlapping user_homes in host_v11_facts -> fails closed to privileged!
+            overlap_facts = {
+                HOST_KEY_A: {
+                    "user_homes": {
+                        "nonexistent_ci_user": "/Users/nonexistent_ci_user",
+                        "shadow_user": "/Users/nonexistent_ci_user/sub",
+                    },
+                    "extra_state_dirs": [],
+                }
+            }
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "privileged_hunks_or_policy_tree_changed"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-2-overlap",
+                    expected_job_a_run_id="gha-ja-2-ord",
+                    gate_tools_tendcf_rev=rev,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock_p,
+                    previous_site_lock_path=lock_p,
+                    manifest_path=m2_ord,
+                    artifacts_dir=ja2_ord,
+                    output_dir=d / "jbp-2-overlap",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel1,
+                    previous_hwm=ver1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    pin_repos={"tendcf": d / "tendcf-git"},
+                    host_v11_facts=overlap_facts,
+                    now=NOW,
+                )
+
+            # B. G-1 artifact-tree update backing privileged `.claude/skills` symlink MUST trigger privileged ceremony marker even with good_facts!
             t2 = _build_ustar({"skills/sec/SKILL.md": (0o644, b"v2-modified-skill\n")})
             t2_t = f"targets/trees/sha256-{_TUF.sha256_hex(t2)}.tar"
             g2_priv = copy.deepcopy(g1)
@@ -830,6 +937,7 @@ class V11ReleasePipelineTests(unittest.TestCase):
                     plugins_toml_path=pl_p,
                     previous_plugins_toml_path=pl_p,
                     pin_repos={"tendcf": d / "tendcf-git"},
+                    host_v11_facts=good_facts,
                     now=NOW,
                 )
 
@@ -1373,6 +1481,482 @@ class V11ReleasePipelineTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(_RP.ReleasePipelineError, "exceeds reported schema_ceiling 9"):
                 _run_bp(ja_ceil, m_ceil, host_ceilings={HOST_KEY_A: 9}, require_host_ceilings=True)
+
+            # 8. H4: Cross-host private-value leak inside regular artifact-tree member (spanning 65536-byte chunk boundary!)
+            #    MUST be refused without echoing either secret or member name!
+            secret_tree = "HOST-B-TREE-SECRET-BOUNDARY-773"
+            member_name = "skills/hidden/secret-carrier-name.txt"
+            # Place secret straddling the 65536-byte chunk boundary
+            pad_len = 65536 - (len(secret_tree) // 2)
+            payload_tree = (b"X" * pad_len) + secret_tree.encode("utf-8") + b"\n"
+            leak_tar = _build_ustar({member_name: (0o644, payload_tree)})
+            g_a_tree_leak = _build_v11_goal(
+                host_key=HOST_KEY_A,
+                policy_bytes=self.policy_bytes,
+                trees={
+                    "shared-tree": {
+                        "state": "present",
+                        "sha256": _TUF.sha256_prefixed(leak_tar),
+                        "file_count": 1,
+                        "total_bytes": len(leak_tar),
+                    }
+                },
+                symlinks={
+                    "/Users/alice/.config/tree-link": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "staff",
+                        "conflict_policy": "refuse",
+                        "target": {"tree": "shared-tree", "relpath": member_name},
+                    }
+                },
+            )
+            ja_tleak = d / "ja-tleak"
+            m_tleak = self._write_job_a_v11(
+                ja_tleak,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g_a_tree_leak, "mac-b": g_b},
+                policy_bytes=self.policy_bytes,
+                trees={f"targets/trees/sha256-{_TUF.sha256_hex(leak_tar)}.tar": leak_tar},
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+            )
+            with self.assertRaises(_RP.ReleasePipelineError) as tleak_cm:
+                _run_bp(
+                    ja_tleak,
+                    m_tleak,
+                    host_private_values={HOST_KEY_A: ["a-only"], HOST_KEY_B: [secret_tree]},
+                )
+            self.assertIn("cross-host isolation failure", str(tleak_cm.exception))
+            self.assertNotIn(secret_tree, str(tleak_cm.exception))
+            self.assertNotIn(member_name, str(tleak_cm.exception))
+
+    def test_r2_h1_pin_only_two_revision_upgrade_h2_v9_lint_m1_reserved10_m2_zero_reads_m3_symlink_output(self) -> None:
+        """PR #161 R2 regressions: H1 two-revision pin-only carry-forward, H2 v9/v11 schema_lint CLI, M1 reserved v10 refusal, M2 zero-read budget gate, M3 symlink output dir refusal."""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # --- M1: Reserved schema_version=10 MUST be refused in BOTH baseline (10->11) and proposed (9->10, 10->10) ---
+            app_mod = _load_tool("_v11rp_app_m1", "approval_enforce.py")
+            g9_base = _build_v11_goal(host_key=HOST_KEY_A, policy_bytes=self.policy_bytes, schema_version=9)
+            g9_prop = copy.deepcopy(g9_base)
+            g9_prop["domains"]["supervision"]["entries"]["service"]["com.tendcf.demo.main"]["command"] = ["/usr/bin/false"]
+            g10_goal = copy.deepcopy(g9_base)
+            g10_goal["schema_version"] = 10
+            g11_goal = copy.deepcopy(g9_base)
+            g11_goal["schema_version"] = 11
+
+            d99 = app_mod.compute_authoritative_diff(g9_base, g9_prop, HOST_KEY_A)
+            self.assertEqual(d99["schema_version"], 9)
+            d911 = app_mod.compute_authoritative_diff(g9_base, g11_goal, HOST_KEY_A)
+            self.assertEqual(d911["schema_version"], 11)
+            self.assertEqual(d911["version_bump"], {"old": 9, "new": 11})
+            for b_doc, p_doc in ((g10_goal, g11_goal), (g9_base, g10_goal), (g10_goal, g10_goal)):
+                with self.assertRaises(app_mod.MalformedRecordError):
+                    app_mod.compute_authoritative_diff(b_doc, p_doc, HOST_KEY_A)
+
+            # --- M2: Over-budget v11 manifest refuses BEFORE reading any target bytes (0 reads!) ---
+            tendcf_repo = d / "tendcf-two-rev"
+            rev1, tree1 = _init_tendcf_mirror(tendcf_repo)
+            # Create genuine second revision touching tools/ (triggering tools_changed=True!)
+            (tendcf_repo / "tools").mkdir(exist_ok=True)
+            (tendcf_repo / "tools" / "v11_bump_marker.py").write_text("# v11 bump\n", encoding="utf-8")
+            _git(tendcf_repo, "add", "tools/v11_bump_marker.py")
+            _git(tendcf_repo, "commit", "-m", "tools: v11 promotion")
+            rev2 = _git(tendcf_repo, "rev-parse", "HEAD")
+            tree2 = _git(tendcf_repo, "rev-parse", "HEAD^{tree}")
+            _git(tendcf_repo, "update-ref", "refs/remotes/origin/master", rev2)
+
+            lock1_bytes = _TUF.jcs_bytes(self._lock_doc(rev1, tree1))
+            lock2_bytes = _TUF.jcs_bytes(self._lock_doc(rev2, tree2))
+
+            b_a = b"a"
+            b_b = b"b"
+            g_two_blobs = _build_v11_goal(
+                host_key=HOST_KEY_A,
+                policy_bytes=self.policy_bytes,
+                files={
+                    "/Users/alice/.config/a": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "staff",
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": _TUF.sha256_prefixed(b_a), "size_bytes": 1}},
+                    },
+                    "/Users/alice/.config/b": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "staff",
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": _TUF.sha256_prefixed(b_b), "size_bytes": 1}},
+                    },
+                },
+            )
+            ja_m2 = d / "ja-m2"
+            m_m2 = self._write_job_a_v11(
+                ja_m2,
+                lock_bytes=lock2_bytes,
+                goals={"mac-a": g_two_blobs},
+                policy_bytes=self.policy_bytes,
+                blobs={
+                    f"targets/blobs/sha256-{_TUF.sha256_hex(b_a)}": b_a,
+                    f"targets/blobs/sha256-{_TUF.sha256_hex(b_b)}": b_b,
+                },
+                tendcf_rev=rev2,
+                tendcf_tree=tree2,
+            )
+            orig_cap = _RP.MAX_RELEASE_V11_TOTAL_BYTES
+            orig_reader = _RP._TUF.read_file_in_dir_nofollow
+            read_calls = 0
+
+            def _counting_reader(*a: Any, **kw: Any) -> bytes:
+                nonlocal read_calls
+                read_calls += 1
+                return orig_reader(*a, **kw)
+
+            _RP.MAX_RELEASE_V11_TOTAL_BYTES = 1
+            _RP._TUF.read_file_in_dir_nofollow = _counting_reader
+            try:
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "MAX_RELEASE_V11_TOTAL_BYTES"):
+                    _RP.load_and_verify_job_a_artifacts(
+                        m_m2,
+                        ja_m2,
+                        expected_site_repo=SITE_REPO,
+                        expected_head_commit=HEAD_COMMIT,
+                        expected_head_tree=HEAD_TREE,
+                        expected_site_lock_sha256=_TUF.sha256_prefixed(lock2_bytes),
+                        expected_tendcf_rev=rev2,
+                        expected_tendcf_tree=tree2,
+                    )
+                self.assertEqual(read_calls, 0, "over-budget manifest must read zero target files")
+            finally:
+                _RP.MAX_RELEASE_V11_TOTAL_BYTES = orig_cap
+                _RP._TUF.read_file_in_dir_nofollow = orig_reader
+
+            # --- M3: Job B refuses symlinked nested output directory (targets/blobs -> sibling) with zero writes to sibling! ---
+            tr_p = d / "site-trust-root.json"
+            tr_p.write_bytes(_TUF.jcs_bytes(self.base_tr_doc))
+            tuf_root_p = d / "tuf-root.json"
+            tuf_root_p.write_bytes(self.tuf_root_bytes)
+            lock2_p = d / "site-lock-2.json"
+            lock2_p.write_bytes(lock2_bytes)
+            pl_p = d / "plugins.toml"
+            pl_p.write_text(
+                'schema_version = 1\n[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "in-tree"\n',
+                encoding="utf-8",
+            )
+            bs_m3 = self._write_bootstrap(d / "bs-m3.json", head_commit=HEAD_COMMIT, rev=rev2, tree=tree2, run_id="gha-bp-m3")
+            eval_m3, _ = _RP.run_job_b_prime(
+                site_repo=SITE_REPO,
+                base_commit=BASE_COMMIT,
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_b_prime_run_id="gha-bp-m3",
+                expected_job_a_run_id="gha-ja-v11-1",
+                expected_bootstrap_run_id="gha-bp-m3",
+                gate_tools_tendcf_rev=rev2,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock2_p,
+                manifest_path=m_m2,
+                artifacts_dir=ja_m2,
+                output_dir=d / "jbp-m3",
+                attestation_signer=self.att_s,
+                previous_release_version=0,
+                first_release_bootstrap_path=bs_m3,
+                plugins_toml_path=pl_p,
+                pin_repos={"tendcf": tendcf_repo},
+                now=NOW,
+            )
+            hr_m3 = self._write_human_review(
+                d / "hr-m3.json",
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_a_run_id="gha-ja-v11-1",
+                job_b_prime_run_id="gha-bp-m3",
+                preview_sha256=eval_m3.preview_sha256,
+            )
+            sibling_dir = d / "sibling-sentinel"
+            sibling_dir.mkdir()
+            bad_out = d / "rel-symlink-out"
+            (bad_out / "targets").mkdir(parents=True)
+            os.symlink(sibling_dir, bad_out / "targets" / "blobs")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "symlink or non-directory"):
+                _RP.run_job_b(
+                    site_repo=SITE_REPO,
+                    approved_head_commit=HEAD_COMMIT,
+                    merge_commit=MERGE_COMMIT,
+                    merged_tree=HEAD_TREE,
+                    gate_tools_tendcf_rev=rev2,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock2_p,
+                    manifest_path=m_m2,
+                    artifacts_dir=ja_m2,
+                    output_release_dir=bad_out,
+                    targets_signers=(self.tgt_s,),
+                    snapshot_signers=(self.snap_s,),
+                    timestamp_signers=(self.ts_s,),
+                    expected_base_commit=BASE_COMMIT,
+                    expected_job_a_run_id="gha-ja-v11-1",
+                    expected_job_b_prime_run_id="gha-bp-m3",
+                    expected_bootstrap_run_id="gha-bp-m3",
+                    approval_path=d / "jbp-m3" / "job-b-prime-approval.json",
+                    human_review_path=hr_m3,
+                    previous_release_version=0,
+                    first_release_bootstrap_path=bs_m3,
+                    plugins_toml_path=pl_p,
+                    pin_repos={"tendcf": tendcf_repo},
+                    now=NOW,
+                )
+            self.assertEqual(list(sibling_dir.iterdir()), [], "symlinked sibling directory must remain untouched")
+
+            # --- H1: Genuine two-revision fleet promotion (v9@rev1 -> pin-only carry-forward rev1->rev2 -> v9->v11 migration@rev2) ---
+            lock1_p = d / "site-lock-1.json"
+            lock1_p.write_bytes(lock1_bytes)
+            ja_r1 = d / "ja-r1"
+            m_r1 = self._write_job_a_v11(
+                ja_r1,
+                lock_bytes=lock1_bytes,
+                goals={"mac-a": g9_base},
+                policy_bytes=self.policy_bytes,
+                tendcf_rev=rev1,
+                tendcf_tree=tree1,
+                run_id="gha-ja-r1",
+            )
+            bs_r1 = self._write_bootstrap(d / "bs-r1.json", head_commit=HEAD_COMMIT, rev=rev1, tree=tree1, run_id="gha-bp-r1")
+            eval_r1, _ = _RP.run_job_b_prime(
+                site_repo=SITE_REPO,
+                base_commit=BASE_COMMIT,
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_b_prime_run_id="gha-bp-r1",
+                expected_job_a_run_id="gha-ja-r1",
+                expected_bootstrap_run_id="gha-bp-r1",
+                gate_tools_tendcf_rev=rev1,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock1_p,
+                manifest_path=m_r1,
+                artifacts_dir=ja_r1,
+                output_dir=d / "jbp-r1",
+                attestation_signer=self.att_s,
+                previous_release_version=0,
+                first_release_bootstrap_path=bs_r1,
+                plugins_toml_path=pl_p,
+                pin_repos={"tendcf": tendcf_repo},
+                now=NOW,
+            )
+            hr_r1 = self._write_human_review(
+                d / "hr-r1.json",
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_a_run_id="gha-ja-r1",
+                job_b_prime_run_id="gha-bp-r1",
+                preview_sha256=eval_r1.preview_sha256,
+            )
+            rel_r1 = d / "rel-r1"
+            ver_r1 = _RP.run_job_b(
+                site_repo=SITE_REPO,
+                approved_head_commit=HEAD_COMMIT,
+                merge_commit=MERGE_COMMIT,
+                merged_tree=HEAD_TREE,
+                gate_tools_tendcf_rev=rev1,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock1_p,
+                manifest_path=m_r1,
+                artifacts_dir=ja_r1,
+                output_release_dir=rel_r1,
+                targets_signers=(self.tgt_s,),
+                snapshot_signers=(self.snap_s,),
+                timestamp_signers=(self.ts_s,),
+                expected_base_commit=BASE_COMMIT,
+                expected_job_a_run_id="gha-ja-r1",
+                expected_job_b_prime_run_id="gha-bp-r1",
+                expected_bootstrap_run_id="gha-bp-r1",
+                approval_path=d / "jbp-r1" / "job-b-prime-approval.json",
+                human_review_path=hr_r1,
+                previous_release_version=0,
+                first_release_bootstrap_path=bs_r1,
+                plugins_toml_path=pl_p,
+                pin_repos={"tendcf": tendcf_repo},
+                now=NOW,
+            )
+            hwm_r1 = d / "hwm-r1.json"
+            _TUF.save_high_water_mark(hwm_r1, ver_r1.next_high_water_mark)
+
+            # Release 2: genuine two-revision pin-only carry-forward rev1 -> rev2 (tools/ changed!)
+            ja_r2 = d / "ja-r2-pinonly"
+            _RP.carry_forward_pin_only_job_a(
+                previous_release_dir=rel_r1,
+                trusted_tuf_root_path=tuf_root_p,
+                previous_hwm_path=hwm_r1,
+                site_lock_path=lock2_p,
+                output_dir=ja_r2,
+                site_repo=SITE_REPO,
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_a_run_id="gha-ja-r2-pin",
+                now=NOW,
+            )
+            cm_r2 = self._write_ceremony_marker(
+                d / "cm-r2.json",
+                marker_id="pin-only-rev2",
+                head_commit=HEAD_COMMIT,
+                admits={"tools_bump_tendcf_rev": rev2},
+            )
+            eval_r2, _ = _RP.run_job_b_prime(
+                site_repo=SITE_REPO,
+                base_commit=MERGE_COMMIT,
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_b_prime_run_id="gha-bp-r2-pin",
+                expected_job_a_run_id="gha-ja-r2-pin",
+                gate_tools_tendcf_rev=rev1,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock2_p,
+                previous_site_lock_path=lock1_p,
+                manifest_path=ja_r2 / "job-a-manifest.json",
+                artifacts_dir=ja_r2,
+                output_dir=d / "jbp-r2-pin",
+                attestation_signer=self.att_s,
+                previous_release_version=1,
+                previous_release_dir=rel_r1,
+                previous_hwm=ver_r1.next_high_water_mark,
+                plugins_toml_path=pl_p,
+                previous_plugins_toml_path=pl_p,
+                pin_repos={"tendcf": tendcf_repo},
+                ceremony_marker_path=cm_r2,
+                now=NOW,
+            )
+            self.assertEqual(eval_r2.preview_doc["hosts"]["targets/mac-a.goal.json"]["status"], "unchanged")
+            hr_r2 = self._write_human_review(
+                d / "hr-r2.json",
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_a_run_id="gha-ja-r2-pin",
+                job_b_prime_run_id="gha-bp-r2-pin",
+                preview_sha256=eval_r2.preview_sha256,
+            )
+            rel_r2 = d / "rel-r2"
+            ver_r2 = _RP.run_job_b(
+                site_repo=SITE_REPO,
+                approved_head_commit=HEAD_COMMIT,
+                merge_commit=MERGE_COMMIT,
+                merged_tree=HEAD_TREE,
+                gate_tools_tendcf_rev=rev1,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock2_p,
+                previous_site_lock_path=lock1_p,
+                manifest_path=ja_r2 / "job-a-manifest.json",
+                artifacts_dir=ja_r2,
+                output_release_dir=rel_r2,
+                targets_signers=(self.tgt_s,),
+                snapshot_signers=(self.snap_s,),
+                timestamp_signers=(self.ts_s,),
+                expected_base_commit=MERGE_COMMIT,
+                expected_job_a_run_id="gha-ja-r2-pin",
+                expected_job_b_prime_run_id="gha-bp-r2-pin",
+                approval_path=d / "jbp-r2-pin" / "job-b-prime-approval.json",
+                human_review_path=hr_r2,
+                previous_release_version=1,
+                previous_release_dir=rel_r1,
+                previous_hwm=ver_r1.next_high_water_mark,
+                plugins_toml_path=pl_p,
+                previous_plugins_toml_path=pl_p,
+                pin_repos={"tendcf": tendcf_repo},
+                ceremony_marker_path=cm_r2,
+                now=NOW,
+            )
+            self.assertEqual(ver_r2.targets.custom["tendcf_rev"], rev2)
+
+            # Release 3: separate v9 -> v11 migration now running at gate_tools_tendcf_rev=rev2!
+            ja_r3 = d / "ja-r3-mig"
+            m_r3 = self._write_job_a_v11(
+                ja_r3,
+                lock_bytes=lock2_bytes,
+                goals={"mac-a": g11_goal},
+                policy_bytes=self.policy_bytes,
+                tendcf_rev=rev2,
+                tendcf_tree=tree2,
+                run_id="gha-ja-r3-mig",
+            )
+            cm_r3_probe = self._write_ceremony_marker(
+                d / "cm-r3-probe.json",
+                marker_id="mig-r3-probe",
+                head_commit=HEAD_COMMIT,
+                admits={"privileged_preview_sha256": "sha256:" + ("00" * 32)},
+            )
+            with self.assertRaises(_RP.ReleasePipelineError) as r3_err:
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-r3-mig",
+                    expected_job_a_run_id="gha-ja-r3-mig",
+                    gate_tools_tendcf_rev=rev2,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock2_p,
+                    previous_site_lock_path=lock2_p,
+                    manifest_path=m_r3,
+                    artifacts_dir=ja_r3,
+                    output_dir=d / "jbp-r3-probe",
+                    attestation_signer=self.att_s,
+                    previous_release_version=2,
+                    previous_release_dir=rel_r2,
+                    previous_hwm=ver_r2.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    pin_repos={"tendcf": tendcf_repo},
+                    ceremony_marker_path=cm_r3_probe,
+                    migration=True,
+                    now=NOW,
+                )
+            r3_prev_sha = "sha256:" + str(r3_err.exception).split("expected sha256:", 1)[1].split(")", 1)[0]
+            cm_r3 = self._write_ceremony_marker(
+                d / "cm-r3.json",
+                marker_id="mig-r3-ok",
+                head_commit=HEAD_COMMIT,
+                admits={"privileged_preview_sha256": r3_prev_sha},
+            )
+            eval_r3, _ = _RP.run_job_b_prime(
+                site_repo=SITE_REPO,
+                base_commit=MERGE_COMMIT,
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_b_prime_run_id="gha-bp-r3-mig",
+                expected_job_a_run_id="gha-ja-r3-mig",
+                gate_tools_tendcf_rev=rev2,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock2_p,
+                previous_site_lock_path=lock2_p,
+                manifest_path=m_r3,
+                artifacts_dir=ja_r3,
+                output_dir=d / "jbp-r3-ok",
+                attestation_signer=self.att_s,
+                previous_release_version=2,
+                previous_release_dir=rel_r2,
+                previous_hwm=ver_r2.next_high_water_mark,
+                plugins_toml_path=pl_p,
+                previous_plugins_toml_path=pl_p,
+                pin_repos={"tendcf": tendcf_repo},
+                ceremony_marker_path=cm_r3,
+                migration=True,
+                now=NOW,
+            )
+            self.assertTrue(eval_r3.preview_doc["migration"])
+            self.assertEqual(eval_r3.preview_doc["hosts"]["targets/mac-a.goal.json"]["ceremony_class"], "baseline")
 
 
 if __name__ == "__main__":

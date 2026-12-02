@@ -1109,6 +1109,8 @@ jobs:
               "--host-private-values", "release-store/host-private-values.json",
               "--json",
           ]
+          if os.path.isfile("release-store/host-v11-facts.json"):
+              cmd.extend(["--host-v11-facts", "release-store/host-v11-facts.json"])
           for name in sorted(json.load(open("head/site.lock", encoding="utf-8"))["inputs"].keys()):
               cmd.extend(["--pin-repo", f"{name}=pin-repos/{name}.git"])
           if prev_ver > 0:
@@ -1535,6 +1537,8 @@ jobs:
               "--write-hwm", "release-store/hwm.json",
               "--json",
           ]
+          if os.path.isfile("release-store/host-v11-facts.json"):
+              cmd.extend(["--host-v11-facts", "release-store/host-v11-facts.json"])
           for name in sorted(json.load(open("merged/site.lock", encoding="utf-8"))["inputs"].keys()):
               cmd.extend(["--pin-repo", f"{name}=pin-repos/{name}.git"])
           if prev_ver > 0:

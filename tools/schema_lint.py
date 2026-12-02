@@ -3568,10 +3568,23 @@ def check_trust_inexpressible(
         )
 
 
+V9_COMPAT_GOAL_SCHEMA = SCHEMA_DIR / "compat" / "goal-file-v9.schema.json"
+
+
+def _load_v9_compat_goal_schema(registry: Registry) -> tuple[dict[str, Any] | None, Registry]:
+    """Load exact pinned historical v9 goal-file schema for keyless Gate 3 v9 candidate validation (PR #161 H2)."""
+    if not V9_COMPAT_GOAL_SCHEMA.is_file():
+        return None, registry
+    doc = json.loads(V9_COMPAT_GOAL_SCHEMA.read_text(encoding="utf-8"))
+    if "$id" in doc:
+        registry = registry.with_resource(doc["$id"], Resource.from_contents(doc))
+    return doc, registry
+
+
 def check_single_goal_file(
     path: Path, schemas: dict[str, dict], registry: Registry
 ) -> None:
-    """Validate an external candidate goal file (Gate 3/4): canonical JCS + schema + cross-entry + projector."""
+    """Validate an external candidate goal file (Gate 3/4): canonical JCS + exact version-dispatched schema (v9 or v11) + cross-entry + projector."""
     label = str(path)
     try:
         raw = path.read_bytes()
@@ -3584,9 +3597,32 @@ def check_single_goal_file(
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         fail(f"{label}: cannot parse JSON: {exc}", rule=RULE_CANONICAL)
         return
+    if not isinstance(doc, dict):
+        fail(f"{label}: <root>: goal file must be a JSON object", rule=RULE_SCHEMA)
+        return
+    sv = doc.get("schema_version")
+    if isinstance(sv, bool) or not isinstance(sv, int) or sv not in (9, 11):
+        fail(
+            f"{label}: schema_version: unsupported schema_version {sv!r} (supported: 9, 11)",
+            rule=RULE_SCHEMA,
+        )
+        return
+    if sv == 9:
+        v9_schema, eff_registry = _load_v9_compat_goal_schema(registry)
+        if v9_schema is None:
+            fail(
+                f"{label}: missing pinned v9 compatibility schema {V9_COMPAT_GOAL_SCHEMA}",
+                rule=RULE_SCHEMA_META,
+            )
+            return
+        target_schema = v9_schema
+    else:
+        target_schema = schemas["goal-file.schema.json"]
+        eff_registry = registry
+
     validator = Draft202012Validator(
-        schemas["goal-file.schema.json"],
-        registry=registry,
+        target_schema,
+        registry=eff_registry,
         format_checker=FormatChecker(),
     )
     for err in sorted(validator.iter_errors(doc), key=lambda e: list(e.path)):
@@ -3597,7 +3633,7 @@ def check_single_goal_file(
     check_goal_file_cross_file({"goal-file.json": doc}, "goal-file.json")
     if findings:
         return
-    if doc.get("schema_version") == 11:
+    if sv == 11:
         v11_mod = _load_v11_lint()
         if v11_mod is not None:
             v11_out: list[Any] = []
@@ -3611,7 +3647,7 @@ def check_single_goal_file(
         try:
             staged_blobs: dict[str, str] = {}
             staged_trees: dict[str, str] = {}
-            if doc.get("schema_version") == 11:
+            if sv == 11:
                 for dom_name, dom in (doc.get("domains") or {}).items():
                     if dom_name == TRUST_DOMAIN or not isinstance(dom, dict):
                         continue
@@ -3675,6 +3711,14 @@ def main() -> int:
     check_schemas_valid(schemas)
     check_goal_file_forbidden_refs(schemas)
     check_schema_dollar_newline_guards(schemas)
+    v9_compat, _ = _load_v9_compat_goal_schema(registry)
+    if v9_compat is not None:
+        compat_map = {"compat/goal-file-v9.schema.json": v9_compat}
+        if "common.schema.json" in schemas:
+            compat_map["common.schema.json"] = schemas["common.schema.json"]
+        check_schemas_valid({"compat/goal-file-v9.schema.json": v9_compat})
+        check_goal_file_forbidden_refs({"goal-file.schema.json": v9_compat})
+        check_schema_dollar_newline_guards(compat_map)
     if args.check_goal_files:
         for gf in args.check_goal_files:
             check_single_goal_file(Path(gf), schemas, registry)
