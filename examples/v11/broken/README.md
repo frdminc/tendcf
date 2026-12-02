@@ -1,6 +1,6 @@
 # Staged Schema v11 Negative Fixtures (`frdminc/tendcf#156`)
 
-Each directory overlays one or more canonical files from `examples/v11/` and MUST fail with **every** emitted finding matching the exact sub-coded rule class and **every** pinned claim in `Caught by` (verified by `tools/schema_v11_lint.py` via `tools/schema_lint.py`, rejecting any unrelated or secondary error).
+Each directory overlays one or more canonical files from `examples/v11/` and MUST fail with **every** emitted leaf finding matching the exact sub-coded rule class and **every** pinned claim in `Caught by` (verified by `tools/schema_v11_lint.py` via `tools/schema_lint.py`, rejecting any unrelated or sibling error).
 
 | Case | Caught by | What it proves |
 | --- | --- | --- |
@@ -11,9 +11,9 @@ Each directory overlays one or more canonical files from `examples/v11/` and MUS
 | `05-comprehensive-dev-path-symlink` | schema (`path:/domains/ade-capsule/entries/symlink//Users/djbclark/.claude/skills/steps/target`, `required`) | D2: `comprehensive` domain forbids raw `dev_path` symlink targets |
 | `06-symlink-unknown-tree` | goal cross-file (unknown-tree) | D2: symlink `target.tree` must resolve to a same-domain `artifact-tree` |
 | `07-orphan-artifact-tree` | goal cross-file (orphan-tree) | D2: every declared `artifact-tree` must be referenced by at least one same-domain `symlink` |
-| `08-symlink-relpath-dotdot` | schema (`path:/domains/ade-capsule/entries/symlink//Users/djbclark/.claude/skills/steps/target`, `oneOf`) | D2: `relpath` forbids `..` traversal segments |
+| `08-symlink-relpath-dotdot` | schema (`path:/domains/ade-capsule/entries/symlink//Users/djbclark/.claude/skills/steps/target/relpath`, `pattern`) | D2: `relpath` forbids `..` traversal segments |
 | `09-file-root-path` | schema (`path:/domains/ade-capsule/entries/file`, `propertyNames`, `pattern`) | Canonical non-root path: bare `/` is forbidden as a `file` destination |
-| `10-file-inline-content` | schema (`path:/domains/ade-capsule/entries/file//Users/djbclark/.local/libexec/ade/mcp-lazy/content`, `required`, `missing:blob`) | D3: `file.content` admits TUF release blob only (no `inline` text) |
+| `10-file-inline-content` | schema (`path:/domains/ade-capsule/entries/file//Users/djbclark/.local/libexec/ade/mcp-lazy/content`) | D3: `file.content` admits TUF release blob only (no `inline` text) |
 | `11-file-blob-too-large` | schema (`path:/domains/ade-capsule/entries/file//Users/djbclark/.local/libexec/ade/mcp-lazy/content/blob/size_bytes`, `maximum`) | D3/O-3: `file.content.blob.size_bytes` capped at 16 MiB (16777216) |
 | `12-file-setuid-mode` | schema (`path:/domains/ade-capsule/entries/file//Users/djbclark/.local/libexec/ade/mcp-lazy/mode`, `pattern`) | D6/G-3: global v11 `file.mode` `^0[0-7]{3}$` forbids setuid/setgid/sticky |
 | `13-link-writer-whole-dir-wildcard` | schema (`path:/domains/ade-capsule/entries/link-writer`, `propertyNames`, `pattern`) | D4: `link-writer` forbids whole-directory `/*` wildcard |
@@ -27,7 +27,7 @@ Each directory overlays one or more canonical files from `examples/v11/` and MUS
 | `21-privileged-accept-missing-briefing-sha256` | schema (`path:/`, `required`, `missing:briefing_sha256`) | D3/O-2: `per-change` `privileged` `accept` MUST bind `briefing_sha256` |
 | `22-artifact-tree-privilege-propagation-g1` | family (ceremony) (`approval-record.json`) | G-1: `artifact-tree`-only change backing `.claude/skills/steps` MUST derive `privileged` |
 | `23-privileged-paseo-symlink-asserted-ordinary` | family (ceremony) (`approval-record.json`) | D6: symlink targeting `.paseo/config.json` MUST derive `privileged` |
-| `24-privileged-link-writer-asserted-ordinary` | family (ceremony) (`approval-record.json`) | D4/D6: `link-writer` claim inside `.claude/skills/` MUST derive `privileged` |
+| `24-privileged-link-writer-asserted-ordinary` | family (ceremony) (`approval-record.json`) | D4/H5: ownerless `link-writer` claim fails closed to `privileged` (see fixture `48` for privileged `link-writer` R1 carve-out) |
 | `25-tuf-target-digest-mismatch` | v11 target cross-file (digest-mismatch) | F-5/G-8: `targets/blobs/sha256-<hex>` path hex MUST equal `hashes.sha256` |
 | `26-tuf-target-human-blob-name` | schema (`path:/signed/targets`, `propertyNames`, `pattern`) | F-5/G-8: TUF blob targets MUST be content-addressed |
 | `27-baseline-accept-missing-briefing-sha256` | schema (`path:/`, `required`, `missing:briefing_sha256`) | D3/O-2: `per-change` `baseline` `accept` MUST bind `briefing_sha256` |
@@ -50,3 +50,5 @@ Each directory overlays one or more canonical files from `examples/v11/` and MUS
 | `44-standing-application-system-state-ancestor-r1-carveout` | family (standing-r1-carveout) (`approval-application.json`) | PR #158 Astra R2 H1: proper ancestor `/opt` of system validator state `/opt/tendcf` is on the R1 carve-out |
 | `45-revocation-wrong-grant-state-active` | family (event-kind) (`approval-revocation.json`) | PR #158 Astra R2 M3: schema-valid gen-2 active enrollment renewal cannot pass as `approval-revocation.json` |
 | `46-tuf-missing-policy-tree` | v11 target cross-file (missing-policy-tree) | PR #158 Astra R2 M4: release manifests cannot omit mandatory `targets/policy-tree.tar` |
+| `47-darwin-volfs-and-volumes-alias` | goal cross-file (darwin-alias) | PR #158 Fable R3 M1: unresolved `/Volumes/...` (and `/.vol/...`) Darwin alias prefix refused offline |
+| `48-standing-application-privileged-link-writer-r1-carveout` | family (standing-r1-carveout) (`approval-application.json`) | PR #158 Fable R3 L3: `privileged` standing grant cannot add a `link-writer` claim intersecting `.claude/skills/` (D4 R1 carve-out) |

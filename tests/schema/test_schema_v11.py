@@ -50,7 +50,8 @@ class SchemaV11HelpersTests(unittest.TestCase):
         nfd = "/Users/djbclark/Documents/cafe\u0301"
         self.assertEqual(self.mod.darwin_norm_key(nfc), self.mod.darwin_norm_key(nfd))
 
-    def test_validator_state_paths_include_system_ancestors_and_data_volume(self) -> None:
+    def test_validator_state_paths_include_system_ancestors_home_roots_and_aliases(self) -> None:
+        base = json.loads((REPO_ROOT / "examples" / "v11" / "goal-file-baseline.json").read_text(encoding="utf-8"))
         for vp in (
             "/opt/tendcf",
             "/opt/tendcf/baseline.json",
@@ -60,17 +61,44 @@ class SchemaV11HelpersTests(unittest.TestCase):
             "/private",
             "/etc",
             "/etc/tendcf/rollback-anchor.path",
+            "/Users",
+            "/home",
             "/Users/djbclark/.local/state/tendcf",
+            "/System/Volumes/Data/Users",
             "/System/Volumes/Data/Users/djbclark/.local/state/tendcf/generations",
             "/System/Volumes/Data/opt",
+            "/Volumes/Macintosh HD/opt/tendcf/bin/validator",
+            "/.vol/16777234/18491/opt/tendcf",
         ):
             self.assertTrue(self.mod._is_validator_state_path(vp), f"expected validator state path: {vp}")
+            self.assertTrue(
+                self.mod.is_v11_r1_carved_out(
+                    "ade-capsule", "symlink", vp, None, {"state": "present", "owner": "root"}, base, base
+                ),
+                f"expected R1 carve-out for symlink at {vp}",
+            )
         for non_vp in (
             "/Users/djbclark/Documents/notes.txt",
             "/Users/djbclark/.local/libexec/ade/mcp-lazy",
             "/Applications/Foo.app",
         ):
             self.assertFalse(self.mod._is_validator_state_path(non_vp), f"unexpected validator state path: {non_vp}")
+
+        # Fable R3 M1: unresolved Darwin alias prefixes
+        for alias in (
+            "/System/Volumes/Data/Users/djbclark/x",
+            "/Volumes/Macintosh HD/opt/tendcf/bin/validator",
+            "/.vol/16777234/18491/x",
+        ):
+            self.assertTrue(self.mod._is_darwin_unresolved_alias(alias), f"expected darwin alias: {alias}")
+
+        # Fable R3 L2: systematic Unicode format / invisible / filler / non-ASCII space check
+        for bad_ch in ("\u2060", "\u206a", "\u180e", "\u034f", "\u3164", "\ufe0f", "\U000e0020", "\u00a0", "\u3000"):
+            self.assertIsNotNone(
+                self.mod._find_unsafe_path_char(f"/Users/djbclark/Documents/a{bad_ch}b"),
+                f"expected unsafe path char for U+{ord(bad_ch):04X}",
+            )
+        self.assertIsNone(self.mod._find_unsafe_path_char("/Users/djbclark/Documents/caf\u00e9-notes.txt"))
 
     def test_privileged_paths_cover_d6_l2_h5_ownerless_and_darwin_case_variants(self) -> None:
         # Ownerless fail-closed (Astra R2 H2 / Fable R2 M1)
@@ -419,13 +447,9 @@ class SchemaV11HelpersTests(unittest.TestCase):
         self.assertEqual(out, [])
 
     def test_positive_loader_v9_to_v11_migration_and_baseline_standing_grant(self) -> None:
-        """Astra R2 M5: exercise the actual positive loader (`validate_v11_example_set`) on a v9->v11 migration."""
-        if self.mod.rfc8785 is None:
-            self.assertEqual(
-                self.mod.derive_v11_ceremony_class({"version_bump": {"old": 9, "new": 11}}, {}, {}),
-                "baseline",
-            )
-            return
+        """Astra R2 M5 + Fable R3 M2: exercise positive loader (`validate_v11_example_set`) on v9->v11 migration."""
+        if self.mod.rfc8785 is None or self.mod.Draft202012Validator is None:
+            self.skipTest("requires jsonschema/rfc8785 (run via uv run --with ...)")
 
         schemas, v9_schemas, registry = self.mod.load_v11_schemas()
         v9_base = json.loads((REPO_ROOT / "examples" / "goal-file-baseline.json").read_text(encoding="utf-8"))
@@ -575,15 +599,18 @@ class SchemaV11HelpersTests(unittest.TestCase):
             self.mod.validate_v11_example_set(tdir, schemas, v9_schemas, registry, out_ord, run_trust_probe=False)
             self.assertTrue(any(f.rule == "family (ceremony)" for f in out_ord))
 
-    def test_discriminator_rejects_unrelated_second_schema_error_and_invisible_chars(self) -> None:
-        """Astra R2 M6 + Fable R2 L2: strict exact discriminator rejects second schema error; path bans U+00AD/U+061C/astral."""
+    def test_discriminator_rejects_unrelated_and_sibling_schema_errors_and_malformed_baseline(self) -> None:
+        """Astra R2 M6 + R3 M2/L3 + Fable R2 L2/R3 M2: strict leaf discriminator rejects top-level AND sibling oneOf errors."""
         if self.mod.Draft202012Validator is None:
-            return
-        schemas, _, registry = self.mod.load_v11_schemas()
+            self.skipTest("requires jsonschema (run via uv run --with ...)")
+        schemas, v9_schemas, registry = self.mod.load_v11_schemas()
         goal_schema = schemas["goal-file.schema.json"]
 
-        # 1. Exact negative fixture 11 passes discriminator alone, fails when an unrelated second schema error is injected,
-        #    and clears completely when the single intended violation (size_bytes) is repaired!
+        # Astra R3 L3: malformed non-dict JSON document (e.g. array) must not crash schema dispatch
+        selected = self.mod._select_example_schema("goal-file-baseline.json", [], schemas, v9_schemas)
+        self.assertIs(selected, goal_schema)
+
+        # 1. Exact negative fixture 11 passes discriminator alone
         broken11 = json.loads(
             (REPO_ROOT / "examples" / "v11" / "broken" / "11-file-blob-too-large" / "goal-file.json").read_text(
                 encoding="utf-8"
@@ -597,9 +624,10 @@ class SchemaV11HelpersTests(unittest.TestCase):
         )
         cf_clean: list = []
         self.mod._validate_schema(broken11, goal_schema, "goal-file.schema.json", registry, "case11", cf_clean)
+        self.assertEqual(len(cf_clean), 1)
         self.assertTrue(self.mod._check_broken_case_findings(cf_clean, "schema", want_claims))
 
-        # Inject unrelated second schema error (`host` bad pattern) -> discriminator MUST REJECT!
+        # 2. Inject unrelated top-level schema error (`host` bad pattern) -> discriminator MUST REJECT!
         broken11_double = copy.deepcopy(broken11)
         broken11_double["host"] = "not-a-valid-key"
         cf_double: list = []
@@ -607,7 +635,15 @@ class SchemaV11HelpersTests(unittest.TestCase):
         self.assertGreaterEqual(len(cf_double), 2)
         self.assertFalse(self.mod._check_broken_case_findings(cf_double, "schema", want_claims))
 
-        # Repairing the single intended violation clears all schema findings!
+        # 3. Astra R3 M2: inject sibling-field error (`mode: "4755"`) inside the SAME `oneOf` file entry -> MUST REJECT!
+        broken11_sibling = copy.deepcopy(broken11)
+        broken11_sibling["domains"]["ade-capsule"]["entries"]["file"]["/Users/djbclark/.local/libexec/ade/mcp-lazy"]["mode"] = "4755"
+        cf_sibling: list = []
+        self.mod._validate_schema(broken11_sibling, goal_schema, "goal-file.schema.json", registry, "case11-sibling", cf_sibling)
+        self.assertGreaterEqual(len(cf_sibling), 2)
+        self.assertFalse(self.mod._check_broken_case_findings(cf_sibling, "schema", want_claims))
+
+        # 4. Repairing the single intended violation clears all schema findings!
         repaired11 = copy.deepcopy(broken11)
         repaired11["domains"]["ade-capsule"]["entries"]["file"]["/Users/djbclark/.local/libexec/ade/mcp-lazy"]["content"][
             "blob"
@@ -616,7 +652,7 @@ class SchemaV11HelpersTests(unittest.TestCase):
         self.mod._validate_schema(repaired11, goal_schema, "goal-file.schema.json", registry, "case11-fixed", cf_repaired)
         self.assertEqual(cf_repaired, [])
 
-        # 2. Fable R2 L2: U+00AD (soft hyphen), U+061C (Arabic letter mark), and astral noncharacters refused
+        # 5. Fable R2 L2: U+00AD (soft hyphen), U+061C (Arabic letter mark), and astral noncharacters refused by schema
         base = json.loads((REPO_ROOT / "examples" / "v11" / "goal-file-baseline.json").read_text(encoding="utf-8"))
         for bad_ch in ("\u00ad", "\u061c", "\U0001fffe", "\U0010ffff"):
             probe = copy.deepcopy(base)

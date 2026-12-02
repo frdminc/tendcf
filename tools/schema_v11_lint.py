@@ -20,7 +20,10 @@ Checks:
      baseline schema by its `schema_version` for migration cases).
   5. Trust-inexpressibility check using schema-valid trust and v11 state entries.
   6. v11 cross-file rules (all path identity checks use the Darwin comparison
-     key: Unicode NFC + `.casefold()` + `/etc`,`/var`,`/tmp` -> `/private/...`):
+     key: Unicode NFC + `.casefold()` + `/System/Volumes/Data` firmlink strip +
+     `/etc`,`/var`,`/tmp` -> `/private/...`, and offline lint refuses unresolved
+     `/System/Volumes/Data`, `/Volumes`, and `/.vol` aliases as well as unsafe
+     Unicode format/invisible/noncharacter path codepoints):
      - `symlink.target.tree` resolves to a same-domain `artifact-tree`
      - every declared `artifact-tree` is referenced by >=1 same-domain `symlink`
      - strict cross-directory `link-writer` disjointness (no two `link-writer`
@@ -126,7 +129,7 @@ V11_ORDINARY_FAMILY_FILES = frozenset(
     }
 )
 
-EXPECTED_V11_BROKEN = 46
+EXPECTED_V11_BROKEN = 48
 
 FORBIDDEN_REFS = frozenset(
     {
@@ -204,13 +207,62 @@ SYSTEM_VALIDATOR_STATE_PATHS_FOLDED = (
     "/private/etc/tendcf",
 )
 
+HOME_ROOT_ANCESTORS_FOLDED = frozenset(
+    {
+        "/users",
+        "/home",
+        "/system",
+        "/system/volumes",
+        "/system/volumes/data",
+    }
+)
+
 DARWIN_DATA_VOLUME_PREFIX = "/system/volumes/data"
+
+DARWIN_UNRESOLVED_ALIAS_PREFIXES = (
+    "/system/volumes/data",
+    "/volumes",
+    "/.vol",
+)
+
+# Systematic invisible / format / noncharacter / non-ASCII space / variation-selector guard (Fable R3 L2)
+UNSAFE_PATH_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cn", "Co", "Cs", "Zl", "Zp"})
+UNSAFE_PATH_EXTRA_CODEPOINTS = frozenset(
+    {
+        0x00A0,  # NBSP
+        0x034F,  # COMBINING GRAPHEME JOINER
+        0x115F,  # HANGUL CHOSEONG FILLER
+        0x1160,  # HANGUL JUNGSEONG FILLER
+        0x180E,  # MONGOLIAN VOWEL SEPARATOR
+        0x202F,  # NARROW NO-BREAK SPACE
+        0x205F,  # MEDIUM MATHEMATICAL SPACE
+        0x3000,  # IDEOGRAPHIC SPACE
+        0x3164,  # HANGUL FILLER
+        0xFFA0,  # HALFWIDTH HANGUL FILLER
+        *range(0x2000, 0x200B),  # EN QUAD .. HAIR SPACE
+        *range(0xFE00, 0xFE10),  # VARIATION SELECTORS
+        *range(0xE0100, 0xE01F0),  # VARIATION SELECTORS SUPPLEMENT
+    }
+)
+
+
+def _find_unsafe_path_char(path: str) -> str | None:
+    """Return the first unsafe Unicode control/format/invisible/noncharacter codepoint label in `path`, else None."""
+    for ch in path:
+        cp = ord(ch)
+        cat = unicodedata.category(ch)
+        if cat in UNSAFE_PATH_UNICODE_CATEGORIES or cp in UNSAFE_PATH_EXTRA_CODEPOINTS:
+            return f"U+{cp:04X} ({cat})"
+    return None
 
 
 def _is_darwin_unresolved_alias(path: str) -> bool:
-    """True iff `path` uses a macOS Data-volume firmlink prefix (`/System/Volumes/Data...`)."""
+    """True iff `path` uses an unresolved macOS firmlink, volume, or volfs prefix (`/System/Volumes/Data`, `/Volumes`, `/.vol`)."""
     norm = unicodedata.normalize("NFC", path).casefold()
-    return norm == DARWIN_DATA_VOLUME_PREFIX or norm.startswith(DARWIN_DATA_VOLUME_PREFIX + "/")
+    for pref in DARWIN_UNRESOLVED_ALIAS_PREFIXES:
+        if norm == pref or norm.startswith(pref + "/"):
+            return True
+    return False
 
 
 def darwin_norm_key(path: str) -> str:
@@ -243,8 +295,13 @@ def _is_at_or_under_rel(rel: str, targets: tuple[str, ...]) -> bool:
 
 
 def _is_validator_state_path(path: str) -> bool:
-    """True iff `path` equals, sits inside, OR is a proper ancestor of any system or home validator state dir."""
+    """True iff `path` equals, sits inside, is a proper ancestor of any system/home validator state dir, or is an unresolved Darwin alias."""
+    # Unresolved macOS aliases (`/Volumes/...`, `/.vol/...`, `/System/Volumes/Data`) fail closed to validator state (Fable R3 M1)
+    if _is_darwin_unresolved_alias(path):
+        return True
     norm = darwin_norm_key(path)
+    if norm in HOME_ROOT_ANCESTORS_FOLDED:
+        return True
     for sp in SYSTEM_VALIDATOR_STATE_PATHS_FOLDED:
         if norm == sp or norm.startswith(sp + "/") or sp.startswith(norm + "/"):
             return True
@@ -541,13 +598,8 @@ def _check_v11_schema_meta(
             _walk_patterns(doc, name, "$")
 
 
-def _extract_primary_claims(err: Any) -> frozenset[str]:
-    """Extract sharp, non-overbroad claims for a JSON Schema ValidationError.
-
-    Unlike flattening all `oneOf` branches indiscriminately, for `oneOf` we pick
-    the best-matching branch's concrete failing keyword (excluding the `absent`
-    branch's `const: "absent"` noise when the instance has `state: "present"`).
-    """
+def _leaf_error_claims(err: Any) -> frozenset[str]:
+    """Extract sharp claims for a single concrete leaf JSON Schema ValidationError."""
     tokens: set[str] = set()
     inst_path = "/" + "/".join(str(p) for p in err.absolute_path) if err.absolute_path else "/"
     tokens.add(f"path:{inst_path}")
@@ -556,30 +608,70 @@ def _extract_primary_claims(err: Any) -> frozenset[str]:
     if err.schema is False:
         tokens.add("false")
     for part in err.schema_path:
-        if isinstance(part, str) and part in ("allOf", "propertyNames", "patternProperties", "required", "pattern", "enum", "maximum", "minimum", "not"):
+        if isinstance(part, str) and part in (
+            "allOf",
+            "propertyNames",
+            "patternProperties",
+            "required",
+            "pattern",
+            "enum",
+            "maximum",
+            "minimum",
+            "not",
+        ):
             tokens.add(part)
     if err.validator == "required" and isinstance(err.validator_value, list) and isinstance(err.instance, dict):
         for req_key in err.validator_value:
             if req_key not in err.instance:
                 tokens.add(f"missing:{req_key}")
-    if err.validator == "oneOf" and getattr(err, "context", None):
-        # Filter out trivial `absent` branch rejections when instance declares `state: "present"`
-        is_present = isinstance(err.instance, dict) and err.instance.get("state") == "present"
-        for sub in err.context:
-            sub_schema_path = "/".join(str(p) for p in sub.schema_path)
-            if is_present and sub.validator in ("const", "additionalProperties") and sub.validator_value in ("absent", False) and (
-                not sub.absolute_path or sub.absolute_path[-1] == "state" or "absent" in sub_schema_path
-            ):
-                continue
-            if isinstance(sub.validator, str):
-                tokens.add(sub.validator)
-            if sub.validator == "required" and isinstance(sub.validator_value, list) and isinstance(sub.instance, dict):
-                for req_key in sub.validator_value:
-                    if req_key not in sub.instance:
-                        tokens.add(f"missing:{req_key}")
-            sub_path = "/" + "/".join(str(p) for p in sub.absolute_path) if sub.absolute_path else "/"
-            tokens.add(f"path:{sub_path}")
     return frozenset(tokens)
+
+
+def _expand_oneof_leaf_errors(err: Any) -> list[Any]:
+    """Expand a `oneOf` ValidationError into the relevant branch's individual leaf errors (Astra R3 M2).
+
+    Filters out non-matching tagged alternatives (`state: "present"` vs `"absent"`,
+    `{tree, relpath}` vs `{dev_path}`) so each concrete field defect inside a
+    single entry emits its own `V11Finding` and sibling defects cannot hide
+    inside one enclosing `oneOf` claim set.
+    """
+    if err.validator != "oneOf" or not getattr(err, "context", None):
+        return [err]
+    inst = err.instance
+    is_present = isinstance(inst, dict) and inst.get("state") == "present"
+    is_absent = isinstance(inst, dict) and inst.get("state") == "absent"
+    is_tree_target = (
+        isinstance(inst, dict)
+        and ("tree" in inst or "relpath" in inst)
+        and "dev_path" not in inst
+    )
+    is_dev_target = (
+        isinstance(inst, dict)
+        and "dev_path" in inst
+        and "tree" not in inst
+        and "relpath" not in inst
+    )
+
+    kept: list[Any] = []
+    for sub in err.context:
+        sub_schema_path = "/".join(str(p) for p in sub.schema_path)
+        if is_present and (
+            (sub.validator == "const" and sub.validator_value == "absent")
+            or (sub.validator == "additionalProperties" and "absent" in sub_schema_path)
+            or (sub.schema_path and sub.schema_path[0] == 1 and sub.validator in ("const", "additionalProperties"))
+        ):
+            continue
+        if is_absent and (
+            (sub.validator == "const" and sub.validator_value == "present")
+            or (sub.schema_path and sub.schema_path[0] == 0 and sub.validator in ("const", "required"))
+        ):
+            continue
+        if is_tree_target and sub.schema_path and sub.schema_path[0] == 1:
+            continue
+        if is_dev_target and sub.schema_path and sub.schema_path[0] == 0:
+            continue
+        kept.extend(_expand_oneof_leaf_errors(sub))
+    return kept if kept else [err]
 
 
 def _validate_schema(
@@ -587,10 +679,11 @@ def _validate_schema(
 ) -> None:
     validator = Draft202012Validator(schema_doc, registry=registry, format_checker=FormatChecker())
     for err in sorted(validator.iter_errors(doc), key=lambda e: list(e.absolute_path)):
-        path = "/" + "/".join(str(p) for p in err.absolute_path) if err.absolute_path else "/"
-        out.append(
-            V11Finding("schema", f"{label} ({schema_name}) at {path}: {err.message}", claims=_extract_primary_claims(err))
-        )
+        for leaf in _expand_oneof_leaf_errors(err):
+            path = "/" + "/".join(str(p) for p in leaf.absolute_path) if leaf.absolute_path else "/"
+            out.append(
+                V11Finding("schema", f"{label} ({schema_name}) at {path}: {leaf.message}", claims=_leaf_error_claims(leaf))
+            )
 
 
 def check_v11_goal_cross_file(doc: dict[str, Any], label: str, out: list[V11Finding]) -> None:
@@ -640,13 +733,21 @@ def check_v11_goal_cross_file(doc: dict[str, Any], label: str, out: list[V11Find
         for lw_key in link_writers:
             all_link_writers.append((dom_name, lw_key))
 
-    # 0. Refuse unresolved Darwin Data-volume firmlink aliases (`/System/Volumes/Data/...`)
+    # 0. Refuse unresolved Darwin alias prefixes (`/System/Volumes/Data`, `/Volumes`, `/.vol`) and unsafe Unicode path chars
     for dom_m, kind_m, mpath in all_managed_paths:
         if _is_darwin_unresolved_alias(mpath):
             out.append(
                 V11Finding(
                     "goal cross-file (darwin-alias)",
-                    f"{label}: {dom_m}/{kind_m}/{mpath} uses unresolved Darwin Data-volume firmlink alias",
+                    f"{label}: {dom_m}/{kind_m}/{mpath} uses unresolved Darwin alias prefix",
+                )
+            )
+        bad_ch = _find_unsafe_path_char(mpath)
+        if bad_ch is not None:
+            out.append(
+                V11Finding(
+                    "goal cross-file (unsafe-path-char)",
+                    f"{label}: {dom_m}/{kind_m}/{mpath} contains unsafe Unicode path character {bad_ch}",
                 )
             )
     for dom_lw, lw_key in all_link_writers:
@@ -654,9 +755,34 @@ def check_v11_goal_cross_file(doc: dict[str, Any], label: str, out: list[V11Find
             out.append(
                 V11Finding(
                     "goal cross-file (darwin-alias)",
-                    f"{label}: {dom_lw}/link-writer/{lw_key} uses unresolved Darwin Data-volume firmlink alias",
+                    f"{label}: {dom_lw}/link-writer/{lw_key} uses unresolved Darwin alias prefix",
                 )
             )
+        bad_ch = _find_unsafe_path_char(lw_key)
+        if bad_ch is not None:
+            out.append(
+                V11Finding(
+                    "goal cross-file (unsafe-path-char)",
+                    f"{label}: {dom_lw}/link-writer/{lw_key} contains unsafe Unicode path character {bad_ch}",
+                )
+            )
+    for dom_name, dom in domains.items():
+        if dom_name == "device-trust":
+            continue
+        for sym_path, sym_entry in ((dom.get("entries") or {}).get("symlink") or {}).items():
+            if sym_entry.get("state") == "present":
+                target = sym_entry.get("target") or {}
+                for tfield in ("relpath", "dev_path"):
+                    tval = target.get(tfield)
+                    if isinstance(tval, str):
+                        bad_ch = _find_unsafe_path_char(tval)
+                        if bad_ch is not None:
+                            out.append(
+                                V11Finding(
+                                    "goal cross-file (unsafe-path-char)",
+                                    f"{label}: {dom_name}/symlink/{sym_path} target.{tfield} contains unsafe Unicode character {bad_ch}",
+                                )
+                            )
 
     # 1. Strict cross-directory link-writer disjointness (Darwin comparison key)
     for i, (d1, k1) in enumerate(all_link_writers):
@@ -1368,12 +1494,16 @@ def _check_v11_trust_inexpressible(
 
 def _select_example_schema(
     fname: str,
-    doc: dict[str, Any],
+    doc: Any,
     v11_schemas: dict[str, dict[str, Any]],
     v9_schemas: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Unified baseline schema dispatcher for both positive and negative loaders (Astra R2 M5)."""
-    if fname in ("goal-file-baseline.json", "ordinary-goal-file-baseline.json") and doc.get("schema_version") == 9:
+    """Unified baseline schema dispatcher for both positive and negative loaders (Astra R2 M5 + R3 L3)."""
+    if (
+        isinstance(doc, dict)
+        and fname in ("goal-file-baseline.json", "ordinary-goal-file-baseline.json")
+        and doc.get("schema_version") == 9
+    ):
         return v9_schemas["goal-file.schema.json"]
     return v11_schemas[V11_EXAMPLES[fname]]
 
