@@ -144,7 +144,7 @@ Committed record sets:
 | `2026-11-30-macos-local-after-r1` | same-machine fixture | `a4d3054` | 29, 74 | local fixture rerun after Astra R1 fixes |
 | `2026-11-30-macos-state1-vm` | disposable macOS 27.2 state-1 VM (`state1-golden` clone, pinned fork `b1d8b36522` from `macos-fork-build.yml` run `46329395667`) | `05e6887` (`dirty_paths: []`) | 54 (0 failed), n/a | live disposable VM Observation 1 evidence (companion baseline: `state1_vm.py check --artifact-run 46329395667` passed 25/25 on `4e4543de`) |
 | `2026-12-01-linux-systemd-vm` | disposable Ubuntu 24.04.5 LTS VM (PID 1 `systemd 255`, pinned fork `b1d8b36522` built at `/opt/tendcf` in `linux.yml` `workflow_dispatch` run `46759174377`) | `19a2874` (`dirty_paths: []`, tree `872691f`) | 59 (0 failed), n/a | live disposable Linux `systemd` root VM Observation 1 evidence |
-| `2026-12-01-macos-state1-vm-obs2` | disposable macOS 27.2 state-1 VM (`state1-golden` clone + separate 256 MiB APFS anchor disk `/Volumes/TendcfAnchor`, `sync=full` on both disks, pinned fork `b1d8b36522` from `macos-fork-build.yml` run `46329395667`) | `61b9d73` (`dirty_paths: []`) | n/a, 71 (0 failed) | live disposable macOS VM Observation 2 evidence (9 real abrupt power-offs & cold reboots, real Step 9 `tendcf_validate.py` + `reconcile --applied auto` + real `/opt/tendcf/bin/cf-agent` + separate-disk rollback detection & owner recovery) |
+| `2026-12-01-macos-state1-vm-obs2` | disposable macOS 27.2 state-1 VM (`state1-golden` clone + separate 256 MiB APFS anchor disk `/Volumes/TendcfAnchor`, `sync=full` on both disks, pinned fork `b1d8b36522` from `macos-fork-build.yml` run `46329395667`) | `d63614d` (`dirty_paths: []`) | n/a, 71 (0 failed) | live disposable macOS VM Observation 2 evidence (9 real abrupt power-offs & cold reboots, real Step 9 `tendcf_validate.py` + `reconcile --applied auto` + real `/opt/tendcf/bin/cf-agent` + separate-disk rollback detection & owner recovery) |
 
 ## Results and limits
 
@@ -331,7 +331,7 @@ Observation 2:
   and an outside observer.
 
 Observation 2 (disposable macOS 27.2 state-1 VM, `vm_obs2_reboot_interrupt.py`,
-`records/2026-12-01-macos-state1-vm-obs2/obs2.json`, commit `61b9d73`, pinned
+`records/2026-12-01-macos-state1-vm-obs2/obs2.json`, commit `d63614d`, pinned
 fork build `CFEngine Core 3.30.0a.b1d8b3652`, 71/71 checks passed across 10
 scenarios and 9 real abrupt VM power-offs / 10 distinct `kern.bootsessionuuid`
 boots):
@@ -354,18 +354,24 @@ boots):
      `cf-promises` failed inside CFEngine's `safe_open()` because XNU volfs
      returns `ENOENT` on `openat(open("/.vol"), "<dev>")`. Fixed in
      `tools/tendcf_validate.py` by pre-creating CFEngine's standard empty
-     workdir subdirs inside `.cfkey-init` via `scratch_dfd` (so `cf-key`
-     succeeds on `/.vol/...`), and on Darwin `euid == 0` when `cf-promises`
-     rejects `/.vol/...`, resolving `F_GETPATH(run_dfd)`, verifying every
-     ancestor from `/` is root-owned non-group/world-writable and resolves to
-     the exact pinned `(st_dev, st_ino)`, and re-verifying with `cf-promises`
-     before publishing outputs (preserving non-root `/.vol/...` enforcement).
+     workdir subdirs inside `.cfkey-init` via `scratch_dfd` **after** publishing
+     `.cfkey-init` (so unpublished `.cfkey-init-prep-*` dirs remain empty for
+     `rmdir` reclamation and `cf-key` succeeds on `/.vol/...`), and on Darwin
+     `euid == 0` when `cf-promises` rejects `/.vol/...`, resolving
+     `F_GETPATH(run_dfd)`, verifying every ancestor from `/` is root-owned
+     non-group/world-writable and resolves to the exact pinned `(st_dev, st_ino)`,
+     re-verifying with `cf-promises` before publishing outputs, rechecking
+     `F_GETPATH(run_dfd)` immediately before launch, and reporting
+     `"darwin_root_canonical_workdir": true` in the `run` report (non-root
+     `/.vol/...` enforcement is unchanged, so non-root `run` of compiled
+     `cf-agent` on macOS remains refused).
 - **Real abrupt power-off + cold reboot across every Step 9 crash boundary:**
   - `accept-control`: `init` -> `configure-consent` -> `propose`/`accept` v1 & v2
     against real separate-disk APFS anchor (`/Volumes/TendcfAnchor`,
-    `st_dev=16777242 != state_dev=16777233`, zero `TENDCF_ALLOW_SIMULATED_ANCHOR=1`),
+    `anchor_dev=16777242 != state_dev=16777233`, zero `TENDCF_ALLOW_SIMULATED_ANCHOR=1`),
     then `tendcf_validate.py run` executed real pinned `/opt/tendcf/bin/cf-agent`
-    and verified it read the approved v2 `host_specific.json` (`86401`).
+    (`darwin_root_canonical_workdir: true`) and verified it read the approved v2
+    `host_specific.json` (`86401`) from this scenario's workdir.
   - `accept-poweroff-before-anchor`: unanchored `replay-store.v(N+1).json`
     survived on disk while the separate-disk anchor stayed at `N`; redelivery
     after cold boot applied v2 cleanly once.
@@ -379,22 +385,27 @@ boots):
     cold boot idempotently rolled forward the verified prepared generation /
     completed projection / promoted baseline to v2 (`status: "promoted"`,
     `applied_on_device: true`), and real `/opt/tendcf/bin/cf-agent` ran v2
-    cleanly afterward (`after-hwm`); redelivery after promote was refused
-    (`empty_diff`).
+    cleanly afterward (`after-hwm`, `darwin_root_canonical_workdir: true`);
+    redelivery after promote was refused (`empty_diff`).
   - `accept-poweroff-after-return`: v2 remained completely published across
     cold boot despite the lost response; redelivery was refused (`empty_diff`).
   - `refuse-poweroff-before-anchor` and `refuse-poweroff-after-return`:
     unanchored refusal redelivered cleanly with zero activation; anchored
     refusal persisted across cold boot despite lost response and rejected
     redelivery (`unknown_or_consumed_nonce`).
-  - `separate-disk-rollback-detection-and-recovery`: restoring a v1 state-dir
-    snapshot while `/Volumes/TendcfAnchor` remained at v2 and pulling virtual
-    power caused `status` and `run` to fail closed on digest mismatch; wiping
-    `approval/replay-store` over intact v2 state failed closed until
-    owner-signed `recover-nonce` + `recover` advanced `recovery_epoch` (`0 -> 2`),
-    restored anchor parity, and allowed `status` and real `/opt/tendcf/bin/cf-agent`
+  - `separate-disk-rollback-detection-and-recovery`: simulating a state-volume
+    rollback by restoring a pre-v2 `state_dir` copy over `state_dir` while
+    `/Volumes/TendcfAnchor` remained at v2 and pulling virtual power caused
+    `status` to fail closed with `store_missing_rollback` (anchored v6 store
+    absent) and `run` to fail closed with `anchor_authority_mismatch` (v1
+    state-instance token rejected locally without voiding the separate-disk
+    anchor); restoring intact v2 state with `approval/replay-store` wiped caused
+    `status` to fail closed with `approval_store_lost`, after which
+    owner-signed `recover-nonce` (`migrate_authority_pin: false`) + `recover`
+    advanced `recovery_epoch` (`0 -> 2`), restored anchor parity, and allowed
+    `status` and real `/opt/tendcf/bin/cf-agent` (`darwin_root_canonical_workdir: true`)
     to pass again.
-  - **Verified cleanup:** disposable Tart clone `state1-check-obs2-20261202t011758z-aedb`
+  - **Verified cleanup:** disposable Tart clone `state1-check-obs2-20261202t015723z-5cb0`
     stopped and deleted (`vm_cleanup.removed: true`, `error: null`).
 
 ## Not covered: the device path
@@ -459,9 +470,11 @@ boots):
    real abrupt VM power-offs, verified cold reboots, real pinned
    `/opt/tendcf/bin/cf-agent`, and a separate virtual APFS anchor disk pinned
    via `/etc/tendcf/rollback-anchor.path`. What remains outside this scope: a
-   physical hardware monotonic counter / TPM NV / Secure Enclave anchor,
-   production non-test signing keys (KMS / YubiKey / Touch ID), and a live
-   Linux power-off Observation 2 twin.
+   physical power cut (a VM stop loses the guest kernel and guest page cache
+   but not the host's storage cache, so it is weaker than cutting physical
+   power), a physical hardware monotonic counter / TPM NV / Secure Enclave
+   anchor, production non-test signing keys (KMS / YubiKey / Touch ID), and a
+   live Linux power-off Observation 2 twin.
 4. Observation 1 is now covered on live disposable root VMs for both macOS
    `launchd` (`vm_obs1_apply_drift.py`, `records/2026-11-30-macos-state1-vm/obs1.json`)
    and Linux `systemd` (`linux_vm_obs1_apply_drift.py`,
