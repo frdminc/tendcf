@@ -3587,6 +3587,19 @@ def check_single_goal_file(
             fail(f"{label}: projector failed: {exc}", rule=RULE_PROJECTOR)
 
 
+def _load_v11_lint() -> Any | None:
+    v11_path = Path(__file__).resolve().with_name("schema_v11_lint.py")
+    if not v11_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("schema_v11_lint", v11_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["schema_v11_lint"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -3619,6 +3632,15 @@ def main() -> int:
         print(f"schema-lint: OK ({len(args.check_goal_files)} goal file(s) validated)")
         return 0
     caught = byte_caught = projection_caught = 0
+    v11_schemas_count = v11_caught = 0
+    v11_mod = _load_v11_lint()
+    if v11_mod is not None and args.schemas_only:
+        v11_schemas, _ = v11_mod.load_v11_schemas()
+        v11_meta_findings: list[Any] = []
+        v11_mod._check_v11_schema_meta(v11_schemas, v11_meta_findings)
+        for vf in v11_meta_findings:
+            fail(vf.message, rule=RULE_SCHEMA_META)
+        v11_schemas_count = len(v11_schemas)
     if not args.schemas_only:
         check_pairing(schemas)
         check_family_canonical_bytes()
@@ -3646,6 +3668,10 @@ def main() -> int:
                 on_disk |= {p.name for p in PROJECTION_DIR.glob("*.json")}
             check_declaration_coverage(declared, on_disk)
             check_class_coverage(declared)
+        if v11_mod is not None:
+            v11_findings, v11_schemas_count, v11_caught = v11_mod.run_v11_lint()
+            for vf in v11_findings:
+                fail(f"[v11] {vf.message}", rule=RULE_SCHEMA)
 
     if findings:
         print(f"schema-lint: {len(findings)} finding(s)")
@@ -3655,6 +3681,10 @@ def main() -> int:
         extra += f", {byte_caught} byte-class fixtures"
     if projection_caught:
         extra += f", {projection_caught} projection fixtures"
+    if v11_schemas_count:
+        extra += f", {v11_schemas_count} staged v11 schemas"
+    if v11_caught:
+        extra += f", {v11_caught} v11 negative fixtures"
     print(f"schema-lint: OK ({len(schemas)} schemas{extra})")
     return 0
 
