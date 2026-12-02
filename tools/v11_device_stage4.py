@@ -106,17 +106,25 @@ MAX_DIFF_BYTES_PER_FILE = 16 * 1024
 MAX_DIFF_INPUT_BYTES = 256 * 1024
 MAX_BRIEFING_TOTAL_DIFF_BYTES = 128 * 1024
 MAX_MANAGED_LINKS_BYTES = 8 * 1024 * 1024
+MAX_TOMBSTONE_CONTEXT_BYTES = 16 * 1024 * 1024
 MAX_BACKUP_FILE_BYTES = 64 * 1024 * 1024
 MAX_RELEASE_V11_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_TREE_MEMBERS = 65536
 MAX_TREE_DEPTH = 64
 GEN_DIR_BASENAME_RE = re.compile(r"^sha256-([0-9a-f]{64})\Z")
 BLOB_BASENAME_RE = re.compile(r"^sha256-([0-9a-f]{64})\Z")
+_GEN_BIND_TMP_NAME_RE = re.compile(r"^\.tendcf-generations-owner\.tmp-[0-9]+-[0-9]+-[0-9]+-[0-9a-f]{12}\Z")
 
 DEV_PATH_UNBOUND_LABEL = "content not bound"
 SWEEP_REMOVAL_LABEL = "will be removed (skipped if repointed)"
 GENERATIONS_OWNER_FILENAME = ".tendcf-generations-owner.json"
+GENERATIONS_BIND_JOURNAL_FILENAME = ".generations-bind-journal.json"
 TOMBSTONE_CONTEXT_FILENAME = "v11-tombstone-context.json"
+
+
+def _normalize_tree_file_mode(raw_mode: int) -> int:
+    """Canonical executable normalization shared by tree extractor and briefing renderer (owner-execute bit, M6)."""
+    return 0o555 if (raw_mode & 0o100) else 0o444
 MANAGED_LINKS_HEADER = (
     "# tendcf-managed-links-v1\tdest_path\tdomain\ttree_id\ttree_sha256\trelpath\texpected_target\towner"
 )
@@ -280,21 +288,43 @@ def bind_external_generations_root(
     host_id: str,
     host_key: str,
 ) -> Path:
-    """Atomically bind an empty external `generations_root` exclusively to one `state_dir` via temp+fsync+link (H3/M4)."""
+    """Atomically bind an empty external `generations_root` exclusively to one `state_dir` via journaled temp+link (H3/M4/M8)."""
     _assert_no_state_gens_overlap(state_dir, generations_root)
     state_dfd, state_st, _state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
     gens_dfd: int | None = None
     try:
         gens_dfd, _gens_st, _gens_mnt = _open_trusted_root_dfd(generations_root, label="generations_root")
-        own_tmp_prefix = f".tendcf-generations-owner.tmp-{state_st.st_dev}-{state_st.st_ino}-"
-        # M4: Clean up ONLY interrupted staging temp files belonging to THIS exact (st_dev, st_ino)!
-        for existing in sorted(os.listdir(gens_dfd)):
-            if existing.startswith(own_tmp_prefix):
-                try:
-                    os.unlink(existing, dir_fd=gens_dfd)
-                except OSError:
-                    pass
+        expected_gens_real = os.path.realpath(os.fspath(generations_root))
+        # M8: Read exact recorded temp staging name from trusted 0700 state_dir BEFORE inspecting gens_dfd;
+        # NEVER unlink anything by filename prefix before validating inventory and ownership!
+        recorded_tmp_name: str | None = None
+        try:
+            j_raw = _read_regular_file_at_dfd(
+                state_dfd, GENERATIONS_BIND_JOURNAL_FILENAME, max_bytes=4096, label=GENERATIONS_BIND_JOURNAL_FILENAME
+            )
+            j_doc = json.loads(j_raw.decode("utf-8"))
+            if (
+                isinstance(j_doc, dict)
+                and j_doc.get("schema_version") == 1
+                and j_doc.get("state_dir_dev") == state_st.st_dev
+                and j_doc.get("state_dir_ino") == state_st.st_ino
+                and isinstance(j_doc.get("generations_root"), str)
+                and os.path.realpath(j_doc["generations_root"]) == expected_gens_real
+                and isinstance(j_doc.get("tmp_name"), str)
+                and _GEN_BIND_TMP_NAME_RE.match(j_doc["tmp_name"]) is not None
+            ):
+                recorded_tmp_name = j_doc["tmp_name"]
+        except (FileNotFoundError, OSError, ValueError, V11Stage4Error):
+            recorded_tmp_name = None
+
         entries = sorted(os.listdir(gens_dfd))
+        unexpected = [e for e in entries if e != GENERATIONS_OWNER_FILENAME and e != recorded_tmp_name]
+        if unexpected:
+            raise V11Stage4Error(
+                f"external generations_root {generations_root!r} is non-empty and cannot be bound exclusively",
+                code="generations_root_not_empty",
+            )
+
         payload = json.dumps(
             {
                 "schema_version": 1,
@@ -307,15 +337,50 @@ def bind_external_generations_root(
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8") + b"\n"
-        if entries:
-            if entries == [GENERATIONS_OWNER_FILENAME]:
-                verify_external_generations_root_owner(gens_dfd, state_dir, state_st, generations_root=generations_root)
-                return generations_root / GENERATIONS_OWNER_FILENAME
-            raise V11Stage4Error(
-                f"external generations_root {generations_root!r} is non-empty and cannot be bound exclusively",
-                code="generations_root_not_empty",
-            )
-        tmp_name = f"{own_tmp_prefix}{os.getpid()}-{secrets.token_hex(6)}"
+
+        if GENERATIONS_OWNER_FILENAME in entries:
+            # Verify existing owner marker belongs to THIS state FIRST (before touching recorded_tmp_name!).
+            verify_external_generations_root_owner(gens_dfd, state_dir, state_st, generations_root=generations_root)
+            if recorded_tmp_name is not None and recorded_tmp_name in entries:
+                tst = os.lstat(recorded_tmp_name, dir_fd=gens_dfd)
+                if stat.S_ISREG(tst.st_mode) and tst.st_uid == os.geteuid():
+                    os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
+                    _fsync_fd(gens_dfd)
+            try:
+                os.unlink(GENERATIONS_BIND_JOURNAL_FILENAME, dir_fd=state_dfd)
+                _fsync_fd(state_dfd)
+            except FileNotFoundError:
+                pass
+            return generations_root / GENERATIONS_OWNER_FILENAME
+
+        # Only recorded_tmp_name (if any) exists in gens_dfd: verify ownership/type and remove ONLY that recorded file!
+        if recorded_tmp_name is not None and recorded_tmp_name in entries:
+            tst = os.lstat(recorded_tmp_name, dir_fd=gens_dfd)
+            if not stat.S_ISREG(tst.st_mode) or tst.st_uid != os.geteuid():
+                raise V11Stage4Error(
+                    f"recorded bind staging entry {recorded_tmp_name!r} has untrusted type/owner",
+                    code="generations_root_not_empty",
+                )
+            os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
+            _fsync_fd(gens_dfd)
+
+        tmp_name = f".tendcf-generations-owner.tmp-{state_st.st_dev}-{state_st.st_ino}-{os.getpid()}-{secrets.token_hex(6)}"
+        journal_bytes = (
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "generations_root": expected_gens_real,
+                    "tmp_name": tmp_name,
+                    "state_dir_dev": state_st.st_dev,
+                    "state_dir_ino": state_st.st_ino,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            + b"\n"
+        )
+        _atomic_write_bytes_at_dfd(state_dfd, GENERATIONS_BIND_JOURNAL_FILENAME, journal_bytes, mode=0o600)
+
         wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         mfd = os.open(tmp_name, wflags, 0o644, dir_fd=gens_dfd)
         try:
@@ -361,6 +426,11 @@ def bind_external_generations_root(
         except OSError:
             pass
         _fsync_fd(gens_dfd)
+        try:
+            os.unlink(GENERATIONS_BIND_JOURNAL_FILENAME, dir_fd=state_dfd)
+            _fsync_fd(state_dfd)
+        except FileNotFoundError:
+            pass
         return generations_root / GENERATIONS_OWNER_FILENAME
     finally:
         if gens_dfd is not None:
@@ -1072,7 +1142,7 @@ def _validate_tree_archive_stream(
             if read_total != member.size:
                 raise V11Stage4Error(f"tree member {raw_name!r} truncated", code="tar_unsafe")
 
-            sanitized_mode = 0o555 if (member.mode & 0o100) else 0o444
+            sanitized_mode = _normalize_tree_file_mode(member.mode)
             files_meta[raw_name] = (sanitized_mode, member.size, hasher.hexdigest())
             if retain_payloads:
                 files_payload[raw_name] = (sanitized_mode, b"".join(chunks))
@@ -1925,7 +1995,7 @@ def _read_bounded_tree_members_for_diff(
                     continue
                 if not m.isfile() or m.size < 0 or m.size > _V11C.MAX_TREE_ARCHIVE_BYTES:
                     continue
-                fmode = 0o555 if (m.mode & 0o111) else 0o444
+                fmode = _normalize_tree_file_mode(m.mode)
                 ef = tf.extractfile(m)
                 if ef is None:
                     return None
@@ -2821,11 +2891,15 @@ def _reconcile_interrupted_claims(
     pw_dir_resolver: Callable[[str], str | None],
     extra_state_dirs: Collection[str],
     allow_privileged: bool,
-) -> list[str]:
-    """Reconcile leftover exclusive claim slots under `<state_dir>/claims/` with full identity & authority checks (H2/H3/H5/M1)."""
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Reconcile leftover exclusive claim slots under `<state_dir>/claims/` with full identity & authority checks (H1/H2/H3/H5/M1/M2/M3/M4).
+
+    Returns `(recovered_events, restored_identity_conflicts)`. Any restored identity conflict MUST stop the
+    current apply run so a concurrently replaced file is not immediately re-claimed and deleted (H1).
+    """
     recovered: list[str] = []
+    restored_conflicts: list[dict[str, str]] = []
     declared_norm_keys = _extract_declared_dest_norm_keys(goal_doc)
-    # Build maps of explicit tombstones & present symlinks in current goal_doc for exact intent validation (H2/H3).
     absent_files: dict[tuple[str, str], bool] = {}
     absent_symlinks: dict[tuple[str, str], bool] = {}
     present_symlink_targets: dict[str, str] = {}
@@ -2857,18 +2931,22 @@ def _reconcile_interrupted_claims(
     state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
     claims_dfd: int | None = None
     try:
+        # M3: ONLY return empty on verified FileNotFoundError! Propagate ownership/mode/mount/IO errors before mutation!
         try:
-            claims_dfd, _cst = _open_or_create_subdir_at_dfd(
-                state_dfd,
-                "claims",
-                mode=0o700,
-                expected_dev=state_st.st_dev,
-                expected_mnt_id=state_mnt,
-                label="claims",
-                create=False,
-            )
-        except V11Stage4Error:
-            return recovered
+            os.lstat("claims", dir_fd=state_dfd)
+        except FileNotFoundError:
+            return recovered, restored_conflicts
+        except OSError as exc:
+            raise V11Stage4Error(f"cannot inspect validator claims directory: {exc}", code="integrity_error") from exc
+        claims_dfd, _cst = _open_or_create_subdir_at_dfd(
+            state_dfd,
+            "claims",
+            mode=0o700,
+            expected_dev=state_st.st_dev,
+            expected_mnt_id=state_mnt,
+            label="claims",
+            create=False,
+        )
 
         for slot_name in sorted(os.listdir(claims_dfd)):
             if not slot_name.startswith("claim-"):
@@ -2887,16 +2965,22 @@ def _reconcile_interrupted_claims(
             )
             try:
                 slot_contents = sorted(os.listdir(slot_dfd))
-                # M1: Provably empty claim slot (crash right after mkdir or right after unlinking meta.json) recovers idempotently!
+                # M1: Provably empty claim slot recovers idempotently!
                 if not slot_contents:
                     os.rmdir(slot_name, dir_fd=claims_dfd)
                     _fsync_fd(claims_dfd)
                     recovered.append(f"cleaned_empty:{slot_name}")
                     continue
-                # M1: Only meta.json (no claimed entry — crash before rename or after entry unlink) cleans up safely!
-                if slot_contents == ["meta.json"]:
-                    _cleanup_claim_slot(claims_dfd, slot_name, slot_dfd)
-                    recovered.append(f"cleaned_meta:{slot_name}")
+                # M1/M2: Pre-claim metadata staging only (no "entry" moved yet — only meta.json and/or .tmp-meta.json-*):
+                if "entry" not in slot_contents and all(
+                    n == "meta.json" or n.startswith(".tmp-meta.json-") for n in slot_contents
+                ):
+                    for pre_f in slot_contents:
+                        os.unlink(pre_f, dir_fd=slot_dfd)
+                    _fsync_fd(slot_dfd)
+                    os.rmdir(slot_name, dir_fd=claims_dfd)
+                    _fsync_fd(claims_dfd)
+                    recovered.append(f"cleaned_preclaim:{slot_name}")
                     continue
 
                 if "entry" not in slot_contents or "meta.json" not in slot_contents:
@@ -2946,7 +3030,7 @@ def _reconcile_interrupted_claims(
                         code="pending_claim_recovery_required",
                     )
 
-                # H2: Re-verify BOTH (expected_dev, expected_ino) AND kind/target inside 0700 slot (exact parity with uninterrupted path)!
+                # H2: Re-verify BOTH (expected_dev, expected_ino) AND kind/target inside 0700 slot!
                 ok_identity, _err_code = _inspect_claimed_object_matches_kind(
                     slot_dfd,
                     "entry",
@@ -2964,7 +3048,6 @@ def _reconcile_interrupted_claims(
                         cur_owner, cur_scope, cur_allow_priv = _resolve_tombstone_auth_from_map(
                             tombstone_entries_map, domain, "file", dest_path, allow_privileged=allow_privileged
                         )
-                        # H5: Enforce explicit privileged scope independently of pathname!
                         if cur_scope == "ordinary" or allow_privileged:
                             try:
                                 ph_chk = open_parent_nofollow_verified(
@@ -3017,9 +3100,26 @@ def _reconcile_interrupted_claims(
                             except V11Stage4Error:
                                 still_authorized_to_unlink = False
                     elif removal_intent == "managed_symlink_update":
-                        # H3: Only unlink claimed old symlink if live dest_path ALREADY points to the newly published target!
+                        # M4: Verify live symlink matches the EXACT privately staged (dev, ino), target, AND uid/gid!
+                        new_dev = meta.get("new_staged_dev")
+                        new_ino = meta.get("new_staged_ino")
+                        new_uid = meta.get("new_target_uid")
+                        new_gid = meta.get("new_target_gid")
+                        new_tgt = meta.get("new_expected_target")
                         exp_new_t = present_symlink_targets.get(dest_path)
-                        if exp_new_t is not None:
+                        if (
+                            exp_new_t is not None
+                            and isinstance(new_tgt, str)
+                            and new_tgt == exp_new_t
+                            and not isinstance(new_dev, bool)
+                            and isinstance(new_dev, int)
+                            and not isinstance(new_ino, bool)
+                            and isinstance(new_ino, int)
+                            and not isinstance(new_uid, bool)
+                            and isinstance(new_uid, int)
+                            and not isinstance(new_gid, bool)
+                            and isinstance(new_gid, int)
+                        ):
                             try:
                                 ph_chk = open_parent_nofollow_verified(
                                     dest_path,
@@ -3032,7 +3132,14 @@ def _reconcile_interrupted_claims(
                                 )
                                 try:
                                     lst = os.lstat(ph_chk.leaf, dir_fd=ph_chk.dir_fd)
-                                    if stat.S_ISLNK(lst.st_mode) and os.readlink(ph_chk.leaf, dir_fd=ph_chk.dir_fd) == exp_new_t:
+                                    if (
+                                        stat.S_ISLNK(lst.st_mode)
+                                        and lst.st_dev == new_dev
+                                        and lst.st_ino == new_ino
+                                        and lst.st_uid == new_uid
+                                        and lst.st_gid == new_gid
+                                        and os.readlink(ph_chk.leaf, dir_fd=ph_chk.dir_fd) == new_tgt
+                                    ):
                                         still_authorized_to_unlink = True
                                 except FileNotFoundError:
                                     still_authorized_to_unlink = False
@@ -3048,8 +3155,6 @@ def _reconcile_interrupted_claims(
                     recovered.append(f"unlinked:{dest_path}")
                     continue
 
-                # Either identity did not match (swapped object), or current goal/privilege does not authorize deletion:
-                # restore via non-clobbering renameat_noreplace; if leaf is occupied or parent fails, PRESERVE & fail closed!
                 eff_allow_priv = bool(allow_privileged and auth_allow_priv)
                 try:
                     ph = open_parent_nofollow_verified(
@@ -3078,13 +3183,16 @@ def _reconcile_interrupted_claims(
                     os.close(ph.dir_fd)
                 _cleanup_claim_slot(claims_dfd, slot_name, slot_dfd)
                 recovered.append(f"restored:{dest_path}")
+                # H1: A restored identity mismatch MUST stop this apply run so Phase 1 cannot immediately delete the replacement!
+                if not ok_identity:
+                    restored_conflicts.append({"dest_path": dest_path, "reason": "claim_identity_mismatch"})
             finally:
                 os.close(slot_dfd)
     finally:
         if claims_dfd is not None:
             os.close(claims_dfd)
         os.close(state_dfd)
-    return recovered
+    return recovered, restored_conflicts
 
 
 def _claim_verify_and_unlink(
@@ -3247,6 +3355,9 @@ def _replace_managed_symlink_via_claim(
     live_st: os.stat_result,
     expected_kind: str,  # "managed_gen_symlink" | "symlink"
     expected_old_target: str | None,
+    new_expected_target: str,
+    target_uid: int,
+    target_gid: int,
     domain: str,
     state_dir: Path,
     generations_root: Path | None,
@@ -3254,13 +3365,10 @@ def _replace_managed_symlink_via_claim(
     owner: str,
     allow_privileged: bool,
 ) -> None:
-    """Update an observed managed/same-target symlink under `refuse`/`backup` without clobbering concurrent occupants (H3).
-
-    1. Claim the observed old symlink (`(live_st.st_dev, live_st.st_ino)`) into a private `0700` claim slot.
-    2. Verify inside the `0700` slot that it is STILL the observed symlink; if swapped before claim, restore non-clobbering & fail closed.
-    3. Publish `work_dfd / tmp_lnk` -> `handle.dir_fd / handle.leaf` with `_renameat_noreplace_strict`.
-    4. Only unlink the claimed old symlink AFTER no-replace publication succeeds; on `EEXIST` conflict, preserve BOTH the claim and the newer occupant!
-    """
+    """Update an observed managed/same-target symlink under `refuse`/`backup` without clobbering concurrent occupants (H3/M4/L1)."""
+    staged_st = os.lstat(tmp_lnk, dir_fd=work_dfd)
+    if not stat.S_ISLNK(staged_st.st_mode):
+        raise V11Stage4Error(f"staged symlink {tmp_lnk!r} is not a symlink", code="integrity_error")
     state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
     if handle.parent_dev != state_st.st_dev:
         os.close(state_dfd)
@@ -3294,6 +3402,7 @@ def _replace_managed_symlink_via_claim(
             label=f"claims/{slot_name}",
             create=False,
         )
+        # M4: Persist staged symlink (dev, ino, uid, gid, target) alongside old symlink (dev, ino) BEFORE claiming!
         meta_bytes = (
             json.dumps(
                 {
@@ -3306,6 +3415,11 @@ def _replace_managed_symlink_via_claim(
                     "expected_dev": live_st.st_dev,
                     "expected_ino": live_st.st_ino,
                     "expected_target": expected_old_target,
+                    "new_staged_dev": staged_st.st_dev,
+                    "new_staged_ino": staged_st.st_ino,
+                    "new_expected_target": new_expected_target,
+                    "new_target_uid": target_uid,
+                    "new_target_gid": target_gid,
                     "owner": owner,
                     "authorized_scope": "privileged" if allow_privileged else "ordinary",
                     "allow_privileged": bool(allow_privileged),
@@ -3322,8 +3436,10 @@ def _replace_managed_symlink_via_claim(
             moved_into_slot = True
         except FileNotFoundError:
             _cleanup_claim_slot(claims_dfd, slot_name, slot_dfd)
-            # Entry vanished concurrently; publish strictly with no-replace!
+            # L1: Publish strictly with no-replace AND perform the same directory syncs as the normal branch!
             _renameat_noreplace_strict(work_dfd, tmp_lnk, handle.dir_fd, handle.leaf, label=dest_label)
+            _fsync_fd(handle.dir_fd)
+            _fsync_fd(work_dfd)
             return
         except OSError as exc:
             _cleanup_claim_slot(claims_dfd, slot_name, slot_dfd)
@@ -3509,8 +3625,8 @@ def apply_v11_user_entries(
     prev_rows = read_managed_links_ledger(state_dir)
     prev_by_norm = {_V11C.darwin_norm_key(r.dest_path): r for r in prev_rows}
 
-    # H2/H5/M1: Reconcile any interrupted exclusive claims under `<state_dir>/claims/` BEFORE retrying mutations!
-    recovered_claims = _reconcile_interrupted_claims(
+    # H1/H2/H5/M1/M2/M3/M4: Reconcile any interrupted exclusive claims under `<state_dir>/claims/` BEFORE retrying mutations!
+    recovered_claims, restored_conflicts = _reconcile_interrupted_claims(
         state_dir,
         goal_doc,
         tombstone_entries_map=tombstone_entries_map,
@@ -3521,6 +3637,12 @@ def apply_v11_user_entries(
         extra_state_dirs=all_extra,
         allow_privileged=allow_privileged,
     )
+    if restored_conflicts:
+        # H1: Stop this apply run after safely restoring a concurrently replaced object so Phase 1 cannot delete it!
+        raise V11Stage4Error(
+            f"interrupted claim restored concurrently replaced entry at {restored_conflicts[0]['dest_path']!r}; aborting apply",
+            code="claim_identity_conflict",
+        )
 
     live_ledger_by_norm: dict[str, ManagedLinkRow] = dict(prev_by_norm)
 
@@ -3993,6 +4115,9 @@ def apply_v11_user_entries(
                                 live_st=live_st,
                                 expected_kind=claim_update_kind,
                                 expected_old_target=claim_update_old_target,
+                                new_expected_target=expected_target,
+                                target_uid=target_uid,
+                                target_gid=target_gid,
                                 domain=dom_name,
                                 state_dir=state_dir,
                                 generations_root=generations_root,
@@ -4142,8 +4267,8 @@ def gc_v11_content_store(
 
     state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
     try:
-        # 1. Generations GC (H3/M2: verify exclusive ownership & pinned identity BEFORE destructive collection!)
-        if generations_root is not None and os.path.isdir(os.fspath(generations_root)):
+        # 1. Generations GC (H3/M2/M5: ALWAYS take external branch when configured & fail closed if missing/invalid!)
+        if generations_root is not None:
             g_dfd, g_st, g_mnt = _open_trusted_root_dfd(generations_root, label="generations_root")
             try:
                 if expected_gens_identity is not None and (g_st.st_dev, g_st.st_ino, g_mnt) != expected_gens_identity:

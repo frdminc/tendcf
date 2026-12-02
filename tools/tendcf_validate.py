@@ -177,6 +177,8 @@ MAX_SUPPORTED_GOAL_SCHEMA_VERSION = 11
 SUPPORTED_GOAL_SCHEMA_VERSIONS = frozenset({9, 11})
 ALLOWED_DEVICE_MAX_SCHEMA_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 11})
 MAX_GOAL_FILE_BYTES = 5 * 1024 * 1024
+MAX_TOMBSTONE_CONTEXT_BYTES = 16 * 1024 * 1024
+_GEN_BIND_TMP_NAME_RE = re.compile(r"^\.tendcf-generations-owner\.tmp-[0-9]+-[0-9]+-[0-9]+-[0-9a-f]{12}\Z")
 MAX_APPROVAL_RECORD_BYTES = 1024 * 1024
 MAX_BUNDLE_BYTES = 128 * 1024 * 1024
 MAX_BUNDLE_MEMBERS = 256
@@ -2445,15 +2447,36 @@ def init_device_state(
                         code="integrity_error",
                     )
                 owner_name = ".tendcf-generations-owner.json"
-                own_tmp_prefix = f".tendcf-generations-owner.tmp-{state_st_init.st_dev}-{state_st_init.st_ino}-"
-                # M4: Clean up ONLY interrupted staging temp files belonging to THIS exact (st_dev, st_ino)!
-                for existing_e in sorted(os.listdir(gens_dfd)):
-                    if existing_e.startswith(own_tmp_prefix):
-                        try:
-                            os.unlink(existing_e, dir_fd=gens_dfd)
-                        except OSError:
-                            pass
+                journal_name = ".generations-bind-journal.json"
+                expected_gens_real = os.path.realpath(os.fspath(resolved_gens_path))
+                # M8: Read exact recorded temp staging name from trusted 0700 state_dir BEFORE inspecting gens_dfd;
+                # NEVER unlink anything by filename prefix before validating directory inventory and ownership!
+                recorded_tmp_name: str | None = None
+                try:
+                    j_raw = _read_owned_state_file(abs_state, (journal_name,), max_bytes=4096, label=journal_name)
+                    j_doc = _TUF.parse_canonical_json_bytes(j_raw, label=journal_name)
+                    if (
+                        isinstance(j_doc, dict)
+                        and j_doc.get("schema_version") == 1
+                        and j_doc.get("state_dir_dev") == state_st_init.st_dev
+                        and j_doc.get("state_dir_ino") == state_st_init.st_ino
+                        and isinstance(j_doc.get("generations_root"), str)
+                        and os.path.realpath(j_doc["generations_root"]) == expected_gens_real
+                        and isinstance(j_doc.get("tmp_name"), str)
+                        and _GEN_BIND_TMP_NAME_RE.match(j_doc["tmp_name"]) is not None
+                    ):
+                        recorded_tmp_name = j_doc["tmp_name"]
+                except (DeviceValidateError, _TUF.TufReleaseError, FileNotFoundError, OSError):
+                    recorded_tmp_name = None
+
                 existing_gens_entries = sorted(os.listdir(gens_dfd))
+                unexpected_entries = [e for e in existing_gens_entries if e != owner_name and e != recorded_tmp_name]
+                if unexpected_entries:
+                    raise DeviceValidateError(
+                        f"REFUSED: external --generations-root {resolved_gens_path} must be empty before exclusive binding",
+                        code="generations_root_not_empty",
+                    )
+
                 owner_doc = {
                     "schema_version": 1,
                     "host_id": host_id,
@@ -2462,31 +2485,54 @@ def init_device_state(
                     "state_dir_dev": state_st_init.st_dev,
                     "state_dir_ino": state_st_init.st_ino,
                 }
-                if existing_gens_entries:
-                    if existing_gens_entries == [owner_name]:
-                        try:
-                            raw_own = _read_owned_regular_file_at_dfd(
-                                gens_dfd, owner_name, max_bytes=8192, label=f"{resolved_gens_path}/{owner_name}"
-                            )
-                            parsed_own = _TUF.parse_canonical_json_bytes(raw_own, label=owner_name)
-                        except (DeviceValidateError, _TUF.TufReleaseError, OSError) as exc:
-                            raise DeviceValidateError(
-                                f"REFUSED: --generations-root {resolved_gens_path} has unreadable owner marker: {exc}",
-                                code="generations_root_owner_mismatch",
-                            ) from exc
-                        if parsed_own != owner_doc:
-                            raise DeviceValidateError(
-                                f"REFUSED: --generations-root {resolved_gens_path} is already bound to a different validator state",
-                                code="generations_root_owner_mismatch",
-                            )
-                    else:
-                        raise DeviceValidateError(
-                            f"REFUSED: external --generations-root {resolved_gens_path} must be empty before exclusive binding",
-                            code="generations_root_not_empty",
+                if owner_name in existing_gens_entries:
+                    try:
+                        raw_own = _read_owned_regular_file_at_dfd(
+                            gens_dfd, owner_name, max_bytes=8192, label=f"{resolved_gens_path}/{owner_name}"
                         )
+                        parsed_own = _TUF.parse_canonical_json_bytes(raw_own, label=owner_name)
+                    except (DeviceValidateError, _TUF.TufReleaseError, OSError) as exc:
+                        raise DeviceValidateError(
+                            f"REFUSED: --generations-root {resolved_gens_path} has unreadable owner marker: {exc}",
+                            code="generations_root_owner_mismatch",
+                        ) from exc
+                    if parsed_own != owner_doc:
+                        raise DeviceValidateError(
+                            f"REFUSED: --generations-root {resolved_gens_path} is already bound to a different validator state",
+                            code="generations_root_owner_mismatch",
+                        )
+                    if recorded_tmp_name is not None and recorded_tmp_name in existing_gens_entries:
+                        tst = os.lstat(recorded_tmp_name, dir_fd=gens_dfd)
+                        if stat.S_ISREG(tst.st_mode) and tst.st_uid == os.geteuid():
+                            os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
+                            _fsync_dir_fd_strict(gens_dfd, label="generations_root")
+                    try:
+                        os.unlink(os.fspath(abs_state / journal_name))
+                    except FileNotFoundError:
+                        pass
                 else:
-                    # M4: Write & fsync complete marker to per-state temp file FIRST, then publish atomically & exclusively via os.link!
-                    tmp_owner_name = f"{own_tmp_prefix}{os.getpid()}-{secrets.token_hex(6)}"
+                    if recorded_tmp_name is not None and recorded_tmp_name in existing_gens_entries:
+                        tst = os.lstat(recorded_tmp_name, dir_fd=gens_dfd)
+                        if not stat.S_ISREG(tst.st_mode) or tst.st_uid != os.geteuid():
+                            raise DeviceValidateError(
+                                f"REFUSED: recorded bind staging file {recorded_tmp_name!r} has untrusted type/owner",
+                                code="generations_root_not_empty",
+                            )
+                        os.unlink(recorded_tmp_name, dir_fd=gens_dfd)
+                        _fsync_dir_fd_strict(gens_dfd, label="generations_root")
+                    # M4/M8: Record exact staging name in trusted 0700 state_dir BEFORE creating temp file, then publish exclusively via os.link!
+                    tmp_owner_name = (
+                        f".tendcf-generations-owner.tmp-{state_st_init.st_dev}-{state_st_init.st_ino}-"
+                        f"{os.getpid()}-{secrets.token_hex(6)}"
+                    )
+                    journal_doc = {
+                        "schema_version": 1,
+                        "generations_root": expected_gens_real,
+                        "tmp_name": tmp_owner_name,
+                        "state_dir_dev": state_st_init.st_dev,
+                        "state_dir_ino": state_st_init.st_ino,
+                    }
+                    _atomic_write_file_strict(abs_state / journal_name, _TUF.jcs_bytes(journal_doc), mode=0o600)
                     wflags_own = (
                         os.O_WRONLY
                         | os.O_CREAT
@@ -2538,6 +2584,10 @@ def init_device_state(
                     except OSError:
                         pass
                     _fsync_dir_fd_strict(gens_dfd, label="generations_root")
+                    try:
+                        os.unlink(os.fspath(abs_state / journal_name))
+                    except FileNotFoundError:
+                        pass
             finally:
                 os.close(gens_dfd)
         _ensure_owned_private_dir(abs_state / "gen", mode=0o700, label="gen")
@@ -3435,6 +3485,20 @@ def _verify_generation_at_dfd(
         raise DeviceValidateError("REFUSED: re-projected host_specific.json SHA-256 mismatches release-meta.json", code=err_code)
     if meta.schema_version != int(goal_doc["schema_version"]):
         raise DeviceValidateError("REFUSED: release-meta.json schema_version mismatches goal.json", code=err_code)
+
+    # M1: Verify required v11-tombstone-context.json directly through already-open `gen_leaf_dfd` BEFORE publication
+    # (covers roll-forward candidate verification, current-generation verification, and fast refresh)!
+    if int(goal_doc["schema_version"]) >= 11:
+        _verify_v11_tombstone_context_at_dfd(
+            gen_leaf_dfd,
+            gen_name=expected_gen_name,
+            goal_doc=goal_doc,
+            expected_goal_sha256=meta.goal_sha256,
+            expected_ctx_sha256=meta.v11_tombstone_context_sha256,
+            pw_dir_resolver=_default_pw_dir_resolver,
+            extra_state_dirs=_state_dir_extra_paths(abs_state_cur, cfg),
+            err_code=err_code,
+        )
 
     try:
         verify_extracted_policy_tree(policy_dir_label, tar_bytes, parent_dfd=gen_leaf_dfd, subdir_name="policy")
@@ -4415,6 +4479,10 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         self._next_owners: list[str] | None = sorted(set(pinned_owners)) if pinned_owners is not None else None
         self._next_hwm: dict[str, Any] | None = None
         self._has_next_hwm: bool = False
+        self._next_v11_tombstone_context_sha256: str | None = None
+        self._has_next_v11_tombstone_context: bool = False
+        self._next_prior_goal_sha256: str | None = None
+        self._has_next_prior_goal: bool = False
         self._caller_store_dfd_tls = threading.local()
 
     def try_locked(self) -> contextlib.AbstractContextManager[None]:
@@ -4602,14 +4670,22 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
         owners: Sequence[str] | None,
         hwm: dict[str, Any] | None = None,
         update_hwm: bool = False,
+        v11_tombstone_context_sha256: str | None = None,
+        prior_goal_sha256: str | None = None,
+        update_v11_tombstone_pin: bool = False,
     ) -> None:
-        """Stage authoritative baseline hash + owner set (+ optional HWM) to persist atomically on next commit (R6 H1 + H2)."""
+        """Stage authoritative baseline hash + owner set (+ optional HWM & v11 tombstone pin) to persist atomically on next commit (H2/R6)."""
         self._next_baseline_sha256 = baseline_sha256
         self._has_next_baseline = True
         self._next_owners = sorted(set(owners)) if owners is not None else None
         if update_hwm or hwm is not None:
             self._next_hwm = dict(hwm) if isinstance(hwm, dict) else None
             self._has_next_hwm = True
+        if update_v11_tombstone_pin or v11_tombstone_context_sha256 is not None:
+            self._next_v11_tombstone_context_sha256 = v11_tombstone_context_sha256
+            self._has_next_v11_tombstone_context = True
+            self._next_prior_goal_sha256 = prior_goal_sha256
+            self._has_next_prior_goal = True
 
     @_anchor_locked
     def begin_provisioning(
@@ -6314,6 +6390,8 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             "pinned_baseline_sha256",
             "pinned_owners",
             "pinned_hwm",
+            "pinned_v11_tombstone_context_sha256",
+            "pinned_prior_goal_sha256",
             "pinned_store_dir_sha256",
             "pinned_state_instance_sha256",
             "recovery_epoch",
@@ -6468,6 +6546,11 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             pbs = doc["pinned_baseline_sha256"]
             if not isinstance(pbs, str) or not _AE.SHA256_RE.match(pbs):
                 raise _AE.StoreRollbackError("anchor_corrupt", "invalid pinned_baseline_sha256 in rollback anchor")
+        for v11_pin_k in ("pinned_v11_tombstone_context_sha256", "pinned_prior_goal_sha256"):
+            if v11_pin_k in doc and doc[v11_pin_k] is not None:
+                pv = doc[v11_pin_k]
+                if not isinstance(pv, str) or not _TUF.RAW_SHA256_RE.match(pv):
+                    raise _AE.StoreRollbackError("anchor_corrupt", f"invalid {v11_pin_k} in rollback anchor")
         if "pinned_owners" in doc and doc["pinned_owners"] is not None:
             po = doc["pinned_owners"]
             if not isinstance(po, list) or not all(isinstance(k, str) and _AE.KEY_ID_RE.match(k) for k in po):
@@ -6884,6 +6967,16 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
             if self._has_next_hwm and isinstance(self._next_hwm, dict)
             else (None if self._has_next_hwm else prior.get("pinned_hwm"))
         )
+        pinned_v11_tctx = (
+            self._next_v11_tombstone_context_sha256
+            if self._has_next_v11_tombstone_context
+            else prior.get("pinned_v11_tombstone_context_sha256")
+        )
+        pinned_prior_goal = (
+            self._next_prior_goal_sha256
+            if self._has_next_prior_goal
+            else prior.get("pinned_prior_goal_sha256")
+        )
         last_consumed = prior.get("last_consumed_recovery_nonce")
         last_consumed_rec = copy.deepcopy(prior.get("last_consumed_recovery"))
         prior_rc = prior.get("recovery_challenge")
@@ -7206,6 +7299,10 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 "last_consumed_recovery_nonce": last_consumed,
                 "last_consumed_recovery": last_consumed_rec,
             }
+            if pinned_v11_tctx is not None:
+                doc["pinned_v11_tombstone_context_sha256"] = pinned_v11_tctx
+            if pinned_prior_goal is not None:
+                doc["pinned_prior_goal_sha256"] = pinned_prior_goal
             if directory_loss_void:
                 doc["directory_loss_void"] = True
             rotated_next_token: str | None = None
@@ -9293,6 +9390,48 @@ def _hwm_matches_dict(hwm: Any | None, expected: Any) -> bool:
     return True
 
 
+def _compute_v11_tombstone_context_for_vc(
+    abs_state: Path,
+    vc: _VerifiedRelease,
+) -> tuple[bytes, str, str | None] | None:
+    """Compute canonical v11 tombstone context bytes, SHA-256, and prior_goal_sha256 with unified size cap (H1/H2/M9)."""
+    if int(vc.goal_doc["schema_version"]) < 11:
+        return None
+    v11s4_tc = _get_v11_stage4()
+    prior_tombstone_ctx: dict[str, Any] | None = None
+    prior_goal_sha: str | None = vc.prior_meta.goal_sha256 if vc.prior_meta is not None else None
+    if vc.prior_meta is not None and vc.prior_meta.schema_version >= 11 and vc.prior_goal_doc is not None:
+        prior_gen_name = f"{vc.prior_meta.release_version}-{vc.prior_meta.targets_sha256[:16]}"
+        prior_tombstone_ctx = _read_v11_tombstone_context_locked(
+            abs_state,
+            gen_name=prior_gen_name,
+            goal_doc=vc.prior_goal_doc,
+            expected_goal_sha256=vc.prior_meta.goal_sha256,
+            expected_ctx_sha256=vc.prior_meta.v11_tombstone_context_sha256,
+            extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
+            required=True,
+        )
+    try:
+        tombstone_ctx = v11s4_tc.build_v11_tombstone_context(
+            vc.goal_doc,
+            prior_goal_doc=vc.prior_goal_doc,
+            prior_tombstone_context=prior_tombstone_ctx,
+            goal_sha256=vc.goal_sha,
+            prior_goal_sha256=prior_goal_sha,
+            pw_dir_resolver=_default_pw_dir_resolver,
+            extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
+        )
+    except Exception as exc:
+        raise _map_v11_stage4_error(exc) from exc
+    ctx_bytes = _TUF.jcs_bytes(tombstone_ctx)
+    if len(ctx_bytes) > MAX_TOMBSTONE_CONTEXT_BYTES:
+        raise DeviceValidateError(
+            f"REFUSED: generated v11 tombstone context ({len(ctx_bytes)} bytes) exceeds cap {MAX_TOMBSTONE_CONTEXT_BYTES}",
+            code="tombstone_context_too_large",
+        )
+    return ctx_bytes, _TUF.sha256_hex(ctx_bytes), prior_goal_sha
+
+
 def _build_device_tx(
     vc: _VerifiedRelease,
     *,
@@ -9300,8 +9439,10 @@ def _build_device_tx(
     projection_out: Path | None,
     policy_symlink: Path | None,
     update_pinned_owners: bool = False,
+    v11_tombstone_context_sha256: str | None = None,
+    prior_goal_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Build anchored `device_tx` payload embedded inside `pending_actuation` (R8 H2 + R5 H3/H5/H6/M2/M4/M6)."""
+    """Build anchored `device_tx` payload embedded inside `pending_actuation` (H2 + R8 H2 + R5 H3/H5/H6/M2/M4/M6)."""
     abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
     abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
     prior_gen_name: str | None = None
@@ -9311,7 +9452,7 @@ def _build_device_tx(
         prior_gen_name = f"{vc.prior_meta.release_version}-{vc.prior_meta.targets_sha256[:16]}"
         prior_targets_ver = vc.prior_meta.release_version
         prior_targets_sha = vc.prior_meta.targets_sha256
-    return {
+    out: dict[str, Any] = {
         "schema_version": 2,
         "kind": kind,
         "update_pinned_owners": bool(update_pinned_owners),
@@ -9332,6 +9473,11 @@ def _build_device_tx(
         "prior_projection_existed": (abs_proj is not None and os.path.lexists(os.fspath(abs_proj))),
         "prior_policy_symlink_existed": (abs_pol is not None and os.path.lexists(os.fspath(abs_pol))),
     }
+    if v11_tombstone_context_sha256 is not None:
+        out["v11_tombstone_context_sha256"] = v11_tombstone_context_sha256
+    if prior_goal_sha256 is not None:
+        out["prior_goal_sha256"] = prior_goal_sha256
+    return out
 
 
 def _clear_gen_entry_mount_safe(abs_state: Path, entry_name: str) -> None:
@@ -10429,36 +10575,10 @@ def _commit_verified_generation_locked(
                 except Exception as exc:
                     raise _map_v11_stage4_error(exc) from exc
             tombstone_ctx_sha: str | None = None
-            if int(vc.goal_doc["schema_version"]) >= 11:
-                # H1/H4: Authenticate prior tombstone context (FAIL CLOSED on corruption/loss!) and bind canonical
-                # tombstone context SHA-256 directly into release-meta.json!
+            tombstone_computed = _compute_v11_tombstone_context_for_vc(abs_state, vc)
+            if tombstone_computed is not None:
+                tombstone_ctx_bytes, tombstone_ctx_sha, _tomb_prior_sha = tombstone_computed
                 v11s4_tc = _get_v11_stage4()
-                prior_tombstone_ctx: dict[str, Any] | None = None
-                if vc.prior_meta is not None and vc.prior_meta.schema_version >= 11 and vc.prior_goal_doc is not None:
-                    prior_gen_name = f"{vc.prior_meta.release_version}-{vc.prior_meta.targets_sha256[:16]}"
-                    prior_tombstone_ctx = _read_v11_tombstone_context_locked(
-                        abs_state,
-                        gen_name=prior_gen_name,
-                        goal_doc=vc.prior_goal_doc,
-                        expected_goal_sha256=vc.prior_meta.goal_sha256,
-                        expected_ctx_sha256=vc.prior_meta.v11_tombstone_context_sha256,
-                        extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
-                        required=True,
-                    )
-                try:
-                    tombstone_ctx = v11s4_tc.build_v11_tombstone_context(
-                        vc.goal_doc,
-                        prior_goal_doc=vc.prior_goal_doc,
-                        prior_tombstone_context=prior_tombstone_ctx,
-                        goal_sha256=vc.goal_sha,
-                        prior_goal_sha256=(vc.prior_meta.goal_sha256 if vc.prior_meta is not None else None),
-                        pw_dir_resolver=_default_pw_dir_resolver,
-                        extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
-                    )
-                except Exception as exc:
-                    raise _map_v11_stage4_error(exc) from exc
-                tombstone_ctx_bytes = _TUF.jcs_bytes(tombstone_ctx)
-                tombstone_ctx_sha = _TUF.sha256_hex(tombstone_ctx_bytes)
                 _atomic_write_file_at_dfd(
                     stage_dfd,
                     v11s4_tc.TOMBSTONE_CONTEXT_FILENAME,
@@ -11624,13 +11744,18 @@ def accept_release(
                     existing_witness=cur_w_acc,
                 )
 
-                # H6 + M2 + M6 + R8 H2: Embed authenticated transaction metadata & owner-update policy in anchored pending_actuation!
+                # H2 + H6 + M2 + M6 + R8 H2: Compute expected v11 tombstone context digest & embed in anchored pending_actuation!
+                v11_tctx_pre = _compute_v11_tombstone_context_for_vc(abs_state, vc)
+                v11_tctx_sha_pre = v11_tctx_pre[1] if v11_tctx_pre is not None else None
+                v11_prior_sha_pre = v11_tctx_pre[2] if v11_tctx_pre is not None else None
                 device_tx = _build_device_tx(
                     vc,
                     kind="release_activation",
                     projection_out=abs_proj,
                     policy_symlink=abs_pol,
                     update_pinned_owners=update_pinned_owners,
+                    v11_tombstone_context_sha256=v11_tctx_sha_pre,
+                    prior_goal_sha256=v11_prior_sha_pre,
                 )
 
                 # R4 M5: Re-sample decision-time UTC clock IMMEDIATELY before locked enforcement & re-check TUF freshness!
@@ -11660,14 +11785,16 @@ def accept_release(
                             after_current_swap_hook=after_current_swap_hook,
                         )
                     )
-                    # R8 H2 + R6 H1 + R4 H2: Atomically pin new baseline hash & full HWM; replace `pinned_owners`
-                    # ONLY when this transaction performed an explicitly authorized owner transition!
+                    # H2 + R8 H2 + R6 H1 + R4 H2: Atomically pin baseline hash, full HWM, AND v11 tombstone context digest!
                     if isinstance(store.anchor, _StrictFileRollbackAnchor):
                         store.anchor.set_authority_pin(
                             baseline_sha256=_AE.canonical_sha256(vc.goal_doc),
                             owners=_extract_owners_for_authority_pin(vc.cfg, vc.goal_doc) if update_pinned_owners else None,
                             hwm=vc.verified.next_high_water_mark.to_dict(),
                             update_hwm=True,
+                            v11_tombstone_context_sha256=v11_tctx_sha_pre,
+                            prior_goal_sha256=v11_prior_sha_pre,
+                            update_v11_tombstone_pin=(v11_tctx_pre is not None),
                         )
 
                 enforcer = _AE.ApprovalEnforcer(
@@ -12286,12 +12413,17 @@ def complete_hold_for_device(
                     anchor=store.anchor,
                     existing_witness=cur_w_hold,
                 )
+                v11_tctx_hold = _compute_v11_tombstone_context_for_vc(abs_state, vc)
+                v11_tctx_sha_hold = v11_tctx_hold[1] if v11_tctx_hold is not None else None
+                v11_prior_sha_hold = v11_tctx_hold[2] if v11_tctx_hold is not None else None
                 device_tx = _build_device_tx(
                     vc,
                     kind="release_activation",
                     projection_out=abs_proj,
                     policy_symlink=abs_pol,
                     update_pinned_owners=False,
+                    v11_tombstone_context_sha256=v11_tctx_sha_hold,
+                    prior_goal_sha256=v11_prior_sha_hold,
                 )
 
                 # R4 M5: Re-sample UTC + monotonic clocks IMMEDIATELY before locked hold completion!
@@ -12322,13 +12454,16 @@ def complete_hold_for_device(
                             after_current_swap_hook=after_current_swap_hook,
                         )
                     )
-                    # R8 H2: Standing hold completion preserves witness's independently authorized `pinned_owners` (`owners=None`)!
+                    # H2 + R8 H2: Standing hold completion preserves witness's independently authorized `pinned_owners` (`owners=None`)!
                     if isinstance(store.anchor, _StrictFileRollbackAnchor):
                         store.anchor.set_authority_pin(
                             baseline_sha256=_AE.canonical_sha256(vc.goal_doc),
                             owners=None,
                             hwm=vc.verified.next_high_water_mark.to_dict(),
                             update_hwm=True,
+                            v11_tombstone_context_sha256=v11_tctx_sha_hold,
+                            prior_goal_sha256=v11_prior_sha_hold,
+                            update_v11_tombstone_pin=(v11_tctx_hold is not None),
                         )
 
                 enforcer = _AE.ApprovalEnforcer(
@@ -12484,12 +12619,17 @@ def refresh_metadata_for_device(
                 # through the anchored transaction so pre-refresh snapshot restores cannot roll back TUF floors!
                 hwm_changed = not _hwm_matches_dict(vc.prev_hwm, vc.verified.next_high_water_mark.to_dict())
                 if store is not None and (hwm_changed or not (vc.same_release_as_hwm and vc.current_already_matches)):
+                    v11_tctx_ref = _compute_v11_tombstone_context_for_vc(abs_state, vc)
+                    v11_tctx_sha_ref = v11_tctx_ref[1] if v11_tctx_ref is not None else None
+                    v11_prior_sha_ref = v11_tctx_ref[2] if v11_tctx_ref is not None else None
                     device_tx = _build_device_tx(
                         vc,
                         kind="metadata_refresh",
                         projection_out=abs_proj,
                         policy_symlink=abs_pol,
                         update_pinned_owners=False,
+                        v11_tombstone_context_sha256=v11_tctx_sha_ref,
+                        prior_goal_sha256=v11_prior_sha_ref,
                     )
                     commit_result_box: list[dict[str, Any]] = []
                     actuation_id_box: list[str | None] = [None]
@@ -12512,13 +12652,16 @@ def refresh_metadata_for_device(
                                 after_current_swap_hook=after_current_swap_hook,
                             )
                         )
-                        # R7 H2: Metadata-only refresh MUST preserve witness's independently authorized `pinned_owners` (`owners=None`)!
+                        # H2 + R7 H2: Metadata-only refresh MUST preserve witness's independently authorized `pinned_owners` (`owners=None`)!
                         if isinstance(store.anchor, _StrictFileRollbackAnchor):
                             store.anchor.set_authority_pin(
                                 baseline_sha256=_AE.canonical_sha256(vc.goal_doc),
                                 owners=None,
                                 hwm=vc.verified.next_high_water_mark.to_dict(),
                                 update_hwm=True,
+                                v11_tombstone_context_sha256=v11_tctx_sha_ref,
+                                prior_goal_sha256=v11_prior_sha_ref,
+                                update_v11_tombstone_pin=(v11_tctx_ref is not None),
                             )
 
                     enforcer = _AE.ApprovalEnforcer(vc.cfg.host_key, store, apply_callback=_actuate_refresh)
@@ -14910,6 +15053,16 @@ def _inspect_rollforward_candidate_locked(
             expected_proposed_sha=pa["proposed_sha256"],
             cand_dfd=cand_dfd,
         )
+        # H2: Verify candidate's v11 tombstone context digest matches anchored device_tx!
+        exp_tx_tctx = device_tx.get("v11_tombstone_context_sha256")
+        if exp_tx_tctx is not None:
+            if not isinstance(exp_tx_tctx, str) or meta.v11_tombstone_context_sha256 is None or not hmac.compare_digest(
+                meta.v11_tombstone_context_sha256, exp_tx_tctx
+            ):
+                raise DeviceValidateError(
+                    "REFUSED: roll-forward candidate v11_tombstone_context_sha256 mismatches anchored device_tx",
+                    code="reconcile_ambiguous",
+                )
         return (
             needs_rename,
             gen_name,
@@ -15464,13 +15617,17 @@ def reconcile_device_actuation(
                 if rolled_forward
                 else "verified_current_matches_proposed"
             )
-            # R10 H3 + R9 H4 + R8 H2: Update pinned baseline & full HWM; apply derived/recorded/authenticated `update_owners`!
+            # H2 + R10 H3 + R9 H4 + R8 H2: Update pinned baseline, full HWM, AND v11 tombstone pin!
             if isinstance(store.anchor, _StrictFileRollbackAnchor):
+                rf_prior_goal_sha = device_tx.get("prior_goal_sha256") if isinstance(device_tx, Mapping) else None
                 store.anchor.set_authority_pin(
                     baseline_sha256=_AE.canonical_sha256(current[2]),
                     owners=_extract_owners_for_authority_pin(cfg, current[2]) if update_owners else None,
                     hwm=hwm.to_dict() if hwm is not None else None,
                     update_hwm=True,
+                    v11_tombstone_context_sha256=current[1].v11_tombstone_context_sha256,
+                    prior_goal_sha256=rf_prior_goal_sha if isinstance(rf_prior_goal_sha, str) else None,
+                    update_v11_tombstone_pin=(current[1].schema_version >= 11),
                 )
         elif (
             baseline_sha is None
@@ -15906,6 +16063,69 @@ def _goal_has_explicit_v11_tombstones(goal_doc: Mapping[str, Any]) -> bool:
     return False
 
 
+def _verify_v11_tombstone_context_at_dfd(
+    leaf_dfd: int,
+    *,
+    gen_name: str,
+    goal_doc: Mapping[str, Any],
+    expected_goal_sha256: str,
+    expected_ctx_sha256: str | None,
+    pw_dir_resolver: Any | None = None,
+    extra_state_dirs: Collection[str] = (),
+    required: bool = True,
+    err_code: str = "integrity_error",
+) -> dict[str, Any] | None:
+    """Verify `v11-tombstone-context.json` strictly through already-open `leaf_dfd` using unified size bound (H1/M1/M9)."""
+    fname = "v11-tombstone-context.json"
+    try:
+        os.lstat(fname, dir_fd=leaf_dfd)
+        exists = True
+    except FileNotFoundError:
+        exists = False
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot stat {fname} in {gen_name!r}: {exc}", code=err_code) from exc
+    if not exists:
+        if required or expected_ctx_sha256 is not None:
+            raise DeviceValidateError(
+                f"REFUSED: v11 generation {gen_name!r} is missing authenticated {fname}",
+                code=err_code,
+            )
+        return None
+    try:
+        raw = _read_owned_regular_file_at_dfd(
+            leaf_dfd, fname, max_bytes=MAX_TOMBSTONE_CONTEXT_BYTES, label=f"gen/{gen_name}/{fname}"
+        )
+    except DeviceValidateError as exc:
+        raise DeviceValidateError(str(exc), code=err_code) from exc
+    if expected_ctx_sha256 is None:
+        raise DeviceValidateError(
+            f"REFUSED: release-meta.json for {gen_name!r} is missing v11_tombstone_context_sha256 digest binding",
+            code=err_code,
+        )
+    if not hmac.compare_digest(_TUF.sha256_hex(raw), expected_ctx_sha256):
+        raise DeviceValidateError(
+            f"REFUSED: {fname} in {gen_name!r} failed release-meta SHA-256 authentication",
+            code=err_code,
+        )
+    try:
+        doc = _TUF.parse_canonical_json_bytes(raw, label=f"gen/{gen_name}/{fname}")
+    except _TUF.TufReleaseError as exc:
+        raise DeviceValidateError(f"REFUSED: corrupt {fname}: {exc}", code=err_code) from exc
+    v11s4 = _get_v11_stage4()
+    try:
+        v11s4.validate_v11_tombstone_context(
+            doc,
+            goal_doc,
+            expected_goal_sha256=expected_goal_sha256,
+            pw_dir_resolver=pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver,
+            extra_state_dirs=extra_state_dirs,
+        )
+    except Exception as exc:
+        mapped = _map_v11_stage4_error(exc)
+        raise DeviceValidateError(str(mapped), code=err_code) from exc
+    return doc
+
+
 def _read_v11_tombstone_context_locked(
     abs_state: Path,
     *,
@@ -15917,8 +16137,7 @@ def _read_v11_tombstone_context_locked(
     extra_state_dirs: Collection[str] = (),
     required: bool,
 ) -> dict[str, Any] | None:
-    """Read, digest-authenticate, and coverage-validate `gen/<gen_name>/v11-tombstone-context.json` (H1/H4)."""
-    fname = "v11-tombstone-context.json"
+    """Read, digest-authenticate, and coverage-validate `gen/<gen_name>/v11-tombstone-context.json` (H1/H4/M1/M9)."""
     state_dfd = _open_owned_dir_fd(abs_state, label="state_dir")
     gen_dfd: int | None = None
     leaf_dfd: int | None = None
@@ -15927,58 +16146,79 @@ def _read_v11_tombstone_context_locked(
         leaf_dfd = _open_owned_subdir_at(
             gen_dfd, gen_name, label=f"gen/{gen_name}", require_private=False, create_if_missing=False
         )
-        try:
-            os.lstat(fname, dir_fd=leaf_dfd)
-            exists = True
-        except FileNotFoundError:
-            exists = False
-        if not exists:
-            if required or expected_ctx_sha256 is not None:
-                raise DeviceValidateError(
-                    f"REFUSED: v11 generation {gen_name!r} is missing authenticated {fname}",
-                    code="integrity_error",
-                )
-            return None
-        raw = _read_owned_regular_file_at_dfd(leaf_dfd, fname, max_bytes=MAX_GOAL_FILE_BYTES, label=f"gen/{gen_name}/{fname}")
-        # H1: Authenticate exact canonical sidecar bytes against release-meta.v11_tombstone_context_sha256!
-        if expected_ctx_sha256 is None:
-            raise DeviceValidateError(
-                f"REFUSED: release-meta.json for {gen_name!r} is missing v11_tombstone_context_sha256 digest binding",
-                code="integrity_error",
-            )
-        if not hmac.compare_digest(_TUF.sha256_hex(raw), expected_ctx_sha256):
-            raise DeviceValidateError(
-                f"REFUSED: {fname} in {gen_name!r} failed release-meta SHA-256 authentication",
-                code="integrity_error",
-            )
-        try:
-            doc = _TUF.parse_canonical_json_bytes(raw, label=f"gen/{gen_name}/{fname}")
-        except _TUF.TufReleaseError as exc:
-            raise DeviceValidateError(f"REFUSED: corrupt {fname}: {exc}", code="integrity_error") from exc
-        v11s4 = _get_v11_stage4()
-        try:
-            v11s4.validate_v11_tombstone_context(
-                doc,
-                goal_doc,
-                expected_goal_sha256=expected_goal_sha256,
-                pw_dir_resolver=pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver,
-                extra_state_dirs=extra_state_dirs,
-            )
-        except Exception as exc:
-            raise _map_v11_stage4_error(exc) from exc
-        return doc
+        return _verify_v11_tombstone_context_at_dfd(
+            leaf_dfd,
+            gen_name=gen_name,
+            goal_doc=goal_doc,
+            expected_goal_sha256=expected_goal_sha256,
+            expected_ctx_sha256=expected_ctx_sha256,
+            pw_dir_resolver=pw_dir_resolver,
+            extra_state_dirs=extra_state_dirs,
+            required=required,
+            err_code="integrity_error",
+        )
     finally:
         for fd in (leaf_dfd, gen_dfd, state_dfd):
             if fd is not None:
                 os.close(fd)
 
 
+def _verify_v11_tombstone_context_against_anchor(
+    store: Any | None,
+    *,
+    meta: GenerationMeta,
+    tombstone_ctx: Mapping[str, Any],
+) -> None:
+    """Verify active v11 tombstone context & predecessor digest against independent rollback anchor witness (H2)."""
+    if store is None or not isinstance(getattr(store, "anchor", None), _StrictFileRollbackAnchor):
+        return
+    try:
+        witness = store.anchor.read_witness()
+    except _AE.StoreRollbackError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot read rollback anchor for tombstone verification: {exc}", code="integrity_error") from exc
+    if not isinstance(witness, dict):
+        return
+    pin_ctx = witness.get("pinned_v11_tombstone_context_sha256")
+    if pin_ctx is None:
+        raise DeviceValidateError(
+            "REFUSED: independent rollback anchor is missing pinned_v11_tombstone_context_sha256 for active v11 generation",
+            code="integrity_error",
+        )
+    if meta.v11_tombstone_context_sha256 is None or not hmac.compare_digest(meta.v11_tombstone_context_sha256, pin_ctx):
+        raise DeviceValidateError(
+            "REFUSED: active v11 tombstone context digest mismatches independent rollback anchor witness",
+            code="integrity_error",
+        )
+    pin_prior = witness.get("pinned_prior_goal_sha256")
+    ctx_prior = tombstone_ctx.get("prior_goal_sha256")
+    if pin_prior != ctx_prior:
+        raise DeviceValidateError(
+            "REFUSED: active v11 tombstone context prior_goal_sha256 mismatches independent rollback anchor witness",
+            code="integrity_error",
+        )
+
+
+def _load_trusted_root_for_gen_version(abs_state: Path, *, root_version: int, eff_root: Any) -> Any:
+    """Load the authentic trusted root matching `root_version` for cryptographic targets verification (M7)."""
+    if root_version == eff_root.version:
+        return eff_root
+    raw_r = _read_owned_state_file(
+        abs_state, ("roots", f"{root_version}.root.json"), max_bytes=_TUF.MAX_METADATA_BYTES, label=f"roots/{root_version}.root.json"
+    )
+    _rs, _rsig, parsed_r = _TUF._parse_root_structure(raw_r, label=f"roots/{root_version}.root.json")
+    if parsed_r.version != root_version:
+        raise DeviceValidateError(f"REFUSED: roots/{root_version}.root.json version mismatch", code="integrity_error")
+    return parsed_r
+
+
 def _collect_retained_v11_generation_hashes_locked(
     abs_state: Path,
     *,
     cfg: DeviceConfig,
+    eff_root: Any,
+    pending_actuation: Mapping[str, Any] | None = None,
 ) -> tuple[set[str], list[dict[str, str]]]:
-    """Authenticate and schema-validate ALL retained & `.prepared-*` generations under `gen/`, skipping GC on any uncertainty (H8/M1/M3)."""
+    """Cryptographically authenticate and schema-validate ALL retained & `.prepared-*` generations before GC (H8/M1/M3/M7)."""
     keep: set[str] = set()
     uncertain: list[dict[str, str]] = []
     v11s4 = _get_v11_stage4()
@@ -15993,7 +16233,9 @@ def _collect_retained_v11_generation_hashes_locked(
             return keep, uncertain
         try:
             for entry_name in sorted(os.listdir(gen_dfd)):
-                if not (GEN_DIR_NAME_RE.match(entry_name) or entry_name.startswith(".prepared-")):
+                is_committed = bool(GEN_DIR_NAME_RE.match(entry_name))
+                is_prepared = entry_name.startswith(".prepared-")
+                if not (is_committed or is_prepared):
                     continue
                 try:
                     leaf_dfd = _open_owned_subdir_at(
@@ -16003,7 +16245,7 @@ def _collect_retained_v11_generation_hashes_locked(
                     uncertain.append({"generation": entry_name, "reason": str(exc)})
                     continue
                 try:
-                    # M3: Authenticate retained goal.json against release-meta.json & targets.json AND validate schema!
+                    # M3/M7: Authenticate release-meta, cryptographic TUF targets.json signatures, pending_actuation binding, and schema!
                     meta_raw = _read_owned_regular_file_at_dfd(
                         leaf_dfd, "release-meta.json", max_bytes=262144, label=f"gen/{entry_name}/release-meta.json"
                     )
@@ -16011,9 +16253,27 @@ def _collect_retained_v11_generation_hashes_locked(
                     if meta.host_id != cfg.host_id or meta.host_key != cfg.host_key:
                         uncertain.append({"generation": entry_name, "reason": "release-meta host mismatch"})
                         continue
-                    if GEN_DIR_NAME_RE.match(entry_name) and entry_name != f"{meta.release_version}-{meta.targets_sha256[:16]}":
+                    if is_committed and entry_name != f"{meta.release_version}-{meta.targets_sha256[:16]}":
                         uncertain.append({"generation": entry_name, "reason": "generation dir name mismatches release-meta"})
                         continue
+                    if is_prepared:
+                        # M7: Bind `.prepared-<actuation_id>` strictly to the active pending_actuation device_tx;
+                        # unidentifiable or mismatched prepared slots MUST be marked uncertain so GC is skipped!
+                        prep_act_id = entry_name[len(".prepared-") :]
+                        pa_tx = pending_actuation.get("device_tx") if isinstance(pending_actuation, Mapping) else None
+                        if (
+                            not isinstance(pending_actuation, Mapping)
+                            or pending_actuation.get("actuation_id") != prep_act_id
+                            or not isinstance(pa_tx, Mapping)
+                            or not isinstance(pa_tx.get("targets_sha256"), str)
+                            or not isinstance(pa_tx.get("goal_sha256"), str)
+                            or not hmac.compare_digest(meta.targets_sha256, pa_tx["targets_sha256"])
+                            or not hmac.compare_digest(meta.goal_sha256, pa_tx["goal_sha256"])
+                        ):
+                            uncertain.append(
+                                {"generation": entry_name, "reason": "unidentifiable or mismatched prepared generation"}
+                            )
+                            continue
                     raw_targets = _read_owned_regular_file_at_dfd(
                         leaf_dfd, "targets.json", max_bytes=_TUF.MAX_METADATA_BYTES, label=f"gen/{entry_name}/targets.json"
                     )
@@ -16021,9 +16281,26 @@ def _collect_retained_v11_generation_hashes_locked(
                         uncertain.append({"generation": entry_name, "reason": "targets.json sha256 mismatch"})
                         continue
                     tgt_doc = _TUF.parse_canonical_json_bytes(raw_targets, label=f"gen/{entry_name}/targets.json")
-                    tgt_signed, _tgt_sigs = _TUF._validate_envelope(
+                    tgt_signed, tgt_sigs = _TUF._validate_envelope(
                         tgt_doc, expected_type="targets", label=f"gen/{entry_name}/targets.json"
                     )
+                    # M7: Cryptographically verify TUF targets signatures against authentic trusted root!
+                    root_for_gen = _load_trusted_root_for_gen_version(
+                        abs_state, root_version=meta.root_version, eff_root=eff_root
+                    )
+                    _TUF.verify_role_signatures(
+                        "targets",
+                        tgt_signed,
+                        tgt_sigs,
+                        keys=root_for_gen.keys,
+                        role_spec=root_for_gen.roles["targets"],
+                        label=f"gen/{entry_name}/targets.json",
+                    )
+                    tgt_custom = tgt_signed.get("custom")
+                    if not isinstance(tgt_custom, dict):
+                        uncertain.append({"generation": entry_name, "reason": "targets.json missing custom object"})
+                        continue
+                    meta = GenerationMeta.from_bytes(meta_raw, custom=tgt_custom)
                     tgt_entries = tgt_signed.get("targets") if isinstance(tgt_signed, dict) else None
                     goal_t_ent = tgt_entries.get(goal_target_key) if isinstance(tgt_entries, dict) else None
                     raw_goal = _read_owned_regular_file_at_dfd(
@@ -16131,8 +16408,10 @@ def apply_v11_user_state(
                 "REFUSED: active consented/enrolled device is missing its Step 9 approval store",
                 code="approval_store_lost" if consent_enrolled else "consent_required",
             )
+        store_apply: Any | None = None
+        pending_act_apply: Mapping[str, Any] | None = None
         if approval_present:
-            store = _open_approval_store(
+            store_apply = _open_approval_store(
                 abs_state,
                 cfg,
                 create_if_missing=False,
@@ -16141,12 +16420,14 @@ def apply_v11_user_state(
                 allow_same_fs_anchor=allow_same_fs_anchor,
                 read_only=True,
             )
-            _check_approval_parity(store, goal_doc, current_hwm=hwm, allow_pending=False, read_only=True)
+            snap_apply = _check_approval_parity(store_apply, goal_doc, current_hwm=hwm, allow_pending=False, read_only=True)
+            if isinstance(snap_apply, Mapping) and isinstance(snap_apply.get("pending_actuation"), Mapping):
+                pending_act_apply = snap_apply["pending_actuation"]
         eff_gens = Path(cfg.generations_root) if cfg.generations_root is not None else None
         staged_blobs, staged_trees = _build_v11_active_staged_maps(abs_state, goal_doc, generations_root=eff_gens)
         eff_pw_apply = pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver
         extra_dirs_apply = _state_dir_extra_paths(abs_state, cfg)
-        # H1/H4: Authenticate tombstone context against release-meta SHA-256 & exact tombstone coverage!
+        # H1/H2/H4: Authenticate tombstone context against release-meta SHA-256, exact coverage, AND independent rollback anchor!
         tombstone_ctx = _read_v11_tombstone_context_locked(
             abs_state,
             gen_name=gen_name,
@@ -16157,8 +16438,16 @@ def apply_v11_user_state(
             extra_state_dirs=extra_dirs_apply,
             required=True,
         )
-        # H8/M1/M3: Authenticate & schema-validate EVERY retained/prepared generation; skip GC on any uncertainty!
-        retained_hashes, uncertain_gens = _collect_retained_v11_generation_hashes_locked(abs_state, cfg=cfg)
+        assert tombstone_ctx is not None
+        _verify_v11_tombstone_context_against_anchor(store_apply, meta=meta, tombstone_ctx=tombstone_ctx)
+        # H8/M1/M3/M7: Cryptographically authenticate & schema-validate EVERY retained/prepared generation; skip GC on any uncertainty!
+        eff_root_apply = _load_effective_root_for_hwm(abs_state, hwm)
+        retained_hashes, uncertain_gens = _collect_retained_v11_generation_hashes_locked(
+            abs_state,
+            cfg=cfg,
+            eff_root=eff_root_apply,
+            pending_actuation=pending_act_apply,
+        )
         v11s4 = _get_v11_stage4()
         try:
             rep = v11s4.apply_v11_user_entries(
@@ -16198,6 +16487,9 @@ def doctor_device_state(
     pw_dir_resolver: Any | None = None,
     owner_group_resolver: Any | None = None,
     user_gids_resolver: Any | None = None,
+    rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
+    allow_same_fs_anchor: bool = False,
 ) -> dict[str, Any]:
     """Strictly read-only v11 `doctor` audit (zero mutation; returns `status: 'ok' | 'findings'`, exit `0` / `1`)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
@@ -16248,6 +16540,20 @@ def doctor_device_state(
             extra_state_dirs=extra_dirs_doc,
             required=True,
         )
+        if tombstone_ctx is not None and _is_approval_store_present(abs_state):
+            try:
+                store_doc = _open_approval_store(
+                    abs_state,
+                    cfg,
+                    create_if_missing=False,
+                    rollback_anchor=rollback_anchor,
+                    rollback_anchor_path=rollback_anchor_path,
+                    allow_same_fs_anchor=allow_same_fs_anchor,
+                    read_only=True,
+                )
+            except DeviceValidateError:
+                store_doc = None
+            _verify_v11_tombstone_context_against_anchor(store_doc, meta=meta, tombstone_ctx=tombstone_ctx)
         v11s4 = _get_v11_stage4()
         try:
             rep = v11s4.run_v11_doctor(
