@@ -125,7 +125,7 @@ def _get_v11_contract() -> Any:
 # Constants and compiled patterns
 # ---------------------------------------------------------------------------
 
-SUPPORTED_SCHEMA_VERSION = 9
+SUPPORTED_SCHEMA_VERSION = 11
 SUPPORTED_SCHEMA_VERSIONS = frozenset({9, 11})
 LATEST_SCHEMA_VERSION = 11
 MAX_SAFE_INT = 2**53 - 1  # 9007199254740991 (RFC 8785 IEEE-754 exact int ceiling)
@@ -2256,7 +2256,7 @@ def compute_authoritative_diff(
 
     old_ver = baseline_goal["schema_version"]
     new_ver = proposed_goal["schema_version"]
-    diff_schema_ver = 11 if (old_ver >= 11 or new_ver >= 11) else SUPPORTED_SCHEMA_VERSION
+    diff_schema_ver = 11 if (old_ver >= 11 or new_ver >= 11) else 9
     if new_ver < old_ver:
         raise ScopeError(
             "downward_version_bump",

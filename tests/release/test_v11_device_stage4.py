@@ -1122,13 +1122,14 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
-            # 1. Default max_schema_version=9 device refuses v11 release with version_above_ceiling (exit 3)!
+            # 1. Explicit max_schema_version=9 device refuses v11 release with version_above_ceiling (exit 3)!
             state9 = root / "state9"
             _DV.init_device_state(
                 state9,
                 bootstrap_root_bytes=kr["root_v1"],
                 host_id="mac-v9",
                 host_key=HOST_KEY,
+                max_schema_version=9,
                 expected_supervisor="launchd",
                 now=NOW,
             )
@@ -1230,7 +1231,7 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                 "spec.loader.exec_module(mod)\n"
                 "now = datetime.datetime(2026, 12, 2, 16, 0, 0, tzinfo=datetime.timezone.utc)\n"
                 "mod.init_device_state(st_dir, bootstrap_root_bytes=(rel_dir / 'root.json').read_bytes(), "
-                "host_id='mac-v9', host_key=sys.argv[4], expected_supervisor='launchd', now=now)\n"
+                "host_id='mac-v9', host_key=sys.argv[4], max_schema_version=9, expected_supervisor='launchd', now=now)\n"
                 "rep = mod.verify_and_apply_release(st_dir, release_source=rel_dir, now=now)\n"
                 "assert rep['status'] == 'applied', rep\n"
                 "# Astra R7 M2: 4-file standalone v9 init with external --generations-root MUST succeed without v11_device_stage4.py!\n"

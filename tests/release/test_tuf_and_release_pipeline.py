@@ -124,9 +124,12 @@ def _example_goal(
     *,
     extra_service_cmd: str = "/usr/bin/true",
     privilege_drop: bool = False,
+    policy_bytes: bytes | None = b"policy-v1",
 ) -> dict:
     goal = json.loads((REPO / "examples" / "goal-file.json").read_text(encoding="utf-8"))
     goal["host"] = host_key
+    if policy_bytes is not None:
+        goal["domains"]["device-trust"]["entries"]["policy-tree"]["tree"]["sha256"] = _TUF.sha256_prefixed(policy_bytes)
     sup_entries = goal["domains"]["supervision"]["entries"]["service"]
     for svc_id in sorted(sup_entries.keys()):
         if sup_entries[svc_id].get("state") == "present":
@@ -868,7 +871,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 first_release_bootstrap_path=bs1,
                 plugins_toml_path=pl_p,
                 pin_repos=pin_repos,
-                host_ceilings={k_host_a: 9, k_host_b: 9},
+                host_ceilings={k_host_a: 11, k_host_b: 11},
                 require_host_ceilings=True,
                 host_private_values={k_host_a: ["a-secret"], k_host_b: ["b-secret"], k_host_absent: ["z9"]},
                 recipe_verdicts=good_verdicts,
@@ -1111,7 +1114,7 @@ class ReleasePipelineTests(unittest.TestCase):
                 first_release_bootstrap_path=bs1,
                 plugins_toml_path=pl_p,
                 pin_repos=pin_repos,
-                host_ceilings={k_host_a: 9, k_host_b: 9},
+                host_ceilings={k_host_a: 11, k_host_b: 11},
                 require_host_ceilings=True,
                 host_private_values={k_host_a: ["a-secret"], k_host_b: ["b-secret"], k_host_absent: ["z9"]},
                 recipe_verdicts=good_verdicts,
@@ -2140,8 +2143,9 @@ class ReleasePipelineTests(unittest.TestCase):
             # H6: Schema migration (8 -> 9) with unchanged host projections + valid ceremony marker + changed policy-tree.tar -> REFUSED!
             k_h6 = "ed25519:" + ("aa" * 32)
             g_h6_v2 = _example_goal("host-a", k_h6)
+            g_h6_v2["schema_version"] = 9
             g_h6_v1 = json.loads(json.dumps(g_h6_v2))
-            g_h6_v1["schema_version"] = g_h6_v2["schema_version"] - 1
+            g_h6_v1["schema_version"] = 8
             rel_h6_prev = d / "rel-h6-prev"
             (rel_h6_prev / "targets").mkdir(parents=True)
             gb_v1 = _TUF.jcs_bytes(g_h6_v1)

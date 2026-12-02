@@ -320,12 +320,25 @@ class TestV11Projector(unittest.TestCase):
             self.assertEqual(r_v9_check.returncode, 0, r_v9_check.stderr)
 
             # v9 projection matches golden byte-for-byte without v11_contract.py!
+            v9_goal_doc = json.loads((REPO / "examples" / "goal-file.json").read_text(encoding="utf-8"))
+            v9_goal_doc["schema_version"] = 9
+            v9_goal_path = Path(td) / "v9-goal.json"
+            v9_goal_path.write_bytes(PROJ._jcs_dumps(v9_goal_doc))
             r_v9_proj = subprocess.run(
-                [sys.executable, "-I", "-S", "-W", "error", str(alone_proj), str(REPO / "examples" / "goal-file.json")],
+                [sys.executable, "-I", "-S", "-W", "error", str(alone_proj), str(v9_goal_path)],
                 capture_output=True,
             )
             self.assertEqual(r_v9_proj.returncode, 0, r_v9_proj.stderr)
             self.assertEqual(r_v9_proj.stdout, (REPO / "examples" / "host_specific.json").read_bytes())
+
+            # v11 projection fails closed cleanly when v11_contract.py is absent!
+            r_v11_proj = subprocess.run(
+                [sys.executable, "-I", "-S", "-W", "error", str(alone_proj), str(REPO / "examples" / "goal-file.json")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_v11_proj.returncode, 1)
+            self.assertIn("v11_contract.py", r_v11_proj.stderr)
 
             # v11 --check fails closed cleanly (exit 1, no unhandled traceback) when v11_contract.py is absent!
             r_v11_check = subprocess.run(

@@ -1,0 +1,1379 @@
+"""End-to-end Schema v11 release-pipeline contract & security tests (PR B3, frdminc/tendcf#156).
+
+Runs under isolated pure-stdlib `python3 -I -S -W error` (matching CI).
+Covers:
+  1. End-to-end Schema v11 Job A -> Job B' -> Job B -> `tendcf_validate.py` Stage 4 dry-run
+     (regular blob, 0-byte blob, deterministic USTAR artifact-tree, tree-bound symlink, link-writer).
+  2. Gate 5 off-device v11 privilege classification: ordinary non-floor user path succeeds without
+     ceremony marker (even when owner is absent from local `/etc/passwd`), while §9.8 floor paths
+     and G-1 `artifact-tree` updates backing privileged symlinks require a ceremony marker.
+  3. `v9 -> v11` header-only migration acceptance, semantic-diff refusal during migration, missing
+     `--migration` refusal, and downward `v11 -> v9` refusal.
+  4. Gate 3/4 security refusals: orphan blobs/trees (v11 & v9), symlinks / unexpected subdirs in
+     `targets/`, content-addressed path/digest mismatch, unsafe or incomplete USTAR tree archives,
+     policy-tree digest pin mismatch, cross-host private-value leak inside a v11 blob payload
+     (without echoing the secret), and host `schema_ceiling: 9` refusal on v11 goals.
+"""
+
+from __future__ import annotations
+
+import copy
+import datetime
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+REPO = Path(__file__).resolve().parent.parent.parent
+
+
+def _load_tool(name: str, filename: str) -> Any:
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    path = REPO / "tools" / filename
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_TUF = _load_tool("_v11rp_tuf", "tuf_release.py")
+_RP = _load_tool("_v11rp_rp", "release_pipeline.py")
+_DV = _load_tool("_v11rp_dv", "tendcf_validate.py")
+_TEST_SIGNER_SPEC = importlib.util.spec_from_file_location(
+    "_v11rp_ed_signer", REPO / "tests" / "approval" / "_ed25519_test_signer.py"
+)
+assert _TEST_SIGNER_SPEC is not None and _TEST_SIGNER_SPEC.loader is not None
+_TEST_SIGNER = importlib.util.module_from_spec(_TEST_SIGNER_SPEC)
+sys.modules["_v11rp_ed_signer"] = _TEST_SIGNER
+_TEST_SIGNER_SPEC.loader.exec_module(_TEST_SIGNER)
+
+NOW = datetime.datetime(2026, 12, 2, 16, 0, 0, tzinfo=datetime.timezone.utc)
+SITE_REPO = "https://github.com/example/tendcf-v11-site"
+TENDCF_URL = "https://github.com/frdminc/tendcf"
+BASE_COMMIT = "1" * 40
+HEAD_COMMIT = "2" * 40
+MERGE_COMMIT = "3" * 40
+HEAD_TREE = "4" * 40
+HOST_KEY_A = "ed25519:" + ("a1" * 32)
+HOST_KEY_B = "ed25519:" + ("b2" * 32)
+OWNER_KEY = "ed25519:" + ("c3" * 32)
+
+
+def _mk_signer(tag: int) -> tuple[Any, str]:
+    seed = bytes([tag]) * 32
+    pub = _TEST_SIGNER.public_key_from_seed(seed)
+    kid = "ed25519:" + pub.hex()
+    return _TUF.CallbackSigner(kid, lambda msg, s=seed: _TEST_SIGNER.sign(s, msg)), kid
+
+
+def _sign_jcs_doc(doc: dict[str, Any], signer_obj: Any) -> bytes:
+    body = {k: v for k, v in doc.items() if k != "signature"}
+    body["signer"] = signer_obj.keyid
+    body["sig_alg"] = "ed25519"
+    body["signature"] = signer_obj.sign(_TUF.jcs_bytes(body))
+    return _TUF.jcs_bytes(body)
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "GIT_AUTHOR_NAME": "tendcf-test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "tendcf-test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        "GIT_AUTHOR_DATE": "2026-12-02T12:00:00Z",
+        "GIT_COMMITTER_DATE": "2026-12-02T12:00:00Z",
+    }
+    res = subprocess.run(["git", "-C", os.fspath(repo), *args], capture_output=True, text=True, env=env, check=True)
+    return res.stdout.strip()
+
+
+def _init_tendcf_mirror(repo: Path) -> tuple[str, str]:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "master")
+    (repo / "README.md").write_text("tendcf v11 test mirror\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "init")
+    rev = _git(repo, "rev-parse", "HEAD")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    _git(repo, "remote", "add", "origin", TENDCF_URL)
+    _git(repo, "update-ref", "refs/remotes/origin/master", rev)
+    return rev, tree
+
+
+def _build_ustar(
+    entries: dict[str, tuple[int, bytes]],
+    *,
+    symlinks: dict[str, str] | None = None,
+) -> bytes:
+    """Build deterministic USTAR archive (matching v11_device_stage4 strict USTAR rules)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        dirs_added: set[str] = set()
+        for rel in sorted(entries.keys()):
+            parts = rel.split("/")
+            for idx in range(1, len(parts)):
+                drel = "/".join(parts[:idx])
+                if drel not in dirs_added:
+                    dti = tarfile.TarInfo(drel)
+                    dti.type = tarfile.DIRTYPE
+                    dti.mode = 0o755
+                    dti.uid = 0
+                    dti.gid = 0
+                    dti.uname = ""
+                    dti.gname = ""
+                    dti.mtime = 0
+                    tf.addfile(dti)
+                    dirs_added.add(drel)
+            mode, payload = entries[rel]
+            ti = tarfile.TarInfo(rel)
+            ti.type = tarfile.REGTYPE
+            ti.size = len(payload)
+            ti.mode = mode
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = ""
+            ti.gname = ""
+            ti.mtime = 0
+            tf.addfile(ti, io.BytesIO(payload))
+        for srel, starget in sorted((symlinks or {}).items()):
+            sti = tarfile.TarInfo(srel)
+            sti.type = tarfile.SYMTYPE
+            sti.linkname = starget
+            sti.mode = 0o777
+            sti.uid = 0
+            sti.gid = 0
+            sti.uname = ""
+            sti.gname = ""
+            sti.mtime = 0
+            tf.addfile(sti)
+    return buf.getvalue()
+
+
+def _build_v11_goal(
+    *,
+    host_key: str,
+    policy_bytes: bytes,
+    schema_version: int = 11,
+    files: dict[str, dict[str, Any]] | None = None,
+    symlinks: dict[str, dict[str, Any]] | None = None,
+    trees: dict[str, dict[str, Any]] | None = None,
+    link_writers: dict[str, dict[str, Any]] | None = None,
+    domain_name: str = "dotfiles",
+    domain_coverage: str = "comprehensive",
+    tier: str = "operator",
+    local_yes_required: bool = False,
+) -> dict[str, Any]:
+    goal: dict[str, Any] = {
+        "schema_version": schema_version,
+        "host": host_key,
+        "domains": {
+            "device-trust": {
+                "coverage": "comprehensive",
+                "entries": {
+                    "advisor-key": {
+                        OWNER_KEY: {"role": "owner", "state": "present"},
+                    },
+                    "agent": {
+                        "tendcf-agent": {
+                            "sha256": "sha256:" + ("d4" * 32),
+                            "state": "present",
+                            "version": "ops-v1.0.0",
+                        }
+                    },
+                    "policy-tree": {
+                        "tree": {
+                            "sha256": _TUF.sha256_prefixed(policy_bytes),
+                            "state": "present",
+                        }
+                    },
+                    "supervisor": {
+                        "host": {"name": "launchd", "state": "present"},
+                    },
+                    "trust-policy": {
+                        "consent": {
+                            "local_yes_required": local_yes_required,
+                            "state": "present",
+                            "tier": tier,
+                        }
+                    },
+                },
+            },
+            "supervision": {
+                "coverage": "comprehensive",
+                "entries": {
+                    "service": {
+                        "com.tendcf.demo.main": {
+                            "bundle": "demo",
+                            "command": ["/usr/bin/true"],
+                            "run_as": "alice",
+                            "state": "present",
+                            "unit": {
+                                "launchd": {
+                                    "domain": "system",
+                                    "keep_alive": False,
+                                    "run_at_load": False,
+                                }
+                            },
+                            "working_dir": "/",
+                        }
+                    },
+                    "unit-writer": {
+                        "com.tendcf.demo.*": {"state": "present", "writer": "cfengine"},
+                    },
+                },
+            },
+        },
+    }
+    dom_entries: dict[str, Any] = {}
+    if files:
+        dom_entries["file"] = files
+    if symlinks:
+        dom_entries["symlink"] = symlinks
+    if trees:
+        dom_entries["artifact-tree"] = trees
+    if link_writers:
+        dom_entries["link-writer"] = link_writers
+    if dom_entries:
+        goal["domains"][domain_name] = {
+            "coverage": domain_coverage,
+            "entries": dom_entries,
+        }
+    return goal
+
+
+class V11ReleasePipelineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root_s1, self.root_k1 = _mk_signer(0x11)
+        self.root_s2, self.root_k2 = _mk_signer(0x12)
+        self.tgt_s, self.tgt_k = _mk_signer(0x21)
+        self.snap_s, self.snap_k = _mk_signer(0x22)
+        self.ts_s, self.ts_k = _mk_signer(0x23)
+        self.att_s, self.att_k = _mk_signer(0x31)
+        self.cer_s, self.cer_k = _mk_signer(0x41)
+
+        self.tuf_root_bytes = _TUF.build_root_metadata(
+            version=1,
+            expires=NOW + datetime.timedelta(days=365),
+            roles={
+                "root": _TUF.TufRoleSpec(keyids=(self.root_k1, self.root_k2), threshold=2),
+                "targets": _TUF.TufRoleSpec(keyids=(self.tgt_k,), threshold=1),
+                "snapshot": _TUF.TufRoleSpec(keyids=(self.snap_k,), threshold=1),
+                "timestamp": _TUF.TufRoleSpec(keyids=(self.ts_k,), threshold=1),
+            },
+            signers=(self.root_s1, self.root_s2),
+        )
+        self.base_tr_doc = {
+            "schema_version": 1,
+            "tendcf": {"url": TENDCF_URL, "branches": ["master"]},
+            "external_import": {"without_ai": "require-human-ack"},
+            "ceremony_keys": [self.cer_k],
+            "attestation_keys": [self.att_k],
+        }
+        self.policy_bytes = _build_ustar({"policy/promises.cf": (0o644, b"# v11 policy\n")})
+
+    def _lock_doc(self, rev: str, tree: str) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "inputs": {
+                "tendcf": {
+                    "url": TENDCF_URL,
+                    "ref": "master",
+                    "rev": rev,
+                    "tree": tree,
+                }
+            },
+        }
+
+    def _write_bootstrap(self, path: Path, *, head_commit: str, rev: str, tree: str, run_id: str) -> Path:
+        doc = {
+            "schema_version": 1,
+            "attestation_kind": "job-b-prime-first-release-bootstrap",
+            "site_repo": SITE_REPO,
+            "head_commit": head_commit,
+            "job_b_prime_run_id": run_id,
+            "tendcf_url": TENDCF_URL,
+            "tendcf_branch": "master",
+            "resolved_tendcf_rev": rev,
+            "resolved_tendcf_tree": tree,
+            "resolved_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=2)),
+        }
+        path.write_bytes(_sign_jcs_doc(doc, self.att_s))
+        return path
+
+    def _write_human_review(
+        self,
+        path: Path,
+        *,
+        head_commit: str,
+        head_tree: str,
+        job_a_run_id: str,
+        job_b_prime_run_id: str,
+        preview_sha256: str,
+    ) -> Path:
+        doc = {
+            "schema_version": 1,
+            "attestation_kind": "human-preview-approval",
+            "site_repo": SITE_REPO,
+            "head_commit": head_commit,
+            "head_tree": head_tree,
+            "job_a_run_id": job_a_run_id,
+            "job_b_prime_run_id": job_b_prime_run_id,
+            "preview_sha256": preview_sha256,
+            "approved_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=1)),
+            "expires_at": _TUF.format_utc_timestamp(NOW + datetime.timedelta(hours=12)),
+        }
+        path.write_bytes(_sign_jcs_doc(doc, self.cer_s))
+        return path
+
+    def _write_ceremony_marker(
+        self,
+        path: Path,
+        *,
+        marker_id: str,
+        head_commit: str,
+        admits: dict[str, Any],
+    ) -> Path:
+        doc = {
+            "schema_version": 1,
+            "attestation_kind": "gate5-ceremony-marker",
+            "marker_id": marker_id,
+            "site_repo": SITE_REPO,
+            "head_commit": head_commit,
+            "issued_at": _TUF.format_utc_timestamp(NOW - datetime.timedelta(minutes=1)),
+            "expires_at": _TUF.format_utc_timestamp(NOW + datetime.timedelta(hours=12)),
+            "admits": admits,
+        }
+        path.write_bytes(_sign_jcs_doc(doc, self.cer_s))
+        return path
+
+    def _write_job_a_v11(
+        self,
+        art_dir: Path,
+        *,
+        lock_bytes: bytes,
+        goals: dict[str, dict[str, Any]],
+        policy_bytes: bytes,
+        blobs: dict[str, bytes] | None = None,
+        trees: dict[str, bytes] | None = None,
+        tendcf_rev: str,
+        tendcf_tree: str,
+        head_commit: str = HEAD_COMMIT,
+        head_tree: str = HEAD_TREE,
+        run_id: str = "gha-ja-v11-1",
+    ) -> Path:
+        tdir = art_dir / "targets"
+        tdir.mkdir(parents=True, exist_ok=True)
+        artifacts: dict[str, dict[str, Any]] = {}
+        for slug, gdoc in sorted(goals.items()):
+            gb = _TUF.jcs_bytes(gdoc)
+            (tdir / f"{slug}.goal.json").write_bytes(gb)
+            artifacts[f"targets/{slug}.goal.json"] = {
+                "length": len(gb),
+                "sha256": _TUF.sha256_prefixed(gb),
+            }
+        (tdir / "policy-tree.tar").write_bytes(policy_bytes)
+        artifacts["targets/policy-tree.tar"] = {
+            "length": len(policy_bytes),
+            "sha256": _TUF.sha256_prefixed(policy_bytes),
+        }
+        if blobs:
+            bdir = tdir / "blobs"
+            bdir.mkdir(parents=True, exist_ok=True)
+            for tpath, bbytes in sorted(blobs.items()):
+                name = tpath.split("/")[-1]
+                (bdir / name).write_bytes(bbytes)
+                artifacts[tpath] = {
+                    "length": len(bbytes),
+                    "sha256": _TUF.sha256_prefixed(bbytes),
+                }
+        if trees:
+            trdir = tdir / "trees"
+            trdir.mkdir(parents=True, exist_ok=True)
+            for tpath, tbytes in sorted(trees.items()):
+                name = tpath.split("/")[-1]
+                (trdir / name).write_bytes(tbytes)
+                artifacts[tpath] = {
+                    "length": len(tbytes),
+                    "sha256": _TUF.sha256_prefixed(tbytes),
+                }
+        manifest = {
+            "schema_version": 1,
+            "artifact_kind": "job-a-manifest",
+            "site_repo": SITE_REPO,
+            "head_commit": head_commit,
+            "head_tree": head_tree,
+            "job_a_run_id": run_id,
+            "site_lock_sha256": _TUF.sha256_prefixed(lock_bytes),
+            "tendcf_rev": tendcf_rev,
+            "tendcf_tree": tendcf_tree,
+            "artifacts": artifacts,
+        }
+        mpath = art_dir / "job-a-manifest.json"
+        mpath.write_bytes(_TUF.jcs_bytes(manifest))
+        return mpath
+
+    def test_e2e_v11_job_b_prime_job_b_and_device_stage4_with_zero_byte_blob_and_tree(self) -> None:
+        """Full v11 Job A -> Job B' -> Job B -> tendcf_validate dry-run with regular blob, 0-byte blob, tree, symlink, link-writer."""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            rev, tree = _init_tendcf_mirror(d / "tendcf-git")
+            tr_p = d / "site-trust-root.json"
+            tr_p.write_bytes(_TUF.jcs_bytes(self.base_tr_doc))
+            tuf_root_p = d / "tuf-root.json"
+            tuf_root_p.write_bytes(self.tuf_root_bytes)
+            lock_bytes = _TUF.jcs_bytes(self._lock_doc(rev, tree))
+            lock_p = d / "site.lock"
+            lock_p.write_bytes(lock_bytes)
+            pl_p = d / "plugins.toml"
+            pl_p.write_text(
+                'schema_version = 1\n[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "in-tree"\n',
+                encoding="utf-8",
+            )
+
+            cfg_blob = b"theme = 'dark'\n"
+            cfg_sha = _TUF.sha256_prefixed(cfg_blob)
+            cfg_tpath = f"targets/blobs/sha256-{_TUF.sha256_hex(cfg_blob)}"
+
+            empty_blob = b""
+            empty_sha = _TUF.sha256_prefixed(empty_blob)
+            empty_tpath = f"targets/blobs/sha256-{_TUF.sha256_hex(empty_blob)}"
+
+            tree_tar = _build_ustar(
+                {
+                    "skills/demo/SKILL.md": (0o644, b"# Demo Skill\n"),
+                    "skills/demo/helper.py": (0o755, b"print('ok')\n"),
+                }
+            )
+            tree_sha = _TUF.sha256_prefixed(tree_tar)
+            tree_tpath = f"targets/trees/sha256-{_TUF.sha256_hex(tree_tar)}.tar"
+
+            goal = _build_v11_goal(
+                host_key=HOST_KEY_A,
+                policy_bytes=self.policy_bytes,
+                files={
+                    "/Users/alice/.config/demo/settings.toml": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "staff",
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": cfg_sha, "size_bytes": len(cfg_blob)}},
+                    },
+                    "/Users/alice/.config/demo/marker": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "staff",
+                        "mode": "0644",
+                        "conflict_policy": "backup",
+                        "content": {"blob": {"sha256": empty_sha, "size_bytes": 0}},
+                    },
+                },
+                trees={
+                    "ade-skills": {
+                        "state": "present",
+                        "sha256": tree_sha,
+                        "file_count": 2,
+                        "total_bytes": len(tree_tar),
+                    }
+                },
+                symlinks={
+                    "/Users/alice/.config/demo/skill-link": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "staff",
+                        "conflict_policy": "refuse",
+                        "target": {"tree": "ade-skills", "relpath": "skills/demo/SKILL.md"},
+                    }
+                },
+                link_writers={
+                    "/Users/alice/.config/demo/co-*": {
+                        "state": "present",
+                        "writer": "paseo",
+                    }
+                },
+            )
+
+            ja1 = d / "ja-1"
+            m1 = self._write_job_a_v11(
+                ja1,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": goal},
+                policy_bytes=self.policy_bytes,
+                blobs={cfg_tpath: cfg_blob, empty_tpath: empty_blob},
+                trees={tree_tpath: tree_tar},
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+                run_id="gha-ja-v11-1",
+            )
+            bs1 = self._write_bootstrap(d / "bs1.json", head_commit=HEAD_COMMIT, rev=rev, tree=tree, run_id="gha-bp-v11-1")
+            jbp_out = d / "jbp-1"
+            eval1, _ = _RP.run_job_b_prime(
+                site_repo=SITE_REPO,
+                base_commit=BASE_COMMIT,
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_b_prime_run_id="gha-bp-v11-1",
+                expected_job_a_run_id="gha-ja-v11-1",
+                expected_bootstrap_run_id="gha-bp-v11-1",
+                gate_tools_tendcf_rev=rev,
+                expected_gate_tools_tree=tree,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock_p,
+                manifest_path=m1,
+                artifacts_dir=ja1,
+                output_dir=jbp_out,
+                attestation_signer=self.att_s,
+                previous_release_version=0,
+                first_release_bootstrap_path=bs1,
+                plugins_toml_path=pl_p,
+                pin_repos={"tendcf": d / "tendcf-git"},
+                host_ceilings={HOST_KEY_A: 11},
+                require_host_ceilings=True,
+                now=NOW,
+            )
+            self.assertEqual(eval1.preview_doc["hosts"]["targets/mac-a.goal.json"]["status"], "initial")
+
+            hr1 = self._write_human_review(
+                d / "hr1.json",
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_a_run_id="gha-ja-v11-1",
+                job_b_prime_run_id="gha-bp-v11-1",
+                preview_sha256=eval1.preview_sha256,
+            )
+            rel1 = d / "release-v1"
+            ver1 = _RP.run_job_b(
+                site_repo=SITE_REPO,
+                approved_head_commit=HEAD_COMMIT,
+                merge_commit=MERGE_COMMIT,
+                merged_tree=HEAD_TREE,
+                gate_tools_tendcf_rev=rev,
+                expected_gate_tools_tree=tree,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock_p,
+                manifest_path=m1,
+                artifacts_dir=ja1,
+                output_release_dir=rel1,
+                targets_signers=(self.tgt_s,),
+                snapshot_signers=(self.snap_s,),
+                timestamp_signers=(self.ts_s,),
+                expected_base_commit=BASE_COMMIT,
+                expected_job_a_run_id="gha-ja-v11-1",
+                expected_job_b_prime_run_id="gha-bp-v11-1",
+                expected_bootstrap_run_id="gha-bp-v11-1",
+                approval_path=jbp_out / "job-b-prime-approval.json",
+                human_review_path=hr1,
+                previous_release_version=0,
+                first_release_bootstrap_path=bs1,
+                plugins_toml_path=pl_p,
+                pin_repos={"tendcf": d / "tendcf-git"},
+                host_ceilings={HOST_KEY_A: 11},
+                require_host_ceilings=True,
+                now=NOW,
+            )
+            self.assertEqual(ver1.targets.version, 1)
+            self.assertIn(cfg_tpath, ver1.targets.targets)
+            self.assertIn(empty_tpath, ver1.targets.targets)
+            self.assertEqual(ver1.targets.targets[empty_tpath].length, 0)
+            self.assertIn(tree_tpath, ver1.targets.targets)
+
+            # Hand the exact Job B signed release straight to Stage 4 device validator (`tendcf_validate.py`)!
+            state_dir = d / "device-state"
+            _DV.init_device_state(
+                state_dir,
+                bootstrap_root_bytes=self.tuf_root_bytes,
+                host_id="mac-a",
+                host_key=HOST_KEY_A,
+                expected_supervisor="launchd",
+                now=NOW,
+            )
+            report = _DV.verify_and_apply_release(state_dir, release_source=rel1, dry_run=True, now=NOW)
+            self.assertEqual(report["status"], "dry_run")
+            self.assertEqual(report["new_version"], 1)
+            self.assertTrue(report["would_change"])
+
+    def test_v11_gate5_ordinary_vs_privileged_and_g1_tree_propagation(self) -> None:
+        """Gate 5 classifies ordinary non-floor user files without local passwd entry, and requires ceremony marker on G-1 privileged tree updates."""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            rev, tree = _init_tendcf_mirror(d / "tendcf-git")
+            tr_p = d / "site-trust-root.json"
+            tr_p.write_bytes(_TUF.jcs_bytes(self.base_tr_doc))
+            tuf_root_p = d / "tuf-root.json"
+            tuf_root_p.write_bytes(self.tuf_root_bytes)
+            lock_bytes = _TUF.jcs_bytes(self._lock_doc(rev, tree))
+            lock_p = d / "site.lock"
+            lock_p.write_bytes(lock_bytes)
+            pl_p = d / "plugins.toml"
+            pl_p.write_text(
+                'schema_version = 1\n[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "in-tree"\n',
+                encoding="utf-8",
+            )
+
+            b1 = b"v1\n"
+            b1_t = f"targets/blobs/sha256-{_TUF.sha256_hex(b1)}"
+            t1 = _build_ustar({"skills/sec/SKILL.md": (0o644, b"v1\n")})
+            t1_t = f"targets/trees/sha256-{_TUF.sha256_hex(t1)}.tar"
+
+            g1 = _build_v11_goal(
+                host_key=HOST_KEY_A,
+                policy_bytes=self.policy_bytes,
+                files={
+                    "/Users/nonexistent_ci_user/.config/app/conf.toml": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "nonexistent_ci_user",
+                        "group": "staff",
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": _TUF.sha256_prefixed(b1), "size_bytes": len(b1)}},
+                    }
+                },
+                trees={
+                    "claude-skills": {
+                        "state": "present",
+                        "sha256": _TUF.sha256_prefixed(t1),
+                        "file_count": 1,
+                        "total_bytes": len(t1),
+                    }
+                },
+                symlinks={
+                    "/Users/nonexistent_ci_user/.claude/skills/sec": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "nonexistent_ci_user",
+                        "group": "staff",
+                        "conflict_policy": "refuse",
+                        "target": {"tree": "claude-skills", "relpath": "skills/sec/SKILL.md"},
+                    }
+                },
+            )
+            ja1 = d / "ja-1"
+            m1 = self._write_job_a_v11(
+                ja1,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g1},
+                policy_bytes=self.policy_bytes,
+                blobs={b1_t: b1},
+                trees={t1_t: t1},
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+                run_id="gha-ja-1",
+            )
+            bs1 = self._write_bootstrap(d / "bs1.json", head_commit=HEAD_COMMIT, rev=rev, tree=tree, run_id="gha-bp-1")
+            eval1, _ = _RP.run_job_b_prime(
+                site_repo=SITE_REPO,
+                base_commit=BASE_COMMIT,
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_b_prime_run_id="gha-bp-1",
+                expected_job_a_run_id="gha-ja-1",
+                expected_bootstrap_run_id="gha-bp-1",
+                gate_tools_tendcf_rev=rev,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock_p,
+                manifest_path=m1,
+                artifacts_dir=ja1,
+                output_dir=d / "jbp-1",
+                attestation_signer=self.att_s,
+                previous_release_version=0,
+                first_release_bootstrap_path=bs1,
+                plugins_toml_path=pl_p,
+                pin_repos={"tendcf": d / "tendcf-git"},
+                now=NOW,
+            )
+            hr1 = self._write_human_review(
+                d / "hr1.json",
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_a_run_id="gha-ja-1",
+                job_b_prime_run_id="gha-bp-1",
+                preview_sha256=eval1.preview_sha256,
+            )
+            rel1 = d / "rel-1"
+            ver1 = _RP.run_job_b(
+                site_repo=SITE_REPO,
+                approved_head_commit=HEAD_COMMIT,
+                merge_commit=MERGE_COMMIT,
+                merged_tree=HEAD_TREE,
+                gate_tools_tendcf_rev=rev,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock_p,
+                manifest_path=m1,
+                artifacts_dir=ja1,
+                output_release_dir=rel1,
+                targets_signers=(self.tgt_s,),
+                snapshot_signers=(self.snap_s,),
+                timestamp_signers=(self.ts_s,),
+                expected_base_commit=BASE_COMMIT,
+                expected_job_a_run_id="gha-ja-1",
+                expected_job_b_prime_run_id="gha-bp-1",
+                expected_bootstrap_run_id="gha-bp-1",
+                approval_path=d / "jbp-1" / "job-b-prime-approval.json",
+                human_review_path=hr1,
+                previous_release_version=0,
+                first_release_bootstrap_path=bs1,
+                plugins_toml_path=pl_p,
+                pin_repos={"tendcf": d / "tendcf-git"},
+                now=NOW,
+            )
+
+            # A. Ordinary change to non-floor user file passes WITHOUT ceremony marker even when user is absent from local /etc/passwd!
+            b2 = b"v2-ordinary\n"
+            b2_t = f"targets/blobs/sha256-{_TUF.sha256_hex(b2)}"
+            g2_ord = copy.deepcopy(g1)
+            g2_ord["domains"]["dotfiles"]["entries"]["file"]["/Users/nonexistent_ci_user/.config/app/conf.toml"]["content"]["blob"] = {
+                "sha256": _TUF.sha256_prefixed(b2),
+                "size_bytes": len(b2),
+            }
+            ja2_ord = d / "ja-2-ord"
+            m2_ord = self._write_job_a_v11(
+                ja2_ord,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g2_ord},
+                policy_bytes=self.policy_bytes,
+                blobs={b2_t: b2},
+                trees={t1_t: t1},
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+                run_id="gha-ja-2-ord",
+            )
+            eval2_ord, _ = _RP.run_job_b_prime(
+                site_repo=SITE_REPO,
+                base_commit=MERGE_COMMIT,
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_b_prime_run_id="gha-bp-2-ord",
+                expected_job_a_run_id="gha-ja-2-ord",
+                gate_tools_tendcf_rev=rev,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock_p,
+                previous_site_lock_path=lock_p,
+                manifest_path=m2_ord,
+                artifacts_dir=ja2_ord,
+                output_dir=d / "jbp-2-ord",
+                attestation_signer=self.att_s,
+                previous_release_version=1,
+                previous_release_dir=rel1,
+                previous_hwm=ver1.next_high_water_mark,
+                plugins_toml_path=pl_p,
+                previous_plugins_toml_path=pl_p,
+                pin_repos={"tendcf": d / "tendcf-git"},
+                now=NOW,
+            )
+            self.assertFalse(eval2_ord.privileged_hunks_present)
+            self.assertEqual(eval2_ord.preview_doc["hosts"]["targets/mac-a.goal.json"]["ceremony_class"], "ordinary")
+
+            # B. G-1 artifact-tree update backing privileged `.claude/skills` symlink MUST trigger privileged ceremony marker!
+            t2 = _build_ustar({"skills/sec/SKILL.md": (0o644, b"v2-modified-skill\n")})
+            t2_t = f"targets/trees/sha256-{_TUF.sha256_hex(t2)}.tar"
+            g2_priv = copy.deepcopy(g1)
+            g2_priv["domains"]["dotfiles"]["entries"]["artifact-tree"]["claude-skills"] = {
+                "state": "present",
+                "sha256": _TUF.sha256_prefixed(t2),
+                "file_count": 1,
+                "total_bytes": len(t2),
+            }
+            ja2_priv = d / "ja-2-priv"
+            m2_priv = self._write_job_a_v11(
+                ja2_priv,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g2_priv},
+                policy_bytes=self.policy_bytes,
+                blobs={b1_t: b1},
+                trees={t2_t: t2},
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+                run_id="gha-ja-2-priv",
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "privileged_hunks_or_policy_tree_changed"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-2-priv",
+                    expected_job_a_run_id="gha-ja-2-priv",
+                    gate_tools_tendcf_rev=rev,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock_p,
+                    previous_site_lock_path=lock_p,
+                    manifest_path=m2_priv,
+                    artifacts_dir=ja2_priv,
+                    output_dir=d / "jbp-2-priv",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel1,
+                    previous_hwm=ver1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    pin_repos={"tendcf": d / "tendcf-git"},
+                    now=NOW,
+                )
+
+    def test_v9_to_v11_migration_and_downward_version_refusal(self) -> None:
+        """Header-only v9 -> v11 migration succeeds with --migration + marker; semantic additions or downward v11 -> v9 fail closed."""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            rev, tree = _init_tendcf_mirror(d / "tendcf-git")
+            tr_p = d / "site-trust-root.json"
+            tr_p.write_bytes(_TUF.jcs_bytes(self.base_tr_doc))
+            tuf_root_p = d / "tuf-root.json"
+            tuf_root_p.write_bytes(self.tuf_root_bytes)
+            lock_bytes = _TUF.jcs_bytes(self._lock_doc(rev, tree))
+            lock_p = d / "site.lock"
+            lock_p.write_bytes(lock_bytes)
+            pl_p = d / "plugins.toml"
+            pl_p.write_text(
+                'schema_version = 1\n[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "in-tree"\n',
+                encoding="utf-8",
+            )
+
+            # Release v1 at schema_version=9
+            g_v9 = _build_v11_goal(host_key=HOST_KEY_A, policy_bytes=self.policy_bytes, schema_version=9)
+            ja1 = d / "ja-v9"
+            m1 = self._write_job_a_v11(
+                ja1,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g_v9},
+                policy_bytes=self.policy_bytes,
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+                run_id="gha-ja-v9",
+            )
+            bs1 = self._write_bootstrap(d / "bs1.json", head_commit=HEAD_COMMIT, rev=rev, tree=tree, run_id="gha-bp-v9")
+            eval1, _ = _RP.run_job_b_prime(
+                site_repo=SITE_REPO,
+                base_commit=BASE_COMMIT,
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_b_prime_run_id="gha-bp-v9",
+                expected_job_a_run_id="gha-ja-v9",
+                expected_bootstrap_run_id="gha-bp-v9",
+                gate_tools_tendcf_rev=rev,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock_p,
+                manifest_path=m1,
+                artifacts_dir=ja1,
+                output_dir=d / "jbp-v9",
+                attestation_signer=self.att_s,
+                previous_release_version=0,
+                first_release_bootstrap_path=bs1,
+                plugins_toml_path=pl_p,
+                pin_repos={"tendcf": d / "tendcf-git"},
+                now=NOW,
+            )
+            hr1 = self._write_human_review(
+                d / "hr1.json",
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_a_run_id="gha-ja-v9",
+                job_b_prime_run_id="gha-bp-v9",
+                preview_sha256=eval1.preview_sha256,
+            )
+            rel1 = d / "rel-v9"
+            ver1 = _RP.run_job_b(
+                site_repo=SITE_REPO,
+                approved_head_commit=HEAD_COMMIT,
+                merge_commit=MERGE_COMMIT,
+                merged_tree=HEAD_TREE,
+                gate_tools_tendcf_rev=rev,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock_p,
+                manifest_path=m1,
+                artifacts_dir=ja1,
+                output_release_dir=rel1,
+                targets_signers=(self.tgt_s,),
+                snapshot_signers=(self.snap_s,),
+                timestamp_signers=(self.ts_s,),
+                expected_base_commit=BASE_COMMIT,
+                expected_job_a_run_id="gha-ja-v9",
+                expected_job_b_prime_run_id="gha-bp-v9",
+                expected_bootstrap_run_id="gha-bp-v9",
+                approval_path=d / "jbp-v9" / "job-b-prime-approval.json",
+                human_review_path=hr1,
+                previous_release_version=0,
+                first_release_bootstrap_path=bs1,
+                plugins_toml_path=pl_p,
+                pin_repos={"tendcf": d / "tendcf-git"},
+                now=NOW,
+            )
+
+            # Release v2: header-only bump 9 -> 11
+            g_v11 = copy.deepcopy(g_v9)
+            g_v11["schema_version"] = 11
+            ja2 = d / "ja-v11-mig"
+            m2 = self._write_job_a_v11(
+                ja2,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g_v11},
+                policy_bytes=self.policy_bytes,
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+                run_id="gha-ja-v11-mig",
+            )
+            # Without --migration -> REFUSED
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "without explicit --migration"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-mig",
+                    expected_job_a_run_id="gha-ja-v11-mig",
+                    gate_tools_tendcf_rev=rev,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock_p,
+                    previous_site_lock_path=lock_p,
+                    manifest_path=m2,
+                    artifacts_dir=ja2,
+                    output_dir=d / "jbp-mig-nomark",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel1,
+                    previous_hwm=ver1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    pin_repos={"tendcf": d / "tendcf-git"},
+                    migration=False,
+                    now=NOW,
+                )
+
+            # With --migration + valid ceremony marker -> PASSES (probe expected preview hash via mismatch error)
+            cm_probe = self._write_ceremony_marker(
+                d / "cm-probe.json",
+                marker_id="mig-probe",
+                head_commit=HEAD_COMMIT,
+                admits={"privileged_preview_sha256": "sha256:" + ("00" * 32)},
+            )
+            with self.assertRaises(_RP.ReleasePipelineError) as cm_err:
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-mig",
+                    expected_job_a_run_id="gha-ja-v11-mig",
+                    gate_tools_tendcf_rev=rev,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock_p,
+                    previous_site_lock_path=lock_p,
+                    manifest_path=m2,
+                    artifacts_dir=ja2,
+                    output_dir=d / "jbp-mig-probe",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel1,
+                    previous_hwm=ver1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    pin_repos={"tendcf": d / "tendcf-git"},
+                    ceremony_marker_path=cm_probe,
+                    migration=True,
+                    now=NOW,
+                )
+            msg = str(cm_err.exception)
+            self.assertIn("expected sha256:", msg)
+            preview_sha = "sha256:" + msg.split("expected sha256:", 1)[1].split(")", 1)[0]
+            cm_ok = self._write_ceremony_marker(
+                d / "cm-ok.json",
+                marker_id="mig-v9-to-v11",
+                head_commit=HEAD_COMMIT,
+                admits={"privileged_preview_sha256": preview_sha},
+            )
+            eval2, _ = _RP.run_job_b_prime(
+                site_repo=SITE_REPO,
+                base_commit=MERGE_COMMIT,
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_b_prime_run_id="gha-bp-mig",
+                expected_job_a_run_id="gha-ja-v11-mig",
+                gate_tools_tendcf_rev=rev,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock_p,
+                previous_site_lock_path=lock_p,
+                manifest_path=m2,
+                artifacts_dir=ja2,
+                output_dir=d / "jbp-mig-ok",
+                attestation_signer=self.att_s,
+                previous_release_version=1,
+                previous_release_dir=rel1,
+                previous_hwm=ver1.next_high_water_mark,
+                plugins_toml_path=pl_p,
+                previous_plugins_toml_path=pl_p,
+                pin_repos={"tendcf": d / "tendcf-git"},
+                ceremony_marker_path=cm_ok,
+                migration=True,
+                now=NOW,
+            )
+            self.assertTrue(eval2.preview_doc["migration"])
+            self.assertEqual(eval2.preview_doc["hosts"]["targets/mac-a.goal.json"]["ceremony_class"], "baseline")
+
+            # Sign release v2 at v11, then prove downward v11 -> v9 is REFUSED!
+            hr2 = self._write_human_review(
+                d / "hr2.json",
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_a_run_id="gha-ja-v11-mig",
+                job_b_prime_run_id="gha-bp-mig",
+                preview_sha256=eval2.preview_sha256,
+            )
+            rel2 = d / "rel-v11"
+            ver2 = _RP.run_job_b(
+                site_repo=SITE_REPO,
+                approved_head_commit=HEAD_COMMIT,
+                merge_commit=MERGE_COMMIT,
+                merged_tree=HEAD_TREE,
+                gate_tools_tendcf_rev=rev,
+                base_trust_root_path=tr_p,
+                trusted_tuf_root_path=tuf_root_p,
+                site_lock_path=lock_p,
+                previous_site_lock_path=lock_p,
+                manifest_path=m2,
+                artifacts_dir=ja2,
+                output_release_dir=rel2,
+                targets_signers=(self.tgt_s,),
+                snapshot_signers=(self.snap_s,),
+                timestamp_signers=(self.ts_s,),
+                expected_base_commit=MERGE_COMMIT,
+                expected_job_a_run_id="gha-ja-v11-mig",
+                expected_job_b_prime_run_id="gha-bp-mig",
+                approval_path=d / "jbp-mig-ok" / "job-b-prime-approval.json",
+                human_review_path=hr2,
+                previous_release_version=1,
+                previous_release_dir=rel1,
+                previous_hwm=ver1.next_high_water_mark,
+                plugins_toml_path=pl_p,
+                previous_plugins_toml_path=pl_p,
+                pin_repos={"tendcf": d / "tendcf-git"},
+                ceremony_marker_path=cm_ok,
+                migration=True,
+                now=NOW,
+            )
+
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "FORBIDS moving backwards"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-down",
+                    expected_job_a_run_id="gha-ja-v9",
+                    gate_tools_tendcf_rev=rev,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock_p,
+                    previous_site_lock_path=lock_p,
+                    manifest_path=m1,
+                    artifacts_dir=ja1,
+                    output_dir=d / "jbp-down",
+                    attestation_signer=self.att_s,
+                    previous_release_version=2,
+                    previous_release_dir=rel2,
+                    previous_hwm=ver2.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    pin_repos={"tendcf": d / "tendcf-git"},
+                    migration=True,
+                    now=NOW,
+                )
+
+            # Migration sneaking in a v11 file entry during v9 -> v11 -> REFUSED!
+            sneak_b = b"sneak\n"
+            g_sneak = _build_v11_goal(
+                host_key=HOST_KEY_A,
+                policy_bytes=self.policy_bytes,
+                files={
+                    "/Users/alice/.config/s": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "staff",
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": _TUF.sha256_prefixed(sneak_b), "size_bytes": len(sneak_b)}},
+                    }
+                },
+            )
+            ja_sneak = d / "ja-sneak"
+            m_sneak = self._write_job_a_v11(
+                ja_sneak,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g_sneak},
+                policy_bytes=self.policy_bytes,
+                blobs={f"targets/blobs/sha256-{_TUF.sha256_hex(sneak_b)}": sneak_b},
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+                run_id="gha-ja-sneak",
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "alters semantic domain/entry content"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-sneak",
+                    expected_job_a_run_id="gha-ja-sneak",
+                    gate_tools_tendcf_rev=rev,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock_p,
+                    previous_site_lock_path=lock_p,
+                    manifest_path=m_sneak,
+                    artifacts_dir=ja_sneak,
+                    output_dir=d / "jbp-sneak",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel1,
+                    previous_hwm=ver1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    pin_repos={"tendcf": d / "tendcf-git"},
+                    migration=True,
+                    now=NOW,
+                )
+
+    def test_v11_gate3_and_gate4_security_refusals(self) -> None:
+        """Refuse orphan blobs, unsafe/incomplete tree archives, symlinks/subdirs in targets/, cross-host blob leaks, and ceiling=9."""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            rev, tree = _init_tendcf_mirror(d / "tendcf-git")
+            tr_p = d / "site-trust-root.json"
+            tr_p.write_bytes(_TUF.jcs_bytes(self.base_tr_doc))
+            tuf_root_p = d / "tuf-root.json"
+            tuf_root_p.write_bytes(self.tuf_root_bytes)
+            lock_bytes = _TUF.jcs_bytes(self._lock_doc(rev, tree))
+            lock_p = d / "site.lock"
+            lock_p.write_bytes(lock_bytes)
+            pl_p = d / "plugins.toml"
+            pl_p.write_text(
+                'schema_version = 1\n[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "in-tree"\n',
+                encoding="utf-8",
+            )
+            bs = self._write_bootstrap(d / "bs.json", head_commit=HEAD_COMMIT, rev=rev, tree=tree, run_id="gha-bp-sec")
+
+            def _run_bp(ja_dir: Path, mpath: Path, **extra: Any) -> Any:
+                return _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=BASE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-sec",
+                    expected_job_a_run_id="gha-ja-v11-1",
+                    expected_bootstrap_run_id="gha-bp-sec",
+                    gate_tools_tendcf_rev=rev,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock_p,
+                    manifest_path=mpath,
+                    artifacts_dir=ja_dir,
+                    output_dir=ja_dir / "out",
+                    attestation_signer=self.att_s,
+                    previous_release_version=0,
+                    first_release_bootstrap_path=bs,
+                    plugins_toml_path=pl_p,
+                    pin_repos={"tendcf": d / "tendcf-git"},
+                    now=NOW,
+                    **extra,
+                )
+
+            # 1. Orphan unreferenced blob in v11 release -> REFUSED
+            orphan = b"unreferenced\n"
+            g_plain = _build_v11_goal(host_key=HOST_KEY_A, policy_bytes=self.policy_bytes)
+            ja_orph = d / "ja-orph"
+            m_orph = self._write_job_a_v11(
+                ja_orph,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g_plain},
+                policy_bytes=self.policy_bytes,
+                blobs={f"targets/blobs/sha256-{_TUF.sha256_hex(orphan)}": orphan},
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "orphan="):
+                _run_bp(ja_orph, m_orph)
+
+            # 2. Orphan blob in pure v9 release -> REFUSED
+            g_v9 = _build_v11_goal(host_key=HOST_KEY_A, policy_bytes=self.policy_bytes, schema_version=9)
+            ja_orph9 = d / "ja-orph9"
+            m_orph9 = self._write_job_a_v11(
+                ja_orph9,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g_v9},
+                policy_bytes=self.policy_bytes,
+                blobs={f"targets/blobs/sha256-{_TUF.sha256_hex(orphan)}": orphan},
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "orphan="):
+                _run_bp(ja_orph9, m_orph9)
+
+            # 3. Tree archive containing symlink member -> REFUSED at Gate 3!
+            bad_tar = _build_ustar({"a.txt": (0o644, b"ok\n")}, symlinks={"evil": "/etc/passwd"})
+            g_badtar = _build_v11_goal(
+                host_key=HOST_KEY_A,
+                policy_bytes=self.policy_bytes,
+                trees={
+                    "t": {
+                        "state": "present",
+                        "sha256": _TUF.sha256_prefixed(bad_tar),
+                        "file_count": 1,
+                        "total_bytes": len(bad_tar),
+                    }
+                },
+                symlinks={
+                    "/Users/alice/.config/l": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "staff",
+                        "conflict_policy": "refuse",
+                        "target": {"tree": "t", "relpath": "a.txt"},
+                    }
+                },
+            )
+            ja_badtar = d / "ja-badtar"
+            m_badtar = self._write_job_a_v11(
+                ja_badtar,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g_badtar},
+                policy_bytes=self.policy_bytes,
+                trees={f"targets/trees/sha256-{_TUF.sha256_hex(bad_tar)}.tar": bad_tar},
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "v11 tree archive.*failed validation"):
+                _run_bp(ja_badtar, m_badtar)
+
+            # 4. Tree archive missing symlink's required relpath -> REFUSED at Gate 3!
+            ok_tar = _build_ustar({"present.txt": (0o644, b"hi\n")})
+            g_misrel = _build_v11_goal(
+                host_key=HOST_KEY_A,
+                policy_bytes=self.policy_bytes,
+                trees={
+                    "t": {
+                        "state": "present",
+                        "sha256": _TUF.sha256_prefixed(ok_tar),
+                        "file_count": 1,
+                        "total_bytes": len(ok_tar),
+                    }
+                },
+                symlinks={
+                    "/Users/alice/.config/l": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "staff",
+                        "conflict_policy": "refuse",
+                        "target": {"tree": "t", "relpath": "does-not-exist.txt"},
+                    }
+                },
+            )
+            ja_misrel = d / "ja-misrel"
+            m_misrel = self._write_job_a_v11(
+                ja_misrel,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g_misrel},
+                policy_bytes=self.policy_bytes,
+                trees={f"targets/trees/sha256-{_TUF.sha256_hex(ok_tar)}.tar": ok_tar},
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "v11 tree archive.*failed validation"):
+                _run_bp(ja_misrel, m_misrel)
+
+            # 5. Unexpected subdirectory in targets/ -> REFUSED!
+            ja_subdir = d / "ja-subdir"
+            m_subdir = self._write_job_a_v11(
+                ja_subdir,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g_plain},
+                policy_bytes=self.policy_bytes,
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+            )
+            (ja_subdir / "targets" / "evil").mkdir()
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "unexpected subdirectory"):
+                _run_bp(ja_subdir, m_subdir)
+
+            # 6. Cross-host private-value leak inside v11 file blob payload -> REFUSED without echoing secret!
+            secret_b = "HOST-B-SUPER-SECRET-TOKEN-991"
+            leaked_blob = f"endpoint = {secret_b}\n".encode("utf-8")
+            g_a_leak = _build_v11_goal(
+                host_key=HOST_KEY_A,
+                policy_bytes=self.policy_bytes,
+                files={
+                    "/Users/alice/.config/app.conf": {
+                        "state": "present",
+                        "bundle": "dotfiles",
+                        "owner": "alice",
+                        "group": "staff",
+                        "mode": "0644",
+                        "conflict_policy": "refuse",
+                        "content": {"blob": {"sha256": _TUF.sha256_prefixed(leaked_blob), "size_bytes": len(leaked_blob)}},
+                    }
+                },
+            )
+            g_b = _build_v11_goal(host_key=HOST_KEY_B, policy_bytes=self.policy_bytes)
+            ja_leak = d / "ja-leak"
+            m_leak = self._write_job_a_v11(
+                ja_leak,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g_a_leak, "mac-b": g_b},
+                policy_bytes=self.policy_bytes,
+                blobs={f"targets/blobs/sha256-{_TUF.sha256_hex(leaked_blob)}": leaked_blob},
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+            )
+            with self.assertRaises(_RP.ReleasePipelineError) as leak_cm:
+                _run_bp(
+                    ja_leak,
+                    m_leak,
+                    host_private_values={HOST_KEY_A: ["a-only"], HOST_KEY_B: [secret_b]},
+                )
+            self.assertIn("cross-host isolation failure", str(leak_cm.exception))
+            self.assertNotIn(secret_b, str(leak_cm.exception))
+
+            # 7. Host schema_ceiling: 9 refuses v11 goal!
+            ja_ceil = d / "ja-ceil"
+            m_ceil = self._write_job_a_v11(
+                ja_ceil,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g_plain},
+                policy_bytes=self.policy_bytes,
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "exceeds reported schema_ceiling 9"):
+                _run_bp(ja_ceil, m_ceil, host_ceilings={HOST_KEY_A: 9}, require_host_ceilings=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

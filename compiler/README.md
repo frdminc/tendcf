@@ -46,7 +46,7 @@ uv run tendcf compile \
 `--platform` (`macos` or `linux`) and `--supervisor` (`launchd`, `systemd`,
 `runit` or `nixos`) are both required and have no default. It is written into the goal file's `device-trust.entries.supervisor`;
 a `--device-trust` document that already carries a different `supervisor` is
-refused. The output is **schema_version 9** only (tendcf's `goal-file.schema.json`;
+refused. The output is **schema_version 11** only (tendcf's `goal-file.schema.json`;
 older-version rendering was removed in D46 Step 4); CI fails when
 `GOAL_FILE_SCHEMA_VERSION` and tendcf's schema const differ.
 

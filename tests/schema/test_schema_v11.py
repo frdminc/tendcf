@@ -494,6 +494,7 @@ class SchemaV11HelpersTests(unittest.TestCase):
 
         schemas, v9_schemas, registry = self.mod.load_v11_schemas()
         v9_base = json.loads((REPO_ROOT / "examples" / "goal-file-baseline.json").read_text(encoding="utf-8"))
+        v9_base["schema_version"] = 9
         # Add a covered-signer so the standing-application baseline grant fixture can sign cleanly
         advisor = v9_base["domains"]["device-trust"]["entries"]["advisor-key"]
         owner = next(k for k, v in advisor.items() if v.get("state") == "present" and v.get("role") == "owner")

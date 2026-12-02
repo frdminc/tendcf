@@ -81,9 +81,44 @@ _PROJECTOR = _load_sibling_tool("_tendcf_rp_projector", "projector.py")
 _APPROVAL = _load_sibling_tool("_tendcf_rp_approval", "approval_enforce.py")
 _TUF = _load_sibling_tool("_tendcf_rp_tuf", "tuf_release.py")
 _NIX_SCAN = _load_sibling_tool("_tendcf_rp_nix_scan", "nix_static_scan.py")
+_V11_CONTRACT_CACHE: Any | None = None
+_V11_STAGE4_CACHE: Any | None = None
+
+
+def _get_v11_contract() -> Any:
+    """Lazily load sibling `v11_contract.py` only when Schema v11 artifacts/goals are processed."""
+    global _V11_CONTRACT_CACHE
+    if _V11_CONTRACT_CACHE is None:
+        try:
+            _V11_CONTRACT_CACHE = _load_sibling_tool("_tendcf_v11_contract", "v11_contract.py")
+        except Exception as exc:
+            raise ReleasePipelineError(
+                f"REFUSED: Schema v11 support requires sibling v11_contract.py: {exc}"
+            ) from exc
+    return _V11_CONTRACT_CACHE
+
+
+def _get_v11_stage4() -> Any:
+    """Lazily load sibling `v11_device_stage4.py` only when Schema v11 artifacts/goals are processed."""
+    global _V11_STAGE4_CACHE
+    if _V11_STAGE4_CACHE is None:
+        try:
+            _V11_STAGE4_CACHE = _load_sibling_tool("_tendcf_v11_device_stage4", "v11_device_stage4.py")
+        except Exception as exc:
+            raise ReleasePipelineError(
+                f"REFUSED: Schema v11 support requires sibling v11_device_stage4.py: {exc}"
+            ) from exc
+    return _V11_STAGE4_CACHE
+
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_TARGET_BYTES = 1024 * 1024 * 1024
+MAX_V11_BLOB_BYTES = 16 * 1024 * 1024
+MAX_V11_TREE_ARCHIVE_BYTES = 512 * 1024 * 1024
+MAX_RELEASE_V11_TOTAL_BYTES = 512 * 1024 * 1024
+_V11_BLOB_TARGET_RE = re.compile(r"^targets/blobs/sha256-([0-9a-f]{64})\Z")
+_V11_TREE_TARGET_RE = re.compile(r"^targets/trees/sha256-([0-9a-f]{64})\.tar\Z")
+_V11_DRY_RUN_STAGED_ROOT = "/var/db/tendcf"
 MAX_KEY_DIGEST_FILE_BYTES = 1024 * 1024
 WITHOUT_AI_STRICTNESS: dict[str, int] = {
     "warn": 0,
@@ -7260,14 +7295,56 @@ def load_and_verify_job_a_artifacts(
         raise ReleasePipelineError("REFUSED: job-a-manifest.artifacts must contain policy-tree.tar and >=1 goal file")
 
     targets_subdir = artifacts_dir / "targets"
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    disk_paths: set[str] = set()
     try:
-        st_sub = os.lstat(os.fspath(targets_subdir))
+        t_fd = os.open(os.fspath(targets_subdir), dir_flags)
     except OSError as exc:
-        raise ReleasePipelineError(f"REFUSED: missing targets/ directory in {artifacts_dir}: {exc}") from exc
-    if stat.S_ISLNK(st_sub.st_mode) or not stat.S_ISDIR(st_sub.st_mode):
-        raise ReleasePipelineError(f"REFUSED: {targets_subdir} must be a real non-symlink directory")
-    disk_entries = sorted(os.listdir(os.fspath(targets_subdir)))
-    disk_paths = {f"targets/{name}" for name in disk_entries}
+        raise ReleasePipelineError(f"REFUSED: missing or invalid targets/ directory in {artifacts_dir}: {exc}") from exc
+    try:
+        st_sub = os.fstat(t_fd)
+        if not stat.S_ISDIR(st_sub.st_mode):
+            raise ReleasePipelineError(f"REFUSED: {targets_subdir} must be a real non-symlink directory")
+        for name in sorted(os.listdir(t_fd)):
+            try:
+                st_ent = os.lstat(name, dir_fd=t_fd)
+            except OSError as exc:
+                raise ReleasePipelineError(f"REFUSED: cannot stat targets/{name}: {exc}") from exc
+            if stat.S_ISLNK(st_ent.st_mode):
+                raise ReleasePipelineError(f"REFUSED: symlink forbidden in Job A targets/: targets/{name}")
+            if stat.S_ISDIR(st_ent.st_mode):
+                if name not in ("blobs", "trees"):
+                    raise ReleasePipelineError(
+                        f"REFUSED: unexpected subdirectory in Job A targets/: targets/{name}"
+                    )
+                try:
+                    sub_fd = os.open(name, dir_flags, dir_fd=t_fd)
+                except OSError as exc:
+                    raise ReleasePipelineError(f"REFUSED: cannot open targets/{name}: {exc}") from exc
+                try:
+                    for sub_name in sorted(os.listdir(sub_fd)):
+                        try:
+                            st_child = os.lstat(sub_name, dir_fd=sub_fd)
+                        except OSError as exc:
+                            raise ReleasePipelineError(
+                                f"REFUSED: cannot stat targets/{name}/{sub_name}: {exc}"
+                            ) from exc
+                        if stat.S_ISLNK(st_child.st_mode) or not stat.S_ISREG(st_child.st_mode):
+                            raise ReleasePipelineError(
+                                f"REFUSED: non-regular entry forbidden in Job A targets/{name}/: {sub_name}"
+                            )
+                        disk_paths.add(f"targets/{name}/{sub_name}")
+                finally:
+                    os.close(sub_fd)
+            elif stat.S_ISREG(st_ent.st_mode):
+                disk_paths.add(f"targets/{name}")
+            else:
+                raise ReleasePipelineError(
+                    f"REFUSED: non-regular entry forbidden in Job A targets/: targets/{name}"
+                )
+    finally:
+        os.close(t_fd)
+
     manifest_paths = set(art_map.keys())
     if disk_paths != manifest_paths:
         extra = sorted(disk_paths - manifest_paths)
@@ -7279,6 +7356,7 @@ def load_and_verify_job_a_artifacts(
     loaded_bytes: dict[str, bytes] = {}
     has_policy = False
     goal_count = 0
+    total_v11_bytes = 0
     for tpath, entry in sorted(art_map.items()):
         if not isinstance(tpath, str) or not _TUF.TARGET_PATH_RE.match(tpath):
             raise ReleasePipelineError(f"REFUSED: invalid target path {tpath!r} in job-a-manifest")
@@ -7286,10 +7364,39 @@ def load_and_verify_job_a_artifacts(
             raise ReleasePipelineError(f"REFUSED: invalid artifact entry for {tpath!r}")
         expected_len = entry["length"]
         expected_sha = entry["sha256"]
-        if isinstance(expected_len, bool) or not isinstance(expected_len, int) or expected_len < 1 or expected_len > MAX_TARGET_BYTES:
-            raise ReleasePipelineError(f"REFUSED: invalid length for {tpath!r}")
         if not isinstance(expected_sha, str) or not _TUF.PREFIXED_SHA256_RE.match(expected_sha):
             raise ReleasePipelineError(f"REFUSED: invalid sha256 for {tpath!r}")
+        if isinstance(expected_len, bool) or not isinstance(expected_len, int):
+            raise ReleasePipelineError(f"REFUSED: invalid length for {tpath!r}")
+
+        m_blob = _V11_BLOB_TARGET_RE.match(tpath)
+        m_tree = _V11_TREE_TARGET_RE.match(tpath)
+        if m_blob is not None:
+            if expected_len < 0 or expected_len > MAX_V11_BLOB_BYTES:
+                raise ReleasePipelineError(f"REFUSED: invalid v11 blob length {expected_len} for {tpath!r}")
+            if not hmac.compare_digest(expected_sha, f"sha256:{m_blob.group(1)}"):
+                raise ReleasePipelineError(
+                    f"REFUSED: v11 blob target path {tpath!r} digest does not match manifest sha256 {expected_sha!r}"
+                )
+            total_v11_bytes += expected_len
+        elif m_tree is not None:
+            if expected_len < 1 or expected_len > MAX_V11_TREE_ARCHIVE_BYTES:
+                raise ReleasePipelineError(f"REFUSED: invalid v11 tree archive length {expected_len} for {tpath!r}")
+            if not hmac.compare_digest(expected_sha, f"sha256:{m_tree.group(1)}"):
+                raise ReleasePipelineError(
+                    f"REFUSED: v11 tree target path {tpath!r} digest does not match manifest sha256 {expected_sha!r}"
+                )
+            total_v11_bytes += expected_len
+        else:
+            if expected_len < 1 or expected_len > MAX_TARGET_BYTES:
+                raise ReleasePipelineError(f"REFUSED: invalid length for {tpath!r}")
+
+        if total_v11_bytes > MAX_RELEASE_V11_TOTAL_BYTES:
+            raise ReleasePipelineError(
+                f"REFUSED: aggregate v11 blob/tree target bytes ({total_v11_bytes}) exceed "
+                f"MAX_RELEASE_V11_TOTAL_BYTES ({MAX_RELEASE_V11_TOTAL_BYTES})"
+            )
+
         try:
             data = _TUF.read_file_in_dir_nofollow(
                 artifacts_dir, tuple(tpath.split("/")), max_bytes=expected_len, label=f"Job A artifact {tpath}"
@@ -7812,7 +7919,22 @@ def _verify_migration_semantic_equivalence(
             "(schema migration must carry zero semantic changes)"
         )
     try:
-        prev_projected = _PROJECTOR.project(prev_goal)
+        prev_sv = prev_goal.get("schema_version")
+        if isinstance(prev_sv, int) and not isinstance(prev_sv, bool) and prev_sv >= 11:
+            v11s4 = _get_v11_stage4()
+            p_blobs, p_trees = v11s4._collect_goal_v11_refs(prev_goal)
+            if p_blobs or p_trees:
+                sb, st = _build_dry_run_v11_staged_maps(p_blobs, p_trees)
+                prev_projected = _PROJECTOR.project(
+                    prev_goal,
+                    staged_blobs=sb,
+                    staged_trees=st,
+                    staged_root=_V11_DRY_RUN_STAGED_ROOT,
+                )
+            else:
+                prev_projected = _PROJECTOR.project(prev_goal)
+        else:
+            prev_projected = _PROJECTOR.project(prev_goal)
         prev_proj_bytes = (
             bytes(prev_projected) if isinstance(prev_projected, (bytes, bytearray)) else _TUF.jcs_bytes(prev_projected)
         )
@@ -7824,11 +7946,53 @@ def _verify_migration_semantic_equivalence(
         )
 
 
+def _offline_v11_pw_dir_resolver(goal_doc: Mapping[str, Any]) -> Callable[[str], str | None]:
+    """Build deterministic off-device home resolver for CI Gate 5 v11 privilege classification.
+
+    CI runners do not host the target machine's `/etc/passwd`, so using `default_os_pw_dir_resolver`
+    would classify every non-local user path as privileged. For `launchd` (Darwin) goals, resolve
+    valid non-system Unix usernames to `/Users/<owner>`; fail closed (`None`) for forbidden/system
+    names and non-`launchd` supervisors. On-device validation (`tendcf_validate.py`) still enforces
+    real OS `pwd.getpwnam` on the target host.
+    """
+    v11c = _get_v11_contract()
+    sup_name = v11c.extract_supervisor_name(goal_doc)
+
+    def _resolve(owner: str) -> str | None:
+        if sup_name != "launchd":
+            return None
+        if not isinstance(owner, str) or not v11c.is_valid_unix_name(owner):
+            return None
+        if v11c._canonical_casefold(owner) in v11c.FORBIDDEN_HOME_USER_NAMES_FOLDED or owner.startswith("_"):
+            return None
+        return f"/Users/{owner}"
+
+    return _resolve
+
+
+def _build_dry_run_v11_staged_maps(
+    blob_refs: Mapping[str, int],
+    tree_refs: Mapping[str, tuple[int, int, set[str]]],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Build deterministic dry-run staging maps for Gate 4 v11 projection."""
+    staged_blobs: dict[str, str] = {}
+    for bsha in sorted(blob_refs.keys()):
+        bhex = bsha.split(":", 1)[1]
+        staged_blobs[bsha] = f"{_V11_DRY_RUN_STAGED_ROOT}/blobs/sha256-{bhex}"
+    staged_trees: dict[str, str] = {}
+    for tsha in sorted(tree_refs.keys()):
+        thex = tsha.split(":", 1)[1]
+        staged_trees[tsha] = f"{_V11_DRY_RUN_STAGED_ROOT}/generations/sha256-{thex}"
+    return staged_blobs, staged_trees
+
+
 def _check_cross_host_isolation(
     goals_by_path: Mapping[str, Mapping[str, Any]],
     projections_by_path: Mapping[str, bytes],
     *,
     host_private_values: Mapping[str, Sequence[str]] | None = None,
+    artifacts: Mapping[str, bytes] | None = None,
+    host_blob_targets: Mapping[str, Sequence[str]] | None = None,
 ) -> None:
     """Gate 4 cross-host leak check (`plugin-layout.md` §4 item 4, `M1`).
 
@@ -7899,6 +8063,17 @@ def _check_cross_host_isolation(
                             f"REFUSED: Gate 4 cross-host isolation failure — private value owned by "
                             f"{other_owner!r} leaked into {target_path} at {jpath}"
                         )
+            if artifacts is not None and host_blob_targets is not None:
+                for bpath in host_blob_targets.get(target_path, ()):
+                    bdata = artifacts.get(bpath)
+                    if not bdata:
+                        continue
+                    for secret_val in exclusive_other:
+                        if secret_val.encode("utf-8") in bdata:
+                            raise ReleasePipelineError(
+                                f"REFUSED: Gate 4 cross-host isolation failure — private value owned by "
+                                f"{other_owner!r} leaked into {target_path} blob {bpath}"
+                            )
 
 
 def make_schema_lint_goal_validator(
@@ -7967,6 +8142,7 @@ def evaluate_gates_3_to_5(
     non_descendant_pins: Sequence[tuple[str, str, str]] = (),
     break_glass: bool = False,
     goal_validator: Callable[[str, Path], None] | None = None,
+    pw_dir_resolver: Callable[[str], str | None] | None = None,
     root_updates: Sequence[bytes] = (),
     now: datetime.datetime | None = None,
 ) -> GateEvaluationResult:
@@ -8122,9 +8298,16 @@ def evaluate_gates_3_to_5(
         now=now,
     )
 
-    # 5. Gate 3 + Gate 4: canonical JCS, schema_version, mandatory ceilings, schema_lint, projector, cross-host isolation (`M1`).
+    # 5. Gate 3 + Gate 4: canonical JCS, schema_version, mandatory ceilings, schema_lint, v11 target/tree checks, projector, cross-host isolation (`M1`).
     goals_by_path: dict[str, dict[str, Any]] = {}
     projections_by_path: dict[str, bytes] = {}
+    artifact_target_entries: dict[str, _TUF.VerifiedTargetEntry] = {
+        tp: _TUF.VerifiedTargetEntry(path=tp, length=len(raw), sha256=_TUF.sha256_hex(raw))
+        for tp, raw in artifacts.items()
+    }
+    referenced_v11_targets: set[str] = set()
+    host_blob_targets: dict[str, tuple[str, ...]] = {}
+    tree_check_reqs: dict[str, tuple[int, int, set[str]]] = {}
     for tpath, raw_bytes in sorted(artifacts.items()):
         if not tpath.endswith(".goal.json"):
             continue
@@ -8135,9 +8318,9 @@ def evaluate_gates_3_to_5(
         sv = goal_doc.get("schema_version")
         if isinstance(sv, bool) or not isinstance(sv, int) or sv < 1:
             raise ReleasePipelineError(f"REFUSED: Gate 3 {tpath} invalid schema_version {sv!r}")
-        if sv != _APPROVAL.SUPPORTED_SCHEMA_VERSION:
+        if sv not in _APPROVAL.SUPPORTED_SCHEMA_VERSIONS:
             raise ReleasePipelineError(
-                f"REFUSED: Gate 3 {tpath} schema_version {sv} != supported {_APPROVAL.SUPPORTED_SCHEMA_VERSION}"
+                f"REFUSED: Gate 3 {tpath} schema_version {sv} not in supported {sorted(_APPROVAL.SUPPORTED_SCHEMA_VERSIONS)}"
             )
         host_key = goal_doc.get("host")
         if not isinstance(host_key, str) or not _TUF.ED25519_KEY_ID_RE.match(host_key):
@@ -8163,8 +8346,60 @@ def evaluate_gates_3_to_5(
         if goal_validator is not None:
             goal_validator(tpath, artifacts_dir / Path(*tpath.split("/")))
 
+        blob_refs: dict[str, int] = {}
+        tree_refs: dict[str, tuple[int, int, set[str]]] = {}
+        if sv >= 11:
+            v11c = _get_v11_contract()
+            v11_errors = v11c.validate_v11_goal_structure(goal_doc)
+            if v11_errors:
+                code, msg = v11_errors[0]
+                raise ReleasePipelineError(
+                    f"REFUSED: Gate 3 {tpath} v11 structural validation failed ({code}): {msg}"
+                )
+            try:
+                req_v11 = _TUF.verify_v11_goal_targets(
+                    goal_doc, artifact_target_entries, goal_raw=raw_bytes
+                )
+            except _TUF.TufReleaseError as exc:
+                raise ReleasePipelineError(f"REFUSED: Gate 3 {tpath}: {exc}") from exc
+            referenced_v11_targets.update(req_v11)
+            v11s4 = _get_v11_stage4()
+            try:
+                blob_refs, tree_refs = v11s4._collect_goal_v11_refs(goal_doc)
+            except Exception as exc:  # noqa: BLE001
+                raise ReleasePipelineError(f"REFUSED: Gate 3 {tpath} v11 ref collection failed: {exc}") from exc
+            host_v11_bytes = sum(blob_refs.values()) + sum(tb for _fc, tb, _rels in tree_refs.values())
+            if host_v11_bytes > MAX_RELEASE_V11_TOTAL_BYTES:
+                raise ReleasePipelineError(
+                    f"REFUSED: Gate 3 {tpath} v11 payload bytes ({host_v11_bytes}) exceed "
+                    f"MAX_RELEASE_V11_TOTAL_BYTES ({MAX_RELEASE_V11_TOTAL_BYTES})"
+                )
+            host_blob_targets[tpath] = tuple(
+                f"targets/blobs/sha256-{bsha.split(':', 1)[1]}" for bsha in sorted(blob_refs)
+            )
+            for tsha, (fc, tb, rels) in tree_refs.items():
+                prev_req = tree_check_reqs.get(tsha)
+                if prev_req is not None:
+                    prev_fc, prev_tb, prev_rels = prev_req
+                    if prev_fc != fc or prev_tb != tb:
+                        raise ReleasePipelineError(
+                            f"REFUSED: Gate 3 conflicting artifact-tree metadata across hosts for {tsha}"
+                        )
+                    prev_rels.update(rels)
+                else:
+                    tree_check_reqs[tsha] = (fc, tb, set(rels))
+
         try:
-            projected = _PROJECTOR.project(goal_doc)
+            if sv >= 11 and (blob_refs or tree_refs):
+                staged_blobs, staged_trees = _build_dry_run_v11_staged_maps(blob_refs, tree_refs)
+                projected = _PROJECTOR.project(
+                    goal_doc,
+                    staged_blobs=staged_blobs,
+                    staged_trees=staged_trees,
+                    staged_root=_V11_DRY_RUN_STAGED_ROOT,
+                )
+            else:
+                projected = _PROJECTOR.project(goal_doc)
             proj_bytes = bytes(projected) if isinstance(projected, (bytes, bytearray)) else _TUF.jcs_bytes(projected)
         except Exception as exc:  # noqa: BLE001
             raise ReleasePipelineError(f"REFUSED: Gate 4 projector failed on {tpath}: {exc}") from exc
@@ -8172,7 +8407,47 @@ def evaluate_gates_3_to_5(
         goals_by_path[tpath] = goal_doc
         projections_by_path[tpath] = proj_bytes
 
-    _check_cross_host_isolation(goals_by_path, projections_by_path, host_private_values=host_private_values)
+    # Gate 3: validate every referenced v11 artifact-tree USTAR archive stream and forbid unreferenced orphan targets.
+    if tree_check_reqs:
+        v11s4 = _get_v11_stage4()
+        for tsha, (fc, tb, req_rels) in sorted(tree_check_reqs.items()):
+            thex = tsha.split(":", 1)[1]
+            tkey = f"targets/trees/sha256-{thex}.tar"
+            tar_bytes = artifacts.get(tkey)
+            if tar_bytes is None:
+                raise ReleasePipelineError(f"REFUSED: Gate 3 missing referenced v11 tree archive {tkey!r}")
+            try:
+                v11s4._validate_tree_archive_stream(
+                    tar_bytes,
+                    expected_sha256=tsha,
+                    expected_file_count=fc,
+                    expected_total_bytes=tb,
+                    required_relpaths=req_rels,
+                    retain_payloads=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise ReleasePipelineError(
+                    f"REFUSED: Gate 3 v11 tree archive {tkey!r} failed validation: {exc}"
+                ) from exc
+
+    present_v11_targets = {
+        tp for tp in artifacts if tp.startswith("targets/blobs/") or tp.startswith("targets/trees/")
+    }
+    if present_v11_targets != referenced_v11_targets:
+        orphan = sorted(present_v11_targets - referenced_v11_targets)
+        missing_v11 = sorted(referenced_v11_targets - present_v11_targets)
+        raise ReleasePipelineError(
+            f"REFUSED: Gate 3 v11 blob/tree targets mismatch against goal references "
+            f"(orphan={orphan!r}, missing={missing_v11!r})"
+        )
+
+    _check_cross_host_isolation(
+        goals_by_path,
+        projections_by_path,
+        host_private_values=host_private_values,
+        artifacts=artifacts,
+        host_blob_targets=host_blob_targets,
+    )
 
     # 6. Gate 5: full authoritative per-host diffs embedded in preview (`H8`) + policy-tree diff + migration & privileged rules.
     prev_goals = baseline.goals
@@ -8213,7 +8488,17 @@ def evaluate_gates_3_to_5(
                 any_goal_changed = True
                 try:
                     diff_doc = _APPROVAL.compute_authoritative_diff(prev_goal, goal_doc, goal_doc["host"])
-                    ceremony_class, _ = _APPROVAL.analyze_diff_classes(diff_doc)
+                    eff_pw_resolver = (
+                        pw_dir_resolver
+                        if pw_dir_resolver is not None
+                        else (_offline_v11_pw_dir_resolver(goal_doc) if goal_doc.get("schema_version", 0) >= 11 else None)
+                    )
+                    ceremony_class, _ = _APPROVAL.analyze_diff_classes(
+                        diff_doc,
+                        baseline_goal=prev_goal,
+                        proposed_goal=goal_doc,
+                        pw_dir_resolver=eff_pw_resolver,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     raise ReleasePipelineError(
                         f"REFUSED: Gate 5 authoritative diff failed on {tpath}: {exc}"
@@ -8441,6 +8726,7 @@ def run_job_b_prime(
     non_descendant_pins: Sequence[tuple[str, str, str]] = (),
     approval_ttl_seconds: int = 24 * 3600,
     goal_validator: Callable[[str, Path], None] | None = None,
+    pw_dir_resolver: Callable[[str], str | None] | None = None,
     now: datetime.datetime | None = None,
 ) -> tuple[GateEvaluationResult, bytes]:
     """Run plugin-free Job B': evaluate Gates 1/3–5, write `preview.json` and signed `job-b-prime-approval.json`."""
@@ -8510,6 +8796,7 @@ def run_job_b_prime(
         non_descendant_pins=non_descendant_pins,
         break_glass=False,
         goal_validator=goal_validator,
+        pw_dir_resolver=pw_dir_resolver,
         now=current_time,
     )
 
@@ -8605,6 +8892,7 @@ def run_job_b(
     non_descendant_pins: Sequence[tuple[str, str, str]] = (),
     break_glass: bool = False,
     goal_validator: Callable[[str, Path], None] | None = None,
+    pw_dir_resolver: Callable[[str], str | None] | None = None,
     now: datetime.datetime | None = None,
 ) -> _TUF.VerifiedRelease:
     """Run protected plugin-free Job B: verify PR approval + merged tree (`C1`, `H3`–`H8`, `M3`), re-run Gates 3–5, sign TUF release."""
@@ -8679,6 +8967,7 @@ def run_job_b(
         non_descendant_pins=non_descendant_pins,
         break_glass=break_glass,
         goal_validator=goal_validator,
+        pw_dir_resolver=pw_dir_resolver,
         now=current_time,
     )
 
@@ -8756,8 +9045,10 @@ def run_job_b(
     out_targets_dir.mkdir(parents=True, exist_ok=True)
     target_digests: dict[str, tuple[int, str]] = {}
     for tpath, data in sorted(eval_res.artifacts.items()):
-        rel_name = tpath.split("/", 1)[1]
-        _TUF.atomic_write_bytes(out_targets_dir / rel_name, data, mode=0o644)
+        rel_parts = tpath.split("/")[1:]
+        dest_path = out_targets_dir.joinpath(*rel_parts)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        _TUF.atomic_write_bytes(dest_path, data, mode=0o644)
         target_digests[tpath] = (len(data), _TUF.sha256_hex(data))
 
     tendcf_in = site_lock_doc["inputs"]["tendcf"]

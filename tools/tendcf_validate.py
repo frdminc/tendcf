@@ -172,7 +172,7 @@ def _build_v11_active_staged_maps(
     return staged_blobs, staged_trees
 
 
-SUPPORTED_GOAL_SCHEMA_VERSION = 9
+SUPPORTED_GOAL_SCHEMA_VERSION = 11
 MAX_SUPPORTED_GOAL_SCHEMA_VERSION = 11
 SUPPORTED_GOAL_SCHEMA_VERSIONS = frozenset({9, 11})
 ALLOWED_DEVICE_MAX_SCHEMA_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 11})
