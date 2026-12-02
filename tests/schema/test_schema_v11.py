@@ -956,6 +956,24 @@ class SchemaV11HelpersTests(unittest.TestCase):
                 )
                 self.assertNotEqual(res.returncode, 0, f"{bad_path} unexpectedly passed schema_lint --check-goal-file")
 
+            # PR #161 R2 L1: relative `../common.schema.json#/$defs/contract_version` inside compat schema MUST be caught!
+            lint_spec = importlib.util.spec_from_file_location("_live_schema_lint_l1", lint_script)
+            assert lint_spec is not None and lint_spec.loader is not None
+            lint_mod = importlib.util.module_from_spec(lint_spec)
+            sys.modules["_live_schema_lint_l1"] = lint_mod
+            lint_spec.loader.exec_module(lint_mod)
+            lint_mod.findings.clear()
+            bad_compat = {
+                "$id": "https://github.com/frdminc/tendcf/schema/compat/goal-file-v9.schema.json",
+                "properties": {"x": {"$ref": "../common.schema.json#/$defs/contract_version"}},
+            }
+            lint_mod.check_goal_file_forbidden_refs({"goal-file.schema.json": bad_compat})
+            self.assertTrue(
+                any("contract_version" in str(f) for f in lint_mod.findings),
+                f"expected forbidden-ref finding for relative compat $ref, got {lint_mod.findings!r}",
+            )
+            lint_mod.findings.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

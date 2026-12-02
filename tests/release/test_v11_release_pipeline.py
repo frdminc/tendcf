@@ -784,11 +784,11 @@ class V11ReleasePipelineTests(unittest.TestCase):
                     now=NOW,
                 )
 
-            # A2. With valid authenticated host_v11_facts (unique non-overlapping home + explicit extra_state_dirs=[]),
+            # A2. With valid authenticated host_v11_facts (unique non-overlapping home with uid>=501 + explicit extra_state_dirs=[]),
             #     ordinary non-floor user file passes WITHOUT ceremony marker and binds v11_host_facts_sha256!
             good_facts = {
                 HOST_KEY_A: {
-                    "user_homes": {"nonexistent_ci_user": "/Users/nonexistent_ci_user"},
+                    "user_homes": {"nonexistent_ci_user": {"home": "/Users/nonexistent_ci_user", "uid": 501}},
                     "extra_state_dirs": [],
                 }
             }
@@ -821,10 +821,44 @@ class V11ReleasePipelineTests(unittest.TestCase):
             self.assertEqual(eval2_ord.preview_doc["hosts"]["targets/mac-a.goal.json"]["ceremony_class"], "ordinary")
             self.assertIsNotNone(eval2_ord.preview_doc["v11_host_facts_sha256"])
 
+            # A2b. PR #161 R2 H3: Identical username/home with low Darwin UID (<501, e.g. uid=499) MUST fail closed to privileged!
+            low_uid_facts = {
+                HOST_KEY_A: {
+                    "user_homes": {"nonexistent_ci_user": {"home": "/Users/nonexistent_ci_user", "uid": 499}},
+                    "extra_state_dirs": [],
+                }
+            }
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "privileged_hunks_or_policy_tree_changed"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-2-lowuid",
+                    expected_job_a_run_id="gha-ja-2-ord",
+                    gate_tools_tendcf_rev=rev,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock_p,
+                    previous_site_lock_path=lock_p,
+                    manifest_path=m2_ord,
+                    artifacts_dir=ja2_ord,
+                    output_dir=d / "jbp-2-lowuid",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel1,
+                    previous_hwm=ver1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    pin_repos={"tendcf": d / "tendcf-git"},
+                    host_v11_facts=low_uid_facts,
+                    now=NOW,
+                )
+
             # A3. Same path when its parent is a configured external generations_root / state_dir in extra_state_dirs -> privileged!
             state_dir_facts = {
                 HOST_KEY_A: {
-                    "user_homes": {"nonexistent_ci_user": "/Users/nonexistent_ci_user"},
+                    "user_homes": {"nonexistent_ci_user": {"home": "/Users/nonexistent_ci_user", "uid": 501}},
                     "extra_state_dirs": ["/Users/nonexistent_ci_user/.config/app"],
                 }
             }
@@ -855,12 +889,12 @@ class V11ReleasePipelineTests(unittest.TestCase):
                     now=NOW,
                 )
 
-            # A4. Overlapping user_homes in host_v11_facts -> fails closed to privileged!
+            # A4. Overlapping user_homes (even when the overlapping account is low-UID system account!) -> fails closed to privileged!
             overlap_facts = {
                 HOST_KEY_A: {
                     "user_homes": {
-                        "nonexistent_ci_user": "/Users/nonexistent_ci_user",
-                        "shadow_user": "/Users/nonexistent_ci_user/sub",
+                        "nonexistent_ci_user": {"home": "/Users/nonexistent_ci_user", "uid": 501},
+                        "svc_overlap": {"home": "/Users/nonexistent_ci_user/sub", "uid": 200},
                     },
                     "extra_state_dirs": [],
                 }
@@ -1532,6 +1566,114 @@ class V11ReleasePipelineTests(unittest.TestCase):
             self.assertNotIn(secret_tree, str(tleak_cm.exception))
             self.assertNotIn(member_name, str(tleak_cm.exception))
 
+            # 9. PR #161 R2 H4: Sentinel in a second regular member's filename (empty payload) AND in a directory name
+            #    MUST BOTH be refused without echoing either secret or member name!
+            secret_fname = "HOST-B-FNAME-SENTINEL-819"
+            secret_dname = "HOST-B-DIRNAME-SENTINEL-820"
+            for label_tag, sec_val, tar_entries in (
+                ("fname", secret_fname, {"public/ok.txt": (0o644, b"ok\n"), f"extra/{secret_fname}.txt": (0o644, b"")}),
+                ("dname", secret_dname, {"public/ok.txt": (0o644, b"ok\n"), f"dir-{secret_dname}/empty.txt": (0o644, b"")}),
+            ):
+                t_name_leak = _build_ustar(tar_entries)
+                g_nl = _build_v11_goal(
+                    host_key=HOST_KEY_A,
+                    policy_bytes=self.policy_bytes,
+                    trees={
+                        "shared-tree": {
+                            "state": "present",
+                            "sha256": _TUF.sha256_prefixed(t_name_leak),
+                            "file_count": len(tar_entries),
+                            "total_bytes": len(t_name_leak),
+                        }
+                    },
+                    symlinks={
+                        "/Users/alice/.config/tree-link": {
+                            "state": "present",
+                            "bundle": "dotfiles",
+                            "owner": "alice",
+                            "group": "staff",
+                            "conflict_policy": "refuse",
+                            "target": {"tree": "shared-tree", "relpath": "public/ok.txt"},
+                        }
+                    },
+                )
+                ja_nl = d / f"ja-nl-{label_tag}"
+                m_nl = self._write_job_a_v11(
+                    ja_nl,
+                    lock_bytes=lock_bytes,
+                    goals={"mac-a": g_nl, "mac-b": g_b},
+                    policy_bytes=self.policy_bytes,
+                    trees={f"targets/trees/sha256-{_TUF.sha256_hex(t_name_leak)}.tar": t_name_leak},
+                    tendcf_rev=rev,
+                    tendcf_tree=tree,
+                )
+                with self.assertRaises(_RP.ReleasePipelineError) as nl_cm:
+                    _run_bp(
+                        ja_nl,
+                        m_nl,
+                        host_private_values={HOST_KEY_A: ["a-only"], HOST_KEY_B: [sec_val]},
+                    )
+                self.assertIn("cross-host isolation failure", str(nl_cm.exception))
+                self.assertNotIn(sec_val, str(nl_cm.exception))
+                self.assertNotIn("empty.txt", str(nl_cm.exception))
+
+            # 10. PR #161 R2 M3: Shared tree referenced by 3 hosts with 3 distinct private inventories is opened ONCE (not 6 times)!
+            host_key_c = "ed25519:" + ("e3" * 32)
+            shared_clean_tar = _build_ustar({"public/clean.txt": (0o644, b"clean shared content\n")})
+            shared_tree_def = {
+                "shared-tree": {
+                    "state": "present",
+                    "sha256": _TUF.sha256_prefixed(shared_clean_tar),
+                    "file_count": 1,
+                    "total_bytes": len(shared_clean_tar),
+                }
+            }
+            shared_sym_def = {
+                "/Users/alice/.config/tree-link": {
+                    "state": "present",
+                    "bundle": "dotfiles",
+                    "owner": "alice",
+                    "group": "staff",
+                    "conflict_policy": "refuse",
+                    "target": {"tree": "shared-tree", "relpath": "public/clean.txt"},
+                }
+            }
+            g_s1 = _build_v11_goal(host_key=HOST_KEY_A, policy_bytes=self.policy_bytes, trees=shared_tree_def, symlinks=shared_sym_def)
+            g_s2 = _build_v11_goal(host_key=HOST_KEY_B, policy_bytes=self.policy_bytes, trees=shared_tree_def, symlinks=shared_sym_def)
+            g_s3 = _build_v11_goal(host_key=host_key_c, policy_bytes=self.policy_bytes, trees=shared_tree_def, symlinks=shared_sym_def)
+            ja_s3 = d / "ja-shared-3"
+            m_s3 = self._write_job_a_v11(
+                ja_s3,
+                lock_bytes=lock_bytes,
+                goals={"mac-a": g_s1, "mac-b": g_s2, "mac-c": g_s3},
+                policy_bytes=self.policy_bytes,
+                trees={f"targets/trees/sha256-{_TUF.sha256_hex(shared_clean_tar)}.tar": shared_clean_tar},
+                tendcf_rev=rev,
+                tendcf_tree=tree,
+            )
+            orig_scan = _RP._scan_tree_archive_once_for_secrets
+            scan_calls = 0
+
+            def _counting_scan(*a: Any, **kw: Any) -> Any:
+                nonlocal scan_calls
+                scan_calls += 1
+                return orig_scan(*a, **kw)
+
+            _RP._scan_tree_archive_once_for_secrets = _counting_scan
+            try:
+                _run_bp(
+                    ja_s3,
+                    m_s3,
+                    host_private_values={
+                        HOST_KEY_A: ["priv-a-only"],
+                        HOST_KEY_B: ["priv-b-only"],
+                        host_key_c: ["priv-c-only"],
+                    },
+                )
+                self.assertEqual(scan_calls, 1, "shared tree must be scanned exactly once across all 3 consuming hosts")
+            finally:
+                _RP._scan_tree_archive_once_for_secrets = orig_scan
+
     def test_r2_h1_pin_only_two_revision_upgrade_h2_v9_lint_m1_reserved10_m2_zero_reads_m3_symlink_output(self) -> None:
         """PR #161 R2 regressions: H1 two-revision pin-only carry-forward, H2 v9/v11 schema_lint CLI, M1 reserved v10 refusal, M2 zero-read budget gate, M3 symlink output dir refusal."""
         with tempfile.TemporaryDirectory() as td:
@@ -1957,6 +2099,92 @@ class V11ReleasePipelineTests(unittest.TestCase):
             )
             self.assertTrue(eval_r3.preview_doc["migration"])
             self.assertEqual(eval_r3.preview_doc["hosts"]["targets/mac-a.goal.json"]["ceremony_class"], "baseline")
+
+            # --- PR #161 R2 H1/H2/M1/M2: decide_job_a_mode (compiler-only vs pin-only vs mixed refusal),
+            #     workflow step order & gate-tools compat check, and durable dir-fsync EIO propagation! ---
+            # 1. Create a compiler-only revision rev3 off rev2
+            (tendcf_repo / "compiler").mkdir(exist_ok=True)
+            (tendcf_repo / "compiler" / "tweak.py").write_text("# compiler-only change\n", encoding="utf-8")
+            _git(tendcf_repo, "add", "compiler/tweak.py")
+            _git(tendcf_repo, "commit", "-m", "compiler: minor tweak")
+            rev3 = _git(tendcf_repo, "rev-parse", "HEAD")
+
+            base_site = d / "site-base"
+            head_site_lock_only = d / "site-head-lockonly"
+            head_site_data_changed = d / "site-head-datachanged"
+            for sdir, svc_text, lock_text in (
+                (base_site, "svc: v1\n", "lock-v1\n"),
+                (head_site_lock_only, "svc: v1\n", "lock-v2\n"),
+                (head_site_data_changed, "svc: v2\n", "lock-v2\n"),
+            ):
+                sdir.mkdir()
+                (sdir / "services.yml").write_text(svc_text, encoding="utf-8")
+                (sdir / "site.lock").write_text(lock_text, encoding="utf-8")
+
+            # Compiler-only pin bump (rev2 -> rev3) + site data change -> MUST compile normally!
+            self.assertEqual(
+                _RP.decide_job_a_mode(
+                    tendcf_repo=tendcf_repo,
+                    prev_tendcf_rev=rev2,
+                    head_tendcf_rev=rev3,
+                    base_site_dir=base_site,
+                    head_site_dir=head_site_data_changed,
+                ),
+                "compile",
+            )
+            # Tools/schema bump (rev1 -> rev2) + site.lock-only change -> carry-forward-pin-only!
+            self.assertEqual(
+                _RP.decide_job_a_mode(
+                    tendcf_repo=tendcf_repo,
+                    prev_tendcf_rev=rev1,
+                    head_tendcf_rev=rev2,
+                    base_site_dir=base_site,
+                    head_site_dir=head_site_lock_only,
+                ),
+                "carry-forward-pin-only",
+            )
+            # Tools/schema bump (rev1 -> rev2) + site data change -> REFUSED (must split PRs)!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "requires a pin-only release"):
+                _RP.decide_job_a_mode(
+                    tendcf_repo=tendcf_repo,
+                    prev_tendcf_rev=rev1,
+                    head_tendcf_rev=rev2,
+                    base_site_dir=base_site,
+                    head_site_dir=head_site_data_changed,
+                )
+
+            # Workflow invariants: prior-release-stage staged BEFORE rm -rf release-store (H1), decide-job-a-mode invoked (H2),
+            # and site-private-release.yml gates --host-v11-facts on gate-tools CLI support (M1)!
+            ja_yml = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")
+            self.assertLess(ja_yml.index("prior-release-stage"), ja_yml.index("rm -rf release-store"))
+            self.assertIn("decide-job-a-mode", ja_yml)
+            rel_yml = (REPO / "deploy" / "ci" / "site-private-release.yml").read_text(encoding="utf-8")
+            self.assertEqual(
+                rel_yml.count('"--host-v11-facts" in open("gate-tools/tools/release_pipeline.py"'),
+                2,
+            )
+
+            # M2: Simulated directory fsync EIO after os.replace MUST propagate as ReleasePipelineError (never swallowed)!
+            import errno as _errno
+
+            orig_fsync = _RP._TUF._durable_fsync_fd
+            fsync_calls = 0
+
+            def _failing_dir_fsync(fd: int) -> None:
+                nonlocal fsync_calls
+                fsync_calls += 1
+                st_fd = os.fstat(fd)
+                if os.path.isdir(f"/dev/fd/{fd}") or ((st_fd.st_mode & 0o170000) == 0o040000):
+                    raise OSError(_errno.EIO, "simulated dir fsync EIO")
+                return orig_fsync(fd)
+
+            _RP._TUF._durable_fsync_fd = _failing_dir_fsync
+            try:
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "EIO|simulated dir fsync"):
+                    _RP._atomic_write_rel_nofollow(d / "fsync-test", ("targets", "x.bin"), b"hello", label="fsync-test")
+                self.assertGreaterEqual(fsync_calls, 1)
+            finally:
+                _RP._TUF._durable_fsync_fd = orig_fsync
 
 
 if __name__ == "__main__":

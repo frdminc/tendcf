@@ -823,25 +823,7 @@ def verify_site_lock_git_pins(
                 if r_desc.returncode != 0:
                     non_descendant.append((name, rev, tree))
                 if name == "tendcf":
-                    r_diff = _run_git(
-                        repo_path,
-                        [
-                            "diff",
-                            "--name-only",
-                            prev_rev,
-                            rev,
-                            "--",
-                            "tools/",
-                            "schema/",
-                            "deploy/ci/site-private-release.yml",
-                        ],
-                        label="tendcf tools/schema/release-template diff",
-                    )
-                    if r_diff.returncode != 0:
-                        raise ReleasePipelineError(
-                            f"REFUSED: Gate 5 cannot diff tendcf tools/schema/release-template between {prev_rev} and {rev}"
-                        )
-                    if r_diff.stdout.strip():
+                    if detect_tendcf_tools_changed(repo_path, prev_rev, rev):
                         tools_changed = True
 
     return GitPinVerificationResult(
@@ -849,6 +831,81 @@ def verify_site_lock_git_pins(
         non_descendant_pins=tuple(non_descendant),
         tools_changed=tools_changed,
     )
+
+
+_TENDCF_TOOLS_CHANGE_PATHS = (
+    "tools/",
+    "schema/",
+    "deploy/ci/site-private-release.yml",
+)
+
+
+def detect_tendcf_tools_changed(repo_path: Path, prev_rev: str, rev: str) -> bool:
+    """True iff `tools/`, `schema/`, or `deploy/ci/site-private-release.yml` changed between `prev_rev` and `rev`."""
+    if not _TUF.GIT_HASH_RE.match(prev_rev) or not _TUF.GIT_HASH_RE.match(rev):
+        raise ReleasePipelineError("REFUSED: invalid git revision in detect_tendcf_tools_changed")
+    if prev_rev == rev:
+        return False
+    r_diff = _run_git(
+        repo_path,
+        ["diff", "--name-only", prev_rev, rev, "--", *_TENDCF_TOOLS_CHANGE_PATHS],
+        label="tendcf tools/schema/release-template diff",
+    )
+    if r_diff.returncode != 0:
+        raise ReleasePipelineError(
+            f"REFUSED: Gate 5 cannot diff tendcf tools/schema/release-template between {prev_rev} and {rev}"
+        )
+    return bool(r_diff.stdout.strip())
+
+
+def _snapshot_site_tree_excluding_lock(site_dir: Path) -> dict[str, bytes]:
+    """Read regular files/symlinks under `site_dir` (excluding `.git/` and `site.lock`) for pin-only data-change detection (PR #161 R2 H2)."""
+    snap: dict[str, bytes] = {}
+    root = site_dir.resolve()
+    for dirpath, dirnames, filenames in os.walk(os.fspath(root), followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        rel_dir = os.path.relpath(dirpath, os.fspath(root))
+        for fname in sorted(filenames):
+            rel = fname if rel_dir == "." else f"{rel_dir}/{fname}"
+            if rel == "site.lock":
+                continue
+            full = os.path.join(dirpath, fname)
+            st = os.lstat(full)
+            if stat.S_ISLNK(st.st_mode):
+                snap[rel] = b"L:" + os.fsencode(os.readlink(full))
+            elif stat.S_ISREG(st.st_mode):
+                with open(full, "rb") as fh:
+                    snap[rel] = b"F:" + hashlib.sha256(fh.read()).digest()
+            else:
+                snap[rel] = f"O:{st.st_mode}".encode("ascii")
+    return snap
+
+
+def decide_job_a_mode(
+    *,
+    tendcf_repo: Path,
+    prev_tendcf_rev: str,
+    head_tendcf_rev: str,
+    base_site_dir: Path,
+    head_site_dir: Path,
+) -> str:
+    """Select `'compile'` vs `'carry-forward-pin-only'` for Job A, refusing mixed tools/schema + site-data PRs (PR #161 R2 H2)."""
+    if prev_tendcf_rev == head_tendcf_rev:
+        return "compile"
+    if not detect_tendcf_tools_changed(tendcf_repo, prev_tendcf_rev, head_tendcf_rev):
+        return "compile"
+    base_snap = _snapshot_site_tree_excluding_lock(base_site_dir)
+    head_snap = _snapshot_site_tree_excluding_lock(head_site_dir)
+    if base_snap != head_snap:
+        changed = sorted(
+            (set(base_snap) ^ set(head_snap))
+            | {k for k in (set(base_snap) & set(head_snap)) if base_snap[k] != head_snap[k]}
+        )
+        raise ReleasePipelineError(
+            "REFUSED: tendcf tools/schema bump requires a pin-only release with unchanged site data "
+            f"(split site data changes {changed[:10]!r} into a separate PR)"
+        )
+    return "carry-forward-pin-only"
 
 
 def _open_verified_parent_dir_fd(output_dir: Path) -> tuple[int, str]:
@@ -7463,12 +7520,21 @@ def _atomic_write_rel_nofollow(
         raise ReleasePipelineError(f"REFUSED: cannot open output root {root_dir} with O_NOFOLLOW: {exc}") from exc
     try:
         for part in rel_parts[:-1]:
+            created_dir = False
             try:
                 os.mkdir(part, 0o755, dir_fd=cur_fd)
+                created_dir = True
             except FileExistsError:
                 pass
             except OSError as exc:
                 raise ReleasePipelineError(f"REFUSED: cannot create directory {part!r} for {label}: {exc}") from exc
+            if created_dir:
+                try:
+                    _TUF._durable_fsync_fd(cur_fd)
+                except OSError as exc:
+                    raise ReleasePipelineError(
+                        f"REFUSED: durable directory fsync failed after creating {part!r} for {label}: {exc}"
+                    ) from exc
             try:
                 nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
             except OSError as exc:
@@ -7498,14 +7564,11 @@ def _atomic_write_rel_nofollow(
                     raise OSError(errno.EIO, "short write")
                 written += n
             os.fchmod(fd, mode)
-            os.fsync(fd)
+            _TUF._durable_fsync_fd(fd)
             os.close(fd)
             fd = -1
             os.replace(tmp_name, leaf, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
-            try:
-                os.fsync(cur_fd)
-            except OSError:
-                pass
+            _TUF._durable_fsync_fd(cur_fd)
         except BaseException as exc:
             if fd >= 0:
                 try:
@@ -8129,12 +8192,15 @@ def _verify_migration_semantic_equivalence(
 def _validate_host_v11_facts(
     raw_facts: Any,
 ) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
-    """Validate optional per-host v11 account & protected-path facts for Gate 5 (PR #161 H3).
+    """Validate optional per-host v11 account & protected-path facts for Gate 5 (PR #161 R2 H3).
 
-    Expected shape: `{host_key_or_target_path: {"user_homes": {owner: abs_pw_dir, ...}, "extra_state_dirs": [abs_path, ...]}}`.
-    Returns `(canonical_facts, canonical_sha256)` so Job B' and Job B bind identical facts into `preview_doc`.
-    When `raw_facts is None`, returns `(None, None)` and Gate 5 conservatively fails closed to `"privileged"`
-    for all v11 user-scope hunks (requiring a Gate 5 ceremony marker).
+    Expected shape:
+      `{host_key_or_target_path: {"user_homes": {owner: {"home": abs_pw_dir, "uid": int}, ...}, "extra_state_dirs": [abs_path, ...]}}`
+    Carrying each account's trusted `uid` alongside `home` allows Gate 5 to enforce the exact same
+    non-system UID floor (`uid >= 501` on Darwin `launchd`, matching `v11_contract.py:412,427`) while
+    still retaining ALL accounts (including low-UID/system accounts) for pairwise home overlap checks.
+    Returns `(canonical_facts, canonical_sha256)` bound into `preview_doc` across Job B' and Job B.
+    When `raw_facts is None`, returns `(None, None)` and Gate 5 conservatively fails closed to `"privileged"`.
     """
     if raw_facts is None:
         return None, None
@@ -8153,13 +8219,27 @@ def _validate_host_v11_facts(
         raw_extra = entry["extra_state_dirs"]
         if not isinstance(raw_homes, Mapping):
             raise ReleasePipelineError(f"REFUSED: host_v11_facts[{host_id!r}].user_homes must be an object")
-        homes_clean: dict[str, str] = {}
-        for uname, hdir in sorted(raw_homes.items()):
-            if not isinstance(uname, str) or not uname or not isinstance(hdir, str) or not hdir.startswith("/") or "\x00" in hdir:
+        homes_clean: dict[str, dict[str, Any]] = {}
+        for uname, uinfo in sorted(raw_homes.items()):
+            if not isinstance(uname, str) or not uname:
                 raise ReleasePipelineError(
-                    f"REFUSED: host_v11_facts[{host_id!r}].user_homes[{uname!r}] invalid username or home path"
+                    f"REFUSED: host_v11_facts[{host_id!r}].user_homes contains invalid username {uname!r}"
                 )
-            homes_clean[uname] = hdir
+            if not isinstance(uinfo, Mapping) or set(uinfo.keys()) != {"home", "uid"}:
+                raise ReleasePipelineError(
+                    f"REFUSED: host_v11_facts[{host_id!r}].user_homes[{uname!r}] must have exact keys 'home' and 'uid'"
+                )
+            hdir = uinfo["home"]
+            uid = uinfo["uid"]
+            if not isinstance(hdir, str) or not hdir.startswith("/") or "\x00" in hdir:
+                raise ReleasePipelineError(
+                    f"REFUSED: host_v11_facts[{host_id!r}].user_homes[{uname!r}].home invalid"
+                )
+            if isinstance(uid, bool) or not isinstance(uid, int) or uid < 0 or uid > 0xFFFFFFFF:
+                raise ReleasePipelineError(
+                    f"REFUSED: host_v11_facts[{host_id!r}].user_homes[{uname!r}].uid must be a non-negative 32-bit int"
+                )
+            homes_clean[uname] = {"home": hdir, "uid": uid}
         if not isinstance(raw_extra, (list, tuple)):
             raise ReleasePipelineError(f"REFUSED: host_v11_facts[{host_id!r}].extra_state_dirs must be a list")
         extra_clean: list[str] = []
@@ -8181,14 +8261,15 @@ def _build_gate5_v11_host_context(
     tpath: str,
     canonical_facts: Mapping[str, Mapping[str, Any]] | None,
 ) -> tuple[Callable[[str], str | None], tuple[str, ...]]:
-    """Build conservative Gate 5 `(pw_dir_resolver, extra_state_dirs)` from authenticated per-host v11 facts (PR #161 H3).
+    """Build conservative Gate 5 `(pw_dir_resolver, extra_state_dirs)` from authenticated per-host v11 facts (PR #161 R2 H3).
 
-    Fails closed (`resolver -> None`, which classifies user-scope paths as `"privileged"`) whenever:
+    Fails closed (`resolver -> None`, classifying user-scope paths as `"privileged"`) whenever:
       - per-host facts are unavailable,
       - the supervisor is not `launchd`,
-      - the owner is absent from `user_homes`, forbidden, `_`-prefixed, or fails `_is_safe_user_home_dir`,
+      - the owner is absent from `user_homes`, has `uid < 501` (Darwin human-UID floor, matching `v11_contract.py:412,427`),
+        is forbidden or `_`-prefixed, or fails `_is_safe_user_home_dir`,
       - the home path does not match `/Users/<owner>` on `launchd`, OR
-      - any two declared entries in `user_homes` share, contain, or overlap each other (matching `v11_contract.default_os_pw_dir_resolver`).
+      - any two declared entries in `user_homes` (including low-UID/system entries) share, contain, or overlap each other.
     """
     if canonical_facts is None:
         return (lambda _owner: None), ()
@@ -8205,13 +8286,18 @@ def _build_gate5_v11_host_context(
     if sup_name != "launchd":
         return (lambda _owner: None), extra_dirs
 
-    user_homes: Mapping[str, str] = entry["user_homes"]
-    # Pre-compute normalized paths for ALL declared accounts so overlap checks match `pwd.getpwall()` in `v11_contract.py:440-452`.
+    min_darwin_human_uid = 501
+    user_homes: Mapping[str, Mapping[str, Any]] = entry["user_homes"]
+    # Retain ALL declared accounts (including low-UID/system accounts) for pairwise overlap detection!
     norm_by_user: dict[str, tuple[str, str]] = {}
     all_norms: list[tuple[str, str]] = []
-    for uname, raw_dir in user_homes.items():
+    for uname, uinfo in user_homes.items():
+        raw_dir = uinfo["home"]
+        uid = uinfo["uid"]
         if isinstance(raw_dir, str) and raw_dir.startswith("/") and raw_dir != "/":
             all_norms.append((uname, v11c.darwin_norm_key(raw_dir.rstrip("/"))))
+        if uid == 0 or uid < min_darwin_human_uid:
+            continue
         if not v11c.is_valid_unix_name(uname):
             continue
         uname_cf = v11c._canonical_casefold(uname)
@@ -8262,20 +8348,29 @@ def _build_dry_run_v11_staged_maps(
     return staged_blobs, staged_trees
 
 
-def _scan_tree_archive_for_secrets(
+def _scan_tree_archive_once_for_secrets(
     tar_bytes: bytes,
-    secret_bytes_list: Sequence[bytes],
+    secret_str_attribution: Mapping[str, tuple[str, str]],
+    secret_bytes_attribution: Mapping[bytes, tuple[str, str]],
     *,
     chunk_size: int = 65536,
-) -> bool:
-    """Stream regular member payloads of a validated USTAR archive checking for any secret across chunk boundaries (PR #161 H4)."""
-    if not secret_bytes_list:
-        return False
-    overlap = max(len(sb) for sb in secret_bytes_list) - 1
+) -> tuple[str, str] | None:
+    """Open & stream a validated USTAR archive ONCE, scanning ALL member paths (files & dirs) and chunk-bounded regular payloads (PR #161 R2 H4 + M3).
+
+    Returns `(other_owner, target_path)` on the first matched private value, or `None` if clean.
+    Never returns or echoes member names, member bytes, or secret values.
+    """
+    if not secret_str_attribution and not secret_bytes_attribution:
+        return None
+    overlap = max((len(sb) for sb in secret_bytes_attribution), default=1) - 1
     try:
         with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
             for member in tf.getmembers():
-                if not member.isfile():
+                mname = member.name
+                for s_str, attr in secret_str_attribution.items():
+                    if s_str in mname:
+                        return attr
+                if not member.isfile() or not secret_bytes_attribution:
                     continue
                 fh = tf.extractfile(member)
                 if fh is None:
@@ -8287,15 +8382,15 @@ def _scan_tree_archive_for_secrets(
                         if not chunk:
                             break
                         window = tail + chunk
-                        for sb in secret_bytes_list:
+                        for sb, attr in secret_bytes_attribution.items():
                             if sb in window:
-                                return True
+                                return attr
                         tail = window[-overlap:] if overlap > 0 else b""
                 finally:
                     fh.close()
     except (tarfile.TarError, OSError) as exc:
         raise ReleasePipelineError(f"REFUSED: Gate 4 failed streaming artifact-tree for isolation check: {exc}") from exc
-    return False
+    return None
 
 
 def _check_cross_host_isolation(
@@ -8387,19 +8482,39 @@ def _check_cross_host_isolation(
                                 f"REFUSED: Gate 4 cross-host isolation failure — private value owned by "
                                 f"{other_owner!r} leaked into {target_path} blob {bpath}"
                             )
-            if artifacts is not None and host_tree_targets is not None:
-                tree_paths = host_tree_targets.get(target_path, ())
-                if tree_paths:
-                    secret_bytes_list = [sv.encode("utf-8") for sv in exclusive_other]
-                    for tree_tpath in tree_paths:
-                        tdata = artifacts.get(tree_tpath)
-                        if not tdata:
-                            continue
-                        if _scan_tree_archive_for_secrets(tdata, secret_bytes_list):
-                            raise ReleasePipelineError(
-                                f"REFUSED: Gate 4 cross-host isolation failure — private value owned by "
-                                f"{other_owner!r} leaked into {target_path} artifact-tree {tree_tpath}"
-                            )
+
+    # PR #161 R2 H4 + M3: Scan EACH unique referenced artifact-tree archive EXACTLY ONCE across
+    # all consuming hosts, checking both member paths (files & dirs) and chunk-bounded regular payloads.
+    if artifacts is not None and host_tree_targets is not None:
+        tree_consumers: dict[str, list[str]] = {}
+        for target_path in sorted(projections_by_path.keys()):
+            for tree_tpath in host_tree_targets.get(target_path, ()):
+                tree_consumers.setdefault(tree_tpath, []).append(target_path)
+        for tree_tpath, consumers in sorted(tree_consumers.items()):
+            tdata = artifacts.get(tree_tpath)
+            if not tdata:
+                continue
+            secret_str_attr: dict[str, tuple[str, str]] = {}
+            secret_bytes_attr: dict[bytes, tuple[str, str]] = {}
+            for target_path in consumers:
+                target_owner = host_keys_by_path[target_path]
+                own_values = owner_values[target_owner]
+                for other_owner, other_vals in sorted(owner_values.items()):
+                    if other_owner == target_owner:
+                        continue
+                    for secret_val in sorted(other_vals - own_values):
+                        if secret_val not in secret_str_attr:
+                            secret_str_attr[secret_val] = (other_owner, target_path)
+                        sb = secret_val.encode("utf-8")
+                        if sb not in secret_bytes_attr:
+                            secret_bytes_attr[sb] = (other_owner, target_path)
+            hit = _scan_tree_archive_once_for_secrets(tdata, secret_str_attr, secret_bytes_attr)
+            if hit is not None:
+                leak_owner, leak_target = hit
+                raise ReleasePipelineError(
+                    f"REFUSED: Gate 4 cross-host isolation failure — private value owned by "
+                    f"{leak_owner!r} leaked into {leak_target} artifact-tree {tree_tpath}"
+                )
 
 
 def make_schema_lint_goal_validator(
@@ -9807,6 +9922,17 @@ def _build_parser() -> argparse.ArgumentParser:
     cf.add_argument("--job-a-run-id", required=True)
     cf.add_argument("--now", default=None)
     cf.add_argument("--json", action="store_true", dest="as_json")
+
+    dm = sub.add_parser(
+        "decide-job-a-mode",
+        help="Select 'compile' vs 'carry-forward-pin-only' for Job A using authenticated tools-diff and site-data checks.",
+    )
+    dm.add_argument("--tendcf-repo", type=Path, required=True)
+    dm.add_argument("--prev-tendcf-rev", required=True)
+    dm.add_argument("--head-tendcf-rev", required=True)
+    dm.add_argument("--base-site-dir", type=Path, required=True)
+    dm.add_argument("--head-site-dir", type=Path, required=True)
+    dm.add_argument("--json", action="store_true", dest="as_json")
     return p
 
 
@@ -10069,6 +10195,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
             else:
                 sys.stdout.write(f"preflight: OK (pins={len(res.verified_git_pins)}, holds={len(res.hold_triggers)})\n")
+            return 0
+
+        if args.cmd == "decide-job-a-mode":
+            mode = decide_job_a_mode(
+                tendcf_repo=args.tendcf_repo,
+                prev_tendcf_rev=args.prev_tendcf_rev,
+                head_tendcf_rev=args.head_tendcf_rev,
+                base_site_dir=args.base_site_dir,
+                head_site_dir=args.head_site_dir,
+            )
+            payload = {"ok": True, "mode": mode}
+            if args.as_json:
+                sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            else:
+                sys.stdout.write(f"{mode}\n")
             return 0
 
         if args.cmd == "carry-forward-pin-only":

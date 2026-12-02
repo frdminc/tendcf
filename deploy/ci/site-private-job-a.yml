@@ -172,11 +172,24 @@ jobs:
           if c_dt < iss or c_dt >= exp:
               sys.exit("REFUSED: Job A dispatch timestamp outside strict preflight validity window [issued_at, expires_at)")
           '
+          prev_tendcf_rev=$(python3 -I -S -c '
+          import json, os, shutil
+          t_path = "release-store/current/targets.json"
+          hwm_path = "release-store/hwm.json"
+          if os.path.isfile(t_path) and os.path.isfile(hwm_path):
+              prev_rev = json.load(open(t_path, encoding="utf-8")).get("signed", {}).get("custom", {}).get("tendcf_rev")
+              if isinstance(prev_rev, str) and prev_rev and prev_rev != os.environ["TENDCF_REV"]:
+                  os.makedirs("prior-release-stage", exist_ok=True)
+                  shutil.copytree("release-store/current", "prior-release-stage/current", symlinks=False)
+                  shutil.copy2(hwm_path, "prior-release-stage/hwm.json")
+                  print(prev_rev)
+          ')
           rm -rf release-store
           {
             echo "head_commit=$HEAD_COMMIT"
             echo "base_commit=$BASE_COMMIT"
             echo "tendcf_rev=$TENDCF_REV"
+            echo "prev_tendcf_rev=$prev_tendcf_rev"
             echo "preflight_run_id=$PREFLIGHT_RUN_ID"
             echo "site_repo=https://github.com/$GH_REPO"
           } >> "$GITHUB_OUTPUT"
@@ -288,27 +301,27 @@ jobs:
           SITE_REPO: ${{ steps.inputs.outputs.site_repo }}
           HEAD_COMMIT: ${{ steps.inputs.outputs.head_commit }}
           HEAD_TREE: ${{ steps.pin.outputs.head_tree }}
+          TENDCF_REV: ${{ steps.inputs.outputs.tendcf_rev }}
+          PREV_TENDCF_REV: ${{ steps.inputs.outputs.prev_tendcf_rev }}
           PREFLIGHT_RUN_ID: ${{ steps.inputs.outputs.preflight_run_id }}
           JOB_A_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -eu
-          use_carry_forward=$(python3 -I -S -c '
-          import json, os
-          t_path = "release-store/current/targets.json"
-          hwm_path = "release-store/hwm.json"
-          root_path = "base/tuf-root.json"
-          if not (os.path.isfile(t_path) and os.path.isfile(hwm_path) and os.path.isfile(root_path)):
-              print("no")
-              raise SystemExit(0)
-          prev_rev = json.load(open(t_path, encoding="utf-8")).get("signed", {}).get("custom", {}).get("tendcf_rev")
-          head_rev = json.load(open("head/site.lock", encoding="utf-8")).get("inputs", {}).get("tendcf", {}).get("rev")
-          print("yes" if (isinstance(prev_rev, str) and isinstance(head_rev, str) and prev_rev != head_rev) else "no")
-          ')
-          if [ "$use_carry_forward" = "yes" ]; then
+          job_a_mode="compile"
+          if [ -n "$PREV_TENDCF_REV" ] && [ -f prior-release-stage/current/targets.json ] && [ -f prior-release-stage/hwm.json ] && [ -f base/tuf-root.json ]; then
+            git -C tendcf fetch --no-tags --filter=blob:none origin "$PREV_TENDCF_REV"
+            job_a_mode=$(python3 -I -S tendcf/tools/release_pipeline.py decide-job-a-mode \
+              --tendcf-repo tendcf \
+              --prev-tendcf-rev "$PREV_TENDCF_REV" \
+              --head-tendcf-rev "$TENDCF_REV" \
+              --base-site-dir base \
+              --head-site-dir head)
+          fi
+          if [ "$job_a_mode" = "carry-forward-pin-only" ]; then
             python3 -I -S tendcf/tools/release_pipeline.py carry-forward-pin-only \
-              --previous-release-dir release-store/current \
+              --previous-release-dir prior-release-stage/current \
               --tuf-root base/tuf-root.json \
-              --previous-hwm release-store/hwm.json \
+              --previous-hwm prior-release-stage/hwm.json \
               --site-lock head/site.lock \
               --output-dir job-a-out \
               --site-repo "$SITE_REPO" \
@@ -316,7 +329,9 @@ jobs:
               --head-tree "$HEAD_TREE" \
               --job-a-run-id "$JOB_A_RUN_ID" \
               --json
+            rm -rf prior-release-stage
           else
+            rm -rf prior-release-stage
             uv --project tendcf/compiler run --locked tendcf release compile-fleet \
               --site head \
               --fleet head/fleet.yml \

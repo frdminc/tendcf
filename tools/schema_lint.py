@@ -74,7 +74,7 @@ import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import rfc8785
 import yaml
@@ -3107,12 +3107,16 @@ def check_goal_file_forbidden_refs(schemas: dict[str, dict]) -> None:
     schema = schemas.get("goal-file.schema.json")
     if schema is None:
         return
+    base_id = schema.get("$id")
+    if not isinstance(base_id, str) or not base_id:
+        base_id = "https://github.com/frdminc/tendcf/schema/goal-file.schema.json"
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
             ref = node.get("$ref")
             if isinstance(ref, str):
-                normalized = ref.split("/schema/")[-1]
+                resolved = urljoin(base_id, ref)
+                normalized = resolved.split("/schema/")[-1]
                 if normalized in GOAL_FILE_FORBIDDEN_REFS:
                     fail(
                         f"schema/goal-file.schema.json: $ref {ref!r} reuses a def "
