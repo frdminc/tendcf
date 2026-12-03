@@ -1095,7 +1095,7 @@ def _snapshot_site_dir_strict(site_dir: Path) -> dict[str, tuple[Any, ...]]:
                         if not chunk:
                             break
                         h.update(chunk)
-                    norm_mode = 0o755 if (fst.st_mode & 0o111) else 0o644
+                    norm_mode = 0o755 if (fst.st_mode & stat.S_IXUSR) else 0o644
                     snap[rel] = ("F", norm_mode, h.hexdigest())
                 finally:
                     os.close(ffd)
@@ -1111,8 +1111,19 @@ def _snapshot_site_dir_strict(site_dir: Path) -> dict[str, tuple[Any, ...]]:
     return snap
 
 
-def _compute_git_tree_oid_nofollow(site_dir: Path, *, hash_len: int = 40) -> str:
-    """Compute exact Git tree OID (SHA-1 40-hex or SHA-256 64-hex) strictly via pinned no-follow descriptors (PR #161 R4 M1/M2)."""
+def _hash_site_tree_single_pass(
+    site_dir: Path,
+    *,
+    hash_len: int = 40,
+    require_lock: bool = False,
+    label: str = "site tree root",
+) -> tuple[str, str, str | None, dict[str, Any] | None]:
+    """Single-pass pinned no-follow traversal returning `(full_tree_oid, tree_without_lock_oid, lock_sha256, lock_doc)` (PR #161 R5 M1/L1).
+
+    Reads each file and directory ONCE under pinned `O_DIRECTORY|O_NOFOLLOW` / `O_RDONLY|O_NOFOLLOW|O_NONBLOCK`
+    descriptors with `fstat` validation, uses Git's exact owner-execute bit (`stat.S_IXUSR`) for `100755` vs `100644`,
+    and derives both the full Git tree OID and the lock-excluded Git tree OID from the exact same entry records.
+    """
     if hash_len == 40:
         new_hash = hashlib.sha1
     elif hash_len == 64:
@@ -1127,11 +1138,21 @@ def _compute_git_tree_oid_nofollow(site_dir: Path, *, hash_len: int = 40) -> str
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
-    root_fd = _open_existing_dir_nofollow(site_dir, label="site tree root")
+    root_fd = _open_existing_dir_nofollow(site_dir, label=label)
+    lock_sha256: str | None = None
+    lock_doc: dict[str, Any] | None = None
 
-    def _hash_dir(cur_fd: int, rel_prefix: str) -> bytes:
-        # Git tree entries are sorted by `name_bytes + (b'/' if is_dir else b'')`!
+    def _serialize_tree(entries: list[tuple[bytes, bytes, bytes, bytes]]) -> bytes:
+        entries.sort(key=lambda item: item[0])
+        payload = b"".join(mode_b + b" " + name_b + b"\x00" + oid_b for _, mode_b, name_b, oid_b in entries)
+        th = new_hash(f"tree {len(payload)}\x00".encode("ascii"))
+        th.update(payload)
+        return th.digest()
+
+    def _hash_dir(cur_fd: int, rel_prefix: str) -> tuple[bytes, bytes | None]:
+        nonlocal lock_sha256, lock_doc
         entries: list[tuple[bytes, bytes, bytes, bytes]] = []
+        nolock_entries: list[tuple[bytes, bytes, bytes, bytes]] = []
         for name in os.listdir(cur_fd):
             rel = name if not rel_prefix else f"{rel_prefix}/{name}"
             if not rel_prefix and name == ".git":
@@ -1142,11 +1163,18 @@ def _compute_git_tree_oid_nofollow(site_dir: Path, *, hash_len: int = 40) -> str
             except OSError as exc:
                 raise ReleasePipelineError(f"REFUSED: cannot lstat {rel!r} while hashing site tree: {exc}") from exc
             if stat.S_ISLNK(st.st_mode):
+                if not rel_prefix and name == "site.lock" and require_lock:
+                    raise ReleasePipelineError(f"REFUSED: {label}/site.lock must be a regular non-symlink file")
                 target_b = os.fsencode(os.readlink(name, dir_fd=cur_fd))
                 bh = new_hash(f"blob {len(target_b)}\x00".encode("ascii"))
                 bh.update(target_b)
-                entries.append((name_b, b"120000", name_b, bh.digest()))
+                rec = (name_b, b"120000", name_b, bh.digest())
+                entries.append(rec)
+                if rel_prefix or name != "site.lock":
+                    nolock_entries.append(rec)
             elif stat.S_ISDIR(st.st_mode):
+                if not rel_prefix and name == "site.lock" and require_lock:
+                    raise ReleasePipelineError(f"REFUSED: {label}/site.lock must be a regular file, not a directory")
                 try:
                     sub_fd = os.open(name, dir_flags, dir_fd=cur_fd)
                 except OSError as exc:
@@ -1156,11 +1184,15 @@ def _compute_git_tree_oid_nofollow(site_dir: Path, *, hash_len: int = 40) -> str
                 try:
                     if not stat.S_ISDIR(os.fstat(sub_fd).st_mode):
                         raise ReleasePipelineError(f"REFUSED: {rel!r} is not a directory after open")
-                    sub_oid = _hash_dir(sub_fd, rel)
+                    sub_oid, _ = _hash_dir(sub_fd, rel)
                 finally:
                     os.close(sub_fd)
-                entries.append((name_b + b"/", b"40000", name_b, sub_oid))
+                rec = (name_b + b"/", b"40000", name_b, sub_oid)
+                entries.append(rec)
+                if rel_prefix or name != "site.lock":
+                    nolock_entries.append(rec)
             elif stat.S_ISREG(st.st_mode):
+                is_root_lock = (not rel_prefix) and (name == "site.lock")
                 try:
                     ffd = os.open(name, file_flags, dir_fd=cur_fd)
                 except OSError as exc:
@@ -1174,20 +1206,35 @@ def _compute_git_tree_oid_nofollow(site_dir: Path, *, hash_len: int = 40) -> str
                             f"REFUSED: entry {rel!r} changed from regular file to mode {oct(fst.st_mode)} while hashing site tree"
                         )
                     fsize = fst.st_size
+                    if is_root_lock and require_lock and fsize > 1024 * 1024:
+                        raise ReleasePipelineError(f"REFUSED: {label}/site.lock exceeds 1 MiB")
                     bh = new_hash(f"blob {fsize}\x00".encode("ascii"))
+                    lock_chunks: list[bytes] | None = [] if (is_root_lock and require_lock) else None
                     total = 0
                     while True:
                         chunk = os.read(ffd, 65536)
                         if not chunk:
                             break
                         total += len(chunk)
+                        if lock_chunks is not None:
+                            if total > 1024 * 1024:
+                                raise ReleasePipelineError(f"REFUSED: {label}/site.lock exceeds 1 MiB")
+                            lock_chunks.append(chunk)
                         bh.update(chunk)
                     if total != fsize:
                         raise ReleasePipelineError(
                             f"REFUSED: regular file {rel!r} changed size ({fsize} -> {total}) during site tree hash"
                         )
-                    mode_b = b"100755" if (fst.st_mode & 0o111) else b"100644"
-                    entries.append((name_b, mode_b, name_b, bh.digest()))
+                    # Git indexes regular files as 100755 iff the owner execute bit (0o100 / S_IXUSR) is set (R5 L1).
+                    mode_b = b"100755" if (fst.st_mode & stat.S_IXUSR) else b"100644"
+                    rec = (name_b, mode_b, name_b, bh.digest())
+                    entries.append(rec)
+                    if is_root_lock:
+                        if lock_chunks is not None:
+                            lock_raw = b"".join(lock_chunks)
+                            lock_doc, _, lock_sha256 = _parse_site_lock_bytes(lock_raw, label=f"{label}/site.lock")
+                    else:
+                        nolock_entries.append(rec)
                 finally:
                     os.close(ffd)
             else:
@@ -1198,16 +1245,24 @@ def _compute_git_tree_oid_nofollow(site_dir: Path, *, hash_len: int = 40) -> str
             raise ReleasePipelineError(
                 f"REFUSED: empty directory {rel_prefix!r} cannot belong to a materialized Git tree"
             )
-        entries.sort(key=lambda item: item[0])
-        payload = b"".join(mode_b + b" " + name_b + b"\x00" + oid_b for _, mode_b, name_b, oid_b in entries)
-        th = new_hash(f"tree {len(payload)}\x00".encode("ascii"))
-        th.update(payload)
-        return th.digest()
+        full_oid = _serialize_tree(entries)
+        nolock_oid = _serialize_tree(nolock_entries) if not rel_prefix else None
+        return full_oid, nolock_oid
 
     try:
-        return _hash_dir(root_fd, "").hex()
+        full_b, nolock_b = _hash_dir(root_fd, "")
     finally:
         os.close(root_fd)
+    if require_lock and (lock_sha256 is None or lock_doc is None):
+        raise ReleasePipelineError(f"REFUSED: {label} missing required regular file site.lock")
+    assert nolock_b is not None
+    return full_b.hex(), nolock_b.hex(), lock_sha256, lock_doc
+
+
+def _compute_git_tree_oid_nofollow(site_dir: Path, *, hash_len: int = 40) -> str:
+    """Compute exact Git tree OID (SHA-1 40-hex or SHA-256 64-hex) strictly via pinned no-follow descriptors (PR #161 R4/R5 M1/M2/L1)."""
+    full_oid, _, _, _ = _hash_site_tree_single_pass(site_dir, hash_len=hash_len, require_lock=False)
+    return full_oid
 
 
 def _verify_pin_only_site_dirs_equal(published_site_dir: Path, head_site_dir: Path) -> None:
@@ -8048,12 +8103,9 @@ MAX_PRIOR_STAGE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB release-wide stagi
 
 
 def _prior_stage_target_bounds(tpath: str, meta: Any) -> tuple[int, str]:
-    """Validate target path, path-specific TUF length bounds, and declared sha256 BEFORE reading bytes (PR #161 R4 H2)."""
-    if not isinstance(tpath, str) or not tpath.startswith("targets/"):
-        raise ReleasePipelineError(f"REFUSED: invalid target path in targets.json: {tpath!r}")
-    parts = tpath.split("/")
-    if any(not p or p in (".", "..") or "\\" in p or "\x00" in p for p in parts):
-        raise ReleasePipelineError(f"REFUSED: unsafe target path in targets.json: {tpath!r}")
+    """Validate canonical TUF target grammar, path-specific length bounds, and declared sha256 BEFORE reading bytes (PR #161 R4 H2, R5 L2)."""
+    if not isinstance(tpath, str) or not _TUF.TARGET_PATH_RE.match(tpath):
+        raise ReleasePipelineError(f"REFUSED: target path outside canonical TUF grammar: {tpath!r}")
     if not isinstance(meta, Mapping):
         raise ReleasePipelineError(f"REFUSED: targets.json entry {tpath!r} must be an object")
     raw_len = meta.get("length")
@@ -8091,14 +8143,12 @@ def _prior_stage_target_bounds(tpath: str, meta: Any) -> tuple[int, str]:
             )
         return raw_len, raw_sha
 
-    if tpath.endswith(".goal.json") and len(parts) == 2:
-        if raw_len < 1 or raw_len > MAX_PRIOR_STAGE_METADATA_BYTES:
-            raise ReleasePipelineError(
-                f"REFUSED: target goal {tpath!r} length {raw_len} outside [1, {MAX_PRIOR_STAGE_METADATA_BYTES}]"
-            )
-        return raw_len, raw_sha
-
-    raise ReleasePipelineError(f"REFUSED: unrecognized prior release target path {tpath!r}")
+    # Canonical goal file matched by _TUF.TARGET_PATH_RE (`targets/<host>.goal.json`, 1..128 host chars).
+    if raw_len < 1 or raw_len > MAX_PRIOR_STAGE_METADATA_BYTES:
+        raise ReleasePipelineError(
+            f"REFUSED: target goal {tpath!r} length {raw_len} outside [1, {MAX_PRIOR_STAGE_METADATA_BYTES}]"
+        )
+    return raw_len, raw_sha
 
 
 def _read_regular_rel_under_fd(
@@ -8280,25 +8330,44 @@ def _assert_only_regular_files_under_fd(dir_fd: int, *, label: str) -> None:
 def stage_prior_release_nofollow(
     release_store_dir: Path,
     stage_dir: Path,
+    *,
+    max_total_bytes: int = MAX_PRIOR_STAGE_TOTAL_BYTES,
 ) -> dict[str, Any]:
-    """Stream ONLY enumerated regular prior-release metadata, listed targets, and HWM under pinned `O_NOFOLLOW | O_NONBLOCK` descriptors (PR #161 R3/R4 H2/M3).
+    """Stream ONLY enumerated regular prior-release metadata, listed targets, and HWM under pinned `O_NOFOLLOW | O_NONBLOCK` descriptors (PR #161 R3/R4/R5 H2/M2/M3/L2).
 
-    Applies path-specific TUF bounds (`<= 16 MiB` metadata/blobs/goals, `<= 512 MiB` trees, `<= 1 GiB` policy-tree,
-    `<= 2 GiB` total staged bytes), streams every target directly into a private sibling staging directory while hashing
-    (never accumulating target payloads in RAM), refuses ANY symlink or special file (including FIFO HWM without blocking),
-    and publishes `stage_dir` atomically ONLY on full success (leaving ZERO bytes in `stage_dir` on refusal).
+    Debits every metadata and root file from a shared `remaining_budget` BEFORE reading, refuses empty target maps,
+    applies canonical TUF target grammar and path-specific bounds, streams every target directly into a private sibling
+    staging directory while hashing, rolls back cleanly under `parent_fd` even if the post-rename directory fsync fails
+    (preserving zero output on refusal and clean retries), and publishes `stage_dir` atomically ONLY on full durable success.
     """
+    if isinstance(max_total_bytes, bool) or not isinstance(max_total_bytes, int) or max_total_bytes < 1:
+        raise ReleasePipelineError(f"REFUSED: invalid max_total_bytes {max_total_bytes!r}")
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     store_fd = _open_existing_dir_nofollow(release_store_dir, label="release-store")
 
     meta_files: list[tuple[tuple[str, ...], bytes]] = []
     target_plan: list[tuple[str, tuple[str, ...], int, str]] = []
     staged_paths: list[str] = []
+    remaining_budget = max_total_bytes
     cur_fd = -1
+
+    def _debit_meta_read(root_fd: int, rel_parts: Sequence[str], label: str) -> bytes:
+        nonlocal remaining_budget
+        cap = min(MAX_PRIOR_STAGE_METADATA_BYTES, remaining_budget)
+        if cap <= 0:
+            raise ReleasePipelineError(
+                f"REFUSED: prior-release total staging budget ({max_total_bytes} bytes) exhausted before {label} (M2)"
+            )
+        data = _read_regular_rel_under_fd(root_fd, rel_parts, max_bytes=cap, label=label)
+        remaining_budget -= len(data)
+        if remaining_budget < 0:
+            raise ReleasePipelineError(
+                f"REFUSED: prior-release total staging budget ({max_total_bytes} bytes) exceeded at {label} (M2)"
+            )
+        return data
+
     try:
-        hwm_bytes = _read_regular_rel_under_fd(
-            store_fd, ("hwm.json",), max_bytes=MAX_PRIOR_STAGE_METADATA_BYTES, label="release-store/hwm.json"
-        )
+        hwm_bytes = _debit_meta_read(store_fd, ("hwm.json",), "release-store/hwm.json")
         meta_files.append((("hwm.json",), hwm_bytes))
 
         try:
@@ -8314,24 +8383,14 @@ def stage_prior_release_nofollow(
         _assert_only_regular_files_under_fd(cur_fd, label="release-store/current")
 
         for meta_name in ("timestamp.json", "snapshot.json", "targets.json"):
-            meta_bytes = _read_regular_rel_under_fd(
-                cur_fd,
-                (meta_name,),
-                max_bytes=MAX_PRIOR_STAGE_METADATA_BYTES,
-                label=f"release-store/current/{meta_name}",
-            )
+            meta_bytes = _debit_meta_read(cur_fd, (meta_name,), f"release-store/current/{meta_name}")
             meta_files.append((("current", meta_name), meta_bytes))
             if meta_name == "targets.json":
                 targets_raw = meta_bytes
 
         for entry in sorted(os.listdir(cur_fd)):
             if _PRIOR_STAGE_ROOT_FILE_RE.match(entry):
-                root_bytes = _read_regular_rel_under_fd(
-                    cur_fd,
-                    (entry,),
-                    max_bytes=MAX_PRIOR_STAGE_METADATA_BYTES,
-                    label=f"release-store/current/{entry}",
-                )
+                root_bytes = _debit_meta_read(cur_fd, (entry,), f"release-store/current/{entry}")
                 meta_files.append((("current", entry), root_bytes))
 
         try:
@@ -8343,6 +8402,8 @@ def stage_prior_release_nofollow(
         custom = signed.get("custom") if isinstance(signed, dict) else None
         if not isinstance(targets_map, dict) or not isinstance(custom, dict):
             raise ReleasePipelineError("REFUSED: release-store/current/targets.json missing signed.targets or signed.custom")
+        if not targets_map:
+            raise ReleasePipelineError("REFUSED: release-store/current/targets.json has empty signed.targets (M2)")
 
         prev_tendcf_rev = custom.get("tendcf_rev")
         prev_site_commit = custom.get("site_private_commit")
@@ -8355,13 +8416,18 @@ def stage_prior_release_nofollow(
             if not isinstance(v, str) or not _TUF.GIT_HASH_RE.match(v):
                 raise ReleasePipelineError(f"REFUSED: release-store/current/targets.json invalid custom.{k}={v!r}")
 
-        declared_total = sum(len(b) for _, b in meta_files)
+        meta_total = sum(len(b) for _, b in meta_files)
+        if meta_total > max_total_bytes:
+            raise ReleasePipelineError(
+                f"REFUSED: prior-release metadata bytes ({meta_total}) exceed release-wide cap ({max_total_bytes}) (M2)"
+            )
+        declared_total = meta_total
         for tpath, meta in sorted(targets_map.items()):
             decl_len, decl_sha = _prior_stage_target_bounds(tpath, meta)
             declared_total += decl_len
-            if declared_total > MAX_PRIOR_STAGE_TOTAL_BYTES:
+            if declared_total > max_total_bytes:
                 raise ReleasePipelineError(
-                    f"REFUSED: prior-release staged bytes ({declared_total}) exceed release-wide cap ({MAX_PRIOR_STAGE_TOTAL_BYTES})"
+                    f"REFUSED: prior-release staged bytes ({declared_total}) exceed release-wide cap ({max_total_bytes})"
                 )
             target_plan.append((tpath, tuple(tpath.split("/")), decl_len, decl_sha))
 
@@ -8369,6 +8435,7 @@ def stage_prior_release_nofollow(
         tmp_stage_name = f".prior-stage-{secrets.token_hex(12)}"
         tmp_stage_path = stage_dir.parent / tmp_stage_name
         stage_created = False
+        published_leaf = False
         try:
             os.mkdir(tmp_stage_name, 0o700, dir_fd=parent_fd)
             stage_created = True
@@ -8383,7 +8450,7 @@ def stage_prior_release_nofollow(
                 staged_paths.append("/".join(rel_parts))
             tmp_stage_fd = os.open(tmp_stage_name, dir_flags, dir_fd=parent_fd)
             try:
-                copied_total = sum(len(b) for _, b in meta_files)
+                copied_total = meta_total
                 for tpath, parts, decl_len, decl_sha in target_plan:
                     copied_total += _stream_copy_regular_rel_between_fds(
                         cur_fd,
@@ -8394,9 +8461,9 @@ def stage_prior_release_nofollow(
                         expected_sha256=decl_sha,
                         label=tpath,
                     )
-                    if copied_total > MAX_PRIOR_STAGE_TOTAL_BYTES:
+                    if copied_total > max_total_bytes:
                         raise ReleasePipelineError(
-                            f"REFUSED: prior-release streamed bytes ({copied_total}) exceeded cap ({MAX_PRIOR_STAGE_TOTAL_BYTES})"
+                            f"REFUSED: prior-release streamed bytes ({copied_total}) exceeded cap ({max_total_bytes})"
                         )
                     staged_paths.append(f"current/{tpath}")
                 os.fchmod(tmp_stage_fd, 0o755)
@@ -8413,11 +8480,24 @@ def stage_prior_release_nofollow(
                     raise ReleasePipelineError(f"REFUSED: stage destination is a symlink or non-directory: {stage_dir}")
                 os.rmdir(leaf_name, dir_fd=parent_fd)
             os.rename(tmp_stage_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            _TUF._durable_fsync_fd(parent_fd)
             stage_created = False
+            published_leaf = True
+            try:
+                _TUF._durable_fsync_fd(parent_fd)
+            except OSError as exc:
+                raise ReleasePipelineError(
+                    f"REFUSED: durable directory fsync failed after publishing prior-release stage {stage_dir}: {exc}"
+                ) from exc
+            published_leaf = False
         except BaseException:
             if stage_created:
                 _rmtree_dir_fd(parent_fd, tmp_stage_name)
+            if published_leaf:
+                _rmtree_dir_fd(parent_fd, leaf_name)
+                try:
+                    _TUF._durable_fsync_fd(parent_fd)
+                except OSError:
+                    pass
             raise
         finally:
             os.close(parent_fd)
@@ -9480,7 +9560,8 @@ def evaluate_gates_3_to_5(
                 f"REFUSED: expected_gate_tools_tree ({expected_gate_tools_tree}) != authenticated prior "
                 f"release v{previous_release_version} tendcf_tree ({baseline.gate_tools_tendcf_tree})"
             )
-        # H4: If previous_site_lock was supplied, prove its SHA-256 matches the last authenticated published release!
+        # H4 + R5 M4: Authenticate BOTH any supplied previous_site_lock_sha256 AND the canonical JCS digest
+        # of the previous_site_lock_doc actually consumed by Gate 1/Gate 5 against the last published release!
         assert baseline.verified_release is not None
         prev_pub_lock_sha = baseline.verified_release.targets.custom["site_lock_sha256"]
         if previous_site_lock_sha256 is not None and not hmac.compare_digest(previous_site_lock_sha256, prev_pub_lock_sha):
@@ -9489,6 +9570,24 @@ def evaluate_gates_3_to_5(
                 f"published release v{previous_release_version} site_lock_sha256 ({prev_pub_lock_sha}); "
                 "compare against the last published release inputs, not drifted branch files (H4)"
             )
+        if previous_site_lock_doc is not None:
+            actual_prev_doc_sha = _TUF.sha256_prefixed(_TUF.jcs_bytes(previous_site_lock_doc))
+            if not hmac.compare_digest(actual_prev_doc_sha, prev_pub_lock_sha):
+                raise ReleasePipelineError(
+                    f"REFUSED: previous_site_lock_doc canonical JCS SHA-256 ({actual_prev_doc_sha}) != "
+                    f"authenticated published release v{previous_release_version} site_lock_sha256 ({prev_pub_lock_sha}) (M4)"
+                )
+            if previous_site_lock_sha256 is not None and not hmac.compare_digest(previous_site_lock_sha256, actual_prev_doc_sha):
+                raise ReleasePipelineError(
+                    f"REFUSED: previous_site_lock_sha256 ({previous_site_lock_sha256}) != "
+                    f"previous_site_lock_doc canonical JCS SHA-256 ({actual_prev_doc_sha}) (M4)"
+                )
+    actual_cand_doc_sha = _TUF.sha256_prefixed(_TUF.jcs_bytes(site_lock_doc))
+    if not hmac.compare_digest(actual_cand_doc_sha, site_lock_sha256):
+        raise ReleasePipelineError(
+            f"REFUSED: site_lock_doc canonical JCS SHA-256 ({actual_cand_doc_sha}) != "
+            f"supplied site_lock_sha256 ({site_lock_sha256}) (M4)"
+        )
 
     # 2. Gate 1 trust-root + mandatory Git pin verification & automatic derivation of non-descendant / tools_changed (`H1`, `H6`, `H8`).
     tendcf_in = site_lock_doc["inputs"]["tendcf"]
@@ -9917,8 +10016,10 @@ def evaluate_gates_3_to_5(
                 "REFUSED: Gate 5 tendcf pin range modifies both tools/schema/release-template and policy/ "
                 "(split policy changes into an independent release; change-process.md §4/§6, H3)"
             )
-        # R3 H2 + R4 M1/M2: Require on-disk locks AND verify exact Git tree OIDs of both directories
-        # against the authenticated published site_private_tree and approved candidate head_tree!
+        # R3 H2 + R4 M1/M2 + R5 M1: Single-pass pinned no-follow authentication and comparison!
+        # Compute full Git tree OID, lock-excluded Git tree OID, and on-disk site.lock digest in ONE traversal
+        # per directory, verify against authenticated published site_private_tree & approved head_tree, and compare
+        # ONLY the lock-excluded tree OIDs derived from those exact authenticated traversals (zero second read!).
         if previous_site_root is None or site_root is None:
             raise ReleasePipelineError(
                 "REFUSED: Gate 5 tools/schema bump requires --previous-site-root and --site-root "
@@ -9931,45 +10032,39 @@ def evaluate_gates_3_to_5(
             raise ReleasePipelineError(
                 "REFUSED: Gate 5 authenticated prior release missing valid custom.site_private_tree (M1)"
             )
-        prev_root_fd = _open_existing_dir_nofollow(previous_site_root, label="--previous-site-root")
-        try:
-            prev_root_lock_raw = _read_regular_rel_under_fd(
-                prev_root_fd, ("site.lock",), max_bytes=1024 * 1024, label="--previous-site-root/site.lock"
-            )
-        finally:
-            os.close(prev_root_fd)
-        _, _, prev_root_lock_sha = _parse_site_lock_bytes(prev_root_lock_raw, label="--previous-site-root/site.lock")
+        prev_full_oid, prev_nolock_oid, prev_root_lock_sha, _ = _hash_site_tree_single_pass(
+            previous_site_root, hash_len=len(pub_site_tree), require_lock=True, label="--previous-site-root"
+        )
+        assert prev_root_lock_sha is not None
         if not hmac.compare_digest(prev_root_lock_sha, pub_lock_sha):
             raise ReleasePipelineError(
                 f"REFUSED: --previous-site-root site.lock SHA-256 ({prev_root_lock_sha}) != "
                 f"authenticated prior release site_lock_sha256 ({pub_lock_sha}) (M1)"
             )
-        cand_root_fd = _open_existing_dir_nofollow(site_root, label="--site-root")
-        try:
-            cand_root_lock_raw = _read_regular_rel_under_fd(
-                cand_root_fd, ("site.lock",), max_bytes=1024 * 1024, label="--site-root/site.lock"
+        if not hmac.compare_digest(prev_full_oid, pub_site_tree):
+            raise ReleasePipelineError(
+                f"REFUSED: --previous-site-root Git tree ({prev_full_oid}) != "
+                f"authenticated published release site_private_tree ({pub_site_tree}) (M1)"
             )
-        finally:
-            os.close(cand_root_fd)
-        _, _, cand_root_lock_sha = _parse_site_lock_bytes(cand_root_lock_raw, label="--site-root/site.lock")
+        cand_full_oid, cand_nolock_oid, cand_root_lock_sha, _ = _hash_site_tree_single_pass(
+            site_root, hash_len=len(head_tree), require_lock=True, label="--site-root"
+        )
+        assert cand_root_lock_sha is not None
         if not hmac.compare_digest(cand_root_lock_sha, site_lock_sha256):
             raise ReleasePipelineError(
                 f"REFUSED: --site-root site.lock SHA-256 ({cand_root_lock_sha}) != "
                 f"--site-lock SHA-256 ({site_lock_sha256}) (M1)"
             )
-        actual_prev_site_tree = _compute_git_tree_oid_nofollow(previous_site_root, hash_len=len(pub_site_tree))
-        if not hmac.compare_digest(actual_prev_site_tree, pub_site_tree):
+        if not hmac.compare_digest(cand_full_oid, head_tree):
             raise ReleasePipelineError(
-                f"REFUSED: --previous-site-root Git tree ({actual_prev_site_tree}) != "
-                f"authenticated published release site_private_tree ({pub_site_tree}) (M1)"
-            )
-        actual_cand_site_tree = _compute_git_tree_oid_nofollow(site_root, hash_len=len(head_tree))
-        if not hmac.compare_digest(actual_cand_site_tree, head_tree):
-            raise ReleasePipelineError(
-                f"REFUSED: --site-root Git tree ({actual_cand_site_tree}) != "
+                f"REFUSED: --site-root Git tree ({cand_full_oid}) != "
                 f"approved candidate head_tree ({head_tree}) (M1)"
             )
-        _verify_pin_only_site_dirs_equal(previous_site_root, site_root)
+        if not hmac.compare_digest(prev_nolock_oid, cand_nolock_oid):
+            raise ReleasePipelineError(
+                "REFUSED: tendcf tools/schema bump requires a pin-only release with unchanged site data "
+                f"(authenticated non-lock site tree {cand_nolock_oid} != published {prev_nolock_oid})"
+            )
 
     preview_doc: dict[str, Any] = {
         "schema_version": 1,

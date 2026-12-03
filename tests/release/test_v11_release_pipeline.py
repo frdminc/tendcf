@@ -2760,6 +2760,9 @@ class V11ReleasePipelineTests(unittest.TestCase):
             _git(git_oid_repo, "config", "user.email", "test@example.com")
             _git(git_oid_repo, "config", "user.name", "Test")
             (git_oid_repo / "foo-bar").write_text("file before dir with dash\n", encoding="utf-8")
+            # R5 L1: Group-execute-only (0o654, no owner execute bit) MUST index as 100644 matching Git!
+            (git_oid_repo / "group-exec.txt").write_text("group exec only\n", encoding="utf-8")
+            os.chmod(git_oid_repo / "group-exec.txt", 0o654)
             (git_oid_repo / "foo").mkdir()
             (git_oid_repo / "foo" / "baz.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
             os.chmod(git_oid_repo / "foo" / "baz.sh", 0o755)
@@ -2768,6 +2771,9 @@ class V11ReleasePipelineTests(unittest.TestCase):
             _git(git_oid_repo, "commit", "-m", "tree parity")
             real_git_tree = _git(git_oid_repo, "rev-parse", "HEAD^{tree}")
             self.assertEqual(_RP._compute_git_tree_oid_nofollow(git_oid_repo), real_git_tree)
+            snap_parity = _RP._snapshot_site_dir_strict(git_oid_repo)
+            self.assertEqual(snap_parity["group-exec.txt"][1], 0o644)
+            self.assertEqual(snap_parity["foo/baz.sh"][1], 0o755)
 
             inc_prev = d / "inc-prev-site"
             inc_cand = d / "inc-cand-site"
@@ -2879,16 +2885,29 @@ class V11ReleasePipelineTests(unittest.TestCase):
             with self.assertRaisesRegex(_RP.ReleasePipelineError, "target blob .* outside"):
                 _RP.stage_prior_release_nofollow(over_blob_dir, d / "r4-h2-overblob-out")
 
-            # R4 M3: FIFO at release-store/hwm.json with NO writer MUST fail immediately without blocking!
+            # R4 M3: FIFO at release-store/hwm.json with NO writer MUST fail immediately without blocking
+            # (both Python CLI in a timeout-bounded subprocess AND extracted workflow snippet)!
             fifo_store = d / "r4-m3-fifo-store"
             shutil.copytree(rel_r1, fifo_store / "current")
             os.mkfifo(fifo_store / "hwm.json")
-            import time as _time
-
-            t0 = _time.monotonic()
-            with self.assertRaisesRegex(_RP.ReleasePipelineError, "not a regular file"):
-                _RP.stage_prior_release_nofollow(fifo_store, d / "r4-m3-fifo-out")
-            self.assertLess(_time.monotonic() - t0, 2.0)
+            fifo_py_run = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    str(REPO / "tools" / "release_pipeline.py"),
+                    "stage-prior-release",
+                    "--release-store",
+                    str(fifo_store),
+                    "--output-dir",
+                    str(d / "r4-m3-fifo-out"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertNotEqual(fifo_py_run.returncode, 0)
+            self.assertIn("not a regular file", fifo_py_run.stderr)
             self.assertFalse((d / "r4-m3-fifo-out").exists())
 
             fifo_wf_ws = d / "r4-m3-fifo-wf-ws"
@@ -2905,6 +2924,233 @@ class V11ReleasePipelineTests(unittest.TestCase):
             )
             self.assertNotEqual(fifo_wf_run.returncode, 0)
             self.assertFalse((fifo_wf_ws / "prior-release-stage").exists())
+
+            # --- PR #161 R5 regressions (M1-M4, L2) ---
+            # R5 M1: Single-pass Gate 5 authentication + comparison reads each site file ONCE (no second traversal)!
+            # Mutating services.yml right after previous_site_root finishes traversal MUST cause refusal!
+            mut_cand_dir = d / "r5-m1-mut-cand"
+            shutil.copytree(site_r2_dir, mut_cand_dir)
+            orig_single_pass = _RP._hash_site_tree_single_pass
+            sp_calls: list[str] = []
+
+            def _sp_mutate_after_prev(site_dir: Path, **kwargs: Any) -> Any:
+                res = orig_single_pass(site_dir, **kwargs)
+                sp_calls.append(kwargs.get("label", ""))
+                if kwargs.get("label") == "--previous-site-root":
+                    # Concurrent mutation to ordinary site file before candidate traversal!
+                    (mut_cand_dir / "services.yml").write_text("svc: mutated-concurrently\n", encoding="utf-8")
+                return res
+
+            _RP._hash_site_tree_single_pass = _sp_mutate_after_prev
+            try:
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "approved candidate head_tree"):
+                    _RP.run_job_b_prime(
+                        site_repo=SITE_REPO,
+                        base_commit=MERGE_COMMIT,
+                        head_commit=HEAD_COMMIT,
+                        head_tree=site_r2_tree,
+                        job_b_prime_run_id="gha-bp-r5-m1-mut",
+                        expected_job_a_run_id="gha-ja-r2-pin",
+                        gate_tools_tendcf_rev=rev1,
+                        base_trust_root_path=tr_p,
+                        trusted_tuf_root_path=tuf_root_p,
+                        site_lock_path=lock2_p,
+                        previous_site_lock_path=lock1_p,
+                        manifest_path=ja_r2 / "job-a-manifest.json",
+                        artifacts_dir=ja_r2,
+                        output_dir=d / "jbp-r5-m1-mut",
+                        attestation_signer=self.att_s,
+                        previous_release_version=1,
+                        previous_release_dir=rel_r1,
+                        previous_hwm=ver_r1.next_high_water_mark,
+                        plugins_toml_path=pl_p,
+                        previous_plugins_toml_path=pl_p,
+                        site_root=mut_cand_dir,
+                        previous_site_root=site_r1_dir,
+                        pin_repos={"tendcf": tendcf_repo},
+                        ceremony_marker_path=cm_r2,
+                        now=NOW,
+                    )
+                self.assertEqual(sp_calls, ["--previous-site-root", "--site-root"])
+            finally:
+                _RP._hash_site_tree_single_pass = orig_single_pass
+
+            # Also verify clean Gate 5 pin-only pass does NOT invoke _verify_pin_only_site_dirs_equal (zero second read)!
+            orig_verify_dirs = _RP._verify_pin_only_site_dirs_equal
+
+            def _forbid_second_pass(*_args: Any, **_kwargs: Any) -> None:
+                raise AssertionError("Gate 5 must not perform a second unauthenticated directory traversal (R5 M1)")
+
+            _RP._verify_pin_only_site_dirs_equal = _forbid_second_pass
+            try:
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=site_r2_tree,
+                    job_b_prime_run_id="gha-bp-r5-m1-single",
+                    expected_job_a_run_id="gha-ja-r2-pin",
+                    gate_tools_tendcf_rev=rev1,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock2_p,
+                    previous_site_lock_path=lock1_p,
+                    manifest_path=ja_r2 / "job-a-manifest.json",
+                    artifacts_dir=ja_r2,
+                    output_dir=d / "jbp-r5-m1-single",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel_r1,
+                    previous_hwm=ver_r1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    site_root=site_r2_dir,
+                    previous_site_root=site_r1_dir,
+                    pin_repos={"tendcf": tendcf_repo},
+                    ceremony_marker_path=cm_r2,
+                    now=NOW,
+                )
+            finally:
+                _RP._verify_pin_only_site_dirs_equal = orig_verify_dirs
+
+            # R5 M2: Metadata budget debited BEFORE reading AND empty signed.targets refused in BOTH stagers!
+            empty_tgt_store = d / "r5-m2-empty-store"
+            shutil.copytree(rel_r1, empty_tgt_store / "current")
+            shutil.copy2(hwm_r1, empty_tgt_store / "hwm.json")
+            tdoc_empty = json.loads((empty_tgt_store / "current" / "targets.json").read_text(encoding="utf-8"))
+            tdoc_empty["signed"]["targets"] = {}
+            (empty_tgt_store / "current" / "targets.json").write_bytes(_TUF.jcs_bytes(tdoc_empty))
+            # 1. Empty target map with tight 32-byte cap -> REFUSED with zero bytes staged!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "exceeds 32 bytes|budget"):
+                _RP.stage_prior_release_nofollow(empty_tgt_store, d / "r5-m2-py-32", max_total_bytes=32)
+            self.assertFalse((d / "r5-m2-py-32").exists())
+            # 2. Empty target map even with full 2 GiB cap -> REFUSED!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "empty signed.targets"):
+                _RP.stage_prior_release_nofollow(empty_tgt_store, d / "r5-m2-py-empty")
+            self.assertFalse((d / "r5-m2-py-empty").exists())
+            # 3. Workflow snippet with 32-byte cap and empty targets -> REFUSED with zero bytes staged!
+            wf_32_code = wf_stage_code.replace("MAX_STAGE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024", "MAX_STAGE_TOTAL_BYTES = 32")
+            m2_wf_ws = d / "r5-m2-wf-ws"
+            m2_wf_ws.mkdir()
+            shutil.copytree(empty_tgt_store, m2_wf_ws / "release-store")
+            m2_wf_32 = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", wf_32_code],
+                cwd=m2_wf_ws,
+                env=wf_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(m2_wf_32.returncode, 0)
+            self.assertFalse((m2_wf_ws / "prior-release-stage").exists())
+            m2_wf_empty = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", wf_stage_code],
+                cwd=m2_wf_ws,
+                env=wf_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(m2_wf_empty.returncode, 0)
+            self.assertIn("empty signed.targets", m2_wf_empty.stderr)
+            self.assertFalse((m2_wf_ws / "prior-release-stage").exists())
+
+            # R5 M3: Post-rename parent-dir fsync EIO in stage_prior_release_nofollow MUST roll back published dir
+            # so destination does not linger AND an immediate retry succeeds cleanly!
+            m3_retry_stage = d / "r5-m3-retry-stage"
+            orig_stage_fsync = _RP._TUF._durable_fsync_fd
+            orig_os_rename = os.rename
+            saw_stage_rename = False
+
+            def _track_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+                nonlocal saw_stage_rename
+                if dst == m3_retry_stage.name:
+                    saw_stage_rename = True
+                return orig_os_rename(src, dst, *args, **kwargs)
+
+            injected_post_rename_eio = False
+
+            def _fail_post_rename_parent_fsync(fd: int) -> None:
+                nonlocal injected_post_rename_eio
+                if saw_stage_rename and not injected_post_rename_eio:
+                    injected_post_rename_eio = True
+                    raise OSError(_errno.EIO, "simulated post-rename stage parent fsync EIO")
+                return orig_stage_fsync(fd)
+
+            os.rename = _track_rename  # type: ignore[assignment]
+            _RP._TUF._durable_fsync_fd = _fail_post_rename_parent_fsync
+            try:
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "durable directory fsync failed after publishing"):
+                    _RP.stage_prior_release_nofollow(big_tree_dir, m3_retry_stage)
+                self.assertTrue(saw_stage_rename and injected_post_rename_eio)
+                self.assertFalse(m3_retry_stage.exists(), "un-durable post-rename stage must be rolled back")
+            finally:
+                os.rename = orig_os_rename  # type: ignore[assignment]
+                _RP._TUF._durable_fsync_fd = orig_stage_fsync
+            # Immediate retry after transient EIO MUST succeed cleanly!
+            retry_ok = _RP.stage_prior_release_nofollow(big_tree_dir, m3_retry_stage)
+            self.assertEqual(retry_ok["prev_tendcf_rev"], rev1)
+            self.assertTrue((m3_retry_stage / "current" / "targets.json").is_file())
+
+            # R5 M4: Direct evaluate_gates_3_to_5 MUST authenticate previous_site_lock_doc's canonical JCS digest!
+            base_tr_obj, _ = _RP.load_trust_root_plugin_free(tr_p)
+            lock1_doc_obj, _, lock1_sha_val = _RP.load_site_lock_plugin_free(lock1_p)
+            lock2_doc_obj, _, lock2_sha_val = _RP.load_site_lock_plugin_free(lock2_p)
+            for supplied_prev_sha in (lock1_sha_val, None):
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "previous_site_lock_doc canonical JCS SHA-256"):
+                    _RP.evaluate_gates_3_to_5(
+                        site_repo=SITE_REPO,
+                        approved_head_commit=HEAD_COMMIT,
+                        head_tree=site_r2_tree,
+                        gate_tools_tendcf_rev=rev1,
+                        base_trust_root=base_tr_obj,
+                        trusted_tuf_root_bytes=tuf_root_p.read_bytes(),
+                        site_lock_doc=lock2_doc_obj,
+                        site_lock_sha256=lock2_sha_val,
+                        manifest_path=ja_r2 / "job-a-manifest.json",
+                        artifacts_dir=ja_r2,
+                        previous_release_version=1,
+                        previous_release_dir=rel_r1,
+                        previous_hwm=ver_r1.next_high_water_mark,
+                        plugins_toml_path=pl_p,
+                        previous_plugins_toml_path=pl_p,
+                        site_root=site_r2_dir,
+                        previous_site_root=site_r1_dir,
+                        pin_repos={"tendcf": tendcf_repo},
+                        previous_site_lock_doc=lock2_doc_obj,  # WRONG doc paired with valid/None digest!
+                        previous_site_lock_sha256=supplied_prev_sha,
+                        ceremony_marker_path=cm_r2,
+                        now=NOW,
+                    )
+
+            # R5 L2: Empty host (`targets/.goal.json`) and overlength host (`129` chars) MUST be refused by BOTH stagers!
+            for bad_label, bad_goal_tpath in (
+                ("empty-host", "targets/.goal.json"),
+                ("overlength-host", f"targets/{'a' * 129}.goal.json"),
+            ):
+                bad_g_store = d / f"r5-l2-{bad_label}-store"
+                shutil.copytree(rel_r1, bad_g_store / "current")
+                shutil.copy2(hwm_r1, bad_g_store / "hwm.json")
+                g_raw = b'{"schema_version":11}'
+                g_sha = hashlib.sha256(g_raw).hexdigest()
+                (bad_g_store / "current" / bad_goal_tpath).write_bytes(g_raw)
+                tdoc_bg = json.loads((bad_g_store / "current" / "targets.json").read_text(encoding="utf-8"))
+                tdoc_bg["signed"]["targets"][bad_goal_tpath] = {"length": len(g_raw), "hashes": {"sha256": g_sha}}
+                (bad_g_store / "current" / "targets.json").write_bytes(_TUF.jcs_bytes(tdoc_bg))
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "outside canonical TUF grammar"):
+                    _RP.stage_prior_release_nofollow(bad_g_store, d / f"r5-l2-{bad_label}-py-out")
+                self.assertFalse((d / f"r5-l2-{bad_label}-py-out").exists())
+                bg_wf_ws = d / f"r5-l2-{bad_label}-wf-ws"
+                bg_wf_ws.mkdir()
+                shutil.copytree(bad_g_store, bg_wf_ws / "release-store")
+                bg_wf_run = subprocess.run(
+                    [sys.executable, "-I", "-S", "-c", wf_stage_code],
+                    cwd=bg_wf_ws,
+                    env=wf_env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(bg_wf_run.returncode, 0)
+                self.assertIn("outside canonical TUF grammar", bg_wf_run.stderr)
+                self.assertFalse((bg_wf_ws / "prior-release-stage").exists())
 
 
 if __name__ == "__main__":

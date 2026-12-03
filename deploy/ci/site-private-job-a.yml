@@ -179,6 +179,9 @@ jobs:
           SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
           BLOB_RE = re.compile(r"^targets/blobs/sha256-([0-9a-f]{64})\Z")
           TREE_RE = re.compile(r"^targets/trees/sha256-([0-9a-f]{64})\.tar\Z")
+          TARGET_PATH_RE = re.compile(
+              r"^targets/(?:policy-tree\.tar|[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.goal\.json|blobs/sha256-[0-9a-f]{64}|trees/sha256-[0-9a-f]{64}\.tar)\Z"
+          )
           MAX_META_BYTES = 16 * 1024 * 1024
           MAX_BLOB_BYTES = 16 * 1024 * 1024
           MAX_TREE_BYTES = 512 * 1024 * 1024
@@ -189,11 +192,9 @@ jobs:
           WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
           def target_bounds(tpath, meta):
-              if not isinstance(tpath, str) or not tpath.startswith("targets/"):
-                  sys.exit(f"REFUSED: unsafe prior target path {tpath!r}")
+              if not isinstance(tpath, str) or not TARGET_PATH_RE.match(tpath):
+                  sys.exit(f"REFUSED: prior target path outside canonical TUF grammar: {tpath!r}")
               parts = tuple(tpath.split("/"))
-              if any(not p or p in (".", "..") or "\\" in p or "\x00" in p for p in parts):
-                  sys.exit(f"REFUSED: unsafe prior target path {tpath!r}")
               if not isinstance(meta, dict):
                   sys.exit(f"REFUSED: prior targets.json entry {tpath!r} must be an object")
               dlen = meta.get("length")
@@ -220,11 +221,9 @@ jobs:
                   if dlen < 1 or dlen > MAX_TARGET_BYTES:
                       sys.exit(f"REFUSED: prior policy target {tpath!r} length {dlen} exceeds {MAX_TARGET_BYTES}")
                   return parts, dlen, dsha
-              if tpath.endswith(".goal.json") and len(parts) == 2:
-                  if dlen < 1 or dlen > MAX_META_BYTES:
-                      sys.exit(f"REFUSED: prior goal {tpath!r} length {dlen} exceeds {MAX_META_BYTES}")
-                  return parts, dlen, dsha
-              sys.exit(f"REFUSED: unrecognized prior target path {tpath!r}")
+              if dlen < 1 or dlen > MAX_META_BYTES:
+                  sys.exit(f"REFUSED: prior goal {tpath!r} length {dlen} exceeds {MAX_META_BYTES}")
+              return parts, dlen, dsha
 
           def read_reg(root_fd, parts, label, max_bytes):
               if not parts or any(not p or p in (".", "..") or "/" in p or "\\" in p or "\x00" in p for p in parts):
@@ -382,7 +381,20 @@ jobs:
                   sys.exit("REFUSED: release-store/hwm.json must be a regular non-symlink file (M3)")
               cur_fd = os.open("current", DIR_FLAGS, dir_fd=store_fd)
               assert_no_symlinks(cur_fd, "release-store/current")
-              targets_raw = read_reg(cur_fd, ("targets.json",), "release-store/current/targets.json", MAX_META_BYTES)
+              remaining_budget = MAX_STAGE_TOTAL_BYTES
+
+              def debit_meta(root_fd, parts, label):
+                  global remaining_budget
+                  cap = min(MAX_META_BYTES, remaining_budget)
+                  if cap <= 0:
+                      sys.exit(f"REFUSED: prior-release total staging budget ({MAX_STAGE_TOTAL_BYTES}) exhausted before {label}")
+                  data = read_reg(root_fd, parts, label, cap)
+                  remaining_budget -= len(data)
+                  if remaining_budget < 0:
+                      sys.exit(f"REFUSED: prior-release total staging budget ({MAX_STAGE_TOTAL_BYTES}) exceeded at {label}")
+                  return data
+
+              targets_raw = debit_meta(cur_fd, ("targets.json",), "release-store/current/targets.json")
               tdoc = json.loads(targets_raw.decode("utf-8"))
               signed = tdoc.get("signed", {}) if isinstance(tdoc, dict) else {}
               custom = signed.get("custom", {}) if isinstance(signed, dict) else {}
@@ -397,18 +409,21 @@ jobs:
               if not isinstance(prev_site_tree, str) or not GIT_RE.match(prev_site_tree):
                   sys.exit("REFUSED: prior targets.json missing valid custom.site_private_tree")
               meta_staged = [
-                  (("hwm.json",), read_reg(store_fd, ("hwm.json",), "release-store/hwm.json", MAX_META_BYTES)),
-                  (("current", "timestamp.json"), read_reg(cur_fd, ("timestamp.json",), "release-store/current/timestamp.json", MAX_META_BYTES)),
-                  (("current", "snapshot.json"), read_reg(cur_fd, ("snapshot.json",), "release-store/current/snapshot.json", MAX_META_BYTES)),
+                  (("hwm.json",), debit_meta(store_fd, ("hwm.json",), "release-store/hwm.json")),
+                  (("current", "timestamp.json"), debit_meta(cur_fd, ("timestamp.json",), "release-store/current/timestamp.json")),
+                  (("current", "snapshot.json"), debit_meta(cur_fd, ("snapshot.json",), "release-store/current/snapshot.json")),
                   (("current", "targets.json"), targets_raw),
               ]
               for entry in sorted(os.listdir(cur_fd)):
                   if ROOT_RE.match(entry):
-                      meta_staged.append((("current", entry), read_reg(cur_fd, (entry,), f"release-store/current/{entry}", MAX_META_BYTES)))
+                      meta_staged.append((("current", entry), debit_meta(cur_fd, (entry,), f"release-store/current/{entry}")))
               tmap = signed.get("targets", {})
-              if not isinstance(tmap, dict):
-                  sys.exit("REFUSED: prior targets.json missing signed.targets")
-              declared_total = sum(len(b) for _, b in meta_staged)
+              if not isinstance(tmap, dict) or not tmap:
+                  sys.exit("REFUSED: prior targets.json missing or empty signed.targets")
+              meta_total = sum(len(b) for _, b in meta_staged)
+              if meta_total > MAX_STAGE_TOTAL_BYTES:
+                  sys.exit(f"REFUSED: prior-release metadata bytes ({meta_total}) exceed cap ({MAX_STAGE_TOTAL_BYTES})")
+              declared_total = meta_total
               target_plan = []
               for tpath, meta in sorted(tmap.items()):
                   parts, dlen, dsha = target_bounds(tpath, meta)
