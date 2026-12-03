@@ -28,7 +28,7 @@ import os
 import re
 import stat
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -965,9 +965,9 @@ def read_foreign_services(
         os.close(root_fd)
 
 
-@dataclass(frozen=True)
+@dataclass
 class ForeignOverrideInputs:
-    """Bounded in-memory foreign recipe bytes from a local `--override-input` checkout."""
+    """Bounded in-memory foreign recipe bytes + pinned content dir_fd from a local `--override-input` checkout."""
 
     services_path: Path | None
     services_bytes: bytes | None
@@ -976,6 +976,18 @@ class ForeignOverrideInputs:
     ignored_private: tuple[str, ...]
     root_dir: Path
     base_rel_prefix: str = ""
+    content_dir: Path | None = None
+    content_dir_fd: int | None = None
+    _fd_closed: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def close(self) -> None:
+        """Close the pinned `content_dir_fd` once (idempotent)."""
+        if self.content_dir_fd is not None and not self._fd_closed:
+            self._fd_closed = True
+            try:
+                os.close(self.content_dir_fd)
+            except OSError:
+                pass
 
 
 def _inspect_foreign_optional_file_fd(
@@ -1099,8 +1111,11 @@ def read_foreign_inputs(
         svc_bytes: bytes | None = None
         us_path: Path | None = None
         us_bytes: bytes | None = None
+        pinned_content_fd: int | None = None
+        content_dir: Path
         if has_any_root:
             base_prefix = ""
+            content_dir = root_resolved
             if has_root_svc:
                 svc_path = root_resolved / "services.yml"
                 svc_bytes = _read_leaf_from_dir_fd(
@@ -1111,9 +1126,11 @@ def read_foreign_inputs(
                 us_bytes = _read_leaf_from_dir_fd(
                     root_fd, "user-scope.yml", display_path=us_path, label=f"--override-input {namespace!r}", max_bytes=max_bytes
                 )
+                pinned_content_fd = os.dup(root_fd)
         else:
             assert sub_fd is not None
             base_prefix = "site"
+            content_dir = sub_display
             if has_sub_svc:
                 svc_path = sub_display / "services.yml"
                 svc_bytes = _read_leaf_from_dir_fd(
@@ -1124,6 +1141,7 @@ def read_foreign_inputs(
                 us_bytes = _read_leaf_from_dir_fd(
                     sub_fd, "user-scope.yml", display_path=us_path, label=f"--override-input {namespace!r}", max_bytes=max_bytes
                 )
+                pinned_content_fd = os.dup(sub_fd)
 
         return ForeignOverrideInputs(
             services_path=svc_path,
@@ -1133,6 +1151,8 @@ def read_foreign_inputs(
             ignored_private=tuple(ignored),
             root_dir=root_resolved,
             base_rel_prefix=base_prefix,
+            content_dir=content_dir,
+            content_dir_fd=pinned_content_fd,
         )
     finally:
         if sub_fd is not None:

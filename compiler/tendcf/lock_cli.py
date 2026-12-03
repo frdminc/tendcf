@@ -174,6 +174,19 @@ def _open_lock_and_cache(
             os.close(site_root_fd)
 
 
+def _format_verified_recipe_paths(
+    services_path: Path | str | None,
+    user_scope_path: Path | str | None,
+) -> str:
+    """Format present foreign recipe paths cleanly for human output (never rendering 'None')."""
+    parts: list[str] = []
+    if services_path is not None:
+        parts.append(str(services_path))
+    if user_scope_path is not None:
+        parts.append(str(user_scope_path))
+    return ", ".join(parts) if parts else "(none)"
+
+
 def cmd_lock_verify(args: argparse.Namespace) -> int:
     try:
         with _open_lock_and_cache(args) as (site_lock, input_cache, tendcf, schemas, _, _):
@@ -254,9 +267,12 @@ def cmd_lock_verify(args: argparse.Namespace) -> int:
         print(f"site.lock: {site_lock.path} (sha256:{site_lock.sha256})")
         print(f"input_cache: {input_cache}")
         for row in verified_rows:
+            recipe_summary = _format_verified_recipe_paths(
+                row.get("services_path"), row.get("user_scope_path")
+            )
             print(
                 f"  OK {row['namespace']} ({row['input_name']}) "
-                f"rev={row['rev'][:12]} tree={row['tree'][:12]} -> {row['services_path']}"
+                f"rev={row['rev'][:12]} tree={row['tree'][:12]} -> {recipe_summary}"
             )
         for err in errors:
             print(f"  FAIL: {err}", file=sys.stderr)
@@ -309,29 +325,30 @@ def cmd_lock_cache_input(args: argparse.Namespace) -> int:
 
     cached_dir = input_cache / verified.tree
     if args.json:
-        json.dump(
-            {
-                "ok": True,
-                "site_lock": str(site_lock.path),
-                "site_lock_sha256": site_lock.sha256,
-                "namespace": verified.namespace,
-                "input_name": verified.input_name,
-                "rev": verified.rev,
-                "tree": verified.tree,
-                "cached_dir": str(cached_dir),
-                "services_path": str(verified.services_path),
-                "verify_ref": bool(args.verify_ref),
-                "ignored_private_files": list(verified.ignored_private_files),
-            },
-            sys.stdout,
-            indent=2,
-            sort_keys=True,
-        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "site_lock": str(site_lock.path),
+            "site_lock_sha256": site_lock.sha256,
+            "namespace": verified.namespace,
+            "input_name": verified.input_name,
+            "rev": verified.rev,
+            "tree": verified.tree,
+            "cached_dir": str(cached_dir),
+            "services_path": str(verified.services_path) if verified.services_path is not None else None,
+            "verify_ref": bool(args.verify_ref),
+            "ignored_private_files": list(verified.ignored_private_files),
+        }
+        if verified.user_scope_path is not None:
+            payload["user_scope_path"] = str(verified.user_scope_path)
+        json.dump(payload, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")
     else:
+        recipe_summary = _format_verified_recipe_paths(
+            verified.services_path, verified.user_scope_path
+        )
         print(
             f"cached foreign input {verified.namespace!r} ({verified.input_name}) "
-            f"rev={verified.rev[:12]} tree={verified.tree} -> {cached_dir}"
+            f"rev={verified.rev[:12]} tree={verified.tree} -> {cached_dir} ({recipe_summary})"
         )
     return 0
 

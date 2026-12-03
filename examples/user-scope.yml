@@ -1,3 +1,10 @@
+# Example instance — validates against schema/user-scope.schema.json.
+#
+# This is a runnable FIXTURE, not site data. It holds no real facts or secrets:
+# its referenced blob (`blobs/mcp-lazy`) and artifact-tree (`trees/ade-skills`)
+# are minimal placeholder fixtures so `tendcf compile` can package this example
+# directly as a regression check.
+
 contract_version: 1
 
 domains:

@@ -50,7 +50,7 @@ from typing import Any
 
 from . import __version__
 from .compile import SUPERVISORS, CompileError, HostSpec, compile_host
-from .user_scope import UserScopeError, parse_user_home_flags
+from .user_scope import UserScopeError, atomic_write_rel_nofollow, parse_user_home_flags
 from .import_verdict import (
     ImportVerdictError,
     load_import_verdicts,
@@ -521,6 +521,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
     )
     site_root_fd: int | None = None
     model_dir_fd: int | None = None
+    explicit_us_dir_fd: int | None = None
     site_root_resolved: Path | None = None
     try:
         if use_workspace:
@@ -798,12 +799,25 @@ def cmd_compile(args: argparse.Namespace) -> int:
                         allow_doc_shortcut=True,
                     )
 
-                # Load optional user-scope.yml (explicit --user-scope or anchored in model_dir_fd).
+                # Load optional user-scope.yml (explicit --user-scope pinned by parent dir_fd, or anchored in model_dir_fd).
                 if args.user_scope is not None:
-                    us_path = Path(args.user_scope)
-                    model.user_scope = yaml_plugin.load_document(us_path)
-                    model.user_scope_root = us_path.resolve(strict=False).parent
-                    model.user_scope_dir_fd = None
+                    us_path = Path(args.user_scope).expanduser()
+                    if not us_path.name or us_path.name in (".", ".."):
+                        raise LockfileError(f"invalid --user-scope path: {us_path}")
+                    explicit_us_dir_fd, us_parent_resolved = open_trusted_dir_fd(
+                        us_path.parent, label="--user-scope parent directory", nofollow=False
+                    )
+                    us_display = us_parent_resolved / us_path.name
+                    raw_us = read_regular_file_from_dir_fd(
+                        explicit_us_dir_fd,
+                        us_path.name,
+                        display_path=us_display,
+                        label="Site Model --user-scope",
+                        max_bytes=None,
+                    )
+                    model.user_scope = yaml_plugin.load_document_bytes(us_display, raw_us)
+                    model.user_scope_root = us_parent_resolved
+                    model.user_scope_dir_fd = explicit_us_dir_fd
                 elif model_dir_fd is not None and site is not None:
                     dir_entries = os.listdir(model_dir_fd)
                     us_exact = "user-scope.yml" in dir_entries
@@ -940,52 +954,14 @@ def cmd_compile(args: argparse.Namespace) -> int:
             print(f"tendcf: {len(exc.findings)} finding(s); no goal file written", file=sys.stderr)
             return 1
     finally:
+        if explicit_us_dir_fd is not None:
+            os.close(explicit_us_dir_fd)
         if model_dir_fd is not None and model_dir_fd != site_root_fd:
             os.close(model_dir_fd)
         if site_root_fd is not None:
             os.close(site_root_fd)
     for d in result.diagnostics:
         print(f"tendcf: note: {d}", file=sys.stderr)
-
-    if args.emit_artifacts is not None:
-        emit_root = Path(args.emit_artifacts)
-        try:
-            if emit_root.is_symlink():
-                raise OSError(f"--emit-artifacts directory must not be a symlink: {emit_root}")
-            emit_root.mkdir(parents=True, exist_ok=True)
-            for rel_art, art_bytes in (
-                *sorted(result.blobs.items()),
-                *sorted(result.trees.items()),
-            ):
-                dest_art = emit_root / rel_art
-                dest_art.parent.mkdir(parents=True, exist_ok=True)
-                fd_tmp, tmp_path = tempfile.mkstemp(
-                    prefix=f".{dest_art.name}.", suffix=".tmp", dir=os.fspath(dest_art.parent)
-                )
-                try:
-                    os.fchmod(fd_tmp, 0o644)
-                    view = memoryview(art_bytes)
-                    written = 0
-                    while written < len(view):
-                        n_wr = os.write(fd_tmp, view[written:])
-                        if n_wr <= 0:
-                            raise OSError("short write returning 0 bytes")
-                        written += n_wr
-                    os.fsync(fd_tmp)
-                    os.close(fd_tmp)
-                    fd_tmp = -1
-                    os.replace(tmp_path, os.fspath(dest_art))
-                except BaseException:
-                    if fd_tmp >= 0:
-                        os.close(fd_tmp)
-                    try:
-                        os.unlink(tmp_path)
-                    except OSError:
-                        pass
-                    raise
-        except OSError as exc:
-            print(f"tendcf: ERROR: cannot write --emit-artifacts to {emit_root}: {exc}", file=sys.stderr)
-            return 2
 
     out = result.canonical
     if args.project:
@@ -1002,10 +978,51 @@ def cmd_compile(args: argparse.Namespace) -> int:
             print(f"tendcf: ERROR: {exc}", file=sys.stderr)
             return 2
         try:
-            out = projector.project(json.loads(result.canonical))
+            goal_obj = json.loads(result.canonical)
+            if result.blobs or result.trees:
+                dry_run_root = "/var/db/tendcf"
+                staged_blobs = {
+                    f"sha256:{rel.rsplit('sha256-', 1)[1]}": f"{dry_run_root}/blobs/{rel.rsplit('/', 1)[1]}"
+                    for rel in sorted(result.blobs.keys())
+                }
+                staged_trees = {
+                    f"sha256:{rel.rsplit('sha256-', 1)[1].removesuffix('.tar')}": (
+                        f"{dry_run_root}/generations/{rel.rsplit('/', 1)[1].removesuffix('.tar')}"
+                    )
+                    for rel in sorted(result.trees.keys())
+                }
+                out = projector.project(
+                    goal_obj,
+                    staged_root=dry_run_root,
+                    staged_blobs=staged_blobs,
+                    staged_trees=staged_trees,
+                )
+            else:
+                out = projector.project(goal_obj)
         except projector.ProjectionRefused as exc:
             print(f"tendcf: REFUSED by tendcf projector: {exc}", file=sys.stderr)
             return 1
+
+    if args.emit_artifacts is not None:
+        emit_root = Path(args.emit_artifacts)
+        try:
+            try:
+                st_emit = os.lstat(emit_root)
+            except FileNotFoundError:
+                emit_root.mkdir(parents=True, exist_ok=True)
+            else:
+                if stat.S_ISLNK(st_emit.st_mode):
+                    raise OSError(f"--emit-artifacts directory must not be a symlink: {emit_root}")
+                if not stat.S_ISDIR(st_emit.st_mode):
+                    raise OSError(f"--emit-artifacts target is not a directory: {emit_root}")
+            for rel_art, art_bytes in (
+                *sorted(result.blobs.items()),
+                *sorted(result.trees.items()),
+            ):
+                atomic_write_rel_nofollow(emit_root, rel_art, art_bytes, mode=0o644)
+        except OSError as exc:
+            print(f"tendcf: ERROR: cannot write --emit-artifacts to {emit_root}: {exc}", file=sys.stderr)
+            return 2
 
     if args.output is not None:
         Path(args.output).write_bytes(out)

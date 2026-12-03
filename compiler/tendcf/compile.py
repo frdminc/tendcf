@@ -17,6 +17,7 @@ Per `docs/architecture/plugin-layout.md` §4 (D46 Step 4):
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import re
 import unicodedata
@@ -879,7 +880,15 @@ def _compose_foreign_inputs(
     tendcf_root: Path | None,
     input_cache: Path | None = None,
     nofollow_input_cache: bool = False,
-) -> tuple[SiteModel, list[str], tuple[str, ...], tuple[tuple[str, str], ...], dict[int, UserScopeSource]]:
+    close_stack: contextlib.ExitStack | None = None,
+) -> tuple[
+    SiteModel,
+    list[str],
+    tuple[str, ...],
+    tuple[tuple[str, str], ...],
+    dict[int, UserScopeSource],
+    dict[int, str],
+]:
     """Compose foreign `services.yml` and optional `user-scope.yml` inputs into a fresh SiteModel.
 
     Handles both:
@@ -910,7 +919,7 @@ def _compose_foreign_inputs(
     """
     has_locked_foreign = isinstance(site_lock, SiteLock) and bool(site_lock.foreign_by_namespace)
     if not overrides and not has_locked_foreign:
-        return model, [], (), (), {}
+        return model, [], (), (), {}, {}
 
     if site_lock is None:
         raise CompileError(
@@ -1013,12 +1022,14 @@ def _compose_foreign_inputs(
     merged_us_domains: dict[str, Any] = copy.deepcopy(private_us_data.get("domains") or {})
     merged_us_bundles: dict[str, Any] = {}
     us_bundle_origins: dict[str, str] = {}
+    us_tree_origins: dict[tuple[str, str], tuple[str, str]] = {}  # (domain, rendered_tree_name) -> (origin_key, where)
     merged_us_trees: list[dict[str, Any]] = []
     merged_us_files: list[dict[str, Any]] = []
     merged_us_symlinks: list[dict[str, Any]] = []
     merged_us_link_writers: list[dict[str, Any]] = []
     merged_us_sources: dict[int, tuple[Path, int | None]] = {}
     us_entry_sources: dict[int, UserScopeSource] = {}
+    us_entry_origins: dict[int, str] = {}
     has_any_user_scope = model.user_scope is not None
 
     if model.user_scope is not None:
@@ -1033,12 +1044,20 @@ def _compose_foreign_inputs(
         ):
             for rec in private_us_data.get(kind_key) or []:
                 rec_copy = copy.deepcopy(rec)
+                rec_where = model.user_scope.where(rec)
                 merged_us_sources[id(rec_copy)] = (
                     model.user_scope.path,
                     model.user_scope.line_of(rec),
                 )
                 if private_us_source is not None:
                     us_entry_sources[id(rec_copy)] = private_us_source
+                if kind_key in ("artifact_trees", "symlinks"):
+                    us_entry_origins[id(rec_copy)] = "private"
+                if kind_key == "artifact_trees" and isinstance(rec_copy, dict):
+                    pdom = rec_copy.get("domain")
+                    ptname = rec_copy.get("name")
+                    if isinstance(pdom, str) and isinstance(ptname, str):
+                        us_tree_origins.setdefault((pdom, ptname), ("private", rec_where))
                 target_list.append(rec_copy)
 
     diagnostics: list[str] = []
@@ -1059,6 +1078,11 @@ def _compose_foreign_inputs(
         try:
             if ov is not None:
                 ov_in = read_foreign_inputs(ov.path, namespace=ns)
+                if ov_in.content_dir_fd is not None:
+                    if close_stack is not None:
+                        close_stack.callback(ov_in.close)
+                    else:
+                        ov_in.close()
                 foreign_services_path = ov_in.services_path
                 raw_bytes = ov_in.services_bytes
                 foreign_us_path = ov_in.user_scope_path
@@ -1067,8 +1091,9 @@ def _compose_foreign_inputs(
                 if raw_us_bytes is not None:
                     foreign_us_source = UserScopeSource(
                         label=origin_tag,
-                        root_dir=ov_in.root_dir,
-                        base_rel_prefix=ov_in.base_rel_prefix,
+                        root_dir=ov_in.content_dir or ov_in.root_dir,
+                        root_fd=ov_in.content_dir_fd if close_stack is not None else None,
+                        base_rel_prefix="" if (close_stack is not None and ov_in.content_dir_fd is not None) else ov_in.base_rel_prefix,
                     )
             else:
                 if input_cache is None:
@@ -1360,10 +1385,12 @@ def _compose_foreign_inputs(
                     us_bundle_origins[ns_bundle] = bwhere
                     us_bundle_map[bname] = ns_bundle
 
-                us_tree_map: dict[str, str] = {}
+                us_origin_key = f"foreign:{ns}"
+                us_tree_map: dict[tuple[str, str], str] = {}
                 for trec in fus.get("artifact_trees") or []:
                     twhere = foreign_us_doc.where(trec)
                     raw_tname = trec["name"]
+                    tdom = trec["domain"]
                     ns_tname = f"{ns}--{raw_tname}"
                     if len(ns_tname) > MAX_IDENTIFIER_LENGTH:
                         errors.append(
@@ -1372,6 +1399,16 @@ def _compose_foreign_inputs(
                         )
                         us_bundle_errs = True
                         continue
+                    existing_tree = us_tree_origins.get((tdom, ns_tname))
+                    if existing_tree is not None and existing_tree[0] != us_origin_key:
+                        errors.append(
+                            f"{twhere}: {origin_tag} namespaced artifact_tree {ns_tname!r} in domain {tdom!r} "
+                            f"collides with existing artifact_tree from {existing_tree[0]} ({existing_tree[1]}). "
+                            "Resolution: rename one of the colliding artifact_trees or change the foreign input's namespace"
+                        )
+                        us_bundle_errs = True
+                        continue
+                    us_tree_origins.setdefault((tdom, ns_tname), (us_origin_key, twhere))
                     tcopy = copy.deepcopy(trec)
                     tcopy["name"] = ns_tname
                     for hname in tcopy.get("hosts") or []:
@@ -1379,8 +1416,9 @@ def _compose_foreign_inputs(
                     merged_us_sources[id(tcopy)] = (foreign_us_path, foreign_us_doc.line_of(trec))
                     if foreign_us_source is not None:
                         us_entry_sources[id(tcopy)] = foreign_us_source
+                    us_entry_origins[id(tcopy)] = us_origin_key
                     merged_us_trees.append(tcopy)
-                    us_tree_map[raw_tname] = ns_tname
+                    us_tree_map[(tdom, raw_tname)] = ns_tname
 
                 if us_bundle_errs:
                     ns_had_error = True
@@ -1422,20 +1460,22 @@ def _compose_foreign_inputs(
                             tgt = scopy.get("target")
                             if isinstance(tgt, dict) and "tree" in tgt:
                                 raw_tid = tgt["tree"]
-                                if raw_tid not in us_tree_map:
+                                sdom = scopy["domain"]
+                                if (sdom, raw_tid) not in us_tree_map:
                                     errors.append(
-                                        f"{swhere}: {origin_tag} symlink references artifact_tree {raw_tid!r}, "
-                                        f"which is not declared in {foreign_us_path} "
-                                        "(foreign symlinks cannot reference private artifact_trees)"
+                                        f"{swhere}: {origin_tag} symlink references artifact_tree {raw_tid!r} "
+                                        f"in domain {sdom!r}, which is not declared in {foreign_us_path} "
+                                        "(foreign symlinks cannot reference private or cross-domain artifact_trees)"
                                     )
                                     continue
-                                scopy["target"]["tree"] = us_tree_map[raw_tid]
+                                scopy["target"]["tree"] = us_tree_map[(sdom, raw_tid)]
                         for hname in scopy.get("hosts") or []:
                             lbl = scopy.get("path") or scopy.get("home_path") or "<symlink>"
                             foreign_host_claims.setdefault(hname, []).append((ns, f"symlink:{lbl}", swhere))
                         merged_us_sources[id(scopy)] = (foreign_us_path, foreign_us_doc.line_of(srec))
                         if foreign_us_source is not None:
                             us_entry_sources[id(scopy)] = foreign_us_source
+                        us_entry_origins[id(scopy)] = us_origin_key
                         merged_us_symlinks.append(scopy)
 
                     for lwrec in fus.get("link_writers") or []:
@@ -1535,7 +1575,7 @@ def _compose_foreign_inputs(
         user_scope_root=model.user_scope_root,
         user_scope_dir_fd=model.user_scope_dir_fd,
     )
-    return composed, diagnostics, tuple(substituted), tuple(pinned), us_entry_sources
+    return composed, diagnostics, tuple(substituted), tuple(pinned), us_entry_sources, us_entry_origins
 
 
 def _compose_foreign_overrides(
@@ -1548,7 +1588,7 @@ def _compose_foreign_overrides(
     tendcf_root: Path | None,
 ) -> tuple[SiteModel, list[str], tuple[str, ...]]:
     """Backwards-compatible wrapper for override-only composition."""
-    composed, diagnostics, substituted, _, _ = _compose_foreign_inputs(
+    composed, diagnostics, substituted, _, _, _ = _compose_foreign_inputs(
         model,
         host,
         overrides,
@@ -1588,81 +1628,91 @@ def compile_host(
     if errors and (override_tuple or (site_lock is not None and site_lock.foreign_by_namespace)):
         raise CompileError(errors)
 
-    effective_model, comp_diag, substituted_inputs, pinned_inputs, us_entry_sources = _compose_foreign_inputs(
-        model,
-        host,
-        override_tuple,
-        site_lock,
-        schemas,
-        tendcf_root=tendcf_root,
-        input_cache=input_cache,
-        nofollow_input_cache=nofollow_input_cache,
-    )
-    diagnostics += comp_diag
-    if pinned_inputs:
-        assert site_lock is not None
-        pinned_summary = ", ".join(f"{ns}@{tree[:12]}" for ns, tree in pinned_inputs)
-        diagnostics.append(
-            f"verified pinned foreign input(s) [{pinned_summary}] from offline input cache "
-            f"against site.lock sha256:{site_lock.sha256}"
+    with contextlib.ExitStack() as fd_stack:
+        (
+            effective_model,
+            comp_diag,
+            substituted_inputs,
+            pinned_inputs,
+            us_entry_sources,
+            us_entry_origins,
+        ) = _compose_foreign_inputs(
+            model,
+            host,
+            override_tuple,
+            site_lock,
+            schemas,
+            tendcf_root=tendcf_root,
+            input_cache=input_cache,
+            nofollow_input_cache=nofollow_input_cache,
+            close_stack=fd_stack,
         )
-    if override_tuple:
-        assert site_lock is not None
-        diagnostics.append(
-            f"TAINTED (not releasable): dev-only --override-input active "
-            f"({format_overrides_summary(override_tuple)}); substituted foreign services.yml"
-            f"{'/user-scope.yml' if effective_model.user_scope is not None else ''} "
-            f"for [{', '.join(substituted_inputs)}] against site.lock sha256:{site_lock.sha256}"
-        )
+        diagnostics += comp_diag
+        if pinned_inputs:
+            assert site_lock is not None
+            pinned_summary = ", ".join(f"{ns}@{tree[:12]}" for ns, tree in pinned_inputs)
+            diagnostics.append(
+                f"verified pinned foreign input(s) [{pinned_summary}] from offline input cache "
+                f"against site.lock sha256:{site_lock.sha256}"
+            )
+        if override_tuple:
+            assert site_lock is not None
+            diagnostics.append(
+                f"TAINTED (not releasable): dev-only --override-input active "
+                f"({format_overrides_summary(override_tuple)}); substituted foreign services.yml"
+                f"{'/user-scope.yml' if effective_model.user_scope is not None else ''} "
+                f"for [{', '.join(substituted_inputs)}] against site.lock sha256:{site_lock.sha256}"
+            )
 
-    selected, diag, errs = select_services(effective_model, host)
-    diagnostics += diag
-    errors += errs
-    if host.supervisor in SUPERVISORS:
-        errors += supervisor_refusals(host, selected, tendcf_root=tendcf_root)
-    if errors:
-        raise CompileError(errors)
-
-    errs, diag = conflict_check(effective_model, host, selected)
-    errors += errs
-    diagnostics += diag
-    if errors:
-        raise CompileError(errors)
-
-    doc, errs = render_goal_file(
-        effective_model, host, selected, schema_version, tendcf_root=tendcf_root
-    )
-    errors += errs
-    if errors:
-        raise CompileError(errors)
-
-    compiled_us = CompiledUserScope()
-    if effective_model.user_scope is not None:
-        default_us_source = UserScopeSource(
-            label="private user-scope",
-            root_dir=effective_model.user_scope_root or effective_model.user_scope.path.parent,
-            root_fd=effective_model.user_scope_dir_fd,
-        )
-        compiled_us, us_errs = compile_user_scope(
-            user_scope_doc=effective_model.user_scope,
-            roles_doc=effective_model.roles,
-            host_name=host.name,
-            host_platform=host.platform,
-            host_supervisor=host.supervisor,
-            host_users=host.users,
-            default_source=default_us_source,
-            entry_sources=us_entry_sources,
-        )
-        diagnostics.extend(compiled_us.diagnostics)
-        errors.extend(us_errs)
+        selected, diag, errs = select_services(effective_model, host)
+        diagnostics += diag
+        errors += errs
+        if host.supervisor in SUPERVISORS:
+            errors += supervisor_refusals(host, selected, tendcf_root=tendcf_root)
         if errors:
             raise CompileError(errors)
-        for dom_name, dom_doc in compiled_us.domains.items():
-            if dom_name in doc["domains"]:
-                raise CompileError(
-                    [f"user-scope domain {dom_name!r} collides with an existing goal-file domain"]
-                )
-            doc["domains"][dom_name] = dom_doc
+
+        errs, diag = conflict_check(effective_model, host, selected)
+        errors += errs
+        diagnostics += diag
+        if errors:
+            raise CompileError(errors)
+
+        doc, errs = render_goal_file(
+            effective_model, host, selected, schema_version, tendcf_root=tendcf_root
+        )
+        errors += errs
+        if errors:
+            raise CompileError(errors)
+
+        compiled_us = CompiledUserScope()
+        if effective_model.user_scope is not None:
+            default_us_source = UserScopeSource(
+                label="private user-scope",
+                root_dir=effective_model.user_scope_root or effective_model.user_scope.path.parent,
+                root_fd=effective_model.user_scope_dir_fd,
+            )
+            compiled_us, us_errs = compile_user_scope(
+                user_scope_doc=effective_model.user_scope,
+                roles_doc=effective_model.roles,
+                host_name=host.name,
+                host_platform=host.platform,
+                host_supervisor=host.supervisor,
+                host_users=host.users,
+                default_source=default_us_source,
+                entry_sources=us_entry_sources,
+                entry_origins=us_entry_origins,
+            )
+            diagnostics.extend(compiled_us.diagnostics)
+            errors.extend(us_errs)
+            if errors:
+                raise CompileError(errors)
+            for dom_name, dom_doc in compiled_us.domains.items():
+                if dom_name in doc["domains"]:
+                    raise CompileError(
+                        [f"user-scope domain {dom_name!r} collides with an existing goal-file domain"]
+                    )
+                doc["domains"][dom_name] = dom_doc
 
     bad = _non_nfc(doc)
     if bad:

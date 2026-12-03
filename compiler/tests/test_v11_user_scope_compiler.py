@@ -21,11 +21,19 @@ from tendcf.lockfile import load_site_lock
 from tendcf.release_job_a import ReleaseJobAError, compile_fleet_job_a
 from tendcf.sitemodel import Schemas, SiteModel, load_document, validate_site_model
 from tendcf.user_scope import (
+    MAX_TREE_MEMBERS,
+    MAX_TREE_PATH_COMPONENTS,
     HostUser,
     UserScopeError,
     UserScopeSource,
     build_deterministic_artifact_tree_tar,
+    compile_user_scope,
+    link_writer_conflicts_with_managed_path,
+    link_writers_conflict,
     parse_user_home_flag,
+    validate_canonical_abs_path,
+    validate_link_writer_key,
+    validate_rel_path,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -881,3 +889,1141 @@ def test_parse_user_home_flag_rejects_malformed() -> None:
         parse_user_home_flag("primary=admin:staff:~/admin")
     with pytest.raises(UserScopeError):
         parse_user_home_flag("primary=admin:staff:/Volumes/Disk/admin")
+
+
+def test_r2_h1_foreign_tree_origin_collision_and_domain_scoping(tmp_path: Path) -> None:
+    """H1: cross-origin (domain, tree_name) collision refused before host selection, domain-scoped lookup, and runtime origin guard."""
+    schemas = Schemas(SCHEMA_DIR)
+
+    # Foreign `ade` declares tree `t` on `mac-a` and symlink referencing `t` on `mac-b`.
+    foreign_repo = tmp_path / "foreign-ade"
+    (foreign_repo / "trees" / "ft").mkdir(parents=True)
+    (foreign_repo / "trees" / "ft" / "item.txt").write_text("from-foreign\n", encoding="utf-8")
+    (foreign_repo / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              user-files:
+                description: Foreign placeholder
+            bundles:
+              fb:
+                description: Foreign bundle
+                domain: user-files
+            artifact_trees:
+              - name: t
+                domain: user-files
+                platforms: [macos]
+                hosts: [mac-a]
+                source_dir: trees/ft
+            symlinks:
+              - state: present
+                domain: user-files
+                bundle: fb
+                platforms: [macos]
+                hosts: [mac-b]
+                user: primary
+                home_path: .claude/skills/from-foreign
+                target:
+                  tree: t
+                  relpath: item.txt
+                conflict_policy: refuse
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    # Private site declares a tree named `ade--t` on `mac-b` (same rendered name as foreign `ade` + `t`!).
+    site = tmp_path / "site"
+    _write_minimal_base_site(site)
+    (site / "trees" / "pt").mkdir(parents=True)
+    (site / "trees" / "pt" / "item.txt").write_text("from-private\n", encoding="utf-8")
+    (site / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              user-files:
+                description: Private user-files
+            bundles:
+              pb:
+                description: Private bundle
+                domain: user-files
+            artifact_trees:
+              - name: ade--t
+                domain: user-files
+                platforms: [macos]
+                hosts: [mac-b]
+                source_dir: trees/pt
+            symlinks:
+              - state: present
+                domain: user-files
+                bundle: pb
+                platforms: [macos]
+                hosts: [mac-b]
+                user: primary
+                home_path: .claude/skills/from-private
+                target:
+                  tree: ade--t
+                  relpath: item.txt
+                conflict_policy: refuse
+            """
+        ),
+        encoding="utf-8",
+    )
+    site_lock_path = site / "site.lock"
+    site_lock_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {
+                        "type": "git",
+                        "url": "https://github.com/frdminc/tendcf.git",
+                        "ref": "refs/heads/master",
+                        "rev": "a" * 40,
+                        "tree": "b" * 40,
+                    },
+                    "ade-in": {
+                        "type": "git",
+                        "url": "https://github.com/example/ade.git",
+                        "ref": "refs/heads/main",
+                        "rev": "c" * 40,
+                        "tree": "d" * 40,
+                        "namespace": "ade",
+                    },
+                },
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    site_lock = load_site_lock(site_lock_path, schemas=schemas)
+    host_b = HostSpec(
+        "mac-b",
+        "macos",
+        "launchd",
+        HOST_KEY_MAC,
+        _device_trust("launchd"),
+        users={"primary": HostUser("admin", "staff", "/Users/admin")},
+    )
+    with pytest.raises(CompileError, match="collides with existing artifact_tree"):
+        compile_host(
+            _load_model(site),
+            host_b,
+            schemas=schemas,
+            overrides={"ade": foreign_repo},
+            tendcf_root=REPO_ROOT,
+            site_lock=site_lock,
+        )
+
+    # Cross-domain foreign tree reference (tree in dom-a, symlink in dom-b) refused during composition.
+    foreign_xdom = tmp_path / "foreign-xdom"
+    (foreign_xdom / "trees" / "ft").mkdir(parents=True)
+    (foreign_xdom / "trees" / "ft" / "item.txt").write_text("x\n", encoding="utf-8")
+    (foreign_xdom / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              dom-a:
+                description: Dom A
+              dom-b:
+                description: Dom B
+            bundles:
+              b-b:
+                description: Bundle B
+                domain: dom-b
+            artifact_trees:
+              - name: shared-t
+                domain: dom-a
+                platforms: [macos]
+                hosts: [mac-b]
+                source_dir: trees/ft
+            symlinks:
+              - state: present
+                domain: dom-b
+                bundle: b-b
+                platforms: [macos]
+                hosts: [mac-b]
+                user: primary
+                home_path: .claude/skills/xdom
+                target:
+                  tree: shared-t
+                  relpath: item.txt
+                conflict_policy: refuse
+            """
+        ),
+        encoding="utf-8",
+    )
+    site_xdom = tmp_path / "site-xdom"
+    _write_minimal_base_site(site_xdom)
+    (site_xdom / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              dom-a:
+                description: Dom A
+              dom-b:
+                description: Dom B
+            bundles: {}
+            """
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(CompileError, match="in domain 'dom-b'"):
+        compile_host(
+            _load_model(site_xdom),
+            host_b,
+            schemas=schemas,
+            overrides={"ade": foreign_xdom},
+            tendcf_root=REPO_ROOT,
+            site_lock=site_lock,
+        )
+
+    # Direct runtime origin defense-in-depth inside compile_user_scope.
+    model_p = _load_model(site)
+    assert model_p.user_scope is not None
+    tree_rec = model_p.user_scope.data["artifact_trees"][0]
+    sym_rec = model_p.user_scope.data["symlinks"][0]
+    _, errs = compile_user_scope(
+        user_scope_doc=model_p.user_scope,
+        roles_doc=model_p.roles,
+        host_name="mac-b",
+        host_platform="macos",
+        host_supervisor="launchd",
+        host_users={"primary": HostUser("admin", "staff", "/Users/admin")},
+        default_source=UserScopeSource(label="private", root_dir=site),
+        entry_origins={id(tree_rec): "private", id(sym_rec): "foreign:ade"},
+    )
+    assert any("different origin" in e for e in errs)
+
+
+def test_r2_h2_override_and_explicit_user_scope_keep_pinned_dir_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H2: override & explicit `--user-scope` keep pinned dir_fds across content reads; symlinked roots/files refused."""
+    import tendcf.cli as cli_mod
+    import tendcf.compile as compile_mod
+
+    schemas = Schemas(SCHEMA_DIR)
+
+    # 1. Override directory renamed & swapped with decoy between read_foreign_inputs and compile_user_scope!
+    ov_dir = tmp_path / "ov-live"
+    ov_moved = tmp_path / "ov-moved"
+    (ov_dir / "blobs").mkdir(parents=True)
+    (ov_dir / "blobs" / "b").write_bytes(b"ORIGINAL-OVERRIDE-BYTES")
+    (ov_dir / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              user-files:
+                description: placeholder
+            bundles:
+              fb:
+                description: Foreign bundle
+                domain: user-files
+            files:
+              - state: present
+                domain: user-files
+                bundle: fb
+                platforms: [macos]
+                hosts: [mac]
+                user: primary
+                home_path: .config/b
+                mode: "0644"
+                source: blobs/b
+                conflict_policy: refuse
+            """
+        ),
+        encoding="utf-8",
+    )
+    site = tmp_path / "site"
+    _write_minimal_base_site(site)
+    (site / "user-scope.yml").write_text(
+        "contract_version: 1\ndomains:\n  user-files:\n    description: priv\nbundles: {}\n",
+        encoding="utf-8",
+    )
+    site_lock_path = site / "site.lock"
+    site_lock_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {
+                        "type": "git",
+                        "url": "https://github.com/frdminc/tendcf.git",
+                        "ref": "refs/heads/master",
+                        "rev": "a" * 40,
+                        "tree": "b" * 40,
+                    },
+                    "ade-in": {
+                        "type": "git",
+                        "url": "https://github.com/example/ade.git",
+                        "ref": "refs/heads/main",
+                        "rev": "c" * 40,
+                        "tree": "d" * 40,
+                        "namespace": "ade",
+                    },
+                },
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    site_lock = load_site_lock(site_lock_path, schemas=schemas)
+
+    real_compile_us = compile_mod.compile_user_scope
+    swapped_ov = False
+
+    def _swap_then_compile_us(*args: Any, **kwargs: Any) -> Any:
+        nonlocal swapped_ov
+        if not swapped_ov:
+            swapped_ov = True
+            ov_dir.rename(ov_moved)
+            (ov_dir / "blobs").mkdir(parents=True)
+            (ov_dir / "blobs" / "b").write_bytes(b"DECOY-ATTACKER-BYTES")
+        return real_compile_us(*args, **kwargs)
+
+    monkeypatch.setattr(compile_mod, "compile_user_scope", _swap_then_compile_us)
+    res_ov = compile_host(
+        _load_model(site),
+        HostSpec(
+            "mac",
+            "macos",
+            "launchd",
+            HOST_KEY_MAC,
+            _device_trust("launchd"),
+            users={"primary": HostUser("admin", "staff", "/Users/admin")},
+        ),
+        schemas=schemas,
+        overrides={"ade": ov_dir},
+        tendcf_root=REPO_ROOT,
+        site_lock=site_lock,
+    )
+    assert swapped_ov is True
+    assert list(res_ov.blobs.values()) == [b"ORIGINAL-OVERRIDE-BYTES"]
+    monkeypatch.setattr(compile_mod, "compile_user_scope", real_compile_us)
+
+    # 2. Explicit `--user-scope`: symlinked file refused AND directory swap before compile_host still reads original!
+    site_exp = tmp_path / "site-exp"
+    _write_minimal_base_site(site_exp)
+    trust_path = site_exp / "trust.json"
+    trust_path.write_text(json.dumps(_device_trust("launchd")), encoding="utf-8")
+
+    exp_dir = tmp_path / "explicit-us"
+    exp_moved = tmp_path / "explicit-us-moved"
+    (exp_dir / "blobs").mkdir(parents=True)
+    (exp_dir / "blobs" / "e").write_bytes(b"ORIGINAL-EXPLICIT-BYTES")
+    exp_us = exp_dir / "custom-user-scope.yml"
+    exp_us.write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              user-files:
+                description: explicit
+            bundles:
+              eb:
+                description: eb
+                domain: user-files
+            files:
+              - state: present
+                domain: user-files
+                bundle: eb
+                platforms: [macos]
+                hosts: [mac]
+                user: primary
+                home_path: .config/e
+                mode: "0644"
+                source: blobs/e
+                conflict_policy: refuse
+            """
+        ),
+        encoding="utf-8",
+    )
+    sym_us = tmp_path / "symlink-us.yml"
+    sym_us.symlink_to(exp_us)
+    rc_sym = cli_main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY_MAC,
+            "--device-trust", str(trust_path),
+            "--site", str(site_exp),
+            "--user-scope", str(sym_us),
+            "--user-home", "primary=admin:staff:/Users/admin",
+        ]
+    )
+    assert rc_sym == 2
+
+    real_cli_compile_host = cli_mod.compile_host
+    swapped_exp = False
+
+    def _swap_exp_then_compile_host(*args: Any, **kwargs: Any) -> Any:
+        nonlocal swapped_exp
+        if not swapped_exp:
+            swapped_exp = True
+            exp_dir.rename(exp_moved)
+            (exp_dir / "blobs").mkdir(parents=True)
+            (exp_dir / "blobs" / "e").write_bytes(b"DECOY-EXPLICIT-BYTES")
+        return real_cli_compile_host(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "compile_host", _swap_exp_then_compile_host)
+    art_out = tmp_path / "exp-arts"
+    goal_out = tmp_path / "exp.goal.json"
+    rc_exp = cli_main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY_MAC,
+            "--device-trust", str(trust_path),
+            "--site", str(site_exp),
+            "--user-scope", str(exp_us),
+            "--user-home", "primary=admin:staff:/Users/admin",
+            "--emit-artifacts", str(art_out),
+            "-o", str(goal_out),
+        ]
+    )
+    assert rc_exp == 0
+    assert swapped_exp is True
+    orig_sha = hashlib.sha256(b"ORIGINAL-EXPLICIT-BYTES").hexdigest()
+    assert (art_out / "targets" / "blobs" / f"sha256-{orig_sha}").read_bytes() == b"ORIGINAL-EXPLICIT-BYTES"
+
+    # 3. Direct UserScopeSource fallback (root_fd=None) refuses a symlinked root_dir via O_NOFOLLOW.
+    sym_root = tmp_path / "sym-root"
+    sym_root.symlink_to(exp_moved)
+    with pytest.raises(UserScopeError, match="cannot open source root"):
+        build_deterministic_artifact_tree_tar(
+            UserScopeSource(label="sym", root_dir=sym_root),
+            "blobs",
+            label="sym-test",
+        )
+
+
+def test_r2_h3_symlinked_artifact_output_dirs_refused_before_write(tmp_path: Path) -> None:
+    """H3: preexisting symlinked targets/blobs or targets/trees refused before writing any bytes in CLI & Job A."""
+    site = tmp_path / "site"
+    _write_minimal_base_site(site)
+    (site / "blobs").mkdir()
+    (site / "blobs" / "tool.sh").write_bytes(b"hello-h3")
+    (site / "trees" / "t").mkdir(parents=True)
+    (site / "trees" / "t" / "a.txt").write_bytes(b"tree-h3")
+    (site / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              user-files:
+                description: H3 test
+            bundles:
+              b1:
+                description: b1
+                domain: user-files
+            artifact_trees:
+              - name: t
+                domain: user-files
+                platforms: [macos]
+                hosts: [mac]
+                source_dir: trees/t
+            files:
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac]
+                user: primary
+                home_path: .local/bin/tool.sh
+                mode: "0755"
+                source: blobs/tool.sh
+                conflict_policy: refuse
+            symlinks:
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac]
+                user: primary
+                home_path: .claude/skills/a
+                target:
+                  tree: t
+                  relpath: a.txt
+                conflict_policy: refuse
+            """
+        ),
+        encoding="utf-8",
+    )
+    trust_path = site / "trust.json"
+    trust_path.write_text(json.dumps(_device_trust("launchd")), encoding="utf-8")
+
+    # 1. CLI --emit-artifacts with preexisting symlinked targets/blobs -> refused, escape_dir stays empty!
+    escape_dir = tmp_path / "escape"
+    escape_dir.mkdir()
+    cli_art = tmp_path / "cli-art-bad"
+    (cli_art / "targets").mkdir(parents=True)
+    (cli_art / "targets" / "blobs").symlink_to(escape_dir)
+    rc = cli_main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY_MAC,
+            "--device-trust", str(trust_path),
+            "--site", str(site),
+            "--user-home", "primary=admin:staff:/Users/admin",
+            "--emit-artifacts", str(cli_art),
+            "-o", str(tmp_path / "out.goal.json"),
+        ]
+    )
+    assert rc == 2
+    assert list(escape_dir.iterdir()) == []
+
+    # 2. Job A compile_fleet_job_a with preexisting symlinked targets/trees -> refused, escape_dir stays empty!
+    site_lock_path = site / "site.lock"
+    site_lock_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {
+                        "type": "git",
+                        "url": "https://github.com/frdminc/tendcf.git",
+                        "ref": "refs/heads/master",
+                        "rev": "a" * 40,
+                        "tree": "b" * 40,
+                    }
+                },
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    fleet_path = tmp_path / "fleet.yml"
+    fleet_path.write_text(
+        textwrap.dedent(
+            f"""\
+            hosts:
+              - host: mac
+                platform: macos
+                supervisor: launchd
+                host_key: "{HOST_KEY_MAC}"
+                device_trust: trust.json
+                users:
+                  primary:
+                    owner: admin
+                    group: staff
+                    home: /Users/admin
+            """
+        ),
+        encoding="utf-8",
+    )
+    job_a_out = tmp_path / "job-a-bad"
+    (job_a_out / "targets").mkdir(parents=True)
+    (job_a_out / "targets" / "trees").symlink_to(escape_dir)
+    with pytest.raises(ReleaseJobAError, match="cannot safely write targets/trees/"):
+        compile_fleet_job_a(
+            site_dir=site,
+            fleet_manifest_path=fleet_path,
+            site_lock_path=site_lock_path,
+            output_dir=job_a_out,
+            site_repo="https://github.com/example/site-private",
+            head_commit="c" * 40,
+            head_tree="d" * 40,
+            job_a_run_id="run-h3",
+        )
+    assert list(escape_dir.iterdir()) == []
+
+
+def test_r2_m1_unicode_14_repertoire_enforced_everywhere() -> None:
+    """M1: NFC-stable unassigned scalar U+0378 refused across homes, paths, link-writers, and archive members."""
+    bad = "\u0378"
+    with pytest.raises(UserScopeError, match="U\\+0378"):
+        HostUser("admin", "staff", f"/Users/admin{bad}")
+    assert validate_canonical_abs_path(f"/Users/admin/{bad}", label="abs") is not None
+    assert validate_rel_path(f"skills/{bad}", label="rel") is not None
+    assert validate_link_writer_key(f"/Users/admin/.claude/{bad}*", label="lw") is not None
+    with pytest.raises(UserScopeError, match="U\\+0378"):
+        build_deterministic_artifact_tree_tar(
+            UserScopeSource(label="mem", memory_files={f"t/{bad}.txt": (0o644, b"x")}),
+            "t",
+            label="u0378-tree",
+        )
+
+
+def test_r2_m2_wildcard_darwin_normalization_before_star_strip(tmp_path: Path) -> None:
+    """M2: `/tmp*`, `/etc*`, `/var*` normalize BEFORE stripping `*` so `/tmpnotes`, `/etcetera`, `/variable` conflict."""
+    assert link_writer_conflicts_with_managed_path("/tmp*", "/tmpnotes") is True
+    assert link_writer_conflicts_with_managed_path("/etc*", "/etcetera") is True
+    assert link_writer_conflicts_with_managed_path("/var*", "/variable") is True
+    assert link_writer_conflicts_with_managed_path("/tmp/foo*", "/private/tmp/foobar") is True
+    assert link_writers_conflict("/tmp*", "/tmpnotes*") is True
+    assert link_writers_conflict("/etc*", "/etcetera") is True
+    assert link_writers_conflict("/var*", "/variable*") is True
+
+    # End-to-end compile_host check refusing `/tmp*` vs `/tmpnotes`!
+    site = tmp_path / "site"
+    _write_minimal_base_site(site)
+    (site / "blobs").mkdir()
+    (site / "blobs" / "f").write_bytes(b"x")
+    (site / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              user-files:
+                description: M2 test
+            bundles:
+              b1:
+                description: b1
+                domain: user-files
+            files:
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac]
+                path: /tmpnotes
+                owner: admin
+                group: staff
+                mode: "0644"
+                source: blobs/f
+                conflict_policy: refuse
+            link_writers:
+              - domain: user-files
+                platforms: [macos]
+                hosts: [mac]
+                path: /tmp*
+                writer: third-party
+            """
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(CompileError, match="link-writer collision"):
+        compile_host(
+            _load_model(site),
+            HostSpec("mac", "macos", "launchd", HOST_KEY_MAC, _device_trust("launchd")),
+            schemas=Schemas(SCHEMA_DIR),
+            tendcf_root=REPO_ROOT,
+        )
+
+
+def test_r2_m3_m6_ustar_limits_depth_64_and_bounded_scandir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3 + M6: 65,536 member cap, exact 64-component depth parity with Stage 4 on disk & memory, and bounded scandir."""
+    import tendcf.user_scope as us_mod
+
+    assert MAX_TREE_MEMBERS == 65536
+    assert MAX_TREE_PATH_COMPONENTS == 64
+
+    v11_stage4 = _load_tool_module("_test_v11_stage4_m3", "v11_device_stage4.py")
+
+    # 1. Exact 64 components (63 1-char dirs + 1-char file -> 127 UTF-8 bytes, fits USTAR prefix[155]/name[100]) passes BOTH compiler & Stage 4!
+    parts_64 = [chr(ord("a") + (i % 26)) for i in range(63)] + ["f"]
+    rel_64 = "/".join(parts_64)
+    assert len(rel_64.split("/")) == 64
+    tree_64 = tmp_path / "tree64"
+    leaf_64 = tree_64 / Path(*parts_64)
+    leaf_64.parent.mkdir(parents=True)
+    leaf_64.write_bytes(b"ok64")
+
+    built_disk_64 = build_deterministic_artifact_tree_tar(
+        UserScopeSource(label="disk", root_dir=tmp_path), "tree64", label="d64"
+    )
+    built_mem_64 = build_deterministic_artifact_tree_tar(
+        UserScopeSource(label="mem", memory_files={f"tree64/{rel_64}": (0o644, b"ok64")}),
+        "tree64",
+        label="m64",
+    )
+    assert built_disk_64.tar_bytes == built_mem_64.tar_bytes
+    v11_stage4._validate_tree_archive_stream(
+        built_disk_64.tar_bytes,
+        expected_sha256=built_disk_64.sha256_prefixed,
+        expected_file_count=built_disk_64.file_count,
+        expected_total_bytes=built_disk_64.total_bytes,
+        required_relpaths=(rel_64,),
+    )
+
+    # 2. 65 components refused on BOTH disk and memory!
+    parts_65 = [chr(ord("a") + (i % 26)) for i in range(64)] + ["f"]
+    rel_65 = "/".join(parts_65)
+    tree_65 = tmp_path / "tree65"
+    leaf_65 = tree_65 / Path(*parts_65)
+    leaf_65.parent.mkdir(parents=True)
+    leaf_65.write_bytes(b"too-deep")
+    with pytest.raises(UserScopeError, match="64"):
+        build_deterministic_artifact_tree_tar(
+            UserScopeSource(label="disk", root_dir=tmp_path), "tree65", label="d65"
+        )
+    with pytest.raises(UserScopeError, match="64"):
+        build_deterministic_artifact_tree_tar(
+            UserScopeSource(label="mem", memory_files={f"tree65/{rel_65}": (0o644, b"too-deep")}),
+            "tree65",
+            label="m65",
+        )
+
+    # 3. Member budget exact boundary (N passes, N+1 refused) AND bounded scandir stops early without reading whole dir!
+    monkeypatch.setattr(us_mod, "MAX_TREE_MEMBERS", 4)
+    t_exact = tmp_path / "t_exact"
+    (t_exact / "sub").mkdir(parents=True)
+    (t_exact / "sub" / "f1").write_bytes(b"1")
+    (t_exact / "f2").write_bytes(b"2")
+    (t_exact / "f3").write_bytes(b"3")  # total = 1 dir + 3 files = 4 members
+    built_4 = build_deterministic_artifact_tree_tar(
+        UserScopeSource(label="disk", root_dir=tmp_path), "t_exact", label="exact4"
+    )
+    assert built_4.file_count == 3
+
+    t_big = tmp_path / "t_big"
+    t_big.mkdir()
+    for i in range(40):
+        (t_big / f"f{i:02d}.txt").write_bytes(b"x")
+
+    yielded_count = 0
+    real_scandir = os.scandir
+
+    class _CountingScandir:
+        def __init__(self, target: Any) -> None:
+            self._cm = real_scandir(target)
+
+        def __enter__(self) -> Any:
+            self._it = self._cm.__enter__()
+            return self
+
+        def __exit__(self, *exc: Any) -> Any:
+            return self._cm.__exit__(*exc)
+
+        def __iter__(self) -> Any:
+            return self
+
+        def __next__(self) -> Any:
+            nonlocal yielded_count
+            item = next(self._it)
+            yielded_count += 1
+            return item
+
+    monkeypatch.setattr(us_mod.os, "scandir", _CountingScandir)
+    with pytest.raises(UserScopeError, match="exceeds maximum 4 entries"):
+        build_deterministic_artifact_tree_tar(
+            UserScopeSource(label="disk", root_dir=tmp_path), "t_big", label="big"
+        )
+    # Must stop right at budget + 1 (5 entries), NEVER enumerating all 40!
+    assert yielded_count == 5
+
+
+def test_r2_m4_job_a_aggregate_v11_budget_and_dedup(tmp_path: Path) -> None:
+    """M4: Job A counts deduplicated unique v11 artifacts once against aggregate byte cap and refuses overflow before write."""
+    site = tmp_path / "site"
+    _write_minimal_base_site(site)
+    (site / "blobs").mkdir()
+    shared_blob = b"A" * 100
+    extra_blob = b"B" * 200
+    (site / "blobs" / "shared").write_bytes(shared_blob)
+    (site / "blobs" / "extra").write_bytes(extra_blob)
+    (site / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              user-files:
+                description: M4 budget test
+            bundles:
+              b1:
+                description: b1
+                domain: user-files
+            files:
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac1, mac2]
+                user: primary
+                home_path: .config/shared
+                mode: "0644"
+                source: blobs/shared
+                conflict_policy: refuse
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac2]
+                user: primary
+                home_path: .config/extra
+                mode: "0644"
+                source: blobs/extra
+                conflict_policy: refuse
+            """
+        ),
+        encoding="utf-8",
+    )
+    trust_path = site / "trust.json"
+    trust_path.write_text(json.dumps(_device_trust("launchd")), encoding="utf-8")
+    site_lock_path = site / "site.lock"
+    site_lock_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {
+                        "type": "git",
+                        "url": "https://github.com/frdminc/tendcf.git",
+                        "ref": "refs/heads/master",
+                        "rev": "a" * 40,
+                        "tree": "b" * 40,
+                    }
+                },
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    fleet_path = tmp_path / "fleet.yml"
+    fleet_path.write_text(
+        textwrap.dedent(
+            f"""\
+            hosts:
+              - host: mac1
+                platform: macos
+                supervisor: launchd
+                host_key: "{HOST_KEY_MAC}"
+                device_trust: trust.json
+                users:
+                  primary:
+                    owner: admin
+                    group: staff
+                    home: /Users/admin
+              - host: mac2
+                platform: macos
+                supervisor: launchd
+                host_key: "{HOST_KEY_CANARY}"
+                device_trust: trust.json
+                users:
+                  primary:
+                    owner: admin
+                    group: staff
+                    home: /Users/admin
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    # Exact deduplicated total = 100 + 200 = 300 bytes (shared counted once across mac1 + mac2) -> PASS!
+    out_ok = tmp_path / "out-ok"
+    manifest = compile_fleet_job_a(
+        site_dir=site,
+        fleet_manifest_path=fleet_path,
+        site_lock_path=site_lock_path,
+        output_dir=out_ok,
+        site_repo="https://github.com/example/site-private",
+        head_commit="c" * 40,
+        head_tree="d" * 40,
+        job_a_run_id="run-m4-ok",
+        max_v11_total_bytes=300,
+    )
+    assert len(manifest["artifacts"]) == 5  # 2 goals + 2 unique blobs + policy-tree
+
+    # Cap at 299 -> refused BEFORE writing extra_blob!
+    out_fail = tmp_path / "out-fail"
+    extra_sha = hashlib.sha256(extra_blob).hexdigest()
+    with pytest.raises(ReleaseJobAError, match="aggregate v11 content size"):
+        compile_fleet_job_a(
+            site_dir=site,
+            fleet_manifest_path=fleet_path,
+            site_lock_path=site_lock_path,
+            output_dir=out_fail,
+            site_repo="https://github.com/example/site-private",
+            head_commit="c" * 40,
+            head_tree="d" * 40,
+            job_a_run_id="run-m4-fail",
+            max_v11_total_bytes=299,
+        )
+    assert not (out_fail / "targets" / "blobs" / f"sha256-{extra_sha}").exists()
+
+
+def test_r2_m5_cli_project_v11_and_no_artifacts_on_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M5: CLI `--project --emit-artifacts` projects v11 blobs/trees via dry-run staged maps and writes zero artifacts on refusal."""
+    import tendcf.cli as cli_mod
+
+    site = tmp_path / "site"
+    _write_minimal_base_site(site)
+    (site / "blobs").mkdir()
+    (site / "blobs" / "tool").write_bytes(b"#!/bin/sh\necho m5\n")
+    (site / "trees" / "t").mkdir(parents=True)
+    (site / "trees" / "t" / "a.txt").write_bytes(b"m5-tree")
+    (site / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              user-files:
+                description: M5 test
+            bundles:
+              b1:
+                description: b1
+                domain: user-files
+            artifact_trees:
+              - name: t
+                domain: user-files
+                platforms: [macos]
+                hosts: [mac]
+                source_dir: trees/t
+            files:
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac]
+                user: primary
+                home_path: .local/bin/tool
+                mode: "0755"
+                source: blobs/tool
+                conflict_policy: refuse
+            symlinks:
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac]
+                user: primary
+                home_path: .claude/skills/a
+                target:
+                  tree: t
+                  relpath: a.txt
+                conflict_policy: refuse
+            """
+        ),
+        encoding="utf-8",
+    )
+    trust_path = site / "trust.json"
+    trust_path.write_text(json.dumps(_device_trust("launchd")), encoding="utf-8")
+
+    # 1. Real `--project --emit-artifacts -o` succeeds end-to-end!
+    proj_out = tmp_path / "projected.json"
+    art_out = tmp_path / "arts-ok"
+    rc = cli_main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY_MAC,
+            "--device-trust", str(trust_path),
+            "--site", str(site),
+            "--user-home", "primary=admin:staff:/Users/admin",
+            "--project",
+            "--emit-artifacts", str(art_out),
+            "-o", str(proj_out),
+        ]
+    )
+    assert rc == 0
+    projected = json.loads(proj_out.read_bytes())
+    assert "tendcf_file" in projected["vars"]
+    assert "tendcf_symlink" in projected["vars"]
+    assert list((art_out / "targets" / "blobs").iterdir())
+    assert list((art_out / "targets" / "trees").iterdir())
+
+    # 2. If projector refuses, ZERO files written to `--emit-artifacts` or `-o`!
+    class _RefusingProjector:
+        class ProjectionRefused(Exception):
+            pass
+
+        @classmethod
+        def project(cls, *args: Any, **kwargs: Any) -> bytes:
+            raise cls.ProjectionRefused("simulated projection refusal")
+
+    monkeypatch.setattr(cli_mod, "load_projector", lambda _root: _RefusingProjector)
+    art_refused = tmp_path / "arts-refused"
+    out_refused = tmp_path / "out-refused.json"
+    rc_ref = cli_main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY_MAC,
+            "--device-trust", str(trust_path),
+            "--site", str(site),
+            "--user-home", "primary=admin:staff:/Users/admin",
+            "--project",
+            "--emit-artifacts", str(art_refused),
+            "-o", str(out_refused),
+        ]
+    )
+    assert rc_ref == 1
+    assert not art_refused.exists()
+    assert not out_refused.exists()
+
+
+def test_r2_l1_lock_cli_user_scope_only_no_none_string(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """L1: `tendcf lock cache-input` and `tendcf lock verify` on user-scope-only input never print 'None' and emit user_scope_path."""
+    foreign_repo = tmp_path / "foreign-us-only"
+    (foreign_repo / "blobs").mkdir(parents=True)
+    (foreign_repo / "blobs" / "h").write_bytes(b"ok")
+    (foreign_repo / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              user-files:
+                description: Foreign user-scope only
+            bundles:
+              b1:
+                description: b1
+                domain: user-files
+            files:
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac]
+                user: primary
+                home_path: .config/h
+                mode: "0644"
+                source: blobs/h
+                conflict_policy: refuse
+            """
+        ),
+        encoding="utf-8",
+    )
+    rev, tree = _init_git_repo(foreign_repo)
+
+    site = tmp_path / "site"
+    _write_minimal_base_site(site)
+    lock_path = site / "site.lock"
+    lock_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {
+                        "type": "git",
+                        "url": "https://github.com/frdminc/tendcf.git",
+                        "ref": "refs/heads/master",
+                        "rev": "a" * 40,
+                        "tree": "b" * 40,
+                    },
+                    "ade-in": {
+                        "type": "git",
+                        "url": "https://github.com/example/ade.git",
+                        "ref": "refs/heads/main",
+                        "rev": rev,
+                        "tree": tree,
+                        "namespace": "ade",
+                    },
+                },
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(mode=0o700)
+
+    # 1. `lock cache-input --json`
+    rc1 = cli_main(
+        [
+            "lock", "cache-input",
+            "--site-lock", str(lock_path),
+            "--input-cache", str(cache_dir),
+            "--namespace", "ade",
+            "--repo", str(foreign_repo),
+            "--json",
+        ]
+    )
+    assert rc1 == 0
+    j1 = json.loads(capsys.readouterr().out)
+    assert j1["services_path"] is None
+    assert j1["user_scope_path"].endswith("user-scope.yml")
+
+    # 2. `lock cache-input` (text)
+    rc2 = cli_main(
+        [
+            "lock", "cache-input",
+            "--site-lock", str(lock_path),
+            "--input-cache", str(cache_dir),
+            "--namespace", "ade",
+            "--repo", str(foreign_repo),
+        ]
+    )
+    assert rc2 == 0
+    out2 = capsys.readouterr().out
+    assert "user-scope.yml" in out2
+    assert "None" not in out2
+
+    # 3. `lock verify --json`
+    rc3 = cli_main(
+        [
+            "lock", "verify",
+            "--site-lock", str(lock_path),
+            "--input-cache", str(cache_dir),
+            "--json",
+        ]
+    )
+    assert rc3 == 0
+    j3 = json.loads(capsys.readouterr().out)
+    assert j3["ok"] is True
+    assert j3["verified"][0]["services_path"] is None
+    assert j3["verified"][0]["user_scope_path"].endswith("user-scope.yml")
+
+    # 4. `lock verify` (text)
+    rc4 = cli_main(
+        [
+            "lock", "verify",
+            "--site-lock", str(lock_path),
+            "--input-cache", str(cache_dir),
+        ]
+    )
+    assert rc4 == 0
+    out4 = capsys.readouterr().out
+    assert "user-scope.yml" in out4
+    assert "None" not in out4
+
+
+def test_r2_l2_checked_in_example_user_scope_is_runnable(tmp_path: Path) -> None:
+    """L2: checked-in examples/user-scope.yml references real placeholder fixtures and compiles directly."""
+    schemas = Schemas(SCHEMA_DIR)
+    site = tmp_path / "site"
+    _write_minimal_base_site(site)
+    ex_dir = REPO_ROOT / "examples"
+    model = SiteModel(
+        services=load_document(site / "services.yml", tendcf_root=REPO_ROOT),
+        roles=load_document(site / "roles.yml", tendcf_root=REPO_ROOT),
+        launchd_writers=load_document(site / "launchd-writers.yml", tendcf_root=REPO_ROOT),
+        user_scope=load_document(ex_dir / "user-scope.yml", tendcf_root=REPO_ROOT),
+        user_scope_root=ex_dir,
+    )
+    assert validate_site_model(model, schemas) == []
+    res = compile_host(
+        model,
+        HostSpec(
+            "mac",
+            "macos",
+            "launchd",
+            HOST_KEY_MAC,
+            _device_trust("launchd"),
+            users={"primary": HostUser("admin", "staff", "/Users/admin")},
+        ),
+        schemas=schemas,
+        tendcf_root=REPO_ROOT,
+    )
+    entries = res.goal_file["domains"]["user-files"]["entries"]
+    assert "/Users/admin/.local/libexec/ade/mcp-lazy" in entries["file"]
+    assert "/Users/admin/.claude/skills/steps" in entries["symlink"]
+    assert len(res.blobs) == 1
+    assert len(res.trees) == 1
