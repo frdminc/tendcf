@@ -204,28 +204,36 @@ def load_trust_root_plugin_free(path: Path) -> tuple[dict[str, Any], bytes]:
     return doc, raw
 
 
+def _parse_site_lock_bytes(raw: bytes, *, label: str = "site.lock") -> tuple[dict[str, Any], bytes, str]:
+    """Parse canonical `site.lock` bytes and return `(doc, raw_bytes, sha256_prefixed)`."""
+    try:
+        doc = _TUF.parse_canonical_json_bytes(raw, label=label)
+    except _TUF.TufReleaseError as exc:
+        raise ReleasePipelineError(str(exc)) from exc
+    if doc.get("schema_version") != 1 or not isinstance(doc.get("inputs"), dict):
+        raise ReleasePipelineError(f"REFUSED: {label} must have schema_version=1 and inputs object")
+    inputs = doc["inputs"]
+    if "tendcf" not in inputs or not isinstance(inputs["tendcf"], dict):
+        raise ReleasePipelineError(f"REFUSED: {label} missing required 'tendcf' input")
+    for name, entry in inputs.items():
+        if not isinstance(entry, dict):
+            raise ReleasePipelineError(f"REFUSED: {label} input {name!r} must be an object")
+        for fld in ("url", "ref", "rev", "tree"):
+            val = entry.get(fld)
+            if not isinstance(val, str) or not val:
+                raise ReleasePipelineError(f"REFUSED: {label} input {name!r} missing {fld}")
+        if not _TUF.GIT_HASH_RE.match(entry["rev"]) or not _TUF.GIT_HASH_RE.match(entry["tree"]):
+            raise ReleasePipelineError(f"REFUSED: {label} input {name!r} has invalid rev/tree hash")
+    return doc, raw, _TUF.sha256_prefixed(raw)
+
+
 def load_site_lock_plugin_free(path: Path) -> tuple[dict[str, Any], bytes, str]:
     """Load canonical `site.lock` and return `(doc, raw_bytes, sha256_prefixed)`."""
     try:
         raw = _TUF.read_regular_file_nofollow(path, max_bytes=1024 * 1024, label="site.lock")
-        doc = _TUF.parse_canonical_json_bytes(raw, label="site.lock")
     except _TUF.TufReleaseError as exc:
         raise ReleasePipelineError(str(exc)) from exc
-    if doc.get("schema_version") != 1 or not isinstance(doc.get("inputs"), dict):
-        raise ReleasePipelineError("REFUSED: site.lock must have schema_version=1 and inputs object")
-    inputs = doc["inputs"]
-    if "tendcf" not in inputs or not isinstance(inputs["tendcf"], dict):
-        raise ReleasePipelineError("REFUSED: site.lock missing required 'tendcf' input")
-    for name, entry in inputs.items():
-        if not isinstance(entry, dict):
-            raise ReleasePipelineError(f"REFUSED: site.lock input {name!r} must be an object")
-        for fld in ("url", "ref", "rev", "tree"):
-            val = entry.get(fld)
-            if not isinstance(val, str) or not val:
-                raise ReleasePipelineError(f"REFUSED: site.lock input {name!r} missing {fld}")
-        if not _TUF.GIT_HASH_RE.match(entry["rev"]) or not _TUF.GIT_HASH_RE.match(entry["tree"]):
-            raise ReleasePipelineError(f"REFUSED: site.lock input {name!r} has invalid rev/tree hash")
-    return doc, raw, _TUF.sha256_prefixed(raw)
+    return _parse_site_lock_bytes(raw, label="site.lock")
 
 
 _STRIP_GIT_ENV_PREFIXES: tuple[str, ...] = (
@@ -858,27 +866,182 @@ def detect_tendcf_tools_changed(repo_path: Path, prev_rev: str, rev: str) -> boo
     return bool(r_diff.stdout.strip())
 
 
-def _snapshot_site_tree_excluding_lock(site_dir: Path) -> dict[str, bytes]:
-    """Read regular files/symlinks under `site_dir` (excluding `.git/` and `site.lock`) for pin-only data-change detection (PR #161 R2 H2)."""
-    snap: dict[str, bytes] = {}
+def detect_tendcf_policy_changed(repo_path: Path, prev_rev: str, rev: str) -> bool:
+    """True iff `policy/` changed between `prev_rev` and `rev` (PR #161 R3 H3)."""
+    if not _TUF.GIT_HASH_RE.match(prev_rev) or not _TUF.GIT_HASH_RE.match(rev):
+        raise ReleasePipelineError("REFUSED: invalid git revision in detect_tendcf_policy_changed")
+    if prev_rev == rev:
+        return False
+    r_diff = _run_git(
+        repo_path,
+        ["diff", "--name-only", prev_rev, rev, "--", "policy/"],
+        label="tendcf policy/ diff",
+    )
+    if r_diff.returncode != 0:
+        raise ReleasePipelineError(
+            f"REFUSED: Gate 5 cannot diff tendcf policy/ between {prev_rev} and {rev}"
+        )
+    return bool(r_diff.stdout.strip())
+
+
+def _verify_pin_only_site_locks(
+    previous_lock_doc: Mapping[str, Any],
+    candidate_lock_doc: Mapping[str, Any],
+) -> None:
+    """Refuse a pin-only tools/schema bump if ANY site.lock input or field outside `inputs.tendcf` changed (PR #161 R3 H1)."""
+    if not isinstance(previous_lock_doc, Mapping) or not isinstance(candidate_lock_doc, Mapping):
+        raise ReleasePipelineError("REFUSED: pin-only lock comparison requires parsed site.lock objects")
+    prev_inputs = previous_lock_doc.get("inputs")
+    cand_inputs = candidate_lock_doc.get("inputs")
+    if not isinstance(prev_inputs, Mapping) or not isinstance(cand_inputs, Mapping):
+        raise ReleasePipelineError("REFUSED: pin-only lock comparison requires site.lock.inputs objects")
+    if "tendcf" not in prev_inputs or "tendcf" not in cand_inputs:
+        raise ReleasePipelineError("REFUSED: pin-only lock comparison requires inputs.tendcf in both locks")
+    prev_t = prev_inputs["tendcf"]
+    cand_t = cand_inputs["tendcf"]
+    if not isinstance(prev_t, Mapping) or not isinstance(cand_t, Mapping):
+        raise ReleasePipelineError("REFUSED: pin-only lock comparison requires object inputs.tendcf")
+    if prev_t.get("url") != cand_t.get("url"):
+        raise ReleasePipelineError(
+            "REFUSED: pin-only tendcf tools/schema release cannot change inputs.tendcf.url"
+        )
+    extra_t_keys = sorted((set(cand_t.keys()) | set(prev_t.keys())) - {"url", "ref", "rev", "tree"})
+    if extra_t_keys:
+        raise ReleasePipelineError(
+            f"REFUSED: unexpected field(s) {extra_t_keys!r} in inputs.tendcf during pin-only check"
+        )
+
+    prev_other = dict(previous_lock_doc)
+    prev_other["inputs"] = {k: v for k, v in prev_inputs.items() if k != "tendcf"}
+    cand_other = dict(candidate_lock_doc)
+    cand_other["inputs"] = {k: v for k, v in cand_inputs.items() if k != "tendcf"}
+    if _TUF.jcs_bytes(prev_other) != _TUF.jcs_bytes(cand_other):
+        changed_inputs = sorted(
+            (set(prev_other["inputs"]) ^ set(cand_other["inputs"]))
+            | {
+                k
+                for k in (set(prev_other["inputs"]) & set(cand_other["inputs"]))
+                if _TUF.jcs_bytes(prev_other["inputs"][k]) != _TUF.jcs_bytes(cand_other["inputs"][k])
+            }
+        )
+        changed_fields = sorted(
+            k
+            for k in (set(prev_other) | set(cand_other)) - {"inputs"}
+            if _TUF.jcs_bytes(prev_other.get(k)) != _TUF.jcs_bytes(cand_other.get(k))
+        )
+        raise ReleasePipelineError(
+            "REFUSED: tendcf tools/schema bump requires a pin-only release with all non-tendcf site.lock "
+            f"inputs and fields unchanged (changed inputs={changed_inputs!r}, fields={changed_fields!r})"
+        )
+
+
+def _resolve_git_tree_hash(repo_dir: Path, ref: str = "HEAD") -> str:
+    r = _run_git(repo_dir, ["rev-parse", "--verify", f"{ref}^{{tree}}"], label=f"{repo_dir} {ref} tree")
+    tree = r.stdout.strip()
+    if r.returncode != 0 or not _TUF.GIT_HASH_RE.match(tree):
+        raise ReleasePipelineError(f"REFUSED: cannot resolve immutable Git tree for {ref!r} in {repo_dir}")
+    return tree
+
+
+def _list_git_tree_entries_excluding_lock(
+    repo_dir: Path, tree_hash: str
+) -> tuple[dict[str, tuple[str, str, str]], str | None]:
+    """List immutable Git tree entries `(mode, obj_type, oid)` excluding `site.lock`, plus `site.lock` blob OID (PR #161 R3 M2)."""
+    if not _TUF.GIT_HASH_RE.match(tree_hash):
+        raise ReleasePipelineError(f"REFUSED: invalid Git tree hash {tree_hash!r}")
+    try:
+        proc = subprocess.run(
+            _git_offline_argv(repo_dir, "ls-tree", "-r", "-z", tree_hash),
+            capture_output=True,
+            text=False,
+            env=_git_offline_env(),
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ReleasePipelineError(f"REFUSED: git ls-tree failed for {repo_dir}: {exc}") from exc
+    if proc.returncode != 0:
+        raise ReleasePipelineError(
+            f"REFUSED: git ls-tree -r -z {tree_hash} failed in {repo_dir}: {proc.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    entries: dict[str, tuple[str, str, str]] = {}
+    lock_oid: str | None = None
+    for raw_rec in proc.stdout.split(b"\x00"):
+        if not raw_rec:
+            continue
+        if b"\t" not in raw_rec:
+            raise ReleasePipelineError(f"REFUSED: malformed git ls-tree record in {repo_dir}")
+        meta_b, path_b = raw_rec.split(b"\t", 1)
+        parts = meta_b.decode("ascii").split(" ")
+        if len(parts) != 3:
+            raise ReleasePipelineError(f"REFUSED: malformed git ls-tree metadata {meta_b!r}")
+        mode_str, obj_type, oid = parts
+        rel_path = path_b.decode("utf-8", "surrogateescape")
+        if rel_path == "site.lock":
+            if obj_type != "blob" or mode_str not in ("100644", "100755"):
+                raise ReleasePipelineError(
+                    f"REFUSED: site.lock in {repo_dir} must be a regular Git blob (got {mode_str} {obj_type})"
+                )
+            lock_oid = oid
+            continue
+        entries[rel_path] = (mode_str, obj_type, oid)
+    return entries, lock_oid
+
+
+def _snapshot_site_dir_strict(site_dir: Path) -> dict[str, tuple[Any, ...]]:
+    """Strict no-follow directory snapshot capturing regular file mode bits, streaming SHA-256, file/directory symlinks, and empty dirs (PR #161 R3 M2)."""
+    snap: dict[str, tuple[Any, ...]] = {}
     root = site_dir.resolve()
-    for dirpath, dirnames, filenames in os.walk(os.fspath(root), followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
-        rel_dir = os.path.relpath(dirpath, os.fspath(root))
-        for fname in sorted(filenames):
-            rel = fname if rel_dir == "." else f"{rel_dir}/{fname}"
-            if rel == "site.lock":
+    if not root.is_dir():
+        raise ReleasePipelineError(f"REFUSED: site directory does not exist: {site_dir}")
+
+    def _walk(cur_dir: str, rel_prefix: str) -> None:
+        saw_child = False
+        with os.scandir(cur_dir) as it:
+            children = sorted(it, key=lambda e: e.name)
+        for entry in children:
+            name = entry.name
+            rel = name if not rel_prefix else f"{rel_prefix}/{name}"
+            if rel in (".git", "site.lock"):
                 continue
-            full = os.path.join(dirpath, fname)
-            st = os.lstat(full)
+            saw_child = True
+            st = entry.stat(follow_symlinks=False)
             if stat.S_ISLNK(st.st_mode):
-                snap[rel] = b"L:" + os.fsencode(os.readlink(full))
+                snap[rel] = ("L", os.readlink(entry.path))
+            elif stat.S_ISDIR(st.st_mode):
+                _walk(entry.path, rel)
             elif stat.S_ISREG(st.st_mode):
-                with open(full, "rb") as fh:
-                    snap[rel] = b"F:" + hashlib.sha256(fh.read()).digest()
+                h = hashlib.sha256()
+                with open(entry.path, "rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                norm_mode = 0o755 if (st.st_mode & 0o111) else 0o644
+                snap[rel] = ("F", norm_mode, h.hexdigest())
             else:
-                snap[rel] = f"O:{st.st_mode}".encode("ascii")
+                snap[rel] = ("O", st.st_mode)
+        if rel_prefix and not saw_child:
+            snap[rel_prefix] = ("D",)
+
+    _walk(os.fspath(root), "")
     return snap
+
+
+def _verify_pin_only_site_dirs_equal(published_site_dir: Path, head_site_dir: Path) -> None:
+    """Refuse a pin-only tools/schema bump if ANY file, mode bit, or file/dir symlink outside `site.lock` differs (PR #161 R3 H2/M2)."""
+    pub_snap = _snapshot_site_dir_strict(published_site_dir)
+    head_snap = _snapshot_site_dir_strict(head_site_dir)
+    if pub_snap != head_snap:
+        changed = sorted(
+            (set(pub_snap) ^ set(head_snap))
+            | {k for k in (set(pub_snap) & set(head_snap)) if pub_snap[k] != head_snap[k]}
+        )
+        raise ReleasePipelineError(
+            "REFUSED: tendcf tools/schema bump requires a pin-only release with unchanged site data "
+            f"(split site data changes {changed[:10]!r} into a separate PR)"
+        )
 
 
 def decide_job_a_mode(
@@ -886,20 +1049,131 @@ def decide_job_a_mode(
     tendcf_repo: Path,
     prev_tendcf_rev: str,
     head_tendcf_rev: str,
-    base_site_dir: Path,
+    published_site_dir: Path | None = None,
     head_site_dir: Path,
+    published_site_tree: str | None = None,
+    head_site_tree: str | None = None,
+    previous_release_dir: Path | None = None,
+    trusted_tuf_root_path: Path | None = None,
+    previous_hwm_path: Path | None = None,
+    now: datetime.datetime | None = None,
+    base_site_dir: Path | None = None,
 ) -> str:
-    """Select `'compile'` vs `'carry-forward-pin-only'` for Job A, refusing mixed tools/schema + site-data PRs (PR #161 R2 H2)."""
+    """Select `'compile'` vs `'carry-forward-pin-only'` for Job A against the authenticated published site tree (PR #161 R3 H1/H2/H3/M2)."""
+    pub_dir = published_site_dir if published_site_dir is not None else base_site_dir
+    if pub_dir is None:
+        raise ReleasePipelineError("REFUSED: decide_job_a_mode requires published_site_dir")
+
+    expected_prev_lock_sha256: str | None = None
+    if previous_release_dir is not None:
+        if trusted_tuf_root_path is None or previous_hwm_path is None:
+            raise ReleasePipelineError(
+                "REFUSED: decide_job_a_mode with previous_release_dir requires trusted_tuf_root_path and previous_hwm_path"
+            )
+        try:
+            trusted_root_bytes = _TUF.read_regular_file_nofollow(
+                trusted_tuf_root_path, max_bytes=MAX_FILE_BYTES, label="trusted TUF root.json"
+            )
+        except _TUF.TufReleaseError as exc:
+            raise ReleasePipelineError(str(exc)) from exc
+        prev_hwm = _TUF.load_high_water_mark(previous_hwm_path)
+        if prev_hwm is None:
+            raise ReleasePipelineError(f"REFUSED: missing durable HWM at {previous_hwm_path}")
+        baseline = load_authenticated_previous_release(
+            previous_release_dir,
+            trusted_tuf_root_bytes=trusted_root_bytes,
+            previous_release_version=prev_hwm.targets_version,
+            previous_hwm=prev_hwm,
+            now=now,
+        )
+        assert baseline.verified_release is not None
+        custom = baseline.verified_release.targets.custom
+        auth_tendcf_rev = custom.get("tendcf_rev")
+        auth_site_tree = custom.get("site_private_tree")
+        auth_lock_sha = custom.get("site_lock_sha256")
+        if auth_tendcf_rev != prev_tendcf_rev:
+            raise ReleasePipelineError(
+                f"REFUSED: prev_tendcf_rev ({prev_tendcf_rev}) != authenticated published tendcf_rev ({auth_tendcf_rev})"
+            )
+        if not isinstance(auth_site_tree, str) or not _TUF.GIT_HASH_RE.match(auth_site_tree):
+            raise ReleasePipelineError("REFUSED: authenticated prior release missing valid site_private_tree")
+        if published_site_tree is not None and published_site_tree != auth_site_tree:
+            raise ReleasePipelineError(
+                f"REFUSED: published_site_tree ({published_site_tree}) != authenticated published site_private_tree ({auth_site_tree})"
+            )
+        published_site_tree = auth_site_tree
+        if isinstance(auth_lock_sha, str) and auth_lock_sha:
+            expected_prev_lock_sha256 = auth_lock_sha
+
     if prev_tendcf_rev == head_tendcf_rev:
         return "compile"
     if not detect_tendcf_tools_changed(tendcf_repo, prev_tendcf_rev, head_tendcf_rev):
         return "compile"
-    base_snap = _snapshot_site_tree_excluding_lock(base_site_dir)
-    head_snap = _snapshot_site_tree_excluding_lock(head_site_dir)
-    if base_snap != head_snap:
+
+    # R3 H3: Refuse combined tools/schema + policy/ pin moves so policy-tree.tar is never silently stale!
+    if detect_tendcf_policy_changed(tendcf_repo, prev_tendcf_rev, head_tendcf_rev):
+        raise ReleasePipelineError(
+            "REFUSED: tendcf pin range modifies both tools/schema/release-template and policy/ "
+            "(split policy changes into an independent release; change-process.md §4/§6, H3)"
+        )
+
+    use_git_trees = (pub_dir / ".git").exists() and (head_site_dir / ".git").exists()
+    if use_git_trees:
+        actual_pub_tree = _resolve_git_tree_hash(pub_dir, "HEAD")
+        actual_head_tree = _resolve_git_tree_hash(head_site_dir, "HEAD")
+        if published_site_tree is not None and actual_pub_tree != published_site_tree:
+            raise ReleasePipelineError(
+                f"REFUSED: published site tree ({actual_pub_tree}) != expected published_site_tree ({published_site_tree})"
+            )
+        if head_site_tree is not None and actual_head_tree != head_site_tree:
+            raise ReleasePipelineError(
+                f"REFUSED: candidate site tree ({actual_head_tree}) != expected head_site_tree ({head_site_tree})"
+            )
+        pub_entries, pub_lock_oid = _list_git_tree_entries_excluding_lock(pub_dir, actual_pub_tree)
+        head_entries, head_lock_oid = _list_git_tree_entries_excluding_lock(head_site_dir, actual_head_tree)
+        if pub_lock_oid is None or head_lock_oid is None:
+            raise ReleasePipelineError("REFUSED: site.lock missing from published or candidate Git tree")
+        deadline = time.monotonic() + 30.0
+        pub_lock_raw = _read_git_blob_bounded(
+            pub_dir, pub_lock_oid, max_bytes=1024 * 1024, label="published site.lock", deadline=deadline
+        )
+        head_lock_raw = _read_git_blob_bounded(
+            head_site_dir, head_lock_oid, max_bytes=1024 * 1024, label="candidate site.lock", deadline=deadline
+        )
+        pub_lock_doc, _, pub_lock_sha = _parse_site_lock_bytes(pub_lock_raw, label="published site.lock")
+        head_lock_doc, _, _ = _parse_site_lock_bytes(head_lock_raw, label="candidate site.lock")
+    else:
+        if published_site_tree is not None or head_site_tree is not None:
+            raise ReleasePipelineError(
+                "REFUSED: expected site tree hash provided but site directory is not a Git repository"
+            )
+        pub_entries = _snapshot_site_dir_strict(pub_dir)
+        head_entries = _snapshot_site_dir_strict(head_site_dir)
+        pub_lock_doc, _, pub_lock_sha = load_site_lock_plugin_free(pub_dir / "site.lock")
+        head_lock_doc, _, _ = load_site_lock_plugin_free(head_site_dir / "site.lock")
+
+    if expected_prev_lock_sha256 is not None and not hmac.compare_digest(pub_lock_sha, expected_prev_lock_sha256):
+        raise ReleasePipelineError(
+            f"REFUSED: published site.lock SHA-256 ({pub_lock_sha}) != authenticated prior release "
+            f"site_lock_sha256 ({expected_prev_lock_sha256})"
+        )
+    if pub_lock_doc["inputs"]["tendcf"]["rev"] != prev_tendcf_rev:
+        raise ReleasePipelineError(
+            f"REFUSED: published site.lock tendcf rev ({pub_lock_doc['inputs']['tendcf']['rev']}) != prev_tendcf_rev ({prev_tendcf_rev})"
+        )
+    if head_lock_doc["inputs"]["tendcf"]["rev"] != head_tendcf_rev:
+        raise ReleasePipelineError(
+            f"REFUSED: candidate site.lock tendcf rev ({head_lock_doc['inputs']['tendcf']['rev']}) != head_tendcf_rev ({head_tendcf_rev})"
+        )
+
+    # R3 H1: Compare parsed site.lock objects with ONLY inputs.tendcf allowed to change!
+    _verify_pin_only_site_locks(pub_lock_doc, head_lock_doc)
+
+    # R3 H2 + M2: Compare published vs candidate site trees (mode bits, symlinks incl. dir symlinks, blobs/submodules)!
+    if pub_entries != head_entries:
         changed = sorted(
-            (set(base_snap) ^ set(head_snap))
-            | {k for k in (set(base_snap) & set(head_snap)) if base_snap[k] != head_snap[k]}
+            (set(pub_entries) ^ set(head_entries))
+            | {k for k in (set(pub_entries) & set(head_entries)) if pub_entries[k] != head_entries[k]}
         )
         raise ReleasePipelineError(
             "REFUSED: tendcf tools/schema bump requires a pin-only release with unchanged site data "
@@ -7586,6 +7860,211 @@ def _atomic_write_rel_nofollow(
         os.close(cur_fd)
 
 
+_PRIOR_STAGE_ROOT_FILE_RE = re.compile(r"^(?:root|[1-9][0-9]*\.root)\.json\Z")
+
+
+def _read_regular_rel_under_fd(
+    root_fd: int,
+    rel_parts: Sequence[str],
+    *,
+    max_bytes: int,
+    label: str,
+) -> bytes:
+    """Read a regular non-symlink file strictly under `root_fd`, walking every dir with `O_DIRECTORY | O_NOFOLLOW` (PR #161 R3 M3)."""
+    if not rel_parts or any(not p or p in (".", "..") or "/" in p or "\\" in p or "\x00" in p for p in rel_parts):
+        raise ReleasePipelineError(f"REFUSED: invalid relative path {rel_parts!r} for {label}")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    cur_fd = os.dup(root_fd)
+    try:
+        for part in rel_parts[:-1]:
+            try:
+                nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                raise ReleasePipelineError(
+                    f"REFUSED: symlink or non-directory component {part!r} while reading {label}: {exc}"
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        try:
+            ffd = os.open(rel_parts[-1], file_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            raise ReleasePipelineError(f"REFUSED: cannot open regular non-symlink file {label}: {exc}") from exc
+        try:
+            st = os.fstat(ffd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ReleasePipelineError(f"REFUSED: {label} is not a regular file")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                buf = os.read(ffd, 65536)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > max_bytes:
+                    raise ReleasePipelineError(f"REFUSED: {label} exceeds {max_bytes} bytes")
+                chunks.append(buf)
+            return b"".join(chunks)
+        finally:
+            os.close(ffd)
+    finally:
+        os.close(cur_fd)
+
+
+def _assert_only_regular_files_under_fd(dir_fd: int, *, label: str) -> None:
+    """Recursively verify EVERY entry under `dir_fd` is a regular file or real directory (ZERO symlinks/specials, PR #161 R3 M3)."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    for name in sorted(os.listdir(dir_fd)):
+        try:
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise ReleasePipelineError(f"REFUSED: cannot lstat {name!r} inside {label}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ReleasePipelineError(f"REFUSED: symlink {name!r} forbidden inside {label} (M3)")
+        if stat.S_ISDIR(st.st_mode):
+            sub_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+            try:
+                _assert_only_regular_files_under_fd(sub_fd, label=f"{label}/{name}")
+            finally:
+                os.close(sub_fd)
+        elif not stat.S_ISREG(st.st_mode):
+            raise ReleasePipelineError(f"REFUSED: non-regular entry {name!r} forbidden inside {label} (M3)")
+
+
+def stage_prior_release_nofollow(
+    release_store_dir: Path,
+    stage_dir: Path,
+) -> dict[str, Any]:
+    """Stage ONLY enumerated regular prior-release metadata, listed targets, and HWM under pinned `O_NOFOLLOW` descriptors (PR #161 R3 M3).
+
+    Refuses ANY symlink inside `release_store_dir/current` or at `release_store_dir/hwm.json`,
+    copies ONLY enumerated regular files into a private sibling staging directory, and publishes
+    `stage_dir` atomically ONLY on full success (leaving ZERO bytes in `stage_dir` on refusal).
+    """
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        store_fd = os.open(os.fspath(release_store_dir), dir_flags)
+    except OSError as exc:
+        raise ReleasePipelineError(f"REFUSED: cannot open release-store {release_store_dir} with O_NOFOLLOW: {exc}") from exc
+
+    staged_files: list[tuple[tuple[str, ...], bytes]] = []
+    try:
+        hwm_bytes = _read_regular_rel_under_fd(
+            store_fd, ("hwm.json",), max_bytes=MAX_FILE_BYTES, label="release-store/hwm.json"
+        )
+        staged_files.append((("hwm.json",), hwm_bytes))
+
+        try:
+            cur_fd = os.open("current", dir_flags, dir_fd=store_fd)
+        except OSError as exc:
+            raise ReleasePipelineError(
+                f"REFUSED: release-store/current is missing or a symlink/non-directory: {exc}"
+            ) from exc
+        try:
+            # Refuse any stray symlink or special file anywhere under release-store/current BEFORE staging a single byte!
+            _assert_only_regular_files_under_fd(cur_fd, label="release-store/current")
+
+            for meta_name in ("timestamp.json", "snapshot.json", "targets.json"):
+                meta_bytes = _read_regular_rel_under_fd(
+                    cur_fd, (meta_name,), max_bytes=MAX_FILE_BYTES, label=f"release-store/current/{meta_name}"
+                )
+                staged_files.append((("current", meta_name), meta_bytes))
+                if meta_name == "targets.json":
+                    targets_raw = meta_bytes
+
+            for entry in sorted(os.listdir(cur_fd)):
+                if _PRIOR_STAGE_ROOT_FILE_RE.match(entry):
+                    root_bytes = _read_regular_rel_under_fd(
+                        cur_fd, (entry,), max_bytes=MAX_FILE_BYTES, label=f"release-store/current/{entry}"
+                    )
+                    staged_files.append((("current", entry), root_bytes))
+
+            try:
+                targets_doc = json.loads(targets_raw.decode("utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                raise ReleasePipelineError(f"REFUSED: invalid release-store/current/targets.json: {exc}") from exc
+            signed = targets_doc.get("signed") if isinstance(targets_doc, dict) else None
+            targets_map = signed.get("targets") if isinstance(signed, dict) else None
+            custom = signed.get("custom") if isinstance(signed, dict) else None
+            if not isinstance(targets_map, dict) or not isinstance(custom, dict):
+                raise ReleasePipelineError("REFUSED: release-store/current/targets.json missing signed.targets or signed.custom")
+
+            prev_tendcf_rev = custom.get("tendcf_rev")
+            prev_site_commit = custom.get("site_private_commit")
+            prev_site_tree = custom.get("site_private_tree")
+            for k, v in (
+                ("tendcf_rev", prev_tendcf_rev),
+                ("site_private_commit", prev_site_commit),
+                ("site_private_tree", prev_site_tree),
+            ):
+                if not isinstance(v, str) or not _TUF.GIT_HASH_RE.match(v):
+                    raise ReleasePipelineError(f"REFUSED: release-store/current/targets.json invalid custom.{k}={v!r}")
+
+            for tpath, meta in sorted(targets_map.items()):
+                if not isinstance(tpath, str) or not tpath.startswith("targets/"):
+                    raise ReleasePipelineError(f"REFUSED: invalid target path in targets.json: {tpath!r}")
+                parts = tuple(tpath.split("/"))
+                if any(not p or p in (".", "..") or "\\" in p or "\x00" in p for p in parts):
+                    raise ReleasePipelineError(f"REFUSED: unsafe target path in targets.json: {tpath!r}")
+                t_bytes = _read_regular_rel_under_fd(
+                    cur_fd, parts, max_bytes=MAX_FILE_BYTES, label=f"release-store/current/{tpath}"
+                )
+                if isinstance(meta, dict):
+                    decl_len = meta.get("length")
+                    if isinstance(decl_len, int) and not isinstance(decl_len, bool) and len(t_bytes) != decl_len:
+                        raise ReleasePipelineError(
+                            f"REFUSED: staged target {tpath!r} length {len(t_bytes)} != declared {decl_len}"
+                        )
+                    decl_sha = (meta.get("hashes") or {}).get("sha256") if isinstance(meta.get("hashes"), dict) else None
+                    if isinstance(decl_sha, str) and not hmac.compare_digest(_TUF.sha256_hex(t_bytes), decl_sha):
+                        raise ReleasePipelineError(f"REFUSED: staged target {tpath!r} sha256 mismatch")
+                staged_files.append((("current", *parts), t_bytes))
+        finally:
+            os.close(cur_fd)
+    finally:
+        os.close(store_fd)
+
+    parent_fd, leaf_name = _open_verified_parent_dir_fd(stage_dir)
+    tmp_stage_name = f".prior-stage-{secrets.token_hex(12)}"
+    tmp_stage_path = stage_dir.parent / tmp_stage_name
+    stage_created = False
+    try:
+        os.mkdir(tmp_stage_name, 0o700, dir_fd=parent_fd)
+        stage_created = True
+        for rel_parts, data in staged_files:
+            _atomic_write_rel_nofollow(
+                tmp_stage_path,
+                rel_parts,
+                data,
+                mode=0o644,
+                label=f"prior-release-stage/{'/'.join(rel_parts)}",
+            )
+        os.chmod(tmp_stage_path, 0o755)
+        try:
+            st_leaf = os.stat(leaf_name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(st_leaf.st_mode) or not stat.S_ISDIR(st_leaf.st_mode):
+                raise ReleasePipelineError(f"REFUSED: stage destination is a symlink or non-directory: {stage_dir}")
+            os.rmdir(leaf_name, dir_fd=parent_fd)
+        os.rename(tmp_stage_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        stage_created = False
+    except BaseException:
+        if stage_created:
+            _rmtree_dir_fd(parent_fd, tmp_stage_name)
+        raise
+    finally:
+        os.close(parent_fd)
+
+    return {
+        "prev_tendcf_rev": prev_tendcf_rev,
+        "prev_site_commit": prev_site_commit,
+        "prev_site_tree": prev_site_tree,
+        "staged_files": ["/".join(parts) for parts, _ in staged_files],
+    }
+
+
 def carry_forward_pin_only_job_a(
     *,
     previous_release_dir: Path,
@@ -9013,11 +9492,55 @@ def evaluate_gates_3_to_5(
             "(adopt bundle changes before migrating so the version bump is the sole change; change-process.md §4/§6, H6)"
         )
 
-    if effective_tools_changed and previous_release_version > 0 and (any_goal_changed or policy_tree_changed):
-        raise ReleasePipelineError(
-            "REFUSED: Gate 5 tools/schema/projector tendcf bump MUST ship as a pin-only release "
-            "with byte-identical goal files and unchanged policy-tree.tar"
-        )
+    if effective_tools_changed and previous_release_version > 0:
+        if any_goal_changed or policy_tree_changed:
+            raise ReleasePipelineError(
+                "REFUSED: Gate 5 tools/schema/projector tendcf bump MUST ship as a pin-only release "
+                "with byte-identical goal files and unchanged policy-tree.tar"
+            )
+        # R3 H1: Enforce parsed site.lock equality outside inputs.tendcf on the trusted B'/B boundary!
+        if previous_site_lock_doc is None:
+            raise ReleasePipelineError(
+                "REFUSED: Gate 5 tools/schema bump requires --previous-site-lock matching the authenticated "
+                "prior release to verify pin-only lockfile scope (H1)"
+            )
+        _verify_pin_only_site_locks(previous_site_lock_doc, site_lock_doc)
+        # R3 H3: Refuse combined tools/schema + policy/ tendcf pin moves on the trusted B'/B boundary!
+        prev_tendcf_rev = baseline.gate_tools_tendcf_rev
+        if prev_tendcf_rev is None or not _TUF.GIT_HASH_RE.match(prev_tendcf_rev):
+            raise ReleasePipelineError(
+                "REFUSED: Gate 5 tools/schema bump missing authenticated prior tendcf_rev for policy/ diff check (H3)"
+            )
+        if detect_tendcf_policy_changed(pin_repos["tendcf"], prev_tendcf_rev, tendcf_in["rev"]):
+            raise ReleasePipelineError(
+                "REFUSED: Gate 5 tendcf pin range modifies both tools/schema/release-template and policy/ "
+                "(split policy changes into an independent release; change-process.md §4/§6, H3)"
+            )
+        # R3 H2 + M2: Enforce exact site-tree equality against the authenticated published site root!
+        if previous_site_root is None or site_root is None:
+            raise ReleasePipelineError(
+                "REFUSED: Gate 5 tools/schema bump requires --previous-site-root and --site-root "
+                "to prove candidate site data is unchanged relative to the authenticated published release (H2)"
+            )
+        assert baseline.verified_release is not None
+        pub_lock_sha = baseline.verified_release.targets.custom["site_lock_sha256"]
+        prev_root_lock = previous_site_root / "site.lock"
+        if prev_root_lock.exists():
+            _, _, prev_root_lock_sha = load_site_lock_plugin_free(prev_root_lock)
+            if not hmac.compare_digest(prev_root_lock_sha, pub_lock_sha):
+                raise ReleasePipelineError(
+                    f"REFUSED: --previous-site-root site.lock SHA-256 ({prev_root_lock_sha}) != "
+                    f"authenticated prior release site_lock_sha256 ({pub_lock_sha}) (H2)"
+                )
+        cand_root_lock = site_root / "site.lock"
+        if cand_root_lock.exists():
+            _, _, cand_root_lock_sha = load_site_lock_plugin_free(cand_root_lock)
+            if not hmac.compare_digest(cand_root_lock_sha, site_lock_sha256):
+                raise ReleasePipelineError(
+                    f"REFUSED: --site-root site.lock SHA-256 ({cand_root_lock_sha}) != "
+                    f"--site-lock SHA-256 ({site_lock_sha256}) (H2)"
+                )
+        _verify_pin_only_site_dirs_equal(previous_site_root, site_root)
 
     preview_doc: dict[str, Any] = {
         "schema_version": 1,
@@ -9925,14 +10448,29 @@ def _build_parser() -> argparse.ArgumentParser:
 
     dm = sub.add_parser(
         "decide-job-a-mode",
-        help="Select 'compile' vs 'carry-forward-pin-only' for Job A using authenticated tools-diff and site-data checks.",
+        help="Select 'compile' vs 'carry-forward-pin-only' for Job A against the authenticated published site tree.",
     )
     dm.add_argument("--tendcf-repo", type=Path, required=True)
     dm.add_argument("--prev-tendcf-rev", required=True)
     dm.add_argument("--head-tendcf-rev", required=True)
-    dm.add_argument("--base-site-dir", type=Path, required=True)
+    dm.add_argument("--published-site-dir", type=Path, default=None)
+    dm.add_argument("--base-site-dir", type=Path, default=None, help="Deprecated alias for --published-site-dir.")
     dm.add_argument("--head-site-dir", type=Path, required=True)
+    dm.add_argument("--published-site-tree", default=None)
+    dm.add_argument("--head-site-tree", default=None)
+    dm.add_argument("--previous-release-dir", type=Path, default=None)
+    dm.add_argument("--tuf-root", type=Path, default=None)
+    dm.add_argument("--previous-hwm", type=Path, default=None)
+    dm.add_argument("--now", default=None)
     dm.add_argument("--json", action="store_true", dest="as_json")
+
+    sp = sub.add_parser(
+        "stage-prior-release",
+        help="Stage enumerated regular prior-release files and HWM using pinned O_NOFOLLOW descriptors (M3).",
+    )
+    sp.add_argument("--release-store", type=Path, required=True)
+    sp.add_argument("--output-dir", type=Path, required=True)
+    sp.add_argument("--json", action="store_true", dest="as_json")
     return p
 
 
@@ -10202,14 +10740,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tendcf_repo=args.tendcf_repo,
                 prev_tendcf_rev=args.prev_tendcf_rev,
                 head_tendcf_rev=args.head_tendcf_rev,
+                published_site_dir=args.published_site_dir,
                 base_site_dir=args.base_site_dir,
                 head_site_dir=args.head_site_dir,
+                published_site_tree=args.published_site_tree,
+                head_site_tree=args.head_site_tree,
+                previous_release_dir=args.previous_release_dir,
+                trusted_tuf_root_path=args.tuf_root,
+                previous_hwm_path=args.previous_hwm,
+                now=now_dt,
             )
             payload = {"ok": True, "mode": mode}
             if args.as_json:
                 sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
             else:
                 sys.stdout.write(f"{mode}\n")
+            return 0
+
+        if args.cmd == "stage-prior-release":
+            staged = stage_prior_release_nofollow(args.release_store, args.output_dir)
+            payload = {"ok": True, **staged}
+            if args.as_json:
+                sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            else:
+                sys.stdout.write(
+                    f"stage-prior-release: OK ({staged['prev_tendcf_rev']}, {len(staged['staged_files'])} file(s))\n"
+                )
             return 0
 
         if args.cmd == "carry-forward-pin-only":

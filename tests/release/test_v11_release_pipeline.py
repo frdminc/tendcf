@@ -24,6 +24,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -1934,6 +1935,14 @@ class V11ReleasePipelineTests(unittest.TestCase):
             _TUF.save_high_water_mark(hwm_r1, ver_r1.next_high_water_mark)
 
             # Release 2: genuine two-revision pin-only carry-forward rev1 -> rev2 (tools/ changed!)
+            site_r1_dir = d / "site-r1-pub"
+            site_r2_dir = d / "site-r2-cand"
+            for sdir, lbytes in ((site_r1_dir, lock1_bytes), (site_r2_dir, lock2_bytes)):
+                sdir.mkdir()
+                (sdir / "services.yml").write_text("svc: v1\n", encoding="utf-8")
+                (sdir / "site.lock").write_bytes(lbytes)
+                (sdir / "plugins.toml").write_bytes(pl_p.read_bytes())
+
             ja_r2 = d / "ja-r2-pinonly"
             _RP.carry_forward_pin_only_job_a(
                 previous_release_dir=rel_r1,
@@ -1974,6 +1983,8 @@ class V11ReleasePipelineTests(unittest.TestCase):
                 previous_hwm=ver_r1.next_high_water_mark,
                 plugins_toml_path=pl_p,
                 previous_plugins_toml_path=pl_p,
+                site_root=site_r2_dir,
+                previous_site_root=site_r1_dir,
                 pin_repos={"tendcf": tendcf_repo},
                 ceremony_marker_path=cm_r2,
                 now=NOW,
@@ -2014,6 +2025,8 @@ class V11ReleasePipelineTests(unittest.TestCase):
                 previous_hwm=ver_r1.next_high_water_mark,
                 plugins_toml_path=pl_p,
                 previous_plugins_toml_path=pl_p,
+                site_root=site_r2_dir,
+                previous_site_root=site_r1_dir,
                 pin_repos={"tendcf": tendcf_repo},
                 ceremony_marker_path=cm_r2,
                 now=NOW,
@@ -2100,26 +2113,49 @@ class V11ReleasePipelineTests(unittest.TestCase):
             self.assertTrue(eval_r3.preview_doc["migration"])
             self.assertEqual(eval_r3.preview_doc["hosts"]["targets/mac-a.goal.json"]["ceremony_class"], "baseline")
 
-            # --- PR #161 R2 H1/H2/M1/M2: decide_job_a_mode (compiler-only vs pin-only vs mixed refusal),
-            #     workflow step order & gate-tools compat check, and durable dir-fsync EIO propagation! ---
+            # --- PR #161 R2 + R3 regressions (H1-H3, M1-M3, L1):
+            #     decide_job_a_mode (real parsed locks, Git trees, mode bits, dir symlinks, policy/ diff),
+            #     trusted B'/B enforcement, older candidate rollback compat, no-follow prior staging,
+            #     and separate mkdir-flush vs post-rename dir-fsync EIO tests! ---
             # 1. Create a compiler-only revision rev3 off rev2
             (tendcf_repo / "compiler").mkdir(exist_ok=True)
             (tendcf_repo / "compiler" / "tweak.py").write_text("# compiler-only change\n", encoding="utf-8")
             _git(tendcf_repo, "add", "compiler/tweak.py")
             _git(tendcf_repo, "commit", "-m", "compiler: minor tweak")
             rev3 = _git(tendcf_repo, "rev-parse", "HEAD")
+            tree3 = _git(tendcf_repo, "rev-parse", "HEAD^{tree}")
 
-            base_site = d / "site-base"
+            lock3_bytes = _TUF.jcs_bytes(self._lock_doc(rev3, tree3))
+
+            def _init_site_git(path: Path, svc_text: str, lock_raw: bytes, *, exec_script: bool = False, link_target: str | None = None) -> tuple[str, str]:
+                path.mkdir()
+                _git(path, "init", "-b", "master")
+                _git(path, "config", "user.email", "test@example.com")
+                _git(path, "config", "user.name", "Test")
+                (path / "services.yml").write_text(svc_text, encoding="utf-8")
+                (path / "site.lock").write_bytes(lock_raw)
+                (path / "plugins.toml").write_bytes(pl_p.read_bytes())
+                script_p = path / "hook.sh"
+                script_p.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+                os.chmod(script_p, 0o755 if exec_script else 0o644)
+                if link_target is not None:
+                    (path / "dir-a").mkdir(exist_ok=True)
+                    (path / "dir-a" / "keep").write_text("a\n", encoding="utf-8")
+                    (path / "dir-b").mkdir(exist_ok=True)
+                    (path / "dir-b" / "keep").write_text("b\n", encoding="utf-8")
+                    os.symlink(link_target, path / "active-dir")
+                _git(path, "add", ".")
+                _git(path, "commit", "-m", "site snapshot")
+                return _git(path, "rev-parse", "HEAD"), _git(path, "rev-parse", "HEAD^{tree}")
+
+            pub_site = d / "site-pub-a"
             head_site_lock_only = d / "site-head-lockonly"
             head_site_data_changed = d / "site-head-datachanged"
-            for sdir, svc_text, lock_text in (
-                (base_site, "svc: v1\n", "lock-v1\n"),
-                (head_site_lock_only, "svc: v1\n", "lock-v2\n"),
-                (head_site_data_changed, "svc: v2\n", "lock-v2\n"),
-            ):
-                sdir.mkdir()
-                (sdir / "services.yml").write_text(svc_text, encoding="utf-8")
-                (sdir / "site.lock").write_text(lock_text, encoding="utf-8")
+            head_site_rev3 = d / "site-head-rev3"
+            _, pub_site_tree = _init_site_git(pub_site, "svc: v1\n", lock1_bytes)
+            _, head_lockonly_tree = _init_site_git(head_site_lock_only, "svc: v1\n", lock2_bytes)
+            _, head_datachanged_tree = _init_site_git(head_site_data_changed, "svc: v2\n", lock2_bytes)
+            _init_site_git(head_site_rev3, "svc: v2\n", lock3_bytes)
 
             # Compiler-only pin bump (rev2 -> rev3) + site data change -> MUST compile normally!
             self.assertEqual(
@@ -2127,8 +2163,8 @@ class V11ReleasePipelineTests(unittest.TestCase):
                     tendcf_repo=tendcf_repo,
                     prev_tendcf_rev=rev2,
                     head_tendcf_rev=rev3,
-                    base_site_dir=base_site,
-                    head_site_dir=head_site_data_changed,
+                    published_site_dir=head_site_lock_only,
+                    head_site_dir=head_site_rev3,
                 ),
                 "compile",
             )
@@ -2138,8 +2174,10 @@ class V11ReleasePipelineTests(unittest.TestCase):
                     tendcf_repo=tendcf_repo,
                     prev_tendcf_rev=rev1,
                     head_tendcf_rev=rev2,
-                    base_site_dir=base_site,
+                    published_site_dir=pub_site,
                     head_site_dir=head_site_lock_only,
+                    published_site_tree=pub_site_tree,
+                    head_site_tree=head_lockonly_tree,
                 ),
                 "carry-forward-pin-only",
             )
@@ -2149,40 +2187,472 @@ class V11ReleasePipelineTests(unittest.TestCase):
                     tendcf_repo=tendcf_repo,
                     prev_tendcf_rev=rev1,
                     head_tendcf_rev=rev2,
-                    base_site_dir=base_site,
+                    published_site_dir=pub_site,
                     head_site_dir=head_site_data_changed,
+                    published_site_tree=pub_site_tree,
+                    head_site_tree=head_datachanged_tree,
                 )
 
-            # Workflow invariants: prior-release-stage staged BEFORE rm -rf release-store (H1), decide-job-a-mode invoked (H2),
-            # and site-private-release.yml gates --host-v11-facts on gate-tools CLI support (M1)!
+            # --- R3 H1: Second input (foreign recipe descendant bump) inside site.lock alongside tendcf tools bump -> REFUSED in Job A AND trusted B'! ---
+            acme_repo = d / "acme-recipe"
+            acme_repo.mkdir()
+            _git(acme_repo, "init", "-b", "main")
+            _git(acme_repo, "config", "user.email", "test@example.com")
+            _git(acme_repo, "config", "user.name", "Test")
+            (acme_repo / "recipe.py").write_text("VALUE = 'svc-v1'\n", encoding="utf-8")
+            _git(acme_repo, "add", ".")
+            _git(acme_repo, "commit", "-m", "acme v1")
+            acme_rev1 = _git(acme_repo, "rev-parse", "HEAD")
+            acme_tree1 = _git(acme_repo, "rev-parse", "HEAD^{tree}")
+            (acme_repo / "recipe.py").write_text("VALUE = 'svc-v2'\n", encoding="utf-8")
+            _git(acme_repo, "add", "recipe.py")
+            _git(acme_repo, "commit", "-m", "acme v2 descendant")
+            acme_rev2 = _git(acme_repo, "rev-parse", "HEAD")
+            acme_tree2 = _git(acme_repo, "rev-parse", "HEAD^{tree}")
+            _git(acme_repo, "remote", "add", "origin", "https://github.com/acme/recipes.git")
+            _git(acme_repo, "update-ref", "refs/remotes/origin/main", acme_rev2)
+
+            lock_h1_prev_doc = self._lock_doc(rev1, tree1)
+            lock_h1_prev_doc["inputs"]["acme"] = {
+                "url": "https://github.com/acme/recipes.git",
+                "ref": "main",
+                "rev": acme_rev1,
+                "tree": acme_tree1,
+                "namespace": "acme",
+            }
+            lock_h1_cand_doc = self._lock_doc(rev2, tree2)
+            lock_h1_cand_doc["inputs"]["acme"] = {
+                "url": "https://github.com/acme/recipes.git",
+                "ref": "main",
+                "rev": acme_rev2,
+                "tree": acme_tree2,
+                "namespace": "acme",
+            }
+            site_h1_pub = d / "site-h1-pub"
+            site_h1_cand = d / "site-h1-cand"
+            _init_site_git(site_h1_pub, "svc: v1\n", _TUF.jcs_bytes(lock_h1_prev_doc))
+            _init_site_git(site_h1_cand, "svc: v1\n", _TUF.jcs_bytes(lock_h1_cand_doc))
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "all non-tendcf site.lock inputs"):
+                _RP.decide_job_a_mode(
+                    tendcf_repo=tendcf_repo,
+                    prev_tendcf_rev=rev1,
+                    head_tendcf_rev=rev2,
+                    published_site_dir=site_h1_pub,
+                    head_site_dir=site_h1_cand,
+                )
+            # Trusted B'/B boundary also refuses a tools bump with a second lockfile input added/changed!
+            lock_r2_extra_doc = self._lock_doc(rev2, tree2)
+            lock_r2_extra_doc["inputs"]["acme"] = {
+                "url": "https://github.com/acme/recipes.git",
+                "ref": "main",
+                "rev": acme_rev2,
+                "tree": acme_tree2,
+                "namespace": "acme",
+            }
+            lock_r2_extra_p = d / "lock-r2-extra.json"
+            lock_r2_extra_bytes = _TUF.jcs_bytes(lock_r2_extra_doc)
+            lock_r2_extra_p.write_bytes(lock_r2_extra_bytes)
+            site_r2_extra = d / "site-r2-extra"
+            site_r2_extra.mkdir()
+            (site_r2_extra / "services.yml").write_text("svc: v1\n", encoding="utf-8")
+            (site_r2_extra / "site.lock").write_bytes(lock_r2_extra_bytes)
+            (site_r2_extra / "plugins.toml").write_bytes(pl_p.read_bytes())
+            ja_r2_extra = d / "ja-r2-extra"
+            _RP.carry_forward_pin_only_job_a(
+                previous_release_dir=rel_r1,
+                trusted_tuf_root_path=tuf_root_p,
+                previous_hwm_path=hwm_r1,
+                site_lock_path=lock_r2_extra_p,
+                output_dir=ja_r2_extra,
+                site_repo=SITE_REPO,
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_a_run_id="gha-ja-r2-extra",
+                now=NOW,
+            )
+            cm_r2_extra = self._write_ceremony_marker(
+                d / "cm-r2-extra.json",
+                marker_id="pin-only-extra",
+                head_commit=HEAD_COMMIT,
+                admits={
+                    "tools_bump_tendcf_rev": rev2,
+                    "recipe_overrides": [
+                        {
+                            "input": "acme",
+                            "tree": acme_tree2,
+                            "static_scan_status": "fail",
+                            "ai_status": "unavailable",
+                            "reason": "test override",
+                        }
+                    ],
+                },
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "all non-tendcf site.lock inputs"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-r2-extra",
+                    expected_job_a_run_id="gha-ja-r2-extra",
+                    gate_tools_tendcf_rev=rev1,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock_r2_extra_p,
+                    previous_site_lock_path=lock1_p,
+                    manifest_path=ja_r2_extra / "job-a-manifest.json",
+                    artifacts_dir=ja_r2_extra,
+                    output_dir=d / "jbp-r2-extra",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel_r1,
+                    previous_hwm=ver_r1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    site_root=site_r2_extra,
+                    previous_site_root=site_r1_dir,
+                    pin_repos={"tendcf": tendcf_repo, "acme": acme_repo},
+                    ceremony_marker_path=cm_r2_extra,
+                    now=NOW,
+                )
+
+            # --- R3 H2: Unpublished merged site update B between published A and tendcf-only PR C -> REFUSED in Job A AND trusted B'! ---
+            site_b_unpub = d / "site-b-unpub"
+            site_c_cand = d / "site-c-cand"
+            _, b_tree = _init_site_git(site_b_unpub, "svc: v2-unpublished\n", lock1_bytes)
+            _, c_tree = _init_site_git(site_c_cand, "svc: v2-unpublished\n", lock2_bytes)
+            # Even though C == PR base B outside site.lock, comparing against published A MUST refuse!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "requires a pin-only release"):
+                _RP.decide_job_a_mode(
+                    tendcf_repo=tendcf_repo,
+                    prev_tendcf_rev=rev1,
+                    head_tendcf_rev=rev2,
+                    published_site_dir=pub_site,
+                    head_site_dir=site_c_cand,
+                    published_site_tree=pub_site_tree,
+                    head_site_tree=c_tree,
+                )
+            # And trusted B' comparing previous_site_root=A vs site_root=C MUST refuse even with carried-forward identical goals!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "requires a pin-only release"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-r2-h2",
+                    expected_job_a_run_id="gha-ja-r2-pin",
+                    gate_tools_tendcf_rev=rev1,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock2_p,
+                    previous_site_lock_path=lock1_p,
+                    manifest_path=ja_r2 / "job-a-manifest.json",
+                    artifacts_dir=ja_r2,
+                    output_dir=d / "jbp-r2-h2",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel_r1,
+                    previous_hwm=ver_r1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    site_root=site_c_cand,
+                    previous_site_root=site_r1_dir,
+                    pin_repos={"tendcf": tendcf_repo},
+                    ceremony_marker_path=cm_r2,
+                    now=NOW,
+                )
+
+            # --- R3 H3: Combined tendcf pin range spanning policy/ AND tools/ -> REFUSED in Job A AND trusted B'! ---
+            (tendcf_repo / "policy").mkdir(exist_ok=True)
+            (tendcf_repo / "policy" / "main.cf").write_text("# policy v2\n", encoding="utf-8")
+            _git(tendcf_repo, "add", "policy/main.cf")
+            _git(tendcf_repo, "commit", "-m", "policy: update bundle")
+            (tendcf_repo / "tools" / "extra.txt").write_text("tools v3\n", encoding="utf-8")
+            _git(tendcf_repo, "add", "tools/extra.txt")
+            _git(tendcf_repo, "commit", "-m", "tools: update alongside policy")
+            rev_pol_tools = _git(tendcf_repo, "rev-parse", "HEAD")
+            tree_pol_tools = _git(tendcf_repo, "rev-parse", "HEAD^{tree}")
+            _git(tendcf_repo, "update-ref", "refs/remotes/origin/master", rev_pol_tools)
+
+            lock_pt_bytes = _TUF.jcs_bytes(self._lock_doc(rev_pol_tools, tree_pol_tools))
+            lock_pt_p = d / "lock-pt.json"
+            lock_pt_p.write_bytes(lock_pt_bytes)
+            site_pt = d / "site-pt"
+            _init_site_git(site_pt, "svc: v1\n", lock_pt_bytes)
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "both tools/schema/release-template and policy/"):
+                _RP.decide_job_a_mode(
+                    tendcf_repo=tendcf_repo,
+                    prev_tendcf_rev=rev1,
+                    head_tendcf_rev=rev_pol_tools,
+                    published_site_dir=pub_site,
+                    head_site_dir=site_pt,
+                )
+            ja_pt = d / "ja-pt"
+            _RP.carry_forward_pin_only_job_a(
+                previous_release_dir=rel_r1,
+                trusted_tuf_root_path=tuf_root_p,
+                previous_hwm_path=hwm_r1,
+                site_lock_path=lock_pt_p,
+                output_dir=ja_pt,
+                site_repo=SITE_REPO,
+                head_commit=HEAD_COMMIT,
+                head_tree=HEAD_TREE,
+                job_a_run_id="gha-ja-pt",
+                now=NOW,
+            )
+            cm_pt = self._write_ceremony_marker(
+                d / "cm-pt.json",
+                marker_id="pin-only-pt",
+                head_commit=HEAD_COMMIT,
+                admits={"tools_bump_tendcf_rev": rev_pol_tools},
+            )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "both tools/schema/release-template and policy/"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=HEAD_TREE,
+                    job_b_prime_run_id="gha-bp-pt",
+                    expected_job_a_run_id="gha-ja-pt",
+                    gate_tools_tendcf_rev=rev1,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock_pt_p,
+                    previous_site_lock_path=lock1_p,
+                    manifest_path=ja_pt / "job-a-manifest.json",
+                    artifacts_dir=ja_pt,
+                    output_dir=d / "jbp-pt",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel_r1,
+                    previous_hwm=ver_r1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    site_root=site_pt,
+                    previous_site_root=site_r1_dir,
+                    pin_repos={"tendcf": tendcf_repo},
+                    ceremony_marker_path=cm_pt,
+                    now=NOW,
+                )
+
+            # --- R3 M2: Mode-only (0o644 -> 0o755) AND directory-symlink changes MUST be detected in both Git-tree and dir modes! ---
+            site_mode_changed = d / "site-mode-changed"
+            _init_site_git(site_mode_changed, "svc: v1\n", lock2_bytes, exec_script=True)
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "hook.sh"):
+                _RP.decide_job_a_mode(
+                    tendcf_repo=tendcf_repo,
+                    prev_tendcf_rev=rev1,
+                    head_tendcf_rev=rev2,
+                    published_site_dir=pub_site,
+                    head_site_dir=site_mode_changed,
+                )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "hook.sh"):
+                _RP._verify_pin_only_site_dirs_equal(pub_site, site_mode_changed)
+
+            site_dirlink_a = d / "site-dirlink-a"
+            site_dirlink_b = d / "site-dirlink-b"
+            _init_site_git(site_dirlink_a, "svc: v1\n", lock1_bytes, link_target="dir-a")
+            _init_site_git(site_dirlink_b, "svc: v1\n", lock2_bytes, link_target="dir-b")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "active-dir"):
+                _RP.decide_job_a_mode(
+                    tendcf_repo=tendcf_repo,
+                    prev_tendcf_rev=rev1,
+                    head_tendcf_rev=rev2,
+                    published_site_dir=site_dirlink_a,
+                    head_site_dir=site_dirlink_b,
+                )
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "active-dir"):
+                _RP._verify_pin_only_site_dirs_equal(site_dirlink_a, site_dirlink_b)
+
+            # --- R3 M1: Same-schema rollback against an actual older candidate executable lacking `decide-job-a-mode`! ---
+            m1_ws = d / "m1-rollback-ws"
+            (m1_ws / "prior-tools" / "tools").mkdir(parents=True)
+            (m1_ws / "tendcf" / "tools").mkdir(parents=True)
+            # Older candidate executable (like e0232bb) that crashes rc=2 if decide-job-a-mode is invoked on it!
+            older_cand_py = m1_ws / "tendcf" / "tools" / "release_pipeline.py"
+            older_cand_py.write_text(
+                "import sys\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == 'decide-job-a-mode':\n"
+                "    sys.stderr.write('error: invalid choice: decide-job-a-mode\\n')\n"
+                "    sys.exit(2)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            # Prior workflow tooling points to current tools/ (matching a real prior-tools checkout).
+            for py_file in (REPO / "tools").glob("*.py"):
+                (m1_ws / "prior-tools" / "tools" / py_file.name).write_bytes(py_file.read_bytes())
+            # Selection chooses prior-tools (NEVER older candidate!), and running decide-job-a-mode succeeds cleanly!
+            sel_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    'import os\n'
+                    'for cand in ("prior-tools/tools/release_pipeline.py", "tendcf/tools/release_pipeline.py"):\n'
+                    '    if os.path.isfile(cand):\n'
+                    '        txt = open(cand, encoding="utf-8").read()\n'
+                    '        if "decide-job-a-mode" in txt and "--published-site-dir" in txt and "carry-forward-pin-only" in txt:\n'
+                    '            print(cand)\n'
+                    '            break\n',
+                ],
+                cwd=m1_ws,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            selected_tool = sel_proc.stdout.strip()
+            self.assertEqual(selected_tool, "prior-tools/tools/release_pipeline.py")
+            # Confirm invoking older candidate directly WOULD fail rc=2, while selected prior-tools succeeds for rev2 -> rev1 rollback!
+            old_fail = subprocess.run(
+                [sys.executable, "-I", "-S", str(older_cand_py), "decide-job-a-mode"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(old_fail.returncode, 2)
+            rb_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    str(m1_ws / selected_tool),
+                    "decide-job-a-mode",
+                    "--tendcf-repo",
+                    str(tendcf_repo),
+                    "--prev-tendcf-rev",
+                    rev2,
+                    "--head-tendcf-rev",
+                    rev1,
+                    "--published-site-dir",
+                    str(head_site_lock_only),
+                    "--head-site-dir",
+                    str(pub_site),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(rb_ok.returncode, 0, rb_ok.stderr)
+            self.assertEqual(rb_ok.stdout.strip(), "carry-forward-pin-only")
+
+            # --- R3 M3: Pinned no-follow prior-release staging refuses out-of-tree symlinks & omits unlisted files (both Python API and exact workflow snippet)! ---
+            m3_store = d / "m3-store"
+            shutil.copytree(rel_r1, m3_store / "current")
+            shutil.copy2(hwm_r1, m3_store / "hwm.json")
+            # Unlisted regular file inside current/ MUST NOT be copied into stage!
+            (m3_store / "current" / "unlisted-extra.txt").write_text("do-not-stage\n", encoding="utf-8")
+            m3_ok_stage = d / "m3-stage-ok"
+            m3_res = _RP.stage_prior_release_nofollow(m3_store, m3_ok_stage)
+            self.assertEqual(m3_res["prev_tendcf_rev"], rev1)
+            self.assertTrue((m3_ok_stage / "hwm.json").is_file())
+            self.assertTrue((m3_ok_stage / "current" / "targets.json").is_file())
+            self.assertFalse((m3_ok_stage / "current" / "unlisted-extra.txt").exists())
+
+            # Stray symlink pointing to an out-of-tree sentinel -> REFUSED with ZERO sentinel bytes staged!
+            sentinel = d / "out-of-tree-sentinel.txt"
+            sentinel.write_text("TOP-SECRET-SENTINEL-BYTES\n", encoding="utf-8")
+            os.symlink(sentinel, m3_store / "current" / "targets" / "leak.txt")
+            m3_bad_stage = d / "m3-stage-bad"
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "symlink .* forbidden"):
+                _RP.stage_prior_release_nofollow(m3_store, m3_bad_stage)
+            self.assertFalse(m3_bad_stage.exists())
+
+            # Also execute the EXACT inline Python staging snippet from deploy/ci/site-private-job-a.yml!
             ja_yml = (REPO / "deploy" / "ci" / "site-private-job-a.yml").read_text(encoding="utf-8")
             self.assertLess(ja_yml.index("prior-release-stage"), ja_yml.index("rm -rf release-store"))
             self.assertIn("decide-job-a-mode", ja_yml)
+            self.assertIn("--published-site-dir", ja_yml)
+            self.assertNotIn("shutil.copytree", ja_yml)
+            self.assertNotIn("shutil.copy2", ja_yml)
+            snippet_start = ja_yml.index("prior_meta=$(python3 -I -S -c '") + len("prior_meta=$(python3 -I -S -c '\n")
+            snippet_end = ja_yml.index("\n          ')\n          IFS='|' read -r prev_tendcf_rev", snippet_start)
+            wf_stage_code = "\n".join(
+                line[10:] if line.startswith("          ") else line
+                for line in ja_yml[snippet_start:snippet_end].splitlines()
+            )
+            wf_ws = d / "m3-wf-ws"
+            wf_ws.mkdir()
+            shutil.copytree(m3_store, wf_ws / "release-store", symlinks=True)
+            wf_env = dict(os.environ, TENDCF_REV=rev2)
+            wf_bad = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", wf_stage_code],
+                cwd=wf_ws,
+                env=wf_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(wf_bad.returncode, 0)
+            self.assertIn("symlink", wf_bad.stderr)
+            self.assertFalse((wf_ws / "prior-release-stage").exists())
+            # Remove the stray symlink and verify the exact workflow snippet succeeds and omits unlisted-extra.txt!
+            (wf_ws / "release-store" / "current" / "targets" / "leak.txt").unlink()
+            wf_good = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", wf_stage_code],
+                cwd=wf_ws,
+                env=wf_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(wf_good.stdout.strip().split("|")[0], rev1)
+            self.assertTrue((wf_ws / "prior-release-stage" / "current" / "targets.json").is_file())
+            self.assertFalse((wf_ws / "prior-release-stage" / "current" / "unlisted-extra.txt").exists())
+
             rel_yml = (REPO / "deploy" / "ci" / "site-private-release.yml").read_text(encoding="utf-8")
             self.assertEqual(
                 rel_yml.count('"--host-v11-facts" in open("gate-tools/tools/release_pipeline.py"'),
                 2,
             )
 
-            # M2: Simulated directory fsync EIO after os.replace MUST propagate as ReleasePipelineError (never swallowed)!
+            # --- R3 L1: Separate mkdir-flush EIO AND post-os.replace dir-fsync EIO tests! ---
             import errno as _errno
 
             orig_fsync = _RP._TUF._durable_fsync_fd
-            fsync_calls = 0
 
-            def _failing_dir_fsync(fd: int) -> None:
-                nonlocal fsync_calls
-                fsync_calls += 1
+            # Case 1: Fresh targets/ dir -> EIO triggers on mkdir directory flush BEFORE os.replace!
+            mkdir_dir = d / "fsync-mkdir-test"
+            mkdir_calls = 0
+
+            def _failing_all_dir_fsync(fd: int) -> None:
+                nonlocal mkdir_calls
                 st_fd = os.fstat(fd)
-                if os.path.isdir(f"/dev/fd/{fd}") or ((st_fd.st_mode & 0o170000) == 0o040000):
-                    raise OSError(_errno.EIO, "simulated dir fsync EIO")
+                if (st_fd.st_mode & 0o170000) == 0o040000:
+                    mkdir_calls += 1
+                    raise OSError(_errno.EIO, "simulated mkdir dir fsync EIO")
                 return orig_fsync(fd)
 
-            _RP._TUF._durable_fsync_fd = _failing_dir_fsync
+            _RP._TUF._durable_fsync_fd = _failing_all_dir_fsync
             try:
-                with self.assertRaisesRegex(_RP.ReleasePipelineError, "EIO|simulated dir fsync"):
-                    _RP._atomic_write_rel_nofollow(d / "fsync-test", ("targets", "x.bin"), b"hello", label="fsync-test")
-                self.assertGreaterEqual(fsync_calls, 1)
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "after creating 'targets'"):
+                    _RP._atomic_write_rel_nofollow(mkdir_dir, ("targets", "x.bin"), b"hello", label="fsync-mkdir")
+                self.assertEqual(mkdir_calls, 1)
+                self.assertFalse((mkdir_dir / "targets" / "x.bin").exists())
+            finally:
+                _RP._TUF._durable_fsync_fd = orig_fsync
+
+            # Case 2: Precreated targets/ dir -> EIO triggers strictly on post-os.replace dir fsync,
+            # and destination file EXISTS on disk when ReleasePipelineError is raised!
+            rename_dir = d / "fsync-post-replace-test"
+            (rename_dir / "targets").mkdir(parents=True)
+            post_replace_dir_calls = 0
+            file_fsync_calls = 0
+
+            def _failing_post_replace_dir_fsync(fd: int) -> None:
+                nonlocal post_replace_dir_calls, file_fsync_calls
+                st_fd = os.fstat(fd)
+                if (st_fd.st_mode & 0o170000) == 0o040000:
+                    post_replace_dir_calls += 1
+                    raise OSError(_errno.EIO, "simulated post-replace dir fsync EIO")
+                file_fsync_calls += 1
+                return orig_fsync(fd)
+
+            _RP._TUF._durable_fsync_fd = _failing_post_replace_dir_fsync
+            try:
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "atomic write failed.*simulated post-replace dir fsync EIO"):
+                    _RP._atomic_write_rel_nofollow(rename_dir, ("targets", "x.bin"), b"hello", label="fsync-replace")
+                self.assertEqual(file_fsync_calls, 1)
+                self.assertEqual(post_replace_dir_calls, 1)
+                self.assertTrue((rename_dir / "targets" / "x.bin").is_file())
+                self.assertEqual((rename_dir / "targets" / "x.bin").read_bytes(), b"hello")
             finally:
                 _RP._TUF._durable_fsync_fd = orig_fsync
 
