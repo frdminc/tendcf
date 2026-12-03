@@ -3509,30 +3509,32 @@ class V11ReleasePipelineTests(unittest.TestCase):
             finally:
                 _RP._TUF._durable_fsync_fd = orig_r6_fsync
 
-            # PR #161 R8 M1 Subtest 2: Even if rollback `rmdir("two")` ALSO fails leaving `two/` on disk, the first
-            # call surfaces the unresolved cleanup AND a later retry STILL durably flushes `one/` before success!
+            # PR #161 R8 M1 + R9 M1 Subtest 2: Even if rollback `rmdir("two")` ALSO fails leaving `two/` on disk,
+            # the first call surfaces the unresolved cleanup, a retry while writable `one/` still fails base fsync
+            # with EINVAL, ENOTSUP, or EIO MUST remain unpublished, and a healthy retry MUST durably flush `one/`!
             r8_m1_ret_existing = d / "r8-m1-retained-existing"
             r8_m1_ret_existing.mkdir()
             r8_m1_ret_one = r8_m1_ret_existing / "one"
             r8_m1_ret_two = r8_m1_ret_one / "two"
             r8_m1_ret_stage = r8_m1_ret_two / "out"
             orig_r8_rmdir = os.rmdir
-            r8_ret_fail_active = True
+            r8_ret_fail_errno: int | None = _errno.EIO
+            r8_ret_rmdir_fail = True
             r8_ret_retry_ok_inodes: set[tuple[int, int]] = set()
 
             def _r8_fail_one_fsync(fd: int) -> None:
                 st_fd = os.fstat(fd)
-                if r8_ret_fail_active and r8_m1_ret_one.exists():
+                if r8_ret_fail_errno is not None and r8_m1_ret_one.exists():
                     st_one = r8_m1_ret_one.stat()
                     if (st_fd.st_dev, st_fd.st_ino) == (st_one.st_dev, st_one.st_ino):
-                        raise OSError(_errno.EIO, "simulated ancestor dir fsync EIO on retained one/")
+                        raise OSError(r8_ret_fail_errno, f"simulated ancestor base fsync err={r8_ret_fail_errno} on one/")
                 res = orig_r6_fsync(fd)
                 if (st_fd.st_mode & 0o170000) == 0o040000:
                     r8_ret_retry_ok_inodes.add((st_fd.st_dev, st_fd.st_ino))
                 return res
 
             def _r8_fail_two_rmdir(path_arg: Any, *args: Any, **kwargs: Any) -> None:
-                if r8_ret_fail_active and str(path_arg) == "two":
+                if r8_ret_rmdir_fail and str(path_arg) == "two":
                     raise OSError(_errno.EIO, "simulated rollback rmdir EIO on two/")
                 return orig_r8_rmdir(path_arg, *args, **kwargs)
 
@@ -3545,8 +3547,24 @@ class V11ReleasePipelineTests(unittest.TestCase):
                 self.assertIn("rollback rmdir of newly created ancestor 'two' failed", r8_ret_msg)
                 self.assertIn("uncertain", r8_ret_msg)
                 self.assertTrue(r8_m1_ret_two.is_dir(), "two/ intentionally retained after simulated rmdir EIO")
+
+                # PR #161 R9 M1: Retries while writable `one/` continues returning EINVAL, ENOTSUP, or EIO on base
+                # fsync MUST fail closed and MUST NOT publish `out`!
+                r8_ret_rmdir_fail = False
+                for persistent_err in (_errno.EINVAL, _errno.ENOTSUP, _errno.EIO):
+                    r8_ret_fail_errno = persistent_err
+                    with self.assertRaisesRegex(
+                        _RP.ReleasePipelineError,
+                        "durable directory fsync failed for existing ancestor containing 'two'",
+                    ):
+                        _RP.stage_prior_release_nofollow(r6_store, r8_m1_ret_stage)
+                    self.assertFalse(
+                        r8_m1_ret_stage.exists(),
+                        f"stage must remain unpublished when writable parent one/ returns errno {persistent_err} (R9 M1)",
+                    )
+
                 # Clear EIOs and retry: existing-ancestor flush MUST confirm `one/` before success!
-                r8_ret_fail_active = False
+                r8_ret_fail_errno = None
                 r8_ret_retry_ok_inodes.clear()
                 _RP.stage_prior_release_nofollow(r6_store, r8_m1_ret_stage)
                 st_ret_one = r8_m1_ret_one.stat()

@@ -1506,16 +1506,30 @@ def _open_verified_parent_dir_fd(
                         f"{fsync_exc}{cleanup_note}"
                     ) from fsync_exc
             elif flush_existing_ancestors:
-                # PR #161 R8 M1: durably flush existing containing directories too so even an ancestor retained
-                # after a prior failed mkdir+rmdir sequence cannot reach publication without a confirmed flush.
+                # PR #161 R8 M1 + R9 M1: durably flush existing containing directories too so even an ancestor
+                # retained after a prior failed mkdir+rmdir sequence cannot reach publication without a confirmed
+                # base fsync. Only suppress read-only-mount fsync refusals when `cur_fd` is positively identified
+                # as a read-only mount via `fstatvfs(ST_RDONLY)` (a read-only mount can never hold a newly created
+                # or retained ancestor); any writable directory fails closed on EINVAL/ENOTSUP/EOPNOTSUPP/EIO.
                 try:
                     _TUF._durable_fsync_fd(cur_fd)
                 except OSError as exc:
-                    if exc.errno not in (
-                        errno.EROFS,
-                        errno.EINVAL,
-                        errno.ENOTSUP,
-                        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+                    is_ro_mount = False
+                    st_rdonly = getattr(os, "ST_RDONLY", 0)
+                    if st_rdonly and hasattr(os, "fstatvfs"):
+                        try:
+                            is_ro_mount = bool(os.fstatvfs(cur_fd).f_flag & st_rdonly)
+                        except OSError:
+                            is_ro_mount = False
+                    if not (
+                        is_ro_mount
+                        and exc.errno
+                        in (
+                            errno.EROFS,
+                            errno.EINVAL,
+                            errno.ENOTSUP,
+                            getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+                        )
                     ):
                         raise ReleasePipelineError(
                             f"REFUSED: durable directory fsync failed for existing ancestor containing {comp!r} "
