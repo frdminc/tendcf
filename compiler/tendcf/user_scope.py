@@ -54,6 +54,7 @@ from .sitemodel import Document
 
 MAX_FILE_BLOB_BYTES = 16 * 1024 * 1024  # 16 MiB (D3 / O-3)
 MAX_TREE_ARCHIVE_BYTES = 512 * 1024 * 1024  # 512 MiB
+MAX_RELEASE_V11_TOTAL_BYTES = 512 * 1024 * 1024  # 512 MiB aggregate cap for unique v11 content artifacts
 MAX_TREE_FILE_COUNT = 65536
 MAX_TREE_MEMBERS = 65536  # parity with tools/v11_device_stage4.py MAX_TAR_MEMBERS
 MAX_TREE_PATH_COMPONENTS = 64  # parity with tools/v11_device_stage4.py MAX_TAR_DEPTH
@@ -562,8 +563,58 @@ def _read_fd_bounded(fd: int, *, max_bytes: int, label: str) -> bytes:
     return b"".join(chunks)
 
 
-def read_confined_blob(source: UserScopeSource, relpath: str, *, label: str) -> bytes:
-    """Read a regular file blob (0..16 MiB) strictly confined to `source`."""
+class ReleaseV11Budget:
+    """Release-scoped deduplicated byte budget for Schema v11 content artifacts (blobs + USTAR trees).
+
+    Charged incrementally during `compile_user_scope` BEFORE retaining each newly-discovered
+    unique payload or reading subsequent source files, so an over-budget host fails fast
+    without accumulating unbounded bytes or emitting a partial goal file.
+    """
+
+    def __init__(self, max_total_bytes: int = MAX_RELEASE_V11_TOTAL_BYTES) -> None:
+        if (
+            not isinstance(max_total_bytes, int)
+            or isinstance(max_total_bytes, bool)
+            or max_total_bytes < 0
+            or max_total_bytes > MAX_RELEASE_V11_TOTAL_BYTES
+        ):
+            raise UserScopeError(
+                f"invalid max_total_bytes {max_total_bytes!r}: must be an integer in [0, {MAX_RELEASE_V11_TOTAL_BYTES}]"
+            )
+        self.max_total_bytes: int = max_total_bytes
+        self.total_bytes: int = 0
+        self.seen_targets: dict[str, tuple[int, str]] = {}  # target_rel -> (length, sha256_prefixed)
+
+    def charge(self, target_rel: str, length: int, sha256_prefixed: str, *, label: str) -> bool:
+        """Verify dedup or charge a new unique artifact against `max_total_bytes`.
+
+        Returns True iff `target_rel` is newly charged (not previously seen in this release).
+        Raises `UserScopeError` immediately on digest collision or budget overflow.
+        """
+        prev = self.seen_targets.get(target_rel)
+        if prev is not None:
+            if prev != (length, sha256_prefixed):
+                raise UserScopeError(f"{label}: content-addressed collision on {target_rel}")
+            return False
+        if self.total_bytes + length > self.max_total_bytes:
+            raise UserScopeError(
+                f"{label}: aggregate v11 content size {self.total_bytes + length} bytes exceeds "
+                f"maximum release budget {self.max_total_bytes} bytes (at {target_rel})"
+            )
+        self.seen_targets[target_rel] = (length, sha256_prefixed)
+        self.total_bytes += length
+        return True
+
+
+def read_confined_blob(
+    source: UserScopeSource,
+    relpath: str,
+    *,
+    label: str,
+    max_bytes: int = MAX_FILE_BLOB_BYTES,
+) -> bytes:
+    """Read a regular file blob (0..16 MiB, or smaller `max_bytes` budget) strictly confined to `source`."""
+    eff_max = min(MAX_FILE_BLOB_BYTES, max_bytes)
     err = validate_rel_path(relpath, label=label)
     if err is not None:
         raise UserScopeError(err)
@@ -574,9 +625,9 @@ def read_confined_blob(source: UserScopeSource, relpath: str, *, label: str) -> 
         if entry is None:
             raise UserScopeError(f"{label}: source blob {relpath!r} not found in verified {source.label}")
         _, raw = entry
-        if len(raw) > MAX_FILE_BLOB_BYTES:
+        if len(raw) > eff_max:
             raise UserScopeError(
-                f"{label}: source blob {relpath!r} ({len(raw)} bytes) exceeds {MAX_FILE_BLOB_BYTES} bytes"
+                f"{label}: source blob {relpath!r} ({len(raw)} bytes) exceeds {eff_max} bytes"
             )
         return raw
 
@@ -602,7 +653,7 @@ def read_confined_blob(source: UserScopeSource, relpath: str, *, label: str) -> 
 
         leaf_fd = _open_confined_subpath_fd(rfd, parts, want_dir=False, label=label)
         try:
-            return _read_fd_bounded(leaf_fd, max_bytes=MAX_FILE_BLOB_BYTES, label=label)
+            return _read_fd_bounded(leaf_fd, max_bytes=eff_max, label=label)
         finally:
             os.close(leaf_fd)
     finally:
@@ -610,20 +661,15 @@ def read_confined_blob(source: UserScopeSource, relpath: str, *, label: str) -> 
             os.close(opened_root)
 
 
-def atomic_write_rel_nofollow(
+def _atomic_write_rel_under_fd(
+    root_fd: int,
     root_dir: Path,
     relpath: str,
     data: bytes,
     *,
     mode: int = 0o644,
 ) -> None:
-    """Atomically write `data` to `root_dir / relpath` strictly via `dir_fd` with `O_NOFOLLOW`.
-
-    Pins `root_dir` (`O_DIRECTORY | O_NOFOLLOW`), walks/creates every intermediate component
-    strictly via `dir_fd` (refusing preexisting symlinks or non-directories BEFORE writing
-    any bytes), writes a mode-0600 temp file inside the pinned parent dir_fd, fsyncs it,
-    fchmods to `mode`, and atomically renames it into place with `os.rename(..., src_dir_fd, dst_dir_fd)`.
-    """
+    """Atomically write `data` to `relpath` strictly relative to pinned `root_fd` (`O_NOFOLLOW`)."""
     if not isinstance(relpath, str) or not relpath or relpath.startswith("/") or "\\" in relpath or "\x00" in relpath:
         raise OSError(f"refused invalid relative output path {relpath!r}")
     parts = relpath.split("/")
@@ -636,17 +682,7 @@ def atomic_write_rel_nofollow(
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
-    try:
-        st_root = os.lstat(root_dir)
-    except FileNotFoundError:
-        root_dir.mkdir(parents=True, exist_ok=True)
-    else:
-        if stat.S_ISLNK(st_root.st_mode):
-            raise OSError(f"refused symlink output root directory: {root_dir}")
-        if not stat.S_ISDIR(st_root.st_mode):
-            raise OSError(f"refused non-directory output root: {root_dir}")
-
-    cur_fd = os.open(os.fspath(root_dir), dir_flags)
+    cur_fd = os.dup(root_fd)
     try:
         for comp in parts[:-1]:
             try:
@@ -726,31 +762,125 @@ def atomic_write_rel_nofollow(
         os.close(cur_fd)
 
 
+class PinnedOutputDir:
+    """Single-root-fd output writer ensuring an entire emission batch targets one directory inode."""
+
+    def __init__(self, root_dir: Path) -> None:
+        self.root_dir = root_dir
+        self._root_fd: int | None = None
+        self._root_stat: os.stat_result | None = None
+
+    def __enter__(self) -> PinnedOutputDir:
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            st_root = os.lstat(self.root_dir)
+        except FileNotFoundError:
+            self.root_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            if stat.S_ISLNK(st_root.st_mode):
+                raise OSError(f"refused symlink output root directory: {self.root_dir}")
+            if not stat.S_ISDIR(st_root.st_mode):
+                raise OSError(f"refused non-directory output root: {self.root_dir}")
+
+        fd = os.open(os.fspath(self.root_dir), dir_flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISDIR(fst.st_mode):
+                raise OSError(f"refused non-directory output root: {self.root_dir}")
+        except BaseException:
+            os.close(fd)
+            raise
+        self._root_fd = fd
+        self._root_stat = fst
+        return self
+
+    def write_rel(self, relpath: str, data: bytes, *, mode: int = 0o644) -> None:
+        if self._root_fd is None:
+            raise OSError("PinnedOutputDir is not open")
+        _atomic_write_rel_under_fd(self._root_fd, self.root_dir, relpath, data, mode=mode)
+
+    def verify_root_unchanged(self) -> None:
+        """Fail closed if `self.root_dir` no longer resolves (nofollow) to the pinned directory inode."""
+        if self._root_fd is None or self._root_stat is None:
+            raise OSError("PinnedOutputDir is not open")
+        try:
+            cur_st = os.lstat(self.root_dir)
+        except OSError as exc:
+            raise OSError(
+                f"output directory {self.root_dir} is no longer accessible after batch write: {exc}"
+            ) from exc
+        if stat.S_ISLNK(cur_st.st_mode) or not stat.S_ISDIR(cur_st.st_mode):
+            raise OSError(
+                f"output directory {self.root_dir} was replaced by a symlink or non-directory during batch write"
+            )
+        if not os.path.samestat(cur_st, self._root_stat):
+            raise OSError(
+                f"output directory {self.root_dir} changed identity during batch write (refused split output)"
+            )
+
+    def close(self) -> None:
+        if self._root_fd is not None:
+            fd = self._root_fd
+            self._root_fd = None
+            os.close(fd)
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+
+def atomic_write_rel_nofollow(
+    root_dir: Path,
+    relpath: str,
+    data: bytes,
+    *,
+    mode: int = 0o644,
+) -> None:
+    """Atomically write a single `relpath` under `root_dir` strictly via pinned `dir_fd` with `O_NOFOLLOW`."""
+    with PinnedOutputDir(root_dir) as pinned:
+        pinned.write_rel(relpath, data, mode=mode)
+        pinned.verify_root_unchanged()
+
+
+def _utf8_sort_key(text: str, *, label: str) -> bytes:
+    """Return UTF-8 sort bytes, converting surrogate-escaped POSIX names into `UserScopeError`."""
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise UserScopeError(
+            f"{label}: path {text!r} is not valid UTF-8 (contains unencodable surrogate codepoints)"
+        ) from exc
+
+
 def _iter_dir_fd_names_bounded(cur_fd: int, *, label: str, remaining_budget: int) -> list[str]:
     """Enumerate directory names from `cur_fd` via `os.scandir`, aborting before exceeding `remaining_budget`."""
     names: list[str] = []
     dup_fd = os.dup(cur_fd)
-    fd_owned_by_scandir = False
     try:
         with os.scandir(dup_fd) as it:
-            fd_owned_by_scandir = True
             for entry in it:
                 if len(names) >= remaining_budget:
                     raise UserScopeError(
                         f"{label}: source_dir exceeds maximum {MAX_TREE_MEMBERS} entries"
                     )
-                names.append(entry.name)
+                name = entry.name
+                unsafe = find_unsafe_path_char(name)
+                if unsafe is not None:
+                    raise UserScopeError(
+                        f"{label}: directory entry {name!r} contains disallowed codepoint {unsafe}"
+                    )
+                names.append(name)
     except UserScopeError:
         raise
     except OSError as exc:
         raise UserScopeError(f"{label}: cannot list directory: {exc}") from exc
     finally:
-        if not fd_owned_by_scandir:
-            try:
-                os.close(dup_fd)
-            except OSError:
-                pass
-    names.sort(key=lambda s: s.encode("utf-8"))
+        os.close(dup_fd)
+    names.sort(key=lambda s: _utf8_sort_key(s, label=label))
     return names
 
 
@@ -777,8 +907,10 @@ def _build_ustar_from_entries(
     dirs: set[str],
     *,
     label: str,
+    max_archive_bytes: int = MAX_TREE_ARCHIVE_BYTES,
 ) -> BuiltArtifactTree:
     """Serialize validated `(files, dirs)` into deterministic uncompressed POSIX USTAR tar bytes."""
+    eff_max_archive = min(MAX_TREE_ARCHIVE_BYTES, max_archive_bytes)
     if not files:
         raise UserScopeError(f"{label}: artifact-tree source directory contains 0 regular files (min 1 required)")
     if len(files) > MAX_TREE_FILE_COUNT:
@@ -816,11 +948,11 @@ def _build_ustar_from_entries(
                 seen_norm[nkey] = ("dir", sub)
             all_dirs.add(sub)
 
-    for drel in sorted(dirs, key=lambda s: s.encode("utf-8")):
+    for drel in sorted(dirs, key=lambda s: _utf8_sort_key(s, label=label)):
         _register_dir_chain(drel)
 
     sanitized_files: dict[str, tuple[int, bytes]] = {}
-    for frel in sorted(files.keys(), key=lambda s: s.encode("utf-8")):
+    for frel in sorted(files.keys(), key=lambda s: _utf8_sort_key(s, label=label)):
         err = validate_rel_path(frel, label=f"{label} file {frel!r}")
         if err is not None:
             raise UserScopeError(err)
@@ -852,7 +984,7 @@ def _build_ustar_from_entries(
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:", format=tarfile.USTAR_FORMAT) as tf:
         # Emit all directories sorted by UTF-8 bytes, then all regular files sorted by UTF-8 bytes.
-        for drel in sorted(all_dirs, key=lambda s: s.encode("utf-8")):
+        for drel in sorted(all_dirs, key=lambda s: _utf8_sort_key(s, label=label)):
             ti = tarfile.TarInfo(name=drel)
             ti.type = tarfile.DIRTYPE
             ti.mode = 0o555
@@ -866,7 +998,7 @@ def _build_ustar_from_entries(
                 tf.addfile(ti)
             except ValueError as exc:
                 raise UserScopeError(f"{label}: cannot serialize USTAR directory header {drel!r}: {exc}") from exc
-        for frel in sorted(sanitized_files.keys(), key=lambda s: s.encode("utf-8")):
+        for frel in sorted(sanitized_files.keys(), key=lambda s: _utf8_sort_key(s, label=label)):
             eff_mode, payload = sanitized_files[frel]
             ti = tarfile.TarInfo(name=frel)
             ti.type = tarfile.REGTYPE
@@ -883,9 +1015,9 @@ def _build_ustar_from_entries(
                 raise UserScopeError(f"{label}: cannot serialize USTAR file header {frel!r}: {exc}") from exc
 
     tar_bytes = buf.getvalue()
-    if len(tar_bytes) < 1024 or (len(tar_bytes) % 512) != 0 or len(tar_bytes) > MAX_TREE_ARCHIVE_BYTES:
+    if len(tar_bytes) < 1024 or (len(tar_bytes) % 512) != 0 or len(tar_bytes) > eff_max_archive:
         raise UserScopeError(
-            f"{label}: serialized USTAR archive length {len(tar_bytes)} is out of bounds [1024, {MAX_TREE_ARCHIVE_BYTES}]"
+            f"{label}: serialized USTAR archive length {len(tar_bytes)} is out of bounds [1024, {eff_max_archive}]"
         )
     sha_hex = hashlib.sha256(tar_bytes).hexdigest()
     member_paths = frozenset(all_dirs | set(sanitized_files.keys()))
@@ -904,8 +1036,10 @@ def build_deterministic_artifact_tree_tar(
     source_dir_rel: str,
     *,
     label: str,
+    max_archive_bytes: int = MAX_TREE_ARCHIVE_BYTES,
 ) -> BuiltArtifactTree:
     """Read `source_dir_rel` confined to `source` and build a deterministic raw-USTAR archive."""
+    eff_max_archive = min(MAX_TREE_ARCHIVE_BYTES, max_archive_bytes)
     err = validate_rel_path(source_dir_rel, label=label)
     if err is not None:
         raise UserScopeError(err)
@@ -925,9 +1059,9 @@ def build_deterministic_artifact_tree_tar(
             if not sub_rel:
                 continue
             total_payload += len(payload)
-            if total_payload > MAX_TREE_ARCHIVE_BYTES:
+            if total_payload > eff_max_archive:
                 raise UserScopeError(
-                    f"{label}: artifact-tree payload exceeds maximum {MAX_TREE_ARCHIVE_BYTES} bytes"
+                    f"{label}: artifact-tree payload exceeds maximum {eff_max_archive} bytes"
                 )
             files[sub_rel] = (mode_int, payload)
             if "/" in sub_rel:
@@ -936,7 +1070,7 @@ def build_deterministic_artifact_tree_tar(
             raise UserScopeError(
                 f"{label}: source_dir {source_dir_rel!r} has no regular files inside verified {source.label}"
             )
-        return _build_ustar_from_entries(files, dirs, label=label)
+        return _build_ustar_from_entries(files, dirs, label=label, max_archive_bytes=eff_max_archive)
 
     # Disk-backed anchored O_NOFOLLOW walk.
     parts = tuple(full_rel.split("/"))
@@ -968,10 +1102,8 @@ def build_deterministic_artifact_tree_tar(
                 if depth >= MAX_TREE_PATH_COMPONENTS:
                     # Directory itself is at component depth 64; any child inside it would be 65 components.
                     probe_dup = os.dup(cur_fd)
-                    probe_owned = False
                     try:
                         with os.scandir(probe_dup) as it:
-                            probe_owned = True
                             for _ in it:
                                 raise UserScopeError(
                                     f"{label}: source_dir exceeds maximum path depth {MAX_TREE_PATH_COMPONENTS} components"
@@ -981,11 +1113,7 @@ def build_deterministic_artifact_tree_tar(
                     except OSError as exc:
                         raise UserScopeError(f"{dir_label}: cannot list directory: {exc}") from exc
                     finally:
-                        if not probe_owned:
-                            try:
-                                os.close(probe_dup)
-                            except OSError:
-                                pass
+                        os.close(probe_dup)
                     return
                 remaining = MAX_TREE_MEMBERS - member_budget
                 names = _iter_dir_fd_names_bounded(cur_fd, label=dir_label, remaining_budget=remaining)
@@ -1021,7 +1149,7 @@ def build_deterministic_artifact_tree_tar(
                             fst = os.fstat(ffd)
                             if not stat.S_ISREG(fst.st_mode):
                                 raise UserScopeError(f"{label}: {sub_rel!r} changed to non-regular file during open")
-                            rem = MAX_TREE_ARCHIVE_BYTES - total_payload
+                            rem = eff_max_archive - total_payload
                             raw = _read_fd_bounded(ffd, max_bytes=rem, label=f"{label}:{sub_rel}")
                             total_payload += len(raw)
                             files_disk[sub_rel] = (fst.st_mode & 0o7777, raw)
@@ -1033,7 +1161,9 @@ def build_deterministic_artifact_tree_tar(
                         )
 
             _walk(tree_fd, "", 0)
-            return _build_ustar_from_entries(files_disk, dirs_disk, label=label)
+            return _build_ustar_from_entries(
+                files_disk, dirs_disk, label=label, max_archive_bytes=eff_max_archive
+            )
         finally:
             os.close(tree_fd)
     finally:
@@ -1222,6 +1352,7 @@ def compile_user_scope(
     default_source: UserScopeSource | None,
     entry_sources: Mapping[int, UserScopeSource] | None = None,
     entry_origins: Mapping[int, str] | None = None,
+    budget: ReleaseV11Budget | None = None,
 ) -> tuple[CompiledUserScope, list[str]]:
     """Select, validate, conflict-check, package, and render Schema v11 user-scope domains."""
     data = user_scope_doc.data if isinstance(user_scope_doc.data, dict) else {}
@@ -1402,16 +1533,30 @@ def compile_user_scope(
                 src,
                 rec["source_dir"],
                 label=f"{where} artifact_tree {tname!r}",
+                max_archive_bytes=(budget.max_total_bytes if budget is not None else MAX_TREE_ARCHIVE_BYTES),
             )
         except UserScopeError as exc:
             errors.append(str(exc))
+            if budget is not None:
+                return CompiledUserScope(diagnostics=diagnostics), errors
             continue
         tkey = f"targets/trees/sha256-{built.sha256_hex}.tar"
-        prev_bytes = compiled_trees.get(tkey)
-        if prev_bytes is not None and prev_bytes != built.tar_bytes:
-            errors.append(f"{where}: SHA-256 collision on artifact-tree target {tkey}")
-            continue
-        compiled_trees[tkey] = built.tar_bytes
+        if budget is not None:
+            try:
+                is_new = budget.charge(
+                    tkey, built.total_bytes, built.sha256_prefixed, label=f"{where} artifact_tree {tname!r}"
+                )
+            except UserScopeError as exc:
+                errors.append(str(exc))
+                return CompiledUserScope(diagnostics=diagnostics), errors
+            if is_new:
+                compiled_trees[tkey] = built.tar_bytes
+        else:
+            prev_bytes = compiled_trees.get(tkey)
+            if prev_bytes is not None and prev_bytes != built.tar_bytes:
+                errors.append(f"{where}: SHA-256 collision on artifact-tree target {tkey}")
+                continue
+            compiled_trees[tkey] = built.tar_bytes
         built_trees_by_dom[(dom, tname)] = (built, where, tree_origin)
         domain_buckets[dom].setdefault("artifact-tree", {})[tname] = {
             "state": "present",
@@ -1464,17 +1609,35 @@ def compile_user_scope(
             errors.append(f"{where}: file {dest!r} has no source root to read {rec['source']!r}")
             continue
         try:
-            raw_blob = read_confined_blob(src, rec["source"], label=f"{where} file {dest!r}")
+            raw_blob = read_confined_blob(
+                src,
+                rec["source"],
+                label=f"{where} file {dest!r}",
+                max_bytes=(budget.max_total_bytes if budget is not None else MAX_FILE_BLOB_BYTES),
+            )
         except UserScopeError as exc:
             errors.append(str(exc))
+            if budget is not None:
+                return CompiledUserScope(diagnostics=diagnostics), errors
             continue
         blob_hex = hashlib.sha256(raw_blob).hexdigest()
         bkey = f"targets/blobs/sha256-{blob_hex}"
-        prev_b = compiled_blobs.get(bkey)
-        if prev_b is not None and prev_b != raw_blob:
-            errors.append(f"{where}: SHA-256 collision on blob target {bkey}")
-            continue
-        compiled_blobs[bkey] = raw_blob
+        if budget is not None:
+            try:
+                is_new = budget.charge(
+                    bkey, len(raw_blob), f"sha256:{blob_hex}", label=f"{where} file {dest!r}"
+                )
+            except UserScopeError as exc:
+                errors.append(str(exc))
+                return CompiledUserScope(diagnostics=diagnostics), errors
+            if is_new:
+                compiled_blobs[bkey] = raw_blob
+        else:
+            prev_b = compiled_blobs.get(bkey)
+            if prev_b is not None and prev_b != raw_blob:
+                errors.append(f"{where}: SHA-256 collision on blob target {bkey}")
+                continue
+            compiled_blobs[bkey] = raw_blob
         assert owner is not None and group is not None
         domain_buckets[dom].setdefault("file", {})[dest] = {
             "state": "present",

@@ -36,9 +36,15 @@ from .input_cache import InputCacheError, assert_isolated_input_cache_path
 from .lockfile import LockfileError, load_site_lock, open_trusted_dir_fd, read_regular_file_from_dir_fd
 from .plugins import PluginError, in_tree_tendcf_for_file, load_plugin
 from .sitemodel import Schemas, SiteModel, SiteModelError, validate_site_model
-from .user_scope import HostUser, UserScopeError, atomic_write_rel_nofollow, parse_host_users_mapping
-
-MAX_RELEASE_V11_TOTAL_BYTES = 512 * 1024 * 1024  # 512 MiB aggregate cap for unique v11 content artifacts
+from .user_scope import (
+    MAX_RELEASE_V11_TOTAL_BYTES,
+    HostUser,
+    PinnedOutputDir,
+    ReleaseV11Budget,
+    UserScopeError,
+    atomic_write_rel_nofollow,
+    parse_host_users_mapping,
+)
 
 GIT_HASH_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
@@ -291,8 +297,10 @@ def compile_fleet_job_a(
     max_v11_total_bytes: int = MAX_RELEASE_V11_TOTAL_BYTES,
 ) -> dict[str, Any]:
     """Run release-mode Job A fleet compilation and emit `targets/*` + canonical `job-a-manifest.json`."""
-    if max_v11_total_bytes < 0:
-        raise ReleaseJobAError(f"REFUSED: invalid max_v11_total_bytes {max_v11_total_bytes!r}")
+    try:
+        v11_budget = ReleaseV11Budget(max_v11_total_bytes)
+    except UserScopeError as exc:
+        raise ReleaseJobAError(f"REFUSED: {exc}") from exc
     if os.environ.get("TENDCF_DIR"):
         raise ReleaseJobAError(
             "REFUSED: Job A release compilation forbids $TENDCF_DIR override (D46 Activation step 7 / F9)"
@@ -376,124 +384,120 @@ def compile_fleet_job_a(
         fleet = load_fleet_manifest(fleet_manifest_path)
 
         artifacts: dict[str, dict[str, Any]] = {}
-        emitted_meta: dict[str, tuple[int, str]] = {}  # content_rel -> (length, sha256_prefixed)
-        total_v11_bytes = 0
-        for entry in fleet:
-            try:
-                trust_bytes = _read_regular_file_pinned(
-                    site_dir,
-                    entry.device_trust_relpath,
-                    max_bytes=1024 * 1024,
-                    label=f"device_trust for host {entry.host!r}",
-                )
-                trust_doc = json.loads(trust_bytes.decode("utf-8"))
-            except ReleaseJobAError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                raise ReleaseJobAError(
-                    f"REFUSED: cannot load device_trust for host {entry.host!r} ({entry.device_trust_relpath}): {exc}"
-                ) from exc
-            host_spec = HostSpec(
-                name=entry.host,
-                platform=entry.platform,
-                supervisor=entry.supervisor,
-                key=entry.host_key,
-                device_trust=trust_doc,
-                users=entry.users,
-            )
-            try:
-                result = compile_host(
-                    model,
-                    host_spec,
-                    schemas,
-                    overrides=None,
-                    tendcf_root=tendcf_root,
-                    site_lock=site_lock,
-                    input_cache=input_cache_dir,
-                    nofollow_input_cache=True,
-                )
-                result.assert_releasable()
-            except (CompileError, SiteModelError, LockfileError, InputCacheError, ValueError) as exc:
-                raise ReleaseJobAError(f"REFUSED: Job A compile failed for host {entry.host!r}: {exc}") from exc
-
-            goal_bytes = result.canonical
-            rel_path = f"targets/{entry.target_slug}.goal.json"
-            try:
-                atomic_write_rel_nofollow(output_dir, rel_path, goal_bytes, mode=0o644)
-            except OSError as exc:
-                raise ReleaseJobAError(
-                    f"REFUSED: cannot safely write {rel_path} under {output_dir}: {exc}"
-                ) from exc
-            artifacts[rel_path] = {
-                "length": len(goal_bytes),
-                "sha256": "sha256:" + hashlib.sha256(goal_bytes).hexdigest(),
-            }
-            for content_rel, content_bytes in (
-                *sorted(result.blobs.items()),
-                *sorted(result.trees.items()),
-            ):
-                c_len = len(content_bytes)
-                c_sha = "sha256:" + hashlib.sha256(content_bytes).hexdigest()
-                prev_meta = emitted_meta.get(content_rel)
-                if prev_meta is not None:
-                    if prev_meta != (c_len, c_sha):
-                        raise ReleaseJobAError(f"REFUSED: content-addressed collision on {content_rel}")
-                    continue
-                if total_v11_bytes + c_len > max_v11_total_bytes:
-                    raise ReleaseJobAError(
-                        f"REFUSED: aggregate v11 content size {total_v11_bytes + c_len} bytes exceeds "
-                        f"maximum release budget {max_v11_total_bytes} bytes (at {content_rel})"
+        try:
+            with PinnedOutputDir(output_dir) as pinned_out:
+                for entry in fleet:
+                    try:
+                        trust_bytes = _read_regular_file_pinned(
+                            site_dir,
+                            entry.device_trust_relpath,
+                            max_bytes=1024 * 1024,
+                            label=f"device_trust for host {entry.host!r}",
+                        )
+                        trust_doc = json.loads(trust_bytes.decode("utf-8"))
+                    except ReleaseJobAError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        raise ReleaseJobAError(
+                            f"REFUSED: cannot load device_trust for host {entry.host!r} ({entry.device_trust_relpath}): {exc}"
+                        ) from exc
+                    host_spec = HostSpec(
+                        name=entry.host,
+                        platform=entry.platform,
+                        supervisor=entry.supervisor,
+                        key=entry.host_key,
+                        device_trust=trust_doc,
+                        users=entry.users,
                     )
+                    try:
+                        result = compile_host(
+                            model,
+                            host_spec,
+                            schemas,
+                            overrides=None,
+                            tendcf_root=tendcf_root,
+                            site_lock=site_lock,
+                            input_cache=input_cache_dir,
+                            nofollow_input_cache=True,
+                            v11_budget=v11_budget,
+                        )
+                        result.assert_releasable()
+                    except (CompileError, SiteModelError, LockfileError, InputCacheError, ValueError) as exc:
+                        raise ReleaseJobAError(f"REFUSED: Job A compile failed for host {entry.host!r}: {exc}") from exc
+
+                    goal_bytes = result.canonical
+                    rel_path = f"targets/{entry.target_slug}.goal.json"
+                    try:
+                        pinned_out.write_rel(rel_path, goal_bytes, mode=0o644)
+                    except OSError as exc:
+                        raise ReleaseJobAError(
+                            f"REFUSED: cannot safely write {rel_path} under {output_dir}: {exc}"
+                        ) from exc
+                    artifacts[rel_path] = {
+                        "length": len(goal_bytes),
+                        "sha256": "sha256:" + hashlib.sha256(goal_bytes).hexdigest(),
+                    }
+                    for content_rel, content_bytes in (
+                        *sorted(result.blobs.items()),
+                        *sorted(result.trees.items()),
+                    ):
+                        c_len = len(content_bytes)
+                        c_sha = "sha256:" + hashlib.sha256(content_bytes).hexdigest()
+                        try:
+                            pinned_out.write_rel(content_rel, content_bytes, mode=0o644)
+                        except OSError as exc:
+                            raise ReleaseJobAError(
+                                f"REFUSED: cannot safely write {content_rel} under {output_dir}: {exc}"
+                            ) from exc
+                        artifacts[content_rel] = {
+                            "length": c_len,
+                            "sha256": c_sha,
+                        }
+
+                # Package deterministic policy-tree.tar from verified in-tree policy/.
+                policy_bytes = _build_deterministic_policy_tar_bytes(tendcf_root / "policy")
                 try:
-                    atomic_write_rel_nofollow(output_dir, content_rel, content_bytes, mode=0o644)
+                    pinned_out.write_rel("targets/policy-tree.tar", policy_bytes, mode=0o644)
                 except OSError as exc:
                     raise ReleaseJobAError(
-                        f"REFUSED: cannot safely write {content_rel} under {output_dir}: {exc}"
+                        f"REFUSED: cannot safely write targets/policy-tree.tar under {output_dir}: {exc}"
                     ) from exc
-                emitted_meta[content_rel] = (c_len, c_sha)
-                total_v11_bytes += c_len
-                artifacts[content_rel] = {
-                    "length": c_len,
-                    "sha256": c_sha,
+                policy_len = len(policy_bytes)
+                policy_sha = "sha256:" + hashlib.sha256(policy_bytes).hexdigest()
+                artifacts["targets/policy-tree.tar"] = {
+                    "length": policy_len,
+                    "sha256": policy_sha,
                 }
+
+                manifest = {
+                    "schema_version": 1,
+                    "artifact_kind": "job-a-manifest",
+                    "site_repo": site_repo,
+                    "head_commit": head_commit,
+                    "head_tree": head_tree,
+                    "job_a_run_id": job_a_run_id,
+                    "site_lock_sha256": site_lock_sha256,
+                    "tendcf_rev": tendcf_pin.rev,
+                    "tendcf_tree": tendcf_pin.tree,
+                    "artifacts": artifacts,
+                }
+                manifest_bytes = rfc8785.dumps(manifest)
+                try:
+                    pinned_out.verify_root_unchanged()
+                    pinned_out.write_rel("job-a-manifest.json", manifest_bytes, mode=0o644)
+                    pinned_out.verify_root_unchanged()
+                except OSError as exc:
+                    raise ReleaseJobAError(
+                        f"REFUSED: cannot safely finalize job-a-manifest.json under {output_dir}: {exc}"
+                    ) from exc
+        except OSError as exc:
+            raise ReleaseJobAError(
+                f"REFUSED: cannot safely open output directory {output_dir}: {exc}"
+            ) from exc
     finally:
         if site_fd is not None:
             os.close(site_fd)
 
-    # Package deterministic policy-tree.tar from verified in-tree policy/.
-    policy_bytes = _build_deterministic_policy_tar_bytes(tendcf_root / "policy")
-    try:
-        atomic_write_rel_nofollow(output_dir, "targets/policy-tree.tar", policy_bytes, mode=0o644)
-    except OSError as exc:
-        raise ReleaseJobAError(
-            f"REFUSED: cannot safely write targets/policy-tree.tar under {output_dir}: {exc}"
-        ) from exc
-    policy_len = len(policy_bytes)
-    policy_sha = "sha256:" + hashlib.sha256(policy_bytes).hexdigest()
-    artifacts["targets/policy-tree.tar"] = {
-        "length": policy_len,
-        "sha256": policy_sha,
-    }
-
-    manifest = {
-        "schema_version": 1,
-        "artifact_kind": "job-a-manifest",
-        "site_repo": site_repo,
-        "head_commit": head_commit,
-        "head_tree": head_tree,
-        "job_a_run_id": job_a_run_id,
-        "site_lock_sha256": site_lock_sha256,
-        "tendcf_rev": tendcf_pin.rev,
-        "tendcf_tree": tendcf_pin.tree,
-        "artifacts": artifacts,
-    }
-    manifest_bytes = rfc8785.dumps(manifest)
-    try:
-        atomic_write_rel_nofollow(output_dir, "job-a-manifest.json", manifest_bytes, mode=0o644)
-    except OSError as exc:
-        raise ReleaseJobAError(
-            f"REFUSED: cannot safely write job-a-manifest.json under {output_dir}: {exc}"
-        ) from exc
     return manifest
 
 

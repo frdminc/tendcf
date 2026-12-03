@@ -21,9 +21,11 @@ from tendcf.lockfile import load_site_lock
 from tendcf.release_job_a import ReleaseJobAError, compile_fleet_job_a
 from tendcf.sitemodel import Schemas, SiteModel, load_document, validate_site_model
 from tendcf.user_scope import (
+    MAX_RELEASE_V11_TOTAL_BYTES,
     MAX_TREE_MEMBERS,
     MAX_TREE_PATH_COMPONENTS,
     HostUser,
+    PinnedOutputDir,
     UserScopeError,
     UserScopeSource,
     build_deterministic_artifact_tree_tar,
@@ -2027,3 +2029,429 @@ def test_r2_l2_checked_in_example_user_scope_is_runnable(tmp_path: Path) -> None
     assert "/Users/admin/.claude/skills/steps" in entries["symlink"]
     assert len(res.blobs) == 1
     assert len(res.trees) == 1
+
+
+def _open_fd_count() -> int:
+    fd_dir = "/dev/fd" if os.path.isdir("/dev/fd") else "/proc/self/fd"
+    return len(os.listdir(fd_dir))
+
+
+def test_r3_m1_tree_packaging_preserves_open_fd_balance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 M1: disk tree builds, early member-budget refusals, and depth probes leak zero directory descriptors."""
+    import tendcf.user_scope as us_mod
+
+    # Warm up once so any interpreter-level FDs are stable, then check exact balance.
+    ex_src = UserScopeSource(label="examples", root_dir=REPO_ROOT / "examples")
+    build_deterministic_artifact_tree_tar(ex_src, "trees/ade-skills", label="warmup")
+
+    fd_before = _open_fd_count()
+    for _ in range(10):
+        build_deterministic_artifact_tree_tar(ex_src, "trees/ade-skills", label="loop")
+    assert _open_fd_count() == fd_before
+
+    # Depth-64 empty subdir probe (allowed) + depth-65 leaf refusal (refused) -> exact FD balance!
+    parts_64_dir = [chr(ord("a") + (i % 26)) for i in range(64)]
+    t64_empty = tmp_path / "t64_empty"
+    (t64_empty / Path(*parts_64_dir)).mkdir(parents=True)
+    (t64_empty / "ok.txt").write_bytes(b"ok")
+    fd_before_probe = _open_fd_count()
+    build_deterministic_artifact_tree_tar(
+        UserScopeSource(label="d64e", root_dir=tmp_path), "t64_empty", label="d64e"
+    )
+    assert _open_fd_count() == fd_before_probe
+
+    (t64_empty / Path(*parts_64_dir) / "too_deep.txt").write_bytes(b"x")
+    with pytest.raises(UserScopeError, match="64"):
+        build_deterministic_artifact_tree_tar(
+            UserScopeSource(label="d65e", root_dir=tmp_path), "t64_empty", label="d65e"
+        )
+    assert _open_fd_count() == fd_before_probe
+
+    # Early member-budget refusal -> exact FD balance!
+    t_over = tmp_path / "t_over"
+    t_over.mkdir()
+    for i in range(12):
+        (t_over / f"f{i:02d}.txt").write_bytes(b"x")
+    monkeypatch.setattr(us_mod, "MAX_TREE_MEMBERS", 3)
+    fd_before_over = _open_fd_count()
+    with pytest.raises(UserScopeError, match="exceeds maximum 3 entries"):
+        build_deterministic_artifact_tree_tar(
+            UserScopeSource(label="over", root_dir=tmp_path), "t_over", label="over"
+        )
+    assert _open_fd_count() == fd_before_over
+
+
+def test_r3_m2_job_a_incremental_budget_stops_reads_and_bounds_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 M2: Job A bounds max_v11_total_bytes <= production ceiling, charges incrementally before retaining, never reads later sources, and never publishes the host goal."""
+    import tendcf.user_scope as us_mod
+
+    site = tmp_path / "site"
+    _write_minimal_base_site(site)
+    (site / "blobs").mkdir()
+    (site / "blobs" / "shared").write_bytes(b"S" * 100)
+    (site / "blobs" / "over").write_bytes(b"O" * 200)
+    (site / "blobs" / "never_read").write_bytes(b"N" * 50)
+    (site / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              user-files:
+                description: M2 incremental budget test
+            bundles:
+              b1:
+                description: b1
+                domain: user-files
+            files:
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac1, mac2]
+                user: primary
+                home_path: .config/shared
+                mode: "0644"
+                source: blobs/shared
+                conflict_policy: refuse
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac2]
+                user: primary
+                home_path: .config/over
+                mode: "0644"
+                source: blobs/over
+                conflict_policy: refuse
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac2]
+                user: primary
+                home_path: .config/never_read
+                mode: "0644"
+                source: blobs/never_read
+                conflict_policy: refuse
+            """
+        ),
+        encoding="utf-8",
+    )
+    trust_path = site / "trust.json"
+    trust_path.write_text(json.dumps(_device_trust("launchd")), encoding="utf-8")
+    site_lock_path = site / "site.lock"
+    site_lock_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {
+                        "type": "git",
+                        "url": "https://github.com/frdminc/tendcf.git",
+                        "ref": "refs/heads/master",
+                        "rev": "a" * 40,
+                        "tree": "b" * 40,
+                    }
+                },
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    fleet_path = tmp_path / "fleet.yml"
+    fleet_path.write_text(
+        textwrap.dedent(
+            f"""\
+            hosts:
+              - host: mac1
+                platform: macos
+                supervisor: launchd
+                host_key: "{HOST_KEY_MAC}"
+                device_trust: trust.json
+                users:
+                  primary:
+                    owner: admin
+                    group: staff
+                    home: /Users/admin
+              - host: mac2
+                platform: macos
+                supervisor: launchd
+                host_key: "{HOST_KEY_CANARY}"
+                device_trust: trust.json
+                users:
+                  primary:
+                    owner: admin
+                    group: staff
+                    home: /Users/admin
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Bound checks: above production ceiling, negative, and bool all refused.
+    for bad_cap in (MAX_RELEASE_V11_TOTAL_BYTES + 1, -1, True):
+        with pytest.raises(ReleaseJobAError, match="invalid max_total_bytes"):
+            compile_fleet_job_a(
+                site_dir=site,
+                fleet_manifest_path=fleet_path,
+                site_lock_path=site_lock_path,
+                output_dir=tmp_path / f"bad-{bad_cap}",
+                site_repo="https://github.com/example/site-private",
+                head_commit="c" * 40,
+                head_tree="d" * 40,
+                job_a_run_id="run-bad-cap",
+                max_v11_total_bytes=bad_cap,  # type: ignore[arg-type]
+            )
+
+    # 2. Incremental charging: cap=250 -> mac1 (100B) succeeds; mac2 reads shared (deduped),
+    #    then `over` (100+200=300 > 250) fails fast BEFORE reading `never_read` AND BEFORE writing `mac2.goal.json`!
+    read_relpaths: list[str] = []
+    real_read_blob = us_mod.read_confined_blob
+
+    def _spy_read_blob(source: Any, relpath: str, **kwargs: Any) -> bytes:
+        read_relpaths.append(relpath)
+        return real_read_blob(source, relpath, **kwargs)
+
+    monkeypatch.setattr(us_mod, "read_confined_blob", _spy_read_blob)
+    out_dir = tmp_path / "out-inc"
+    with pytest.raises(ReleaseJobAError, match="aggregate v11 content size"):
+        compile_fleet_job_a(
+            site_dir=site,
+            fleet_manifest_path=fleet_path,
+            site_lock_path=site_lock_path,
+            output_dir=out_dir,
+            site_repo="https://github.com/example/site-private",
+            head_commit="c" * 40,
+            head_tree="d" * 40,
+            job_a_run_id="run-inc",
+            max_v11_total_bytes=250,
+        )
+    assert "blobs/over" in read_relpaths
+    assert "blobs/never_read" not in read_relpaths
+    assert not (out_dir / "targets" / "mac2.goal.json").exists()
+    over_sha = hashlib.sha256(b"O" * 200).hexdigest()
+    assert not (out_dir / "targets" / "blobs" / f"sha256-{over_sha}").exists()
+
+
+def test_r3_m3_pinned_output_dir_refuses_split_package_on_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 M3: replacing the output directory with a fresh real directory mid-batch is refused with zero split files in replacement."""
+    site = tmp_path / "site"
+    _write_minimal_base_site(site)
+    (site / "blobs").mkdir()
+    (site / "blobs" / "a").write_bytes(b"aaa")
+    (site / "blobs" / "b").write_bytes(b"bbb")
+    (site / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              user-files:
+                description: M3 swap test
+            bundles:
+              b1:
+                description: b1
+                domain: user-files
+            files:
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac]
+                user: primary
+                home_path: .config/a
+                mode: "0644"
+                source: blobs/a
+                conflict_policy: refuse
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac]
+                user: primary
+                home_path: .config/b
+                mode: "0644"
+                source: blobs/b
+                conflict_policy: refuse
+            """
+        ),
+        encoding="utf-8",
+    )
+    trust_path = site / "trust.json"
+    trust_path.write_text(json.dumps(_device_trust("launchd")), encoding="utf-8")
+    site_lock_path = site / "site.lock"
+    site_lock_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {
+                        "type": "git",
+                        "url": "https://github.com/frdminc/tendcf.git",
+                        "ref": "refs/heads/master",
+                        "rev": "a" * 40,
+                        "tree": "b" * 40,
+                    }
+                },
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    fleet_path = tmp_path / "fleet.yml"
+    fleet_path.write_text(
+        textwrap.dedent(
+            f"""\
+            hosts:
+              - host: mac
+                platform: macos
+                supervisor: launchd
+                host_key: "{HOST_KEY_MAC}"
+                device_trust: trust.json
+                users:
+                  primary:
+                    owner: admin
+                    group: staff
+                    home: /Users/admin
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    real_write_rel = PinnedOutputDir.write_rel
+
+    # 1. Job A output_dir moved aside and replaced by fresh directory after first write -> refused, replacement stays empty!
+    job_a_out = tmp_path / "job-a-swap"
+    job_a_moved = tmp_path / "job-a-moved"
+    swapped_job_a = False
+
+    def _swap_job_a(self: PinnedOutputDir, relpath: str, data: bytes, *, mode: int = 0o644) -> None:
+        nonlocal swapped_job_a
+        real_write_rel(self, relpath, data, mode=mode)
+        if not swapped_job_a and self.root_dir == job_a_out:
+            swapped_job_a = True
+            job_a_out.rename(job_a_moved)
+            job_a_out.mkdir()
+
+    monkeypatch.setattr(PinnedOutputDir, "write_rel", _swap_job_a)
+    with pytest.raises(ReleaseJobAError, match="changed identity"):
+        compile_fleet_job_a(
+            site_dir=site,
+            fleet_manifest_path=fleet_path,
+            site_lock_path=site_lock_path,
+            output_dir=job_a_out,
+            site_repo="https://github.com/example/site-private",
+            head_commit="c" * 40,
+            head_tree="d" * 40,
+            job_a_run_id="run-swap",
+        )
+    assert swapped_job_a is True
+    assert list(job_a_out.iterdir()) == []
+    assert not (job_a_moved / "job-a-manifest.json").exists()
+
+    # 2. CLI `--emit-artifacts` moved aside and replaced mid-batch -> rc == 2, replacement stays empty!
+    cli_emit = tmp_path / "cli-swap"
+    cli_moved = tmp_path / "cli-moved"
+    swapped_cli = False
+
+    def _swap_cli(self: PinnedOutputDir, relpath: str, data: bytes, *, mode: int = 0o644) -> None:
+        nonlocal swapped_cli
+        real_write_rel(self, relpath, data, mode=mode)
+        if not swapped_cli and self.root_dir == cli_emit:
+            swapped_cli = True
+            cli_emit.rename(cli_moved)
+            cli_emit.mkdir()
+
+    monkeypatch.setattr(PinnedOutputDir, "write_rel", _swap_cli)
+    rc = cli_main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY_MAC,
+            "--device-trust", str(trust_path),
+            "--site", str(site),
+            "--user-home", "primary=admin:staff:/Users/admin",
+            "--emit-artifacts", str(cli_emit),
+            "-o", str(tmp_path / "swap.goal.json"),
+        ]
+    )
+    assert rc == 2
+    assert swapped_cli is True
+    assert list(cli_emit.iterdir()) == []
+
+
+def test_r3_l4_surrogate_and_non_utf8_names_raise_user_scope_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 L4: surrogate-escaped / non-UTF-8 filenames produce UserScopeError refusal instead of uncaught UnicodeEncodeError."""
+    import tendcf.user_scope as us_mod
+
+    # 1. Common serializer with surrogate-containing file and directory names.
+    with pytest.raises(UserScopeError, match="not valid UTF-8|disallowed codepoint"):
+        build_deterministic_artifact_tree_tar(
+            UserScopeSource(label="mem", memory_files={"t/bad\udc80.txt": (0o644, b"x")}),
+            "t",
+            label="surrogate-file",
+        )
+    with pytest.raises(UserScopeError, match="not valid UTF-8|disallowed codepoint"):
+        build_deterministic_artifact_tree_tar(
+            UserScopeSource(label="mem", memory_files={"t/dir\udc80/ok.txt": (0o644, b"x")}),
+            "t",
+            label="surrogate-dir",
+        )
+
+    # 2. Disk `_iter_dir_fd_names_bounded` via simulated surrogate DirEntry (runs on both macOS APFS and Linux).
+    t_sim = tmp_path / "t_sim"
+    t_sim.mkdir()
+    (t_sim / "good.txt").write_bytes(b"ok")
+
+    class _FakeEntry:
+        name = "bad\udc80.txt"
+
+    class _FakeScandir:
+        def __init__(self, _fd: int) -> None:
+            pass
+
+        def __enter__(self) -> list[Any]:
+            return [_FakeEntry()]
+
+        def __exit__(self, *exc: Any) -> None:
+            pass
+
+    monkeypatch.setattr(us_mod.os, "scandir", _FakeScandir)
+    with pytest.raises(UserScopeError, match="disallowed codepoint U\\+DC80"):
+        build_deterministic_artifact_tree_tar(
+            UserScopeSource(label="disk-sim", root_dir=tmp_path),
+            "t_sim",
+            label="disk-sim-tree",
+        )
+    monkeypatch.undo()
+
+    # 3. Real POSIX non-UTF-8 bytes filename on filesystems that allow raw non-UTF-8 names (e.g., Linux ext4/tmpfs).
+    t_posix = tmp_path / "t_posix"
+    t_posix.mkdir()
+    raw_bad_path = os.fsencode(t_posix) + b"/bad\x80.txt"
+    created_raw = False
+    try:
+        fd_raw = os.open(raw_bad_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        os.write(fd_raw, b"raw")
+        os.close(fd_raw)
+        created_raw = True
+    except OSError:
+        created_raw = False
+    if created_raw:
+        with pytest.raises(UserScopeError, match="disallowed codepoint|not valid UTF-8"):
+            build_deterministic_artifact_tree_tar(
+                UserScopeSource(label="posix", root_dir=tmp_path),
+                "t_posix",
+                label="posix-tree",
+            )

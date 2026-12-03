@@ -44,6 +44,7 @@ from .sitemodel import (
 from .user_scope import (
     CompiledUserScope,
     HostUser,
+    ReleaseV11Budget,
     UserScopeSource,
     compile_user_scope,
 )
@@ -1610,6 +1611,7 @@ def compile_host(
     site_lock: SiteLock | None = None,
     input_cache: Path | None = None,
     nofollow_input_cache: bool = False,
+    v11_budget: ReleaseV11Budget | None = None,
 ) -> CompileResult:
     """The whole path for one host. Raises CompileError; never emits a wrong file.
 
@@ -1702,6 +1704,7 @@ def compile_host(
                 default_source=default_us_source,
                 entry_sources=us_entry_sources,
                 entry_origins=us_entry_origins,
+                budget=v11_budget,
             )
             diagnostics.extend(compiled_us.diagnostics)
             errors.extend(us_errs)

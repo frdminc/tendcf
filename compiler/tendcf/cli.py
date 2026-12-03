@@ -50,7 +50,7 @@ from typing import Any
 
 from . import __version__
 from .compile import SUPERVISORS, CompileError, HostSpec, compile_host
-from .user_scope import UserScopeError, atomic_write_rel_nofollow, parse_user_home_flags
+from .user_scope import PinnedOutputDir, UserScopeError, parse_user_home_flags
 from .import_verdict import (
     ImportVerdictError,
     load_import_verdicts,
@@ -1006,20 +1006,13 @@ def cmd_compile(args: argparse.Namespace) -> int:
     if args.emit_artifacts is not None:
         emit_root = Path(args.emit_artifacts)
         try:
-            try:
-                st_emit = os.lstat(emit_root)
-            except FileNotFoundError:
-                emit_root.mkdir(parents=True, exist_ok=True)
-            else:
-                if stat.S_ISLNK(st_emit.st_mode):
-                    raise OSError(f"--emit-artifacts directory must not be a symlink: {emit_root}")
-                if not stat.S_ISDIR(st_emit.st_mode):
-                    raise OSError(f"--emit-artifacts target is not a directory: {emit_root}")
-            for rel_art, art_bytes in (
-                *sorted(result.blobs.items()),
-                *sorted(result.trees.items()),
-            ):
-                atomic_write_rel_nofollow(emit_root, rel_art, art_bytes, mode=0o644)
+            with PinnedOutputDir(emit_root) as pinned_emit:
+                for rel_art, art_bytes in (
+                    *sorted(result.blobs.items()),
+                    *sorted(result.trees.items()),
+                ):
+                    pinned_emit.write_rel(rel_art, art_bytes, mode=0o644)
+                pinned_emit.verify_root_unchanged()
         except OSError as exc:
             print(f"tendcf: ERROR: cannot write --emit-artifacts to {emit_root}: {exc}", file=sys.stderr)
             return 2
