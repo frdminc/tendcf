@@ -11,9 +11,11 @@ Security boundary:
     `tendcf release compile-fleet` (Job A, zero signing keys) and signs them with
     `tools/tuf_release.py` (`OpenSSLEd25519Signer`, 2-of-3 offline root, monotonic release
     versions 1 -> 2 -> 3).
-  - Packages ONLY the 6 pure-stdlib device tools, `root.json` (public keys only), and
-    `releases/rel{1,2,3}/` into the guest stage tarball. Private PEM keys NEVER leave
-    the host directory and NEVER enter the guest.
+  - Packages ONLY an explicit allowlist: the 6 pure-stdlib device tools, `root.json`
+    (public keys only), and per-release TUF metadata + signed targets into the guest stage
+    tarball via pinned directory descriptors (`O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`).
+    Every archived payload is verified against expected digests/lengths and scanned for
+    private-key PEM markers so private key material never enters the guest under any name.
   - Signs per-change owner approval records on the host (`sign_approval_record`) after
     reading back each `propose` briefing hash and single-use nonce from the guest.
 """
@@ -22,6 +24,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import hmac
 import importlib.util
 import io
 import json
@@ -35,7 +38,7 @@ import tempfile
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
@@ -78,10 +81,24 @@ CANARY_TREE_LOOSE_V1 = b"# loose skill v1\n"
 
 _SITE_REPO = "https://github.com/frdminc/tendcf-canary-site.git"
 _AGENT_SHA = "sha256:" + "cc" * 32
+_MAX_PACK_FILE_BYTES = 16 * 1024 * 1024
+# Assemble detector strings dynamically so secret scanners never false-positive on the detector table (M4).
+_PEM_BEGIN = b"-----" + b"BEGIN "
+_PEM_DASH = b"-----"
+_PRIV_KEY_SUFFIX = b"PRIVATE" + b" KEY" + _PEM_DASH
+_FORBIDDEN_KEY_MARKERS: tuple[bytes, ...] = (
+    _PEM_BEGIN + _PRIV_KEY_SUFFIX,
+    _PEM_BEGIN + b"ENCRYPTED " + _PRIV_KEY_SUFFIX,
+    _PEM_BEGIN + b"OPENSSH " + _PRIV_KEY_SUFFIX,
+    _PEM_BEGIN + b"EC " + _PRIV_KEY_SUFFIX,
+    _PEM_BEGIN + b"RSA " + _PRIV_KEY_SUFFIX,
+    _PEM_BEGIN + b"ED25519 " + _PRIV_KEY_SUFFIX,
+    _PRIV_KEY_SUFFIX,
+)
 
 
 class V11CanaryPackError(RuntimeError):
-    """Host-side Schema v11 canary pack generation or signing failed."""
+    """Host-side Schema v11 canary pack generation, packaging, signing, or cleanup failed."""
 
 
 def _load_tool_module(module_name: str, filename: str) -> Any:
@@ -104,15 +121,121 @@ def _load_tool_module(module_name: str, filename: str) -> Any:
     return mod
 
 
-def build_deterministic_policy_tar_bytes(policy_dir: Path = POLICY_DIR) -> bytes:
-    """Compute exact deterministic USTAR bytes for `policy/`, matching `release_job_a.py`."""
+def _assert_no_private_key_bytes(data: bytes, *, label: str) -> None:
+    """Refuse private-key PEM material regardless of filename (H2)."""
+    upper = data.upper()
+    for marker in _FORBIDDEN_KEY_MARKERS:
+        if marker in upper:
+            raise V11CanaryPackError(
+                f"refusing private-key material detected in {label}"
+            )
+
+
+def _read_regular_file_pinned(
+    root_dfd: int,
+    rel_posix: str,
+    *,
+    label: str,
+    max_bytes: int = _MAX_PACK_FILE_BYTES,
+) -> bytes:
+    """Read a regular non-symlink file beneath pinned `root_dfd` with `O_NOFOLLOW | O_NONBLOCK`."""
+    if not rel_posix or rel_posix.startswith("/") or "\\" in rel_posix or "\x00" in rel_posix:
+        raise V11CanaryPackError(f"unsafe relative path for {label}: {rel_posix!r}")
+    parts = rel_posix.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise V11CanaryPackError(f"unsafe traversal segment in {label}: {rel_posix!r}")
+
     dir_flags = (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
-    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    file_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+
+    cur_dfd = root_dfd
+    opened_dirs: list[int] = []
+    try:
+        for seg in parts[:-1]:
+            try:
+                nxt = os.open(seg, dir_flags, dir_fd=cur_dfd)
+            except OSError as exc:
+                raise V11CanaryPackError(f"cannot open directory segment {seg!r} for {label}: {exc}") from exc
+            opened_dirs.append(nxt)
+            cur_dfd = nxt
+
+        leaf = parts[-1]
+        try:
+            st_lstat = os.stat(leaf, dir_fd=cur_dfd, follow_symlinks=False)
+        except OSError as exc:
+            raise V11CanaryPackError(f"cannot stat {label} ({rel_posix}): {exc}") from exc
+        if stat.S_ISLNK(st_lstat.st_mode) or not stat.S_ISREG(st_lstat.st_mode):
+            raise V11CanaryPackError(f"{label} ({rel_posix}) must be a regular non-symlink file")
+
+        try:
+            ffd = os.open(leaf, file_flags, dir_fd=cur_dfd)
+        except OSError as exc:
+            raise V11CanaryPackError(f"cannot open {label} ({rel_posix}): {exc}") from exc
+        try:
+            fst_before = os.fstat(ffd)
+            if not stat.S_ISREG(fst_before.st_mode):
+                raise V11CanaryPackError(f"{label} ({rel_posix}) is not a regular file")
+            if (fst_before.st_dev, fst_before.st_ino) != (st_lstat.st_dev, st_lstat.st_ino):
+                raise V11CanaryPackError(f"{label} ({rel_posix}) inode changed between lstat and open")
+            if fst_before.st_size > max_bytes:
+                raise V11CanaryPackError(
+                    f"{label} ({rel_posix}) size {fst_before.st_size} exceeds {max_bytes}"
+                )
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                buf = os.read(ffd, 65536)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > max_bytes:
+                    raise V11CanaryPackError(f"{label} ({rel_posix}) exceeded {max_bytes} bytes while reading")
+                chunks.append(buf)
+            fst_after = os.fstat(ffd)
+            if (
+                not stat.S_ISREG(fst_after.st_mode)
+                or (fst_after.st_dev, fst_after.st_ino) != (fst_before.st_dev, fst_before.st_ino)
+                or fst_after.st_size != fst_before.st_size
+                or fst_after.st_mtime_ns != fst_before.st_mtime_ns
+            ):
+                raise V11CanaryPackError(f"{label} ({rel_posix}) mutated concurrently during read")
+            data = b"".join(chunks)
+            if len(data) != fst_before.st_size:
+                raise V11CanaryPackError(
+                    f"{label} ({rel_posix}) read {len(data)} bytes != stat size {fst_before.st_size}"
+                )
+            return data
+        finally:
+            os.close(ffd)
+    finally:
+        for fd in reversed(opened_dirs):
+            os.close(fd)
+
+
+def build_deterministic_policy_tar_bytes(policy_dir: Path = POLICY_DIR) -> bytes:
+    """Compute exact deterministic USTAR bytes for `policy/`, matching `release_job_a.py` (M7)."""
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    file_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
         root_fd = os.open(os.fspath(policy_dir), dir_flags)
     except OSError as exc:
@@ -132,23 +255,42 @@ def build_deterministic_policy_tar_bytes(policy_dir: Path = POLICY_DIR) -> bytes
                 entries.append((rel, True, 0o755, None))
                 sub_fd = os.open(name, dir_flags, dir_fd=dir_fd)
                 try:
+                    sub_st = os.fstat(sub_fd)
+                    if not stat.S_ISDIR(sub_st.st_mode) or (sub_st.st_dev, sub_st.st_ino) != (
+                        st.st_dev,
+                        st.st_ino,
+                    ):
+                        raise V11CanaryPackError(f"policy dir {rel} changed between lstat and open")
                     _walk(sub_fd, rel)
                 finally:
                     os.close(sub_fd)
             elif stat.S_ISREG(st.st_mode):
                 file_fd = os.open(name, file_flags, dir_fd=dir_fd)
                 try:
-                    fst = os.fstat(file_fd)
-                    if not stat.S_ISREG(fst.st_mode):
-                        raise V11CanaryPackError(f"policy entry {rel} changed during read")
-                    mode = 0o755 if (fst.st_mode & 0o111) else 0o644
+                    fst_before = os.fstat(file_fd)
+                    if not stat.S_ISREG(fst_before.st_mode):
+                        raise V11CanaryPackError(f"policy entry {rel} changed to non-regular file during open")
+                    if (fst_before.st_dev, fst_before.st_ino) != (st.st_dev, st.st_ino):
+                        raise V11CanaryPackError(f"policy entry {rel} inode changed between lstat and open")
+                    mode = 0o755 if (fst_before.st_mode & 0o111) else 0o644
                     chunks: list[bytes] = []
                     while True:
                         chunk = os.read(file_fd, 65536)
                         if not chunk:
                             break
                         chunks.append(chunk)
-                    entries.append((rel, False, mode, b"".join(chunks)))
+                    fst_after = os.fstat(file_fd)
+                    if (
+                        not stat.S_ISREG(fst_after.st_mode)
+                        or (fst_after.st_dev, fst_after.st_ino) != (fst_before.st_dev, fst_before.st_ino)
+                        or fst_after.st_size != fst_before.st_size
+                        or fst_after.st_mtime_ns != fst_before.st_mtime_ns
+                    ):
+                        raise V11CanaryPackError(f"policy entry {rel} mutated concurrently during read")
+                    data = b"".join(chunks)
+                    if len(data) != fst_before.st_size:
+                        raise V11CanaryPackError(f"policy entry {rel} truncated during read")
+                    entries.append((rel, False, mode, data))
                 finally:
                     os.close(file_fd)
             else:
@@ -193,13 +335,16 @@ def _generate_ed25519_pem(openssl_bin: str, dest: Path) -> None:
         0o600,
     )
     os.close(fd)
-    res = subprocess.run(
-        [openssl_bin, "genpkey", "-algorithm", "ED25519", "-out", os.fspath(dest)],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            [openssl_bin, "genpkey", "-algorithm", "ED25519", "-out", os.fspath(dest)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise V11CanaryPackError(f"openssl genpkey ED25519 failed: {exc}") from exc
     if res.returncode != 0:
         raise V11CanaryPackError(
             f"openssl genpkey ED25519 failed (rc {res.returncode}): {(res.stderr or res.stdout).strip()}"
@@ -376,7 +521,12 @@ def _default_compile_fleet_runner(
         "--job-a-run-id",
         job_a_run_id,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=env, check=False)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=env, check=False)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise V11CanaryPackError(
+            f"tendcf release compile-fleet failed for {job_a_run_id}: {exc}"
+        ) from exc
     if res.returncode != 0:
         raise V11CanaryPackError(
             f"tendcf release compile-fleet failed for {job_a_run_id} (rc {res.returncode}): "
@@ -581,6 +731,30 @@ def _write_release_sites(
     return specs
 
 
+def _remove_host_workdir(workdir: Path) -> None:
+    """Strictly remove host ephemeral keypack workdir; surface any residual directory (M1)."""
+    if not os.path.lexists(os.fspath(workdir)):
+        return
+    try:
+        shutil.rmtree(workdir)
+    except OSError as exc:
+        raise V11CanaryPackError(
+            f"failed to remove host ephemeral keypack dir {workdir}: {exc}"
+        ) from exc
+    if os.path.lexists(os.fspath(workdir)):
+        raise V11CanaryPackError(
+            f"host ephemeral keypack dir still present after cleanup: {workdir}"
+        )
+
+
+@dataclass(frozen=True)
+class ReleasePackSpec:
+    """Allowlisted release directory and exact expected `(length, sha256_hex)` per packaged file."""
+
+    rel_dir: Path
+    expected_files: Mapping[str, tuple[int, str]]
+
+
 @dataclass
 class V11CanaryPack:
     """Host-side compiled & signed Schema v11 canary pack with host-only owner signer."""
@@ -603,19 +777,36 @@ class V11CanaryPack:
         return self._sign_fn(fields)
 
     def cleanup(self) -> None:
-        shutil.rmtree(self.workdir, ignore_errors=True)
+        _remove_host_workdir(self.workdir)
 
 
-def _pack_stage_tar_gz(
+def pack_stage_tar_gz(
     *,
     root_json_bytes: bytes,
-    release_dirs: Mapping[str, Path],
+    release_specs: Mapping[str, ReleasePackSpec],
+    tools_dir: Path = TOOLS_DIR,
 ) -> bytes:
-    """Pack ONLY the 6 pure-stdlib tools, public root.json, and signed releases (NEVER any private keys)."""
+    """Pack ONLY allowlisted pure-stdlib tools, public root.json, and signed release files (H2).
+
+    Every tool and release file is read through pinned directory descriptors with
+    `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`, verified against its expected `(length, sha256)`
+    digest (for release files), and checked for private-key PEM markers before archiving.
+    Extra/unsigned files in any release directory (such as `job-a-manifest.json` or stray
+    files) are never packaged.
+    """
+    _assert_no_private_key_bytes(root_json_bytes, label="root.json")
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
 
         def _add_bytes(arcname: str, data: bytes, mode: int) -> None:
+            _assert_no_private_key_bytes(data, label=arcname)
             ti = tarfile.TarInfo(name=arcname)
             ti.size = len(data)
             ti.mode = mode
@@ -626,25 +817,54 @@ def _pack_stage_tar_gz(
             ti.mtime = 0
             tf.addfile(ti, io.BytesIO(data))
 
-        for tool_name in V11_DEVICE_TOOLS:
-            tool_path = TOOLS_DIR / tool_name
-            if not tool_path.is_file():
-                raise V11CanaryPackError(f"missing device tool {tool_path}")
-            _add_bytes(f"tools/{tool_name}", tool_path.read_bytes(), 0o755 if tool_name == "tendcf_validate.py" else 0o644)
+        try:
+            tools_dfd = os.open(os.fspath(tools_dir), dir_flags)
+        except OSError as exc:
+            raise V11CanaryPackError(f"cannot open tools dir {tools_dir}: {exc}") from exc
+        try:
+            for tool_name in V11_DEVICE_TOOLS:
+                data = _read_regular_file_pinned(tools_dfd, tool_name, label=f"tools/{tool_name}")
+                _add_bytes(
+                    f"tools/{tool_name}",
+                    data,
+                    0o755 if tool_name == "tendcf_validate.py" else 0o644,
+                )
+        finally:
+            os.close(tools_dfd)
 
         _add_bytes("root.json", root_json_bytes, 0o644)
 
-        for rel_name, rel_dir in sorted(release_dirs.items()):
-            for path in sorted(rel_dir.rglob("*")):
-                if path.is_symlink():
-                    raise V11CanaryPackError(f"refusing symlink in release dir: {path}")
-                if not path.is_file():
-                    continue
-                rel = path.relative_to(rel_dir).as_posix()
-                rel_lower = rel.lower()
-                if rel_lower.endswith((".pem", ".key")) or "keys" in rel_lower.split("/"):
-                    raise V11CanaryPackError(f"refusing potential key file in release bundle: {rel}")
-                _add_bytes(f"releases/{rel_name}/{rel}", path.read_bytes(), 0o644)
+        for rel_name, spec in sorted(release_specs.items()):
+            try:
+                rel_dfd = os.open(os.fspath(spec.rel_dir), dir_flags)
+            except OSError as exc:
+                raise V11CanaryPackError(
+                    f"cannot open release dir {spec.rel_dir} for {rel_name}: {exc}"
+                ) from exc
+            try:
+                for rel_posix, (want_len, want_sha_raw) in sorted(spec.expected_files.items()):
+                    rel_lower = rel_posix.lower()
+                    if rel_lower.endswith((".pem", ".key")) or "keys" in rel_lower.split("/"):
+                        raise V11CanaryPackError(
+                            f"refusing forbidden key path in allowlist for {rel_name}: {rel_posix}"
+                        )
+                    want_hex = (
+                        want_sha_raw[len("sha256:") :]
+                        if want_sha_raw.startswith("sha256:")
+                        else want_sha_raw
+                    )
+                    data = _read_regular_file_pinned(
+                        rel_dfd, rel_posix, label=f"releases/{rel_name}/{rel_posix}"
+                    )
+                    actual_hex = hashlib.sha256(data).hexdigest()
+                    if len(data) != want_len or not hmac.compare_digest(actual_hex, want_hex):
+                        raise V11CanaryPackError(
+                            f"digest/length mismatch while packaging releases/{rel_name}/{rel_posix}: "
+                            f"got ({len(data)}, {actual_hex}), expected ({want_len}, {want_hex})"
+                        )
+                    _add_bytes(f"releases/{rel_name}/{rel_posix}", data, 0o644)
+            finally:
+                os.close(rel_dfd)
 
     return buf.getvalue()
 
@@ -661,7 +881,11 @@ def build_v11_canary_pack(
     workdir = Path(tempfile.mkdtemp(prefix="tendcf-v11-canary-host-"))
     os.chmod(workdir, 0o700)
     try:
-        openssl_bin = tuf_mod._find_openssl_ed25519()
+        try:
+            openssl_bin = tuf_mod._find_openssl_ed25519()
+        except Exception as exc:
+            raise V11CanaryPackError(f"OpenSSL 3+ Ed25519 lookup failed: {exc}") from exc
+
         keys_dir = workdir / "keys"
         keys_dir.mkdir(mode=0o700)
 
@@ -669,23 +893,29 @@ def build_v11_canary_pack(
         for role_key in ("root1", "root2", "root3", "targets", "snapshot", "timestamp", "host", "owner"):
             pem_path = keys_dir / f"{role_key}.pem"
             _generate_ed25519_pem(openssl_bin, pem_path)
-            signers[role_key] = tuf_mod.OpenSSLEd25519Signer(pem_path, openssl_bin=openssl_bin)
+            try:
+                signers[role_key] = tuf_mod.OpenSSLEd25519Signer(pem_path, openssl_bin=openssl_bin)
+            except Exception as exc:
+                raise V11CanaryPackError(f"failed to initialize signer {role_key}: {exc}") from exc
 
         current_time = now or datetime.datetime.now(datetime.timezone.utc)
-        root_bytes = tuf_mod.build_root_metadata(
-            version=1,
-            expires=current_time + datetime.timedelta(days=365),
-            roles={
-                "root": tuf_mod.TufRoleSpec(
-                    keyids=(signers["root1"].keyid, signers["root2"].keyid, signers["root3"].keyid),
-                    threshold=2,
-                ),
-                "targets": tuf_mod.TufRoleSpec(keyids=(signers["targets"].keyid,), threshold=1),
-                "snapshot": tuf_mod.TufRoleSpec(keyids=(signers["snapshot"].keyid,), threshold=1),
-                "timestamp": tuf_mod.TufRoleSpec(keyids=(signers["timestamp"].keyid,), threshold=1),
-            },
-            signers=(signers["root1"], signers["root2"]),
-        )
+        try:
+            root_bytes = tuf_mod.build_root_metadata(
+                version=1,
+                expires=current_time + datetime.timedelta(days=365),
+                roles={
+                    "root": tuf_mod.TufRoleSpec(
+                        keyids=(signers["root1"].keyid, signers["root2"].keyid, signers["root3"].keyid),
+                        threshold=2,
+                    ),
+                    "targets": tuf_mod.TufRoleSpec(keyids=(signers["targets"].keyid,), threshold=1),
+                    "snapshot": tuf_mod.TufRoleSpec(keyids=(signers["snapshot"].keyid,), threshold=1),
+                    "timestamp": tuf_mod.TufRoleSpec(keyids=(signers["timestamp"].keyid,), threshold=1),
+                },
+                signers=(signers["root1"], signers["root2"]),
+            )
+        except Exception as exc:
+            raise V11CanaryPackError(f"failed to build TUF root metadata: {exc}") from exc
 
         policy_tar = build_deterministic_policy_tar_bytes(POLICY_DIR)
         policy_sha = "sha256:" + hashlib.sha256(policy_tar).hexdigest()
@@ -703,7 +933,7 @@ def build_v11_canary_pack(
         )
 
         prev_hwm = None
-        release_dirs: dict[str, Path] = {}
+        release_specs: dict[str, ReleasePackSpec] = {}
         rel1_confirmed_domains: tuple[str, ...] = ()
         rel2_tree_sha = ""
         rel3_tree_sha = ""
@@ -715,15 +945,22 @@ def build_v11_canary_pack(
             rel_out = releases_root / rel_name
             rel_out.mkdir(mode=0o700)
             job_a_run_id = f"canary-v11-rel{rel_ver}"
-            runner(
-                site_dir=site_dir,
-                fleet_path=fleet_path,
-                site_lock_path=site_lock_path,
-                output_dir=rel_out,
-                head_commit=head_commit,
-                head_tree=head_tree,
-                job_a_run_id=job_a_run_id,
-            )
+            try:
+                runner(
+                    site_dir=site_dir,
+                    fleet_path=fleet_path,
+                    site_lock_path=site_lock_path,
+                    output_dir=rel_out,
+                    head_commit=head_commit,
+                    head_tree=head_tree,
+                    job_a_run_id=job_a_run_id,
+                )
+            except V11CanaryPackError:
+                raise
+            except (subprocess.TimeoutExpired, OSError, RuntimeError, ValueError) as exc:
+                raise V11CanaryPackError(
+                    f"compile runner failed for {job_a_run_id}: {exc}"
+                ) from exc
 
             manifest_path = rel_out / "job-a-manifest.json"
             if not manifest_path.is_file():
@@ -778,22 +1015,70 @@ def build_v11_canary_pack(
                 "job_b_prime_run_id": f"canary-v11-sign-rel{rel_ver}",
                 "ceremony_marker_id": None,
             }
-            verified = tuf_mod.build_and_sign_tuf_release(
-                trusted_root_bytes=root_bytes,
-                release_dir=rel_out,
-                target_digests=target_digests,
-                custom=custom,
-                release_version=rel_ver,
-                targets_signers=(signers["targets"],),
-                snapshot_signers=(signers["snapshot"],),
-                timestamp_signers=(signers["timestamp"],),
-                previous_hwm=prev_hwm,
-                now=current_time,
-            )
-            prev_hwm = verified.next_high_water_mark
-            release_dirs[rel_name] = rel_out
+            try:
+                verified = tuf_mod.build_and_sign_tuf_release(
+                    trusted_root_bytes=root_bytes,
+                    release_dir=rel_out,
+                    target_digests=target_digests,
+                    custom=custom,
+                    release_version=rel_ver,
+                    targets_signers=(signers["targets"],),
+                    snapshot_signers=(signers["snapshot"],),
+                    timestamp_signers=(signers["timestamp"],),
+                    previous_hwm=prev_hwm,
+                    now=current_time,
+                )
+            except Exception as exc:
+                raise V11CanaryPackError(f"failed to TUF-sign {rel_name}: {exc}") from exc
 
-        stage_tar_gz = _pack_stage_tar_gz(root_json_bytes=root_bytes, release_dirs=release_dirs)
+            hwm = verified.next_high_water_mark
+            prev_hwm = hwm
+            # Exact allowlist (R2 M2): read verified TUF metadata through pinned O_NOFOLLOW|O_NONBLOCK dir-fd,
+            # verifying each digest before deriving lengths (zero unguarded Path.read_bytes()).
+            rel_dir_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                rel_dfd = os.open(os.fspath(rel_out), rel_dir_flags)
+            except OSError as exc:
+                raise V11CanaryPackError(f"cannot open signed release dir {rel_out}: {exc}") from exc
+            try:
+                ts_bytes = _read_regular_file_pinned(rel_dfd, "timestamp.json", label=f"{rel_name}/timestamp.json")
+                snap_bytes = _read_regular_file_pinned(rel_dfd, "snapshot.json", label=f"{rel_name}/snapshot.json")
+                tgt_bytes = _read_regular_file_pinned(rel_dfd, "targets.json", label=f"{rel_name}/targets.json")
+            finally:
+                os.close(rel_dfd)
+            for fname, raw_b, want_sha in (
+                ("timestamp.json", ts_bytes, hwm.timestamp_sha256),
+                ("snapshot.json", snap_bytes, hwm.snapshot_sha256),
+                ("targets.json", tgt_bytes, hwm.targets_sha256),
+            ):
+                want_hex = want_sha[len("sha256:") :] if want_sha.startswith("sha256:") else want_sha
+                got_hex = hashlib.sha256(raw_b).hexdigest()
+                if not hmac.compare_digest(got_hex, want_hex):
+                    raise V11CanaryPackError(
+                        f"signed metadata digest mismatch for {rel_name}/{fname}: got {got_hex}, expected {want_hex}"
+                    )
+            expected_files: dict[str, tuple[int, str]] = {
+                "timestamp.json": (len(ts_bytes), hwm.timestamp_sha256),
+                "snapshot.json": (len(snap_bytes), hwm.snapshot_sha256),
+                f"{hwm.snapshot_version}.snapshot.json": (len(snap_bytes), hwm.snapshot_sha256),
+                "targets.json": (len(tgt_bytes), hwm.targets_sha256),
+                f"{rel_ver}.targets.json": (len(tgt_bytes), hwm.targets_sha256),
+            }
+            for tpath in verified.verified_target_paths:
+                t_len, t_sha = target_digests[tpath]
+                expected_files[tpath] = (t_len, t_sha)
+            release_specs[rel_name] = ReleasePackSpec(rel_dir=rel_out, expected_files=expected_files)
+
+        stage_tar_gz = pack_stage_tar_gz(
+            root_json_bytes=root_bytes,
+            release_specs=release_specs,
+            tools_dir=TOOLS_DIR,
+        )
         owner_signer = signers["owner"]
 
         def _sign_approval(fields: Mapping[str, Any]) -> bytes:
@@ -817,6 +1102,20 @@ def build_v11_canary_pack(
             stage_tar_gz=stage_tar_gz,
             _sign_fn=_sign_approval,
         )
-    except BaseException:
-        shutil.rmtree(workdir, ignore_errors=True)
+    except BaseException as exc:
+        cleanup_err: Exception | None = None
+        try:
+            _remove_host_workdir(workdir)
+        except Exception as c_exc:
+            cleanup_err = c_exc
+        if cleanup_err is not None:
+            if isinstance(exc, V11CanaryPackError):
+                raise V11CanaryPackError(f"{exc}; {cleanup_err}") from exc
+            if isinstance(exc, Exception):
+                raise V11CanaryPackError(f"v11 canary pack build failed: {exc}; {cleanup_err}") from exc
+            # BaseException (e.g. state1_vm.Interrupted / KeyboardInterrupt): preserve type and attach residual path (R2 M1).
+            try:
+                setattr(exc, "v11_cleanup_error", str(cleanup_err))
+            except Exception:
+                pass
         raise

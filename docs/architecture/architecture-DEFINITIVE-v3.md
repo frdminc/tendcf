@@ -1303,17 +1303,25 @@ CFEngine + `tendcf-validate` (D45, below).
   `symlink`, `artifact-tree`, `link-writer` under `~/`, zero `sudo`, zero
   root LaunchDaemon changes), live macOS 27.2 canary VM verification passed
   end-to-end on 2026-12-03 (`state1_vm.py check --v11-user-scope`, run
-  `20261203T081022Z-21f8`, `state1-golden`, Tart 2.42.0, Python 3.14.10, SIP
-  and Gatekeeper enabled; all 23 active steps `preflight`, `1`, `2a`–`2m`,
-  `2f`, `v1`–`v5`, `10`, `10a`, `v6`, `11` passed with zero `sudo` on all
-  v11 steps and ephemeral owner signing keys kept strictly on the host).
-  Backed by that green canary VM evidence, `bigmac` may enforce non-root
-  Schema v11 user-scope releases under explicit human `per-change` owner
-  consent (`briefing_sha256` bound to O-1/G-2/G-4/D5 briefings, R1
-  standing-grant carve-out for all §9.8 privileged paths, G-6 legacy
-  tombstone migration, D5 double-lock stale-link sweep, and read-only
-  `doctor` audit); dry-run (`propose`) and read-only `doctor` remain
-  available at any time.
+  `20261203T083244Z-df9a`, `state1-golden`, Tart 2.42.0, Python 3.14.10, SIP
+  and Gatekeeper enabled, 67 s; 24 passed, 10 artifact-only steps skipped, 0
+  failed: `preflight`, `1`, `2a`–`2m` including `2f`, `v1`–`v5`, `10`,
+  `10a`, `v6`, `11`, with zero `sudo` on all v11 steps and ephemeral owner
+  signing keys kept strictly on the host). Backed by that green canary VM
+  evidence, `bigmac` may enforce non-root Schema v11 user-scope releases
+  **only when both daily-driver prerequisites are satisfied** (neither is
+  exercised by the disposable canary VM run, which auto-signs records on the
+  host with an ephemeral key and sets `TENDCF_ALLOW_SIMULATED_ANCHOR=1` on a
+  single APFS volume):
+  1. **Touch ID human per-change ceremony** (`frdminc/tendcf#156` PR D
+     decision): explicit local Touch ID confirmation binding
+     `briefing_sha256` (O-1/G-2/G-4/D5 briefings) with the R1 standing-grant
+     carve-out for all §9.8 privileged paths, G-6 legacy tombstone migration,
+     and D5 double-lock stale-link sweep; and
+  2. **Independent off-filesystem rollback-anchor protection**: a real
+     independent rollback anchor (no `TENDCF_ALLOW_SIMULATED_ANCHOR=1`).
+  Dry-run (`propose`) and read-only `doctor` audit remain available at any
+  time.
 
 **Android (adapter #2).** Same Site Model vocabulary. Runtime: Termux +
 tendcf-agent (Kotlin, D45) + Shizuku-class helper + CFEngine. Agent owns

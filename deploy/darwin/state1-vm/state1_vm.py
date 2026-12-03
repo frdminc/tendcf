@@ -2793,6 +2793,63 @@ def _parse_v11_json(text: str, *, label: str) -> dict:
     return obj
 
 
+def _parse_v11_json_no_dups(text: str, *, label: str) -> dict:
+    """Strictly parse a JSON object rejecting duplicate keys at every nesting level (R2 M3)."""
+    def _reject_dups(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, v in pairs:
+            if k in out:
+                raise StepFail(f"N-5 violation: {label} contains duplicate JSON object key {k!r}")
+            out[k] = v
+        return out
+
+    try:
+        obj = json.loads(text, object_pairs_hook=_reject_dups)
+    except json.JSONDecodeError as exc:
+        raise StepFail(f"{label} did not emit valid JSON: {exc}; raw={clip(text, 300)}") from exc
+    if not isinstance(obj, dict):
+        raise StepFail(f"{label} JSON root must be object, got {type(obj).__name__}")
+    return obj
+
+
+def _assert_no_trust_literals_recursive(obj: object, *, path: str = "$") -> None:
+    """Recursively verify decoded JSON keys and string values contain zero trust literals (M3 / N-5)."""
+    if isinstance(obj, str):
+        if "sha256:" in obj or "ed25519:" in obj:
+            raise StepFail(f"N-5 violation: decoded projection leaked trust literal at {path}")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _assert_no_trust_literals_recursive(k, path=f"{path}.{k!r}")
+            _assert_no_trust_literals_recursive(v, path=f"{path}[{k!r}]")
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _assert_no_trust_literals_recursive(item, path=f"{path}[{idx}]")
+
+
+def _parse_managed_links_tsv(text: str) -> set[tuple[str, str, str, str, str, str, str]]:
+    """Parse `<state_dir>/managed-links.tsv` rows strictly into 7-column tuples (M4)."""
+    rows: set[tuple[str, str, str, str, str, str, str]] = set()
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) not in (6, 7):
+            raise StepFail(f"managed-links.tsv:{lineno} expected 6 or 7 TSV columns, got {len(cols)}")
+        row = (
+            cols[0],
+            cols[1],
+            cols[2],
+            cols[3],
+            cols[4],
+            cols[5],
+            cols[6] if len(cols) == 7 else "",
+        )
+        if row in rows:
+            raise StepFail(f"managed-links.tsv:{lineno} duplicate row for {cols[0]!r}")
+        rows.add(row)
+    return rows
+
+
 def _verify_v11_doctor_clean(ctx: Ctx, t: vmssh.Target, v11_stage: str, state_dir: str) -> dict:
     r = run_v11_validator(ctx, t, v11_stage, ["doctor", "--state-dir", state_dir])
     if r.rc != 0:
@@ -2820,6 +2877,9 @@ def run_v11_user_scope_steps(
     file_v1_sha = hashlib.sha256(v11_canary_pack.CANARY_FILE_V1_BYTES).hexdigest()
     file_v2_sha = hashlib.sha256(v11_canary_pack.CANARY_FILE_V2_BYTES).hexdigest()
     unmanaged_sha = hashlib.sha256(v11_canary_pack.CANARY_UNMANAGED_BYTES).hexdigest()
+    steps_v1_sha = hashlib.sha256(v11_canary_pack.CANARY_TREE_STEPS_V1).hexdigest()
+    loose_v1_sha = hashlib.sha256(v11_canary_pack.CANARY_TREE_LOOSE_V1).hexdigest()
+    rel2_blob_hex = pack.rel2_blob_sha256.split(":", 1)[1]
     rel2_tree_hex = pack.rel2_tree_sha256.split(":", 1)[1]
     rel3_tree_hex = pack.rel3_tree_sha256.split(":", 1)[1]
     want_owner_mode = f"{v11_canary_pack.CANARY_USER}:{v11_canary_pack.CANARY_GROUP} 755"
@@ -3150,13 +3210,53 @@ def run_v11_user_scope_steps(
         if acc2.get("status") != "applied":
             raise StepFail(f"rel2 accept status != applied: {acc2!r}")
 
-        # N-5 projection purity: valid JSON and zero sha256:/ed25519: literals.
+        # N-5 projection purity (M3): strict duplicate-rejecting decode + exact rel2 structure + recursive check.
         proj_r = rssh(ctx, t, ["/bin/cat", proj_path])
         if proj_r.rc != 0:
             raise StepFail(f"cannot read projected {proj_path} (rc {proj_r.rc})")
-        _parse_v11_json(proj_r.stdout, label="host_specific.json")
-        if "sha256:" in proj_r.stdout or "ed25519:" in proj_r.stdout:
-            raise StepFail("N-5 violation: host_specific.json leaked sha256: or ed25519: literal")
+        proj_doc = _parse_v11_json_no_dups(proj_r.stdout, label="host_specific.json")
+        _assert_no_trust_literals_recursive(proj_doc)
+        want_steps = f"{state_dir}/generations/sha256-{rel2_tree_hex}/steps"
+        want_loose = f"{state_dir}/generations/sha256-{rel2_tree_hex}/loose"
+        expected_proj = {
+            "vars": {
+                "tendcf_file": {
+                    v11_canary_pack.CANARY_FILE_PATH: {
+                        "bundle": "ade-capsule",
+                        "conflict_policy": "refuse",
+                        "group": v11_canary_pack.CANARY_GROUP,
+                        "mode": "0755",
+                        "owner": v11_canary_pack.CANARY_USER,
+                        "source": f"{state_dir}/blobs/sha256-{rel2_blob_hex}",
+                        "state": "present",
+                    }
+                },
+                "tendcf_symlink": {
+                    v11_canary_pack.CANARY_SKILL_LOOSE: {
+                        "bundle": "ade-capsule",
+                        "conflict_policy": "refuse",
+                        "group": v11_canary_pack.CANARY_GROUP,
+                        "owner": v11_canary_pack.CANARY_USER,
+                        "state": "present",
+                        "target": want_loose,
+                        "target_kind": "tree",
+                    },
+                    v11_canary_pack.CANARY_SKILL_STEPS: {
+                        "bundle": "ade-capsule",
+                        "conflict_policy": "refuse",
+                        "group": v11_canary_pack.CANARY_GROUP,
+                        "owner": v11_canary_pack.CANARY_USER,
+                        "state": "present",
+                        "target": want_steps,
+                        "target_kind": "tree",
+                    },
+                },
+            }
+        }
+        if proj_doc != expected_proj:
+            raise StepFail(
+                f"N-5 projection structure mismatch: got={clip(json.dumps(proj_doc, sort_keys=True), 300)}"
+            )
 
         u2 = run_v11_validator(ctx, t, v11_stage, ["apply-user", "--state-dir", state_dir])
         if u2.rc != 0:
@@ -3173,8 +3273,6 @@ def run_v11_user_scope_steps(
         if guest_user_file_sha256(ctx, t, v11_canary_pack.CANARY_FILE_PATH) != file_v1_sha:
             raise StepFail(f"{v11_canary_pack.CANARY_FILE_PATH} sha256 mismatch after rel2")
 
-        want_steps = f"{state_dir}/generations/sha256-{rel2_tree_hex}/steps"
-        want_loose = f"{state_dir}/generations/sha256-{rel2_tree_hex}/loose"
         got_steps = guest_user_readlink(ctx, t, v11_canary_pack.CANARY_SKILL_STEPS)
         got_loose = guest_user_readlink(ctx, t, v11_canary_pack.CANARY_SKILL_LOOSE)
         if got_steps != want_steps or got_loose != want_loose:
@@ -3183,12 +3281,31 @@ def run_v11_user_scope_steps(
             )
 
         ledger_r = rssh(ctx, t, ["/bin/cat", f"{state_dir}/managed-links.tsv"])
-        if (
-            ledger_r.rc != 0
-            or v11_canary_pack.CANARY_SKILL_STEPS not in ledger_r.stdout
-            or v11_canary_pack.CANARY_SKILL_LOOSE not in ledger_r.stdout
-        ):
-            raise StepFail(f"managed-links.tsv missing rel2 entries: {clip(ledger_r.stdout, 200)}")
+        if ledger_r.rc != 0:
+            raise StepFail(f"cannot read managed-links.tsv after rel2 (rc {ledger_r.rc})")
+        got_rows2 = _parse_managed_links_tsv(ledger_r.stdout)
+        want_rows2 = {
+            (
+                v11_canary_pack.CANARY_SKILL_LOOSE,
+                "ade-user",
+                "ade-skills",
+                pack.rel2_tree_sha256,
+                "loose",
+                want_loose,
+                v11_canary_pack.CANARY_USER,
+            ),
+            (
+                v11_canary_pack.CANARY_SKILL_STEPS,
+                "ade-user",
+                "ade-skills",
+                pack.rel2_tree_sha256,
+                "steps",
+                want_steps,
+                v11_canary_pack.CANARY_USER,
+            ),
+        }
+        if got_rows2 != want_rows2:
+            raise StepFail(f"managed-links.tsv rel2 rows mismatch: got={sorted(got_rows2)!r}")
 
         _verify_v11_doctor_clean(ctx, t, v11_stage, state_dir)
         return (
@@ -3290,14 +3407,24 @@ def run_v11_user_scope_steps(
             )
 
         guest_user_assert_absent(ctx, t, v11_canary_pack.CANARY_SKILL_LOOSE)
-        ledger3 = rssh(ctx, t, ["/bin/cat", f"{state_dir}/managed-links.tsv"])
-        if (
-            ledger3.rc != 0
-            or v11_canary_pack.CANARY_SKILL_STEPS not in ledger3.stdout
-            or v11_canary_pack.CANARY_SKILL_LOOSE in ledger3.stdout
-        ):
-            raise StepFail(f"managed-links.tsv after rel3 sweep invalid: {clip(ledger3.stdout, 200)}")
         want_steps3 = f"{state_dir}/generations/sha256-{rel3_tree_hex}/steps"
+        ledger3 = rssh(ctx, t, ["/bin/cat", f"{state_dir}/managed-links.tsv"])
+        if ledger3.rc != 0:
+            raise StepFail(f"cannot read managed-links.tsv after rel3 sweep (rc {ledger3.rc})")
+        got_rows3 = _parse_managed_links_tsv(ledger3.stdout)
+        want_rows3 = {
+            (
+                v11_canary_pack.CANARY_SKILL_STEPS,
+                "ade-user",
+                "ade-skills",
+                pack.rel3_tree_sha256,
+                "steps",
+                want_steps3,
+                v11_canary_pack.CANARY_USER,
+            ),
+        }
+        if got_rows3 != want_rows3:
+            raise StepFail(f"managed-links.tsv rel3 rows mismatch: got={sorted(got_rows3)!r}")
         if guest_user_readlink(ctx, t, v11_canary_pack.CANARY_SKILL_STEPS) != want_steps3:
             raise StepFail("rel3 steps symlink did not advance to gen3")
         if (
@@ -3314,14 +3441,23 @@ def run_v11_user_scope_steps(
         if guest_user_file_sha256(ctx, t, v11_canary_pack.CANARY_UNMANAGED_FILE) != unmanaged_sha:
             raise StepFail("rel3 altered unmanaged-note.txt")
 
-        # H8: previous generation tree must remain retained under MAX_RETAINED_GENERATIONS=2.
+        # H8 (M5): previous generation tree must remain a real non-symlink directory with intact rel2 bytes.
+        gen2_root = f"{state_dir}/generations/sha256-{rel2_tree_hex}"
         h8 = rssh(
             ctx,
             t,
-            ["/bin/sh", "-c", 'test -d "$1"', "sh", f"{state_dir}/generations/sha256-{rel2_tree_hex}"],
+            ["/bin/sh", "-c", 'test -d "$1" && ! test -L "$1"', "sh", gen2_root],
         )
         if h8.rc != 0:
-            raise StepFail("H8 violation: retained previous generation tree was prematurely garbage-collected")
+            raise StepFail("H8 violation: retained previous generation tree is missing or not a real directory")
+        gen2_steps = f"{gen2_root}/steps/SKILL.md"
+        gen2_loose = f"{gen2_root}/loose/SKILL.md"
+        guest_user_stat_reg(ctx, t, gen2_steps)
+        guest_user_stat_reg(ctx, t, gen2_loose)
+        if guest_user_file_sha256(ctx, t, gen2_steps) != steps_v1_sha:
+            raise StepFail("H8 violation: retained gen2 steps/SKILL.md digest mismatch")
+        if guest_user_file_sha256(ctx, t, gen2_loose) != loose_v1_sha:
+            raise StepFail("H8 violation: retained gen2 loose/SKILL.md digest mismatch")
 
         _verify_v11_doctor_clean(ctx, t, v11_stage, state_dir)
         return (
@@ -3343,7 +3479,25 @@ def run_v11_user_scope_steps(
             raise StepFail(f"failed to plant rogue symlink (rc {mk_rogue.rc})")
 
         ledger_path = f"{state_dir}/managed-links.tsv"
-        ledger_before = guest_user_file_sha256(ctx, t, ledger_path)
+        current_link = f"{state_dir}/current"
+
+        def _doctor_state_snapshot() -> dict[str, str]:
+            return {
+                "mcp_lazy_mode": guest_user_stat_reg(ctx, t, v11_canary_pack.CANARY_FILE_PATH),
+                "mcp_lazy_sha256": guest_user_file_sha256(ctx, t, v11_canary_pack.CANARY_FILE_PATH),
+                "steps_link": guest_user_readlink(ctx, t, v11_canary_pack.CANARY_SKILL_STEPS),
+                "dev_link": guest_user_readlink(ctx, t, v11_canary_pack.CANARY_SKILL_DEV),
+                "paseo_link": guest_user_readlink(ctx, t, v11_canary_pack.CANARY_PASEO_LINK),
+                "rogue_link": guest_user_readlink(ctx, t, v11_canary_pack.CANARY_ROGUE_LINK),
+                "unmanaged_sha256": guest_user_file_sha256(ctx, t, v11_canary_pack.CANARY_UNMANAGED_FILE),
+                "ledger_sha256": guest_user_file_sha256(ctx, t, ledger_path),
+                "anchor_sha256": guest_user_file_sha256(ctx, t, anchor_path),
+                "current_link": guest_user_readlink(ctx, t, current_link),
+            }
+
+        snap_before = _doctor_state_snapshot()
+        if snap_before["mcp_lazy_sha256"] != drifted_sha or snap_before["rogue_link"] != rogue_target:
+            raise StepFail("drift setup snapshot mismatch before doctor")
 
         doc_fail = run_v11_validator(ctx, t, v11_stage, ["doctor", "--state-dir", state_dir])
         if doc_fail.rc != 1:
@@ -3360,17 +3514,20 @@ def run_v11_user_scope_steps(
         if doc_json.get("status") != "findings" or not {"content_mismatch", "extra_managed_link"}.issubset(codes):
             raise StepFail(f"doctor findings missing content_mismatch/extra_managed_link: {codes!r}")
 
-        # Read-only guarantee: doctor must mutate neither disk targets nor managed-links.tsv.
-        if guest_user_file_sha256(ctx, t, ledger_path) != ledger_before:
-            raise StepFail("read-only doctor mutated managed-links.tsv")
-        if guest_user_file_sha256(ctx, t, v11_canary_pack.CANARY_FILE_PATH) != drifted_sha:
-            raise StepFail("read-only doctor mutated drifted file")
-        if guest_user_readlink(ctx, t, v11_canary_pack.CANARY_ROGUE_LINK) != rogue_target:
-            raise StepFail("read-only doctor removed or mutated rogue symlink")
+        # Read-only guarantee (M6): full target + ledger + anchor + current snapshot must be unchanged.
+        snap_after = _doctor_state_snapshot()
+        diffs = [
+            f"{k}: {snap_before[k]!r} -> {snap_after[k]!r}"
+            for k in sorted(snap_before)
+            if snap_before[k] != snap_after[k]
+        ]
+        if diffs:
+            raise StepFail(f"read-only doctor mutated state/targets: {'; '.join(diffs)}")
 
         rm_rogue = rssh(ctx, t, ["/bin/rm", "-f", v11_canary_pack.CANARY_ROGUE_LINK])
         if rm_rogue.rc != 0:
             raise StepFail(f"failed to remove rogue symlink (rc {rm_rogue.rc})")
+        guest_user_assert_absent(ctx, t, v11_canary_pack.CANARY_ROGUE_LINK)
 
         rep = run_v11_validator(ctx, t, v11_stage, ["apply-user", "--state-dir", state_dir])
         if rep.rc != 0:
@@ -3383,7 +3540,10 @@ def run_v11_user_scope_steps(
         if guest_user_stat_reg(ctx, t, v11_canary_pack.CANARY_FILE_PATH) != want_owner_mode:
             raise StepFail("repaired mcp-lazy owner/mode mismatch")
         _verify_v11_doctor_clean(ctx, t, v11_stage, state_dir)
-        return "doctor detected content_mismatch + extra_managed_link (rc=1, zero mutation); apply-user repaired -> doctor rc=0"
+        return (
+            "doctor detected content_mismatch + extra_managed_link (rc=1, 10-field target/ledger/anchor/current "
+            "snapshot unchanged); rogue link explicitly removed, apply-user repaired -> doctor rc=0"
+        )
 
     v1_ok = run_step(
         summary,
@@ -3503,10 +3663,17 @@ def run_v11_post_reboot_step(
             raise StepFail("post-reboot paseo-demo symlink changed")
         if guest_user_file_sha256(ctx, t, v11_canary_pack.CANARY_UNMANAGED_FILE) != unmanaged_sha:
             raise StepFail("post-reboot unmanaged-note.txt changed")
-        rssh(ctx, t, ["/bin/rm", "-rf", v11_stage])
+        rm_stage = rssh(ctx, t, ["/bin/rm", "-rf", v11_stage])
+        if rm_stage.rc != 0:
+            raise StepFail(
+                f"failed to remove guest v11 stage dir {v11_stage} (rc {rm_stage.rc}): "
+                f"{clip(rm_stage.stderr or rm_stage.stdout, 200)}"
+            )
+        guest_user_assert_absent(ctx, t, v11_stage)
         return (
             f"post-reboot doctor rc=0 (finding_count=0); mcp-lazy ({meta}), "
-            f"steps -> sha256-{rel3_tree_hex[:12]}, dev-local, paseo-demo & unmanaged-note persisted"
+            f"steps -> sha256-{rel3_tree_hex[:12]}, dev-local, paseo-demo & unmanaged-note persisted; "
+            f"removed {v11_stage}"
         )
 
     run_step(summary, "v6", desc, step_v6_post_reboot, fatal=False)
@@ -5226,7 +5393,11 @@ def cmd_check(ctx: Ctx, args) -> int:
                     pack_builder = ctx.v11_pack_builder or v11_canary_pack.build_v11_canary_pack
                     try:
                         v11_pack = pack_builder()
-                    except v11_canary_pack.V11CanaryPackError as e:
+                    except (
+                        v11_canary_pack.V11CanaryPackError,
+                        subprocess.TimeoutExpired,
+                        OSError,
+                    ) as e:
                         raise Refusal(f"failed to build Schema v11 canary pack: {e}") from e
                     summary.extra["v11_policy_sha256"] = v11_pack.policy_sha256
                     summary.extra["v11_rel2_tree_sha256"] = v11_pack.rel2_tree_sha256
@@ -6235,11 +6406,27 @@ def cmd_check(ctx: Ctx, args) -> int:
                     "fail",
                     f"{e}; the clone is removed now and any leftover is swept next run",
                 )
+                cleanup_note = getattr(e, "v11_cleanup_error", None)
+                if cleanup_note:
+                    summary.add(
+                        "v11-cleanup",
+                        "remove host ephemeral v11 keypack directory",
+                        "fail",
+                        str(cleanup_note),
+                    )
                 rc = 130
             finally:
                 with signals_ignored():
                     if v11_pack is not None:
-                        v11_pack.cleanup()
+                        try:
+                            v11_pack.cleanup()
+                        except (v11_canary_pack.V11CanaryPackError, OSError) as e:
+                            summary.add(
+                                "v11-cleanup",
+                                "remove host ephemeral v11 keypack directory",
+                                "fail",
+                                str(e),
+                            )
                     if artifact_tmpdir is not None:
                         shutil.rmtree(artifact_tmpdir, ignore_errors=True)
                     try:

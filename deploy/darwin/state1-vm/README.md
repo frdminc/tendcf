@@ -420,15 +420,20 @@ Items 1-3 below are wired into `state1_vm.py check` when `--tarball FILE` (with 
 ## Things not yet verified, and what the real runs observed (2026-11-21)
 
 - **Observed (2026-12-03, macOS 27.2, SIP & Gatekeeper enabled; `state1_vm.py check --v11-user-scope`
-  run `20261203T081022Z-21f8`, `state1-golden`, Tart 2.42.0, Python 3.14.10; `frdminc/tendcf#156` PR D):**
-  all 23 active steps (`preflight`, `1`, `2a`–`2m`, `2f`, `v1`–`v5`, `10`, `10a`, `v6`, `11`) passed
-  end-to-end in 63 s with zero `sudo` on all Schema v11 steps and ephemeral owner signing keys kept
-  strictly on the host. Verified real `tendcf release compile-fleet` + TUF-signed releases across
-  quarantine-only `propose`, O-2 `briefing_sha256` refusals, G-6 legacy tombstone migration, §9.8
-  privileged classification on real Darwin `pwd.getpwnam("admin")`, N-5 projection purity, O-1/G-2/G-4/D5
-  briefing + stale-link sweep + H8 generation retention, read-only `doctor` drift & extra-link detection
-  + repair, and post-reboot persistence (`v6`, `doctor rc=0`). Recorded in
-  `docs/architecture/architecture-DEFINITIVE-v3.md` §12 (B6 sub 2 narrow non-root user-scope erratum).
+  run `20261203T083244Z-df9a`, `state1-golden`, Tart 2.42.0, Python 3.14.10; `frdminc/tendcf#156` PR D):**
+  24 passed, 10 skipped (`3`–`9a`, `10b`, `11a` without `--tarball`/`--artifact-run`), 0 failed
+  (`preflight`, `1`, `2a`–`2m` including `2f`, `v1`–`v5`, `10`, `10a`, `v6`, `11`) in 67 s, with zero
+  `sudo` on all Schema v11 steps and ephemeral owner signing keys kept strictly on the host. Verified
+  real `tendcf release compile-fleet` + TUF-signed releases across quarantine-only `propose`, O-2
+  `briefing_sha256` refusals, G-6 legacy tombstone migration, §9.8 privileged classification on real
+  Darwin `pwd.getpwnam("admin")`, exact N-5 `host_specific.json` structure & decoded trust-literal check,
+  strict 7-column `managed-links.tsv` rows, O-1/G-2/G-4/D5 briefing + stale-link sweep + H8 gen2 content
+  retention, read-only `doctor` drift & extra-link detection (10-field target/ledger/anchor/current
+  snapshot unchanged, explicit rogue-link removal before `apply-user` repair), and post-reboot persistence
+  + verified guest stage cleanup (`v6`, `doctor rc=0`). Note: the disposable canary VM auto-signs records
+  on the host and runs with `TENDCF_ALLOW_SIMULATED_ANCHOR=1`, so it does not exercise Touch ID hardware
+  or independent off-filesystem rollback-anchor storage; both remain daily-driver prerequisites in
+  `docs/architecture/architecture-DEFINITIVE-v3.md` §12 (B6 sub 2 erratum).
 - **Observed (2026-11-25, macOS 27.2 build 26B123, SIP enabled; `golden --rebuild` on `79a620a5`
   and live `check` run `20261125T180305Z-c9d4`):** all 25 original candidate labels existed and
   read back disabled in-session during `golden` (`PREP-RESULT disabled=25 absent=0 failed=0`),
