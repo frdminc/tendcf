@@ -1,0 +1,682 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/frdminc/tendcf/schema/user-scope.schema.json",
+  "title": "Site Model — user-scope files, symlinks, link-writers, and artifact-trees",
+  "description": "Optional Site Model authoring file (`user-scope.yml`) for Schema v11 darwin-first (`launchd`-only in State 1) user-scope `artifact-tree`, `file`, `symlink`, and `link-writer` resources (frdminc/tendcf#156 PR C). Independent `contract_version` axis from `services.yml` and `launchd-writers.yml` so existing v4 sites require zero edits. Every destination resolves at compile time to a canonical `abs_path` (either literal `path` or `(user, home_path)` resolved from host inventory — never `$HOME` or `~`). Every `file.source` and `artifact_tree.source_dir` is a confined relative path inside the site or verified foreign-input root, packaged as content-addressed TUF targets (`targets/blobs/sha256-<hex>` and deterministic USTAR `targets/trees/sha256-<hex>.tar`).",
+  "type": "object",
+  "properties": {
+    "contract_version": {
+      "description": "Exact pin (`const: 1`, matching services.schema.json and launchd-writers.schema.json).",
+      "$ref": "common.schema.json#/$defs/contract_version",
+      "const": 1
+    },
+    "domains": {
+      "description": "Coverage declaration per user-scope domain of device state (D16(d)). Keys must not be `device-trust` or `supervision` (enforced by compiler). In foreign inputs, private site `user-scope.yml` owns domain coverage; foreign declarations never widen or weaken private coverage.",
+      "type": "object",
+      "propertyNames": {
+        "$ref": "common.schema.json#/$defs/identifier"
+      },
+      "additionalProperties": {
+        "$ref": "common.schema.json#/$defs/domain_coverage"
+      },
+      "minProperties": 1
+    },
+    "bundles": {
+      "description": "Grouping and re-verification scope for user-scope `file` and `symlink` entries (D16(c)).",
+      "type": "object",
+      "propertyNames": {
+        "$ref": "common.schema.json#/$defs/identifier"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": "string",
+            "minLength": 1
+          },
+          "domain": {
+            "$ref": "common.schema.json#/$defs/identifier"
+          }
+        },
+        "required": [
+          "description",
+          "domain"
+        ],
+        "additionalProperties": false
+      },
+      "minProperties": 1
+    },
+    "artifact_trees": {
+      "description": "Digest-bound read-only directory trees packaged as deterministic USTAR archives (`targets/trees/sha256-<hex>.tar`).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/artifact_tree"
+      }
+    },
+    "files": {
+      "description": "Managed regular files (`state: \"present\"` with confined `source` blob, or `state: \"absent\"` tombstone per §9.8).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/file_entry"
+      }
+    },
+    "symlinks": {
+      "description": "Managed symlinks (`state: \"present\"` binding to `{tree, relpath}` in comprehensive domains or `{dev_path}` in not-yet-migrated domains, or `state: \"absent\"` tombstone for dev_path / G-6 legacy symlink removal).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/symlink_entry"
+      }
+    },
+    "link_writers": {
+      "description": "Non-`cfengine` co-writer claims in shared directories (exact paths or single-directory `<prefix>*`, D4). Detector and compile-time collision data; strictly disjoint from declared `files`/`symlinks`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/link_writer_entry"
+      }
+    }
+  },
+  "required": [
+    "contract_version",
+    "domains",
+    "bundles"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "platforms_list": {
+      "description": "Explicit target platforms (R7). In State 1 the tendcf compiler refuses non-macos hosts rather than emitting partial maps.",
+      "type": "array",
+      "items": {
+        "enum": [
+          "macos",
+          "linux",
+          "android"
+        ]
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "hosts_list": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/host_name"
+      },
+      "uniqueItems": true
+    },
+    "rel_link_writer_key": {
+      "description": "Normalized relative path or single-directory basename-prefix `<rel_dir>/<prefix>*` under a host user's declared home directory (e.g. `.claude/skills/paseo*`). Resolved at compile time to `<home>/<home_path>`.",
+      "type": "string",
+      "pattern": "^(?!.*(?:^|/)\\.\\.?(?:/|\\*|$))[^/*\\u0000-\\u001f\\u007f\\ufffe\\uffff]+(?:/[^/*\\u0000-\\u001f\\u007f\\ufffe\\uffff]+)*(?:\\*)?$",
+      "not": {
+        "pattern": "[\u0000-\u001f\u007f\u0085\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufdd0-\ufdef\ufeff\ufffe\uffff\ud83f\udffe\ud83f\udfff\ud87f\udffe\ud87f\udfff\ud8bf\udffe\ud8bf\udfff\ud8ff\udffe\ud8ff\udfff\ud93f\udffe\ud93f\udfff\ud97f\udffe\ud97f\udfff\ud9bf\udffe\ud9bf\udfff\ud9ff\udffe\ud9ff\udfff\uda3f\udffe\uda3f\udfff\uda7f\udffe\uda7f\udfff\udabf\udffe\udabf\udfff\udaff\udffe\udaff\udfff\udb3f\udffe\udb3f\udfff\udb7f\udffe\udb7f\udfff\udbbf\udffe\udbbf\udfff\udbff\udffe\udbff\udfff]"
+      },
+      "maxLength": 1024
+    },
+    "artifact_tree": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "domain": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "platforms": {
+          "$ref": "#/$defs/platforms_list"
+        },
+        "hosts": {
+          "$ref": "#/$defs/hosts_list"
+        },
+        "role": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "source_dir": {
+          "description": "Confined relative directory path inside the site or verified foreign-input root to package as a deterministic USTAR archive.",
+          "$ref": "goal-file.schema.json#/$defs/rel_path"
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "domain",
+        "platforms",
+        "source_dir"
+      ],
+      "additionalProperties": false
+    },
+    "file_entry": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/file_present"
+        },
+        {
+          "$ref": "#/$defs/file_absent"
+        }
+      ]
+    },
+    "file_present": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "const": "present"
+        },
+        "domain": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "bundle": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "platforms": {
+          "$ref": "#/$defs/platforms_list"
+        },
+        "hosts": {
+          "$ref": "#/$defs/hosts_list"
+        },
+        "role": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "path": {
+          "$ref": "goal-file.schema.json#/$defs/non_root_abs_path"
+        },
+        "home_path": {
+          "$ref": "goal-file.schema.json#/$defs/rel_path"
+        },
+        "user": {
+          "description": "Logical user slot or username looked up in host inventory (`--user-home` / `fleet.yml users`) to resolve `(owner, group, home)` at compile time.",
+          "$ref": "goal-file.schema.json#/$defs/unix_name"
+        },
+        "owner": {
+          "$ref": "goal-file.schema.json#/$defs/unix_name"
+        },
+        "group": {
+          "$ref": "goal-file.schema.json#/$defs/unix_name"
+        },
+        "mode": {
+          "type": "string",
+          "pattern": "^0[0-7]{3}$",
+          "not": {
+            "pattern": "\\n"
+          }
+        },
+        "source": {
+          "description": "Confined relative file path inside the site or verified foreign-input root to package as a content-addressed TUF blob (0..16 MiB).",
+          "$ref": "goal-file.schema.json#/$defs/rel_path"
+        },
+        "conflict_policy": {
+          "$ref": "goal-file.schema.json#/$defs/conflict_policy"
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "domain",
+        "bundle",
+        "platforms",
+        "mode",
+        "source",
+        "conflict_policy"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "path",
+            "owner",
+            "group"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "home_path"
+                ]
+              },
+              {
+                "required": [
+                  "user"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "path",
+            "user"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "home_path"
+                ]
+              },
+              {
+                "required": [
+                  "owner"
+                ]
+              },
+              {
+                "required": [
+                  "group"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "home_path",
+            "user"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "path"
+                ]
+              },
+              {
+                "required": [
+                  "owner"
+                ]
+              },
+              {
+                "required": [
+                  "group"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "file_absent": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "const": "absent"
+        },
+        "domain": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "platforms": {
+          "$ref": "#/$defs/platforms_list"
+        },
+        "hosts": {
+          "$ref": "#/$defs/hosts_list"
+        },
+        "role": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "path": {
+          "$ref": "goal-file.schema.json#/$defs/non_root_abs_path"
+        },
+        "home_path": {
+          "$ref": "goal-file.schema.json#/$defs/rel_path"
+        },
+        "user": {
+          "$ref": "goal-file.schema.json#/$defs/unix_name"
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "domain",
+        "platforms"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "path"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "home_path"
+                ]
+              },
+              {
+                "required": [
+                  "user"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "home_path",
+            "user"
+          ],
+          "not": {
+            "required": [
+              "path"
+            ]
+          }
+        }
+      ]
+    },
+    "symlink_entry": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/symlink_present"
+        },
+        {
+          "$ref": "#/$defs/symlink_absent"
+        }
+      ]
+    },
+    "symlink_present": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "const": "present"
+        },
+        "domain": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "bundle": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "platforms": {
+          "$ref": "#/$defs/platforms_list"
+        },
+        "hosts": {
+          "$ref": "#/$defs/hosts_list"
+        },
+        "role": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "path": {
+          "$ref": "goal-file.schema.json#/$defs/non_root_abs_path"
+        },
+        "home_path": {
+          "$ref": "goal-file.schema.json#/$defs/rel_path"
+        },
+        "user": {
+          "$ref": "goal-file.schema.json#/$defs/unix_name"
+        },
+        "owner": {
+          "$ref": "goal-file.schema.json#/$defs/unix_name"
+        },
+        "group": {
+          "$ref": "goal-file.schema.json#/$defs/unix_name"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "tree": {
+                  "$ref": "common.schema.json#/$defs/identifier"
+                },
+                "relpath": {
+                  "$ref": "goal-file.schema.json#/$defs/rel_path"
+                }
+              },
+              "required": [
+                "tree",
+                "relpath"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "dev_path": {
+                  "$ref": "goal-file.schema.json#/$defs/non_root_abs_path"
+                }
+              },
+              "required": [
+                "dev_path"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "conflict_policy": {
+          "$ref": "goal-file.schema.json#/$defs/conflict_policy"
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "domain",
+        "bundle",
+        "platforms",
+        "target",
+        "conflict_policy"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "path",
+            "owner",
+            "group"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "home_path"
+                ]
+              },
+              {
+                "required": [
+                  "user"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "path",
+            "user"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "home_path"
+                ]
+              },
+              {
+                "required": [
+                  "owner"
+                ]
+              },
+              {
+                "required": [
+                  "group"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "home_path",
+            "user"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "path"
+                ]
+              },
+              {
+                "required": [
+                  "owner"
+                ]
+              },
+              {
+                "required": [
+                  "group"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "symlink_absent": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "const": "absent"
+        },
+        "domain": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "platforms": {
+          "$ref": "#/$defs/platforms_list"
+        },
+        "hosts": {
+          "$ref": "#/$defs/hosts_list"
+        },
+        "role": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "path": {
+          "$ref": "goal-file.schema.json#/$defs/non_root_abs_path"
+        },
+        "home_path": {
+          "$ref": "goal-file.schema.json#/$defs/rel_path"
+        },
+        "user": {
+          "$ref": "goal-file.schema.json#/$defs/unix_name"
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "domain",
+        "platforms"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "path"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "home_path"
+                ]
+              },
+              {
+                "required": [
+                  "user"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "home_path",
+            "user"
+          ],
+          "not": {
+            "required": [
+              "path"
+            ]
+          }
+        }
+      ]
+    },
+    "link_writer_entry": {
+      "type": "object",
+      "properties": {
+        "domain": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "platforms": {
+          "$ref": "#/$defs/platforms_list"
+        },
+        "hosts": {
+          "$ref": "#/$defs/hosts_list"
+        },
+        "role": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "path": {
+          "$ref": "goal-file.schema.json#/$defs/link_writer_key"
+        },
+        "home_path": {
+          "$ref": "#/$defs/rel_link_writer_key"
+        },
+        "user": {
+          "$ref": "goal-file.schema.json#/$defs/unix_name"
+        },
+        "writer": {
+          "enum": [
+            "paseo",
+            "homebrew",
+            "mise",
+            "apple",
+            "third-party"
+          ]
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "domain",
+        "platforms",
+        "writer"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "path"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "home_path"
+                ]
+              },
+              {
+                "required": [
+                  "user"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "home_path",
+            "user"
+          ],
+          "not": {
+            "required": [
+              "path"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

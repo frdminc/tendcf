@@ -28,7 +28,7 @@ import os
 import re
 import stat
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -958,6 +958,201 @@ def read_foreign_services(
         raise LockfileError(
             f"--override-input {namespace!r}: no services.yml found under {root_resolved} "
             "(expected <path>/services.yml or <path>/site/services.yml)"
+        )
+    finally:
+        if sub_fd is not None:
+            os.close(sub_fd)
+        os.close(root_fd)
+
+
+@dataclass
+class ForeignOverrideInputs:
+    """Bounded in-memory foreign recipe bytes + pinned content dir_fd from a local `--override-input` checkout."""
+
+    services_path: Path | None
+    services_bytes: bytes | None
+    user_scope_path: Path | None
+    user_scope_bytes: bytes | None
+    ignored_private: tuple[str, ...]
+    root_dir: Path
+    base_rel_prefix: str = ""
+    content_dir: Path | None = None
+    content_dir_fd: int | None = None
+    _fd_closed: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def close(self) -> None:
+        """Close the pinned `content_dir_fd` once (idempotent)."""
+        if self.content_dir_fd is not None and not self._fd_closed:
+            self._fd_closed = True
+            try:
+                os.close(self.content_dir_fd)
+            except OSError:
+                pass
+
+
+def _inspect_foreign_optional_file_fd(
+    dir_fd: int, display_dir: Path, *, filename: str, namespace: str
+) -> bool:
+    exact, case_mismatch = _find_exact_name_in_fd(
+        dir_fd, filename, label=f"override input {namespace!r}", display_dir=display_dir
+    )
+    if not exact:
+        if case_mismatch is not None:
+            raise LockfileError(
+                f"--override-input {namespace!r}: {filename} under {display_dir} has wrong casing: "
+                f"found {case_mismatch!r}, expected exact {filename!r}"
+            )
+        return False
+    candidate = display_dir / filename
+    try:
+        st = os.lstat(filename, dir_fd=dir_fd)
+    except OSError as exc:
+        raise LockfileError(
+            f"--override-input {namespace!r}: cannot inspect {candidate}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise LockfileError(
+            f"--override-input {namespace!r}: {candidate} is a symlink "
+            f"(refused; foreign {filename} must be a regular file inside {display_dir})"
+        )
+    if not stat.S_ISREG(st.st_mode):
+        raise LockfileError(
+            f"--override-input {namespace!r}: {candidate} is not a regular file"
+        )
+    return True
+
+
+def read_foreign_inputs(
+    override_dir: Path,
+    *,
+    namespace: str,
+    max_bytes: int = MAX_FOREIGN_SERVICES_BYTES,
+) -> ForeignOverrideInputs:
+    """Discover and read `<override_dir>/{,site/}{services.yml,user-scope.yml}` pinned to anchored dir_fds."""
+    root_fd, root_resolved = open_trusted_dir_fd(
+        override_dir, label=f"--override-input {namespace!r} directory", nofollow=False
+    )
+    sub_fd: int | None = None
+    try:
+        has_root_svc, ignored = _inspect_foreign_dir_fd(
+            root_fd, root_resolved, namespace=namespace
+        )
+        has_root_us = _inspect_foreign_optional_file_fd(
+            root_fd, root_resolved, filename="user-scope.yml", namespace=namespace
+        )
+
+        sub_exact, sub_case_mismatch = _find_exact_name_in_fd(
+            root_fd, "site", label=f"override input {namespace!r}", display_dir=root_resolved
+        )
+        if not sub_exact and sub_case_mismatch is not None:
+            raise LockfileError(
+                f"--override-input {namespace!r}: site subdirectory under {root_resolved} has wrong casing: "
+                f"found {sub_case_mismatch!r}, expected exact 'site'"
+            )
+
+        has_sub_svc = False
+        has_sub_us = False
+        sub_display = root_resolved / "site"
+        if sub_exact:
+            try:
+                st_sub = os.lstat("site", dir_fd=root_fd)
+            except OSError as exc:
+                raise LockfileError(
+                    f"--override-input {namespace!r}: cannot inspect {sub_display}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(st_sub.st_mode):
+                raise LockfileError(
+                    f"--override-input {namespace!r}: {sub_display} is a symlink "
+                    f"(refused; keep foreign inputs inside {root_resolved})"
+                )
+            if stat.S_ISDIR(st_sub.st_mode):
+                try:
+                    sub_fd = os.open(
+                        "site",
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                        dir_fd=root_fd,
+                    )
+                except OSError as exc:
+                    raise LockfileError(
+                        f"--override-input {namespace!r}: cannot open {sub_display}: {exc}"
+                    ) from exc
+                has_sub_svc, sub_ignored = _inspect_foreign_dir_fd(
+                    sub_fd, sub_display, namespace=namespace
+                )
+                ignored.extend(sub_ignored)
+                has_sub_us = _inspect_foreign_optional_file_fd(
+                    sub_fd, sub_display, filename="user-scope.yml", namespace=namespace
+                )
+
+        if has_root_svc and has_sub_svc:
+            raise LockfileError(
+                f"--override-input {namespace!r}: ambiguous layout in {root_resolved}: "
+                "found services.yml in both root and site/; keep it in one location"
+            )
+        if has_root_us and has_sub_us:
+            raise LockfileError(
+                f"--override-input {namespace!r}: ambiguous layout in {root_resolved}: "
+                "found user-scope.yml in both root and site/; keep it in one location"
+            )
+        has_any_root = has_root_svc or has_root_us
+        has_any_sub = has_sub_svc or has_sub_us
+        if has_any_root and has_any_sub:
+            raise LockfileError(
+                f"--override-input {namespace!r}: mixed layout in {root_resolved}: "
+                "keep services.yml and user-scope.yml together in either root or site/"
+            )
+        if not has_any_root and not has_any_sub:
+            raise LockfileError(
+                f"--override-input {namespace!r}: no services.yml or user-scope.yml found under {root_resolved} "
+                "(expected <path>/services.yml, <path>/user-scope.yml, or under <path>/site/)"
+            )
+
+        svc_path: Path | None = None
+        svc_bytes: bytes | None = None
+        us_path: Path | None = None
+        us_bytes: bytes | None = None
+        pinned_content_fd: int | None = None
+        content_dir: Path
+        if has_any_root:
+            base_prefix = ""
+            content_dir = root_resolved
+            if has_root_svc:
+                svc_path = root_resolved / "services.yml"
+                svc_bytes = _read_leaf_from_dir_fd(
+                    root_fd, "services.yml", display_path=svc_path, label=f"--override-input {namespace!r}", max_bytes=max_bytes
+                )
+            if has_root_us:
+                us_path = root_resolved / "user-scope.yml"
+                us_bytes = _read_leaf_from_dir_fd(
+                    root_fd, "user-scope.yml", display_path=us_path, label=f"--override-input {namespace!r}", max_bytes=max_bytes
+                )
+                pinned_content_fd = os.dup(root_fd)
+        else:
+            assert sub_fd is not None
+            base_prefix = "site"
+            content_dir = sub_display
+            if has_sub_svc:
+                svc_path = sub_display / "services.yml"
+                svc_bytes = _read_leaf_from_dir_fd(
+                    sub_fd, "services.yml", display_path=svc_path, label=f"--override-input {namespace!r}", max_bytes=max_bytes
+                )
+            if has_sub_us:
+                us_path = sub_display / "user-scope.yml"
+                us_bytes = _read_leaf_from_dir_fd(
+                    sub_fd, "user-scope.yml", display_path=us_path, label=f"--override-input {namespace!r}", max_bytes=max_bytes
+                )
+                pinned_content_fd = os.dup(sub_fd)
+
+        return ForeignOverrideInputs(
+            services_path=svc_path,
+            services_bytes=svc_bytes,
+            user_scope_path=us_path,
+            user_scope_bytes=us_bytes,
+            ignored_private=tuple(ignored),
+            root_dir=root_resolved,
+            base_rel_prefix=base_prefix,
+            content_dir=content_dir,
+            content_dir_fd=pinned_content_fd,
         )
     finally:
         if sub_fd is not None:

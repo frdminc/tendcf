@@ -1,0 +1,76 @@
+# Example instance — validates against schema/user-scope.schema.json.
+#
+# This is a runnable FIXTURE, not site data. It holds no real facts or secrets:
+# its referenced blob (`blobs/mcp-lazy`) and artifact-tree (`trees/ade-skills`)
+# are minimal placeholder fixtures so `tendcf compile` can package this example
+# directly as a regression check.
+
+contract_version: 1
+
+domains:
+  user-files:
+    description: User-scope files, generation-bound symlinks, and co-writer claims on macOS (State 1).
+    # comprehensive defaults to true.
+
+bundles:
+  ade-capsule:
+    description: Minimal State-1 user-scope skill links and libexec helper.
+    domain: user-files
+
+artifact_trees:
+  - name: ade-skills
+    domain: user-files
+    platforms: [macos]
+    hosts: [mac]
+    source_dir: trees/ade-skills
+    description: Read-only skills generation tree packaged as a deterministic USTAR archive.
+
+files:
+  - state: present
+    domain: user-files
+    bundle: ade-capsule
+    platforms: [macos]
+    hosts: [mac]
+    user: primary
+    home_path: .local/libexec/ade/mcp-lazy
+    mode: "0755"
+    source: blobs/mcp-lazy
+    conflict_policy: refuse
+    description: Standalone helper copy installed into user libexec.
+  - state: absent
+    domain: user-files
+    platforms: [macos]
+    hosts: [mac]
+    user: primary
+    home_path: .local/libexec/ade/retired-helper
+    description: Explicit tombstone removing a retired user helper.
+
+symlinks:
+  - state: present
+    domain: user-files
+    bundle: ade-capsule
+    platforms: [macos]
+    hosts: [mac]
+    user: primary
+    home_path: .claude/skills/steps
+    target:
+      tree: ade-skills
+      relpath: skills/steps
+    conflict_policy: refuse
+    description: Digest-bound skill symlink resolving into the staged generation tree.
+  - state: absent
+    domain: user-files
+    platforms: [macos]
+    hosts: [mac]
+    user: primary
+    home_path: .claude/skills/legacy-old
+    description: Explicit legacy symlink tombstone (G-6 two-release migration).
+
+link_writers:
+  - domain: user-files
+    platforms: [macos]
+    hosts: [mac]
+    user: primary
+    home_path: .claude/skills/paseo*
+    writer: paseo
+    note: Paseo manages its own skill symlinks under the paseo* basename prefix.

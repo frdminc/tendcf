@@ -1,0 +1,3 @@
+#!/bin/sh
+# Minimal placeholder fixture referenced by examples/user-scope.yml (not real site data).
+printf 'tendcf-example-mcp-lazy\n'
