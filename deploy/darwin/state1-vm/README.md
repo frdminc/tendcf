@@ -12,12 +12,14 @@ run hermetically against a fake `tart` and `ssh`.
 | File | Role |
 | --- | --- |
 | `state1_vm.py` | the host-side driver: `resolve`, `pull`, `golden`, `check` (argv lists only) |
+| `v11_canary_pack.py` | host-side Schema v11 canary pack builder & ephemeral Ed25519 signer (`--v11-user-scope`; private keys stay on host) |
 | `vmssh.py` | the SSH wrapper: argv in, remote exit status out (also a CLI) |
 | `image.json` | the pin: repository, tag `27.2`, digest, Python version, URL and sha256 |
 | `guest/prep.sh` | in-guest prep, run once as root by `golden` |
 | `guest/install-python.sh` | in-guest python.org package install, run once as root by `golden` |
 | `guest/bootstrap-askpass.sh` | `SSH_ASKPASS` helper for the single password login |
-| `../../../tests/darwin/test_state1_vm.py` | the tests, no VM needed |
+| `../../../tests/darwin/test_state1_vm.py` | the driver & ssh wrapper tests, no VM needed |
+| `../../../tests/darwin/test_v11_user_scope_canary.py` | hermetic Schema v11 user-scope canary (`v1`–`v6`) tests, no VM needed |
 
 Placed under `deploy/darwin/` beside `deploy/linux/` (per-OS install and image
 material) and the tests under `tests/darwin/` beside `tests/deploy/`; the existing test
@@ -33,6 +35,7 @@ python3 state1_vm.py resolve                         # registry digest of the ta
 python3 state1_vm.py pull                            # ~30 GB: its own job, so load-watch admits it alone
 python3 state1_vm.py golden                          # build local VM state1-golden (add --rebuild to redo; --adopt to promote a matching committing marker)
 python3 state1_vm.py check                           # image-only check (skips steps 3-9/9a/10b/11a; add --adopt to write a missing owner marker on pass)
+python3 state1_vm.py check --v11-user-scope          # image check + non-root Schema v11 user-scope lifecycle (steps v1-v6, live across reboot)
 python3 state1_vm.py check --tarball FILE            # full check with a local PR 95 tarball + .sha256
 python3 state1_vm.py check --artifact-run RUN_ID     # full check downloading the PR 95 artifact via gh
 ```
@@ -354,6 +357,12 @@ Recovery.
 | 9a | `tendcf-install.sh enable` (and idempotent re-run `no change`), `org.tendcf.execd` plist `root:wheel 0644` + `plutil -lint`, loaded and running as `root` (`launchctl print` + `ps`) | live (with `--tarball` or `--artifact-run`) |
 | 10, 10a | reboot; ssh returns with a new `kern.bootsessionuuid`; 2a-2m (including live password-login refusal 2f and all 3 persistent hygiene jobs 2m) hold again (2h's rule is the same after the reboot; a passing 10a names 2g's own `polls=N waited=Ns` after the reboot — values the driver returns, not text read back from the guest's output — plus a clipped copy of the post-reboot `mdutil -a -s` listing) | live |
 | 10b | post-reboot `launchctl print` for `com.tendcf.canary.main` and `org.tendcf.execd` (loaded from disk at boot; `org.tendcf.execd` running as `root`) | live (with `--tarball` or `--artifact-run`) |
+| v1 | non-root Schema v11 user-scope (`admin`, zero `sudo`): stage 6 pure-stdlib device tools, public `root.json`, and 3 real `tendcf release compile-fleet` + TUF-signed releases (ephemeral owner PEM stays strictly on host); `init --max-schema-version 11`; plant legacy symlink, unmanaged regular file, and `paseo-demo` co-writer link; `propose` rel1 verifying quarantine-only (no active `blobs/`/`generations/`) and O-2 refusals (`missing_briefing_sha256`, `briefing_sha256_mismatch`) | live (with `--v11-user-scope`) |
+| v2 | G-6 Release 1 legacy tombstone migration: host signs `per-change` approval with exact `briefing_sha256`; guest `accept` + `apply-user` removes `legacy-old`, preserves unmanaged regular file and `paseo-demo`, `doctor` exits `0` | live (with `--v11-user-scope`) |
+| v3 | Release 2 §9.8 privileged adoption: `propose` classifies `privileged` on real macOS `pwd.getpwnam("admin")`; `accept --projection-out` + `apply-user` writes executable `0755` `mcp-lazy`, links `steps`/`loose` into immutable generation, records `managed-links.tsv`, verifies N-5 clean `host_specific.json` (zero `sha256:`/`ed25519:`), `doctor` exits `0` | live (with `--v11-user-scope`) |
+| v4 | Release 3 O-1/G-2/G-4/D5 briefing (`file_diffs`, `tree_diffs`, `"content not bound"`, `"will be removed (skipped if repointed)"`), generation update (`steps` -> gen3, `mcp-lazy` v2), D5 stale-link sweep (`loose` removed), `dev_path` link, H8 gen2 tree retention, `doctor` exits `0` | live (with `--v11-user-scope`) |
+| v5 | read-only `doctor` drift (`content_mismatch`) + rogue generation link (`extra_managed_link`) detection (`rc=1`, zero mutation to disk or `managed-links.tsv`), followed by `apply-user` repair back to `doctor` `rc=0` | live (with `--v11-user-scope`) |
+| v6 | post-reboot persistence after step `10`: non-root `doctor` exits `0` (`finding_count=0`), `mcp-lazy` (`admin:staff 755`, v2), `steps`, `dev-local`, `paseo-demo`, and unmanaged file all persist; removes temporary `/var/tmp/tendcf-v11-stage.*` | live (with `--v11-user-scope`) |
 | 11 | stop and delete the clone, always | live |
 | 11a | canary tombstone teardown (`data` + `run-once`, plist removed, `launchctl print` fails) and `org.tendcf.execd` `disable` (plist removed, `launchctl print` fails) before step 11 | live (with `--tarball` or `--artifact-run`) |
 
@@ -410,6 +419,21 @@ Items 1-3 below are wired into `state1_vm.py check` when `--tarball FILE` (with 
 
 ## Things not yet verified, and what the real runs observed (2026-11-21)
 
+- **Observed (2026-12-03, macOS 27.2, SIP & Gatekeeper enabled; `state1_vm.py check --v11-user-scope`
+  run `20261203T083244Z-df9a`, `state1-golden`, Tart 2.42.0, Python 3.14.10; `frdminc/tendcf#156` PR D):**
+  24 passed, 10 skipped (`3`–`9a`, `10b`, `11a` without `--tarball`/`--artifact-run`), 0 failed
+  (`preflight`, `1`, `2a`–`2m` including `2f`, `v1`–`v5`, `10`, `10a`, `v6`, `11`) in 67 s, with zero
+  `sudo` on all Schema v11 steps and ephemeral owner signing keys kept strictly on the host. Verified
+  real `tendcf release compile-fleet` + TUF-signed releases across quarantine-only `propose`, O-2
+  `briefing_sha256` refusals, G-6 legacy tombstone migration, §9.8 privileged classification on real
+  Darwin `pwd.getpwnam("admin")`, exact N-5 `host_specific.json` structure & decoded trust-literal check,
+  strict 7-column `managed-links.tsv` rows, O-1/G-2/G-4/D5 briefing + stale-link sweep + H8 gen2 content
+  retention, read-only `doctor` drift & extra-link detection (10-field target/ledger/anchor/current
+  snapshot unchanged, explicit rogue-link removal before `apply-user` repair), and post-reboot persistence
+  + verified guest stage cleanup (`v6`, `doctor rc=0`). Note: the disposable canary VM auto-signs records
+  on the host and runs with `TENDCF_ALLOW_SIMULATED_ANCHOR=1`, so it does not exercise Touch ID hardware
+  or independent off-filesystem rollback-anchor storage; both remain daily-driver prerequisites in
+  `docs/architecture/architecture-DEFINITIVE-v3.md` §12 (B6 sub 2 erratum).
 - **Observed (2026-11-25, macOS 27.2 build 26B123, SIP enabled; `golden --rebuild` on `79a620a5`
   and live `check` run `20261125T180305Z-c9d4`):** all 25 original candidate labels existed and
   read back disabled in-session during `golden` (`PREP-RESULT disabled=25 absent=0 failed=0`),
