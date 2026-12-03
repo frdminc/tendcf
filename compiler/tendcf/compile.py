@@ -50,7 +50,7 @@ from .workspace import (
 # Must equal the `const` of `schema/goal-file.schema.json` `schema_version`;
 # CI fails when it does not (.github/workflows/check.yml).
 # Per D46 §4 ("Current schema version only"), this compiler renders ONLY this version.
-GOAL_FILE_SCHEMA_VERSION = 9
+GOAL_FILE_SCHEMA_VERSION = 11
 
 # The one state domain the reference projector reads
 # (`tools/projector.py:PROJECTING_DOMAIN`).

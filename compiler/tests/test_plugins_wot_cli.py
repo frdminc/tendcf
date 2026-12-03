@@ -931,7 +931,7 @@ def test_end_to_end_cli_add_compile_import_update_rollback_and_tamper_detection(
     )
     assert r_comp.returncode == 0, r_comp.stderr
     goal = json.loads(r_comp.stdout)
-    assert goal["schema_version"] == 9 and goal["host"] == HOST_KEY
+    assert goal["schema_version"] == 11 and goal["host"] == HOST_KEY
 
     # L9: Under --check-releasable, passing --plugins-config outside the resolved site dir is REFUSED!
     r_ext_cfg = _run_cli(
@@ -2234,7 +2234,7 @@ def test_pr125_wot_direct_non_introduction_revcert_binding_and_cli_regressions(
         env=cli_env,
     )
     assert r_comp_xdg.returncode == 0, r_comp_xdg.stderr
-    assert json.loads(r_comp_xdg.stdout)["schema_version"] == 9
+    assert json.loads(r_comp_xdg.stdout)["schema_version"] == 11
 
     # Pin-only historical verify with `--as-of` BEFORE `issued_at` -> fails closed with finding!
     before_issued = format_rfc3339_utc(now - timedelta(hours=5))

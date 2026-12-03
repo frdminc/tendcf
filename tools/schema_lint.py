@@ -74,7 +74,7 @@ import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import rfc8785
 import yaml
@@ -1030,14 +1030,25 @@ def check_projector_properties(projector: Any, loaded: dict[str, Any]) -> None:
         )
         return
 
-    flipped = copy.deepcopy(goal)
+    # N-1 state-flip tripwire on the v9 projection path (projector v11 runs
+    # strict schema-valid tombstone validation before projection, which refuses
+    # a synthetic absent service carrying present-only keys) PLUS a schema-valid
+    # v11 scalar-flip N-1 tripwire on the live v11 goal file itself.
+    v9_goal = copy.deepcopy(goal)
+    v9_goal["schema_version"] = 9
+    flipped_v9 = copy.deepcopy(v9_goal)
     target = present[0]
-    flipped["domains"]["supervision"]["entries"]["service"][target]["state"] = "absent"
+    flipped_v9["domains"]["supervision"]["entries"]["service"][target]["state"] = "absent"
+    flipped_v11 = copy.deepcopy(goal)
+    v11_svc = flipped_v11["domains"]["supervision"]["entries"]["service"][target]
+    v11_svc["unit"]["launchd"]["keep_alive"] = not bool(v11_svc["unit"]["launchd"]["keep_alive"])
     try:
-        before = json.loads(projector.project(goal))
-        after = json.loads(projector.project(flipped))
+        before = json.loads(projector.project(v9_goal))
+        after = json.loads(projector.project(flipped_v9))
+        before_v11 = json.loads(projector.project(goal))
+        after_v11 = json.loads(projector.project(flipped_v11))
     except Exception as exc:  # noqa: BLE001
-        fail(f"project() raised on the N-1 state flip: {exc}", rule=RULE_PROJECTION)
+        fail(f"project() raised on the N-1 flip: {exc}", rule=RULE_PROJECTION)
         return
 
     # N-8, the one N-series rule a fixture cannot express: expressing it as a
@@ -1068,6 +1079,13 @@ def check_projector_properties(projector: Any, loaded: dict[str, Any]) -> None:
             f"flipping {target} to absent must change {permitted} and nothing "
             f"else — {detail}. A value decided output beyond its own key, "
             "which is R21's tripwire (N-1)",
+            rule=RULE_PROJECTION,
+        )
+    permitted_v11 = f"vars/{container}/{target}/unit/launchd/keep_alive"
+    differing_v11 = sorted(_differing_pointers(before_v11, after_v11))
+    if differing_v11 != [permitted_v11]:
+        fail(
+            f"v11 N-1 flip on {target} must change ONLY {permitted_v11}, got {differing_v11!r}",
             rule=RULE_PROJECTION,
         )
 
@@ -3089,12 +3107,16 @@ def check_goal_file_forbidden_refs(schemas: dict[str, dict]) -> None:
     schema = schemas.get("goal-file.schema.json")
     if schema is None:
         return
+    base_id = schema.get("$id")
+    if not isinstance(base_id, str) or not base_id:
+        base_id = "https://github.com/frdminc/tendcf/schema/goal-file.schema.json"
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
             ref = node.get("$ref")
             if isinstance(ref, str):
-                normalized = ref.split("/schema/")[-1]
+                resolved = urljoin(base_id, ref)
+                normalized = resolved.split("/schema/")[-1]
                 if normalized in GOAL_FILE_FORBIDDEN_REFS:
                     fail(
                         f"schema/goal-file.schema.json: $ref {ref!r} reuses a def "
@@ -3550,10 +3572,23 @@ def check_trust_inexpressible(
         )
 
 
+V9_COMPAT_GOAL_SCHEMA = SCHEMA_DIR / "compat" / "goal-file-v9.schema.json"
+
+
+def _load_v9_compat_goal_schema(registry: Registry) -> tuple[dict[str, Any] | None, Registry]:
+    """Load exact pinned historical v9 goal-file schema for keyless Gate 3 v9 candidate validation (PR #161 H2)."""
+    if not V9_COMPAT_GOAL_SCHEMA.is_file():
+        return None, registry
+    doc = json.loads(V9_COMPAT_GOAL_SCHEMA.read_text(encoding="utf-8"))
+    if "$id" in doc:
+        registry = registry.with_resource(doc["$id"], Resource.from_contents(doc))
+    return doc, registry
+
+
 def check_single_goal_file(
     path: Path, schemas: dict[str, dict], registry: Registry
 ) -> None:
-    """Validate an external candidate goal file (Gate 3/4): canonical JCS + schema + cross-entry + projector."""
+    """Validate an external candidate goal file (Gate 3/4): canonical JCS + exact version-dispatched schema (v9 or v11) + cross-entry + projector."""
     label = str(path)
     try:
         raw = path.read_bytes()
@@ -3566,9 +3601,32 @@ def check_single_goal_file(
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         fail(f"{label}: cannot parse JSON: {exc}", rule=RULE_CANONICAL)
         return
+    if not isinstance(doc, dict):
+        fail(f"{label}: <root>: goal file must be a JSON object", rule=RULE_SCHEMA)
+        return
+    sv = doc.get("schema_version")
+    if isinstance(sv, bool) or not isinstance(sv, int) or sv not in (9, 11):
+        fail(
+            f"{label}: schema_version: unsupported schema_version {sv!r} (supported: 9, 11)",
+            rule=RULE_SCHEMA,
+        )
+        return
+    if sv == 9:
+        v9_schema, eff_registry = _load_v9_compat_goal_schema(registry)
+        if v9_schema is None:
+            fail(
+                f"{label}: missing pinned v9 compatibility schema {V9_COMPAT_GOAL_SCHEMA}",
+                rule=RULE_SCHEMA_META,
+            )
+            return
+        target_schema = v9_schema
+    else:
+        target_schema = schemas["goal-file.schema.json"]
+        eff_registry = registry
+
     validator = Draft202012Validator(
-        schemas["goal-file.schema.json"],
-        registry=registry,
+        target_schema,
+        registry=eff_registry,
         format_checker=FormatChecker(),
     )
     for err in sorted(validator.iter_errors(doc), key=lambda e: list(e.path)):
@@ -3579,10 +3637,44 @@ def check_single_goal_file(
     check_goal_file_cross_file({"goal-file.json": doc}, "goal-file.json")
     if findings:
         return
+    if sv == 11:
+        v11_mod = _load_v11_lint()
+        if v11_mod is not None:
+            v11_out: list[Any] = []
+            v11_mod.check_v11_goal_cross_file(doc, label, v11_out)
+            for vf in v11_out:
+                fail(f"[v11] {vf.message}", rule=RULE_CROSS_FILE)
+            if findings:
+                return
     projector = load_projector()
     if projector is not None:
         try:
-            projector.project(doc)
+            staged_blobs: dict[str, str] = {}
+            staged_trees: dict[str, str] = {}
+            if sv == 11:
+                for dom_name, dom in (doc.get("domains") or {}).items():
+                    if dom_name == TRUST_DOMAIN or not isinstance(dom, dict):
+                        continue
+                    entries = dom.get("entries") or {}
+                    for fbody in (entries.get("file") or {}).values():
+                        if isinstance(fbody, dict) and fbody.get("state") == "present":
+                            bsha = (fbody.get("content") or {}).get("blob", {}).get("sha256")
+                            if isinstance(bsha, str) and bsha.startswith("sha256:"):
+                                staged_blobs[bsha] = f"/var/db/tendcf/blobs/sha256-{bsha.split(':', 1)[1]}"
+                    for tbody in (entries.get("artifact-tree") or {}).values():
+                        if isinstance(tbody, dict) and tbody.get("state") == "present":
+                            tsha = tbody.get("sha256")
+                            if isinstance(tsha, str) and tsha.startswith("sha256:"):
+                                staged_trees[tsha] = f"/var/db/tendcf/generations/sha256-{tsha.split(':', 1)[1]}"
+            if staged_blobs or staged_trees:
+                projector.project(
+                    doc,
+                    staged_blobs=staged_blobs,
+                    staged_trees=staged_trees,
+                    staged_root="/var/db/tendcf",
+                )
+            else:
+                projector.project(doc)
         except Exception as exc:  # noqa: BLE001
             fail(f"{label}: projector failed: {exc}", rule=RULE_PROJECTOR)
 
@@ -3623,6 +3715,14 @@ def main() -> int:
     check_schemas_valid(schemas)
     check_goal_file_forbidden_refs(schemas)
     check_schema_dollar_newline_guards(schemas)
+    v9_compat, _ = _load_v9_compat_goal_schema(registry)
+    if v9_compat is not None:
+        compat_map = {"compat/goal-file-v9.schema.json": v9_compat}
+        if "common.schema.json" in schemas:
+            compat_map["common.schema.json"] = schemas["common.schema.json"]
+        check_schemas_valid({"compat/goal-file-v9.schema.json": v9_compat})
+        check_goal_file_forbidden_refs({"goal-file.schema.json": v9_compat})
+        check_schema_dollar_newline_guards(compat_map)
     if args.check_goal_files:
         for gf in args.check_goal_files:
             check_single_goal_file(Path(gf), schemas, registry)
@@ -3632,20 +3732,8 @@ def main() -> int:
         print(f"schema-lint: OK ({len(args.check_goal_files)} goal file(s) validated)")
         return 0
     caught = byte_caught = projection_caught = 0
-    v11_schemas_count = v11_caught = 0
+    v11_caught = 0
     v11_mod = _load_v11_lint()
-    if v11_mod is not None and args.schemas_only:
-        v11_schemas, v9_schemas_for_v11, _ = v11_mod.load_v11_schemas()
-        v11_meta_findings: list[Any] = []
-        v11_mod._check_v11_schema_meta(
-            v11_schemas,
-            v11_meta_findings,
-            live_dollar_guard=check_schema_dollar_newline_guards,
-            common_schema=v9_schemas_for_v11.get("common.schema.json"),
-        )
-        for vf in v11_meta_findings:
-            fail(vf.message, rule=RULE_SCHEMA_META)
-        v11_schemas_count = len(v11_schemas)
     if not args.schemas_only:
         check_pairing(schemas)
         check_family_canonical_bytes()
@@ -3674,7 +3762,7 @@ def main() -> int:
             check_declaration_coverage(declared, on_disk)
             check_class_coverage(declared)
         if v11_mod is not None:
-            v11_findings, v11_schemas_count, v11_caught = v11_mod.run_v11_lint(
+            v11_findings, _v11_schemas_count, v11_caught = v11_mod.run_v11_lint(
                 live_dollar_guard=check_schema_dollar_newline_guards
             )
             for vf in v11_findings:
@@ -3688,10 +3776,8 @@ def main() -> int:
         extra += f", {byte_caught} byte-class fixtures"
     if projection_caught:
         extra += f", {projection_caught} projection fixtures"
-    if v11_schemas_count:
-        extra += f", {v11_schemas_count} staged v11 schemas"
     if v11_caught:
-        extra += f", {v11_caught} v11 negative fixtures"
+        extra += f", {v11_caught} v11 user-scope negative fixtures"
     print(f"schema-lint: OK ({len(schemas)} schemas{extra})")
     return 0
 

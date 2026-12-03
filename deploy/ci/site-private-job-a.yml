@@ -172,14 +172,325 @@ jobs:
           if c_dt < iss or c_dt >= exp:
               sys.exit("REFUSED: Job A dispatch timestamp outside strict preflight validity window [issued_at, expires_at)")
           '
+          prior_meta=$(python3 -I -S -c '
+          import hashlib, hmac, json, os, re, stat, sys
+          GIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+          ROOT_RE = re.compile(r"^(?:root|[1-9][0-9]*\.root)\.json\Z")
+          SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+          BLOB_RE = re.compile(r"^targets/blobs/sha256-([0-9a-f]{64})\Z")
+          TREE_RE = re.compile(r"^targets/trees/sha256-([0-9a-f]{64})\.tar\Z")
+          TARGET_PATH_RE = re.compile(
+              r"^targets/(?:policy-tree\.tar|[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.goal\.json|blobs/sha256-[0-9a-f]{64}|trees/sha256-[0-9a-f]{64}\.tar)\Z"
+          )
+          MAX_META_BYTES = 16 * 1024 * 1024
+          MAX_BLOB_BYTES = 16 * 1024 * 1024
+          MAX_TREE_BYTES = 512 * 1024 * 1024
+          MAX_TARGET_BYTES = 1024 * 1024 * 1024
+          MAX_STAGE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+          DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+          FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+          WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+          def target_bounds(tpath, meta):
+              if not isinstance(tpath, str) or not TARGET_PATH_RE.match(tpath):
+                  sys.exit(f"REFUSED: prior target path outside canonical TUF grammar: {tpath!r}")
+              parts = tuple(tpath.split("/"))
+              if not isinstance(meta, dict):
+                  sys.exit(f"REFUSED: prior targets.json entry {tpath!r} must be an object")
+              dlen = meta.get("length")
+              dsha = (meta.get("hashes") or {}).get("sha256") if isinstance(meta.get("hashes"), dict) else None
+              if isinstance(dlen, bool) or not isinstance(dlen, int):
+                  sys.exit(f"REFUSED: prior target {tpath!r} missing integer length")
+              if not isinstance(dsha, str) or not SHA256_RE.match(dsha):
+                  sys.exit(f"REFUSED: prior target {tpath!r} missing valid sha256")
+              mb = BLOB_RE.match(tpath)
+              if mb is not None:
+                  if dlen < 0 or dlen > MAX_BLOB_BYTES:
+                      sys.exit(f"REFUSED: prior blob {tpath!r} length {dlen} exceeds {MAX_BLOB_BYTES}")
+                  if not hmac.compare_digest(dsha, mb.group(1)):
+                      sys.exit(f"REFUSED: prior blob {tpath!r} sha256 does not match path")
+                  return parts, dlen, dsha
+              mt = TREE_RE.match(tpath)
+              if mt is not None:
+                  if dlen < 1 or dlen > MAX_TREE_BYTES:
+                      sys.exit(f"REFUSED: prior tree {tpath!r} length {dlen} exceeds {MAX_TREE_BYTES}")
+                  if not hmac.compare_digest(dsha, mt.group(1)):
+                      sys.exit(f"REFUSED: prior tree {tpath!r} sha256 does not match path")
+                  return parts, dlen, dsha
+              if tpath == "targets/policy-tree.tar":
+                  if dlen < 1 or dlen > MAX_TARGET_BYTES:
+                      sys.exit(f"REFUSED: prior policy target {tpath!r} length {dlen} exceeds {MAX_TARGET_BYTES}")
+                  return parts, dlen, dsha
+              if dlen < 1 or dlen > MAX_META_BYTES:
+                  sys.exit(f"REFUSED: prior goal {tpath!r} length {dlen} exceeds {MAX_META_BYTES}")
+              return parts, dlen, dsha
+
+          def read_reg(root_fd, parts, label, max_bytes):
+              if not parts or any(not p or p in (".", "..") or "/" in p or "\\" in p or "\x00" in p for p in parts):
+                  sys.exit(f"REFUSED: unsafe path {parts!r} for {label}")
+              cur = os.dup(root_fd)
+              try:
+                  for p in parts[:-1]:
+                      nxt = os.open(p, DIR_FLAGS, dir_fd=cur)
+                      os.close(cur)
+                      cur = nxt
+                  ffd = os.open(parts[-1], FILE_FLAGS, dir_fd=cur)
+                  try:
+                      st = os.fstat(ffd)
+                      if not stat.S_ISREG(st.st_mode):
+                          sys.exit(f"REFUSED: {label} is not a regular file")
+                      if st.st_size > max_bytes:
+                          sys.exit(f"REFUSED: {label} exceeds {max_bytes} bytes")
+                      chunks, total = [], 0
+                      while True:
+                          b = os.read(ffd, 65536)
+                          if not b:
+                              break
+                          total += len(b)
+                          if total > max_bytes:
+                              sys.exit(f"REFUSED: {label} exceeds {max_bytes} bytes")
+                          chunks.append(b)
+                      return b"".join(chunks)
+                  finally:
+                      os.close(ffd)
+              finally:
+                  os.close(cur)
+
+          def write_bytes_under(dst_root_fd, rel_parts, data):
+              dfd = os.dup(dst_root_fd)
+              try:
+                  for sub in rel_parts[:-1]:
+                      try:
+                          os.mkdir(sub, 0o755, dir_fd=dfd)
+                      except FileExistsError:
+                          pass
+                      nxt = os.open(sub, DIR_FLAGS, dir_fd=dfd)
+                      os.close(dfd)
+                      dfd = nxt
+                  ffd = os.open(rel_parts[-1], WRITE_FLAGS, 0o644, dir_fd=dfd)
+                  try:
+                      view = memoryview(data)
+                      w = 0
+                      while w < len(view):
+                          n = os.write(ffd, view[w:])
+                          if n <= 0:
+                              sys.exit("REFUSED: short write staging prior release")
+                          w += n
+                  finally:
+                      os.close(ffd)
+              finally:
+                  os.close(dfd)
+
+          def stream_copy_target(src_root_fd, src_parts, dst_root_fd, dst_parts, expected_len, expected_sha, label):
+              sfd = os.dup(src_root_fd)
+              dfd = os.dup(dst_root_fd)
+              src_f = -1
+              dst_f = -1
+              try:
+                  for sub in src_parts[:-1]:
+                      nxt = os.open(sub, DIR_FLAGS, dir_fd=sfd)
+                      os.close(sfd)
+                      sfd = nxt
+                  src_f = os.open(src_parts[-1], FILE_FLAGS, dir_fd=sfd)
+                  st = os.fstat(src_f)
+                  if not stat.S_ISREG(st.st_mode):
+                      sys.exit(f"REFUSED: prior target {label} is not a regular file")
+                  if st.st_size != expected_len:
+                      sys.exit(f"REFUSED: prior target {label} size {st.st_size} != declared {expected_len}")
+                  for sub in dst_parts[:-1]:
+                      try:
+                          os.mkdir(sub, 0o755, dir_fd=dfd)
+                      except FileExistsError:
+                          pass
+                      nxt = os.open(sub, DIR_FLAGS, dir_fd=dfd)
+                      os.close(dfd)
+                      dfd = nxt
+                  dst_f = os.open(dst_parts[-1], WRITE_FLAGS, 0o644, dir_fd=dfd)
+                  hasher = hashlib.sha256()
+                  total = 0
+                  while True:
+                      buf = os.read(src_f, 65536)
+                      if not buf:
+                          break
+                      total += len(buf)
+                      if total > expected_len:
+                          sys.exit(f"REFUSED: prior target {label} exceeded declared length while streaming")
+                      hasher.update(buf)
+                      view = memoryview(buf)
+                      w = 0
+                      while w < len(view):
+                          n = os.write(dst_f, view[w:])
+                          if n <= 0:
+                              sys.exit(f"REFUSED: short write staging {label}")
+                          w += n
+                  if total != expected_len:
+                      sys.exit(f"REFUSED: prior target {label} length {total} != declared {expected_len}")
+                  if not hmac.compare_digest(hasher.hexdigest(), expected_sha):
+                      sys.exit(f"REFUSED: prior target {label} sha256 mismatch")
+                  return total
+              finally:
+                  if src_f >= 0:
+                      os.close(src_f)
+                  if dst_f >= 0:
+                      os.close(dst_f)
+                  os.close(sfd)
+                  os.close(dfd)
+
+          def assert_no_symlinks(dfd, label):
+              for name in sorted(os.listdir(dfd)):
+                  st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                  if stat.S_ISLNK(st.st_mode):
+                      sys.exit(f"REFUSED: symlink {name!r} forbidden inside {label} (M3)")
+                  if stat.S_ISDIR(st.st_mode):
+                      sfd = os.open(name, DIR_FLAGS, dir_fd=dfd)
+                      try:
+                          assert_no_symlinks(sfd, f"{label}/{name}")
+                      finally:
+                          os.close(sfd)
+                  elif not stat.S_ISREG(st.st_mode):
+                      sys.exit(f"REFUSED: non-regular entry {name!r} forbidden inside {label} (M3)")
+
+          def rmtree_fd(pfd, name):
+              try:
+                  sfd = os.open(name, DIR_FLAGS, dir_fd=pfd)
+              except OSError:
+                  return
+              try:
+                  for n in list(os.listdir(sfd)):
+                      st = os.stat(n, dir_fd=sfd, follow_symlinks=False)
+                      if stat.S_ISDIR(st.st_mode):
+                          rmtree_fd(sfd, n)
+                      else:
+                          os.unlink(n, dir_fd=sfd)
+              finally:
+                  os.close(sfd)
+              os.rmdir(name, dir_fd=pfd)
+
+          store_fd = os.open("release-store", DIR_FLAGS)
+          cur_fd = -1
+          try:
+              try:
+                  st_cur = os.stat("current", dir_fd=store_fd, follow_symlinks=False)
+                  st_hwm = os.stat("hwm.json", dir_fd=store_fd, follow_symlinks=False)
+              except FileNotFoundError:
+                  print("||")
+                  raise SystemExit(0)
+              if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISDIR(st_cur.st_mode):
+                  sys.exit("REFUSED: release-store/current must be a real non-symlink directory (M3)")
+              if stat.S_ISLNK(st_hwm.st_mode) or not stat.S_ISREG(st_hwm.st_mode):
+                  sys.exit("REFUSED: release-store/hwm.json must be a regular non-symlink file (M3)")
+              cur_fd = os.open("current", DIR_FLAGS, dir_fd=store_fd)
+              assert_no_symlinks(cur_fd, "release-store/current")
+              remaining_budget = MAX_STAGE_TOTAL_BYTES
+
+              def debit_meta(root_fd, parts, label):
+                  global remaining_budget
+                  cap = min(MAX_META_BYTES, remaining_budget)
+                  if cap <= 0:
+                      sys.exit(f"REFUSED: prior-release total staging budget ({MAX_STAGE_TOTAL_BYTES}) exhausted before {label}")
+                  data = read_reg(root_fd, parts, label, cap)
+                  remaining_budget -= len(data)
+                  if remaining_budget < 0:
+                      sys.exit(f"REFUSED: prior-release total staging budget ({MAX_STAGE_TOTAL_BYTES}) exceeded at {label}")
+                  return data
+
+              targets_raw = debit_meta(cur_fd, ("targets.json",), "release-store/current/targets.json")
+              tdoc = json.loads(targets_raw.decode("utf-8"))
+              signed = tdoc.get("signed", {}) if isinstance(tdoc, dict) else {}
+              custom = signed.get("custom", {}) if isinstance(signed, dict) else {}
+              prev_rev = custom.get("tendcf_rev")
+              if not isinstance(prev_rev, str) or not GIT_RE.match(prev_rev) or prev_rev == os.environ["TENDCF_REV"]:
+                  print("||")
+                  raise SystemExit(0)
+              prev_site_commit = custom.get("site_private_commit")
+              prev_site_tree = custom.get("site_private_tree")
+              if not isinstance(prev_site_commit, str) or not GIT_RE.match(prev_site_commit):
+                  sys.exit("REFUSED: prior targets.json missing valid custom.site_private_commit")
+              if not isinstance(prev_site_tree, str) or not GIT_RE.match(prev_site_tree):
+                  sys.exit("REFUSED: prior targets.json missing valid custom.site_private_tree")
+              meta_staged = [
+                  (("hwm.json",), debit_meta(store_fd, ("hwm.json",), "release-store/hwm.json")),
+                  (("current", "timestamp.json"), debit_meta(cur_fd, ("timestamp.json",), "release-store/current/timestamp.json")),
+                  (("current", "snapshot.json"), debit_meta(cur_fd, ("snapshot.json",), "release-store/current/snapshot.json")),
+                  (("current", "targets.json"), targets_raw),
+              ]
+              for entry in sorted(os.listdir(cur_fd)):
+                  if ROOT_RE.match(entry):
+                      meta_staged.append((("current", entry), debit_meta(cur_fd, (entry,), f"release-store/current/{entry}")))
+              tmap = signed.get("targets", {})
+              if not isinstance(tmap, dict) or not tmap:
+                  sys.exit("REFUSED: prior targets.json missing or empty signed.targets")
+              meta_total = sum(len(b) for _, b in meta_staged)
+              if meta_total > MAX_STAGE_TOTAL_BYTES:
+                  sys.exit(f"REFUSED: prior-release metadata bytes ({meta_total}) exceed cap ({MAX_STAGE_TOTAL_BYTES})")
+              declared_total = meta_total
+              target_plan = []
+              for tpath, meta in sorted(tmap.items()):
+                  parts, dlen, dsha = target_bounds(tpath, meta)
+                  declared_total += dlen
+                  if declared_total > MAX_STAGE_TOTAL_BYTES:
+                      sys.exit(f"REFUSED: prior-release staged bytes ({declared_total}) exceed cap ({MAX_STAGE_TOTAL_BYTES})")
+                  target_plan.append((tpath, parts, dlen, dsha))
+
+              cwd_fd = os.open(".", DIR_FLAGS)
+              tmp_name = f".prior-release-stage-{os.urandom(8).hex()}"
+              created = False
+              try:
+                  os.mkdir(tmp_name, 0o700, dir_fd=cwd_fd)
+                  created = True
+                  tmp_fd = os.open(tmp_name, DIR_FLAGS, dir_fd=cwd_fd)
+                  try:
+                      for rel_parts, data in meta_staged:
+                          write_bytes_under(tmp_fd, rel_parts, data)
+                      copied_total = sum(len(b) for _, b in meta_staged)
+                      for tpath, parts, dlen, dsha in target_plan:
+                          copied_total += stream_copy_target(cur_fd, parts, tmp_fd, ("current", *parts), dlen, dsha, tpath)
+                          if copied_total > MAX_STAGE_TOTAL_BYTES:
+                              sys.exit(f"REFUSED: prior-release streamed bytes ({copied_total}) exceeded cap")
+                      os.fchmod(tmp_fd, 0o755)
+                  finally:
+                      os.close(tmp_fd)
+                  os.rename(tmp_name, "prior-release-stage", src_dir_fd=cwd_fd, dst_dir_fd=cwd_fd)
+                  created = False
+              except BaseException:
+                  if created:
+                      rmtree_fd(cwd_fd, tmp_name)
+                  raise
+              finally:
+                  os.close(cwd_fd)
+          finally:
+              if cur_fd >= 0:
+                  os.close(cur_fd)
+              os.close(store_fd)
+          print(f"{prev_rev}|{prev_site_commit}|{prev_site_tree}")
+          ')
+          IFS='|' read -r prev_tendcf_rev prev_site_commit prev_site_tree <<< "$prior_meta"
           rm -rf release-store
           {
             echo "head_commit=$HEAD_COMMIT"
             echo "base_commit=$BASE_COMMIT"
             echo "tendcf_rev=$TENDCF_REV"
+            echo "prev_tendcf_rev=$prev_tendcf_rev"
+            echo "prev_site_commit=$prev_site_commit"
+            echo "prev_site_tree=$prev_site_tree"
             echo "preflight_run_id=$PREFLIGHT_RUN_ID"
             echo "site_repo=https://github.com/$GH_REPO"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout immutable PR base read-only for TUF root verification (H1)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.inputs.outputs.base_commit }}
+          path: base
+          persist-credentials: false
+
+      - name: Checkout authenticated published site commit for pin-only tree comparison (H2)
+        if: steps.inputs.outputs.prev_site_commit != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.inputs.outputs.prev_site_commit }}
+          path: prev-published
+          persist-credentials: false
 
       - name: Checkout exact candidate head_commit (NOT synthetic PR merge, no persisted credentials)
         uses: actions/checkout@v4
@@ -193,6 +504,8 @@ jobs:
         env:
           EXPECTED_HEAD_COMMIT: ${{ steps.inputs.outputs.head_commit }}
           EXPECTED_TENDCF_REV: ${{ steps.inputs.outputs.tendcf_rev }}
+          PREV_SITE_COMMIT: ${{ steps.inputs.outputs.prev_site_commit }}
+          PREV_SITE_TREE: ${{ steps.inputs.outputs.prev_site_tree }}
         run: |
           set -eu
           actual_head=$(git -C head rev-parse HEAD)
@@ -201,6 +514,14 @@ jobs:
             exit 1
           fi
           head_tree=$(git -C head rev-parse 'HEAD^{tree}')
+          if [ -n "$PREV_SITE_COMMIT" ]; then
+            actual_prev_commit=$(git -C prev-published rev-parse HEAD)
+            actual_prev_tree=$(git -C prev-published rev-parse 'HEAD^{tree}')
+            if [ "$actual_prev_commit" != "$PREV_SITE_COMMIT" ] || [ "$actual_prev_tree" != "$PREV_SITE_TREE" ]; then
+              echo "REFUSED: prev-published checkout ($actual_prev_commit / $actual_prev_tree) != published ($PREV_SITE_COMMIT / $PREV_SITE_TREE)" >&2
+              exit 1
+            fi
+          fi
           python3 -I -S -c '
           import json, os, sys
           rev = json.load(open("head/site.lock", encoding="utf-8"))["inputs"]["tendcf"]["rev"]
@@ -216,6 +537,15 @@ jobs:
           repository: frdminc/tendcf
           ref: ${{ steps.inputs.outputs.tendcf_rev }}
           path: tendcf
+          persist-credentials: false
+
+      - name: Checkout prior published tendcf workflow tooling for pin-only selection and carry-forward (M1)
+        if: steps.inputs.outputs.prev_tendcf_rev != ''
+        uses: actions/checkout@v4
+        with:
+          repository: frdminc/tendcf
+          ref: ${{ steps.inputs.outputs.prev_tendcf_rev }}
+          path: prior-tools
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@v5
@@ -276,25 +606,71 @@ jobs:
               )
           '
 
-      - name: Compile fleet in strict release mode (Job A, zero secrets)
+      - name: Compile fleet in strict release mode or carry forward authenticated pin-only targets (Job A, zero secrets)
         env:
           SITE_REPO: ${{ steps.inputs.outputs.site_repo }}
           HEAD_COMMIT: ${{ steps.inputs.outputs.head_commit }}
           HEAD_TREE: ${{ steps.pin.outputs.head_tree }}
+          TENDCF_REV: ${{ steps.inputs.outputs.tendcf_rev }}
+          PREV_TENDCF_REV: ${{ steps.inputs.outputs.prev_tendcf_rev }}
+          PREV_SITE_TREE: ${{ steps.inputs.outputs.prev_site_tree }}
           PREFLIGHT_RUN_ID: ${{ steps.inputs.outputs.preflight_run_id }}
           JOB_A_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -eu
-          uv --project tendcf/compiler run --locked tendcf release compile-fleet \
-            --site head \
-            --fleet head/fleet.yml \
-            --site-lock head/site.lock \
-            --input-cache input-cache \
-            --output-dir job-a-out \
-            --site-repo "$SITE_REPO" \
-            --head-commit "$HEAD_COMMIT" \
-            --head-tree "$HEAD_TREE" \
-            --job-a-run-id "$JOB_A_RUN_ID"
+          job_a_mode="compile"
+          selector_py=""
+          if [ -n "$PREV_TENDCF_REV" ] && [ -f prior-release-stage/current/targets.json ] && [ -f prior-release-stage/hwm.json ] && [ -f base/tuf-root.json ] && [ -d prev-published ]; then
+            selector_py=$(python3 -I -S -c '
+          import os
+          for cand in ("prior-tools/tools/release_pipeline.py", "tendcf/tools/release_pipeline.py"):
+              if os.path.isfile(cand):
+                  txt = open(cand, encoding="utf-8").read()
+                  if "decide-job-a-mode" in txt and "--published-site-dir" in txt and "carry-forward-pin-only" in txt:
+                      print(cand)
+                      break
+          ')
+            if [ -n "$selector_py" ]; then
+              git -C tendcf fetch --no-tags "$(pwd)/prior-tools" HEAD
+              job_a_mode=$(python3 -I -S "$selector_py" decide-job-a-mode \
+                --tendcf-repo tendcf \
+                --prev-tendcf-rev "$PREV_TENDCF_REV" \
+                --head-tendcf-rev "$TENDCF_REV" \
+                --published-site-dir prev-published \
+                --head-site-dir head \
+                --published-site-tree "$PREV_SITE_TREE" \
+                --head-site-tree "$HEAD_TREE" \
+                --previous-release-dir prior-release-stage/current \
+                --tuf-root base/tuf-root.json \
+                --previous-hwm prior-release-stage/hwm.json)
+            fi
+          fi
+          if [ "$job_a_mode" = "carry-forward-pin-only" ]; then
+            python3 -I -S "$selector_py" carry-forward-pin-only \
+              --previous-release-dir prior-release-stage/current \
+              --tuf-root base/tuf-root.json \
+              --previous-hwm prior-release-stage/hwm.json \
+              --site-lock head/site.lock \
+              --output-dir job-a-out \
+              --site-repo "$SITE_REPO" \
+              --head-commit "$HEAD_COMMIT" \
+              --head-tree "$HEAD_TREE" \
+              --job-a-run-id "$JOB_A_RUN_ID" \
+              --json
+            rm -rf prior-release-stage prev-published prior-tools
+          else
+            rm -rf prior-release-stage prev-published prior-tools
+            uv --project tendcf/compiler run --locked tendcf release compile-fleet \
+              --site head \
+              --fleet head/fleet.yml \
+              --site-lock head/site.lock \
+              --input-cache input-cache \
+              --output-dir job-a-out \
+              --site-repo "$SITE_REPO" \
+              --head-commit "$HEAD_COMMIT" \
+              --head-tree "$HEAD_TREE" \
+              --job-a-run-id "$JOB_A_RUN_ID"
+          fi
           python3 -I -S -c '
           import json, os
           with open("job-a-out/preflight-ref.json", "w", encoding="utf-8") as fh:

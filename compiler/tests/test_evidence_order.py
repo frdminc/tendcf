@@ -309,7 +309,7 @@ def _expected_service(name: str, bundle: str = "core") -> dict[str, Any]:
 def _expected_goal_file() -> dict[str, Any]:
     cfengine = {"state": "present", "writer": "cfengine"}
     return {
-        "schema_version": 9,
+        "schema_version": 11,
         "host": HOST_KEY,
         "domains": {
             "device-trust": _trust(SITE),  # caller-supplied document, passed through

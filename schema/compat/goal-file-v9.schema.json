@@ -1,0 +1,748 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/frdminc/tendcf/schema/compat/goal-file-v9.schema.json",
+  "title": "Goal file — canonical per-host intended state (D43/D44)",
+  "description": "One fully resolved JSON document per host: compiler output, consent object, validator input (guide §7; map §9; D43/D44). Landed from goal-file-schema-reconciliation-2026-08-15.md §10, per §18 item 3. Canonical form is RFC 8785 (JCS) plus the rules in that reconciliation’s §2; the validator refuses any file not byte-identical to the canonicalization of itself. No defaults anywhere: every scalar is required with its explicit value; collections are present iff non-empty; entries are maps keyed by device-natural id, so JCS member ordering IS the entry ordering and the hunk address (domain, kind, id) is the key path.",
+
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "description": "Goal-file family version (shared with goal-diff and approval-record). Stricter than contract_version: ANY shape change, additive included, bumps it (E1 §5.6). A const, so a file claiming any other version fails this schema structurally; the validator dispatches on the value first and reports version-above-ceiling distinctly from schema-invalid. v6 (djbclark ruling 2026-11-14, C-policy-01): interlock pre_action.command is held to common.schema.json#/$defs/interlock_argv, a strict subset of v5's acceptance set, bumped because the same version number must mean the same acceptance set. v7 (issue 64): the goal-file shape is unchanged; the family moves with the approval record, which gains `record_kind`, the two standing kinds, and `signer`/`sig_alg` on every record (approval-record.schema.json), so one number still names one acceptance set across the three schemas. v8 (issues #99 + #94): `unit.launchd` gains required `domain` (`system` | `user`); launchd `unit-writer` keys admit exact reverse-DNS labels in addition to `.*` prefixes and allow `writer: \"tendcf-install\"` on exact launchd labels (pinned to `org.tendcf.execd` by lint) while keeping it forbidden on `.*` prefixes; systemd `unit-writer` keys remain restricted to v5-v7 unit names, templates and prefixes. v9 (issue #103): `unit.launchd.domain` widens to a 3-value enum (`system` | `user-gui` | `user-background`), replacing v8's `user` (which now fails closed so stale v8 files cannot silently demote Aqua jobs to Background).",
+      "const": 9
+    },
+    "host": {
+      "description": "Device public key — host identity is the key, not the hostname (map §3). First-line cross-device replay check (TC-11): a validator refuses a goal file whose host is not itself before computing any diff. Immutable: re-keying is re-enrollment, a baseline ceremony (DC-22 residue). One spelling: fixed prefix, lowercase hex.",
+      "type": "string",
+      "pattern": "^ed25519:[0-9a-f]{64}$",
+      "not": { "pattern": "\\n" }
+    },
+    "domains": {
+      "description": "Every domain this file makes claims about, each with its coverage stated. An entry cannot exist without its domain's coverage: 'silent because unchanged' vs 'silent because not described' is decided structurally (E1 §5.7). A domain absent from this map is UNDECLARED — semantically not-yet-migrated without a name; declaring it is the act of naming the backlog item, and its first appearance is a coverage_changes item in the diff. device-trust is always present and always comprehensive.",
+      "type": "object",
+      "propertyNames": { "$ref": "../common.schema.json#/$defs/identifier" },
+      "properties": {
+        "device-trust": { "$ref": "#/$defs/trust_domain" }
+      },
+      "required": ["device-trust"],
+      "additionalProperties": { "$ref": "#/$defs/state_domain" }
+    }
+  },
+  "required": ["schema_version", "host", "domains"],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "description": "A nixos host's units are the Nix configuration's, so tendcf describes none of them (D2, D3, R2). Only the four kinds that carry units or claims on them are forbidden, listed per kind, so a future files or lockfile kind needs no bump to be allowed there: service, interlock, unit-writer and, since v5, unit-package (a Debian package claim says who may write units, and a nixos host has no such writer). `supervision` must be present and deliberately-unmanaged: the NixOS configuration is the one writer, so extra-entry detection is off (Q3). The explicit `entries: false` on `supervision` does not rely on how that domain is routed.",
+      "if": {
+        "type": "object",
+        "properties": {
+          "domains": {
+            "type": "object",
+            "properties": {
+              "device-trust": {
+                "type": "object",
+                "properties": {
+                  "entries": {
+                    "type": "object",
+                    "properties": {
+                      "supervisor": {
+                        "type": "object",
+                        "properties": {
+                          "host": {
+                            "type": "object",
+                            "properties": { "name": { "const": "nixos" } },
+                            "required": ["name"]
+                          }
+                        },
+                        "required": ["host"]
+                      }
+                    },
+                    "required": ["supervisor"]
+                  }
+                },
+                "required": ["entries"]
+              }
+            },
+            "required": ["device-trust"]
+          }
+        },
+        "required": ["domains"]
+      },
+      "then": {
+        "properties": {
+          "domains": {
+            "required": ["supervision"],
+            "properties": {
+              "device-trust": true,
+              "supervision": {
+                "properties": {
+                  "coverage": { "const": "deliberately-unmanaged" },
+                  "entries": false
+                }
+              }
+            },
+            "additionalProperties": {
+              "properties": {
+                "entries": {
+                  "properties": {
+                    "service": false,
+                    "interlock": false,
+                    "unit-writer": false,
+                    "unit-package": false
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "On a launchd host every present service's unit flavour must be launchd (R3): the flavour and the supervisor are one fact, written twice, and the schema checks the equality. device-trust holds no services (trust_domain), so it is skipped by construction. Since v8 (issue #99), launchd unit-writer keys admit exact reverse-DNS labels in addition to reverse-DNS `.*` prefixes, and `writer: \"tendcf-install\"` is permitted on exact labels only (pinned to `org.tendcf.execd` by lint) and forbidden on `.*` prefixes. `unit-package` remains forbidden (Debian package claims, systemd only).",
+      "if": {
+        "type": "object",
+        "properties": {
+          "domains": {
+            "type": "object",
+            "properties": {
+              "device-trust": {
+                "type": "object",
+                "properties": {
+                  "entries": {
+                    "type": "object",
+                    "properties": {
+                      "supervisor": {
+                        "type": "object",
+                        "properties": {
+                          "host": {
+                            "type": "object",
+                            "properties": { "name": { "const": "launchd" } },
+                            "required": ["name"]
+                          }
+                        },
+                        "required": ["host"]
+                      }
+                    },
+                    "required": ["supervisor"]
+                  }
+                },
+                "required": ["entries"]
+              }
+            },
+            "required": ["device-trust"]
+          }
+        },
+        "required": ["domains"]
+      },
+      "then": {
+        "properties": {
+          "domains": {
+            "additionalProperties": {
+              "properties": {
+                "entries": {
+                  "properties": {
+                    "service": {
+                      "additionalProperties": {
+                        "if": {
+                          "properties": { "state": { "const": "present" } },
+                          "required": ["state"]
+                        },
+                        "then": {
+                          "properties": { "unit": { "required": ["launchd"] } }
+                        }
+                      }
+                    },
+                    "unit-package": false,
+                    "unit-writer": {
+                      "propertyNames": {
+                        "pattern": "^[a-z][a-z0-9]*(\\.[A-Za-z0-9][A-Za-z0-9_-]*)+(\\.\\*)?$",
+                        "not": { "pattern": "\\n" }
+                      },
+                      "patternProperties": {
+                        "\\*$": {
+                          "properties": { "writer": { "not": { "const": "tendcf-install" } } }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "On a systemd host every present service's unit flavour must be systemd (R3): the flavour and the supervisor are one fact, written twice, and the schema checks the equality. device-trust holds no services (trust_domain), so it is skipped by construction. Since v5 a prefix key (a trailing star) belongs to cfengine alone: a blanket claim over a namespace has no evidence behind it (an exact name may carry any writer, a package its own claim). Systemd unit-writer keys keep the v5-v7 unit-name/template/prefix grammar and do not admit bare reverse-DNS launchd labels added in v8.",
+      "if": {
+        "type": "object",
+        "properties": {
+          "domains": {
+            "type": "object",
+            "properties": {
+              "device-trust": {
+                "type": "object",
+                "properties": {
+                  "entries": {
+                    "type": "object",
+                    "properties": {
+                      "supervisor": {
+                        "type": "object",
+                        "properties": {
+                          "host": {
+                            "type": "object",
+                            "properties": { "name": { "const": "systemd" } },
+                            "required": ["name"]
+                          }
+                        },
+                        "required": ["host"]
+                      }
+                    },
+                    "required": ["supervisor"]
+                  }
+                },
+                "required": ["entries"]
+              }
+            },
+            "required": ["device-trust"]
+          }
+        },
+        "required": ["domains"]
+      },
+      "then": {
+        "properties": {
+          "domains": {
+            "additionalProperties": {
+              "properties": {
+                "entries": {
+                  "properties": {
+                    "service": {
+                      "additionalProperties": {
+                        "if": {
+                          "properties": { "state": { "const": "present" } },
+                          "required": ["state"]
+                        },
+                        "then": {
+                          "properties": { "unit": { "required": ["systemd"] } }
+                        }
+                      }
+                    },
+                    "unit-writer": {
+                      "propertyNames": {
+                        "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*@?\\.(?:service|socket|timer|path)|[A-Za-z0-9._-]+[.-]\\*)$",
+                        "not": { "pattern": "\\n" }
+                      },
+                      "patternProperties": {
+                        "\\*$": { "properties": { "writer": { "const": "cfengine" } } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "On a runit host every present service's unit flavour must be runit (R3): the flavour and the supervisor are one fact, written twice, and the schema checks the equality. device-trust holds no services (trust_domain), so it is skipped by construction. Since v5 the unit-writer key grammar is wider (systemd unit names, and launchd exact labels in v8), so this member keeps the complete v4 language for runit (reverse-DNS prefixes only), refuses `tendcf-install` (systemd and launchd installers only) and refuses `unit-package` (Debian package claims, systemd only).",
+      "if": {
+        "type": "object",
+        "properties": {
+          "domains": {
+            "type": "object",
+            "properties": {
+              "device-trust": {
+                "type": "object",
+                "properties": {
+                  "entries": {
+                    "type": "object",
+                    "properties": {
+                      "supervisor": {
+                        "type": "object",
+                        "properties": {
+                          "host": {
+                            "type": "object",
+                            "properties": { "name": { "const": "runit" } },
+                            "required": ["name"]
+                          }
+                        },
+                        "required": ["host"]
+                      }
+                    },
+                    "required": ["supervisor"]
+                  }
+                },
+                "required": ["entries"]
+              }
+            },
+            "required": ["device-trust"]
+          }
+        },
+        "required": ["domains"]
+      },
+      "then": {
+        "properties": {
+          "domains": {
+            "additionalProperties": {
+              "properties": {
+                "entries": {
+                  "properties": {
+                    "service": {
+                      "additionalProperties": {
+                        "if": {
+                          "properties": { "state": { "const": "present" } },
+                          "required": ["state"]
+                        },
+                        "then": {
+                          "properties": { "unit": { "required": ["runit"] } }
+                        }
+                      }
+                    },
+                    "unit-package": false,
+                    "unit-writer": {
+                      "propertyNames": {
+                        "pattern": "^[a-z][a-z0-9]*(\\.[A-Za-z0-9][A-Za-z0-9_-]*)+\\.\\*$",
+                        "not": { "pattern": "\\n" }
+                      },
+                      "additionalProperties": {
+                        "properties": { "writer": { "not": { "const": "tendcf-install" } } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+
+  "$defs": {
+    "coverage": {
+      "description": "One enum, not common.schema.json's boolean+reason pair: the goal file admits no defaults and no second spelling of one meaning (E1 §5.2 as corrected), and a single field makes the boolean/reason contradiction unrepresentable instead of if/then-guarded. Same three meanings as domain_coverage; the Site Model keeps its authoring shape and the compiler resolves to this one. No prose: signed prose is the intent channel DC-3 keeps out of the verifiable layer.",
+      "enum": ["comprehensive", "not-yet-migrated", "deliberately-unmanaged"]
+    },
+
+    "state_domain": {
+      "description": "A domain of device state. entries present iff at least one entry is described — omission is the only spelling of none (E1 §5.2). A deliberately-unmanaged domain cannot carry entries: 'not ours to describe', with descriptions in it, is a contradiction made unrepresentable.",
+      "type": "object",
+      "properties": {
+        "coverage": { "$ref": "#/$defs/coverage" },
+        "entries": { "$ref": "#/$defs/state_entries" }
+      },
+      "required": ["coverage"],
+      "additionalProperties": false,
+      "if": {
+        "properties": { "coverage": { "const": "deliberately-unmanaged" } },
+        "required": ["coverage"]
+      },
+      "then": { "not": { "required": ["entries"] } }
+    },
+
+    "state_entries": {
+      "description": "kind -> id -> entry. Kinds are a closed set per schema_version: an unknown kind is a structural violation, the belt-and-braces half of fail-closed (E1 §5.6). v1 carries exactly what Steps 1–6 actuate: services, their interlocks, and the two claims the device-side extra-entry detector reads: the unit-writer registry (who may write units under a name or prefix) and, since v5, the unit-package map (which Debian packages may supply their own units). file and package are named omissions (reconciliation §8), each a counted bump when it lands; `unit-package` is not the `package` omission, because it says who may write units, not what should be installed. On a systemd host `comprehensive` means described by name or by ownership, for the four unit types the detector judges (service, socket, timer, path): a unit is extra unless some claim in any domain covers it (schema v5, R3c).",
+      "type": "object",
+      "properties": {
+        "service": { "$ref": "#/$defs/service_map" },
+        "interlock": { "$ref": "#/$defs/interlock_map" },
+        "unit-writer": { "$ref": "#/$defs/unit_writer_map" },
+        "unit-package": { "$ref": "#/$defs/unit_package_map" }
+      },
+      "additionalProperties": false,
+      "minProperties": 1
+    },
+
+    "absent": {
+      "description": "A tombstone: this thing must not exist, converged on every run. Removal is a state, not an event — the negative promise renders from THIS file, so it survives crashes, re-runs, stale catch-up, and identical re-releases, which a diff-driven removal does not (reconciliation §6, correcting E1 R4). Valid in any coverage mode that admits entries: extra-entry detection in a comprehensive domain REPORTS, it does not remove, so the tombstone is the only actuated removal path there too. state is the only field: absent-with-a-stale-body would be a second spelling of absence. On launchd hosts (issue #103 Q2, operator ruling 2026-11-24), a tombstone under a `cfengine` `unit-writer` key is host-wide and domain-agnostic: each running `cf-agent` sweeps its own privilege tier (root sweeps `system` and `/Library/LaunchDaemons/<label>.plist`; non-root sweeps both `gui/<uid>` and `user/<uid>` before removing `~/Library/LaunchAgents/<label>.plist`). Moving an existing launchd label across privilege tiers (`system` <-> `user-gui`/`user-background`) is therefore a two-step change (each tier skips valid entries targeting the opposite tier under Q1, and a goal file holds one entry per id): (1) tombstone the label (`{\"state\": \"absent\"}`) and converge both tiers so the old tier boots out the job and removes its plist, then (2) re-add the label under the new domain.",
+      "type": "object",
+      "properties": { "state": { "const": "absent" } },
+      "required": ["state"],
+      "additionalProperties": false
+    },
+
+    "service_map": {
+      "type": "object",
+      "propertyNames": {
+        "description": "The device-natural unit name — the promiser: launchd label, systemd unit, runit service dir. Not the Site Model service name, which is a source-layer concept (reconciliation §3). Modify-vs-remove+add in the diff then matches modify-vs-unload+load in actuation. Lint: on a comprehensive domain the id must be covered by a same-domain unit-writer key (an exact name, a template key for its instances, or a trailing-star prefix) whose writer is cfengine; a tombstone in `supervision` must be covered the same way in any coverage; and an id present in one domain must not be a tombstone in another (schema v5, R5).",
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9@._-]*$",
+        "not": { "pattern": "\\n" },
+        "maxLength": 128
+      },
+      "additionalProperties": {
+        "oneOf": [
+          { "$ref": "#/$defs/service_present" },
+          { "$ref": "#/$defs/absent" }
+        ]
+      },
+      "minProperties": 1
+    },
+
+    "service_present": {
+      "type": "object",
+      "properties": {
+        "state": { "const": "present" },
+        "bundle": {
+          "description": "Re-verification scope and interlock blast radius (D16(c)). A bundle exists by being referenced; there is no bundle kind (reconciliation §8). Cross-checked by lint: every interlock's bundle is used by at least one entry.",
+          "$ref": "../common.schema.json#/$defs/identifier"
+        },
+        "run_as": { "type": "string", "pattern": "^[a-z_][a-z0-9_-]*$", "not": { "pattern": "\\n" }, "maxLength": 32 },
+        "command": {
+          "description": "argv. An array because order is meaning — with pre_action.command, the only arrays in the file whose order is semantic. ASCII control characters and XML 1.0 noncharacters U+FFFE/U+FFFF are forbidden uniformly across schema and projector (issue #54 Q2, Ref: ANTIGRAVITY-120).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "not": { "pattern": "[\\u0000-\\u001f\\u007f\\ufffe\\uffff]" }
+          },
+          "minItems": 1
+        },
+        "env": {
+          "description": "Secret NAMES only, resolved by secretspec at run time — reused verbatim from common because env_map is canonical-safe (no defaults, no optional booleans).",
+          "$ref": "../common.schema.json#/$defs/env_map",
+          "minProperties": 1
+        },
+        "working_dir": {
+          "description": "REQUIRED, unlike the Site Model: an optional scalar whose omission means 'the supervisor's default' is a hidden default and a second spelling of that default's value (reconciliation §9, F-1). The compiler resolves the per-supervisor default ('/' for launchd and systemd system services, the service directory for runit) and states it.",
+          "$ref": "#/$defs/abs_path"
+        },
+        "unit": { "$ref": "#/$defs/unit" }
+      },
+      "required": ["state", "bundle", "run_as", "command", "working_dir", "unit"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "description": "A systemd unit is a text file the adapter writes line by line, and systemd re-reads quotes, backslashes, '$' and '%' in an ExecStart argument, and a newline in any value starts a new directive. Moreover, systemd's config_parse_exec() unquotes firstword (command[0]) BEFORE checking ';' and executable prefixes ('@', '-', ':', '+', '!', '|'), so command[0] must be an absolute non-directory path ('^/...[^/]$') to neutralize root-escalation ('+'/'!') and pipe ('|') prefixes even inside double quotes (issue #54 R1). So a systemd entry's argv and working_dir are held to a safe alphabet instead of being escaped: a value outside it is refused structurally, fail-closed, and nothing is rewritten into a second spelling. Widening the alphabet is a schema_version bump, like any shape change.",
+          "if": {
+            "properties": { "unit": { "required": ["systemd"] } },
+            "required": ["unit"]
+          },
+          "then": {
+            "properties": {
+              "command": {
+                "prefixItems": [
+                  {
+                    "pattern": "^/[^\"\\\\$%\\u0000-\\u001f\\u007f\\ufffe\\uffff]*[^/\"\\\\$%\\u0000-\\u001f\\u007f\\ufffe\\uffff]$",
+                    "not": { "pattern": "\\n" }
+                  }
+                ],
+                "items": {
+                  "pattern": "^[^\"\\\\$%\\u0000-\\u001f\\u007f\\ufffe\\uffff]+$",
+                  "not": { "pattern": "\\n" }
+                }
+              },
+              "working_dir": { "pattern": "^/$|^(/[A-Za-z0-9._+@:-]+)+$", "not": { "pattern": "\\n" } }
+            }
+          }
+        }
+      ]
+    },
+
+    "unit": {
+      "description": "Exactly one supervisor rendering, fully resolved: every knob the adapter renders is present with its explicit value. The unit's name is the entry id and is NOT repeated in the body — one source of identity (contrast the Site Model's launchd.label, which lint must otherwise force equal to the id). Growing any flavor's field set is a schema_version bump by the strict rule; that is Q11's meter working.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "launchd": {
+              "type": "object",
+              "properties": {
+                "domain": {
+                  "description": "Which launchd domain runs the job: `system` (`/Library/LaunchDaemons`, boot-before-login, root-owned, emits `UserName`), `user-gui` (`~/Library/LaunchAgents`, non-root `gui/<uid>`, `LimitLoadToSessionType=Aqua`, GUI/Keychain/`loginwindow` auto-load, defers fail-closed when headless), or `user-background` (`~/Library/LaunchAgents`, non-root `user/<uid>`, `LimitLoadToSessionType=Background`, works over headless SSH and survives GUI logout, re-bootstrapped by scheduled `cf-agent` after reboot). Required in the goal file (no hidden default); optional in the Site Model (the tendcf compiler defaults omitted to `system`).",
+                  "enum": ["system", "user-gui", "user-background"]
+                },
+                "run_at_load": { "type": "boolean" },
+                "keep_alive": { "type": "boolean" }
+              },
+              "required": ["domain", "run_at_load", "keep_alive"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["launchd"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "systemd": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "description": "The boot link only (systemctl enable/disable). A present service is started either way, as launchd's load -w starts it.",
+                  "type": "boolean"
+                },
+                "restart": {
+                  "description": "Restart= in the unit. 'no' is systemd's own default, stated: an omitted knob would be a hidden default and a second spelling of it (reconciliation §9, F-1).",
+                  "enum": ["no", "on-failure", "always"]
+                },
+                "wanted_by": {
+                  "description": "The target the [Install] section hangs the unit on (WantedBy=). 'multi-user.target' is what a server unit wants; stated, not defaulted.",
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9-]*[.]target$",
+                  "not": { "pattern": "\\n" },
+                  "maxLength": 64
+                }
+              },
+              "required": ["enabled", "restart", "wanted_by"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["systemd"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "runit": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" }
+              },
+              "required": ["enabled"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["runit"],
+          "additionalProperties": false
+        }
+      ]
+    },
+
+    "interlock_map": {
+      "type": "object",
+      "propertyNames": { "$ref": "../common.schema.json#/$defs/identifier" },
+      "additionalProperties": { "$ref": "#/$defs/interlock_entry" },
+      "minProperties": 1
+    },
+
+    "interlock_entry": {
+      "description": "Same semantics as common.schema.json#/$defs/interlock, restated canonical-form: expect_exit and timeout_seconds lose their defaults and become required; description prose stays in the Site Model (that is why this cannot $ref the common def — reconciliation §15, C-1). blocks and report stay consts — a proposer cannot narrow the blast radius or silence the report by construction. Present-only: an interlock has no device-state footprint to tombstone; deleting one is a remove hunk the briefing must render as 'guard removed'.",
+      "type": "object",
+      "properties": {
+        "state": { "const": "present" },
+        "bundle": { "$ref": "../common.schema.json#/$defs/identifier" },
+        "pre_action": {
+          "type": "object",
+          "properties": {
+            "command": { "$ref": "../common.schema.json#/$defs/interlock_argv" },
+            "expect_exit": { "type": "integer", "minimum": 0, "maximum": 255 },
+            "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
+          },
+          "required": ["command", "expect_exit", "timeout_seconds"],
+          "additionalProperties": false
+        },
+        "defines_class": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "not": { "pattern": "\\n" } },
+        "blocks": { "const": "enclosing-bundle" },
+        "report": { "const": true }
+      },
+      "required": ["state", "bundle", "pre_action", "defines_class", "blocks", "report"],
+      "additionalProperties": false
+    },
+
+    "unit_writer_map": {
+      "description": "Who may write units, carried in the goal file because the DEVICE runs extra-entry detection and the device does not have the Site Model (Grok opinion §10, adopted). Present-only: a writer declaration is detector data, not actuated state. repo/note prose stays in the Site Model. A key is an exact systemd unit name (one of the four unit-type suffixes .service, .socket, .timer, .path; a template such as `getty@.service` is allowed and covers its instances, an instance such as `getty@tty1.service` is not), an exact reverse-DNS launchd label (since v8, issue #99, e.g. `org.tendcf.execd`), or a prefix (a trailing star directly after a dot or dash). Top-level `allOf` restricts each supervisor to its own subset: systemd takes unit names/templates and cfengine-only prefixes, launchd takes reverse-DNS exact labels and `.*` prefixes, and runit keeps v4 reverse-DNS `.*` prefixes only. Lint: no two keys overlap (an exact name under a prefix, a template under a prefix, a prefix under a prefix), and an exact name does not overlap a prefix merely by sharing a stem (`foo.service` and `foo.service.*` are disjoint). A claim says who may write; it does not prove who did (the device reports that). Two writers on one name stay expressible: a name claim beside a package claim that ships the same name is reported by the device as two-writers, not rejected here, because no lint can know what a package ships.",
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^(?:[A-Za-z0-9](?:[A-Za-z0-9._-]*@?\\.(?:service|socket|timer|path)|[A-Za-z0-9._-]+[.-]\\*)|[a-z][a-z0-9]*(?:\\.[A-Za-z0-9][A-Za-z0-9_-]*)+)$",
+        "not": { "pattern": "\\n" }
+      },
+      "additionalProperties": { "$ref": "#/$defs/unit_writer_entry" },
+      "minProperties": 1
+    },
+
+    "unit_writer_entry": {
+      "type": "object",
+      "properties": {
+        "state": { "const": "present" },
+        "writer": {
+          "description": "The one tool allowed to write units under this name or prefix. `nix-darwin` writes labels in the launchd namespace that Apple, Homebrew and CFEngine share, so it takes a prefix like any other writer; CFEngine never renders one. A NixOS host has no unit-writer entries at all: the host-level `supervisor` fact claims its whole unit namespace (schema v4, D2/Q7). `tendcf-install` is tendcf's own installed unit (`tendcf-execd.service` on systemd hosts, `org.tendcf.execd` on launchd hosts since v8; exact name/label only, never a prefix; lint). A Debian package's own units are claimed by a `unit-package` entry, never by a writer value here: `dpkg` was removed in v5. `cfengine` is the only writer a comprehensive domain's services may fall under (lint), and the only writer a systemd prefix key may carry.",
+          "enum": ["cfengine", "mise", "nix-darwin", "tendcf-install", "homebrew", "apple", "third-party"]
+        }
+      },
+      "required": ["state", "writer"],
+      "additionalProperties": false
+    },
+
+    "unit_package_map": {
+      "description": "Debian packages whose own units are not extras. Detector data: it says who may write units, not what should be installed, and it does not project (PROJECTING_KINDS is unchanged). Declaring a package covers the units it ships, so a new unit inside a declared package does not surface, and a new package does. A declared package that is not installed is not a finding, like a prefix with no units. `state: present` means the claim is present, not the package. The id is a BINARY package name: the units of one source package are split across binaries and each must be named. The id covers that package on every architecture (`systemd:amd64` is `systemd`). Ownership is read from the dpkg database, with no file-hash verification (accidents only). The name pattern is Debian Policy 5.6.1: lower case, digits, `+`, `-`, `.`, at least two characters, alphanumeric first. Systemd hosts only. A package id is unique across domains (lint).",
+      "type": "object",
+      "propertyNames": { "type": "string", "pattern": "^[a-z0-9][a-z0-9+.-]+$", "not": { "pattern": "\\n" } },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "state": { "const": "present" },
+          "writer": { "enum": ["dpkg"] }
+        },
+        "required": ["state", "writer"],
+        "additionalProperties": false
+      },
+      "minProperties": 1
+    },
+
+    "trust_domain": {
+      "description": "The privileged region as one reserved, always-present, always-comprehensive domain. The validator's privilege derivation is 'any hunk under device-trust', plus the header — and in v1 nothing else, because no state kind carries gate machinery (reconciliation §7). Privilege is derived against the BASELINE's structure, never the proposal's. The validator and agent read their own configuration ONLY from here, so trust content misfiled elsewhere is inert, not covert; the trust kinds are structurally inexpressible outside this domain — measured by schema_lint's check_trust_inexpressible(), because that inexpressibility is a corollary of state_entries' closed kind set and a kind added there would revoke it without editing a word here (projector reconciliation P-8). Five kinds since v4: policy-tree, trust-policy, advisor-key, agent and supervisor. The host's supervisor is the one fact the top-level `allOf` reads: on `nixos` it forbids every service, interlock, unit-writer and (since v5) unit-package entry in every domain, and on the other three it requires every present service's unit flavour to equal it. `unit-package` is not a trust kind: it is a state kind of the ordinary domains and does not live here.",
+      "type": "object",
+      "properties": {
+        "coverage": {
+          "description": "Const: a device-trust domain that is not comprehensive is a hole in the gate.",
+          "const": "comprehensive"
+        },
+        "entries": {
+          "type": "object",
+          "properties": {
+            "policy-tree": { "$ref": "#/$defs/policy_tree_map" },
+            "trust-policy": { "$ref": "#/$defs/trust_policy_map" },
+            "advisor-key": { "$ref": "#/$defs/advisor_key_map" },
+            "agent": { "$ref": "#/$defs/agent_map" },
+            "supervisor": { "$ref": "#/$defs/supervisor_map" }
+          },
+          "required": ["policy-tree", "trust-policy", "agent", "supervisor"],
+          "additionalProperties": false,
+          "if": {
+            "properties": {
+              "trust-policy": {
+                "properties": {
+                  "consent": {
+                    "properties": { "local_yes_required": { "const": true } },
+                    "required": ["local_yes_required"]
+                  }
+                },
+                "required": ["consent"]
+              }
+            },
+            "required": ["trust-policy"]
+          },
+          "then": {
+            "required": ["advisor-key"],
+            "properties": {
+              "advisor-key": {
+                "not": {
+                  "additionalProperties": {
+                    "not": {
+                      "properties": {
+                        "state": { "const": "present" },
+                        "role": { "const": "owner" }
+                      },
+                      "required": ["state", "role"]
+                    }
+                  }
+                }
+              }
+            },
+            "$comment": "A device whose consent policy requires a local yes, with no enrolled advisor key, is a device nobody can say yes for — a stall shipped as configuration. Unrepresentable instead of discovered in the field. (Reconciliation §7, N-1; none of the three opinions caught this.) Since v7 the key must be a present `owner` key: a map of covered-signer keys only leaves nobody able to sign a per-change record or an enrolment, the same stall (round 2 review of PR 75, Fable nit 6, adversary 9)."
+          }
+        }
+      },
+      "required": ["coverage", "entries"],
+      "additionalProperties": false
+    },
+
+    "policy_tree_map": {
+      "description": "R8 paid at the schema layer: a goal file without a policy-tree digest is invalid, so the generic bundle and any .cf alongside it are bound — as bytes — into what the person approved. Singleton. The byte sequence the digest is computed over (tree serialization) MUST be specified before Step 6 and is named residue R23. Verification order (baseline first, tree at load) is validator work, R10-adjacent.",
+      "type": "object",
+      "propertyNames": { "const": "tree" },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "state": { "const": "present" },
+          "sha256": { "$ref": "#/$defs/sha256" }
+        },
+        "required": ["state", "sha256"],
+        "additionalProperties": false
+      },
+      "minProperties": 1
+    },
+
+    "trust_policy_map": {
+      "description": "The consent gate class, as an ordinary privileged entry rather than a header field: a tier change is then an ordinary (privileged) hunk, and the diff schema needs no header-hunk machinery beyond the migration version_bump (reconciliation §7, contra the Grok opinion's header placement).",
+      "type": "object",
+      "propertyNames": { "const": "consent" },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "state": { "const": "present" },
+          "tier": { "enum": ["operator", "managed", "consented"] },
+          "local_yes_required": {
+            "description": "Fully resolved: the tier's default is resolved by the compiler, both fields present, no implication left to the validator.",
+            "type": "boolean"
+          }
+        },
+        "required": ["state", "tier", "local_yes_required"],
+        "additionalProperties": false
+      },
+      "minProperties": 1
+    },
+
+    "advisor_key_map": {
+      "description": "id IS the key: for keys, content is identity, so rotation is remove+add — the honest actuation of a rotation, not a scary artifact of it. state 'absent' is a revocation tombstone. Since v7 every entry carries a `role` (operator ruling, 2026-11-20, PR 75 review, R5, \"1. Role in goal file now (Recommended)\"), so the trust root (the currently applied goal file's entries, never the proposed file's, which could otherwise add the key that approves it) says who grants owner authority and whose updates are covered: an `owner` key may sign `per-change` and `standing-enrollment` approval records, a `covered-signer` key may be named in a grant's `covered_signers` and sign `standing-application` records, and no key holds both (one entry per id, one role per entry). A `covered-signer` key never signs a `per-change` or `standing-enrollment` record, and an `owner` key never signs a `standing-application`; the validator refuses either at enforcement time. The device's own host key (this file's top-level `host`) is never an entry of either role (a schema_lint cross-check, and a negative fixture; the device checks it live). A tombstone keeps the role it revokes, so there is one spelling of each revocation. Putting the role here is a goal-file shape change, which is why it rides the v7 bump rather than a later one: a later one would be v8 and another baseline ceremony per device. Changing a key's role, or adding or removing a key, is a plain `device-trust` hunk and so privileged (§9.8); a standing grant never covers it (approval-record R1 carve-out; every `device-trust` entry kind but `supervisor` is on it by default).",
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^ed25519:[0-9a-f]{64}$",
+        "not": { "pattern": "\\n" }
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "state": { "enum": ["present", "absent"] },
+          "role": {
+            "description": "Who the key is in the trust root: `owner` (grants owner authority: signs per-change records and standing enrollments) or `covered-signer` (an automation or organisational key whose updates a grant may cover). One role per key.",
+            "enum": ["owner", "covered-signer"]
+          }
+        },
+        "required": ["state", "role"],
+        "additionalProperties": false
+      },
+      "minProperties": 1
+    },
+
+    "agent_map": {
+      "description": "The comparator/projector binary itself — TC-25 class, digest-bound (DC-11 for the one binary that matters most; bytes arrive as a TUF target, not via a package-manager chain). This entry is what makes E1 §5.6's two-phase rule EXPRESSIBLE in v1: the validator update is a privileged hunk on this entry, riding as an ordinary diff under version N−1. Without a package kind there is otherwise nothing for that update to be a hunk ON (reconciliation §7, N-2). Present-only: removing the agent is leaving management, not a goal-file operation. One binary, one entry — validator and projector version together. Amendment 2026-11-02 (map D45): the binary wording above describes the Android implementation. Linux and macOS use a Python validate-and-project command. The existing wire identifier remains unchanged here; its future spelling and the digest-bound runtime scope are unresolved in map §12 item 4. This amendment does not exempt those platforms from DC-11 or the two-phase update requirement.",
+      "type": "object",
+      "propertyNames": { "const": "tendcf-agent" },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "state": { "const": "present" },
+          "version": { "$ref": "../common.schema.json#/$defs/release_stamp" },
+          "sha256": { "$ref": "#/$defs/sha256" }
+        },
+        "required": ["state", "version", "sha256"],
+        "additionalProperties": false
+      },
+      "minProperties": 1
+    },
+
+    "supervisor_map": {
+      "description": "The host's unit-namespace authority, taken from inventory `supervisor` (schema v4, D2). Singleton, id `host`, and required on every goal file since v4. On `nixos` the NixOS configuration writes every unit, so no domain may carry a service, interlock, unit-writer or (since v5) unit-package entry: tendcf only reports and refuses there (D3), and the top-level `allOf` enforces it. On `launchd`, `systemd` and `runit` the unit-writer entries still govern, and every present service's unit flavour must equal this value; `unit-package` entries are systemd-only, `tendcf-install` is systemd and launchd only (exact unit/label, never a prefix; runit refuses both), and on systemd a prefix key belongs to cfengine alone. Residue: on those three the flavour is now written twice, once here and once in each service's `unit`; the equality is checked, not removed (reconciliation 2026-10-31 §7.1).",
+      "type": "object",
+      "propertyNames": { "const": "host" },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "state": { "const": "present" },
+          "name": { "enum": ["launchd", "systemd", "runit", "nixos"] }
+        },
+        "required": ["state", "name"],
+        "additionalProperties": false
+      },
+      "minProperties": 1
+    },
+
+    "abs_path": {
+      "description": "Canonical absolute path: no '//', no trailing slash, no '.' or '..' segments — every path has one spelling. Bare '/' is admitted explicitly (the Fable sketch's pattern could not spell the filesystem root, which the required working_dir needs — reconciliation §15, F-1). Symlink aliasing cannot be excluded textually and is named residue R20; ASCII control characters and XML 1.0 noncharacters U+FFFE/U+FFFF are forbidden uniformly across schema and projector (issue #54 Q2, Ref: ANTIGRAVITY-120).",
+      "type": "string",
+      "pattern": "^/$|^(?!.*/\\.\\.?(/|$))(/[^/]+)+$",
+      "not": { "pattern": "[\\u0000-\\u001f\\u007f\\ufffe\\uffff]" },
+      "maxLength": 1024
+    },
+
+    "sha256": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "not": { "pattern": "\\n" }
+    }
+  }
+}

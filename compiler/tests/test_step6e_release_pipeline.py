@@ -545,10 +545,13 @@ def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
     plugins_p.write_text('schema_version = 1\n[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "in-tree"\n', encoding="utf-8")
 
     sample_goal = json.loads((REPO / "examples" / "goal-file.json").read_text(encoding="utf-8"))
+    _, real_policy_sha = build_deterministic_policy_tar(REPO / "policy", tmp_path / "_pin_policy.tar")
+    sample_trust = json.loads(json.dumps(sample_goal["domains"]["device-trust"]))
+    sample_trust["entries"]["policy-tree"]["tree"]["sha256"] = real_policy_sha
     trust_p = site_dir / "mac-trust.json"
-    trust_p.write_text(json.dumps(sample_goal["domains"]["device-trust"]), encoding="utf-8")
+    trust_p.write_text(json.dumps(sample_trust), encoding="utf-8")
     ceilings_p = tmp_path / "host-ceilings.json"
-    ceilings_p.write_text(json.dumps({sample_goal["host"]: 9}), encoding="utf-8")
+    ceilings_p.write_text(json.dumps({sample_goal["host"]: 11}), encoding="utf-8")
     priv_vals_p = tmp_path / "host-private-values.json"
     priv_vals_p.write_text(json.dumps({sample_goal["host"]: ["mac-only-val"]}), encoding="utf-8")
 
@@ -1073,7 +1076,10 @@ def test_r5_h3_ordinary_foreign_recipe_review_through_promotion_cli(
     plugins_p.write_text('schema_version = 1\n[[plugins]]\nname = "yaml"\nkind = "frontend"\nsource = "in-tree"\n', encoding="utf-8")
 
     sample_goal = json.loads((REPO / "examples" / "goal-file.json").read_text(encoding="utf-8"))
-    (site_dir / "mac-trust.json").write_text(json.dumps(sample_goal["domains"]["device-trust"]), encoding="utf-8")
+    _, real_policy_sha = build_deterministic_policy_tar(REPO / "policy", tmp_path / "_pin_policy_h3.tar")
+    sample_trust = json.loads(json.dumps(sample_goal["domains"]["device-trust"]))
+    sample_trust["entries"]["policy-tree"]["tree"]["sha256"] = real_policy_sha
+    (site_dir / "mac-trust.json").write_text(json.dumps(sample_trust), encoding="utf-8")
     fleet_p = site_dir / "fleet.yml"
     fleet_p.write_text(
         "hosts:\n  - host: mac\n    platform: macos\n    supervisor: launchd\n"

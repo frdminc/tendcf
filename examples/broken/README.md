@@ -57,8 +57,8 @@ no other Site Model files to compose against.
 
 | # | Case | Broken input | Caught by |
 | --- | --- | --- | --- |
-| 13 | `13-schema-version-bump` | `schema_version: 10`, one above the current 9 | schema (`const`) |
-| 14 | `14-unknown-kind` | a `file` kind under `entries` | schema (`additionalProperties`) |
+| 13 | `13-schema-version-bump` | `schema_version: 12`, one above the current 11 | schema (`const`) |
+| 14 | `14-unknown-kind` | a `cron` kind under `entries` | schema (`additionalProperties`) |
 | 15 | `15-empty-entries` | `entries: {}` | schema (`minProperties`) |
 | 16 | `16-entries-under-deliberately-unmanaged` | `deliberately-unmanaged` domain **with** entries | schema (`if/then`) |
 | 17 | `17-tombstone-stale-body` | `state: absent` service carrying a stale `bundle` | schema (`absent` def) |

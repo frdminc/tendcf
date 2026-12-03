@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/frdminc/tendcf/schema/job-a-manifest.schema.json",
-  "title": "Job A unsigned compile digest manifest (job-a-manifest.json)",
-  "description": "Canonical RFC 8785 JSON manifest emitted by throwaway, secret-free Job A (docs/architecture/change-process.md §6, docs/architecture/plugin-layout.md §4). Binds compiled per-host goal files and the deterministic policy-tree tarball by exact byte length and SHA-256. Unsigned by construction: Job B' and Job B independently re-hash every artifact byte and never trust Job A for diffs, plugin-set derivation, or signing.",
+  "title": "Job A unsigned compile digest manifest (job-a-manifest.json, Schema v11)",
+  "description": "Canonical RFC 8785 JSON manifest emitted by throwaway, secret-free Job A (docs/architecture/change-process.md \u00a76, docs/architecture/plugin-layout.md \u00a74). Binds compiled per-host goal files and the deterministic policy-tree tarball by exact byte length and SHA-256. Unsigned by construction: Job B' and Job B independently re-hash every artifact byte and never trust Job A for diffs, plugin-set derivation, or signing.",
   "type": "object",
   "properties": {
     "schema_version": {
@@ -27,7 +27,9 @@
       "minLength": 1,
       "maxLength": 128,
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$",
-      "not": { "pattern": "\\n" }
+      "not": {
+        "pattern": "\\n"
+      }
     },
     "site_lock_sha256": {
       "$ref": "#/$defs/sha256_prefixed"
@@ -39,7 +41,7 @@
       "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
     },
     "artifacts": {
-      "description": "Map of relative target paths (targets/<host-id>.goal.json and targets/policy-tree.tar) to exact byte length and SHA-256.",
+      "description": "Map of relative target paths (`targets/<host-id>.goal.json`, `targets/policy-tree.tar`, `targets/blobs/sha256-<64-hex>`, and `targets/trees/sha256-<64-hex>.tar`) to exact byte length and SHA-256 (v11 content-addressed target grammar, issue #156 F-5/G-8).",
       "type": "object",
       "minProperties": 2,
       "maxProperties": 4096,
@@ -48,6 +50,29 @@
       },
       "additionalProperties": {
         "$ref": "#/$defs/artifact_entry"
+      },
+      "patternProperties": {
+        "^targets/(?:policy-tree\\.tar|[^/]+\\.goal\\.json|trees/sha256-[0-9a-f]{64}\\.tar)$": {
+          "properties": {
+            "length": {
+              "minimum": 1
+            }
+          }
+        },
+        "^targets/blobs/sha256-[0-9a-f]{64}$": {
+          "properties": {
+            "length": {
+              "maximum": 16777216
+            }
+          }
+        },
+        "^targets/trees/sha256-[0-9a-f]{64}\\.tar$": {
+          "properties": {
+            "length": {
+              "maximum": 536870912
+            }
+          }
+        }
       }
     }
   },
@@ -68,21 +93,28 @@
     "sha256_prefixed": {
       "type": "string",
       "pattern": "^sha256:[0-9a-f]{64}$",
-      "not": { "pattern": "\\n" }
+      "not": {
+        "pattern": "\\n"
+      }
     },
     "target_path": {
       "type": "string",
-      "pattern": "^targets/(?:policy-tree\\.tar|[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.goal\\.json)$",
-      "not": { "pattern": "\\n" }
+      "pattern": "^targets/(?:policy-tree\\.tar|[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.goal\\.json|blobs/sha256-[0-9a-f]{64}|trees/sha256-[0-9a-f]{64}\\.tar)$",
+      "not": {
+        "pattern": "\\n"
+      }
     },
     "artifact_entry": {
       "type": "object",
-      "required": ["length", "sha256"],
+      "required": [
+        "length",
+        "sha256"
+      ],
       "additionalProperties": false,
       "properties": {
         "length": {
           "type": "integer",
-          "minimum": 1,
+          "minimum": 0,
           "maximum": 1073741824
         },
         "sha256": {

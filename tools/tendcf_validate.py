@@ -172,10 +172,29 @@ def _build_v11_active_staged_maps(
     return staged_blobs, staged_trees
 
 
-SUPPORTED_GOAL_SCHEMA_VERSION = 9
+SUPPORTED_GOAL_SCHEMA_VERSION = 11
 MAX_SUPPORTED_GOAL_SCHEMA_VERSION = 11
 SUPPORTED_GOAL_SCHEMA_VERSIONS = frozenset({9, 11})
 ALLOWED_DEVICE_MAX_SCHEMA_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 11})
+
+
+def _has_v11_runtime_modules() -> bool:
+    """True iff sibling `v11_contract.py` and `v11_device_stage4.py` are installed as real non-symlink files (PR #161 M4)."""
+    tool_dir = Path(__file__).resolve().parent
+    for fname in ("v11_contract.py", "v11_device_stage4.py"):
+        p = tool_dir / fname
+        try:
+            st = os.lstat(os.fspath(p))
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+    return True
+
+
+def _default_installed_max_schema_version() -> int:
+    """Derive default device `max_schema_version` from installed runtime capabilities (11 with v11 modules, 9 on 4-file v9 bundle)."""
+    return SUPPORTED_GOAL_SCHEMA_VERSION if _has_v11_runtime_modules() else 9
 MAX_GOAL_FILE_BYTES = 5 * 1024 * 1024
 MAX_TOMBSTONE_CONTEXT_BYTES = 16 * 1024 * 1024
 _GEN_BIND_TMP_NAME_RE = _TUF.GEN_BIND_TMP_NAME_RE
@@ -2032,7 +2051,7 @@ def validate_device_goal_file(
     *,
     expected_host_key: str,
     policy_tar_bytes: bytes,
-    max_schema_version: int = SUPPORTED_GOAL_SCHEMA_VERSION,
+    max_schema_version: int | None = None,
     expected_supervisor: str | None = None,
     prior_goal_doc: Mapping[str, Any] | None = None,
     enforce_push_only_consent: bool = True,
@@ -2042,6 +2061,8 @@ def validate_device_goal_file(
     staged_generations_root: str | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     """Validate canonical per-host goal file against v9 or v11 schema + device trust invariants and project `host_specific.json`."""
+    if max_schema_version is None:
+        max_schema_version = _default_installed_max_schema_version()
     if len(goal_bytes) > MAX_GOAL_FILE_BYTES:
         raise DeviceValidateError(
             f"REFUSED: goal file exceeds {MAX_GOAL_FILE_BYTES} bytes ({len(goal_bytes)})",
@@ -2279,7 +2300,7 @@ def init_device_state(
     bootstrap_root_bytes: bytes,
     host_id: str,
     host_key: str,
-    max_schema_version: int = SUPPORTED_GOAL_SCHEMA_VERSION,
+    max_schema_version: int | None = None,
     expected_supervisor: str | None = None,
     bootstrap_owner_keys: Sequence[str] = (),
     rollback_anchor_path: Path | None = None,
@@ -2291,6 +2312,8 @@ def init_device_state(
     Resumes cleanly ONLY if an earlier interrupted `init` wrote the exact same `bootstrap_root_bytes`
     without yet writing `device-config.json`, `hwm.json`, or `current` (Astra L1).
     """
+    if max_schema_version is None:
+        max_schema_version = _default_installed_max_schema_version()
     host_id = _validate_host_id(host_id)
     host_key = _validate_ed25519_key(host_key, label="host_key")
     parsed_boot_keys: list[str] = []
@@ -2315,6 +2338,12 @@ def init_device_state(
         raise DeviceValidateError(
             f"REFUSED: max_schema_version must be an integer in {sorted(ALLOWED_DEVICE_MAX_SCHEMA_VERSIONS)}",
             code="usage_error",
+            exit_code=EXIT_USAGE,
+        )
+    if max_schema_version >= 11 and not _has_v11_runtime_modules():
+        raise DeviceValidateError(
+            "REFUSED: max_schema_version >= 11 requires installed sibling v11_contract.py and v11_device_stage4.py",
+            code="missing_v11_stage4",
             exit_code=EXIT_USAGE,
         )
     if expected_supervisor is not None and expected_supervisor not in ALLOWED_SUPERVISORS:
@@ -20705,7 +20734,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_init.add_argument("--bootstrap-root", type=Path, required=True)
     p_init.add_argument("--host-id", required=True)
     p_init.add_argument("--host-key", required=True)
-    p_init.add_argument("--max-schema-version", type=int, default=SUPPORTED_GOAL_SCHEMA_VERSION)
+    p_init.add_argument("--max-schema-version", type=int, default=None)
     p_init.add_argument("--expected-supervisor", choices=sorted(ALLOWED_SUPERVISORS), default=None)
     p_init.add_argument(
         "--bootstrap-owner-key",

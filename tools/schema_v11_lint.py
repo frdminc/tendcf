@@ -3,11 +3,11 @@
 # requires-python = ">=3.11"
 # dependencies = ["jsonschema>=4.21", "rfc3339-validator", "rfc8785"]
 # ///
-"""Staged Schema v11 contract linter (frdminc/tendcf#156).
+"""Schema v11 user-scope contract linter (frdminc/tendcf#156).
 
-Validates the staged Schema v11 family under `schema/v11/` and its canonical
-fixtures under `examples/v11/` alongside the live v9 contract validated by
-`tools/schema_lint.py` (§9.9 pre-build dual frontier review gate).
+Validates the promoted live Schema v11 family under `schema/` and its canonical
+user-scope fixtures under `examples/v11/` alongside the base fixtures validated
+by `tools/schema_lint.py`.
 
 Checks:
   1. Draft 2020-12 meta-validity of every `schema/v11/*.schema.json`.
@@ -98,7 +98,7 @@ except ImportError:  # pragma: no cover - allows pure-stdlib helper unit tests u
 
 REPO = Path(__file__).resolve().parent.parent
 SCHEMA_DIR = REPO / "schema"
-V11_SCHEMA_DIR = SCHEMA_DIR / "v11"
+V11_SCHEMA_DIR = SCHEMA_DIR
 V11_EXAMPLE_DIR = REPO / "examples" / "v11"
 V11_BROKEN_DIR = V11_EXAMPLE_DIR / "broken"
 
@@ -250,21 +250,34 @@ def _parse_no_dupes(raw: bytes, label: str, out: list[V11Finding]) -> Any | None
     return doc
 
 
+V9_COMPAT_GOAL_SCHEMA_PATH = SCHEMA_DIR / "compat" / "goal-file-v9.schema.json"
+
+
+def _load_legacy_v9_goal_schema() -> dict[str, Any]:
+    """Load the exact pinned historical Schema v9 goal-file schema from `schema/compat/goal-file-v9.schema.json` (PR #161 H2)."""
+    if not V9_COMPAT_GOAL_SCHEMA_PATH.is_file():
+        raise FileNotFoundError(f"missing pinned v9 compatibility schema: {V9_COMPAT_GOAL_SCHEMA_PATH}")
+    return json.loads(V9_COMPAT_GOAL_SCHEMA_PATH.read_text(encoding="utf-8"))
+
+
 def load_v11_schemas() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], Registry]:
     resources: list[tuple[str, Resource]] = []
-    v9_schemas: dict[str, dict[str, Any]] = {}
+    live_schemas: dict[str, dict[str, Any]] = {}
     for sp in sorted(SCHEMA_DIR.glob("*.schema.json")):
         doc = json.loads(sp.read_text(encoding="utf-8"))
-        v9_schemas[sp.name] = doc
+        live_schemas[sp.name] = doc
         if "$id" in doc:
             resources.append((doc["$id"], Resource.from_contents(doc)))
-    v11_schemas: dict[str, dict[str, Any]] = {}
-    for sp in sorted(V11_SCHEMA_DIR.glob("*.schema.json")):
-        doc = json.loads(sp.read_text(encoding="utf-8"))
-        v11_schemas[sp.name] = doc
-        if "$id" in doc:
-            resources.append((doc["$id"], Resource.from_contents(doc)))
-    return v11_schemas, v9_schemas, Registry().with_resources(resources)
+    v11_schemas: dict[str, dict[str, Any]] = {
+        name: live_schemas[name] for name in sorted(EXPECTED_V11_SCHEMAS) if name in live_schemas
+    }
+    compat_schemas = dict(live_schemas)
+    if V9_COMPAT_GOAL_SCHEMA_PATH.is_file():
+        v9_goal = _load_legacy_v9_goal_schema()
+        compat_schemas["goal-file.schema.json"] = v9_goal
+        if "$id" in v9_goal:
+            resources.append((v9_goal["$id"], Resource.from_contents(v9_goal)))
+    return v11_schemas, compat_schemas, Registry().with_resources(resources)
 
 
 def _check_v11_schema_meta(
@@ -278,20 +291,20 @@ def _check_v11_schema_meta(
         out.append(
             V11Finding(
                 "pairing",
-                f"schema/v11 set mismatch: got {sorted(schemas)}, expected {sorted(EXPECTED_V11_SCHEMAS)}",
+                f"schema v11 set mismatch: got {sorted(schemas)}, expected {sorted(EXPECTED_V11_SCHEMAS)}",
             )
         )
     for name, doc in sorted(schemas.items()):
         try:
             Draft202012Validator.check_schema(doc)
         except Exception as exc:  # noqa: BLE001
-            out.append(V11Finding("schema meta", f"schema/v11/{name}: invalid Draft 2020-12: {exc}"))
+            out.append(V11Finding("schema meta", f"schema/{name}: invalid Draft 2020-12: {exc}"))
 
     def _walk_refs(node: Any, where: str) -> None:
         if isinstance(node, dict):
             ref = node.get("$ref")
             if isinstance(ref, str) and ref in FORBIDDEN_REFS:
-                out.append(V11Finding("schema meta", f"schema/v11/goal-file.schema.json:{where}: forbidden $ref {ref!r}"))
+                out.append(V11Finding("schema meta", f"schema/goal-file.schema.json:{where}: forbidden $ref {ref!r}"))
             for k, v in node.items():
                 _walk_refs(v, f"{where}/{k}")
         elif isinstance(node, list):
@@ -1277,10 +1290,10 @@ def validate_v11_example_set(
 
 
 def run_v11_lint(*, live_dollar_guard: Any | None = None) -> tuple[list[V11Finding], int, int]:
-    """Run full staged Schema v11 lint. Returns (findings, schema_count, negative_count)."""
+    """Run full Schema v11 user-scope lint against live `schema/`. Returns (findings, schema_count, negative_count)."""
     out: list[V11Finding] = []
     if not V11_SCHEMA_DIR.is_dir():
-        out.append(V11Finding("pairing", "schema/v11/ directory missing"))
+        out.append(V11Finding("pairing", "schema/ directory missing"))
         return out, 0, 0
 
     schemas, v9_schemas, registry = load_v11_schemas()

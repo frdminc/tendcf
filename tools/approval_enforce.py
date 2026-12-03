@@ -125,8 +125,12 @@ def _get_v11_contract() -> Any:
 # Constants and compiled patterns
 # ---------------------------------------------------------------------------
 
-SUPPORTED_SCHEMA_VERSION = 9
+SUPPORTED_SCHEMA_VERSION = 11
 SUPPORTED_SCHEMA_VERSIONS = frozenset({9, 11})
+# Explicit historical baseline versions allowed in upward version_bump migrations.
+# Reserved Schema v10 (Android profile/agent-id) is deliberately excluded so v10
+# cannot be smuggled in as either a baseline or proposed goal version (PR #161 M1).
+LEGACY_MIGRATION_BASE_VERSIONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9})
 LATEST_SCHEMA_VERSION = 11
 MAX_SAFE_INT = 2**53 - 1  # 9007199254740991 (RFC 8785 IEEE-754 exact int ceiling)
 TRUST_DOMAIN = "device-trust"
@@ -2132,7 +2136,7 @@ def validate_goal_file_basics(
             "invalid_goal_schema_version", f"invalid goal schema_version {sv!r}"
         )
     if sv not in SUPPORTED_SCHEMA_VERSIONS:
-        if not (allow_legacy_below_supported and sv < SUPPORTED_SCHEMA_VERSION):
+        if not (allow_legacy_below_supported and sv in LEGACY_MIGRATION_BASE_VERSIONS):
             raise MalformedRecordError(
                 "unsupported_goal_schema_version",
                 f"goal schema_version must be in {sorted(SUPPORTED_SCHEMA_VERSIONS)}, got {sv!r}",
@@ -2256,7 +2260,7 @@ def compute_authoritative_diff(
 
     old_ver = baseline_goal["schema_version"]
     new_ver = proposed_goal["schema_version"]
-    diff_schema_ver = 11 if (old_ver >= 11 or new_ver >= 11) else SUPPORTED_SCHEMA_VERSION
+    diff_schema_ver = 11 if (old_ver >= 11 or new_ver >= 11) else 9
     if new_ver < old_ver:
         raise ScopeError(
             "downward_version_bump",

@@ -1,15 +1,25 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/frdminc/tendcf/schema/tuf-targets.schema.json",
-  "title": "TUF-subset targets metadata (tuf-targets.json)",
-  "description": "Canonical RFC 8785 JSON TUF targets role metadata for a tendcf signed release (docs/architecture/change-process.md §3, docs/architecture/plugin-layout.md §4). Binds every per-host goal file and targets/policy-tree.tar plus release provenance (release number, site.lock SHA-256, site-private commit, tendcf rev, plugin-free derived plugin set, and signer backend/path).",
+  "title": "TUF-subset targets metadata (tuf-targets.json, Schema v11)",
+  "description": "Canonical RFC 8785 JSON TUF targets role metadata for a tendcf signed release (docs/architecture/change-process.md \u00a73, docs/architecture/plugin-layout.md \u00a74). Binds every per-host goal file and targets/policy-tree.tar plus release provenance (release number, site.lock SHA-256, site-private commit, tendcf rev, plugin-free derived plugin set, and signer backend/path).",
   "type": "object",
-  "required": ["signed", "signatures"],
+  "required": [
+    "signed",
+    "signatures"
+  ],
   "additionalProperties": false,
   "properties": {
     "signed": {
       "type": "object",
-      "required": ["_type", "spec_version", "version", "expires", "targets", "custom"],
+      "required": [
+        "_type",
+        "spec_version",
+        "version",
+        "expires",
+        "targets",
+        "custom"
+      ],
       "additionalProperties": false,
       "properties": {
         "_type": {
@@ -37,6 +47,29 @@
           },
           "additionalProperties": {
             "$ref": "#/$defs/tuf_target_file"
+          },
+          "patternProperties": {
+            "^targets/(?:policy-tree\\.tar|[^/]+\\.goal\\.json|trees/sha256-[0-9a-f]{64}\\.tar)$": {
+              "properties": {
+                "length": {
+                  "minimum": 1
+                }
+              }
+            },
+            "^targets/blobs/sha256-[0-9a-f]{64}$": {
+              "properties": {
+                "length": {
+                  "maximum": 16777216
+                }
+              }
+            },
+            "^targets/trees/sha256-[0-9a-f]{64}\\.tar$": {
+              "properties": {
+                "length": {
+                  "maximum": 536870912
+                }
+              }
+            }
           }
         },
         "custom": {
@@ -74,8 +107,12 @@
             "approved_head_commit": {
               "description": "Reviewed PR head commit whose tree matched site_private_tree when merged (distinct from merge commit SHA).",
               "oneOf": [
-                { "type": "null" },
-                { "$ref": "ceremony-marker.schema.json#/$defs/git_hash" }
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "ceremony-marker.schema.json#/$defs/git_hash"
+                }
               ]
             },
             "site_private_tree": {
@@ -98,7 +135,11 @@
             },
             "signer_backend": {
               "type": "string",
-              "enum": ["ci-env-secret", "hardware-token", "unix-user"]
+              "enum": [
+                "ci-env-secret",
+                "hardware-token",
+                "unix-user"
+              ]
             },
             "signer_path": {
               "type": "string",
@@ -115,25 +156,37 @@
             },
             "job_a_run_id": {
               "oneOf": [
-                { "type": "null" },
-                { "$ref": "job-b-prime-approval.schema.json#/$defs/run_id" }
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "job-b-prime-approval.schema.json#/$defs/run_id"
+                }
               ]
             },
             "job_b_prime_run_id": {
               "oneOf": [
-                { "type": "null" },
-                { "$ref": "job-b-prime-approval.schema.json#/$defs/run_id" }
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "job-b-prime-approval.schema.json#/$defs/run_id"
+                }
               ]
             },
             "ceremony_marker_id": {
               "oneOf": [
-                { "type": "null" },
+                {
+                  "type": "null"
+                },
                 {
                   "type": "string",
                   "minLength": 6,
                   "maxLength": 128,
                   "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{5,127}$",
-                  "not": { "pattern": "\\n" }
+                  "not": {
+                    "pattern": "\\n"
+                  }
                 }
               ]
             },
@@ -159,21 +212,28 @@
     "raw_sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",
-      "not": { "pattern": "\\n" }
+      "not": {
+        "pattern": "\\n"
+      }
     },
     "tuf_target_file": {
       "type": "object",
-      "required": ["length", "hashes"],
+      "required": [
+        "length",
+        "hashes"
+      ],
       "additionalProperties": false,
       "properties": {
         "length": {
           "type": "integer",
-          "minimum": 1,
+          "minimum": 0,
           "maximum": 1073741824
         },
         "hashes": {
           "type": "object",
-          "required": ["sha256"],
+          "required": [
+            "sha256"
+          ],
           "additionalProperties": false,
           "properties": {
             "sha256": {
