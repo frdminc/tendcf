@@ -24,7 +24,8 @@ import stat
 import sys
 import tarfile
 import tempfile
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -33,9 +34,10 @@ import yaml
 
 from .compile import SUPERVISORS, CompileError, HostSpec, compile_host
 from .input_cache import InputCacheError, assert_isolated_input_cache_path
-from .lockfile import LockfileError, load_site_lock
+from .lockfile import LockfileError, load_site_lock, open_trusted_dir_fd, read_regular_file_from_dir_fd
 from .plugins import PluginError, in_tree_tendcf_for_file, load_plugin
 from .sitemodel import Schemas, SiteModel, SiteModelError, validate_site_model
+from .user_scope import HostUser, UserScopeError, parse_host_users_mapping
 
 GIT_HASH_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
@@ -55,6 +57,7 @@ class FleetHostEntry:
     host_key: str
     device_trust_relpath: str
     target_slug: str
+    users: Mapping[str, HostUser] = field(default_factory=dict)
 
 
 def _validate_confined_relpath(raw_path: Any, *, label: str) -> str:
@@ -280,6 +283,12 @@ def load_fleet_manifest(path: Path) -> tuple[FleetHostEntry, ...]:
         seen_hosts.add(host)
         seen_keys.add(host_key)
         seen_slugs.add(slug)
+        try:
+            host_users = parse_host_users_mapping(
+                item.get("users"), label=f"fleet.hosts[{idx}] ({host!r})"
+            )
+        except UserScopeError as exc:
+            raise ReleaseJobAError(f"REFUSED: {exc}") from exc
         entries.append(
             FleetHostEntry(
                 host=host,
@@ -288,6 +297,7 @@ def load_fleet_manifest(path: Path) -> tuple[FleetHostEntry, ...]:
                 host_key=host_key,
                 device_trust_relpath=trust_rel,
                 target_slug=slug,
+                users=host_users,
             )
         )
     entries.sort(key=lambda e: e.target_slug)
@@ -342,69 +352,120 @@ def compile_fleet_job_a(
         except InputCacheError as exc:
             raise ReleaseJobAError(f"REFUSED: invalid --input-cache: {exc}") from exc
 
+    site_fd: int | None = None
     try:
+        site_fd, site_resolved = open_trusted_dir_fd(site_dir, label="Job A site_dir", nofollow=False)
         yaml_plugin = load_plugin("frontend", "yaml", tendcf_root=tendcf_root)
+        us_doc = None
+        site_entries = os.listdir(site_fd)
+        if "user-scope.yml" in site_entries:
+            us_path = site_resolved / "user-scope.yml"
+            us_raw = read_regular_file_from_dir_fd(
+                site_fd,
+                "user-scope.yml",
+                display_path=us_path,
+                label="Site Model user-scope.yml",
+                max_bytes=None,
+            )
+            us_doc = yaml_plugin.load_document_bytes(us_path, us_raw)
+        else:
+            for dent in site_entries:
+                if dent.lower() == "user-scope.yml":
+                    raise ReleaseJobAError(
+                        f"REFUSED: user-scope file under {site_resolved} has wrong casing: "
+                        f"found {dent!r}, expected exact 'user-scope.yml'"
+                    )
         model = SiteModel(
-            services=yaml_plugin.load_document(site_dir / "services.yml"),
-            roles=yaml_plugin.load_document(site_dir / "roles.yml"),
-            launchd_writers=yaml_plugin.load_document(site_dir / "launchd-writers.yml"),
+            services=yaml_plugin.load_document(site_resolved / "services.yml"),
+            roles=yaml_plugin.load_document(site_resolved / "roles.yml"),
+            launchd_writers=yaml_plugin.load_document(site_resolved / "launchd-writers.yml"),
+            user_scope=us_doc,
+            user_scope_root=site_resolved,
+            user_scope_dir_fd=site_fd,
         )
-    except (PluginError, SiteModelError, OSError) as exc:
+    except ReleaseJobAError:
+        if site_fd is not None:
+            os.close(site_fd)
+        raise
+    except (PluginError, SiteModelError, LockfileError, OSError) as exc:
+        if site_fd is not None:
+            os.close(site_fd)
         raise ReleaseJobAError(f"REFUSED: cannot load Site Model from {site_dir}: {exc}") from exc
 
-    problems = validate_site_model(model, schemas)
-    if problems:
-        raise ReleaseJobAError(f"REFUSED: Site Model schema validation failed: {'; '.join(problems[:5])}")
+    try:
+        problems = validate_site_model(model, schemas)
+        if problems:
+            raise ReleaseJobAError(f"REFUSED: Site Model schema validation failed: {'; '.join(problems[:5])}")
 
-    fleet = load_fleet_manifest(fleet_manifest_path)
-    targets_dir = output_dir / "targets"
-    targets_dir.mkdir(parents=True, exist_ok=True)
+        fleet = load_fleet_manifest(fleet_manifest_path)
+        targets_dir = output_dir / "targets"
+        targets_dir.mkdir(parents=True, exist_ok=True)
 
-    artifacts: dict[str, dict[str, Any]] = {}
-    for entry in fleet:
-        try:
-            trust_bytes = _read_regular_file_pinned(
-                site_dir,
-                entry.device_trust_relpath,
-                max_bytes=1024 * 1024,
-                label=f"device_trust for host {entry.host!r}",
+        artifacts: dict[str, dict[str, Any]] = {}
+        emitted_content: dict[str, bytes] = {}
+        for entry in fleet:
+            try:
+                trust_bytes = _read_regular_file_pinned(
+                    site_dir,
+                    entry.device_trust_relpath,
+                    max_bytes=1024 * 1024,
+                    label=f"device_trust for host {entry.host!r}",
+                )
+                trust_doc = json.loads(trust_bytes.decode("utf-8"))
+            except ReleaseJobAError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise ReleaseJobAError(
+                    f"REFUSED: cannot load device_trust for host {entry.host!r} ({entry.device_trust_relpath}): {exc}"
+                ) from exc
+            host_spec = HostSpec(
+                name=entry.host,
+                platform=entry.platform,
+                supervisor=entry.supervisor,
+                key=entry.host_key,
+                device_trust=trust_doc,
+                users=entry.users,
             )
-            trust_doc = json.loads(trust_bytes.decode("utf-8"))
-        except ReleaseJobAError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise ReleaseJobAError(
-                f"REFUSED: cannot load device_trust for host {entry.host!r} ({entry.device_trust_relpath}): {exc}"
-            ) from exc
-        host_spec = HostSpec(
-            name=entry.host,
-            platform=entry.platform,
-            supervisor=entry.supervisor,
-            key=entry.host_key,
-            device_trust=trust_doc,
-        )
-        try:
-            result = compile_host(
-                model,
-                host_spec,
-                schemas,
-                overrides=None,
-                tendcf_root=tendcf_root,
-                site_lock=site_lock,
-                input_cache=input_cache_dir,
-                nofollow_input_cache=True,
-            )
-            result.assert_releasable()
-        except (CompileError, SiteModelError, LockfileError, InputCacheError, ValueError) as exc:
-            raise ReleaseJobAError(f"REFUSED: Job A compile failed for host {entry.host!r}: {exc}") from exc
+            try:
+                result = compile_host(
+                    model,
+                    host_spec,
+                    schemas,
+                    overrides=None,
+                    tendcf_root=tendcf_root,
+                    site_lock=site_lock,
+                    input_cache=input_cache_dir,
+                    nofollow_input_cache=True,
+                )
+                result.assert_releasable()
+            except (CompileError, SiteModelError, LockfileError, InputCacheError, ValueError) as exc:
+                raise ReleaseJobAError(f"REFUSED: Job A compile failed for host {entry.host!r}: {exc}") from exc
 
-        goal_bytes = result.canonical
-        rel_path = f"targets/{entry.target_slug}.goal.json"
-        _atomic_write_bytes(targets_dir / f"{entry.target_slug}.goal.json", goal_bytes, mode=0o644)
-        artifacts[rel_path] = {
-            "length": len(goal_bytes),
-            "sha256": "sha256:" + hashlib.sha256(goal_bytes).hexdigest(),
-        }
+            goal_bytes = result.canonical
+            rel_path = f"targets/{entry.target_slug}.goal.json"
+            _atomic_write_bytes(targets_dir / f"{entry.target_slug}.goal.json", goal_bytes, mode=0o644)
+            artifacts[rel_path] = {
+                "length": len(goal_bytes),
+                "sha256": "sha256:" + hashlib.sha256(goal_bytes).hexdigest(),
+            }
+            for content_rel, content_bytes in (
+                *sorted(result.blobs.items()),
+                *sorted(result.trees.items()),
+            ):
+                prev_raw = emitted_content.get(content_rel)
+                if prev_raw is not None:
+                    if prev_raw != content_bytes:
+                        raise ReleaseJobAError(f"REFUSED: content-addressed collision on {content_rel}")
+                    continue
+                emitted_content[content_rel] = content_bytes
+                _atomic_write_bytes(output_dir / content_rel, content_bytes, mode=0o644)
+                artifacts[content_rel] = {
+                    "length": len(content_bytes),
+                    "sha256": "sha256:" + hashlib.sha256(content_bytes).hexdigest(),
+                }
+    finally:
+        if site_fd is not None:
+            os.close(site_fd)
 
     # Package deterministic policy-tree.tar from verified in-tree policy/.
     policy_len, policy_sha = build_deterministic_policy_tar(

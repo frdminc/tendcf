@@ -59,6 +59,9 @@ class SiteModel:
     services: Document
     roles: Document
     launchd_writers: Document
+    user_scope: Document | None = None
+    user_scope_root: Path | None = None
+    user_scope_dir_fd: int | None = None
 
 
 SITE_FILES: dict[str, str] = {
@@ -66,12 +69,16 @@ SITE_FILES: dict[str, str] = {
     "roles": "roles.yml",
     "launchd_writers": "launchd-writers.yml",
 }
+OPTIONAL_SITE_FILES: dict[str, str] = {
+    "user_scope": "user-scope.yml",
+}
 # Site Model file -> the tendcf schema that checks it.
 SCHEMA_FOR: dict[str, str] = {
     "services": "services.schema.json",
     "roles": "roles.schema.json",
     "launchd_writers": "launchd-writers.schema.json",
 }
+USER_SCOPE_SCHEMA = "user-scope.schema.json"
 GOAL_FILE_SCHEMA = "goal-file.schema.json"
 SITE_LOCK_SCHEMA = "site-lock.schema.json"
 
@@ -202,4 +209,7 @@ def validate_site_model(model: SiteModel, schemas: Schemas) -> list[str]:
         doc: Document = getattr(model, attr)
         for err in schemas.errors(schema_name, doc.data):
             findings.append(f"{doc.path}: {err}")
+    if model.user_scope is not None:
+        for err in schemas.errors(USER_SCOPE_SCHEMA, model.user_scope.data):
+            findings.append(f"{model.user_scope.path}: {err}")
     return findings

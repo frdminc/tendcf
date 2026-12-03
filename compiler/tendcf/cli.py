@@ -50,6 +50,7 @@ from typing import Any
 
 from . import __version__
 from .compile import SUPERVISORS, CompileError, HostSpec, compile_host
+from .user_scope import UserScopeError, parse_user_home_flags
 from .import_verdict import (
     ImportVerdictError,
     load_import_verdicts,
@@ -416,6 +417,8 @@ def cmd_compile(args: argparse.Namespace) -> int:
         ("--services", args.services),
         ("--roles", args.roles),
         ("--launchd-writers", args.launchd_writers),
+        ("--user-scope", args.user_scope),
+        ("--emit-artifacts", args.emit_artifacts),
         ("--tendcf", args.tendcf),
         ("--output", args.output),
         ("--device-trust", args.device_trust),
@@ -428,8 +431,17 @@ def cmd_compile(args: argparse.Namespace) -> int:
             print(f"tendcf: ERROR: {flag} must not be empty", file=sys.stderr)
             return 2
 
+    try:
+        host_users = parse_user_home_flags(args.user_home)
+    except UserScopeError as exc:
+        print(f"tendcf: ERROR: {exc}", file=sys.stderr)
+        return 2
+
     has_site_dir = args.site is not None
-    has_explicit_files = any(getattr(args, attr) is not None for attr in SITE_FILES)
+    has_explicit_files = (
+        any(getattr(args, attr) is not None for attr in SITE_FILES)
+        or args.user_scope is not None
+    )
     has_workspace_flags = (
         args.site_name is not None or args.ops_root is not None or args.workspace
     )
@@ -490,9 +502,10 @@ def cmd_compile(args: argparse.Namespace) -> int:
         tendcf = _tendcf_dir(args.tendcf)
         plugin_root = _resolve_dev_plugin_root(tendcf)
 
-    if args.output is not None and overrides and not args.allow_tainted:
+    if (args.output is not None or args.emit_artifacts is not None) and overrides and not args.allow_tainted:
+        art_target = args.output or args.emit_artifacts
         print(
-            f"tendcf: REFUSED: refusing to write artifact {args.output!r} while dev-only "
+            f"tendcf: REFUSED: refusing to write artifact {art_target!r} while dev-only "
             f"--override-input is active ({format_overrides_summary(overrides)}); pass "
             "--allow-tainted for dev-only local preview output (never for release signing)",
             file=sys.stderr,
@@ -784,6 +797,34 @@ def cmd_compile(args: argparse.Namespace) -> int:
                         model_dir_fd=model_dir_fd,
                         allow_doc_shortcut=True,
                     )
+
+                # Load optional user-scope.yml (explicit --user-scope or anchored in model_dir_fd).
+                if args.user_scope is not None:
+                    us_path = Path(args.user_scope)
+                    model.user_scope = yaml_plugin.load_document(us_path)
+                    model.user_scope_root = us_path.resolve(strict=False).parent
+                    model.user_scope_dir_fd = None
+                elif model_dir_fd is not None and site is not None:
+                    dir_entries = os.listdir(model_dir_fd)
+                    us_exact = "user-scope.yml" in dir_entries
+                    if not us_exact:
+                        for dent in dir_entries:
+                            if dent.lower() == "user-scope.yml":
+                                raise LockfileError(
+                                    f"user-scope file under {site} has wrong casing: found {dent!r}, expected exact 'user-scope.yml'"
+                                )
+                    else:
+                        us_display = site / "user-scope.yml"
+                        raw_us = read_regular_file_from_dir_fd(
+                            model_dir_fd,
+                            "user-scope.yml",
+                            display_path=us_display,
+                            label="Site Model user-scope.yml",
+                            max_bytes=None,
+                        )
+                        model.user_scope = yaml_plugin.load_document_bytes(us_display, raw_us)
+                        model.user_scope_root = site
+                        model.user_scope_dir_fd = model_dir_fd
             except (SiteModelError, PluginError, PluginEnvError, PluginManifestError, LockfileError, OSError) as exc:
                 print(f"tendcf: ERROR: {exc}", file=sys.stderr)
                 return 2
@@ -874,37 +915,77 @@ def cmd_compile(args: argparse.Namespace) -> int:
             except InputCacheError as exc:
                 print(f"tendcf: ERROR: {exc}", file=sys.stderr)
                 return 2
+        host = HostSpec(
+            name=args.host,
+            platform=args.platform,
+            supervisor=args.supervisor,
+            key=args.host_key,
+            device_trust=trust_doc.data,
+            users=host_users,
+        )
+        try:
+            result = compile_host(
+                model,
+                host,
+                schemas,
+                overrides=overrides,
+                tendcf_root=plugin_root,
+                site_lock=site_lock,
+                input_cache=resolved_input_cache,
+                nofollow_input_cache=bool(args.check_releasable),
+            )
+        except CompileError as exc:
+            for f in exc.findings:
+                print(f"tendcf: REFUSED: {f}", file=sys.stderr)
+            print(f"tendcf: {len(exc.findings)} finding(s); no goal file written", file=sys.stderr)
+            return 1
     finally:
         if model_dir_fd is not None and model_dir_fd != site_root_fd:
             os.close(model_dir_fd)
         if site_root_fd is not None:
             os.close(site_root_fd)
-
-    host = HostSpec(
-        name=args.host,
-        platform=args.platform,
-        supervisor=args.supervisor,
-        key=args.host_key,
-        device_trust=trust_doc.data,
-    )
-    try:
-        result = compile_host(
-            model,
-            host,
-            schemas,
-            overrides=overrides,
-            tendcf_root=plugin_root,
-            site_lock=site_lock,
-            input_cache=resolved_input_cache,
-            nofollow_input_cache=bool(args.check_releasable),
-        )
-    except CompileError as exc:
-        for f in exc.findings:
-            print(f"tendcf: REFUSED: {f}", file=sys.stderr)
-        print(f"tendcf: {len(exc.findings)} finding(s); no goal file written", file=sys.stderr)
-        return 1
     for d in result.diagnostics:
         print(f"tendcf: note: {d}", file=sys.stderr)
+
+    if args.emit_artifacts is not None:
+        emit_root = Path(args.emit_artifacts)
+        try:
+            if emit_root.is_symlink():
+                raise OSError(f"--emit-artifacts directory must not be a symlink: {emit_root}")
+            emit_root.mkdir(parents=True, exist_ok=True)
+            for rel_art, art_bytes in (
+                *sorted(result.blobs.items()),
+                *sorted(result.trees.items()),
+            ):
+                dest_art = emit_root / rel_art
+                dest_art.parent.mkdir(parents=True, exist_ok=True)
+                fd_tmp, tmp_path = tempfile.mkstemp(
+                    prefix=f".{dest_art.name}.", suffix=".tmp", dir=os.fspath(dest_art.parent)
+                )
+                try:
+                    os.fchmod(fd_tmp, 0o644)
+                    view = memoryview(art_bytes)
+                    written = 0
+                    while written < len(view):
+                        n_wr = os.write(fd_tmp, view[written:])
+                        if n_wr <= 0:
+                            raise OSError("short write returning 0 bytes")
+                        written += n_wr
+                    os.fsync(fd_tmp)
+                    os.close(fd_tmp)
+                    fd_tmp = -1
+                    os.replace(tmp_path, os.fspath(dest_art))
+                except BaseException:
+                    if fd_tmp >= 0:
+                        os.close(fd_tmp)
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
+        except OSError as exc:
+            print(f"tendcf: ERROR: cannot write --emit-artifacts to {emit_root}: {exc}", file=sys.stderr)
+            return 2
 
     out = result.canonical
     if args.project:
@@ -1701,6 +1782,20 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--services")
     c.add_argument("--roles")
     c.add_argument("--launchd-writers", dest="launchd_writers")
+    c.add_argument("--user-scope", dest="user_scope", help="explicit optional Schema v11 user-scope.yml path")
+    c.add_argument(
+        "--user-home",
+        dest="user_home",
+        action="append",
+        metavar="[SLOT=]OWNER:GROUP:/ABS/HOME",
+        help="repeatable host user inventory entry resolving user-scope home_path/user entries without $HOME or ~",
+    )
+    c.add_argument(
+        "--emit-artifacts",
+        dest="emit_artifacts",
+        metavar="DIR",
+        help="write packaged Schema v11 targets/blobs/* and targets/trees/*.tar into DIR alongside compiled goal file",
+    )
     c.add_argument("--tendcf", help="tendcf checkout (schemas + projector); default $TENDCF_DIR, else the enclosing tendcf checkout (forbidden with --check-releasable)")
     c.add_argument("--frontend", default="yaml", help="frontend plugin name (default: 'yaml'; out-of-tree frontends must be pinned in site-private plugins.toml)")
     c.add_argument("--plugins-config", dest="plugins_config", help="explicit site-private plugins.toml (default: <site-private>/plugins.toml if present)")

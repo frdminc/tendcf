@@ -186,16 +186,28 @@ def cmd_lock_verify(args: argparse.Namespace) -> int:
                     verified = read_verified_cached_foreign_input(
                         input_cache, locked, nofollow_cache_root=True
                     )
-                    doc = load_document_bytes(
-                        verified.services_path, verified.services_bytes, tendcf_root=tendcf
-                    )
-                    if schemas is not None:
-                        schema_errs = schemas.errors(SCHEMA_FOR["services"], doc.data)
-                        if schema_errs:
-                            raise InputCacheError(
-                                f"pinned input {ns!r} ({verified.services_path}): "
-                                + "; ".join(schema_errs)
-                            )
+                    if verified.services_path is not None and verified.services_bytes is not None:
+                        doc = load_document_bytes(
+                            verified.services_path, verified.services_bytes, tendcf_root=tendcf
+                        )
+                        if schemas is not None:
+                            schema_errs = schemas.errors(SCHEMA_FOR["services"], doc.data)
+                            if schema_errs:
+                                raise InputCacheError(
+                                    f"pinned input {ns!r} ({verified.services_path}): "
+                                    + "; ".join(schema_errs)
+                                )
+                    if verified.user_scope_path is not None and verified.user_scope_bytes is not None:
+                        us_doc = load_document_bytes(
+                            verified.user_scope_path, verified.user_scope_bytes, tendcf_root=tendcf
+                        )
+                        if schemas is not None:
+                            us_errs = schemas.errors("user-scope.schema.json", us_doc.data)
+                            if us_errs:
+                                raise InputCacheError(
+                                    f"pinned input {ns!r} ({verified.user_scope_path}): "
+                                    + "; ".join(us_errs)
+                                )
                 except (
                     LockfileError,
                     SiteModelError,
@@ -207,16 +219,17 @@ def cmd_lock_verify(args: argparse.Namespace) -> int:
                     errors.append(str(exc))
                     continue
 
-                verified_rows.append(
-                    {
-                        "namespace": verified.namespace,
-                        "input_name": verified.input_name,
-                        "rev": verified.rev,
-                        "tree": verified.tree,
-                        "services_path": str(verified.services_path),
-                        "ignored_private_files": list(verified.ignored_private_files),
-                    }
-                )
+                row_entry: dict[str, Any] = {
+                    "namespace": verified.namespace,
+                    "input_name": verified.input_name,
+                    "rev": verified.rev,
+                    "tree": verified.tree,
+                    "services_path": str(verified.services_path) if verified.services_path is not None else None,
+                    "ignored_private_files": list(verified.ignored_private_files),
+                }
+                if verified.user_scope_path is not None:
+                    row_entry["user_scope_path"] = str(verified.user_scope_path)
+                verified_rows.append(row_entry)
     except (WorkspaceError, LockfileError, SiteModelError, OSError) as exc:
         print(f"tendcf: ERROR: {exc}", file=sys.stderr)
         return 2

@@ -28,16 +28,23 @@ from typing import Any
 import rfc8785
 
 from .input_cache import InputCacheError, read_verified_cached_foreign_input
-from .lockfile import LockfileError, SiteLock, read_foreign_services
+from .lockfile import LockfileError, SiteLock, read_foreign_inputs
 from .plugins import PluginError, load_plugin
 from .sitemodel import (
     GOAL_FILE_SCHEMA,
     SCHEMA_FOR,
+    USER_SCOPE_SCHEMA,
     Document,
     Schemas,
     SiteModel,
     SiteModelError,
     load_document_bytes,
+)
+from .user_scope import (
+    CompiledUserScope,
+    HostUser,
+    UserScopeSource,
+    compile_user_scope,
 )
 from .workspace import (
     OverrideInput,
@@ -107,6 +114,7 @@ class HostSpec:
     supervisor: str
     key: str
     device_trust: dict[str, Any]
+    users: Mapping[str, HostUser] = field(default_factory=dict)
 
 
 @dataclass
@@ -128,6 +136,8 @@ class CompileResult:
     site_lock_sha256: str | None = None
     substituted_inputs: tuple[str, ...] = ()
     pinned_inputs: tuple[tuple[str, str], ...] = ()
+    blobs: Mapping[str, bytes] = field(default_factory=dict)
+    trees: Mapping[str, bytes] = field(default_factory=dict)
 
     @property
     def tainted(self) -> bool:
@@ -869,37 +879,38 @@ def _compose_foreign_inputs(
     tendcf_root: Path | None,
     input_cache: Path | None = None,
     nofollow_input_cache: bool = False,
-) -> tuple[SiteModel, list[str], tuple[str, ...], tuple[tuple[str, str], ...]]:
-    """Compose foreign `services.yml` inputs into a fresh SiteModel.
+) -> tuple[SiteModel, list[str], tuple[str, ...], tuple[tuple[str, str], ...], dict[int, UserScopeSource]]:
+    """Compose foreign `services.yml` and optional `user-scope.yml` inputs into a fresh SiteModel.
 
     Handles both:
       - **Pinned offline inputs** declared in `site.lock`: read and verified against
         their exact pinned Git `tree` hash from `input_cache` in a single dir-fd
-        pass (untainted, releasable).
+        pass (untainted, releasable). Any foreign `user-scope.yml` blobs and
+        artifact-trees are read strictly from that same verified in-memory
+        snapshot (`UserScopeSource.memory_files`) with zero disk re-reads.
       - **Dev-only overrides** (`--override-input <ns>=<path>`): substitute a local
         checkout for a declared foreign namespace (marks build TAINTED; never releasable).
 
     Security & composition invariants (docs/architecture/architecture-DEFINITIVE-v3.md §3,
-    docs/architecture/change-process.md §2):
+    docs/architecture/change-process.md §2, frdminc/tendcf#156 PR C):
       - Requires a validated `SiteLock` declaring each foreign `namespace`
         (applied at `site.lock`, never invented on the CLI; `'tendcf'` is reserved).
       - Every declared foreign namespace in `site.lock` is composed from either its
         dev override (if supplied) or its verified offline `input_cache` tree
         (failing closed if missing or tampered; never silently skipped).
-      - Reads only non-symlink regular `services.yml`; never loads foreign
-        `roles.yml` or `launchd-writers.yml`.
+      - Reads only non-symlink regular `services.yml` and/or `user-scope.yml`;
+        never loads foreign `roles.yml` or `launchd-writers.yml`.
       - Never mutates the caller's `model` or private `domains` coverage declarations.
-      - Namespaces foreign service names as `<ns>.<name>` (so auto-provided
-        `service:<ns>.<name>` tokens never collide with private `service:<name>`),
-        foreign bundles as `<ns>--<bundle>` (<= 64 chars, valid goal-file identifier),
-        foreign interlock ids as `<ns>--<id>` (<= 64 chars), and foreign interlock
-        `defines_class` as `<ns_underscore>__<defines_class>`.
+      - Namespaces foreign service names as `<ns>.<name>`, foreign bundles as
+        `<ns>--<bundle>` (<= 64 chars), foreign artifact-trees as `<ns>--<tree>`,
+        foreign interlock ids as `<ns>--<id>`, and foreign interlock `defines_class`
+        as `<ns_underscore>__<defines_class>`.
       - Refuses collisions (conflict-as-error) and preserves exact `<path>:<line>`
         source locations for both private and foreign records.
     """
     has_locked_foreign = isinstance(site_lock, SiteLock) and bool(site_lock.foreign_by_namespace)
     if not overrides and not has_locked_foreign:
-        return model, [], (), ()
+        return model, [], (), (), {}
 
     if site_lock is None:
         raise CompileError(
@@ -986,6 +997,50 @@ def _compose_foreign_inputs(
         merged_sources[id(rec_copy)] = (model.services.path, model.services.line_of(rec))
         merged_services.append(rec_copy)
 
+    # Initialize merged user-scope structures from optional private model.user_scope.
+    private_us_data = (
+        model.user_scope.data
+        if (model.user_scope is not None and isinstance(model.user_scope.data, dict))
+        else {}
+    )
+    private_us_source: UserScopeSource | None = None
+    if model.user_scope is not None:
+        private_us_source = UserScopeSource(
+            label="private user-scope",
+            root_dir=model.user_scope_root or model.user_scope.path.parent,
+            root_fd=model.user_scope_dir_fd,
+        )
+    merged_us_domains: dict[str, Any] = copy.deepcopy(private_us_data.get("domains") or {})
+    merged_us_bundles: dict[str, Any] = {}
+    us_bundle_origins: dict[str, str] = {}
+    merged_us_trees: list[dict[str, Any]] = []
+    merged_us_files: list[dict[str, Any]] = []
+    merged_us_symlinks: list[dict[str, Any]] = []
+    merged_us_link_writers: list[dict[str, Any]] = []
+    merged_us_sources: dict[int, tuple[Path, int | None]] = {}
+    us_entry_sources: dict[int, UserScopeSource] = {}
+    has_any_user_scope = model.user_scope is not None
+
+    if model.user_scope is not None:
+        for bname, bdef in (private_us_data.get("bundles") or {}).items():
+            us_bundle_origins[bname] = model.user_scope.where(bdef)
+            merged_us_bundles[bname] = copy.deepcopy(bdef)
+        for kind_key, target_list in (
+            ("artifact_trees", merged_us_trees),
+            ("files", merged_us_files),
+            ("symlinks", merged_us_symlinks),
+            ("link_writers", merged_us_link_writers),
+        ):
+            for rec in private_us_data.get(kind_key) or []:
+                rec_copy = copy.deepcopy(rec)
+                merged_us_sources[id(rec_copy)] = (
+                    model.user_scope.path,
+                    model.user_scope.line_of(rec),
+                )
+                if private_us_source is not None:
+                    us_entry_sources[id(rec_copy)] = private_us_source
+                target_list.append(rec_copy)
+
     diagnostics: list[str] = []
     substituted: list[str] = []
     pinned: list[tuple[str, str]] = []
@@ -995,12 +1050,26 @@ def _compose_foreign_inputs(
         ov = override_by_ns.get(ns)
         locked = site_lock.foreign_by_namespace[ns]
         origin_tag = f"override {ns!r}" if ov is not None else f"pinned input {ns!r}"
+        foreign_services_path: Path | None = None
+        raw_bytes: bytes | None = None
+        foreign_us_path: Path | None = None
+        raw_us_bytes: bytes | None = None
+        foreign_us_source: UserScopeSource | None = None
+        verified_tree: str | None = None
         try:
             if ov is not None:
-                foreign_services_path, raw_bytes, ignored_private = read_foreign_services(
-                    ov.path, namespace=ns
-                )
-                verified_tree: str | None = None
+                ov_in = read_foreign_inputs(ov.path, namespace=ns)
+                foreign_services_path = ov_in.services_path
+                raw_bytes = ov_in.services_bytes
+                foreign_us_path = ov_in.user_scope_path
+                raw_us_bytes = ov_in.user_scope_bytes
+                ignored_private = list(ov_in.ignored_private)
+                if raw_us_bytes is not None:
+                    foreign_us_source = UserScopeSource(
+                        label=origin_tag,
+                        root_dir=ov_in.root_dir,
+                        base_rel_prefix=ov_in.base_rel_prefix,
+                    )
             else:
                 if input_cache is None:
                     raise InputCacheError(
@@ -1013,10 +1082,25 @@ def _compose_foreign_inputs(
                 )
                 foreign_services_path = cached.services_path
                 raw_bytes = cached.services_bytes
+                foreign_us_path = cached.user_scope_path
+                raw_us_bytes = cached.user_scope_bytes
                 ignored_private = list(cached.ignored_private_files)
                 verified_tree = cached.tree
-            foreign_doc = load_document_bytes(
-                foreign_services_path, raw_bytes, tendcf_root=tendcf_root
+                if raw_us_bytes is not None:
+                    foreign_us_source = UserScopeSource(
+                        label=origin_tag,
+                        memory_files=cached.tree_files,
+                        base_rel_prefix=cached.base_rel_prefix,
+                    )
+            foreign_doc = (
+                load_document_bytes(foreign_services_path, raw_bytes, tendcf_root=tendcf_root)
+                if (foreign_services_path is not None and raw_bytes is not None)
+                else None
+            )
+            foreign_us_doc = (
+                load_document_bytes(foreign_us_path, raw_us_bytes, tendcf_root=tendcf_root)
+                if (foreign_us_path is not None and raw_us_bytes is not None)
+                else None
             )
         except (
             LockfileError,
@@ -1032,216 +1116,339 @@ def _compose_foreign_inputs(
         if ignored_private:
             diagnostics.append(
                 f"{origin_tag}: ignored private-only file(s) in foreign input "
-                f"({', '.join(ignored_private)}); foreign inputs supply services.yml recipes only"
+                f"({', '.join(ignored_private)}); foreign inputs supply recipe files only"
             )
 
-        schema_errs = schemas.errors(SCHEMA_FOR["services"], foreign_doc.data)
-        if schema_errs:
-            for se in schema_errs:
-                errors.append(
-                    f"{origin_tag} ({foreign_services_path}): {se}"
-                )
-            continue
-
-        fdata = foreign_doc.data
-        if (
-            not isinstance(fdata, dict)
-            or not isinstance(fdata.get("domains"), dict)
-            or not isinstance(fdata.get("bundles"), dict)
-            or not isinstance(fdata.get("services"), list)
-        ):
-            errors.append(
-                f"{origin_tag} ({foreign_services_path}): malformed services.yml "
-                "(expected object with 'domains', 'bundles', and 'services')"
-            )
-            continue
-
-        foreign_bundle_map: dict[str, str] = {}
-        ns_class_prefix = ns.replace("-", "_")
-        bundle_errors = False
-
-        for bname, bdef in fdata["bundles"].items():
-            if not isinstance(bname, str) or not IDENTIFIER_RE.match(bname):
-                errors.append(
-                    f"{origin_tag} ({foreign_services_path}): invalid bundle identifier {bname!r}"
-                )
-                bundle_errors = True
-                continue
-            if not isinstance(bdef, dict):
-                errors.append(
-                    f"{origin_tag} ({foreign_services_path}): bundle {bname!r} must be a mapping"
-                )
-                bundle_errors = True
-                continue
-            ns_bundle = f"{ns}--{bname}"
-            if len(ns_bundle) > MAX_IDENTIFIER_LENGTH:
-                errors.append(
-                    f"{origin_tag} ({foreign_services_path}): namespaced bundle "
-                    f"{ns_bundle!r} exceeds {MAX_IDENTIFIER_LENGTH} characters"
-                )
-                bundle_errors = True
-                continue
-            foreign_bwhere = foreign_doc.where(bdef)
-            if ns_bundle in merged_bundles:
-                existing_where = bundle_origins.get(ns_bundle, str(model.services.path))
-                errors.append(
-                    f"{origin_tag} ({foreign_bwhere}): namespaced bundle "
-                    f"{ns_bundle!r} collides with an existing bundle ({existing_where}). "
-                    "Resolution: rename one of the colliding bundles or change the foreign input's namespace"
-                )
-                bundle_errors = True
-                continue
-
-            b_copy = copy.deepcopy(bdef)
-            if "interlocks" in bdef and bdef["interlocks"] is not None:
-                if not isinstance(bdef["interlocks"], list):
+        ns_had_error = False
+        if foreign_doc is not None and foreign_services_path is not None:
+            schema_errs = schemas.errors(SCHEMA_FOR["services"], foreign_doc.data)
+            if schema_errs:
+                for se in schema_errs:
+                    errors.append(f"{origin_tag} ({foreign_services_path}): {se}")
+                ns_had_error = True
+            else:
+                fdata = foreign_doc.data
+                if (
+                    not isinstance(fdata, dict)
+                    or not isinstance(fdata.get("domains"), dict)
+                    or not isinstance(fdata.get("bundles"), dict)
+                    or not isinstance(fdata.get("services"), list)
+                ):
                     errors.append(
-                        f"{origin_tag} ({foreign_services_path}): bundle {bname!r} interlocks must be a list"
+                        f"{origin_tag} ({foreign_services_path}): malformed services.yml "
+                        "(expected object with 'domains', 'bundles', and 'services')"
                     )
-                    bundle_errors = True
-                    continue
-                new_interlocks = []
-                for il in bdef["interlocks"]:
-                    if not isinstance(il, dict):
-                        errors.append(
-                            f"{origin_tag} ({foreign_services_path}): bundle {bname!r} interlock must be a mapping"
-                        )
-                        bundle_errors = True
-                        continue
-                    raw_iid = il.get("id")
-                    if not isinstance(raw_iid, str) or not IDENTIFIER_RE.match(raw_iid):
-                        errors.append(
-                            f"{origin_tag} ({foreign_services_path}): invalid interlock id {raw_iid!r}"
-                        )
-                        bundle_errors = True
-                        continue
-                    ns_iid = f"{ns}--{raw_iid}"
-                    if len(ns_iid) > MAX_IDENTIFIER_LENGTH:
-                        errors.append(
-                            f"{origin_tag} ({foreign_services_path}): namespaced interlock id "
-                            f"{ns_iid!r} exceeds {MAX_IDENTIFIER_LENGTH} characters"
-                        )
-                        bundle_errors = True
-                        continue
-                    il_where = foreign_doc.where(il)
-                    foreign_il_origin = f"{origin_tag} ({il_where})"
-                    il_valid = True
-                    seen_interlock_ids.setdefault(ns_iid, []).append(foreign_il_origin)
-                    foreign_interlock_ids.add(ns_iid)
-                    if len(seen_interlock_ids[ns_iid]) > 1:
-                        bundle_errors = True
-                        il_valid = False
+                    ns_had_error = True
+                else:
+                    foreign_bundle_map: dict[str, str] = {}
+                    ns_class_prefix = ns.replace("-", "_")
+                    bundle_errors = False
 
-                    il_copy = copy.deepcopy(il)
-                    il_copy["id"] = ns_iid
-                    if "defines_class" in il and il["defines_class"] is not None:
-                        raw_dc = il["defines_class"]
-                        if not isinstance(raw_dc, str) or not INTERLOCK_CLASS_RE.match(raw_dc):
+                    for bname, bdef in fdata["bundles"].items():
+                        if not isinstance(bname, str) or not IDENTIFIER_RE.match(bname):
                             errors.append(
-                                f"{il_where}: {origin_tag} invalid interlock defines_class {raw_dc!r}"
+                                f"{origin_tag} ({foreign_services_path}): invalid bundle identifier {bname!r}"
                             )
                             bundle_errors = True
-                            il_valid = False
-                        else:
-                            ns_dc = f"{ns_class_prefix}__{raw_dc}"
-                            if not INTERLOCK_CLASS_RE.match(ns_dc):
+                            continue
+                        if not isinstance(bdef, dict):
+                            errors.append(
+                                f"{origin_tag} ({foreign_services_path}): bundle {bname!r} must be a mapping"
+                            )
+                            bundle_errors = True
+                            continue
+                        ns_bundle = f"{ns}--{bname}"
+                        if len(ns_bundle) > MAX_IDENTIFIER_LENGTH:
+                            errors.append(
+                                f"{origin_tag} ({foreign_services_path}): namespaced bundle "
+                                f"{ns_bundle!r} exceeds {MAX_IDENTIFIER_LENGTH} characters"
+                            )
+                            bundle_errors = True
+                            continue
+                        foreign_bwhere = foreign_doc.where(bdef)
+                        if ns_bundle in merged_bundles:
+                            existing_where = bundle_origins.get(ns_bundle, str(model.services.path))
+                            errors.append(
+                                f"{origin_tag} ({foreign_bwhere}): namespaced bundle "
+                                f"{ns_bundle!r} collides with an existing bundle ({existing_where}). "
+                                "Resolution: rename one of the colliding bundles or change the foreign input's namespace"
+                            )
+                            bundle_errors = True
+                            continue
+
+                        b_copy = copy.deepcopy(bdef)
+                        if "interlocks" in bdef and bdef["interlocks"] is not None:
+                            if not isinstance(bdef["interlocks"], list):
                                 errors.append(
-                                    f"{il_where}: {origin_tag} namespaced defines_class {ns_dc!r} is invalid"
+                                    f"{origin_tag} ({foreign_services_path}): bundle {bname!r} interlocks must be a list"
                                 )
                                 bundle_errors = True
-                                il_valid = False
-                            else:
-                                seen_defines_classes.setdefault(ns_dc, []).append(
-                                    (ns_iid, foreign_il_origin)
-                                )
-                                foreign_defines_classes.add(ns_dc)
-                                if len(seen_defines_classes[ns_dc]) > 1:
+                                continue
+                            new_interlocks = []
+                            for il in bdef["interlocks"]:
+                                if not isinstance(il, dict):
+                                    errors.append(
+                                        f"{origin_tag} ({foreign_services_path}): bundle {bname!r} interlock must be a mapping"
+                                    )
+                                    bundle_errors = True
+                                    continue
+                                raw_iid = il.get("id")
+                                if not isinstance(raw_iid, str) or not IDENTIFIER_RE.match(raw_iid):
+                                    errors.append(
+                                        f"{origin_tag} ({foreign_services_path}): invalid interlock id {raw_iid!r}"
+                                    )
+                                    bundle_errors = True
+                                    continue
+                                ns_iid = f"{ns}--{raw_iid}"
+                                if len(ns_iid) > MAX_IDENTIFIER_LENGTH:
+                                    errors.append(
+                                        f"{origin_tag} ({foreign_services_path}): namespaced interlock id "
+                                        f"{ns_iid!r} exceeds {MAX_IDENTIFIER_LENGTH} characters"
+                                    )
+                                    bundle_errors = True
+                                    continue
+                                il_where = foreign_doc.where(il)
+                                foreign_il_origin = f"{origin_tag} ({il_where})"
+                                il_valid = True
+                                seen_interlock_ids.setdefault(ns_iid, []).append(foreign_il_origin)
+                                foreign_interlock_ids.add(ns_iid)
+                                if len(seen_interlock_ids[ns_iid]) > 1:
                                     bundle_errors = True
                                     il_valid = False
-                                else:
-                                    il_copy["defines_class"] = ns_dc
-                    if not il_valid:
+
+                                il_copy = copy.deepcopy(il)
+                                il_copy["id"] = ns_iid
+                                if "defines_class" in il and il["defines_class"] is not None:
+                                    raw_dc = il["defines_class"]
+                                    if not isinstance(raw_dc, str) or not INTERLOCK_CLASS_RE.match(raw_dc):
+                                        errors.append(
+                                            f"{il_where}: {origin_tag} invalid interlock defines_class {raw_dc!r}"
+                                        )
+                                        bundle_errors = True
+                                        il_valid = False
+                                    else:
+                                        ns_dc = f"{ns_class_prefix}__{raw_dc}"
+                                        if not INTERLOCK_CLASS_RE.match(ns_dc):
+                                            errors.append(
+                                                f"{il_where}: {origin_tag} namespaced defines_class {ns_dc!r} is invalid"
+                                            )
+                                            bundle_errors = True
+                                            il_valid = False
+                                        else:
+                                            seen_defines_classes.setdefault(ns_dc, []).append(
+                                                (ns_iid, foreign_il_origin)
+                                            )
+                                            foreign_defines_classes.add(ns_dc)
+                                            if len(seen_defines_classes[ns_dc]) > 1:
+                                                bundle_errors = True
+                                                il_valid = False
+                                            else:
+                                                il_copy["defines_class"] = ns_dc
+                                if not il_valid:
+                                    continue
+                                merged_sources[id(il_copy)] = (foreign_services_path, foreign_doc.line_of(il))
+                                new_interlocks.append(il_copy)
+                            b_copy["interlocks"] = new_interlocks
+
+                        merged_bundles[ns_bundle] = b_copy
+                        bundle_origins[ns_bundle] = foreign_bwhere
+                        foreign_bundle_map[bname] = ns_bundle
+
+                    if bundle_errors:
+                        ns_had_error = True
+                    else:
+                        raw_foreign_service_names: set[str] = {
+                            rec["name"]
+                            for rec in fdata["services"]
+                            if isinstance(rec, dict) and isinstance(rec.get("name"), str)
+                        }
+                        for rec in fdata["services"]:
+                            if not isinstance(rec, dict):
+                                errors.append(
+                                    f"{origin_tag} ({foreign_services_path}): service entry must be a mapping"
+                                )
+                                continue
+                            where = foreign_doc.where(rec)
+                            raw_name = rec.get("name")
+                            if not isinstance(raw_name, str) or not IDENTIFIER_RE.match(raw_name):
+                                errors.append(
+                                    f"{where}: {origin_tag} invalid service name {raw_name!r} "
+                                    "(expected bare lowercase kebab identifier without dots)"
+                                )
+                                continue
+                            raw_bundle = rec.get("bundle")
+                            if not isinstance(raw_bundle, str) or raw_bundle not in foreign_bundle_map:
+                                errors.append(
+                                    f"{where}: {origin_tag} service {raw_name!r} references bundle "
+                                    f"{raw_bundle!r}, which is not declared in {foreign_services_path} "
+                                    "(foreign services cannot attach to private bundles)"
+                                )
+                                continue
+
+                            field_errs = _validate_foreign_service_fields(
+                                rec, ns=ns, raw_name=raw_name, where=where
+                            )
+                            if field_errs:
+                                errors.extend(field_errs)
+                                continue
+
+                            rec_copy = copy.deepcopy(rec)
+                            rec_copy["name"] = f"{ns}.{raw_name}"
+                            rec_copy["bundle"] = foreign_bundle_map[raw_bundle]
+                            for hname in rec_copy.get("hosts") or []:
+                                foreign_host_claims.setdefault(hname, []).append((ns, rec_copy["name"], where))
+                            if "depends_on" in rec_copy and rec_copy["depends_on"] is not None:
+                                if not isinstance(rec_copy["depends_on"], list):
+                                    errors.append(
+                                        f"{where}: {origin_tag} service {raw_name!r} depends_on must be a list"
+                                    )
+                                    continue
+                                rewritten_deps: list[str] = []
+                                bad_dep = False
+                                for dep in rec_copy["depends_on"]:
+                                    if not isinstance(dep, str) or not IDENTIFIER_RE.match(dep):
+                                        errors.append(
+                                            f"{where}: {origin_tag} service {raw_name!r} has invalid depends_on target {dep!r}"
+                                        )
+                                        bad_dep = True
+                                        break
+                                    if dep not in raw_foreign_service_names:
+                                        errors.append(
+                                            f"{where}: {origin_tag} service {raw_name!r} depends_on unknown "
+                                            f"foreign service {dep!r} (not declared in {foreign_services_path})"
+                                        )
+                                        bad_dep = True
+                                        break
+                                    rewritten_deps.append(f"{ns}.{dep}")
+                                if bad_dep:
+                                    continue
+                                rec_copy["depends_on"] = rewritten_deps
+
+                            merged_sources[id(rec_copy)] = (foreign_services_path, foreign_doc.line_of(rec))
+                            merged_services.append(rec_copy)
+
+        if foreign_us_doc is not None and foreign_us_path is not None:
+            has_any_user_scope = True
+            us_schema_errs = schemas.errors(USER_SCOPE_SCHEMA, foreign_us_doc.data)
+            if us_schema_errs:
+                for se in us_schema_errs:
+                    errors.append(f"{origin_tag} ({foreign_us_path}): {se}")
+                ns_had_error = True
+            else:
+                fus = foreign_us_doc.data
+                us_bundle_map: dict[str, str] = {}
+                us_bundle_errs = False
+                for bname, bdef in (fus.get("bundles") or {}).items():
+                    ns_bundle = f"{ns}--{bname}"
+                    if len(ns_bundle) > MAX_IDENTIFIER_LENGTH:
+                        errors.append(
+                            f"{origin_tag} ({foreign_us_path}): namespaced user-scope bundle "
+                            f"{ns_bundle!r} exceeds {MAX_IDENTIFIER_LENGTH} characters"
+                        )
+                        us_bundle_errs = True
                         continue
-                    merged_sources[id(il_copy)] = (foreign_services_path, foreign_doc.line_of(il))
-                    new_interlocks.append(il_copy)
-                b_copy["interlocks"] = new_interlocks
+                    bwhere = foreign_us_doc.where(bdef)
+                    if ns_bundle in merged_us_bundles:
+                        existing_where = us_bundle_origins.get(ns_bundle, "<private>")
+                        errors.append(
+                            f"{origin_tag} ({bwhere}): namespaced user-scope bundle {ns_bundle!r} "
+                            f"collides with existing bundle ({existing_where})"
+                        )
+                        us_bundle_errs = True
+                        continue
+                    merged_us_bundles[ns_bundle] = copy.deepcopy(bdef)
+                    us_bundle_origins[ns_bundle] = bwhere
+                    us_bundle_map[bname] = ns_bundle
 
-            merged_bundles[ns_bundle] = b_copy
-            bundle_origins[ns_bundle] = foreign_bwhere
-            foreign_bundle_map[bname] = ns_bundle
+                us_tree_map: dict[str, str] = {}
+                for trec in fus.get("artifact_trees") or []:
+                    twhere = foreign_us_doc.where(trec)
+                    raw_tname = trec["name"]
+                    ns_tname = f"{ns}--{raw_tname}"
+                    if len(ns_tname) > MAX_IDENTIFIER_LENGTH:
+                        errors.append(
+                            f"{twhere}: {origin_tag} namespaced artifact_tree {ns_tname!r} "
+                            f"exceeds {MAX_IDENTIFIER_LENGTH} characters"
+                        )
+                        us_bundle_errs = True
+                        continue
+                    tcopy = copy.deepcopy(trec)
+                    tcopy["name"] = ns_tname
+                    for hname in tcopy.get("hosts") or []:
+                        foreign_host_claims.setdefault(hname, []).append((ns, f"artifact-tree:{ns_tname}", twhere))
+                    merged_us_sources[id(tcopy)] = (foreign_us_path, foreign_us_doc.line_of(trec))
+                    if foreign_us_source is not None:
+                        us_entry_sources[id(tcopy)] = foreign_us_source
+                    merged_us_trees.append(tcopy)
+                    us_tree_map[raw_tname] = ns_tname
 
-        if bundle_errors:
+                if us_bundle_errs:
+                    ns_had_error = True
+                else:
+                    for frec in fus.get("files") or []:
+                        fwhere = foreign_us_doc.where(frec)
+                        fcopy = copy.deepcopy(frec)
+                        if fcopy.get("state") == "present":
+                            rb = fcopy.get("bundle")
+                            if rb not in us_bundle_map:
+                                errors.append(
+                                    f"{fwhere}: {origin_tag} file references bundle {rb!r}, "
+                                    f"which is not declared in {foreign_us_path} "
+                                    "(foreign files cannot attach to private bundles)"
+                                )
+                                continue
+                            fcopy["bundle"] = us_bundle_map[rb]
+                        for hname in fcopy.get("hosts") or []:
+                            lbl = fcopy.get("path") or fcopy.get("home_path") or "<file>"
+                            foreign_host_claims.setdefault(hname, []).append((ns, f"file:{lbl}", fwhere))
+                        merged_us_sources[id(fcopy)] = (foreign_us_path, foreign_us_doc.line_of(frec))
+                        if foreign_us_source is not None:
+                            us_entry_sources[id(fcopy)] = foreign_us_source
+                        merged_us_files.append(fcopy)
+
+                    for srec in fus.get("symlinks") or []:
+                        swhere = foreign_us_doc.where(srec)
+                        scopy = copy.deepcopy(srec)
+                        if scopy.get("state") == "present":
+                            rb = scopy.get("bundle")
+                            if rb not in us_bundle_map:
+                                errors.append(
+                                    f"{swhere}: {origin_tag} symlink references bundle {rb!r}, "
+                                    f"which is not declared in {foreign_us_path} "
+                                    "(foreign symlinks cannot attach to private bundles)"
+                                )
+                                continue
+                            scopy["bundle"] = us_bundle_map[rb]
+                            tgt = scopy.get("target")
+                            if isinstance(tgt, dict) and "tree" in tgt:
+                                raw_tid = tgt["tree"]
+                                if raw_tid not in us_tree_map:
+                                    errors.append(
+                                        f"{swhere}: {origin_tag} symlink references artifact_tree {raw_tid!r}, "
+                                        f"which is not declared in {foreign_us_path} "
+                                        "(foreign symlinks cannot reference private artifact_trees)"
+                                    )
+                                    continue
+                                scopy["target"]["tree"] = us_tree_map[raw_tid]
+                        for hname in scopy.get("hosts") or []:
+                            lbl = scopy.get("path") or scopy.get("home_path") or "<symlink>"
+                            foreign_host_claims.setdefault(hname, []).append((ns, f"symlink:{lbl}", swhere))
+                        merged_us_sources[id(scopy)] = (foreign_us_path, foreign_us_doc.line_of(srec))
+                        if foreign_us_source is not None:
+                            us_entry_sources[id(scopy)] = foreign_us_source
+                        merged_us_symlinks.append(scopy)
+
+                    for lwrec in fus.get("link_writers") or []:
+                        lwwhere = foreign_us_doc.where(lwrec)
+                        lwcopy = copy.deepcopy(lwrec)
+                        for hname in lwcopy.get("hosts") or []:
+                            lbl = lwcopy.get("path") or lwcopy.get("home_path") or "<link-writer>"
+                            foreign_host_claims.setdefault(hname, []).append((ns, f"link-writer:{lbl}", lwwhere))
+                        merged_us_sources[id(lwcopy)] = (foreign_us_path, foreign_us_doc.line_of(lwrec))
+                        merged_us_link_writers.append(lwcopy)
+
+        if ns_had_error:
             continue
-
-        raw_foreign_service_names: set[str] = {
-            rec["name"]
-            for rec in fdata["services"]
-            if isinstance(rec, dict) and isinstance(rec.get("name"), str)
-        }
-        for rec in fdata["services"]:
-            if not isinstance(rec, dict):
-                errors.append(
-                    f"{origin_tag} ({foreign_services_path}): service entry must be a mapping"
-                )
-                continue
-            where = foreign_doc.where(rec)
-            raw_name = rec.get("name")
-            if not isinstance(raw_name, str) or not IDENTIFIER_RE.match(raw_name):
-                errors.append(
-                    f"{where}: {origin_tag} invalid service name {raw_name!r} "
-                    "(expected bare lowercase kebab identifier without dots)"
-                )
-                continue
-            raw_bundle = rec.get("bundle")
-            if not isinstance(raw_bundle, str) or raw_bundle not in foreign_bundle_map:
-                errors.append(
-                    f"{where}: {origin_tag} service {raw_name!r} references bundle "
-                    f"{raw_bundle!r}, which is not declared in {foreign_services_path} "
-                    "(foreign services cannot attach to private bundles)"
-                )
-                continue
-
-            field_errs = _validate_foreign_service_fields(
-                rec, ns=ns, raw_name=raw_name, where=where
-            )
-            if field_errs:
-                errors.extend(field_errs)
-                continue
-
-            rec_copy = copy.deepcopy(rec)
-            rec_copy["name"] = f"{ns}.{raw_name}"
-            rec_copy["bundle"] = foreign_bundle_map[raw_bundle]
-            for hname in rec_copy.get("hosts") or []:
-                foreign_host_claims.setdefault(hname, []).append((ns, rec_copy["name"], where))
-            if "depends_on" in rec_copy and rec_copy["depends_on"] is not None:
-                if not isinstance(rec_copy["depends_on"], list):
-                    errors.append(
-                        f"{where}: {origin_tag} service {raw_name!r} depends_on must be a list"
-                    )
-                    continue
-                rewritten_deps: list[str] = []
-                bad_dep = False
-                for dep in rec_copy["depends_on"]:
-                    if not isinstance(dep, str) or not IDENTIFIER_RE.match(dep):
-                        errors.append(
-                            f"{where}: {origin_tag} service {raw_name!r} has invalid depends_on target {dep!r}"
-                        )
-                        bad_dep = True
-                        break
-                    if dep not in raw_foreign_service_names:
-                        errors.append(
-                            f"{where}: {origin_tag} service {raw_name!r} depends_on unknown "
-                            f"foreign service {dep!r} (not declared in {foreign_services_path})"
-                        )
-                        bad_dep = True
-                        break
-                    rewritten_deps.append(f"{ns}.{dep}")
-                if bad_dep:
-                    continue
-                rec_copy["depends_on"] = rewritten_deps
-
-            merged_sources[id(rec_copy)] = (foreign_services_path, foreign_doc.line_of(rec))
-            merged_services.append(rec_copy)
 
         if ov is not None:
             substituted.append(ns)
@@ -1298,12 +1505,37 @@ def _compose_foreign_inputs(
         lines=dict(model.services.lines),
         sources=merged_sources,
     )
+    merged_us_doc: Document | None = None
+    if has_any_user_scope:
+        merged_us_data: dict[str, Any] = {
+            "contract_version": 1,
+            "domains": merged_us_domains,
+            "bundles": merged_us_bundles,
+        }
+        if merged_us_trees:
+            merged_us_data["artifact_trees"] = merged_us_trees
+        if merged_us_files:
+            merged_us_data["files"] = merged_us_files
+        if merged_us_symlinks:
+            merged_us_data["symlinks"] = merged_us_symlinks
+        if merged_us_link_writers:
+            merged_us_data["link_writers"] = merged_us_link_writers
+        merged_us_doc = Document(
+            path=model.user_scope.path if model.user_scope is not None else model.services.path.parent / "user-scope.yml",
+            data=merged_us_data,
+            lines=dict(model.user_scope.lines) if model.user_scope is not None else {},
+            sources=merged_us_sources,
+        )
+
     composed = SiteModel(
         services=merged_services_doc,
         roles=model.roles,
         launchd_writers=model.launchd_writers,
+        user_scope=merged_us_doc,
+        user_scope_root=model.user_scope_root,
+        user_scope_dir_fd=model.user_scope_dir_fd,
     )
-    return composed, diagnostics, tuple(substituted), tuple(pinned)
+    return composed, diagnostics, tuple(substituted), tuple(pinned), us_entry_sources
 
 
 def _compose_foreign_overrides(
@@ -1316,7 +1548,7 @@ def _compose_foreign_overrides(
     tendcf_root: Path | None,
 ) -> tuple[SiteModel, list[str], tuple[str, ...]]:
     """Backwards-compatible wrapper for override-only composition."""
-    composed, diagnostics, substituted, _ = _compose_foreign_inputs(
+    composed, diagnostics, substituted, _, _ = _compose_foreign_inputs(
         model,
         host,
         overrides,
@@ -1341,7 +1573,7 @@ def compile_host(
 ) -> CompileResult:
     """The whole path for one host. Raises CompileError; never emits a wrong file.
 
-    Renders ONLY `GOAL_FILE_SCHEMA_VERSION` (9); any other `schema_version` is
+    Renders ONLY `GOAL_FILE_SCHEMA_VERSION` (11); any other `schema_version` is
     refused.
     """
     try:
@@ -1356,7 +1588,7 @@ def compile_host(
     if errors and (override_tuple or (site_lock is not None and site_lock.foreign_by_namespace)):
         raise CompileError(errors)
 
-    effective_model, comp_diag, substituted_inputs, pinned_inputs = _compose_foreign_inputs(
+    effective_model, comp_diag, substituted_inputs, pinned_inputs, us_entry_sources = _compose_foreign_inputs(
         model,
         host,
         override_tuple,
@@ -1378,7 +1610,8 @@ def compile_host(
         assert site_lock is not None
         diagnostics.append(
             f"TAINTED (not releasable): dev-only --override-input active "
-            f"({format_overrides_summary(override_tuple)}); substituted foreign services.yml "
+            f"({format_overrides_summary(override_tuple)}); substituted foreign services.yml"
+            f"{'/user-scope.yml' if effective_model.user_scope is not None else ''} "
             f"for [{', '.join(substituted_inputs)}] against site.lock sha256:{site_lock.sha256}"
         )
 
@@ -1402,6 +1635,34 @@ def compile_host(
     errors += errs
     if errors:
         raise CompileError(errors)
+
+    compiled_us = CompiledUserScope()
+    if effective_model.user_scope is not None:
+        default_us_source = UserScopeSource(
+            label="private user-scope",
+            root_dir=effective_model.user_scope_root or effective_model.user_scope.path.parent,
+            root_fd=effective_model.user_scope_dir_fd,
+        )
+        compiled_us, us_errs = compile_user_scope(
+            user_scope_doc=effective_model.user_scope,
+            roles_doc=effective_model.roles,
+            host_name=host.name,
+            host_platform=host.platform,
+            host_supervisor=host.supervisor,
+            host_users=host.users,
+            default_source=default_us_source,
+            entry_sources=us_entry_sources,
+        )
+        diagnostics.extend(compiled_us.diagnostics)
+        errors.extend(us_errs)
+        if errors:
+            raise CompileError(errors)
+        for dom_name, dom_doc in compiled_us.domains.items():
+            if dom_name in doc["domains"]:
+                raise CompileError(
+                    [f"user-scope domain {dom_name!r} collides with an existing goal-file domain"]
+                )
+            doc["domains"][dom_name] = dom_doc
 
     bad = _non_nfc(doc)
     if bad:
@@ -1428,4 +1689,6 @@ def compile_host(
         site_lock_sha256=site_lock.sha256 if site_lock is not None else None,
         substituted_inputs=substituted_inputs,
         pinned_inputs=pinned_inputs,
+        blobs=compiled_us.blobs,
+        trees=compiled_us.trees,
     )

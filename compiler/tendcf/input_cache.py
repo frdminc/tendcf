@@ -48,8 +48,8 @@ import struct
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .lockfile import (
@@ -85,15 +85,19 @@ class InputCacheError(LockfileError):
 
 @dataclass(frozen=True)
 class VerifiedCachedInput:
-    """In-memory foreign `services.yml` bytes bound cryptographically to `locked.tree`."""
+    """In-memory foreign recipe bytes (`services.yml` and/or `user-scope.yml`) bound cryptographically to `locked.tree`."""
 
     namespace: str
     input_name: str
     rev: str
     tree: str
-    services_path: Path
-    services_bytes: bytes
+    services_path: Path | None
+    services_bytes: bytes | None
     ignored_private_files: tuple[str, ...] = ()
+    user_scope_path: Path | None = None
+    user_scope_bytes: bytes | None = None
+    base_rel_prefix: str = ""
+    tree_files: Mapping[str, tuple[int, bytes]] = field(default_factory=dict)
 
 
 def default_input_cache_dir(cache_root: Path | None = None) -> Path:
@@ -358,14 +362,20 @@ def verify_and_read_tree_fd(
     total_bytes = 0
     root_services: tuple[Path, bytes] | None = None
     sub_services: tuple[Path, bytes] | None = None
+    root_user_scope: tuple[Path, bytes] | None = None
+    sub_user_scope: tuple[Path, bytes] | None = None
     wrong_case_root_services: str | None = None
     wrong_case_site_dir: str | None = None
     wrong_case_sub_services: str | None = None
+    wrong_case_root_user_scope: str | None = None
+    wrong_case_sub_user_scope: str | None = None
     ignored_private: list[str] = []
+    captured_files: dict[str, tuple[int, bytes]] = {}
 
     def _walk(cur_fd: int, cur_display: Path, rel_parts: tuple[str, ...]) -> bytes:
-        nonlocal entry_count, total_bytes, root_services, sub_services
+        nonlocal entry_count, total_bytes, root_services, sub_services, root_user_scope, sub_user_scope
         nonlocal wrong_case_root_services, wrong_case_site_dir, wrong_case_sub_services
+        nonlocal wrong_case_root_user_scope, wrong_case_sub_user_scope
 
         if len(rel_parts) > MAX_CACHED_TREE_DEPTH:
             raise InputCacheError(
@@ -432,11 +442,11 @@ def verify_and_read_tree_fd(
             if stat.S_ISDIR(st.st_mode):
                 if rel_parts == () and name.lower() == "site" and name != "site":
                     wrong_case_site_dir = name
-                if rel_parts == () and name == "services.yml":
+                if rel_parts == () and name in ("services.yml", "user-scope.yml"):
                     raise InputCacheError(
                         f"cached input {namespace!r}: {entry_display} is a directory, expected regular file"
                     )
-                if rel_parts == ("site",) and name == "services.yml":
+                if rel_parts == ("site",) and name in ("services.yml", "user-scope.yml"):
                     raise InputCacheError(
                         f"cached input {namespace!r}: {entry_display} is a directory, expected regular file"
                     )
@@ -497,12 +507,18 @@ def verify_and_read_tree_fd(
 
                 blob_digest = _git_blob_digest(raw, hash_fn)
                 entries.append((mode_bytes, name_bytes, blob_digest))
+                rel_str = "/".join((*rel_parts, name))
+                captured_files[rel_str] = (0o755 if mode_bytes == b"100755" else 0o644, raw)
 
                 if rel_parts == ():
                     if name == "services.yml":
                         root_services = (entry_display, raw)
                     elif name.lower() == "services.yml":
                         wrong_case_root_services = name
+                    elif name == "user-scope.yml":
+                        root_user_scope = (entry_display, raw)
+                    elif name.lower() == "user-scope.yml":
+                        wrong_case_root_user_scope = name
                     elif name in FOREIGN_IGNORED_FILES:
                         ignored_private.append(str(entry_display))
                 elif rel_parts == ("site",):
@@ -510,6 +526,10 @@ def verify_and_read_tree_fd(
                         sub_services = (entry_display, raw)
                     elif name.lower() == "services.yml":
                         wrong_case_sub_services = name
+                    elif name == "user-scope.yml":
+                        sub_user_scope = (entry_display, raw)
+                    elif name.lower() == "user-scope.yml":
+                        wrong_case_sub_user_scope = name
                     elif name in FOREIGN_IGNORED_FILES:
                         ignored_private.append(str(entry_display))
             else:
@@ -543,24 +563,64 @@ def verify_and_read_tree_fd(
             f"pinned foreign input {namespace!r} ({display_root / 'site'}): wrong casing "
             f"{wrong_case_sub_services!r}, expected exact 'services.yml'"
         )
+    if wrong_case_root_user_scope is not None:
+        raise InputCacheError(
+            f"pinned foreign input {namespace!r} ({display_root}): wrong casing "
+            f"{wrong_case_root_user_scope!r}, expected exact 'user-scope.yml'"
+        )
+    if wrong_case_sub_user_scope is not None:
+        raise InputCacheError(
+            f"pinned foreign input {namespace!r} ({display_root / 'site'}): wrong casing "
+            f"{wrong_case_sub_user_scope!r}, expected exact 'user-scope.yml'"
+        )
     if root_services is not None and sub_services is not None:
         raise InputCacheError(
             f"pinned foreign input {namespace!r} ({display_root}): ambiguous layout: "
             "found services.yml in both root and site/; keep it in one location"
         )
-    if root_services is not None:
-        chosen_path, chosen_bytes = root_services
-    elif sub_services is not None:
-        chosen_path, chosen_bytes = sub_services
-    else:
+    if root_user_scope is not None and sub_user_scope is not None:
         raise InputCacheError(
-            f"pinned foreign input {namespace!r} ({display_root}): no services.yml found "
-            "(expected <tree>/services.yml or <tree>/site/services.yml)"
+            f"pinned foreign input {namespace!r} ({display_root}): ambiguous layout: "
+            "found user-scope.yml in both root and site/; keep it in one location"
+        )
+    has_any_root = root_services is not None or root_user_scope is not None
+    has_any_sub = sub_services is not None or sub_user_scope is not None
+    if has_any_root and has_any_sub:
+        raise InputCacheError(
+            f"pinned foreign input {namespace!r} ({display_root}): mixed layout: "
+            "keep services.yml and user-scope.yml together in either root or site/"
+        )
+    if not has_any_root and not has_any_sub:
+        raise InputCacheError(
+            f"pinned foreign input {namespace!r} ({display_root}): no services.yml or user-scope.yml found "
+            "(expected <tree>/services.yml, <tree>/user-scope.yml, or under <tree>/site/)"
         )
 
-    if len(chosen_bytes) > MAX_FOREIGN_SERVICES_BYTES:
+    chosen_path: Path | None = None
+    chosen_bytes: bytes | None = None
+    us_path: Path | None = None
+    us_bytes: bytes | None = None
+    base_prefix = ""
+    if has_any_root:
+        if root_services is not None:
+            chosen_path, chosen_bytes = root_services
+        if root_user_scope is not None:
+            us_path, us_bytes = root_user_scope
+    else:
+        base_prefix = "site"
+        if sub_services is not None:
+            chosen_path, chosen_bytes = sub_services
+        if sub_user_scope is not None:
+            us_path, us_bytes = sub_user_scope
+
+    if chosen_bytes is not None and len(chosen_bytes) > MAX_FOREIGN_SERVICES_BYTES:
         raise InputCacheError(
             f"pinned foreign input {namespace!r} ({chosen_path}): services.yml exceeds "
+            f"maximum size of {MAX_FOREIGN_SERVICES_BYTES} bytes"
+        )
+    if us_bytes is not None and len(us_bytes) > MAX_FOREIGN_SERVICES_BYTES:
+        raise InputCacheError(
+            f"pinned foreign input {namespace!r} ({us_path}): user-scope.yml exceeds "
             f"maximum size of {MAX_FOREIGN_SERVICES_BYTES} bytes"
         )
 
@@ -572,6 +632,10 @@ def verify_and_read_tree_fd(
         services_path=chosen_path,
         services_bytes=chosen_bytes,
         ignored_private_files=tuple(sorted(ignored_private)),
+        user_scope_path=us_path,
+        user_scope_bytes=us_bytes,
+        base_rel_prefix=base_prefix,
+        tree_files=captured_files if us_bytes is not None else {},
     )
 
 

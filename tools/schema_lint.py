@@ -101,6 +101,7 @@ EXAMPLES: dict[str, tuple[str, bool]] = {
     "services.yml": ("services.schema.json", False),
     "roles.yml": ("roles.schema.json", False),
     "launchd-writers.yml": ("launchd-writers.schema.json", False),
+    "user-scope.yml": ("user-scope.schema.json", False),
     "site-lock.json": ("site-lock.schema.json", False),
     "site-trust-root.json": ("site-trust-root.schema.json", False),
     "import-verdicts.json": ("import-verdicts.schema.json", False),
