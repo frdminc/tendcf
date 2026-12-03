@@ -3152,6 +3152,181 @@ class V11ReleasePipelineTests(unittest.TestCase):
                 self.assertIn("outside canonical TUF grammar", bg_wf_run.stderr)
                 self.assertFalse((bg_wf_ws / "prior-release-stage").exists())
 
+            # --- PR #161 R6 regressions (M1, M2, L1, L2) ---
+            # Build a small non-empty one-blob store with two numbered root metadata files for M1, M2, L1, L2!
+            r6_store = d / "r6-oneblob-store"
+            shutil.copytree(rel_r1, r6_store / "current")
+            shutil.copy2(hwm_r1, r6_store / "hwm.json")
+            (r6_store / "current" / "1.root.json").write_bytes(b'{"root":1}')
+            (r6_store / "current" / "2.root.json").write_bytes(b'{"root":2}')
+            r6_blob_bytes = b"r6-small-blob-payload"
+            r6_blob_sha = hashlib.sha256(r6_blob_bytes).hexdigest()
+            r6_blob_tpath = f"targets/blobs/sha256-{r6_blob_sha}"
+            (r6_store / "current" / "targets" / "blobs").mkdir(parents=True, exist_ok=True)
+            (r6_store / "current" / r6_blob_tpath).write_bytes(r6_blob_bytes)
+            tdoc_r6 = json.loads((r6_store / "current" / "targets.json").read_text(encoding="utf-8"))
+            tdoc_r6["signed"]["targets"][r6_blob_tpath] = {"length": len(r6_blob_bytes), "hashes": {"sha256": r6_blob_sha}}
+            (r6_store / "current" / "targets.json").write_bytes(_TUF.jcs_bytes(tdoc_r6))
+
+            # R6 L1: Python API rejects max_total_bytes > MAX_PRIOR_STAGE_TOTAL_BYTES and accepts exact ceiling!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "invalid max_total_bytes"):
+                _RP.stage_prior_release_nofollow(
+                    r6_store,
+                    d / "r6-l1-overcap",
+                    max_total_bytes=_RP.MAX_PRIOR_STAGE_TOTAL_BYTES + 1,
+                )
+            self.assertFalse((d / "r6-l1-overcap").exists())
+            r6_max_stage = d / "r6-l1-exactcap"
+            _RP.stage_prior_release_nofollow(
+                r6_store,
+                r6_max_stage,
+                max_total_bytes=_RP.MAX_PRIOR_STAGE_TOTAL_BYTES,
+            )
+            self.assertTrue((r6_max_stage / "current" / r6_blob_tpath).is_file())
+
+            # R6 L2: Non-empty release with 2 numbered roots + targets -> BOTH Python API AND inline workflow
+            # snippet MUST accept exact measured total N and refuse N - 1 with a budget-specific error!
+            exact_r6_bytes = sum(
+                p.stat().st_size for p in r6_max_stage.rglob("*") if p.is_file()
+            )
+            r6_exact_py = d / "r6-l2-exact-py"
+            _RP.stage_prior_release_nofollow(r6_store, r6_exact_py, max_total_bytes=exact_r6_bytes)
+            self.assertTrue((r6_exact_py / "current" / r6_blob_tpath).is_file())
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "exceed|budget"):
+                _RP.stage_prior_release_nofollow(r6_store, d / "r6-l2-under-py", max_total_bytes=exact_r6_bytes - 1)
+            self.assertFalse((d / "r6-l2-under-py").exists())
+
+            wf_exact_code = wf_stage_code.replace(
+                "MAX_STAGE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024",
+                f"MAX_STAGE_TOTAL_BYTES = {exact_r6_bytes}",
+            )
+            wf_under_code = wf_stage_code.replace(
+                "MAX_STAGE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024",
+                f"MAX_STAGE_TOTAL_BYTES = {exact_r6_bytes - 1}",
+            )
+            self.assertNotEqual(wf_exact_code, wf_stage_code)
+            r6_wf_exact_ws = d / "r6-l2-wf-exact"
+            r6_wf_exact_ws.mkdir()
+            shutil.copytree(r6_store, r6_wf_exact_ws / "release-store")
+            r6_wf_exact_run = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", wf_exact_code],
+                cwd=r6_wf_exact_ws,
+                env=wf_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r6_wf_exact_run.returncode, 0, r6_wf_exact_run.stderr)
+            self.assertTrue((r6_wf_exact_ws / "prior-release-stage" / "current" / r6_blob_tpath).is_file())
+
+            r6_wf_under_ws = d / "r6-l2-wf-under"
+            r6_wf_under_ws.mkdir()
+            shutil.copytree(r6_store, r6_wf_under_ws / "release-store")
+            r6_wf_under_run = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", wf_under_code],
+                cwd=r6_wf_under_ws,
+                env=wf_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r6_wf_under_run.returncode, 0)
+            self.assertRegex(r6_wf_under_run.stderr, "exceed|budget")
+            self.assertNotIn("empty signed.targets", r6_wf_under_run.stderr)
+            self.assertFalse((r6_wf_under_ws / "prior-release-stage").exists())
+
+            # R6 M2: Bottom-up directory fsync coverage on EVERY nested directory (current/targets, current/targets/blobs,
+            # current, stage root) AND failed nested directory flush prevents publication!
+            r6_m2_stage = d / "r6-m2-flush-trace"
+            flushed_dir_inodes: set[tuple[int, int]] = set()
+            orig_r6_fsync = _RP._TUF._durable_fsync_fd
+
+            def _record_dir_fsync(fd: int) -> None:
+                st_fd = os.fstat(fd)
+                if (st_fd.st_mode & 0o170000) == 0o040000:
+                    flushed_dir_inodes.add((st_fd.st_dev, st_fd.st_ino))
+                return orig_r6_fsync(fd)
+
+            _RP._TUF._durable_fsync_fd = _record_dir_fsync
+            try:
+                _RP.stage_prior_release_nofollow(r6_store, r6_m2_stage)
+            finally:
+                _RP._TUF._durable_fsync_fd = orig_r6_fsync
+            for expected_dir in (
+                r6_m2_stage,
+                r6_m2_stage / "current",
+                r6_m2_stage / "current" / "targets",
+                r6_m2_stage / "current" / "targets" / "blobs",
+            ):
+                st_d = expected_dir.stat()
+                self.assertIn(
+                    (st_d.st_dev, st_d.st_ino),
+                    flushed_dir_inodes,
+                    f"nested directory {expected_dir} must be durably flushed before publication (R6 M2)",
+                )
+
+            # Inject EIO specifically when flushing nested `blobs` directory -> MUST abort BEFORE publication!
+            r6_m2_fail_stage = d / "r6-m2-nested-eio"
+            orig_tree_fsync = _RP._durable_fsync_tree_dirs_under_fd
+
+            def _fail_nested_blobs_fsync(dir_fd: int, *, label: str) -> None:
+                if label.endswith("/blobs"):
+                    raise _RP.ReleasePipelineError(f"REFUSED: durable directory fsync failed for {label}: simulated EIO")
+                return orig_tree_fsync(dir_fd, label=label)
+
+            _RP._durable_fsync_tree_dirs_under_fd = _fail_nested_blobs_fsync
+            try:
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "durable directory fsync failed.*/blobs"):
+                    _RP.stage_prior_release_nofollow(r6_store, r6_m2_fail_stage)
+                self.assertFalse(r6_m2_fail_stage.exists())
+            finally:
+                _RP._durable_fsync_tree_dirs_under_fd = orig_tree_fsync
+
+            # R6 M1: Post-rename parent-flush EIO + concurrent cleanup unlink EIO on staged blob MUST NOT leave
+            # a partially dismantled public stage, AND immediate retry MUST succeed cleanly!
+            r6_m1_stage = d / "r6-m1-double-eio-stage"
+            orig_m1_rename = os.rename
+            orig_m1_unlink = os.unlink
+            saw_m1_pub = False
+            injected_m1_fsync = False
+            injected_m1_unlink = False
+
+            def _m1_track_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+                nonlocal saw_m1_pub
+                if dst == r6_m1_stage.name:
+                    saw_m1_pub = True
+                return orig_m1_rename(src, dst, *args, **kwargs)
+
+            def _m1_fail_first_post_pub_fsync(fd: int) -> None:
+                nonlocal injected_m1_fsync
+                if saw_m1_pub and not injected_m1_fsync:
+                    injected_m1_fsync = True
+                    raise OSError(_errno.EIO, "simulated post-pub parent fsync EIO")
+                return orig_r6_fsync(fd)
+
+            def _m1_fail_blob_unlink(path_arg: Any, *args: Any, **kwargs: Any) -> None:
+                nonlocal injected_m1_unlink
+                if saw_m1_pub and str(path_arg) == f"sha256-{r6_blob_sha}":
+                    injected_m1_unlink = True
+                    raise OSError(_errno.EIO, "simulated cleanup unlink EIO on blob")
+                return orig_m1_unlink(path_arg, *args, **kwargs)
+
+            os.rename = _m1_track_rename  # type: ignore[assignment]
+            os.unlink = _m1_fail_blob_unlink  # type: ignore[assignment]
+            _RP._TUF._durable_fsync_fd = _m1_fail_first_post_pub_fsync
+            try:
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "durable directory fsync failed after publishing"):
+                    _RP.stage_prior_release_nofollow(r6_store, r6_m1_stage)
+                self.assertTrue(saw_m1_pub and injected_m1_fsync and injected_m1_unlink)
+                # Public name MUST be completely absent (moved back to private sibling BEFORE unlink EIO)!
+                self.assertFalse(r6_m1_stage.exists())
+            finally:
+                os.rename = orig_m1_rename  # type: ignore[assignment]
+                os.unlink = orig_m1_unlink  # type: ignore[assignment]
+                _RP._TUF._durable_fsync_fd = orig_r6_fsync
+            # Immediate retry MUST succeed cleanly!
+            r6_m1_retry = _RP.stage_prior_release_nofollow(r6_store, r6_m1_stage)
+            self.assertEqual(r6_m1_retry["prev_tendcf_rev"], rev1)
+            self.assertTrue((r6_m1_stage / "current" / r6_blob_tpath).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8327,21 +8327,46 @@ def _assert_only_regular_files_under_fd(dir_fd: int, *, label: str) -> None:
             raise ReleasePipelineError(f"REFUSED: non-regular entry {name!r} forbidden inside {label} (M3)")
 
 
+def _durable_fsync_tree_dirs_under_fd(dir_fd: int, *, label: str) -> None:
+    """Durably flush EVERY descendant directory and `dir_fd` in strict bottom-up order under pinned `O_NOFOLLOW` descriptors (PR #161 R6 M2)."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    for name in sorted(os.listdir(dir_fd)):
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            sub_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+            try:
+                _durable_fsync_tree_dirs_under_fd(sub_fd, label=f"{label}/{name}")
+            finally:
+                os.close(sub_fd)
+    try:
+        _TUF._durable_fsync_fd(dir_fd)
+    except OSError as exc:
+        raise ReleasePipelineError(f"REFUSED: durable directory fsync failed for {label}: {exc}") from exc
+
+
 def stage_prior_release_nofollow(
     release_store_dir: Path,
     stage_dir: Path,
     *,
     max_total_bytes: int = MAX_PRIOR_STAGE_TOTAL_BYTES,
 ) -> dict[str, Any]:
-    """Stream ONLY enumerated regular prior-release metadata, listed targets, and HWM under pinned `O_NOFOLLOW | O_NONBLOCK` descriptors (PR #161 R3/R4/R5 H2/M2/M3/L2).
+    """Stream ONLY enumerated regular prior-release metadata, listed targets, and HWM under pinned `O_NOFOLLOW | O_NONBLOCK` descriptors (PR #161 R3-R6).
 
-    Debits every metadata and root file from a shared `remaining_budget` BEFORE reading, refuses empty target maps,
-    applies canonical TUF target grammar and path-specific bounds, streams every target directly into a private sibling
-    staging directory while hashing, rolls back cleanly under `parent_fd` even if the post-rename directory fsync fails
-    (preserving zero output on refusal and clean retries), and publishes `stage_dir` atomically ONLY on full durable success.
+    Debits every metadata and root file from a shared `remaining_budget` BEFORE reading (capped at `MAX_PRIOR_STAGE_TOTAL_BYTES`),
+    refuses empty target maps, applies canonical TUF target grammar and path-specific bounds, streams every target directly
+    into a private sibling staging directory while hashing, flushes every modified descendant directory bottom-up up to the
+    stage root before rename, and on post-rename parent-flush failure atomically moves the public name back to the private
+    sibling before deleting (surfacing any recovery error) so the public namespace is never left partially dismantled.
     """
-    if isinstance(max_total_bytes, bool) or not isinstance(max_total_bytes, int) or max_total_bytes < 1:
-        raise ReleasePipelineError(f"REFUSED: invalid max_total_bytes {max_total_bytes!r}")
+    if (
+        isinstance(max_total_bytes, bool)
+        or not isinstance(max_total_bytes, int)
+        or max_total_bytes < 1
+        or max_total_bytes > MAX_PRIOR_STAGE_TOTAL_BYTES
+    ):
+        raise ReleasePipelineError(
+            f"REFUSED: invalid max_total_bytes {max_total_bytes!r} (must be in [1, {MAX_PRIOR_STAGE_TOTAL_BYTES}])"
+        )
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     store_fd = _open_existing_dir_nofollow(release_store_dir, label="release-store")
 
@@ -8467,7 +8492,9 @@ def stage_prior_release_nofollow(
                         )
                     staged_paths.append(f"current/{tpath}")
                 os.fchmod(tmp_stage_fd, 0o755)
-                _TUF._durable_fsync_fd(tmp_stage_fd)
+                # R6 M2: Flush EVERY modified descendant directory bottom-up (current/targets/blobs, current/targets,
+                # current, and stage root) BEFORE exposing stage_dir via rename!
+                _durable_fsync_tree_dirs_under_fd(tmp_stage_fd, label=f"prior-release-stage({tmp_stage_name})")
             finally:
                 os.close(tmp_stage_fd)
 
@@ -8484,20 +8511,42 @@ def stage_prior_release_nofollow(
             published_leaf = True
             try:
                 _TUF._durable_fsync_fd(parent_fd)
-            except OSError as exc:
+            except OSError as fsync_exc:
+                # R6 M1: Keep the public namespace atomic during rollback — move `leaf_name` BACK to the private
+                # sibling name BEFORE deleting its contents, flush the parent, and surface any recovery error!
+                recovery_errs: list[str] = []
+                moved_back = False
+                try:
+                    os.rename(leaf_name, tmp_stage_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                    moved_back = True
+                    published_leaf = False
+                    stage_created = True
+                except OSError as move_exc:
+                    recovery_errs.append(f"rename-back failed ({move_exc}); publication state of {stage_dir} is uncertain")
+                if moved_back:
+                    try:
+                        _TUF._durable_fsync_fd(parent_fd)
+                    except OSError as rec_fsync_exc:
+                        recovery_errs.append(f"rollback parent fsync failed ({rec_fsync_exc})")
+                    _rmtree_dir_fd(parent_fd, tmp_stage_name)
+                    stage_created = False
+                detail = f"; recovery note: {'; '.join(recovery_errs)}" if recovery_errs else ""
                 raise ReleasePipelineError(
-                    f"REFUSED: durable directory fsync failed after publishing prior-release stage {stage_dir}: {exc}"
-                ) from exc
+                    f"REFUSED: durable directory fsync failed after publishing prior-release stage {stage_dir}: "
+                    f"{fsync_exc}{detail}"
+                ) from fsync_exc
             published_leaf = False
         except BaseException:
             if stage_created:
                 _rmtree_dir_fd(parent_fd, tmp_stage_name)
-            if published_leaf:
-                _rmtree_dir_fd(parent_fd, leaf_name)
+            elif published_leaf:
+                # Never dismantle `leaf_name` in place: attempt atomic rename-back to private sibling first.
                 try:
-                    _TUF._durable_fsync_fd(parent_fd)
+                    os.rename(leaf_name, tmp_stage_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                 except OSError:
                     pass
+                else:
+                    _rmtree_dir_fd(parent_fd, tmp_stage_name)
             raise
         finally:
             os.close(parent_fd)
