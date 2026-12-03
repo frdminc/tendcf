@@ -176,12 +176,57 @@ jobs:
           import hashlib, hmac, json, os, re, stat, sys
           GIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
           ROOT_RE = re.compile(r"^(?:root|[1-9][0-9]*\.root)\.json\Z")
-          MAX_BYTES = 16 * 1024 * 1024
+          SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+          BLOB_RE = re.compile(r"^targets/blobs/sha256-([0-9a-f]{64})\Z")
+          TREE_RE = re.compile(r"^targets/trees/sha256-([0-9a-f]{64})\.tar\Z")
+          MAX_META_BYTES = 16 * 1024 * 1024
+          MAX_BLOB_BYTES = 16 * 1024 * 1024
+          MAX_TREE_BYTES = 512 * 1024 * 1024
+          MAX_TARGET_BYTES = 1024 * 1024 * 1024
+          MAX_STAGE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
           DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-          FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+          FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
           WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
-          def read_reg(root_fd, parts, label):
+          def target_bounds(tpath, meta):
+              if not isinstance(tpath, str) or not tpath.startswith("targets/"):
+                  sys.exit(f"REFUSED: unsafe prior target path {tpath!r}")
+              parts = tuple(tpath.split("/"))
+              if any(not p or p in (".", "..") or "\\" in p or "\x00" in p for p in parts):
+                  sys.exit(f"REFUSED: unsafe prior target path {tpath!r}")
+              if not isinstance(meta, dict):
+                  sys.exit(f"REFUSED: prior targets.json entry {tpath!r} must be an object")
+              dlen = meta.get("length")
+              dsha = (meta.get("hashes") or {}).get("sha256") if isinstance(meta.get("hashes"), dict) else None
+              if isinstance(dlen, bool) or not isinstance(dlen, int):
+                  sys.exit(f"REFUSED: prior target {tpath!r} missing integer length")
+              if not isinstance(dsha, str) or not SHA256_RE.match(dsha):
+                  sys.exit(f"REFUSED: prior target {tpath!r} missing valid sha256")
+              mb = BLOB_RE.match(tpath)
+              if mb is not None:
+                  if dlen < 0 or dlen > MAX_BLOB_BYTES:
+                      sys.exit(f"REFUSED: prior blob {tpath!r} length {dlen} exceeds {MAX_BLOB_BYTES}")
+                  if not hmac.compare_digest(dsha, mb.group(1)):
+                      sys.exit(f"REFUSED: prior blob {tpath!r} sha256 does not match path")
+                  return parts, dlen, dsha
+              mt = TREE_RE.match(tpath)
+              if mt is not None:
+                  if dlen < 1 or dlen > MAX_TREE_BYTES:
+                      sys.exit(f"REFUSED: prior tree {tpath!r} length {dlen} exceeds {MAX_TREE_BYTES}")
+                  if not hmac.compare_digest(dsha, mt.group(1)):
+                      sys.exit(f"REFUSED: prior tree {tpath!r} sha256 does not match path")
+                  return parts, dlen, dsha
+              if tpath == "targets/policy-tree.tar":
+                  if dlen < 1 or dlen > MAX_TARGET_BYTES:
+                      sys.exit(f"REFUSED: prior policy target {tpath!r} length {dlen} exceeds {MAX_TARGET_BYTES}")
+                  return parts, dlen, dsha
+              if tpath.endswith(".goal.json") and len(parts) == 2:
+                  if dlen < 1 or dlen > MAX_META_BYTES:
+                      sys.exit(f"REFUSED: prior goal {tpath!r} length {dlen} exceeds {MAX_META_BYTES}")
+                  return parts, dlen, dsha
+              sys.exit(f"REFUSED: unrecognized prior target path {tpath!r}")
+
+          def read_reg(root_fd, parts, label, max_bytes):
               if not parts or any(not p or p in (".", "..") or "/" in p or "\\" in p or "\x00" in p for p in parts):
                   sys.exit(f"REFUSED: unsafe path {parts!r} for {label}")
               cur = os.dup(root_fd)
@@ -192,22 +237,105 @@ jobs:
                       cur = nxt
                   ffd = os.open(parts[-1], FILE_FLAGS, dir_fd=cur)
                   try:
-                      if not stat.S_ISREG(os.fstat(ffd).st_mode):
+                      st = os.fstat(ffd)
+                      if not stat.S_ISREG(st.st_mode):
                           sys.exit(f"REFUSED: {label} is not a regular file")
+                      if st.st_size > max_bytes:
+                          sys.exit(f"REFUSED: {label} exceeds {max_bytes} bytes")
                       chunks, total = [], 0
                       while True:
                           b = os.read(ffd, 65536)
                           if not b:
                               break
                           total += len(b)
-                          if total > MAX_BYTES:
-                              sys.exit(f"REFUSED: {label} exceeds {MAX_BYTES} bytes")
+                          if total > max_bytes:
+                              sys.exit(f"REFUSED: {label} exceeds {max_bytes} bytes")
                           chunks.append(b)
                       return b"".join(chunks)
                   finally:
                       os.close(ffd)
               finally:
                   os.close(cur)
+
+          def write_bytes_under(dst_root_fd, rel_parts, data):
+              dfd = os.dup(dst_root_fd)
+              try:
+                  for sub in rel_parts[:-1]:
+                      try:
+                          os.mkdir(sub, 0o755, dir_fd=dfd)
+                      except FileExistsError:
+                          pass
+                      nxt = os.open(sub, DIR_FLAGS, dir_fd=dfd)
+                      os.close(dfd)
+                      dfd = nxt
+                  ffd = os.open(rel_parts[-1], WRITE_FLAGS, 0o644, dir_fd=dfd)
+                  try:
+                      view = memoryview(data)
+                      w = 0
+                      while w < len(view):
+                          n = os.write(ffd, view[w:])
+                          if n <= 0:
+                              sys.exit("REFUSED: short write staging prior release")
+                          w += n
+                  finally:
+                      os.close(ffd)
+              finally:
+                  os.close(dfd)
+
+          def stream_copy_target(src_root_fd, src_parts, dst_root_fd, dst_parts, expected_len, expected_sha, label):
+              sfd = os.dup(src_root_fd)
+              dfd = os.dup(dst_root_fd)
+              src_f = -1
+              dst_f = -1
+              try:
+                  for sub in src_parts[:-1]:
+                      nxt = os.open(sub, DIR_FLAGS, dir_fd=sfd)
+                      os.close(sfd)
+                      sfd = nxt
+                  src_f = os.open(src_parts[-1], FILE_FLAGS, dir_fd=sfd)
+                  st = os.fstat(src_f)
+                  if not stat.S_ISREG(st.st_mode):
+                      sys.exit(f"REFUSED: prior target {label} is not a regular file")
+                  if st.st_size != expected_len:
+                      sys.exit(f"REFUSED: prior target {label} size {st.st_size} != declared {expected_len}")
+                  for sub in dst_parts[:-1]:
+                      try:
+                          os.mkdir(sub, 0o755, dir_fd=dfd)
+                      except FileExistsError:
+                          pass
+                      nxt = os.open(sub, DIR_FLAGS, dir_fd=dfd)
+                      os.close(dfd)
+                      dfd = nxt
+                  dst_f = os.open(dst_parts[-1], WRITE_FLAGS, 0o644, dir_fd=dfd)
+                  hasher = hashlib.sha256()
+                  total = 0
+                  while True:
+                      buf = os.read(src_f, 65536)
+                      if not buf:
+                          break
+                      total += len(buf)
+                      if total > expected_len:
+                          sys.exit(f"REFUSED: prior target {label} exceeded declared length while streaming")
+                      hasher.update(buf)
+                      view = memoryview(buf)
+                      w = 0
+                      while w < len(view):
+                          n = os.write(dst_f, view[w:])
+                          if n <= 0:
+                              sys.exit(f"REFUSED: short write staging {label}")
+                          w += n
+                  if total != expected_len:
+                      sys.exit(f"REFUSED: prior target {label} length {total} != declared {expected_len}")
+                  if not hmac.compare_digest(hasher.hexdigest(), expected_sha):
+                      sys.exit(f"REFUSED: prior target {label} sha256 mismatch")
+                  return total
+              finally:
+                  if src_f >= 0:
+                      os.close(src_f)
+                  if dst_f >= 0:
+                      os.close(dst_f)
+                  os.close(sfd)
+                  os.close(dfd)
 
           def assert_no_symlinks(dfd, label):
               for name in sorted(os.listdir(dfd)):
@@ -240,6 +368,7 @@ jobs:
               os.rmdir(name, dir_fd=pfd)
 
           store_fd = os.open("release-store", DIR_FLAGS)
+          cur_fd = -1
           try:
               try:
                   st_cur = os.stat("current", dir_fd=store_fd, follow_symlinks=False)
@@ -252,95 +381,72 @@ jobs:
               if stat.S_ISLNK(st_hwm.st_mode) or not stat.S_ISREG(st_hwm.st_mode):
                   sys.exit("REFUSED: release-store/hwm.json must be a regular non-symlink file (M3)")
               cur_fd = os.open("current", DIR_FLAGS, dir_fd=store_fd)
-              try:
-                  assert_no_symlinks(cur_fd, "release-store/current")
-                  targets_raw = read_reg(cur_fd, ("targets.json",), "release-store/current/targets.json")
-                  tdoc = json.loads(targets_raw.decode("utf-8"))
-                  signed = tdoc.get("signed", {}) if isinstance(tdoc, dict) else {}
-                  custom = signed.get("custom", {}) if isinstance(signed, dict) else {}
-                  prev_rev = custom.get("tendcf_rev")
-                  if not isinstance(prev_rev, str) or not GIT_RE.match(prev_rev) or prev_rev == os.environ["TENDCF_REV"]:
-                      print("||")
-                      raise SystemExit(0)
-                  prev_site_commit = custom.get("site_private_commit")
-                  prev_site_tree = custom.get("site_private_tree")
-                  if not isinstance(prev_site_commit, str) or not GIT_RE.match(prev_site_commit):
-                      sys.exit("REFUSED: prior targets.json missing valid custom.site_private_commit")
-                  if not isinstance(prev_site_tree, str) or not GIT_RE.match(prev_site_tree):
-                      sys.exit("REFUSED: prior targets.json missing valid custom.site_private_tree")
-                  staged = [
-                      (("hwm.json",), read_reg(store_fd, ("hwm.json",), "release-store/hwm.json")),
-                      (("current", "timestamp.json"), read_reg(cur_fd, ("timestamp.json",), "release-store/current/timestamp.json")),
-                      (("current", "snapshot.json"), read_reg(cur_fd, ("snapshot.json",), "release-store/current/snapshot.json")),
-                      (("current", "targets.json"), targets_raw),
-                  ]
-                  for entry in sorted(os.listdir(cur_fd)):
-                      if ROOT_RE.match(entry):
-                          staged.append((("current", entry), read_reg(cur_fd, (entry,), f"release-store/current/{entry}")))
-                  tmap = signed.get("targets", {})
-                  if not isinstance(tmap, dict):
-                      sys.exit("REFUSED: prior targets.json missing signed.targets")
-                  for tpath, meta in sorted(tmap.items()):
-                      if not isinstance(tpath, str) or not tpath.startswith("targets/"):
-                          sys.exit(f"REFUSED: unsafe prior target path {tpath!r}")
-                      parts = tuple(tpath.split("/"))
-                      raw = read_reg(cur_fd, parts, f"release-store/current/{tpath}")
-                      if isinstance(meta, dict):
-                          dlen = meta.get("length")
-                          if isinstance(dlen, int) and not isinstance(dlen, bool) and len(raw) != dlen:
-                              sys.exit(f"REFUSED: prior target {tpath!r} length mismatch")
-                          dsha = (meta.get("hashes") or {}).get("sha256") if isinstance(meta.get("hashes"), dict) else None
-                          if isinstance(dsha, str) and not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), dsha):
-                              sys.exit(f"REFUSED: prior target {tpath!r} sha256 mismatch")
-                      staged.append((("current", *parts), raw))
-              finally:
-                  os.close(cur_fd)
-          finally:
-              os.close(store_fd)
+              assert_no_symlinks(cur_fd, "release-store/current")
+              targets_raw = read_reg(cur_fd, ("targets.json",), "release-store/current/targets.json", MAX_META_BYTES)
+              tdoc = json.loads(targets_raw.decode("utf-8"))
+              signed = tdoc.get("signed", {}) if isinstance(tdoc, dict) else {}
+              custom = signed.get("custom", {}) if isinstance(signed, dict) else {}
+              prev_rev = custom.get("tendcf_rev")
+              if not isinstance(prev_rev, str) or not GIT_RE.match(prev_rev) or prev_rev == os.environ["TENDCF_REV"]:
+                  print("||")
+                  raise SystemExit(0)
+              prev_site_commit = custom.get("site_private_commit")
+              prev_site_tree = custom.get("site_private_tree")
+              if not isinstance(prev_site_commit, str) or not GIT_RE.match(prev_site_commit):
+                  sys.exit("REFUSED: prior targets.json missing valid custom.site_private_commit")
+              if not isinstance(prev_site_tree, str) or not GIT_RE.match(prev_site_tree):
+                  sys.exit("REFUSED: prior targets.json missing valid custom.site_private_tree")
+              meta_staged = [
+                  (("hwm.json",), read_reg(store_fd, ("hwm.json",), "release-store/hwm.json", MAX_META_BYTES)),
+                  (("current", "timestamp.json"), read_reg(cur_fd, ("timestamp.json",), "release-store/current/timestamp.json", MAX_META_BYTES)),
+                  (("current", "snapshot.json"), read_reg(cur_fd, ("snapshot.json",), "release-store/current/snapshot.json", MAX_META_BYTES)),
+                  (("current", "targets.json"), targets_raw),
+              ]
+              for entry in sorted(os.listdir(cur_fd)):
+                  if ROOT_RE.match(entry):
+                      meta_staged.append((("current", entry), read_reg(cur_fd, (entry,), f"release-store/current/{entry}", MAX_META_BYTES)))
+              tmap = signed.get("targets", {})
+              if not isinstance(tmap, dict):
+                  sys.exit("REFUSED: prior targets.json missing signed.targets")
+              declared_total = sum(len(b) for _, b in meta_staged)
+              target_plan = []
+              for tpath, meta in sorted(tmap.items()):
+                  parts, dlen, dsha = target_bounds(tpath, meta)
+                  declared_total += dlen
+                  if declared_total > MAX_STAGE_TOTAL_BYTES:
+                      sys.exit(f"REFUSED: prior-release staged bytes ({declared_total}) exceed cap ({MAX_STAGE_TOTAL_BYTES})")
+                  target_plan.append((tpath, parts, dlen, dsha))
 
-          cwd_fd = os.open(".", DIR_FLAGS)
-          tmp_name = f".prior-release-stage-{os.urandom(8).hex()}"
-          created = False
-          try:
-              os.mkdir(tmp_name, 0o700, dir_fd=cwd_fd)
-              created = True
-              tmp_fd = os.open(tmp_name, DIR_FLAGS, dir_fd=cwd_fd)
-              try:
-                  for rel_parts, data in staged:
-                      dfd = os.dup(tmp_fd)
-                      try:
-                          for sub in rel_parts[:-1]:
-                              try:
-                                  os.mkdir(sub, 0o755, dir_fd=dfd)
-                              except FileExistsError:
-                                  pass
-                              nxt = os.open(sub, DIR_FLAGS, dir_fd=dfd)
-                              os.close(dfd)
-                              dfd = nxt
-                          ffd = os.open(rel_parts[-1], WRITE_FLAGS, 0o644, dir_fd=dfd)
-                          try:
-                              view = memoryview(data)
-                              w = 0
-                              while w < len(view):
-                                  n = os.write(ffd, view[w:])
-                                  if n <= 0:
-                                      sys.exit("REFUSED: short write staging prior release")
-                                  w += n
-                          finally:
-                              os.close(ffd)
-                      finally:
-                          os.close(dfd)
-                  os.fchmod(tmp_fd, 0o755)
-              finally:
-                  os.close(tmp_fd)
-              os.rename(tmp_name, "prior-release-stage", src_dir_fd=cwd_fd, dst_dir_fd=cwd_fd)
+              cwd_fd = os.open(".", DIR_FLAGS)
+              tmp_name = f".prior-release-stage-{os.urandom(8).hex()}"
               created = False
-          except BaseException:
-              if created:
-                  rmtree_fd(cwd_fd, tmp_name)
-              raise
+              try:
+                  os.mkdir(tmp_name, 0o700, dir_fd=cwd_fd)
+                  created = True
+                  tmp_fd = os.open(tmp_name, DIR_FLAGS, dir_fd=cwd_fd)
+                  try:
+                      for rel_parts, data in meta_staged:
+                          write_bytes_under(tmp_fd, rel_parts, data)
+                      copied_total = sum(len(b) for _, b in meta_staged)
+                      for tpath, parts, dlen, dsha in target_plan:
+                          copied_total += stream_copy_target(cur_fd, parts, tmp_fd, ("current", *parts), dlen, dsha, tpath)
+                          if copied_total > MAX_STAGE_TOTAL_BYTES:
+                              sys.exit(f"REFUSED: prior-release streamed bytes ({copied_total}) exceeded cap")
+                      os.fchmod(tmp_fd, 0o755)
+                  finally:
+                      os.close(tmp_fd)
+                  os.rename(tmp_name, "prior-release-stage", src_dir_fd=cwd_fd, dst_dir_fd=cwd_fd)
+                  created = False
+              except BaseException:
+                  if created:
+                      rmtree_fd(cwd_fd, tmp_name)
+                  raise
+              finally:
+                  os.close(cwd_fd)
           finally:
-              os.close(cwd_fd)
+              if cur_fd >= 0:
+                  os.close(cur_fd)
+              os.close(store_fd)
           print(f"{prev_rev}|{prev_site_commit}|{prev_site_tree}")
           ')
           IFS='|' read -r prev_tendcf_rev prev_site_commit prev_site_tree <<< "$prior_meta"

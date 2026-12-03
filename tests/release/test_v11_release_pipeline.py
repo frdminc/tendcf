@@ -290,6 +290,7 @@ class V11ReleasePipelineTests(unittest.TestCase):
             "schema_version": 1,
             "inputs": {
                 "tendcf": {
+                    "type": "git",
                     "url": TENDCF_URL,
                     "ref": "master",
                     "rev": rev,
@@ -1860,6 +1861,16 @@ class V11ReleasePipelineTests(unittest.TestCase):
             self.assertEqual(list(sibling_dir.iterdir()), [], "symlinked sibling directory must remain untouched")
 
             # --- H1: Genuine two-revision fleet promotion (v9@rev1 -> pin-only carry-forward rev1->rev2 -> v9->v11 migration@rev2) ---
+            site_r1_dir = d / "site-r1-pub"
+            site_r2_dir = d / "site-r2-cand"
+            for sdir, lbytes in ((site_r1_dir, lock1_bytes), (site_r2_dir, lock2_bytes)):
+                sdir.mkdir()
+                (sdir / "services.yml").write_text("svc: v1\n", encoding="utf-8")
+                (sdir / "site.lock").write_bytes(lbytes)
+                (sdir / "plugins.toml").write_bytes(pl_p.read_bytes())
+            site_r1_tree = _RP._compute_git_tree_oid_nofollow(site_r1_dir)
+            site_r2_tree = _RP._compute_git_tree_oid_nofollow(site_r2_dir)
+
             lock1_p = d / "site-lock-1.json"
             lock1_p.write_bytes(lock1_bytes)
             ja_r1 = d / "ja-r1"
@@ -1870,6 +1881,7 @@ class V11ReleasePipelineTests(unittest.TestCase):
                 policy_bytes=self.policy_bytes,
                 tendcf_rev=rev1,
                 tendcf_tree=tree1,
+                head_tree=site_r1_tree,
                 run_id="gha-ja-r1",
             )
             bs_r1 = self._write_bootstrap(d / "bs-r1.json", head_commit=HEAD_COMMIT, rev=rev1, tree=tree1, run_id="gha-bp-r1")
@@ -1877,7 +1889,7 @@ class V11ReleasePipelineTests(unittest.TestCase):
                 site_repo=SITE_REPO,
                 base_commit=BASE_COMMIT,
                 head_commit=HEAD_COMMIT,
-                head_tree=HEAD_TREE,
+                head_tree=site_r1_tree,
                 job_b_prime_run_id="gha-bp-r1",
                 expected_job_a_run_id="gha-ja-r1",
                 expected_bootstrap_run_id="gha-bp-r1",
@@ -1898,7 +1910,7 @@ class V11ReleasePipelineTests(unittest.TestCase):
             hr_r1 = self._write_human_review(
                 d / "hr-r1.json",
                 head_commit=HEAD_COMMIT,
-                head_tree=HEAD_TREE,
+                head_tree=site_r1_tree,
                 job_a_run_id="gha-ja-r1",
                 job_b_prime_run_id="gha-bp-r1",
                 preview_sha256=eval_r1.preview_sha256,
@@ -1908,7 +1920,7 @@ class V11ReleasePipelineTests(unittest.TestCase):
                 site_repo=SITE_REPO,
                 approved_head_commit=HEAD_COMMIT,
                 merge_commit=MERGE_COMMIT,
-                merged_tree=HEAD_TREE,
+                merged_tree=site_r1_tree,
                 gate_tools_tendcf_rev=rev1,
                 base_trust_root_path=tr_p,
                 trusted_tuf_root_path=tuf_root_p,
@@ -1935,14 +1947,6 @@ class V11ReleasePipelineTests(unittest.TestCase):
             _TUF.save_high_water_mark(hwm_r1, ver_r1.next_high_water_mark)
 
             # Release 2: genuine two-revision pin-only carry-forward rev1 -> rev2 (tools/ changed!)
-            site_r1_dir = d / "site-r1-pub"
-            site_r2_dir = d / "site-r2-cand"
-            for sdir, lbytes in ((site_r1_dir, lock1_bytes), (site_r2_dir, lock2_bytes)):
-                sdir.mkdir()
-                (sdir / "services.yml").write_text("svc: v1\n", encoding="utf-8")
-                (sdir / "site.lock").write_bytes(lbytes)
-                (sdir / "plugins.toml").write_bytes(pl_p.read_bytes())
-
             ja_r2 = d / "ja-r2-pinonly"
             _RP.carry_forward_pin_only_job_a(
                 previous_release_dir=rel_r1,
@@ -1952,7 +1956,7 @@ class V11ReleasePipelineTests(unittest.TestCase):
                 output_dir=ja_r2,
                 site_repo=SITE_REPO,
                 head_commit=HEAD_COMMIT,
-                head_tree=HEAD_TREE,
+                head_tree=site_r2_tree,
                 job_a_run_id="gha-ja-r2-pin",
                 now=NOW,
             )
@@ -1966,7 +1970,7 @@ class V11ReleasePipelineTests(unittest.TestCase):
                 site_repo=SITE_REPO,
                 base_commit=MERGE_COMMIT,
                 head_commit=HEAD_COMMIT,
-                head_tree=HEAD_TREE,
+                head_tree=site_r2_tree,
                 job_b_prime_run_id="gha-bp-r2-pin",
                 expected_job_a_run_id="gha-ja-r2-pin",
                 gate_tools_tendcf_rev=rev1,
@@ -1993,7 +1997,7 @@ class V11ReleasePipelineTests(unittest.TestCase):
             hr_r2 = self._write_human_review(
                 d / "hr-r2.json",
                 head_commit=HEAD_COMMIT,
-                head_tree=HEAD_TREE,
+                head_tree=site_r2_tree,
                 job_a_run_id="gha-ja-r2-pin",
                 job_b_prime_run_id="gha-bp-r2-pin",
                 preview_sha256=eval_r2.preview_sha256,
@@ -2003,7 +2007,7 @@ class V11ReleasePipelineTests(unittest.TestCase):
                 site_repo=SITE_REPO,
                 approved_head_commit=HEAD_COMMIT,
                 merge_commit=MERGE_COMMIT,
-                merged_tree=HEAD_TREE,
+                merged_tree=site_r2_tree,
                 gate_tools_tendcf_rev=rev1,
                 base_trust_root_path=tr_p,
                 trusted_tuf_root_path=tuf_root_p,
@@ -2214,6 +2218,7 @@ class V11ReleasePipelineTests(unittest.TestCase):
 
             lock_h1_prev_doc = self._lock_doc(rev1, tree1)
             lock_h1_prev_doc["inputs"]["acme"] = {
+                "type": "git",
                 "url": "https://github.com/acme/recipes.git",
                 "ref": "main",
                 "rev": acme_rev1,
@@ -2222,6 +2227,7 @@ class V11ReleasePipelineTests(unittest.TestCase):
             }
             lock_h1_cand_doc = self._lock_doc(rev2, tree2)
             lock_h1_cand_doc["inputs"]["acme"] = {
+                "type": "git",
                 "url": "https://github.com/acme/recipes.git",
                 "ref": "main",
                 "rev": acme_rev2,
@@ -2243,6 +2249,7 @@ class V11ReleasePipelineTests(unittest.TestCase):
             # Trusted B'/B boundary also refuses a tools bump with a second lockfile input added/changed!
             lock_r2_extra_doc = self._lock_doc(rev2, tree2)
             lock_r2_extra_doc["inputs"]["acme"] = {
+                "type": "git",
                 "url": "https://github.com/acme/recipes.git",
                 "ref": "main",
                 "rev": acme_rev2,
@@ -2332,22 +2339,35 @@ class V11ReleasePipelineTests(unittest.TestCase):
                     published_site_tree=pub_site_tree,
                     head_site_tree=c_tree,
                 )
-            # And trusted B' comparing previous_site_root=A vs site_root=C MUST refuse even with carried-forward identical goals!
+            # And trusted B' comparing previous_site_root=A vs site_root=C (bound to real tree c_tree) MUST refuse!
+            ja_r2_h2 = d / "ja-r2-h2"
+            _RP.carry_forward_pin_only_job_a(
+                previous_release_dir=rel_r1,
+                trusted_tuf_root_path=tuf_root_p,
+                previous_hwm_path=hwm_r1,
+                site_lock_path=lock2_p,
+                output_dir=ja_r2_h2,
+                site_repo=SITE_REPO,
+                head_commit=HEAD_COMMIT,
+                head_tree=c_tree,
+                job_a_run_id="gha-ja-r2-h2",
+                now=NOW,
+            )
             with self.assertRaisesRegex(_RP.ReleasePipelineError, "requires a pin-only release"):
                 _RP.run_job_b_prime(
                     site_repo=SITE_REPO,
                     base_commit=MERGE_COMMIT,
                     head_commit=HEAD_COMMIT,
-                    head_tree=HEAD_TREE,
+                    head_tree=c_tree,
                     job_b_prime_run_id="gha-bp-r2-h2",
-                    expected_job_a_run_id="gha-ja-r2-pin",
+                    expected_job_a_run_id="gha-ja-r2-h2",
                     gate_tools_tendcf_rev=rev1,
                     base_trust_root_path=tr_p,
                     trusted_tuf_root_path=tuf_root_p,
                     site_lock_path=lock2_p,
                     previous_site_lock_path=lock1_p,
-                    manifest_path=ja_r2 / "job-a-manifest.json",
-                    artifacts_dir=ja_r2,
+                    manifest_path=ja_r2_h2 / "job-a-manifest.json",
+                    artifacts_dir=ja_r2_h2,
                     output_dir=d / "jbp-r2-h2",
                     attestation_signer=self.att_s,
                     previous_release_version=1,
@@ -2655,6 +2675,236 @@ class V11ReleasePipelineTests(unittest.TestCase):
                 self.assertEqual((rename_dir / "targets" / "x.bin").read_bytes(), b"hello")
             finally:
                 _RP._TUF._durable_fsync_fd = orig_fsync
+
+            # --- PR #161 R4 regressions (H1-H3, M1-M3) ---
+            # R4 H1: Real checked-in compiler-valid site.lock (`type: "git"`) MUST pass _verify_pin_only_site_locks,
+            # while missing or non-"git" type MUST be refused!
+            prod_lock_path = REPO / "docs" / "paper" / "evaluation" / "trace-exercise" / "artifacts" / "site.lock"
+            prod_lock_raw = _TUF.jcs_bytes(json.loads(prod_lock_path.read_text(encoding="utf-8")))
+            prod_lock_doc, _, _ = _RP._parse_site_lock_bytes(prod_lock_raw, label="prod site.lock")
+            _RP._verify_pin_only_site_locks(prod_lock_doc, prod_lock_doc)
+            bad_type_lock = copy.deepcopy(prod_lock_doc)
+            bad_type_lock["inputs"]["tendcf"]["type"] = "tar"
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "type='git'"):
+                _RP._parse_site_lock_bytes(_TUF.jcs_bytes(bad_type_lock), label="bad-type")
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "type='git'"):
+                _RP._verify_pin_only_site_locks(prod_lock_doc, bad_type_lock)
+            missing_type_lock = copy.deepcopy(prod_lock_doc)
+            del missing_type_lock["inputs"]["tendcf"]["type"]
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "type='git'"):
+                _RP._parse_site_lock_bytes(_TUF.jcs_bytes(missing_type_lock), label="missing-type")
+
+            # R4 H3: Omitting or supplying a nonexistent --previous-site-lock on a tools-changing pin MUST refuse!
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "--previous-site-lock matching the published release is required"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=site_r2_tree,
+                    job_b_prime_run_id="gha-bp-r4-h3-omit",
+                    expected_job_a_run_id="gha-ja-r2-pin",
+                    gate_tools_tendcf_rev=rev1,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock2_p,
+                    previous_site_lock_path=None,
+                    manifest_path=ja_r2 / "job-a-manifest.json",
+                    artifacts_dir=ja_r2,
+                    output_dir=d / "jbp-r4-h3-omit",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel_r1,
+                    previous_hwm=ver_r1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    site_root=site_r2_dir,
+                    previous_site_root=site_r1_dir,
+                    pin_repos={"tendcf": tendcf_repo},
+                    ceremony_marker_path=cm_r2,
+                    now=NOW,
+                )
+            with self.assertRaises(_RP.ReleasePipelineError):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=site_r2_tree,
+                    job_b_prime_run_id="gha-bp-r4-h3-missing",
+                    expected_job_a_run_id="gha-ja-r2-pin",
+                    gate_tools_tendcf_rev=rev1,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock2_p,
+                    previous_site_lock_path=d / "nonexistent-prev.lock",
+                    manifest_path=ja_r2 / "job-a-manifest.json",
+                    artifacts_dir=ja_r2,
+                    output_dir=d / "jbp-r4-h3-missing",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel_r1,
+                    previous_hwm=ver_r1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    site_root=site_r2_dir,
+                    previous_site_root=site_r1_dir,
+                    pin_repos={"tendcf": tendcf_repo},
+                    ceremony_marker_path=cm_r2,
+                    now=NOW,
+                )
+
+            # R4 M1: Two identical incomplete directories (even with valid locks copied in!) MUST be refused on Git tree OID mismatch,
+            # and _compute_git_tree_oid_nofollow MUST match real `git rev-parse HEAD^{tree}` byte-for-byte (including sort order)!
+            git_oid_repo = d / "git-oid-parity"
+            git_oid_repo.mkdir()
+            _git(git_oid_repo, "init", "-b", "master")
+            _git(git_oid_repo, "config", "user.email", "test@example.com")
+            _git(git_oid_repo, "config", "user.name", "Test")
+            (git_oid_repo / "foo-bar").write_text("file before dir with dash\n", encoding="utf-8")
+            (git_oid_repo / "foo").mkdir()
+            (git_oid_repo / "foo" / "baz.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            os.chmod(git_oid_repo / "foo" / "baz.sh", 0o755)
+            os.symlink("foo/baz.sh", git_oid_repo / "link-to-baz")
+            _git(git_oid_repo, "add", ".")
+            _git(git_oid_repo, "commit", "-m", "tree parity")
+            real_git_tree = _git(git_oid_repo, "rev-parse", "HEAD^{tree}")
+            self.assertEqual(_RP._compute_git_tree_oid_nofollow(git_oid_repo), real_git_tree)
+
+            inc_prev = d / "inc-prev-site"
+            inc_cand = d / "inc-cand-site"
+            inc_prev.mkdir()
+            inc_cand.mkdir()
+            (inc_prev / "site.lock").write_bytes(lock1_bytes)
+            (inc_cand / "site.lock").write_bytes(lock2_bytes)
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "site_private_tree"):
+                _RP.run_job_b_prime(
+                    site_repo=SITE_REPO,
+                    base_commit=MERGE_COMMIT,
+                    head_commit=HEAD_COMMIT,
+                    head_tree=site_r2_tree,
+                    job_b_prime_run_id="gha-bp-r4-m1-inc",
+                    expected_job_a_run_id="gha-ja-r2-pin",
+                    gate_tools_tendcf_rev=rev1,
+                    base_trust_root_path=tr_p,
+                    trusted_tuf_root_path=tuf_root_p,
+                    site_lock_path=lock2_p,
+                    previous_site_lock_path=lock1_p,
+                    manifest_path=ja_r2 / "job-a-manifest.json",
+                    artifacts_dir=ja_r2,
+                    output_dir=d / "jbp-r4-m1-inc",
+                    attestation_signer=self.att_s,
+                    previous_release_version=1,
+                    previous_release_dir=rel_r1,
+                    previous_hwm=ver_r1.next_high_water_mark,
+                    plugins_toml_path=pl_p,
+                    previous_plugins_toml_path=pl_p,
+                    site_root=inc_cand,
+                    previous_site_root=inc_prev,
+                    pin_repos={"tendcf": tendcf_repo},
+                    ceremony_marker_path=cm_r2,
+                    now=NOW,
+                )
+
+            # R4 M2: Symlinked root directory AND entry type swap between lstat and open MUST be refused!
+            sym_root = d / "sym-site-root"
+            os.symlink(site_r1_dir, sym_root)
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "symlink or non-directory"):
+                _RP._snapshot_site_dir_strict(sym_root)
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "symlink or non-directory"):
+                _RP._compute_git_tree_oid_nofollow(sym_root)
+
+            # Entry type swap TOCTOU simulation: entry lstats as regular file, swapped to a symlink before descriptor-relative open!
+            swap_dir = d / "swap-toctou-dir"
+            swap_dir.mkdir()
+            (swap_dir / "swap.txt").write_text("orig\n", encoding="utf-8")
+            orig_os_open = os.open
+
+            def _swap_before_open(path_arg: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+                if path_arg == "swap.txt" and "dir_fd" in kwargs:
+                    os.unlink("swap.txt", dir_fd=kwargs["dir_fd"])
+                    os.symlink("/etc/hosts", "swap.txt", dir_fd=kwargs["dir_fd"])
+                return orig_os_open(path_arg, flags, *args, **kwargs)
+
+            os.open = _swap_before_open  # type: ignore[assignment]
+            try:
+                with self.assertRaisesRegex(_RP.ReleasePipelineError, "swap.txt.*symlink"):
+                    _RP._snapshot_site_dir_strict(swap_dir)
+            finally:
+                os.open = orig_os_open  # type: ignore[assignment]
+
+            # R4 H2: Valid 17 MiB USTAR tree target (> 16 MiB metadata limit, <= 512 MiB tree limit) MUST stage cleanly
+            # in BOTH stage_prior_release_nofollow AND the exact extracted workflow snippet, while > 16 MiB blob is refused!
+            big_tree_dir = d / "r4-h2-store"
+            shutil.copytree(rel_r1, big_tree_dir / "current")
+            shutil.copy2(hwm_r1, big_tree_dir / "hwm.json")
+            big_payload = b"A" * (17 * 1024 * 1024)
+            big_tar = _build_ustar({"big.bin": (0o644, big_payload)})
+            self.assertGreater(len(big_tar), 16 * 1024 * 1024)
+            big_sha = hashlib.sha256(big_tar).hexdigest()
+            big_tpath = f"targets/trees/sha256-{big_sha}.tar"
+            (big_tree_dir / "current" / "targets" / "trees").mkdir(parents=True, exist_ok=True)
+            (big_tree_dir / "current" / big_tpath).write_bytes(big_tar)
+            tdoc_h2 = json.loads((big_tree_dir / "current" / "targets.json").read_text(encoding="utf-8"))
+            tdoc_h2["signed"]["targets"][big_tpath] = {"length": len(big_tar), "hashes": {"sha256": big_sha}}
+            (big_tree_dir / "current" / "targets.json").write_bytes(_TUF.jcs_bytes(tdoc_h2))
+
+            h2_py_stage = d / "r4-h2-py-stage"
+            h2_py_res = _RP.stage_prior_release_nofollow(big_tree_dir, h2_py_stage)
+            self.assertIn(f"current/{big_tpath}", h2_py_res["staged_files"])
+            self.assertEqual((h2_py_stage / "current" / big_tpath).stat().st_size, len(big_tar))
+
+            h2_wf_ws = d / "r4-h2-wf-ws"
+            h2_wf_ws.mkdir()
+            shutil.copytree(big_tree_dir, h2_wf_ws / "release-store")
+            h2_wf_run = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", wf_stage_code],
+                cwd=h2_wf_ws,
+                env=wf_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(h2_wf_run.returncode, 0, h2_wf_run.stderr)
+            self.assertEqual((h2_wf_ws / "prior-release-stage" / "current" / big_tpath).stat().st_size, len(big_tar))
+
+            # Over-16-MiB blob target MUST be refused by both stagers!
+            over_blob_dir = d / "r4-h2-overblob-store"
+            shutil.copytree(rel_r1, over_blob_dir / "current")
+            shutil.copy2(hwm_r1, over_blob_dir / "hwm.json")
+            over_blob_sha = hashlib.sha256(big_payload).hexdigest()
+            over_blob_tpath = f"targets/blobs/sha256-{over_blob_sha}"
+            (over_blob_dir / "current" / "targets" / "blobs").mkdir(parents=True, exist_ok=True)
+            (over_blob_dir / "current" / over_blob_tpath).write_bytes(big_payload)
+            tdoc_ob = json.loads((over_blob_dir / "current" / "targets.json").read_text(encoding="utf-8"))
+            tdoc_ob["signed"]["targets"][over_blob_tpath] = {"length": len(big_payload), "hashes": {"sha256": over_blob_sha}}
+            (over_blob_dir / "current" / "targets.json").write_bytes(_TUF.jcs_bytes(tdoc_ob))
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "target blob .* outside"):
+                _RP.stage_prior_release_nofollow(over_blob_dir, d / "r4-h2-overblob-out")
+
+            # R4 M3: FIFO at release-store/hwm.json with NO writer MUST fail immediately without blocking!
+            fifo_store = d / "r4-m3-fifo-store"
+            shutil.copytree(rel_r1, fifo_store / "current")
+            os.mkfifo(fifo_store / "hwm.json")
+            import time as _time
+
+            t0 = _time.monotonic()
+            with self.assertRaisesRegex(_RP.ReleasePipelineError, "not a regular file"):
+                _RP.stage_prior_release_nofollow(fifo_store, d / "r4-m3-fifo-out")
+            self.assertLess(_time.monotonic() - t0, 2.0)
+            self.assertFalse((d / "r4-m3-fifo-out").exists())
+
+            fifo_wf_ws = d / "r4-m3-fifo-wf-ws"
+            fifo_wf_ws.mkdir()
+            shutil.copytree(rel_r1, fifo_wf_ws / "release-store" / "current")
+            os.mkfifo(fifo_wf_ws / "release-store" / "hwm.json")
+            fifo_wf_run = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", wf_stage_code],
+                cwd=fifo_wf_ws,
+                env=wf_env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertNotEqual(fifo_wf_run.returncode, 0)
+            self.assertFalse((fifo_wf_ws / "prior-release-stage").exists())
 
 
 if __name__ == "__main__":
