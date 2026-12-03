@@ -45,7 +45,7 @@ import secrets
 import stat
 import tarfile
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -563,12 +563,58 @@ def _read_fd_bounded(fd: int, *, max_bytes: int, label: str) -> bytes:
     return b"".join(chunks)
 
 
+class _BudgetTransaction:
+    """Nestable transaction staging newly charged `ReleaseV11Budget` keys for commit or rollback."""
+
+    def __init__(self, budget: ReleaseV11Budget) -> None:
+        self._budget = budget
+        self._active = False
+        self._start_total = 0
+        self._added_keys: list[str] = []
+
+    def __enter__(self) -> _BudgetTransaction:
+        self._start_total = self._budget.total_bytes
+        self._added_keys = []
+        self._active = True
+        self._budget._tx_stack.append(self)
+        return self
+
+    def rollback(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        if self._budget._tx_stack and self._budget._tx_stack[-1] is self:
+            self._budget._tx_stack.pop()
+        for key in reversed(self._added_keys):
+            self._budget.seen_targets.pop(key, None)
+        self._budget.total_bytes = self._start_total
+        self._added_keys.clear()
+
+    def commit(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        if self._budget._tx_stack and self._budget._tx_stack[-1] is self:
+            self._budget._tx_stack.pop()
+        if self._budget._tx_stack:
+            self._budget._tx_stack[-1]._added_keys.extend(self._added_keys)
+        self._added_keys.clear()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is not None:
+            self.rollback()
+        else:
+            self.commit()
+
+
 class ReleaseV11Budget:
     """Release-scoped deduplicated byte budget for Schema v11 content artifacts (blobs + USTAR trees).
 
     Charged incrementally during `compile_user_scope` BEFORE retaining each newly-discovered
     unique payload or reading subsequent source files, so an over-budget host fails fast
-    without accumulating unbounded bytes or emitting a partial goal file.
+    without accumulating unbounded bytes or emitting a partial goal file. Supports nestable
+    `transaction()` staging so failed host compilation rolls back its charges cleanly without
+    perturbing earlier successful hosts.
     """
 
     def __init__(self, max_total_bytes: int = MAX_RELEASE_V11_TOTAL_BYTES) -> None:
@@ -584,6 +630,11 @@ class ReleaseV11Budget:
         self.max_total_bytes: int = max_total_bytes
         self.total_bytes: int = 0
         self.seen_targets: dict[str, tuple[int, str]] = {}  # target_rel -> (length, sha256_prefixed)
+        self._tx_stack: list[_BudgetTransaction] = []
+
+    def transaction(self) -> _BudgetTransaction:
+        """Return a nestable transaction context that commits on clean exit and rolls back on failure."""
+        return _BudgetTransaction(self)
 
     def charge(self, target_rel: str, length: int, sha256_prefixed: str, *, label: str) -> bool:
         """Verify dedup or charge a new unique artifact against `max_total_bytes`.
@@ -603,6 +654,8 @@ class ReleaseV11Budget:
             )
         self.seen_targets[target_rel] = (length, sha256_prefixed)
         self.total_bytes += length
+        if self._tx_stack:
+            self._tx_stack[-1]._added_keys.append(target_rel)
         return True
 
 
@@ -661,114 +714,83 @@ def read_confined_blob(
             os.close(opened_root)
 
 
-def _atomic_write_rel_under_fd(
-    root_fd: int,
+def _atomic_write_leaf_under_fd(
+    parent_fd: int,
     root_dir: Path,
     relpath: str,
+    leaf: str,
     data: bytes,
     *,
     mode: int = 0o644,
 ) -> None:
-    """Atomically write `data` to `relpath` strictly relative to pinned `root_fd` (`O_NOFOLLOW`)."""
-    if not isinstance(relpath, str) or not relpath or relpath.startswith("/") or "\\" in relpath or "\x00" in relpath:
-        raise OSError(f"refused invalid relative output path {relpath!r}")
-    parts = relpath.split("/")
-    if any(p in ("", ".", "..") for p in parts):
-        raise OSError(f"refused unsafe output path traversal {relpath!r}")
+    """Atomically write `data` to `leaf` inside pinned `parent_fd` with `O_NOFOLLOW`."""
+    try:
+        st_leaf = os.lstat(leaf, dir_fd=parent_fd)
+    except FileNotFoundError:
+        st_leaf = None
+    if st_leaf is not None and (stat.S_ISLNK(st_leaf.st_mode) or stat.S_ISDIR(st_leaf.st_mode)):
+        raise OSError(f"refused preexisting symlink or directory target {relpath!r} under {root_dir}")
 
-    dir_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
+    create_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
-    cur_fd = os.dup(root_fd)
+    tmp_name: str | None = None
+    tmp_fd = -1
+    for _ in range(16):
+        cand = f".{leaf}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        try:
+            tmp_fd = os.open(cand, create_flags, 0o600, dir_fd=parent_fd)
+            tmp_name = cand
+            break
+        except FileExistsError:
+            continue
+    if tmp_fd < 0 or tmp_name is None:
+        raise OSError(f"unable to allocate unique temporary file for {relpath!r} under {root_dir}")
+
     try:
-        for comp in parts[:-1]:
-            try:
-                nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
-            except FileNotFoundError:
-                try:
-                    os.mkdir(comp, 0o755, dir_fd=cur_fd)
-                except FileExistsError:
-                    pass
-                nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
-            except OSError as exc:
-                raise OSError(
-                    f"refused symlink or non-directory output component {comp!r} under {root_dir}: {exc}"
-                ) from exc
-            os.close(cur_fd)
-            cur_fd = nxt_fd
-
-        leaf = parts[-1]
-        try:
-            st_leaf = os.lstat(leaf, dir_fd=cur_fd)
-        except FileNotFoundError:
-            st_leaf = None
-        if st_leaf is not None and (stat.S_ISLNK(st_leaf.st_mode) or stat.S_ISDIR(st_leaf.st_mode)):
-            raise OSError(f"refused preexisting symlink or directory target {relpath!r} under {root_dir}")
-
-        create_flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        tmp_name: str | None = None
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(tmp_fd, view[written:])
+            if n <= 0:
+                raise OSError("short write returning 0 bytes")
+            written += n
+        os.fchmod(tmp_fd, mode)
+        os.fsync(tmp_fd)
+        os.close(tmp_fd)
         tmp_fd = -1
-        for _ in range(16):
-            cand = f".{leaf}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
-            try:
-                tmp_fd = os.open(cand, create_flags, 0o600, dir_fd=cur_fd)
-                tmp_name = cand
-                break
-            except FileExistsError:
-                continue
-        if tmp_fd < 0 or tmp_name is None:
-            raise OSError(f"unable to allocate unique temporary file for {relpath!r} under {root_dir}")
-
+        os.rename(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        tmp_name = None
         try:
-            view = memoryview(data)
-            written = 0
-            while written < len(view):
-                n = os.write(tmp_fd, view[written:])
-                if n <= 0:
-                    raise OSError("short write returning 0 bytes")
-                written += n
-            os.fchmod(tmp_fd, mode)
-            os.fsync(tmp_fd)
-            os.close(tmp_fd)
-            tmp_fd = -1
-            os.rename(tmp_name, leaf, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
-            tmp_name = None
+            os.fsync(parent_fd)
+        except OSError:
+            pass
+    except BaseException:
+        if tmp_fd >= 0:
             try:
-                os.fsync(cur_fd)
+                os.close(tmp_fd)
             except OSError:
                 pass
-        except BaseException:
-            if tmp_fd >= 0:
-                try:
-                    os.close(tmp_fd)
-                except OSError:
-                    pass
-            if tmp_name is not None:
-                try:
-                    os.unlink(tmp_name, dir_fd=cur_fd)
-                except OSError:
-                    pass
-            raise
-    finally:
-        os.close(cur_fd)
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        raise
 
 
 class PinnedOutputDir:
-    """Single-root-fd output writer ensuring an entire emission batch targets one directory inode."""
+    """Single-batch output writer pinning the root and every created/used target subdirectory inode."""
 
     def __init__(self, root_dir: Path) -> None:
         self.root_dir = root_dir
         self._root_fd: int | None = None
         self._root_stat: os.stat_result | None = None
+        self._dir_fds: dict[tuple[str, ...], tuple[int, os.stat_result]] = {}
 
     def __enter__(self) -> PinnedOutputDir:
         dir_flags = (
@@ -797,15 +819,60 @@ class PinnedOutputDir:
             raise
         self._root_fd = fd
         self._root_stat = fst
+        self._dir_fds = {}
         return self
+
+    def _ensure_parent_fd(self, parent_parts: tuple[str, ...]) -> int:
+        if self._root_fd is None:
+            raise OSError("PinnedOutputDir is not open")
+        if not parent_parts:
+            return self._root_fd
+        cached = self._dir_fds.get(parent_parts)
+        if cached is not None:
+            return cached[0]
+        pfd = self._ensure_parent_fd(parent_parts[:-1])
+        comp = parent_parts[-1]
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            child_fd = os.open(comp, dir_flags, dir_fd=pfd)
+        except FileNotFoundError:
+            try:
+                os.mkdir(comp, 0o755, dir_fd=pfd)
+            except FileExistsError:
+                pass
+            child_fd = os.open(comp, dir_flags, dir_fd=pfd)
+        except OSError as exc:
+            raise OSError(
+                f"refused symlink or non-directory output component {comp!r} under {self.root_dir}: {exc}"
+            ) from exc
+        try:
+            fst = os.fstat(child_fd)
+            if not stat.S_ISDIR(fst.st_mode):
+                raise OSError(f"refused non-directory output component {comp!r} under {self.root_dir}")
+        except BaseException:
+            os.close(child_fd)
+            raise
+        self._dir_fds[parent_parts] = (child_fd, fst)
+        return child_fd
 
     def write_rel(self, relpath: str, data: bytes, *, mode: int = 0o644) -> None:
         if self._root_fd is None:
             raise OSError("PinnedOutputDir is not open")
-        _atomic_write_rel_under_fd(self._root_fd, self.root_dir, relpath, data, mode=mode)
+        if not isinstance(relpath, str) or not relpath or relpath.startswith("/") or "\\" in relpath or "\x00" in relpath:
+            raise OSError(f"refused invalid relative output path {relpath!r}")
+        parts = relpath.split("/")
+        if any(p in ("", ".", "..") for p in parts):
+            raise OSError(f"refused unsafe output path traversal {relpath!r}")
+        parent_fd = self._ensure_parent_fd(tuple(parts[:-1]))
+        _atomic_write_leaf_under_fd(parent_fd, self.root_dir, relpath, parts[-1], data, mode=mode)
 
     def verify_root_unchanged(self) -> None:
-        """Fail closed if `self.root_dir` no longer resolves (nofollow) to the pinned directory inode."""
+        """Fail closed if `self.root_dir` or any pinned target subdirectory changed identity."""
         if self._root_fd is None or self._root_stat is None:
             raise OSError("PinnedOutputDir is not open")
         try:
@@ -822,8 +889,33 @@ class PinnedOutputDir:
             raise OSError(
                 f"output directory {self.root_dir} changed identity during batch write (refused split output)"
             )
+        for prefix_parts in sorted(self._dir_fds.keys(), key=lambda t: (len(t), t)):
+            _, expected_st = self._dir_fds[prefix_parts]
+            parent_fd = self._root_fd if len(prefix_parts) == 1 else self._dir_fds[prefix_parts[:-1]][0]
+            comp = prefix_parts[-1]
+            rel_dir = "/".join(prefix_parts)
+            try:
+                sub_st = os.lstat(comp, dir_fd=parent_fd)
+            except OSError as exc:
+                raise OSError(
+                    f"output subdirectory {rel_dir!r} under {self.root_dir} is no longer accessible after batch write: {exc}"
+                ) from exc
+            if stat.S_ISLNK(sub_st.st_mode) or not stat.S_ISDIR(sub_st.st_mode):
+                raise OSError(
+                    f"output subdirectory {rel_dir!r} under {self.root_dir} was replaced by a symlink or non-directory during batch write"
+                )
+            if not os.path.samestat(sub_st, expected_st):
+                raise OSError(
+                    f"output subdirectory {rel_dir!r} under {self.root_dir} changed identity during batch write (refused split output)"
+                )
 
     def close(self) -> None:
+        for fd, _ in list(self._dir_fds.values()):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._dir_fds.clear()
         if self._root_fd is not None:
             fd = self._root_fd
             self._root_fd = None
@@ -900,6 +992,30 @@ def _check_ustar_name_fits(arcname: str, *, label: str) -> None:
             f"{label}: archive member path {arcname!r} ({len(enc)} UTF-8 bytes) exceeds POSIX USTAR "
             "prefix[155]/name[100] limits (PAX/GNU extended headers are forbidden in Schema v11 artifact-trees)"
         )
+
+
+class _BoundedBytesIO(io.BytesIO):
+    """BytesIO writer that refuses writes exceeding `max_bytes` before allocating oversized buffers."""
+
+    def __init__(self, *, max_bytes: int, label: str) -> None:
+        super().__init__()
+        self._max_bytes = max_bytes
+        self._label = label
+
+    def write(self, b: Any) -> int:
+        view = memoryview(b)
+        if self.tell() + view.nbytes > self._max_bytes:
+            raise UserScopeError(
+                f"{self._label}: serialized USTAR archive exceeds maximum {self._max_bytes} bytes"
+            )
+        return super().write(view)
+
+
+def _predict_ustar_archive_bytes(dir_count: int, file_sizes: Iterable[int]) -> int:
+    """Compute the exact byte length of a `tarfile.USTAR_FORMAT` archive (including 10 KiB record padding)."""
+    raw = (dir_count * 512) + sum(512 + ((sz + 511) // 512) * 512 for sz in file_sizes) + 1024
+    rem = raw % tarfile.RECORDSIZE
+    return raw + (tarfile.RECORDSIZE - rem) if rem else raw
 
 
 def _build_ustar_from_entries(
@@ -981,7 +1097,15 @@ def _build_ustar_from_entries(
     if total_members > MAX_TREE_MEMBERS:
         raise UserScopeError(f"{label}: artifact-tree has {total_members} members (max {MAX_TREE_MEMBERS})")
 
-    buf = io.BytesIO()
+    predicted_bytes = _predict_ustar_archive_bytes(
+        len(all_dirs), (len(payload) for _, payload in sanitized_files.values())
+    )
+    if predicted_bytes < 1024 or predicted_bytes > eff_max_archive:
+        raise UserScopeError(
+            f"{label}: serialized USTAR archive length {predicted_bytes} is out of bounds [1024, {eff_max_archive}]"
+        )
+
+    buf = _BoundedBytesIO(max_bytes=eff_max_archive, label=label)
     with tarfile.open(fileobj=buf, mode="w:", format=tarfile.USTAR_FORMAT) as tf:
         # Emit all directories sorted by UTF-8 bytes, then all regular files sorted by UTF-8 bytes.
         for drel in sorted(all_dirs, key=lambda s: _utf8_sort_key(s, label=label)):
@@ -1508,345 +1632,364 @@ def compile_user_scope(
 
     compiled_blobs: dict[str, bytes] = {}
     compiled_trees: dict[str, bytes] = {}
-    built_trees_by_dom: dict[tuple[str, str], tuple[BuiltArtifactTree, str, str]] = {}
+    tree_members_by_digest: dict[str, frozenset[str]] = {}
+    built_trees_by_dom: dict[tuple[str, str], tuple[str, str, str]] = {}  # (dom, tname) -> (tkey, where, tree_origin)
 
-    # 1. Build artifact-trees first so symlink target.relpath can be verified against real archive members.
-    for rec, where, src in sel_trees:
-        tname = rec["name"]
-        dom = rec["domain"]
-        tree_origin = origins_map.get(id(rec), "private")
-        cov = _require_domain(dom, where=where, item_label=f"artifact_tree {tname!r}")
-        if cov is None:
-            continue
-        if (dom, tname) in built_trees_by_dom:
-            prev_where = built_trees_by_dom[(dom, tname)][1]
-            errors.append(
-                f"{where}: duplicate artifact_tree name {tname!r} in domain {dom!r} "
-                f"(already declared at {prev_where})"
-            )
-            continue
-        if src is None:
-            errors.append(f"{where}: artifact_tree {tname!r} has no source root to read {rec['source_dir']!r}")
-            continue
-        try:
-            built = build_deterministic_artifact_tree_tar(
-                src,
-                rec["source_dir"],
-                label=f"{where} artifact_tree {tname!r}",
-                max_archive_bytes=(budget.max_total_bytes if budget is not None else MAX_TREE_ARCHIVE_BYTES),
-            )
-        except UserScopeError as exc:
-            errors.append(str(exc))
-            if budget is not None:
-                return CompiledUserScope(diagnostics=diagnostics), errors
-            continue
-        tkey = f"targets/trees/sha256-{built.sha256_hex}.tar"
-        if budget is not None:
+    budget_tx = budget.transaction() if budget is not None else None
+    if budget_tx is not None:
+        budget_tx.__enter__()
+    try:
+        # 1. Build artifact-trees first so symlink target.relpath can be verified against real archive members.
+        for rec, where, src in sel_trees:
+            tname = rec["name"]
+            dom = rec["domain"]
+            tree_origin = origins_map.get(id(rec), "private")
+            cov = _require_domain(dom, where=where, item_label=f"artifact_tree {tname!r}")
+            if cov is None:
+                continue
+            if (dom, tname) in built_trees_by_dom:
+                prev_where = built_trees_by_dom[(dom, tname)][1]
+                errors.append(
+                    f"{where}: duplicate artifact_tree name {tname!r} in domain {dom!r} "
+                    f"(already declared at {prev_where})"
+                )
+                continue
+            if src is None:
+                errors.append(f"{where}: artifact_tree {tname!r} has no source root to read {rec['source_dir']!r}")
+                continue
             try:
-                is_new = budget.charge(
-                    tkey, built.total_bytes, built.sha256_prefixed, label=f"{where} artifact_tree {tname!r}"
+                built = build_deterministic_artifact_tree_tar(
+                    src,
+                    rec["source_dir"],
+                    label=f"{where} artifact_tree {tname!r}",
+                    max_archive_bytes=(budget.max_total_bytes if budget is not None else MAX_TREE_ARCHIVE_BYTES),
                 )
             except UserScopeError as exc:
                 errors.append(str(exc))
-                return CompiledUserScope(diagnostics=diagnostics), errors
-            if is_new:
-                compiled_trees[tkey] = built.tar_bytes
-        else:
-            prev_bytes = compiled_trees.get(tkey)
-            if prev_bytes is not None and prev_bytes != built.tar_bytes:
-                errors.append(f"{where}: SHA-256 collision on artifact-tree target {tkey}")
+                if budget is not None:
+                    return CompiledUserScope(diagnostics=diagnostics), errors
                 continue
-            compiled_trees[tkey] = built.tar_bytes
-        built_trees_by_dom[(dom, tname)] = (built, where, tree_origin)
-        domain_buckets[dom].setdefault("artifact-tree", {})[tname] = {
-            "state": "present",
-            "sha256": built.sha256_prefixed,
-            "file_count": built.file_count,
-            "total_bytes": built.total_bytes,
-        }
-
-    # Track all managed destinations and link-writers for global Darwin-key conflict proofs.
-    managed_records: list[tuple[str, str, str, str, str]] = []  # (norm_key, raw_path, dom, kind, where)
-    link_writer_records: list[tuple[str, str, str]] = []  # (raw_key, dom, where)
-
-    # 2. Compile file entries (present + absent tombstones).
-    for rec, where, src in sel_files:
-        state = rec["state"]
-        dom = rec["domain"]
-        cov = _require_domain(dom, where=where, item_label=f"file ({where})")
-        if cov is None:
-            continue
-        dest, owner, group, derr = _resolve_dest_and_owner(
-            rec,
-            kind_label="file",
-            where=where,
-            host_name=host_name,
-            host_users=host_users,
-            need_owner_group=(state == "present"),
-        )
-        if derr is not None:
-            errors.append(derr)
-            continue
-        assert dest is not None
-        managed_records.append((darwin_norm_key(dest), dest, dom, "file", where))
-
-        if state == "absent":
-            domain_buckets[dom].setdefault("file", {})[dest] = {"state": "absent"}
-            continue
-
-        bundle = rec["bundle"]
-        if not _require_bundle(bundle, dom, where=where, item_label=f"file {dest!r}"):
-            continue
-        mode = rec["mode"]
-        if not isinstance(mode, str) or not FILE_MODE_RE.match(mode):
-            errors.append(f"{where}: file {dest!r} mode {mode!r} must match ^0[0-7]{{3}}$")
-            continue
-        cp = rec["conflict_policy"]
-        if cp not in VALID_CONFLICT_POLICIES:
-            errors.append(f"{where}: file {dest!r} invalid conflict_policy {cp!r}")
-            continue
-        if src is None:
-            errors.append(f"{where}: file {dest!r} has no source root to read {rec['source']!r}")
-            continue
-        try:
-            raw_blob = read_confined_blob(
-                src,
-                rec["source"],
-                label=f"{where} file {dest!r}",
-                max_bytes=(budget.max_total_bytes if budget is not None else MAX_FILE_BLOB_BYTES),
-            )
-        except UserScopeError as exc:
-            errors.append(str(exc))
+            tkey = f"targets/trees/sha256-{built.sha256_hex}.tar"
             if budget is not None:
-                return CompiledUserScope(diagnostics=diagnostics), errors
-            continue
-        blob_hex = hashlib.sha256(raw_blob).hexdigest()
-        bkey = f"targets/blobs/sha256-{blob_hex}"
-        if budget is not None:
+                try:
+                    is_new = budget.charge(
+                        tkey, built.total_bytes, built.sha256_prefixed, label=f"{where} artifact_tree {tname!r}"
+                    )
+                except UserScopeError as exc:
+                    errors.append(str(exc))
+                    return CompiledUserScope(diagnostics=diagnostics), errors
+                if is_new:
+                    compiled_trees[tkey] = built.tar_bytes
+            else:
+                prev_bytes = compiled_trees.get(tkey)
+                if prev_bytes is not None and prev_bytes != built.tar_bytes:
+                    errors.append(f"{where}: SHA-256 collision on artifact-tree target {tkey}")
+                    continue
+                if prev_bytes is None:
+                    compiled_trees[tkey] = built.tar_bytes
+            tree_members_by_digest.setdefault(tkey, built.member_paths)
+            built_trees_by_dom[(dom, tname)] = (tkey, where, tree_origin)
+            domain_buckets[dom].setdefault("artifact-tree", {})[tname] = {
+                "state": "present",
+                "sha256": built.sha256_prefixed,
+                "file_count": built.file_count,
+                "total_bytes": built.total_bytes,
+            }
+            del built
+
+        # Track all managed destinations and link-writers for global Darwin-key conflict proofs.
+        managed_records: list[tuple[str, str, str, str, str]] = []  # (norm_key, raw_path, dom, kind, where)
+        link_writer_records: list[tuple[str, str, str]] = []  # (raw_key, dom, where)
+
+        # 2. Compile file entries (present + absent tombstones).
+        for rec, where, src in sel_files:
+            state = rec["state"]
+            dom = rec["domain"]
+            cov = _require_domain(dom, where=where, item_label=f"file ({where})")
+            if cov is None:
+                continue
+            dest, owner, group, derr = _resolve_dest_and_owner(
+                rec,
+                kind_label="file",
+                where=where,
+                host_name=host_name,
+                host_users=host_users,
+                need_owner_group=(state == "present"),
+            )
+            if derr is not None:
+                errors.append(derr)
+                continue
+            assert dest is not None
+            managed_records.append((darwin_norm_key(dest), dest, dom, "file", where))
+
+            if state == "absent":
+                domain_buckets[dom].setdefault("file", {})[dest] = {"state": "absent"}
+                continue
+
+            bundle = rec["bundle"]
+            if not _require_bundle(bundle, dom, where=where, item_label=f"file {dest!r}"):
+                continue
+            mode = rec["mode"]
+            if not isinstance(mode, str) or not FILE_MODE_RE.match(mode):
+                errors.append(f"{where}: file {dest!r} mode {mode!r} must match ^0[0-7]{{3}}$")
+                continue
+            cp = rec["conflict_policy"]
+            if cp not in VALID_CONFLICT_POLICIES:
+                errors.append(f"{where}: file {dest!r} invalid conflict_policy {cp!r}")
+                continue
+            if src is None:
+                errors.append(f"{where}: file {dest!r} has no source root to read {rec['source']!r}")
+                continue
             try:
-                is_new = budget.charge(
-                    bkey, len(raw_blob), f"sha256:{blob_hex}", label=f"{where} file {dest!r}"
+                raw_blob = read_confined_blob(
+                    src,
+                    rec["source"],
+                    label=f"{where} file {dest!r}",
+                    max_bytes=(budget.max_total_bytes if budget is not None else MAX_FILE_BLOB_BYTES),
                 )
             except UserScopeError as exc:
                 errors.append(str(exc))
-                return CompiledUserScope(diagnostics=diagnostics), errors
-            if is_new:
-                compiled_blobs[bkey] = raw_blob
-        else:
-            prev_b = compiled_blobs.get(bkey)
-            if prev_b is not None and prev_b != raw_blob:
-                errors.append(f"{where}: SHA-256 collision on blob target {bkey}")
+                if budget is not None:
+                    return CompiledUserScope(diagnostics=diagnostics), errors
                 continue
-            compiled_blobs[bkey] = raw_blob
-        assert owner is not None and group is not None
-        domain_buckets[dom].setdefault("file", {})[dest] = {
-            "state": "present",
-            "bundle": bundle,
-            "owner": owner,
-            "group": group,
-            "mode": mode,
-            "content": {
-                "blob": {
-                    "sha256": f"sha256:{blob_hex}",
-                    "size_bytes": len(raw_blob),
-                }
-            },
-            "conflict_policy": cp,
-        }
+            blob_hex = hashlib.sha256(raw_blob).hexdigest()
+            bkey = f"targets/blobs/sha256-{blob_hex}"
+            if budget is not None:
+                try:
+                    is_new = budget.charge(
+                        bkey, len(raw_blob), f"sha256:{blob_hex}", label=f"{where} file {dest!r}"
+                    )
+                except UserScopeError as exc:
+                    errors.append(str(exc))
+                    return CompiledUserScope(diagnostics=diagnostics), errors
+                if is_new:
+                    compiled_blobs[bkey] = raw_blob
+            else:
+                prev_b = compiled_blobs.get(bkey)
+                if prev_b is not None and prev_b != raw_blob:
+                    errors.append(f"{where}: SHA-256 collision on blob target {bkey}")
+                    continue
+                if prev_b is None:
+                    compiled_blobs[bkey] = raw_blob
+            assert owner is not None and group is not None
+            domain_buckets[dom].setdefault("file", {})[dest] = {
+                "state": "present",
+                "bundle": bundle,
+                "owner": owner,
+                "group": group,
+                "mode": mode,
+                "content": {
+                    "blob": {
+                        "sha256": f"sha256:{blob_hex}",
+                        "size_bytes": len(raw_blob),
+                    }
+                },
+                "conflict_policy": cp,
+            }
 
-    # 3. Compile symlink entries (present + absent tombstones) & verify tree references + relpath membership.
-    referenced_trees: set[tuple[str, str]] = set()
-    for rec, where, _ in sel_symlinks:
-        state = rec["state"]
-        dom = rec["domain"]
-        cov = _require_domain(dom, where=where, item_label=f"symlink ({where})")
-        if cov is None:
-            continue
-        dest, owner, group, derr = _resolve_dest_and_owner(
-            rec,
-            kind_label="symlink",
-            where=where,
-            host_name=host_name,
-            host_users=host_users,
-            need_owner_group=(state == "present"),
-        )
-        if derr is not None:
-            errors.append(derr)
-            continue
-        assert dest is not None
-        managed_records.append((darwin_norm_key(dest), dest, dom, "symlink", where))
-
-        if state == "absent":
-            domain_buckets[dom].setdefault("symlink", {})[dest] = {"state": "absent"}
-            continue
-
-        bundle = rec["bundle"]
-        if not _require_bundle(bundle, dom, where=where, item_label=f"symlink {dest!r}"):
-            continue
-        cp = rec["conflict_policy"]
-        if cp not in VALID_CONFLICT_POLICIES:
-            errors.append(f"{where}: symlink {dest!r} invalid conflict_policy {cp!r}")
-            continue
-        target = rec["target"]
-        rendered_target: dict[str, Any]
-        if "tree" in target:
-            tid = target["tree"]
-            relpath = target["relpath"]
-            rerr = validate_rel_path(relpath, label=f"{where} symlink {dest!r} target.relpath")
-            if rerr is not None:
-                errors.append(rerr)
+        # 3. Compile symlink entries (present + absent tombstones) & verify tree references + relpath membership.
+        referenced_trees: set[tuple[str, str]] = set()
+        for rec, where, _ in sel_symlinks:
+            state = rec["state"]
+            dom = rec["domain"]
+            cov = _require_domain(dom, where=where, item_label=f"symlink ({where})")
+            if cov is None:
                 continue
-            built_entry = built_trees_by_dom.get((dom, tid))
-            if built_entry is None:
-                errors.append(
-                    f"{where}: symlink {dest!r} references artifact_tree {tid!r}, which is not selected "
-                    f"for host {host_name!r} in domain {dom!r}"
-                )
-                continue
-            built_tree, built_where, built_origin = built_entry
-            sym_origin = origins_map.get(id(rec), "private")
-            if built_origin != sym_origin:
-                errors.append(
-                    f"{where}: symlink {dest!r} (origin {sym_origin!r}) cannot bind artifact_tree {tid!r} "
-                    f"in domain {dom!r} from different origin {built_origin!r} ({built_where})"
-                )
-                continue
-            if relpath not in built_tree.member_paths:
-                errors.append(
-                    f"{where}: symlink {dest!r} references relpath {relpath!r}, which does not exist "
-                    f"inside artifact_tree {tid!r}"
-                )
-                continue
-            referenced_trees.add((dom, tid))
-            rendered_target = {"tree": tid, "relpath": relpath}
-        elif "dev_path" in target:
-            if cov == "comprehensive":
-                errors.append(
-                    f"{where}: symlink {dest!r} uses `dev_path` inside comprehensive domain {dom!r}. "
-                    "Resolution: bind `target` to `{tree, relpath}` or declare the domain `not-yet-migrated`"
-                )
-                continue
-            dev_path = target["dev_path"]
-            dperr = validate_canonical_abs_path(dev_path, label=f"{where} symlink {dest!r} target.dev_path")
-            if dperr is not None:
-                errors.append(dperr)
-                continue
-            rendered_target = {"dev_path": dev_path}
-        else:
-            errors.append(f"{where}: symlink {dest!r} invalid target {target!r}")
-            continue
-
-        assert owner is not None and group is not None
-        domain_buckets[dom].setdefault("symlink", {})[dest] = {
-            "state": "present",
-            "bundle": bundle,
-            "owner": owner,
-            "group": group,
-            "target": rendered_target,
-            "conflict_policy": cp,
-        }
-
-    # Refuse orphan artifact-trees (goal-file v11 contract requires >= 1 referencing same-domain symlink).
-    for (dom, tid), (_, twhere, _) in sorted(built_trees_by_dom.items()):
-        if (dom, tid) not in referenced_trees:
-            errors.append(
-                f"{twhere}: artifact_tree {tid!r} in domain {dom!r} is selected for host {host_name!r} "
-                "but not referenced by any same-domain symlink"
+            dest, owner, group, derr = _resolve_dest_and_owner(
+                rec,
+                kind_label="symlink",
+                where=where,
+                host_name=host_name,
+                host_users=host_users,
+                need_owner_group=(state == "present"),
             )
+            if derr is not None:
+                errors.append(derr)
+                continue
+            assert dest is not None
+            managed_records.append((darwin_norm_key(dest), dest, dom, "symlink", where))
 
-    # 4. Compile link-writer entries.
-    for rec, where in sel_link_writers:
-        dom = rec["domain"]
-        cov = _require_domain(dom, where=where, item_label=f"link_writer ({where})")
-        if cov is None:
-            continue
-        lw_key, _, _, kerr = _resolve_dest_and_owner(
-            rec,
-            kind_label="link_writer",
-            where=where,
-            host_name=host_name,
-            host_users=host_users,
-            need_owner_group=False,
-            is_link_writer=True,
-        )
-        if kerr is not None:
-            errors.append(kerr)
-            continue
-        assert lw_key is not None
-        writer = rec["writer"]
-        if writer not in VALID_LINK_WRITERS:
-            errors.append(f"{where}: link_writer {lw_key!r} invalid writer {writer!r}")
-            continue
-        link_writer_records.append((lw_key, dom, where))
-        domain_buckets[dom].setdefault("link-writer", {})[lw_key] = {
-            "state": "present",
-            "writer": writer,
-        }
+            if state == "absent":
+                domain_buckets[dom].setdefault("symlink", {})[dest] = {"state": "absent"}
+                continue
 
-    # 5. Global Darwin-identity conflict proofs with exact source locations!
-    # 5a. Duplicate managed destinations (same or cross kind/domain, case-insensitive Darwin key).
-    by_norm: dict[str, list[tuple[str, str, str, str]]] = {}
-    for nkey, raw_p, dom, kind, where in managed_records:
-        by_norm.setdefault(nkey, []).append((raw_p, dom, kind, where))
-    for nkey, occs in sorted(by_norm.items()):
-        if len(occs) > 1:
-            details = ", ".join(f"{k} {rp!r} in domain {dm!r} ({wh})" for rp, dm, k, wh in occs)
-            errors.append(
-                f"conflicting user-scope destination {nkey!r} on host {host_name!r}: {details}. "
-                "Resolution: keep a single writer for each destination path"
+            bundle = rec["bundle"]
+            if not _require_bundle(bundle, dom, where=where, item_label=f"symlink {dest!r}"):
+                continue
+            cp = rec["conflict_policy"]
+            if cp not in VALID_CONFLICT_POLICIES:
+                errors.append(f"{where}: symlink {dest!r} invalid conflict_policy {cp!r}")
+                continue
+            target = rec["target"]
+            rendered_target: dict[str, Any]
+            if "tree" in target:
+                tid = target["tree"]
+                relpath = target["relpath"]
+                rerr = validate_rel_path(relpath, label=f"{where} symlink {dest!r} target.relpath")
+                if rerr is not None:
+                    errors.append(rerr)
+                    continue
+                built_entry = built_trees_by_dom.get((dom, tid))
+                if built_entry is None:
+                    errors.append(
+                        f"{where}: symlink {dest!r} references artifact_tree {tid!r}, which is not selected "
+                        f"for host {host_name!r} in domain {dom!r}"
+                    )
+                    continue
+                built_tkey, built_where, built_origin = built_entry
+                sym_origin = origins_map.get(id(rec), "private")
+                if built_origin != sym_origin:
+                    errors.append(
+                        f"{where}: symlink {dest!r} (origin {sym_origin!r}) cannot bind artifact_tree {tid!r} "
+                        f"in domain {dom!r} from different origin {built_origin!r} ({built_where})"
+                    )
+                    continue
+                if relpath not in tree_members_by_digest[built_tkey]:
+                    errors.append(
+                        f"{where}: symlink {dest!r} references relpath {relpath!r}, which does not exist "
+                        f"inside artifact_tree {tid!r}"
+                    )
+                    continue
+                referenced_trees.add((dom, tid))
+                rendered_target = {"tree": tid, "relpath": relpath}
+            elif "dev_path" in target:
+                if cov == "comprehensive":
+                    errors.append(
+                        f"{where}: symlink {dest!r} uses `dev_path` inside comprehensive domain {dom!r}. "
+                        "Resolution: bind `target` to `{tree, relpath}` or declare the domain `not-yet-migrated`"
+                    )
+                    continue
+                dev_path = target["dev_path"]
+                dperr = validate_canonical_abs_path(dev_path, label=f"{where} symlink {dest!r} target.dev_path")
+                if dperr is not None:
+                    errors.append(dperr)
+                    continue
+                rendered_target = {"dev_path": dev_path}
+            else:
+                errors.append(f"{where}: symlink {dest!r} invalid target {target!r}")
+                continue
+
+            assert owner is not None and group is not None
+            domain_buckets[dom].setdefault("symlink", {})[dest] = {
+                "state": "present",
+                "bundle": bundle,
+                "owner": owner,
+                "group": group,
+                "target": rendered_target,
+                "conflict_policy": cp,
+            }
+
+        # Refuse orphan artifact-trees (goal-file v11 contract requires >= 1 referencing same-domain symlink).
+        for (dom, tid), (_, twhere, _) in sorted(built_trees_by_dom.items()):
+            if (dom, tid) not in referenced_trees:
+                errors.append(
+                    f"{twhere}: artifact_tree {tid!r} in domain {dom!r} is selected for host {host_name!r} "
+                    "but not referenced by any same-domain symlink"
+                )
+
+        # 4. Compile link-writer entries.
+        for rec, where in sel_link_writers:
+            dom = rec["domain"]
+            cov = _require_domain(dom, where=where, item_label=f"link_writer ({where})")
+            if cov is None:
+                continue
+            lw_key, _, _, kerr = _resolve_dest_and_owner(
+                rec,
+                kind_label="link_writer",
+                where=where,
+                host_name=host_name,
+                host_users=host_users,
+                need_owner_group=False,
+                is_link_writer=True,
             )
+            if kerr is not None:
+                errors.append(kerr)
+                continue
+            assert lw_key is not None
+            writer = rec["writer"]
+            if writer not in VALID_LINK_WRITERS:
+                errors.append(f"{where}: link_writer {lw_key!r} invalid writer {writer!r}")
+                continue
+            link_writer_records.append((lw_key, dom, where))
+            domain_buckets[dom].setdefault("link-writer", {})[lw_key] = {
+                "state": "present",
+                "writer": writer,
+            }
 
-    # 5b. Proper ancestor/descendant overlap among managed destinations.
-    for nkey, occs in sorted(by_norm.items()):
-        rp, dm, k, wh = occs[0]
-        for anc in proper_ancestors(nkey):
-            anc_occs = by_norm.get(anc)
-            if anc_occs is not None:
-                arp, adm, ak, awh = anc_occs[0]
+        # 5. Global Darwin-identity conflict proofs with exact source locations!
+        # 5a. Duplicate managed destinations (same or cross kind/domain, case-insensitive Darwin key).
+        by_norm: dict[str, list[tuple[str, str, str, str]]] = {}
+        for nkey, raw_p, dom, kind, where in managed_records:
+            by_norm.setdefault(nkey, []).append((raw_p, dom, kind, where))
+        for nkey, occs in sorted(by_norm.items()):
+            if len(occs) > 1:
+                details = ", ".join(f"{k} {rp!r} in domain {dm!r} ({wh})" for rp, dm, k, wh in occs)
                 errors.append(
-                    f"nested managed destination conflict on host {host_name!r}: "
-                    f"{ak} {arp!r} in domain {adm!r} ({awh}) is an ancestor of "
-                    f"{k} {rp!r} in domain {dm!r} ({wh}). "
-                    "Resolution: remove one of the overlapping paths"
+                    f"conflicting user-scope destination {nkey!r} on host {host_name!r}: {details}. "
+                    "Resolution: keep a single writer for each destination path"
                 )
 
-    # 5c. Pairwise link-writer overlap (exact, prefix, ancestor/descendant).
-    for i, (k1, d1, w1) in enumerate(link_writer_records):
-        for k2, d2, w2 in link_writer_records[i + 1 :]:
-            if link_writers_conflict(k1, k2):
-                errors.append(
-                    f"overlapping link-writer claims on host {host_name!r}: "
-                    f"{k1!r} in domain {d1!r} ({w1}) conflicts with {k2!r} in domain {d2!r} ({w2}). "
-                    "Resolution: narrow or remove one of the overlapping link-writer claims"
-                )
+        # 5b. Proper ancestor/descendant overlap among managed destinations.
+        for nkey, occs in sorted(by_norm.items()):
+            rp, dm, k, wh = occs[0]
+            for anc in proper_ancestors(nkey):
+                anc_occs = by_norm.get(anc)
+                if anc_occs is not None:
+                    arp, adm, ak, awh = anc_occs[0]
+                    errors.append(
+                        f"nested managed destination conflict on host {host_name!r}: "
+                        f"{ak} {arp!r} in domain {adm!r} ({awh}) is an ancestor of "
+                        f"{k} {rp!r} in domain {dm!r} ({wh}). "
+                        "Resolution: remove one of the overlapping paths"
+                    )
 
-    # 5d. Link-writer vs managed destination (file/symlink) disjointness.
-    for lw_key, lw_dom, lw_where in link_writer_records:
-        for _, raw_p, m_dom, m_kind, m_where in managed_records:
-            if link_writer_conflicts_with_managed_path(lw_key, raw_p):
-                errors.append(
-                    f"link-writer collision on host {host_name!r}: "
-                    f"link-writer {lw_key!r} in domain {lw_dom!r} ({lw_where}) overlaps "
-                    f"{m_kind} {raw_p!r} in domain {m_dom!r} ({m_where}). "
-                    "Resolution: rename the managed entry or adjust the link-writer claim so they are disjoint"
-                )
+        # 5c. Pairwise link-writer overlap (exact, prefix, ancestor/descendant).
+        for i, (k1, d1, w1) in enumerate(link_writer_records):
+            for k2, d2, w2 in link_writer_records[i + 1 :]:
+                if link_writers_conflict(k1, k2):
+                    errors.append(
+                        f"overlapping link-writer claims on host {host_name!r}: "
+                        f"{k1!r} in domain {d1!r} ({w1}) conflicts with {k2!r} in domain {d2!r} ({w2}). "
+                        "Resolution: narrow or remove one of the overlapping link-writer claims"
+                    )
 
-    rendered_domains: dict[str, dict[str, Any]] = {}
-    for dom in sorted(domain_buckets.keys()):
-        entries = domain_buckets[dom]
-        if not entries:
-            continue
-        rendered_domains[dom] = {
-            "coverage": domain_coverages[dom],
-            "entries": entries,
-        }
+        # 5d. Link-writer vs managed destination (file/symlink) disjointness.
+        for lw_key, lw_dom, lw_where in link_writer_records:
+            for _, raw_p, m_dom, m_kind, m_where in managed_records:
+                if link_writer_conflicts_with_managed_path(lw_key, raw_p):
+                    errors.append(
+                        f"link-writer collision on host {host_name!r}: "
+                        f"link-writer {lw_key!r} in domain {lw_dom!r} ({lw_where}) overlaps "
+                        f"{m_kind} {raw_p!r} in domain {m_dom!r} ({m_where}). "
+                        "Resolution: rename the managed entry or adjust the link-writer claim so they are disjoint"
+                    )
 
-    return (
-        CompiledUserScope(
-            domains=rendered_domains,
-            blobs=compiled_blobs,
-            trees=compiled_trees,
-            diagnostics=diagnostics,
-        ),
-        errors,
-    )
+        rendered_domains: dict[str, dict[str, Any]] = {}
+        for dom in sorted(domain_buckets.keys()):
+            entries = domain_buckets[dom]
+            if not entries:
+                continue
+            rendered_domains[dom] = {
+                "coverage": domain_coverages[dom],
+                "entries": entries,
+            }
+
+        if errors:
+            if budget_tx is not None:
+                budget_tx.rollback()
+            return CompiledUserScope(diagnostics=diagnostics), errors
+
+        if budget_tx is not None:
+            budget_tx.commit()
+        return (
+            CompiledUserScope(
+                domains=rendered_domains,
+                blobs=compiled_blobs,
+                trees=compiled_trees,
+                diagnostics=diagnostics,
+            ),
+            errors,
+        )
+    finally:
+        if budget_tx is not None:
+            budget_tx.rollback()

@@ -26,6 +26,7 @@ from tendcf.user_scope import (
     MAX_TREE_PATH_COMPONENTS,
     HostUser,
     PinnedOutputDir,
+    ReleaseV11Budget,
     UserScopeError,
     UserScopeSource,
     build_deterministic_artifact_tree_tar,
@@ -2455,3 +2456,424 @@ def test_r3_l4_surrogate_and_non_utf8_names_raise_user_scope_error(
                 "t_posix",
                 label="posix-tree",
             )
+
+
+def test_r4_m1_duplicate_tree_declarations_retain_single_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 M1: distinct tree IDs referencing identical content retain only one archive allocation and drop BuiltArtifactTree wrappers."""
+    import gc
+    import weakref
+    import tendcf.user_scope as us_mod
+
+    site = tmp_path / "site"
+    _write_minimal_base_site(site)
+    (site / "trees" / "t1").mkdir(parents=True)
+    (site / "trees" / "t1" / "f.txt").write_bytes(b"same-tree-payload" * 16)
+    (site / "trees" / "t2").mkdir(parents=True)
+    (site / "trees" / "t2" / "f.txt").write_bytes(b"same-tree-payload" * 16)
+    (site / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              user-files:
+                description: Duplicate tree content test
+            bundles:
+              b1:
+                description: b1
+                domain: user-files
+            artifact_trees:
+              - name: tree-a
+                domain: user-files
+                platforms: [macos]
+                hosts: [mac]
+                source_dir: trees/t1
+              - name: tree-b
+                domain: user-files
+                platforms: [macos]
+                hosts: [mac]
+                source_dir: trees/t2
+            symlinks:
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac]
+                user: primary
+                home_path: .claude/skills/a
+                target:
+                  tree: tree-a
+                  relpath: f.txt
+                conflict_policy: refuse
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac]
+                user: primary
+                home_path: .claude/skills/b
+                target:
+                  tree: tree-b
+                  relpath: f.txt
+                conflict_policy: refuse
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    freed_ids: list[int] = []
+
+    class _TrackableBytes(bytes):
+        tag: int
+
+        def __new__(cls, data: bytes, tag: int) -> _TrackableBytes:
+            obj = super().__new__(cls, data)
+            obj.tag = tag
+            return obj
+
+        def __del__(self) -> None:
+            freed_ids.append(self.tag)
+
+    weak_built: list[weakref.ref[Any]] = []
+    real_build = us_mod.build_deterministic_artifact_tree_tar
+
+    def _tracking_build(*args: Any, **kwargs: Any) -> Any:
+        res = real_build(*args, **kwargs)
+        tag = len(weak_built)
+        tb = _TrackableBytes(res.tar_bytes, tag)
+        wrapped = us_mod.BuiltArtifactTree(
+            sha256_prefixed=res.sha256_prefixed,
+            sha256_hex=res.sha256_hex,
+            tar_bytes=tb,
+            file_count=res.file_count,
+            total_bytes=res.total_bytes,
+            member_paths=res.member_paths,
+        )
+        weak_built.append(weakref.ref(wrapped))
+        return wrapped
+
+    monkeypatch.setattr(us_mod, "build_deterministic_artifact_tree_tar", _tracking_build)
+    # Budget allows exactly ONE 10 KiB USTAR archive (NOT two!).
+    budget = ReleaseV11Budget(max_total_bytes=10240)
+    res = compile_host(
+        _load_model(site),
+        HostSpec(
+            "mac",
+            "macos",
+            "launchd",
+            HOST_KEY_MAC,
+            _device_trust("launchd"),
+            users={"primary": HostUser("admin", "staff", "/Users/admin")},
+        ),
+        schemas=Schemas(SCHEMA_DIR),
+        tendcf_root=REPO_ROOT,
+        v11_budget=budget,
+    )
+    gc.collect()
+    assert len(res.trees) == 1
+    assert budget.total_bytes == 10240
+    assert len(weak_built) == 2
+    # Both BuiltArtifactTree wrappers were dropped, and the duplicate second archive buffer was freed!
+    assert weak_built[0]() is None
+    assert weak_built[1]() is None
+    assert 1 in freed_ids
+    assert 0 not in freed_ids
+
+
+def test_r4_m2_pinned_output_dir_refuses_subdir_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 M2: rotating `targets` or `targets/blobs` mid-batch is detected and refused with zero split files and balanced FDs."""
+    site = tmp_path / "site"
+    _write_minimal_base_site(site)
+    (site / "blobs").mkdir()
+    (site / "blobs" / "a").write_bytes(b"aaa")
+    (site / "blobs" / "b").write_bytes(b"bbb")
+    (site / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              user-files:
+                description: Subdir rotation test
+            bundles:
+              b1:
+                description: b1
+                domain: user-files
+            files:
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac]
+                user: primary
+                home_path: .config/a
+                mode: "0644"
+                source: blobs/a
+                conflict_policy: refuse
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac]
+                user: primary
+                home_path: .config/b
+                mode: "0644"
+                source: blobs/b
+                conflict_policy: refuse
+            """
+        ),
+        encoding="utf-8",
+    )
+    trust_path = site / "trust.json"
+    trust_path.write_text(json.dumps(_device_trust("launchd")), encoding="utf-8")
+    site_lock_path = site / "site.lock"
+    site_lock_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "inputs": {
+                    "tendcf": {
+                        "type": "git",
+                        "url": "https://github.com/frdminc/tendcf.git",
+                        "ref": "refs/heads/master",
+                        "rev": "a" * 40,
+                        "tree": "b" * 40,
+                    }
+                },
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    fleet_path = tmp_path / "fleet.yml"
+    fleet_path.write_text(
+        textwrap.dedent(
+            f"""\
+            hosts:
+              - host: mac
+                platform: macos
+                supervisor: launchd
+                host_key: "{HOST_KEY_MAC}"
+                device_trust: trust.json
+                users:
+                  primary:
+                    owner: admin
+                    group: staff
+                    home: /Users/admin
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    real_write_rel = PinnedOutputDir.write_rel
+    fd_before = _open_fd_count()
+
+    # 1. Rotate `targets/` after goal write in Job A -> refused before manifest!
+    job_a_out = tmp_path / "job-a-rot"
+    rotated_targets = False
+
+    def _rotate_targets(self: PinnedOutputDir, relpath: str, data: bytes, *, mode: int = 0o644) -> None:
+        nonlocal rotated_targets
+        real_write_rel(self, relpath, data, mode=mode)
+        if not rotated_targets and self.root_dir == job_a_out and relpath == "targets/mac.goal.json":
+            rotated_targets = True
+            (job_a_out / "targets").rename(tmp_path / "targets-old")
+            (job_a_out / "targets").mkdir()
+
+    monkeypatch.setattr(PinnedOutputDir, "write_rel", _rotate_targets)
+    with pytest.raises(ReleaseJobAError, match="output subdirectory 'targets'.*changed identity"):
+        compile_fleet_job_a(
+            site_dir=site,
+            fleet_manifest_path=fleet_path,
+            site_lock_path=site_lock_path,
+            output_dir=job_a_out,
+            site_repo="https://github.com/example/site-private",
+            head_commit="c" * 40,
+            head_tree="d" * 40,
+            job_a_run_id="run-rot-targets",
+        )
+    assert rotated_targets is True
+    assert list((job_a_out / "targets").iterdir()) == []
+    assert not (job_a_out / "job-a-manifest.json").exists()
+
+    # 2. Rotate `targets/blobs/` mid-batch in CLI `--emit-artifacts` -> rc == 2 and replacement empty!
+    cli_emit = tmp_path / "cli-rot"
+    rotated_blobs = False
+
+    def _rotate_blobs(self: PinnedOutputDir, relpath: str, data: bytes, *, mode: int = 0o644) -> None:
+        nonlocal rotated_blobs
+        real_write_rel(self, relpath, data, mode=mode)
+        if not rotated_blobs and self.root_dir == cli_emit and relpath.startswith("targets/blobs/"):
+            rotated_blobs = True
+            (cli_emit / "targets" / "blobs").rename(tmp_path / "blobs-old")
+            (cli_emit / "targets" / "blobs").mkdir()
+
+    monkeypatch.setattr(PinnedOutputDir, "write_rel", _rotate_blobs)
+    rc = cli_main(
+        [
+            "compile",
+            "--host", "mac",
+            "--platform", "macos",
+            "--supervisor", "launchd",
+            "--host-key", HOST_KEY_MAC,
+            "--device-trust", str(trust_path),
+            "--site", str(site),
+            "--user-home", "primary=admin:staff:/Users/admin",
+            "--emit-artifacts", str(cli_emit),
+            "-o", str(tmp_path / "rot.goal.json"),
+        ]
+    )
+    assert rc == 2
+    assert rotated_blobs is True
+    assert list((cli_emit / "targets" / "blobs").iterdir()) == []
+    assert _open_fd_count() == fd_before
+
+
+def test_r4_m3_failed_compile_rolls_back_release_budget(tmp_path: Path) -> None:
+    """R4 M3: failed host compilation rolls back its ReleaseV11Budget charges so retry emits identical artifacts while preserving prior hosts."""
+    schemas = Schemas(SCHEMA_DIR)
+    site = tmp_path / "site"
+    _write_minimal_base_site(site)
+    ex_dir = REPO_ROOT / "examples"
+
+    # Prior successful host 1 using a separate blob so we verify earlier charges survive host 2's rollback!
+    (site / "blobs").mkdir()
+    (site / "blobs" / "host1").write_bytes(b"HOST1-ONLY")
+    (site / "user-scope.yml").write_text(
+        textwrap.dedent(
+            """\
+            contract_version: 1
+            domains:
+              user-files:
+                description: Host 1 file
+            bundles:
+              b1:
+                description: b1
+                domain: user-files
+            files:
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [host1]
+                user: primary
+                home_path: .config/h1
+                mode: "0644"
+                source: blobs/host1
+                conflict_policy: refuse
+            """
+        ),
+        encoding="utf-8",
+    )
+    budget = ReleaseV11Budget()
+    res1 = compile_host(
+        _load_model(site),
+        HostSpec(
+            "host1",
+            "macos",
+            "launchd",
+            HOST_KEY_CANARY,
+            _device_trust("launchd"),
+            users={"primary": HostUser("admin", "staff", "/Users/admin")},
+        ),
+        schemas=schemas,
+        tendcf_root=REPO_ROOT,
+        v11_budget=budget,
+    )
+    assert len(res1.blobs) == 1
+    after_h1_total = budget.total_bytes
+    after_h1_keys = dict(budget.seen_targets)
+
+    # Host 2 (checked-in examples/user-scope.yml) FAILS because `users={}` omits `primary`!
+    ex_model = SiteModel(
+        services=load_document(site / "services.yml", tendcf_root=REPO_ROOT),
+        roles=load_document(site / "roles.yml", tendcf_root=REPO_ROOT),
+        launchd_writers=load_document(site / "launchd-writers.yml", tendcf_root=REPO_ROOT),
+        user_scope=load_document(ex_dir / "user-scope.yml", tendcf_root=REPO_ROOT),
+        user_scope_root=ex_dir,
+    )
+    with pytest.raises(CompileError, match="not declared in host"):
+        compile_host(
+            ex_model,
+            HostSpec("mac", "macos", "launchd", HOST_KEY_MAC, _device_trust("launchd"), users={}),
+            schemas=schemas,
+            tendcf_root=REPO_ROOT,
+            v11_budget=budget,
+        )
+    # Budget MUST be completely unchanged from after host 1!
+    assert budget.total_bytes == after_h1_total
+    assert budget.seen_targets == after_h1_keys
+
+    # Retrying Host 2 with corrected `users` mapping yields BOTH the blob AND the tree!
+    res2_retry = compile_host(
+        ex_model,
+        HostSpec(
+            "mac",
+            "macos",
+            "launchd",
+            HOST_KEY_MAC,
+            _device_trust("launchd"),
+            users={"primary": HostUser("admin", "staff", "/Users/admin")},
+        ),
+        schemas=schemas,
+        tendcf_root=REPO_ROOT,
+        v11_budget=budget,
+    )
+    assert len(res2_retry.blobs) == 1
+    assert len(res2_retry.trees) == 1
+
+    # Also verify post-compile_user_scope failure (e.g. non-NFC host/schema error) rolls back!
+    bad_budget = ReleaseV11Budget()
+    bad_trust = _device_trust("launchd")
+    bad_trust["entries"]["policy-tree"]["tree"]["sha256"] = "not-a-valid-sha256"
+    with pytest.raises(CompileError, match="goal-file.schema.json"):
+        compile_host(
+            ex_model,
+            HostSpec(
+                "mac",
+                "macos",
+                "launchd",
+                HOST_KEY_MAC,
+                bad_trust,
+                users={"primary": HostUser("admin", "staff", "/Users/admin")},
+            ),
+            schemas=schemas,
+            tendcf_root=REPO_ROOT,
+            v11_budget=bad_budget,
+        )
+    assert bad_budget.total_bytes == 0
+    assert bad_budget.seen_targets == {}
+
+
+def test_r4_l4_ustar_header_dominated_archive_rejected_before_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 L4: header-dominated archive exceeding max_archive_bytes is rejected before tarfile.open allocates an archive buffer."""
+    import tendcf.user_scope as us_mod
+
+    def _forbid_tar_open(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("tarfile.open must not be invoked when predicted USTAR size exceeds cap")
+
+    monkeypatch.setattr(us_mod.tarfile, "open", _forbid_tar_open)
+
+    # 20 empty regular files -> 20*512 + 1024 = 11264 -> padded to 20480 bytes (> 10240 cap).
+    empty_20 = {f"t/f{i:02d}": (0o644, b"") for i in range(20)}
+    with pytest.raises(UserScopeError, match="out of bounds"):
+        build_deterministic_artifact_tree_tar(
+            UserScopeSource(label="mem", memory_files=empty_20),
+            "t",
+            label="hdr-dom",
+            max_archive_bytes=10240,
+        )
+
+    # Even 1 empty file with a 0-byte budget fails before tarfile.open!
+    with pytest.raises(UserScopeError, match="out of bounds"):
+        build_deterministic_artifact_tree_tar(
+            UserScopeSource(label="mem", memory_files={"t/one": (0o644, b"")}),
+            "t",
+            label="zero-cap",
+            max_archive_bytes=0,
+        )

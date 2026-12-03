@@ -1630,118 +1630,121 @@ def compile_host(
     if errors and (override_tuple or (site_lock is not None and site_lock.foreign_by_namespace)):
         raise CompileError(errors)
 
-    with contextlib.ExitStack() as fd_stack:
-        (
-            effective_model,
-            comp_diag,
-            substituted_inputs,
-            pinned_inputs,
-            us_entry_sources,
-            us_entry_origins,
-        ) = _compose_foreign_inputs(
-            model,
-            host,
-            override_tuple,
-            site_lock,
-            schemas,
-            tendcf_root=tendcf_root,
-            input_cache=input_cache,
-            nofollow_input_cache=nofollow_input_cache,
-            close_stack=fd_stack,
-        )
-        diagnostics += comp_diag
-        if pinned_inputs:
-            assert site_lock is not None
-            pinned_summary = ", ".join(f"{ns}@{tree[:12]}" for ns, tree in pinned_inputs)
-            diagnostics.append(
-                f"verified pinned foreign input(s) [{pinned_summary}] from offline input cache "
-                f"against site.lock sha256:{site_lock.sha256}"
+    with contextlib.ExitStack() as host_tx_stack:
+        if v11_budget is not None:
+            host_tx_stack.enter_context(v11_budget.transaction())
+        with contextlib.ExitStack() as fd_stack:
+            (
+                effective_model,
+                comp_diag,
+                substituted_inputs,
+                pinned_inputs,
+                us_entry_sources,
+                us_entry_origins,
+            ) = _compose_foreign_inputs(
+                model,
+                host,
+                override_tuple,
+                site_lock,
+                schemas,
+                tendcf_root=tendcf_root,
+                input_cache=input_cache,
+                nofollow_input_cache=nofollow_input_cache,
+                close_stack=fd_stack,
             )
-        if override_tuple:
-            assert site_lock is not None
-            diagnostics.append(
-                f"TAINTED (not releasable): dev-only --override-input active "
-                f"({format_overrides_summary(override_tuple)}); substituted foreign services.yml"
-                f"{'/user-scope.yml' if effective_model.user_scope is not None else ''} "
-                f"for [{', '.join(substituted_inputs)}] against site.lock sha256:{site_lock.sha256}"
-            )
+            diagnostics += comp_diag
+            if pinned_inputs:
+                assert site_lock is not None
+                pinned_summary = ", ".join(f"{ns}@{tree[:12]}" for ns, tree in pinned_inputs)
+                diagnostics.append(
+                    f"verified pinned foreign input(s) [{pinned_summary}] from offline input cache "
+                    f"against site.lock sha256:{site_lock.sha256}"
+                )
+            if override_tuple:
+                assert site_lock is not None
+                diagnostics.append(
+                    f"TAINTED (not releasable): dev-only --override-input active "
+                    f"({format_overrides_summary(override_tuple)}); substituted foreign services.yml"
+                    f"{'/user-scope.yml' if effective_model.user_scope is not None else ''} "
+                    f"for [{', '.join(substituted_inputs)}] against site.lock sha256:{site_lock.sha256}"
+                )
 
-        selected, diag, errs = select_services(effective_model, host)
-        diagnostics += diag
-        errors += errs
-        if host.supervisor in SUPERVISORS:
-            errors += supervisor_refusals(host, selected, tendcf_root=tendcf_root)
-        if errors:
-            raise CompileError(errors)
-
-        errs, diag = conflict_check(effective_model, host, selected)
-        errors += errs
-        diagnostics += diag
-        if errors:
-            raise CompileError(errors)
-
-        doc, errs = render_goal_file(
-            effective_model, host, selected, schema_version, tendcf_root=tendcf_root
-        )
-        errors += errs
-        if errors:
-            raise CompileError(errors)
-
-        compiled_us = CompiledUserScope()
-        if effective_model.user_scope is not None:
-            default_us_source = UserScopeSource(
-                label="private user-scope",
-                root_dir=effective_model.user_scope_root or effective_model.user_scope.path.parent,
-                root_fd=effective_model.user_scope_dir_fd,
-            )
-            compiled_us, us_errs = compile_user_scope(
-                user_scope_doc=effective_model.user_scope,
-                roles_doc=effective_model.roles,
-                host_name=host.name,
-                host_platform=host.platform,
-                host_supervisor=host.supervisor,
-                host_users=host.users,
-                default_source=default_us_source,
-                entry_sources=us_entry_sources,
-                entry_origins=us_entry_origins,
-                budget=v11_budget,
-            )
-            diagnostics.extend(compiled_us.diagnostics)
-            errors.extend(us_errs)
+            selected, diag, errs = select_services(effective_model, host)
+            diagnostics += diag
+            errors += errs
+            if host.supervisor in SUPERVISORS:
+                errors += supervisor_refusals(host, selected, tendcf_root=tendcf_root)
             if errors:
                 raise CompileError(errors)
-            for dom_name, dom_doc in compiled_us.domains.items():
-                if dom_name in doc["domains"]:
-                    raise CompileError(
-                        [f"user-scope domain {dom_name!r} collides with an existing goal-file domain"]
-                    )
-                doc["domains"][dom_name] = dom_doc
 
-    bad = _non_nfc(doc)
-    if bad:
-        raise CompileError([f"not NFC-normalized (JCS cannot see this; reconciliation §2.1): {p}" for p in bad])
+            errs, diag = conflict_check(effective_model, host, selected)
+            errors += errs
+            diagnostics += diag
+            if errors:
+                raise CompileError(errors)
 
-    if schemas is not None:
-        problems = schemas.errors(GOAL_FILE_SCHEMA, doc)
-        if problems:
-            raise CompileError(
-                [f"rendered goal file fails {GOAL_FILE_SCHEMA}: {p}" for p in problems]
+            doc, errs = render_goal_file(
+                effective_model, host, selected, schema_version, tendcf_root=tendcf_root
             )
-    else:
-        diagnostics.append(
-            "no tendcf schema directory found (not inside a tendcf checkout): the rendered "
-            "goal file was NOT validated against goal-file.schema.json (pass --tendcf or set TENDCF_DIR)"
-        )
+            errors += errs
+            if errors:
+                raise CompileError(errors)
 
-    raw = canonical_bytes(doc)
-    return CompileResult(
-        goal_file=doc,
-        canonical=raw,
-        diagnostics=diagnostics,
-        overrides=override_tuple,
-        site_lock_sha256=site_lock.sha256 if site_lock is not None else None,
-        substituted_inputs=substituted_inputs,
-        pinned_inputs=pinned_inputs,
-        blobs=compiled_us.blobs,
-        trees=compiled_us.trees,
-    )
+            compiled_us = CompiledUserScope()
+            if effective_model.user_scope is not None:
+                default_us_source = UserScopeSource(
+                    label="private user-scope",
+                    root_dir=effective_model.user_scope_root or effective_model.user_scope.path.parent,
+                    root_fd=effective_model.user_scope_dir_fd,
+                )
+                compiled_us, us_errs = compile_user_scope(
+                    user_scope_doc=effective_model.user_scope,
+                    roles_doc=effective_model.roles,
+                    host_name=host.name,
+                    host_platform=host.platform,
+                    host_supervisor=host.supervisor,
+                    host_users=host.users,
+                    default_source=default_us_source,
+                    entry_sources=us_entry_sources,
+                    entry_origins=us_entry_origins,
+                    budget=v11_budget,
+                )
+                diagnostics.extend(compiled_us.diagnostics)
+                errors.extend(us_errs)
+                if errors:
+                    raise CompileError(errors)
+                for dom_name, dom_doc in compiled_us.domains.items():
+                    if dom_name in doc["domains"]:
+                        raise CompileError(
+                            [f"user-scope domain {dom_name!r} collides with an existing goal-file domain"]
+                        )
+                    doc["domains"][dom_name] = dom_doc
+
+        bad = _non_nfc(doc)
+        if bad:
+            raise CompileError([f"not NFC-normalized (JCS cannot see this; reconciliation §2.1): {p}" for p in bad])
+
+        if schemas is not None:
+            problems = schemas.errors(GOAL_FILE_SCHEMA, doc)
+            if problems:
+                raise CompileError(
+                    [f"rendered goal file fails {GOAL_FILE_SCHEMA}: {p}" for p in problems]
+                )
+        else:
+            diagnostics.append(
+                "no tendcf schema directory found (not inside a tendcf checkout): the rendered "
+                "goal file was NOT validated against goal-file.schema.json (pass --tendcf or set TENDCF_DIR)"
+            )
+
+        raw = canonical_bytes(doc)
+        return CompileResult(
+            goal_file=doc,
+            canonical=raw,
+            diagnostics=diagnostics,
+            overrides=override_tuple,
+            site_lock_sha256=site_lock.sha256 if site_lock is not None else None,
+            substituted_inputs=substituted_inputs,
+            pinned_inputs=pinned_inputs,
+            blobs=compiled_us.blobs,
+            trees=compiled_us.trees,
+        )
