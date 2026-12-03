@@ -1295,6 +1295,25 @@ CFEngine + `tendcf-validate` (D45, below).
   LaunchAgent, no root (operator ruling, 2026-11-14, B6 sub 3, 13 E-2).
   State 1 must verify the root launchd render path, which the WarpBuild
   spike skipped.
+- **Erratum (2026-12-03, Schema v11 PR D, `frdminc/tendcf#156`): narrow
+  non-root user-scope amendment to B6 sub 2.** Root `launchd` / system-scope
+  enforcement (`supervision`, `/Library/LaunchDaemons/`, `/opt/tendcf`)
+  remains **VM-only** in State 1 (B6 sub 2 and sub 3 unchanged for root
+  daemons). For **non-root Schema v11 user-scope** resources (`file`,
+  `symlink`, `artifact-tree`, `link-writer` under `~/`, zero `sudo`, zero
+  root LaunchDaemon changes), live macOS 27.2 canary VM verification passed
+  end-to-end on 2026-12-03 (`state1_vm.py check --v11-user-scope`, run
+  `20261203T081022Z-21f8`, `state1-golden`, Tart 2.42.0, Python 3.14.10, SIP
+  and Gatekeeper enabled; all 23 active steps `preflight`, `1`, `2a`–`2m`,
+  `2f`, `v1`–`v5`, `10`, `10a`, `v6`, `11` passed with zero `sudo` on all
+  v11 steps and ephemeral owner signing keys kept strictly on the host).
+  Backed by that green canary VM evidence, `bigmac` may enforce non-root
+  Schema v11 user-scope releases under explicit human `per-change` owner
+  consent (`briefing_sha256` bound to O-1/G-2/G-4/D5 briefings, R1
+  standing-grant carve-out for all §9.8 privileged paths, G-6 legacy
+  tombstone migration, D5 double-lock stale-link sweep, and read-only
+  `doctor` audit); dry-run (`propose`) and read-only `doctor` remain
+  available at any time.
 
 **Android (adapter #2).** Same Site Model vocabulary. Runtime: Termux +
 tendcf-agent (Kotlin, D45) + Shizuku-class helper + CFEngine. Agent owns
