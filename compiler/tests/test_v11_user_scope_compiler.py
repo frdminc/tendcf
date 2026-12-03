@@ -2468,10 +2468,9 @@ def test_r4_m1_duplicate_tree_declarations_retain_single_archive(
 
     site = tmp_path / "site"
     _write_minimal_base_site(site)
-    (site / "trees" / "t1").mkdir(parents=True)
-    (site / "trees" / "t1" / "f.txt").write_bytes(b"same-tree-payload" * 16)
-    (site / "trees" / "t2").mkdir(parents=True)
-    (site / "trees" / "t2" / "f.txt").write_bytes(b"same-tree-payload" * 16)
+    for tdir in ("t1", "t2", "t3"):
+        (site / "trees" / tdir).mkdir(parents=True)
+        (site / "trees" / tdir / "f.txt").write_bytes(b"same-tree-payload" * 16)
     (site / "user-scope.yml").write_text(
         textwrap.dedent(
             """\
@@ -2494,6 +2493,11 @@ def test_r4_m1_duplicate_tree_declarations_retain_single_archive(
                 platforms: [macos]
                 hosts: [mac]
                 source_dir: trees/t2
+              - name: tree-c
+                domain: user-files
+                platforms: [macos]
+                hosts: [mac]
+                source_dir: trees/t3
             symlinks:
               - state: present
                 domain: user-files
@@ -2517,6 +2521,17 @@ def test_r4_m1_duplicate_tree_declarations_retain_single_archive(
                   tree: tree-b
                   relpath: f.txt
                 conflict_policy: refuse
+              - state: present
+                domain: user-files
+                bundle: b1
+                platforms: [macos]
+                hosts: [mac]
+                user: primary
+                home_path: .claude/skills/c
+                target:
+                  tree: tree-c
+                  relpath: f.txt
+                conflict_policy: refuse
             """
         ),
         encoding="utf-8",
@@ -2536,11 +2551,20 @@ def test_r4_m1_duplicate_tree_declarations_retain_single_archive(
             freed_ids.append(self.tag)
 
     weak_built: list[weakref.ref[Any]] = []
+    mid_loop_snapshot: dict[str, Any] = {}
     real_build = us_mod.build_deterministic_artifact_tree_tar
 
     def _tracking_build(*args: Any, **kwargs: Any) -> Any:
-        res = real_build(*args, **kwargs)
         tag = len(weak_built)
+        if tag == 2:
+            # Inspect BEFORE building tree-c (while compile_user_scope is still mid-loop!):
+            # Under the R3 retention bug, weak_built[0], weak_built[1], and buffer 1 were all
+            # kept alive inside built_trees_by_dom until compile_user_scope returned.
+            gc.collect()
+            mid_loop_snapshot["built_0_alive"] = weak_built[0]() is not None
+            mid_loop_snapshot["built_1_alive"] = weak_built[1]() is not None
+            mid_loop_snapshot["freed_ids"] = list(freed_ids)
+        res = real_build(*args, **kwargs)
         tb = _TrackableBytes(res.tar_bytes, tag)
         wrapped = us_mod.BuiltArtifactTree(
             sha256_prefixed=res.sha256_prefixed,
@@ -2554,7 +2578,7 @@ def test_r4_m1_duplicate_tree_declarations_retain_single_archive(
         return wrapped
 
     monkeypatch.setattr(us_mod, "build_deterministic_artifact_tree_tar", _tracking_build)
-    # Budget allows exactly ONE 10 KiB USTAR archive (NOT two!).
+    # Budget allows exactly ONE 10 KiB USTAR archive (NOT three!).
     budget = ReleaseV11Budget(max_total_bytes=10240)
     res = compile_host(
         _load_model(site),
@@ -2573,11 +2597,15 @@ def test_r4_m1_duplicate_tree_declarations_retain_single_archive(
     gc.collect()
     assert len(res.trees) == 1
     assert budget.total_bytes == 10240
-    assert len(weak_built) == 2
-    # Both BuiltArtifactTree wrappers were dropped, and the duplicate second archive buffer was freed!
-    assert weak_built[0]() is None
-    assert weak_built[1]() is None
-    assert 1 in freed_ids
+    assert len(weak_built) == 3
+    # Mid-loop proof (at entry to tree-c): wrappers 0 & 1 and duplicate buffer 1 already released; buffer 0 retained!
+    assert mid_loop_snapshot["built_0_alive"] is False
+    assert mid_loop_snapshot["built_1_alive"] is False
+    assert 1 in mid_loop_snapshot["freed_ids"]
+    assert 0 not in mid_loop_snapshot["freed_ids"]
+    # Post-return proof: wrapper 2 and duplicate buffer 2 also released; unique buffer 0 still retained in res.trees!
+    assert weak_built[2]() is None
+    assert 2 in freed_ids
     assert 0 not in freed_ids
 
 
