@@ -3313,11 +3313,20 @@ class V11ReleasePipelineTests(unittest.TestCase):
             os.unlink = _m1_fail_blob_unlink  # type: ignore[assignment]
             _RP._TUF._durable_fsync_fd = _m1_fail_first_post_pub_fsync
             try:
-                with self.assertRaisesRegex(_RP.ReleasePipelineError, "durable directory fsync failed after publishing"):
+                with self.assertRaises(_RP.ReleasePipelineError) as m1_l1_ctx:
                     _RP.stage_prior_release_nofollow(r6_store, r6_m1_stage)
+                m1_l1_msg = str(m1_l1_ctx.exception)
+                self.assertIn("durable directory fsync failed after publishing", m1_l1_msg)
+                # PR #161 R7 L1: failed private cleanup MUST be reported with residual private path & unlink detail!
+                self.assertIn("private cleanup incomplete at ", m1_l1_msg)
+                self.assertIn("unlink ", m1_l1_msg)
                 self.assertTrue(saw_m1_pub and injected_m1_fsync and injected_m1_unlink)
                 # Public name MUST be completely absent (moved back to private sibling BEFORE unlink EIO)!
                 self.assertFalse(r6_m1_stage.exists())
+                # Residual private sibling MUST be named verbatim in the exception message.
+                residual_priv = [p for p in d.iterdir() if p.name.startswith(".prior-stage-")]
+                self.assertTrue(residual_priv, "expected residual private stage dir after simulated unlink EIO")
+                self.assertTrue(any(str(p) in m1_l1_msg for p in residual_priv), m1_l1_msg)
             finally:
                 os.rename = orig_m1_rename  # type: ignore[assignment]
                 os.unlink = orig_m1_unlink  # type: ignore[assignment]
@@ -3326,6 +3335,162 @@ class V11ReleasePipelineTests(unittest.TestCase):
             r6_m1_retry = _RP.stage_prior_release_nofollow(r6_store, r6_m1_stage)
             self.assertEqual(r6_m1_retry["prev_tendcf_rev"], rev1)
             self.assertTrue((r6_m1_stage / "current" / r6_blob_tpath).is_file())
+
+            # PR #161 R7 M1 Probe A: Publication parent fsync EIO + Rollback parent fsync EIO -> MUST NOT unlink ANY
+            # file from the private tree before rollback durability is confirmed!
+            r7_m1a_parent = d / "r7-m1a-box"
+            r7_m1a_parent.mkdir()
+            r7_m1a_stage = r7_m1a_parent / "out"
+            m1a_pub_seen = False
+            m1a_parent_fsync_fails = 0
+            m1a_unlinks: list[str] = []
+
+            def _m1a_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+                nonlocal m1a_pub_seen
+                if dst == r7_m1a_stage.name:
+                    m1a_pub_seen = True
+                return orig_m1_rename(src, dst, *args, **kwargs)
+
+            def _m1a_fsync(fd: int) -> None:
+                nonlocal m1a_parent_fsync_fails
+                if m1a_pub_seen:
+                    m1a_parent_fsync_fails += 1
+                    raise OSError(_errno.EIO, f"simulated parent fsync EIO #{m1a_parent_fsync_fails}")
+                return orig_r6_fsync(fd)
+
+            def _m1a_unlink(path_arg: Any, *args: Any, **kwargs: Any) -> None:
+                if m1a_pub_seen:
+                    m1a_unlinks.append(str(path_arg))
+                return orig_m1_unlink(path_arg, *args, **kwargs)
+
+            os.rename = _m1a_rename  # type: ignore[assignment]
+            os.unlink = _m1a_unlink  # type: ignore[assignment]
+            _RP._TUF._durable_fsync_fd = _m1a_fsync
+            try:
+                with self.assertRaises(_RP.ReleasePipelineError) as m1a_ctx:
+                    _RP.stage_prior_release_nofollow(r6_store, r7_m1a_stage)
+                m1a_msg = str(m1a_ctx.exception)
+                self.assertEqual(m1a_parent_fsync_fails, 2)
+                self.assertEqual(m1a_unlinks, [], f"ZERO unlinks allowed before confirmed rollback flush: {m1a_unlinks}")
+                self.assertFalse(r7_m1a_stage.exists())
+                preserved_m1a = [p for p in r7_m1a_parent.iterdir() if p.name.startswith(".prior-stage-")]
+                self.assertEqual(len(preserved_m1a), 1)
+                self.assertTrue((preserved_m1a[0] / "current" / r6_blob_tpath).is_file())
+                self.assertIn("rollback parent fsync failed", m1a_msg)
+                self.assertIn("uncertain", m1a_msg)
+                self.assertIn(str(preserved_m1a[0]), m1a_msg)
+            finally:
+                os.rename = orig_m1_rename  # type: ignore[assignment]
+                os.unlink = orig_m1_unlink  # type: ignore[assignment]
+                _RP._TUF._durable_fsync_fd = orig_r6_fsync
+
+            # PR #161 R7 M1 Probe B: Publication parent fsync EIO + Rename-back EIO -> MUST NOT retry rename-back in
+            # outer exception handler and MUST perform ZERO unlinks, preserving complete tree at uncertain public path!
+            r7_m1b_parent = d / "r7-m1b-box"
+            r7_m1b_parent.mkdir()
+            r7_m1b_stage = r7_m1b_parent / "out"
+            m1b_rename_calls = 0
+            m1b_pub_seen = False
+            m1b_unlinks: list[str] = []
+
+            def _m1b_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+                nonlocal m1b_rename_calls, m1b_pub_seen
+                if dst == r7_m1b_stage.name or src == r7_m1b_stage.name:
+                    m1b_rename_calls += 1
+                    if m1b_rename_calls == 1:
+                        m1b_pub_seen = True
+                        return orig_m1_rename(src, dst, *args, **kwargs)
+                    raise OSError(_errno.EIO, f"simulated rename-back EIO #{m1b_rename_calls}")
+                return orig_m1_rename(src, dst, *args, **kwargs)
+
+            def _m1b_fsync(fd: int) -> None:
+                if m1b_pub_seen:
+                    raise OSError(_errno.EIO, "simulated post-pub parent fsync EIO")
+                return orig_r6_fsync(fd)
+
+            def _m1b_unlink(path_arg: Any, *args: Any, **kwargs: Any) -> None:
+                if m1b_pub_seen:
+                    m1b_unlinks.append(str(path_arg))
+                return orig_m1_unlink(path_arg, *args, **kwargs)
+
+            os.rename = _m1b_rename  # type: ignore[assignment]
+            os.unlink = _m1b_unlink  # type: ignore[assignment]
+            _RP._TUF._durable_fsync_fd = _m1b_fsync
+            try:
+                with self.assertRaises(_RP.ReleasePipelineError) as m1b_ctx:
+                    _RP.stage_prior_release_nofollow(r6_store, r7_m1b_stage)
+                m1b_msg = str(m1b_ctx.exception)
+                # Exactly 2 rename attempts (1 publish + 1 failed rollback); outer handler MUST NOT retry!
+                self.assertEqual(m1b_rename_calls, 2)
+                self.assertEqual(m1b_unlinks, [], f"ZERO unlinks allowed when rename-back fails: {m1b_unlinks}")
+                self.assertTrue((r7_m1b_stage / "current" / r6_blob_tpath).is_file())
+                self.assertIn("rename-back failed", m1b_msg)
+                self.assertIn("uncertain", m1b_msg)
+                self.assertIn(str(r7_m1b_stage), m1b_msg)
+            finally:
+                os.rename = orig_m1_rename  # type: ignore[assignment]
+                os.unlink = orig_m1_unlink  # type: ignore[assignment]
+                _RP._TUF._durable_fsync_fd = orig_r6_fsync
+
+            # PR #161 R7 M2: Missing-parent destination `existing/one/two/out` MUST durably flush EVERY newly created
+            # ancestor's containing directory (`existing/`, `existing/one/`, and `existing/one/two/`) before returning!
+            r7_m2_existing = d / "r7-m2-existing"
+            r7_m2_existing.mkdir()
+            r7_m2_stage = r7_m2_existing / "one" / "two" / "out"
+            m2_flushed_inodes: set[tuple[int, int]] = set()
+
+            def _m2_record_fsync(fd: int) -> None:
+                st_fd = os.fstat(fd)
+                if (st_fd.st_mode & 0o170000) == 0o040000:
+                    m2_flushed_inodes.add((st_fd.st_dev, st_fd.st_ino))
+                return orig_r6_fsync(fd)
+
+            _RP._TUF._durable_fsync_fd = _m2_record_fsync
+            try:
+                _RP.stage_prior_release_nofollow(r6_store, r7_m2_stage)
+            finally:
+                _RP._TUF._durable_fsync_fd = orig_r6_fsync
+            for expected_anc in (
+                r7_m2_existing,
+                r7_m2_existing / "one",
+                r7_m2_existing / "one" / "two",
+                r7_m2_stage,
+                r7_m2_stage / "current",
+                r7_m2_stage / "current" / "targets",
+                r7_m2_stage / "current" / "targets" / "blobs",
+            ):
+                st_anc = expected_anc.stat()
+                self.assertIn(
+                    (st_anc.st_dev, st_anc.st_ino),
+                    m2_flushed_inodes,
+                    f"ancestor/stage directory {expected_anc} must be durably flushed (R7 M2)",
+                )
+
+            # PR #161 R7 M2 negative: EIO when flushing newly created ancestor `one/` after `mkdir("two")` MUST fail
+            # closed BEFORE staging or publishing `out`!
+            r7_m2_fail_existing = d / "r7-m2-fail-existing"
+            r7_m2_fail_existing.mkdir()
+            r7_m2_fail_stage = r7_m2_fail_existing / "one" / "two" / "out"
+            m2_anc_fsync_count = 0
+
+            def _m2_fail_second_ancestor_fsync(fd: int) -> None:
+                nonlocal m2_anc_fsync_count
+                st_fd = os.fstat(fd)
+                if (st_fd.st_mode & 0o170000) == 0o040000:
+                    m2_anc_fsync_count += 1
+                    if m2_anc_fsync_count == 2:
+                        raise OSError(_errno.EIO, "simulated ancestor dir fsync EIO")
+                return orig_r6_fsync(fd)
+
+            _RP._TUF._durable_fsync_fd = _m2_fail_second_ancestor_fsync
+            try:
+                with self.assertRaisesRegex(
+                    _RP.ReleasePipelineError, "durable directory fsync failed after creating ancestor 'two'"
+                ):
+                    _RP.stage_prior_release_nofollow(r6_store, r7_m2_fail_stage)
+                self.assertFalse(r7_m2_fail_stage.exists())
+            finally:
+                _RP._TUF._durable_fsync_fd = orig_r6_fsync
 
 
 if __name__ == "__main__":

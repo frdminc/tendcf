@@ -1453,10 +1453,17 @@ def _open_verified_parent_dir_fd(output_dir: Path) -> tuple[int, str]:
     leaf_name = rel_parts[-1]
     try:
         for idx, comp in enumerate(parent_parts):
+            created_ancestor = False
             try:
                 st = os.stat(comp, dir_fd=cur_fd, follow_symlinks=False)
             except FileNotFoundError:
-                os.mkdir(comp, 0o755, dir_fd=cur_fd)
+                try:
+                    os.mkdir(comp, 0o755, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise ReleasePipelineError(
+                        f"REFUSED: cannot create materialize ancestor component {comp!r} of {output_dir}: {exc}"
+                    ) from exc
+                created_ancestor = True
             except OSError as exc:
                 raise ReleasePipelineError(
                     f"REFUSED: cannot inspect materialize ancestor component {comp!r} of {output_dir}: {exc}"
@@ -1470,6 +1477,15 @@ def _open_verified_parent_dir_fd(output_dir: Path) -> tuple[int, str]:
                     raise ReleasePipelineError(
                         f"REFUSED: non-directory ancestor component {comp!r} in materialize destination {output_dir}"
                     )
+            if created_ancestor:
+                # PR #161 R7 M2: durably flush the containing directory after each newly created ancestor mkdir
+                # before releasing its descriptor so crash recovery finds every newly created path component.
+                try:
+                    _TUF._durable_fsync_fd(cur_fd)
+                except OSError as exc:
+                    raise ReleasePipelineError(
+                        f"REFUSED: durable directory fsync failed after creating ancestor {comp!r} of {output_dir}: {exc}"
+                    ) from exc
             try:
                 nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
             except OSError as exc:
@@ -1506,32 +1522,51 @@ def _open_verified_parent_dir_fd(output_dir: Path) -> tuple[int, str]:
         raise
 
 
-def _rmtree_dir_fd(parent_fd: int, name: str) -> None:
-    """Best-effort unlink/rmdir of a private staging directory strictly under `parent_fd`."""
+def _rmtree_dir_fd(parent_fd: int, name: str, *, _prefix: str = "") -> list[str]:
+    """Best-effort unlink/rmdir of a private staging directory strictly under `parent_fd`, returning any cleanup errors (PR #161 R7 L1)."""
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    rel_self = f"{_prefix}/{name}" if _prefix else name
+    errors: list[str] = []
     try:
         sub_fd = os.open(name, dir_flags, dir_fd=parent_fd)
-    except OSError:
-        return
+    except FileNotFoundError:
+        return errors
+    except OSError as exc:
+        errors.append(f"open {rel_self}: {exc}")
+        return errors
     try:
-        for entry in list(os.listdir(sub_fd)):
+        try:
+            entries = sorted(os.listdir(sub_fd))
+        except OSError as exc:
+            errors.append(f"listdir {rel_self}: {exc}")
+            entries = []
+        for entry in entries:
+            rel_entry = f"{rel_self}/{entry}"
             try:
                 st = os.stat(entry, dir_fd=sub_fd, follow_symlinks=False)
-            except OSError:
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                errors.append(f"stat {rel_entry}: {exc}")
                 continue
             if stat.S_ISDIR(st.st_mode):
-                _rmtree_dir_fd(sub_fd, entry)
+                errors.extend(_rmtree_dir_fd(sub_fd, entry, _prefix=rel_self))
             else:
                 try:
                     os.unlink(entry, dir_fd=sub_fd)
-                except OSError:
+                except FileNotFoundError:
                     pass
+                except OSError as exc:
+                    errors.append(f"unlink {rel_entry}: {exc}")
     finally:
         os.close(sub_fd)
     try:
         os.rmdir(name, dir_fd=parent_fd)
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError as exc:
+        errors.append(f"rmdir {rel_self}: {exc}")
+    return errors
 
 
 MAX_MATERIALIZE_ENTRIES = 16384
@@ -8344,6 +8379,43 @@ def _durable_fsync_tree_dirs_under_fd(dir_fd: int, *, label: str) -> None:
         raise ReleasePipelineError(f"REFUSED: durable directory fsync failed for {label}: {exc}") from exc
 
 
+def _rollback_published_prior_stage(
+    parent_fd: int,
+    *,
+    leaf_name: str,
+    tmp_stage_name: str,
+    stage_dir: Path,
+    tmp_stage_path: Path,
+) -> list[str]:
+    """Single rollback path after `os.rename(tmp_stage_name, leaf_name)` when post-rename durability fails (PR #161 R7 M1/L1).
+
+    Deletes private contents ONLY after BOTH rename-back and parent directory fsync succeed.
+    If either step cannot be confirmed, preserves the complete tree intact without unlinking and
+    returns diagnostics naming the uncertain state and location. If both succeed and private cleanup
+    encounters errors, returns those errors together with the residual private path.
+    """
+    notes: list[str] = []
+    try:
+        os.rename(leaf_name, tmp_stage_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    except OSError as move_exc:
+        notes.append(
+            f"rename-back failed ({move_exc}); publication state of {stage_dir} is uncertain and tree preserved intact"
+        )
+        return notes
+    try:
+        _TUF._durable_fsync_fd(parent_fd)
+    except OSError as rec_fsync_exc:
+        notes.append(
+            f"rollback parent fsync failed ({rec_fsync_exc}); rollback durability uncertain, "
+            f"complete tree preserved at {tmp_stage_path} without deletion"
+        )
+        return notes
+    cleanup_errs = _rmtree_dir_fd(parent_fd, tmp_stage_name)
+    if cleanup_errs:
+        notes.append(f"private cleanup incomplete at {tmp_stage_path}: {'; '.join(cleanup_errs)}")
+    return notes
+
+
 def stage_prior_release_nofollow(
     release_store_dir: Path,
     stage_dir: Path,
@@ -8512,24 +8584,17 @@ def stage_prior_release_nofollow(
             try:
                 _TUF._durable_fsync_fd(parent_fd)
             except OSError as fsync_exc:
-                # R6 M1: Keep the public namespace atomic during rollback — move `leaf_name` BACK to the private
-                # sibling name BEFORE deleting its contents, flush the parent, and surface any recovery error!
-                recovery_errs: list[str] = []
-                moved_back = False
-                try:
-                    os.rename(leaf_name, tmp_stage_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-                    moved_back = True
-                    published_leaf = False
-                    stage_created = True
-                except OSError as move_exc:
-                    recovery_errs.append(f"rename-back failed ({move_exc}); publication state of {stage_dir} is uncertain")
-                if moved_back:
-                    try:
-                        _TUF._durable_fsync_fd(parent_fd)
-                    except OSError as rec_fsync_exc:
-                        recovery_errs.append(f"rollback parent fsync failed ({rec_fsync_exc})")
-                    _rmtree_dir_fd(parent_fd, tmp_stage_name)
-                    stage_created = False
+                # PR #161 R7 M1/L1: single rollback path — delete private contents ONLY after both
+                # rename-back and parent fsync succeed; surface uncertain state or residual private path.
+                published_leaf = False
+                stage_created = False
+                recovery_errs = _rollback_published_prior_stage(
+                    parent_fd,
+                    leaf_name=leaf_name,
+                    tmp_stage_name=tmp_stage_name,
+                    stage_dir=stage_dir,
+                    tmp_stage_path=tmp_stage_path,
+                )
                 detail = f"; recovery note: {'; '.join(recovery_errs)}" if recovery_errs else ""
                 raise ReleasePipelineError(
                     f"REFUSED: durable directory fsync failed after publishing prior-release stage {stage_dir}: "
@@ -8540,13 +8605,14 @@ def stage_prior_release_nofollow(
             if stage_created:
                 _rmtree_dir_fd(parent_fd, tmp_stage_name)
             elif published_leaf:
-                # Never dismantle `leaf_name` in place: attempt atomic rename-back to private sibling first.
-                try:
-                    os.rename(leaf_name, tmp_stage_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-                except OSError:
-                    pass
-                else:
-                    _rmtree_dir_fd(parent_fd, tmp_stage_name)
+                published_leaf = False
+                _rollback_published_prior_stage(
+                    parent_fd,
+                    leaf_name=leaf_name,
+                    tmp_stage_name=tmp_stage_name,
+                    stage_dir=stage_dir,
+                    tmp_stage_path=tmp_stage_path,
+                )
             raise
         finally:
             os.close(parent_fd)
