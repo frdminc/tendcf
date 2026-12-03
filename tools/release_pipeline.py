@@ -1418,7 +1418,11 @@ def decide_job_a_mode(
     return "carry-forward-pin-only"
 
 
-def _open_verified_parent_dir_fd(output_dir: Path) -> tuple[int, str]:
+def _open_verified_parent_dir_fd(
+    output_dir: Path,
+    *,
+    flush_existing_ancestors: bool = False,
+) -> tuple[int, str]:
     """Walk EVERY ancestor component of `output_dir` with `O_NOFOLLOW` and return `(parent_fd, leaf_name)` (M3).
 
     Refuses any symlink anywhere in the ancestor chain or at `output_dir` itself, and refuses
@@ -1478,14 +1482,45 @@ def _open_verified_parent_dir_fd(output_dir: Path) -> tuple[int, str]:
                         f"REFUSED: non-directory ancestor component {comp!r} in materialize destination {output_dir}"
                     )
             if created_ancestor:
-                # PR #161 R7 M2: durably flush the containing directory after each newly created ancestor mkdir
-                # before releasing its descriptor so crash recovery finds every newly created path component.
+                # PR #161 R7 M2 + R8 M1: durably flush the containing directory after each newly created ancestor mkdir
+                # before releasing its descriptor. If that flush fails, remove the just-created empty directory under
+                # pinned cur_fd (surfacing any rollback error) so a retry cannot skip confirming this ancestor entry.
+                try:
+                    _TUF._durable_fsync_fd(cur_fd)
+                except OSError as fsync_exc:
+                    cleanup_note = ""
+                    try:
+                        os.rmdir(comp, dir_fd=cur_fd)
+                    except OSError as rm_exc:
+                        cleanup_note = (
+                            f"; rollback rmdir of newly created ancestor {comp!r} failed ({rm_exc}); "
+                            f"ancestor durability uncertain"
+                        )
+                    else:
+                        try:
+                            _TUF._durable_fsync_fd(cur_fd)
+                        except OSError as rec_exc:
+                            cleanup_note = f"; rollback parent fsync after removing {comp!r} failed ({rec_exc})"
+                    raise ReleasePipelineError(
+                        f"REFUSED: durable directory fsync failed after creating ancestor {comp!r} of {output_dir}: "
+                        f"{fsync_exc}{cleanup_note}"
+                    ) from fsync_exc
+            elif flush_existing_ancestors:
+                # PR #161 R8 M1: durably flush existing containing directories too so even an ancestor retained
+                # after a prior failed mkdir+rmdir sequence cannot reach publication without a confirmed flush.
                 try:
                     _TUF._durable_fsync_fd(cur_fd)
                 except OSError as exc:
-                    raise ReleasePipelineError(
-                        f"REFUSED: durable directory fsync failed after creating ancestor {comp!r} of {output_dir}: {exc}"
-                    ) from exc
+                    if exc.errno not in (
+                        errno.EROFS,
+                        errno.EINVAL,
+                        errno.ENOTSUP,
+                        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+                    ):
+                        raise ReleasePipelineError(
+                            f"REFUSED: durable directory fsync failed for existing ancestor containing {comp!r} "
+                            f"of {output_dir}: {exc}"
+                        ) from exc
             try:
                 nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
             except OSError as exc:
@@ -8528,7 +8563,7 @@ def stage_prior_release_nofollow(
                 )
             target_plan.append((tpath, tuple(tpath.split("/")), decl_len, decl_sha))
 
-        parent_fd, leaf_name = _open_verified_parent_dir_fd(stage_dir)
+        parent_fd, leaf_name = _open_verified_parent_dir_fd(stage_dir, flush_existing_ancestors=True)
         tmp_stage_name = f".prior-stage-{secrets.token_hex(12)}"
         tmp_stage_path = stage_dir.parent / tmp_stage_name
         stage_created = False
@@ -8601,18 +8636,32 @@ def stage_prior_release_nofollow(
                     f"{fsync_exc}{detail}"
                 ) from fsync_exc
             published_leaf = False
-        except BaseException:
+        except BaseException as exc:
+            recovery_notes: list[str] = []
             if stage_created:
-                _rmtree_dir_fd(parent_fd, tmp_stage_name)
+                stage_created = False
+                cleanup_errs = _rmtree_dir_fd(parent_fd, tmp_stage_name)
+                if cleanup_errs:
+                    recovery_notes.append(
+                        f"private cleanup incomplete at {tmp_stage_path}: {'; '.join(cleanup_errs)}"
+                    )
             elif published_leaf:
                 published_leaf = False
-                _rollback_published_prior_stage(
-                    parent_fd,
-                    leaf_name=leaf_name,
-                    tmp_stage_name=tmp_stage_name,
-                    stage_dir=stage_dir,
-                    tmp_stage_path=tmp_stage_path,
+                recovery_notes.extend(
+                    _rollback_published_prior_stage(
+                        parent_fd,
+                        leaf_name=leaf_name,
+                        tmp_stage_name=tmp_stage_name,
+                        stage_dir=stage_dir,
+                        tmp_stage_path=tmp_stage_path,
+                    )
                 )
+            if recovery_notes:
+                note_text = f"recovery note: {'; '.join(recovery_notes)}"
+                if isinstance(exc, ReleasePipelineError) and note_text not in str(exc):
+                    exc.args = (f"{exc}; {note_text}", *exc.args[1:])
+                if hasattr(exc, "add_note"):
+                    exc.add_note(note_text)
             raise
         finally:
             os.close(parent_fd)
@@ -11581,7 +11630,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             return 0
     except (ReleasePipelineError, _TUF.TufReleaseError) as exc:
-        sys.stderr.write(f"{exc}\n")
+        msg = str(exc)
+        sys.stderr.write(f"{msg}\n")
+        for note in getattr(exc, "__notes__", ()):
+            if note not in msg:
+                sys.stderr.write(f"note: {note}\n")
         return 1
     return 2
 

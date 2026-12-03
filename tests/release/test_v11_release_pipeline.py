@@ -3466,30 +3466,217 @@ class V11ReleasePipelineTests(unittest.TestCase):
                     f"ancestor/stage directory {expected_anc} must be durably flushed (R7 M2)",
                 )
 
-            # PR #161 R7 M2 negative: EIO when flushing newly created ancestor `one/` after `mkdir("two")` MUST fail
-            # closed BEFORE staging or publishing `out`!
+            # PR #161 R7 M2 + R8 M1 negative + retry: EIO when flushing newly created ancestor `one/` after
+            # `mkdir("two")` MUST fail closed BEFORE publication, remove `two/`, and retry MUST confirm a successful
+            # flush of `one/`'s exact inode before returning success!
             r7_m2_fail_existing = d / "r7-m2-fail-existing"
             r7_m2_fail_existing.mkdir()
-            r7_m2_fail_stage = r7_m2_fail_existing / "one" / "two" / "out"
-            m2_anc_fsync_count = 0
+            r7_m2_fail_one = r7_m2_fail_existing / "one"
+            r7_m2_fail_two = r7_m2_fail_one / "two"
+            r7_m2_fail_stage = r7_m2_fail_two / "out"
+            m2_one_fail_active = True
+            m2_retry_ok_inodes: set[tuple[int, int]] = set()
 
-            def _m2_fail_second_ancestor_fsync(fd: int) -> None:
-                nonlocal m2_anc_fsync_count
+            def _m2_fail_one_ancestor_fsync(fd: int) -> None:
                 st_fd = os.fstat(fd)
+                if m2_one_fail_active and r7_m2_fail_one.exists():
+                    st_one = r7_m2_fail_one.stat()
+                    if (st_fd.st_dev, st_fd.st_ino) == (st_one.st_dev, st_one.st_ino):
+                        raise OSError(_errno.EIO, "simulated ancestor dir fsync EIO on one/")
+                res = orig_r6_fsync(fd)
                 if (st_fd.st_mode & 0o170000) == 0o040000:
-                    m2_anc_fsync_count += 1
-                    if m2_anc_fsync_count == 2:
-                        raise OSError(_errno.EIO, "simulated ancestor dir fsync EIO")
-                return orig_r6_fsync(fd)
+                    m2_retry_ok_inodes.add((st_fd.st_dev, st_fd.st_ino))
+                return res
 
-            _RP._TUF._durable_fsync_fd = _m2_fail_second_ancestor_fsync
+            _RP._TUF._durable_fsync_fd = _m2_fail_one_ancestor_fsync
             try:
                 with self.assertRaisesRegex(
                     _RP.ReleasePipelineError, "durable directory fsync failed after creating ancestor 'two'"
                 ):
                     _RP.stage_prior_release_nofollow(r6_store, r7_m2_fail_stage)
+                self.assertFalse(r7_m2_fail_two.exists(), "failed ancestor mkdir+flush must rmdir newly created two/")
                 self.assertFalse(r7_m2_fail_stage.exists())
+                # Clear EIO and retry: MUST record a successful flush of `one/`'s exact inode before success!
+                m2_one_fail_active = False
+                m2_retry_ok_inodes.clear()
+                _RP.stage_prior_release_nofollow(r6_store, r7_m2_fail_stage)
+                st_one_after = r7_m2_fail_one.stat()
+                self.assertIn(
+                    (st_one_after.st_dev, st_one_after.st_ino),
+                    m2_retry_ok_inodes,
+                    "retry after ancestor flush failure must durably flush one/ before reporting success (R8 M1)",
+                )
             finally:
+                _RP._TUF._durable_fsync_fd = orig_r6_fsync
+
+            # PR #161 R8 M1 Subtest 2: Even if rollback `rmdir("two")` ALSO fails leaving `two/` on disk, the first
+            # call surfaces the unresolved cleanup AND a later retry STILL durably flushes `one/` before success!
+            r8_m1_ret_existing = d / "r8-m1-retained-existing"
+            r8_m1_ret_existing.mkdir()
+            r8_m1_ret_one = r8_m1_ret_existing / "one"
+            r8_m1_ret_two = r8_m1_ret_one / "two"
+            r8_m1_ret_stage = r8_m1_ret_two / "out"
+            orig_r8_rmdir = os.rmdir
+            r8_ret_fail_active = True
+            r8_ret_retry_ok_inodes: set[tuple[int, int]] = set()
+
+            def _r8_fail_one_fsync(fd: int) -> None:
+                st_fd = os.fstat(fd)
+                if r8_ret_fail_active and r8_m1_ret_one.exists():
+                    st_one = r8_m1_ret_one.stat()
+                    if (st_fd.st_dev, st_fd.st_ino) == (st_one.st_dev, st_one.st_ino):
+                        raise OSError(_errno.EIO, "simulated ancestor dir fsync EIO on retained one/")
+                res = orig_r6_fsync(fd)
+                if (st_fd.st_mode & 0o170000) == 0o040000:
+                    r8_ret_retry_ok_inodes.add((st_fd.st_dev, st_fd.st_ino))
+                return res
+
+            def _r8_fail_two_rmdir(path_arg: Any, *args: Any, **kwargs: Any) -> None:
+                if r8_ret_fail_active and str(path_arg) == "two":
+                    raise OSError(_errno.EIO, "simulated rollback rmdir EIO on two/")
+                return orig_r8_rmdir(path_arg, *args, **kwargs)
+
+            _RP._TUF._durable_fsync_fd = _r8_fail_one_fsync
+            os.rmdir = _r8_fail_two_rmdir  # type: ignore[assignment]
+            try:
+                with self.assertRaises(_RP.ReleasePipelineError) as r8_ret_ctx:
+                    _RP.stage_prior_release_nofollow(r6_store, r8_m1_ret_stage)
+                r8_ret_msg = str(r8_ret_ctx.exception)
+                self.assertIn("rollback rmdir of newly created ancestor 'two' failed", r8_ret_msg)
+                self.assertIn("uncertain", r8_ret_msg)
+                self.assertTrue(r8_m1_ret_two.is_dir(), "two/ intentionally retained after simulated rmdir EIO")
+                # Clear EIOs and retry: existing-ancestor flush MUST confirm `one/` before success!
+                r8_ret_fail_active = False
+                r8_ret_retry_ok_inodes.clear()
+                _RP.stage_prior_release_nofollow(r6_store, r8_m1_ret_stage)
+                st_ret_one = r8_m1_ret_one.stat()
+                self.assertIn(
+                    (st_ret_one.st_dev, st_ret_one.st_ino),
+                    r8_ret_retry_ok_inodes,
+                    "retry with retained ancestor two/ must still durably flush one/ (R8 M1)",
+                )
+            finally:
+                _RP._TUF._durable_fsync_fd = orig_r6_fsync
+                os.rmdir = orig_r8_rmdir  # type: ignore[assignment]
+
+            # PR #161 R8 L1 Subtest A: Pre-publication staging failure + cleanup unlink EIO MUST attach residual path
+            # & cleanup cause to the original exception AND surface both on CLI stderr via `main()`.
+            r8_l1_box = d / "r8-l1-prepub-box"
+            r8_l1_box.mkdir()
+            r8_l1_stage = r8_l1_box / "out"
+            orig_r8_tree_fsync = _RP._durable_fsync_tree_dirs_under_fd
+
+            def _r8_fail_blobs_tree_fsync(dir_fd: int, *, label: str) -> None:
+                if label.endswith("/blobs"):
+                    raise _RP.ReleasePipelineError(f"REFUSED: durable directory fsync failed for {label}: simulated EIO")
+                return orig_r8_tree_fsync(dir_fd, label=label)
+
+            def _r8_fail_prepub_blob_unlink(path_arg: Any, *args: Any, **kwargs: Any) -> None:
+                if str(path_arg) == f"sha256-{r6_blob_sha}":
+                    raise OSError(_errno.EIO, "simulated pre-pub cleanup unlink EIO")
+                return orig_m1_unlink(path_arg, *args, **kwargs)
+
+            _RP._durable_fsync_tree_dirs_under_fd = _r8_fail_blobs_tree_fsync
+            os.unlink = _r8_fail_prepub_blob_unlink  # type: ignore[assignment]
+            try:
+                with self.assertRaises(_RP.ReleasePipelineError) as l1a_ctx:
+                    _RP.stage_prior_release_nofollow(r6_store, r8_l1_stage)
+                l1a_msg = str(l1a_ctx.exception)
+                l1a_notes = getattr(l1a_ctx.exception, "__notes__", [])
+                residual_l1a = [p for p in r8_l1_box.iterdir() if p.name.startswith(".prior-stage-")]
+                self.assertEqual(len(residual_l1a), 1)
+                self.assertIn("durable directory fsync failed", l1a_msg)
+                self.assertIn("private cleanup incomplete at ", l1a_msg)
+                self.assertIn(str(residual_l1a[0]), l1a_msg)
+                self.assertIn("unlink ", l1a_msg)
+                self.assertTrue(any(str(residual_l1a[0]) in n for n in l1a_notes), l1a_notes)
+
+                # Verify CLI `main(["stage-prior-release", ...])` also prints residual path & cause to stderr!
+                r8_l1_cli_box = d / "r8-l1-cli-box"
+                r8_l1_cli_box.mkdir()
+                r8_l1_cli_stage = r8_l1_cli_box / "out"
+                buf_err = io.StringIO()
+                orig_stderr = sys.stderr
+                sys.stderr = buf_err
+                try:
+                    cli_rc = _RP.main(
+                        [
+                            "stage-prior-release",
+                            "--release-store",
+                            str(r6_store),
+                            "--output-dir",
+                            str(r8_l1_cli_stage),
+                        ]
+                    )
+                finally:
+                    sys.stderr = orig_stderr
+                self.assertEqual(cli_rc, 1)
+                cli_err = buf_err.getvalue()
+                residual_cli = [p for p in r8_l1_cli_box.iterdir() if p.name.startswith(".prior-stage-")]
+                self.assertEqual(len(residual_cli), 1)
+                self.assertIn("durable directory fsync failed", cli_err)
+                self.assertIn("private cleanup incomplete at ", cli_err)
+                self.assertIn(str(residual_cli[0]), cli_err)
+                self.assertIn("unlink ", cli_err)
+            finally:
+                _RP._durable_fsync_tree_dirs_under_fd = orig_r8_tree_fsync
+                os.unlink = orig_m1_unlink  # type: ignore[assignment]
+
+            # PR #161 R8 L1 Subtest B: KeyboardInterrupt during post-publication parent flush + rollback parent-flush
+            # EIO MUST preserve KeyboardInterrupt cancellation semantics, perform ZERO unlinks, preserve complete
+            # private tree, and attach the rollback failure & residual private path via exception `__notes__`!
+            r8_l1_ki_box = d / "r8-l1-ki-box"
+            r8_l1_ki_box.mkdir()
+            r8_l1_ki_stage = r8_l1_ki_box / "out"
+            ki_pub_seen = False
+            ki_post_pub_fsyncs = 0
+            ki_unlinks: list[str] = []
+
+            def _ki_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+                nonlocal ki_pub_seen
+                if dst == r8_l1_ki_stage.name:
+                    ki_pub_seen = True
+                return orig_m1_rename(src, dst, *args, **kwargs)
+
+            def _ki_fsync(fd: int) -> None:
+                nonlocal ki_post_pub_fsyncs
+                if ki_pub_seen:
+                    ki_post_pub_fsyncs += 1
+                    if ki_post_pub_fsyncs == 1:
+                        raise KeyboardInterrupt("simulated operator interrupt during publication flush")
+                    raise OSError(_errno.EIO, "simulated rollback parent fsync EIO after interrupt")
+                return orig_r6_fsync(fd)
+
+            def _ki_unlink(path_arg: Any, *args: Any, **kwargs: Any) -> None:
+                if ki_pub_seen:
+                    ki_unlinks.append(str(path_arg))
+                return orig_m1_unlink(path_arg, *args, **kwargs)
+
+            os.rename = _ki_rename  # type: ignore[assignment]
+            os.unlink = _ki_unlink  # type: ignore[assignment]
+            _RP._TUF._durable_fsync_fd = _ki_fsync
+            try:
+                with self.assertRaises(KeyboardInterrupt) as ki_ctx:
+                    _RP.stage_prior_release_nofollow(r6_store, r8_l1_ki_stage)
+                self.assertEqual(ki_post_pub_fsyncs, 2)
+                self.assertEqual(ki_unlinks, [], f"ZERO unlinks allowed on interrupted unconfirmed rollback: {ki_unlinks}")
+                self.assertFalse(r8_l1_ki_stage.exists())
+                preserved_ki = [p for p in r8_l1_ki_box.iterdir() if p.name.startswith(".prior-stage-")]
+                self.assertEqual(len(preserved_ki), 1)
+                self.assertTrue((preserved_ki[0] / "current" / r6_blob_tpath).is_file())
+                ki_notes = getattr(ki_ctx.exception, "__notes__", [])
+                self.assertTrue(
+                    any(
+                        "rollback parent fsync failed" in n
+                        and "uncertain" in n
+                        and str(preserved_ki[0]) in n
+                        for n in ki_notes
+                    ),
+                    f"KeyboardInterrupt __notes__ must report rollback EIO & preserved path: {ki_notes}",
+                )
+            finally:
+                os.rename = orig_m1_rename  # type: ignore[assignment]
+                os.unlink = orig_m1_unlink  # type: ignore[assignment]
                 _RP._TUF._durable_fsync_fd = orig_r6_fsync
 
 
