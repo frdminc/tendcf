@@ -23,6 +23,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 
 REPO = Path(__file__).resolve().parent.parent.parent
 
@@ -21743,7 +21744,6 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual(list((repl_outer / "ppkeys").iterdir()), [])
 
     def test_r33_h6_child_and_surviving_worker_retain_pinned_run_dfd_across_rename_and_replacement(self) -> None:
-        import signal
         from unittest import mock
 
         st, _ = self._init_consented_device("state_r33_h6")
@@ -21967,7 +21967,6 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual(list(ns_dir.iterdir()), [])
 
     def test_r34_h1_public_env_and_argv_paths_survive_chdir_staging_rename_and_helper_exec(self) -> None:
-        from unittest import mock
 
         st, _ = self._init_consented_device("state_r34_h1")
         pt_v1 = _policy_tar(b"# r34-h1 verified policy\n")
@@ -22078,7 +22077,6 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertEqual(obs[k], "# r34-h1 verified policy\n", f"{k} did not read verified policy: {obs[k]!r}")
 
     def test_r34_h2_opaque_wrapper_rewrites_valid_option_values_and_survives_shared_link_advance(self) -> None:
-        import signal
         from unittest import mock
 
         st, _ = self._init_consented_device("state_r34_h2")

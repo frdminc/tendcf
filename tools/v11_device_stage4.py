@@ -2633,8 +2633,8 @@ def write_managed_links_ledger(state_dir: Path, rows: Sequence[ManagedLinkRow]) 
     """Atomically write canonical sorted `<state_dir>/managed-links.tsv` (`0600` + fsync) via pinned `state_dfd`."""
     lines = [MANAGED_LINKS_HEADER]
     for r in sorted(rows, key=lambda x: (_V11C.darwin_norm_key(x.dest_path), x.dest_path)):
-        for field in (r.dest_path, r.domain, r.tree_id, r.tree_sha256, r.relpath, r.expected_target, r.owner):
-            if "\t" in field or "\n" in field or "\r" in field:
+        for value in (r.dest_path, r.domain, r.tree_id, r.tree_sha256, r.relpath, r.expected_target, r.owner):
+            if "\t" in value or "\n" in value or "\r" in value:
                 raise V11Stage4Error(f"invalid control char in managed-links row {r.dest_path!r}", code="ledger_corrupt")
         lines.append(
             f"{r.dest_path}\t{r.domain}\t{r.tree_id}\t{r.tree_sha256}\t{r.relpath}\t{r.expected_target}\t{r.owner}"

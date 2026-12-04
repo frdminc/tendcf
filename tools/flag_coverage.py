@@ -91,7 +91,7 @@ def main() -> int:
                 return 2
             TARGET.write_text("".join(mutated))
             result = subprocess.run(
-                [str(LINT)], capture_output=True, text=True, cwd=REPO, env=env
+                [str(LINT)], capture_output=True, text=True, cwd=REPO, env=env, check=False
             )
             caught = result.returncode != 0
             if not caught:

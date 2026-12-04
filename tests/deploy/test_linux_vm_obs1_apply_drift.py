@@ -20,7 +20,6 @@ EVDIR = REPO / "tests" / "evidence" / "device"
 if str(EVDIR) not in sys.path:
     sys.path.insert(0, str(EVDIR))
 
-import lib  # noqa: E402
 import linux_vm_obs1_apply_drift as obs1_linux  # noqa: E402
 
 

@@ -1402,7 +1402,6 @@ def test_r9_h1_h2_strict_eval_nix_with_signer_produced_v2_attestation(
     """Round 8 H1+H2 end-to-end proof: signer-produced schema v2 AI attestation passes compiler
     verifier, JSON schema, AND strict `eval-nix --strict-release --base-trust-root ... --site-lock ...
     --recipe-entrypoints ... --input-name ... --ai-attestation ...` without `--site` conflict!"""
-    import jsonschema
     from tendcf import cli as tendcf_cli
     from tendcf.attestation import AttestationError, verify_ai_review_attestation_bytes
     from tendcf.import_verdict import scan_recipe_tree_dir

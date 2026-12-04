@@ -689,7 +689,7 @@ def _verify_github_protection_url_identity(
             f"branch protection payload url {url_val!r} is missing or not a GitHub protection endpoint"
         )
     quoted_branch = urllib.parse.quote(expected_branch, safe="")
-    expected_prefix = f"https://api.github.com/repos/"
+    expected_prefix = "https://api.github.com/repos/"
     rest = url_val[len(expected_prefix) :]
     parts = rest.split("/branches/", 1)
     if len(parts) != 2 or not parts[1].endswith("/protection"):

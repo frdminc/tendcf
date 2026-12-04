@@ -226,6 +226,7 @@ def _darwin_pgid_has_only_zombie_leader(pid: int) -> bool:
             capture_output=True,
             text=True,
             timeout=5.0,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return False

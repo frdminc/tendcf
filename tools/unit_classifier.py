@@ -97,7 +97,7 @@ class Env:
                "SYSTEMD_PAGER": "", "PATH": self.path}
         try:
             r = subprocess.run([exe] + list(argv[1:]), capture_output=True, text=True,
-                               errors="replace", env=env, timeout=self.timeout)
+                               errors="replace", env=env, timeout=self.timeout, check=False)
         except subprocess.TimeoutExpired:
             return 124, "", "%s: timed out after %ss" % (tool, self.timeout)
         return r.returncode, r.stdout, r.stderr

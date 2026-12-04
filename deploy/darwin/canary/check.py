@@ -265,14 +265,14 @@ def _run_single_user_render(
 
         plutil = shutil.which("plutil")
         if plutil:
-            pr = subprocess.run([plutil, "-lint", str(rendered)], capture_output=True, text=True)
+            pr = subprocess.run([plutil, "-lint", str(rendered)], capture_output=True, text=True, check=False)
             if pr.returncode != 0:
                 problems.append(
                     f"user-render ({domain}): plutil -lint failed: {(pr.stderr or pr.stdout).strip()}"
                 )
 
         if not problems:
-            ver = subprocess.run([str(cf_agent), "--version"], capture_output=True, text=True).stdout.splitlines()[0]
+            ver = subprocess.run([str(cf_agent), "--version"], capture_output=True, text=True, check=False).stdout.splitlines()[0]
             print(
                 f"darwin-canary-user-render ({domain}): OK ({ver}, user={user} uid={uid}, "
                 f"rendered byte-identical to {golden_path.relative_to(REPO)}, "
@@ -421,7 +421,7 @@ def main() -> int:
 
         plutil = shutil.which("plutil")
         if plutil:
-            r = subprocess.run([plutil, "-lint", str(golden_path)], capture_output=True, text=True)
+            r = subprocess.run([plutil, "-lint", str(golden_path)], capture_output=True, text=True, check=False)
             if r.returncode != 0:
                 problems.append(
                     f"plutil -lint failed on {golden_path.relative_to(REPO)}: "

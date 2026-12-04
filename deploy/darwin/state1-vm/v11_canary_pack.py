@@ -1115,7 +1115,7 @@ def build_v11_canary_pack(
                 raise V11CanaryPackError(f"v11 canary pack build failed: {exc}; {cleanup_err}") from exc
             # BaseException (e.g. state1_vm.Interrupted / KeyboardInterrupt): preserve type and attach residual path (R2 M1).
             try:
-                setattr(exc, "v11_cleanup_error", str(cleanup_err))
+                exc.v11_cleanup_error = str(cleanup_err)
             except Exception:
                 pass
         raise

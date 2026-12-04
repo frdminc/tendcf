@@ -17,7 +17,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from s1lib import CLASSIFIER, REPO, Sandbox, TestDb, daemon_reload, sh  # noqa: E402
+from s1lib import CLASSIFIER, Sandbox, TestDb, daemon_reload, sh  # noqa: E402
 
 PROPS = "Id,Names,LoadState,UnitFileState,FragmentPath,SourcePath,DropInPaths,Transient"
 U = "/usr/lib/systemd/system"

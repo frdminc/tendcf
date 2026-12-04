@@ -49,7 +49,6 @@ from .plugin_manifest import (
     ALLOWED_ENTRY_POINT_GROUPS,
     FORBIDDEN_EXTERNAL_DISTRIBUTIONS,
     PluginManifestError,
-    PluginPin,
     PluginReleaseManifest,
     SitePluginsConfig,
     normalize_dist_name,

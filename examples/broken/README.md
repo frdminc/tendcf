@@ -701,10 +701,10 @@ why §2.1 puts NFC in the lint rather than leaving it to the canonicalizer.
 | --- | --- | --- | --- |
 | 44 | `44-pretty-printed-twin.json` | the happy goal file, indented | JCS idempotence |
 | 45 | `45-trailing-newline.json` | canonical bytes plus `\n` | JCS idempotence |
-| 46 | `46-duplicate-keys.json` | `schema_version` stated twice | duplicate-key parse |
+| 46 | `46-duplicate-keys.json.invalid` | `schema_version` stated twice | duplicate-key parse |
 | 47 | `47-non-nfc-path.json` | `working_dir` `/Users/josé/srv` in NFD | NFC check |
 | 48 | `48-float-spelling-of-integer.json` | `"timeout_seconds":30.0` | JCS idempotence |
-| 58 | `58-not-json.json` | a trailing comma — not JSON at all | parse |
+| 58 | `58-not-json.json.invalid` | a trailing comma — not JSON at all | parse |
 
 Case 58 sits out of sequence with its neighbours because the numbering is
 one series across both directories, and it was written last. It is 46's
@@ -747,7 +747,7 @@ below are that document's negatives.
 | 74 | `74-duplicate-id-across-containers.json` | one id under both kinds (N-10) | projection |
 | 75 | `75-goal-file-under-vars.json` | the whole goal file under `vars` (N-12) | projection |
 | 76 | `76-env-not-an-object.json` | `env` as an array carrying a real secret (N-4) | projection |
-| 77 | `77-nan-not-representable.json` | `NaN` — accepted by `json`, unrepresentable in JCS (N-6) | projection |
+| 77 | `77-nan-not-representable.json.invalid` | `NaN` — accepted by `json`, unrepresentable in JCS (N-6) | projection |
 | 78 | `78-decomposed-string-in-projection.json` | a decomposed (NFD) string, which JCS passes through (N-6) | projection |
 | 79 | `79-newline-in-interlock-id.json` | an interlock id ending in `\n` (N-9) | projection |
 | 80 | `80-newline-in-service-id.json` | a service id ending in `\n` (N-9) | projection |
@@ -757,8 +757,8 @@ below are that document's negatives.
 | 84 | `84-unknown-container-only.json` | an unknown `vars` container and nothing else wrong (N-5, N-12) | projection |
 | 85 | `85-no-vars-key.json` | `{}` — no top-level `vars` at all (P-6.3) | projection |
 | 86 | `86-empty-service-container.json` | a kind container present but empty (P-6.4) | projection |
-| 87 | `87-not-json-at-all.json` | truncated bytes that do not parse | projection |
-| 88 | `88-duplicate-top-level-key.json` | `vars` twice, which I-JSON resolves last-wins | projection |
+| 87 | `87-not-json-at-all.json.invalid` | truncated bytes that do not parse | projection |
+| 88 | `88-duplicate-top-level-key.json.invalid` | `vars` twice, which I-JSON resolves last-wins | projection |
 | 89 | `89-top-level-is-an-array.json` | `[]` where an object belongs | projection |
 | 90 | `90-vars-is-an-array.json` | `vars` is an array | projection |
 | 91 | `91-container-is-an-array.json` | a kind container is an array | projection |

@@ -234,7 +234,7 @@ class ScorerError(Exception):
 
 def _run_validator(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
     run = subprocess.run(argv, capture_output=True, text=True, errors="replace",
-                         timeout=VALIDATOR_TIMEOUT, **kwargs)
+                         timeout=VALIDATOR_TIMEOUT, check=False, **kwargs)
     if run.returncode < 0 or run.returncode == CRASH_EXIT:
         raise ScorerError(f"validator crashed (exit {run.returncode}): {run.stderr[-300:]}")
     return run

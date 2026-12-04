@@ -69,7 +69,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Collection, Iterator, Mapping, Sequence
 
 
 def _load_sibling_tool(module_name: str, filename: str) -> Any:
@@ -657,18 +657,18 @@ def _open_dir_walk_fd(
                             raise DeviceValidateError(
                                 f"REFUSED: {label} {path} must be a real directory (not a symlink)",
                                 code="integrity_error",
-                            )
+                            ) from exc
                         if check_privileged_ancestors and euid == 0 and lst.st_uid != 0:
                             raise DeviceValidateError(
                                 f"REFUSED: untrusted symlink {seg!r} (uid={lst.st_uid}) on path to {label}",
                                 code="integrity_error",
-                            )
+                            ) from exc
                         symlink_hops += 1
                         if symlink_hops > 16:
                             raise DeviceValidateError(
                                 f"REFUSED: too many symlink hops resolving {label} {path}",
                                 code="integrity_error",
-                            )
+                            ) from exc
                         try:
                             target = os.readlink(seg, dir_fd=cur_fd)
                         except OSError as rexc:
@@ -18027,12 +18027,12 @@ def _open_trusted_exec_dir_fd(path: Path, *, allow_final_symlink: bool = False) 
                     lst = os.lstat(seg, dir_fd=cur_fd)
                     if stat.S_ISLNK(lst.st_mode):
                         if is_final and not allow_final_symlink:
-                            raise DeviceValidateError("REFUSED: helper parent dir is a symlink", code="integrity_error")
+                            raise DeviceValidateError("REFUSED: helper parent dir is a symlink", code="integrity_error") from exc
                         if (euid == 0 and lst.st_uid != 0) or (euid != 0 and lst.st_uid not in (0, euid)):
-                            raise DeviceValidateError("REFUSED: foreign-owned symlink on helper binary path", code="integrity_error")
+                            raise DeviceValidateError("REFUSED: foreign-owned symlink on helper binary path", code="integrity_error") from exc
                         symlink_hops += 1
                         if symlink_hops > 16:
-                            raise DeviceValidateError("REFUSED: too many symlink hops on helper binary path", code="integrity_error")
+                            raise DeviceValidateError("REFUSED: too many symlink hops on helper binary path", code="integrity_error") from exc
                         target = os.readlink(seg, dir_fd=cur_fd)
                         tparts = [p for p in target.split("/") if p and p != "."]
                         if target.startswith("/"):
