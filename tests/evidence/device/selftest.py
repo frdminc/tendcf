@@ -186,7 +186,7 @@ def main() -> int:
             driver_death(rec, workspace.root, "between-write-and-reload", signal.SIGTERM)
             actor_exits(rec, workspace.root)
             colliding_names(rec, workspace.root)
-        except Exception as exc:  # recorded, and the run fails
+        except Exception as exc:  # noqa: BLE001  Record unexpected scenario errors as failed evidence.
             if not rec.doc["scenarios"]:
                 rec.scenario("setup", "none")
             rec.check("self-test ran to completion", None, f"{type(exc).__name__}: {exc}")

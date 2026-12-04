@@ -23,6 +23,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 
 REPO = Path(__file__).resolve().parent.parent.parent
 
@@ -867,7 +868,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             advisor_key=self.advisor_key,
         )
         r1 = _cut_release(self.td / "h3_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
-        p1 = self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
+        _p1 = self._adopt_v1(st, rel_dir=r1, proj_out=proj_out)
 
         # Two valid releases (v2 and v3) with IDENTICAL host goal/policy!
         t2 = NOW + datetime.timedelta(minutes=5)
@@ -10125,7 +10126,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
 
         # Install the R11-era 700-owner baseline as the active applied baseline while keeping witness `pinned_owners == [self.owner_key]`!
         cur_link = os.readlink(os.fspath(st / "current"))
-        cur_gen_dir = st / cur_link
+        _cur_gen_dir = st / cur_link
         # Cut & apply r2 by temporarily bypassing only size budget on the baseline transition, then re-pinning witness to 1 owner!
         orig_budget = _DV._validate_anchor_witness_size_budget
         _DV._validate_anchor_witness_size_budget = lambda *a, **kw: None
@@ -12953,7 +12954,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     now=t2,
                     before_witness_write_hook=_hook_hold_a,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  Forward worker failures to the parent test.
                 a_result["exc"] = exc
 
         def _run_b() -> None:
@@ -12965,7 +12966,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                     allow_same_fs_anchor=True,
                     now=t2,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  Forward worker failures to the parent test.
                 b_result["exc"] = exc
             finally:
                 b_done.set()
@@ -13627,7 +13628,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                         code = 2  # Bug: bypassed flock via inherited reentrancy!
                 except _DV._AE.StoreRollbackError as exc:
                     code = 0 if exc.code == "anchor_lock_timeout" else 3
-                except BaseException:
+                except BaseException:  # noqa: BLE001  Every unexpected child error must become a failing exit code.
                     code = 4
                 os._exit(code)
             _wpid1, status1 = os.waitpid(pid1, 0)
@@ -13646,7 +13647,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                         code = 2  # Bug: Child 1 unlocked parent's inherited file description!
                     except OSError as exc:
                         code = 0 if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) else 3
-                except BaseException:
+                except BaseException:  # noqa: BLE001  Every unexpected child error must become a failing exit code.
                     code = 4
                 finally:
                     if fd >= 0:
@@ -13666,7 +13667,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 code = 0
-            except BaseException:
+            except BaseException:  # noqa: BLE001  Every unexpected child error must become a failing exit code.
                 code = 2
             finally:
                 if fd >= 0:
@@ -15144,7 +15145,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                         os.write(w_pid, f"{gc_pid_box[0]}\n".encode("ascii"))
                         os.close(w_pid)
                         os._exit(0)
-            except BaseException:
+            except BaseException:  # noqa: BLE001  A forked test child must report failure without resuming the parent harness.
                 os._exit(99)
 
         os.close(w_pid)
@@ -15312,7 +15313,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         orig_lstat = os.lstat
 
         for fail_name in ("approval", "replay-store"):
-            def _eio_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            def _eio_lstat(path: Any, *args: Any, fail_name=fail_name, **kwargs: Any) -> os.stat_result:
                 if path == fail_name and kwargs.get("dir_fd") is not None:
                     raise OSError(errno.EIO, f"transient EIO on {fail_name}")
                 return orig_lstat(path, *args, **kwargs)
@@ -17544,7 +17545,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         staging_root = self.td / "r27_m1_staging_root"
         staging_root.mkdir(mode=0o700, exist_ok=True)
         os.chmod(os.fspath(staging_root), 0o700)
-        before_entries = sorted(os.listdir(os.fspath(staging_root)))
+        _before_entries = sorted(os.listdir(os.fspath(staging_root)))
 
         orig_extract = _DV.extract_verified_policy_tar_bytes
 
@@ -19360,7 +19361,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 os.chmod(os.fspath(st_evil), 0o700)
                 swapped = [False]
 
-                def _swap_state() -> None:
+                def _swap_state(*, st=st, st_evil=st_evil, st_saved=st_saved, swapped=swapped) -> None:
                     if not swapped[0]:
                         swapped[0] = True
                         st.rename(st_saved)
@@ -21743,7 +21744,6 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual(list((repl_outer / "ppkeys").iterdir()), [])
 
     def test_r33_h6_child_and_surviving_worker_retain_pinned_run_dfd_across_rename_and_replacement(self) -> None:
-        import signal
         from unittest import mock
 
         st, _ = self._init_consented_device("state_r33_h6")
@@ -21798,7 +21798,6 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             "wdfd = int(os.environ['TENDCF_VERIFIED_WORKDIR_FD'])\n"
             f"subprocess.Popen([sys.executable, '-I', '-S', '-c', {worker_code!r}], close_fds=True, pass_fds=(wdfd,))\n"
         )
-        wpid: int | None = None
         moved_aside = self.td / "r33_h6_moved_aside"
         try:
             with mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(staging_root)}, clear=False):
@@ -21816,7 +21815,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             while not worker_ready.exists() and time.monotonic() < end:
                 time.sleep(0.02)
             self.assertTrue(worker_ready.exists())
-            wpid = int(worker_pid_file.read_text(encoding="ascii").strip())
+            _wpid = int(worker_pid_file.read_text(encoding="ascii").strip())
             real_wd = Path(worker_wd_file.read_text(encoding="utf-8"))
             # Rename original staging dir aside and place a poisoned replacement at the exact same pathname!
             real_wd.rename(moved_aside)
@@ -21967,7 +21966,6 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertEqual(list(ns_dir.iterdir()), [])
 
     def test_r34_h1_public_env_and_argv_paths_survive_chdir_staging_rename_and_helper_exec(self) -> None:
-        from unittest import mock
 
         st, _ = self._init_consented_device("state_r34_h1")
         pt_v1 = _policy_tar(b"# r34-h1 verified policy\n")
@@ -22078,7 +22076,6 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertEqual(obs[k], "# r34-h1 verified policy\n", f"{k} did not read verified policy: {obs[k]!r}")
 
     def test_r34_h2_opaque_wrapper_rewrites_valid_option_values_and_survives_shared_link_advance(self) -> None:
-        import signal
         from unittest import mock
 
         st, _ = self._init_consented_device("state_r34_h2")
@@ -22130,7 +22127,6 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         staging_root = self.td / "r34_h2_staging"
         staging_root.mkdir(mode=0o700)
         os.chmod(os.fspath(staging_root), 0o700)
-        wpid: int | None = None
         try:
             with mock.patch.dict(os.environ, {"TENDCF_RUN_STAGING_ROOT": os.fspath(staging_root)}, clear=False):
                 rc, rep = _DV.run_converge(
@@ -22155,7 +22151,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             while not worker_ready.exists() and time.monotonic() < end:
                 time.sleep(0.02)
             self.assertTrue(worker_ready.exists())
-            wpid = int(worker_pid_file.read_text(encoding="ascii").strip())
+            _wpid = int(worker_pid_file.read_text(encoding="ascii").strip())
 
             # Advance the shared `pol_link` to a V2 directory while the surviving worker is still alive!
             v2_dir = self.td / "r34_h2_v2_policy"

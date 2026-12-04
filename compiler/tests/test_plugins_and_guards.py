@@ -5,7 +5,6 @@ load_projector/Schemas containment, and current-schema-version-only enforcement.
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import stat
@@ -15,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from tendcf import cli, plugins
+from tendcf import cli
 from tendcf.compile import GOAL_FILE_SCHEMA_VERSION, CompileError, HostSpec, compile_host, render_goal_file
 from tendcf.plugins import (
     RESERVED_PLUGIN_NAMES,

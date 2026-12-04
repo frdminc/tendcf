@@ -502,7 +502,7 @@ def default_runner(
             ) from exc
         try:
             proc.communicate(timeout=5)
-        except Exception:
+        except (OSError, ValueError, subprocess.SubprocessError):
             _close_proc_pipes(proc)
         raise StepFail(f"command timed out after {outer_timeout}s: {argv!r}") from exc
     except BaseException:
@@ -518,7 +518,7 @@ def default_runner(
         else:
             try:
                 proc.wait(timeout=5)
-            except Exception:
+            except (OSError, subprocess.SubprocessError):
                 _close_proc_pipes(proc)
         raise
 
@@ -746,7 +746,7 @@ class LinuxSystemdHost:
             return []
         try:
             return [row[0] for row in json.loads(r.stdout).get("files", [])]
-        except Exception:
+        except (ValueError, TypeError, AttributeError, IndexError, RecursionError):
             return []
 
     def _read_new_execd_output(self, before_names: list[str]) -> dict[str, Any] | None:
@@ -762,7 +762,7 @@ class LinuxSystemdHost:
             return None
         try:
             return json.loads(r.stdout).get("newest")
-        except Exception:
+        except (ValueError, AttributeError, RecursionError):
             return None
 
     def _run_agent(
@@ -1788,7 +1788,7 @@ def run_linux_vm_observation(
                 if not rec.doc["scenarios"]:
                     rec.scenario("setup", "real-linux-vm-systemd")
                 rec.check("scenarios ran to completion", None, f"{type(exc).__name__}: {exc}")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  Record unexpected scenario errors as failed evidence.
                 if not rec.doc["scenarios"]:
                     rec.scenario("setup", "real-linux-vm-systemd")
                 rec.check("scenarios ran to completion", None, f"{type(exc).__name__}: {exc}")

@@ -19,7 +19,6 @@ from tendcf.input_cache import (
     assert_isolated_input_cache_path,
     cache_input_from_local_git_repo,
     read_verified_cached_foreign_input,
-    verify_and_read_tree_fd,
 )
 from tendcf.lockfile import load_site_lock, open_trusted_dir_fd
 from tendcf.plugin_env import PluginEnvError, assert_isolated_plugin_env_path

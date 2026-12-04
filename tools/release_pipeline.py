@@ -1456,7 +1456,7 @@ def _open_verified_parent_dir_fd(
     parent_parts = rel_parts[:-1]
     leaf_name = rel_parts[-1]
     try:
-        for idx, comp in enumerate(parent_parts):
+        for _idx, comp in enumerate(parent_parts):
             created_ancestor = False
             try:
                 st = os.stat(comp, dir_fd=cur_fd, follow_symlinks=False)
@@ -3507,7 +3507,7 @@ def _extract_privileged_referenced_site_paths(
                     and isinstance(rhs, (ast.Tuple, ast.List))
                     and len(tgt.elts) == len(rhs.elts)
                 ):
-                    for te, re_node in zip(tgt.elts, rhs.elts):
+                    for te, re_node in zip(tgt.elts, rhs.elts, strict=False):
                         if isinstance(te, ast.Name):
                             flat_assigns.append((te.id, re_node))
 
@@ -4211,7 +4211,7 @@ def _extract_privileged_referenced_site_paths(
                                 if isinstance(kw.value, ast.Dict) and all(
                                     isinstance(k, ast.Constant) and isinstance(k.value, str) for k in kw.value.keys
                                 ):
-                                    for dk, dv in zip(kw.value.keys, kw.value.values):
+                                    for dk, dv in zip(kw.value.keys, kw.value.values, strict=False):
                                         assert isinstance(dk, ast.Constant) and isinstance(dk.value, str)
                                         if dk.value == "shell":
                                             if not (isinstance(dv, ast.Constant) and dv.value is False):
@@ -6190,7 +6190,7 @@ def _kill_and_reap(proc: subprocess.Popen[bytes]) -> None:
         pass
     try:
         proc.wait(timeout=5)
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         pass
 
 
