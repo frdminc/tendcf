@@ -756,7 +756,7 @@ def _resolve_state_dir(state_dir: Path, *, must_exist: bool = True) -> Path:
         st = os.lstat(os.fspath(state_dir))
     except FileNotFoundError:
         if must_exist:
-            raise DeviceValidateError(f"REFUSED: state_dir does not exist: {state_dir}", code="integrity_error")
+            raise DeviceValidateError(f"REFUSED: state_dir does not exist: {state_dir}", code="integrity_error") from None
         parent = state_dir.parent
         if parent.exists():
             _check_privileged_ancestors(parent, label="parent of state_dir")
@@ -2906,7 +2906,7 @@ def _record_rejection(state_dir: Path, *, err: DeviceValidateError, now: datetim
             except OSError:
                 pass
         return str(rejects_dir / fname)
-    except Exception:
+    except Exception:  # noqa: BLE001  Best-effort reject evidence must never replace the enforcement result.
         return None
 
 
@@ -3064,7 +3064,7 @@ def _acquire_staging_coord_lock(
                         f"REFUSED: timed out waiting for staging coordination lock in {staging_root} after {timeout_seconds:.1f}s",
                         code="lock_timeout",
                         exit_code=EXIT_LOCK_TIMEOUT,
-                    )
+                    ) from None
                 time.sleep(0.02)
         try:
             yield True
@@ -6000,7 +6000,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                 raise _AE.StoreRollbackError(
                     "consumed_ledger_missing",
                     "established independent consumed-nonces ledger is missing; pass --repair-consumed-ledger for authenticated recovery",
-                )
+                ) from None
             return []
         except OSError as exc:
             if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
@@ -6028,7 +6028,7 @@ class _StrictFileRollbackAnchor(_AE.RollbackAnchor):
                     raise _AE.StoreRollbackError(
                         "consumed_ledger_missing",
                         "established independent consumed-nonces ledger is missing; pass --repair-consumed-ledger for authenticated recovery",
-                    )
+                    ) from None
                 return []
             except OSError as exc:
                 if exc.errno is not None and exc.errno not in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
@@ -8437,7 +8437,7 @@ def _read_anchor_locator_file(
                 raise DeviceValidateError(
                     f"REFUSED: configured anchor locator file is missing/unavailable: {locator_path}",
                     code="rollback_anchor_unavailable",
-                )
+                ) from None
             return None
         except OSError as exc:
             raise DeviceValidateError(f"REFUSED: cannot open anchor locator {locator_path}: {exc}", code="rollback_anchor_invalid") from exc
@@ -15995,7 +15995,7 @@ def reconcile_device_actuation(
                         raise DeviceValidateError(
                             f"REFUSED: cannot reconcile baseline branch while expected projection output {p_path} is missing",
                             code="reconcile_ambiguous",
-                        )
+                        ) from None
                     except (OSError, _AE.EnforcementError) as exc:
                         raise DeviceValidateError(
                             f"REFUSED: cannot reconcile: unreadable projection_out ({exc})",
@@ -16036,7 +16036,7 @@ def reconcile_device_actuation(
                         raise DeviceValidateError(
                             f"REFUSED: cannot reconcile baseline branch while expected policy_symlink {s_path} is missing",
                             code="reconcile_ambiguous",
-                        )
+                        ) from None
                     except OSError as exc:
                         raise DeviceValidateError(
                             f"REFUSED: cannot reconcile: inconclusive lookup of policy_symlink ({exc})",
@@ -16106,7 +16106,7 @@ def _acquire_state_lock_readonly(state_dir: Path) -> Iterator[bool]:
             raise DeviceValidateError(
                 f"REFUSED: missing state lock file in {state_dir}",
                 code="integrity_error",
-            )
+            ) from None
         except OSError as exc:
             raise DeviceValidateError(f"REFUSED: cannot inspect state lock in {state_dir}: {exc}", code="integrity_error") from exc
     finally:
@@ -20342,7 +20342,7 @@ def run_converge(
                                     handed_off_pin_pid = unreaped_sync_pin
                                     try:
                                         pin_helper_reaper_assigned = _CHILD_REAPER.accept(pin_pid=unreaped_sync_pin)
-                                    except Exception:
+                                    except Exception:  # noqa: BLE001  Any reaper failure must leave ownership with the caller.
                                         pin_helper_reaper_assigned = False
                         else:
                             # R39 H1 + M2 + R38 M4: Pin helper already holds `proc.pid` from pre-exec handshake.
@@ -20375,7 +20375,7 @@ def run_converge(
                                     proc=proc if (proc is not None and not leader_reaped) else None,
                                     pin_pid=handed_off_pin_pid,
                                 )
-                            except Exception:
+                            except Exception:  # noqa: BLE001  Any reaper failure must leave ownership with the caller.
                                 reaper_accepted = False
                             pin_helper_reaper_assigned = reaper_accepted
                             if unconfirmed_cancel_details is not None:
@@ -20387,7 +20387,7 @@ def run_converge(
                         try:
                             _CHILD_REAPER.ensure_started()
                             reaper_ok_nonlinux = _CHILD_REAPER.accept(proc=proc)
-                        except Exception:
+                        except Exception:  # noqa: BLE001  Any reaper failure must leave ownership with the caller.
                             reaper_ok_nonlinux = False
                         if unconfirmed_cancel_details is not None:
                             unconfirmed_cancel_details["reaper_assigned"] = reaper_ok_nonlinux
@@ -20418,7 +20418,7 @@ def run_converge(
                             handed_off_pin_pid = unreaped_fb_pin
                             try:
                                 pin_helper_reaper_assigned = _CHILD_REAPER.accept(pin_pid=unreaped_fb_pin)
-                            except Exception:
+                            except Exception:  # noqa: BLE001  Any reaper failure must leave ownership with the caller.
                                 pin_helper_reaper_assigned = False
                 # R34 M2 + R33 M2 + R32 M4 + R31 H6/M3 + R30 M1: Remove staging ONLY when child never started OR pgroup
                 # is definitively `dead` (`ESRCH`): clear ordinary children in place (keeping registration on mount block),
@@ -21335,7 +21335,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             err_doc["details"] = cli_details
         print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
         return exc.exit_code
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  CLI boundary: convert unexpected failures to a structured refusal.
         print(
             json.dumps(
                 {"status": "refused", "code": "internal_error", "error": f"REFUSED: unexpected error: {exc}"},

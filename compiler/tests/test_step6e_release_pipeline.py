@@ -364,7 +364,7 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     assert "ref: ${{ steps.inputs.outputs.head_commit }}" in job_a_raw
     assert '"release-store", "preflight"' in job_a_raw
     assert "preflight-ref.json" in job_a_raw
-    for job_name, job_cfg in job_a_doc["jobs"].items():
+    for _job_name, job_cfg in job_a_doc["jobs"].items():
         assert "environment" not in job_cfg
         assert job_cfg.get("permissions") == {"contents": "read", "actions": "read", "pull-requests": "read"}
         for step in job_cfg["steps"]:

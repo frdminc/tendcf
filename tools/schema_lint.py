@@ -3229,7 +3229,7 @@ def check_schema_dollar_newline_guards(schemas: dict[str, dict]) -> None:
     """
     for name, schema in sorted(schemas.items()):
 
-        def walk(node: Any, pointer: str, in_not: bool = False) -> None:
+        def walk(node: Any, pointer: str, in_not: bool = False, *, name=name, schema=schema) -> None:
             if isinstance(node, dict):
                 pat = node.get("pattern")
                 if isinstance(pat, str) and _has_unescaped_dollar_anchor(pat):

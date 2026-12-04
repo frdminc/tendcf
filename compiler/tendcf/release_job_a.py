@@ -229,7 +229,7 @@ def load_fleet_manifest(path: Path) -> tuple[FleetHostEntry, ...]:
     if not isinstance(doc, dict) or not isinstance(doc.get("hosts"), list) or not doc["hosts"]:
         raise ReleaseJobAError("REFUSED: fleet manifest must contain a non-empty 'hosts' list")
 
-    base_dir = path.resolve().parent
+    _base_dir = path.resolve().parent
     entries: list[FleetHostEntry] = []
     seen_hosts: set[str] = set()
     seen_keys: set[str] = set()

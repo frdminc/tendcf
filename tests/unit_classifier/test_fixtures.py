@@ -79,7 +79,7 @@ class Fixture(unittest.TestCase):
         for fn in reversed(self.cleanups):
             try:
                 fn()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001  Collect each fixture cleanup error without skipping later cleanups.
                 errors.append("cleanup: %r" % (e,))
         try:
             self.sb.__exit__(None, None, None)

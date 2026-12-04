@@ -241,7 +241,7 @@ class FakeLinuxSystemdGuest:
             return obs1_linux.CmdResult(0, "", "")
         try:
             doc = json.loads(self.inv_bytes.decode("utf-8"))
-        except Exception:
+        except (UnicodeError, ValueError, RecursionError):
             if self.misbehave == "missing_refusal_line":
                 return obs1_linux.CmdResult(0, "", "")
             return obs1_linux.CmdResult(0, f"R: {obs1_linux.REFUSAL}\n", "")

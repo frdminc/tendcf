@@ -541,13 +541,13 @@ def main(steps=None, cleanup=None, gate=True):
     for step in (STEPS if steps is None else steps):
         try:
             step()
-        except Exception as e:  # a failing step must not hide the others, and must not pass
+        except Exception as e:  # noqa: BLE001  Record each failed probe so the later probes still run.
             # a CleanupError raised inside `with Sandbox()` hides the step's own exception as __context__
             fail("step %s raised %r%s" % (step.__name__, e, " (while handling %r)" % (e.__context__,) if e.__context__ else ""))
         finally:
             try:
                 cleanup()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001  Record cleanup failures without skipping later probes.
                 fail("cleanup after %s raised %r" % (step.__name__, e))
     if FAILURES:
         out("## UNEXPECTED FAILURES (%d)\n" % len(FAILURES))

@@ -736,7 +736,7 @@ class Scan:
                 found = self.probe(u)
                 if not u.template:
                     self.cross_check(u, found)
-            except Exception as e:  # a unit the probe cannot read is unverifiable, never a crash or a zero
+            except Exception as e:  # noqa: BLE001  Any probe fault marks the unit unverifiable.
                 u.problems.append("probe error %r" % (e,))
                 found = {}
             probes[u.id] = found
@@ -766,7 +766,7 @@ def exact_noncf(claims, u):
     t = template_of(u.id)
     if t:
         names.add(t)
-    for key, writer, dom in claims.writers:
+    for key, writer, _dom in claims.writers:
         if writer == "cfengine" or key.endswith("*"):
             continue
         if any(covers(key, n) for n in names):

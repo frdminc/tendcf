@@ -71,7 +71,7 @@ class ProbeExitStatus(unittest.TestCase):
             try:
                 raise RuntimeError("the observation itself failed")
             except RuntimeError:
-                raise OSError("cleanup error that replaced it")     # __context__ is the first exception
+                raise OSError("cleanup error that replaced it") from None     # __context__ is the first exception
         rc, out, _ = run([step])
         self.assertEqual(rc, 1)
         self.assertIn("cleanup error that replaced it", out)
@@ -112,7 +112,7 @@ class EveryObservationIsChecked(unittest.TestCase):
     def test_rc_2_from_a_hand_written_database_query_fails_the_probe(self):
         for label, path in s1_probe.HANDWRITTEN_QUERIES:      # each of the three, with the others succeeding
             with self.subTest(label=label):
-                rc, out, _ = run_with(lambda a: "--admindir" in a and a[-1] == path,
+                rc, out, _ = run_with(lambda a, *, path=path: "--admindir" in a and a[-1] == path,
                                       lambda: s1_probe.handwritten_db_items(Stub()),
                                       lambda: s1_probe.real_db_spellings())
                 self.assertEqual(rc, 1)
@@ -179,7 +179,7 @@ class Item3Observations(unittest.TestCase):
 
     def test_diag_accepts_every_exit_status_including_a_signal_death(self):
         for rc in (0, 1, 2, 127, 255, -9, -15):
-            with self.subTest(rc=rc), mock.patch.object(s1_probe, "sh", lambda argv, **kw: subprocess.CompletedProcess(argv, rc, "x\n", "")):
+            with self.subTest(rc=rc), mock.patch.object(s1_probe, "sh", lambda argv, *, rc=rc, **kw: subprocess.CompletedProcess(argv, rc, "x\n", "")):
                 _, _, failures = self.quiet(s1_probe.diag, "any status", ["whatever"])
                 self.assertEqual(failures, [])
 
@@ -328,7 +328,7 @@ class Item3Observations(unittest.TestCase):
     def test_item3_generator_in_run_stays_observation_on_noexec_empty_or_nonzero_listing(self):
         for list_rc in (0, 1):
             with self.subTest(list_rc=list_rc):
-                def sh_fn(argv, **kw):
+                def sh_fn(argv, *, list_rc=list_rc, **kw):
                     if argv[:2] == ["systemctl", "list-unit-files"]:
                         return subprocess.CompletedProcess(argv, list_rc, "", "")
                     if argv[:1] == ["findmnt"]:

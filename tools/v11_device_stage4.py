@@ -545,7 +545,7 @@ def _renameat_noreplace(src_dfd: int, src: str, dst_dfd: int, dst: str) -> tuple
             ctypes.set_errno(0)
             rc = fn(src_dfd, os.fsencode(src), dst_dfd, os.fsencode(dst), _DARWIN_RENAME_EXCL)
             return (True, 0) if rc == 0 else (False, ctypes.get_errno() or errno.EIO)
-        except Exception:
+        except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
             return False, errno.ENOSYS
     if sys.platform.startswith("linux"):
         try:
@@ -556,7 +556,7 @@ def _renameat_noreplace(src_dfd: int, src: str, dst_dfd: int, dst: str) -> tuple
             ctypes.set_errno(0)
             rc = fn(src_dfd, os.fsencode(src), dst_dfd, os.fsencode(dst), _LINUX_RENAME_NOREPLACE)
             return (True, 0) if rc == 0 else (False, ctypes.get_errno() or errno.EIO)
-        except Exception:
+        except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
             return False, errno.ENOSYS
     return False, errno.ENOSYS
 
@@ -2375,7 +2375,7 @@ def open_parent_nofollow_verified(
                     raise V11Stage4Error(
                         f"parent directory /{'/'.join(walked + [comp])} does not exist",
                         code="missing_parent",
-                    )
+                    ) from None
                 cur_kernel = _kernel_path_from_fd(cur_fd, "/" + "/".join(walked) if walked else "/").rstrip("/") or "/"
                 next_kernel = f"{cur_kernel}/{comp}" if cur_kernel != "/" else f"/{comp}"
                 if _V11C.is_validator_state_path(
@@ -2384,14 +2384,14 @@ def open_parent_nofollow_verified(
                     raise V11Stage4Error(
                         f"creating parent {next_kernel!r} intersects validator state directory",
                         code="validator_state_protected",
-                    )
+                    ) from None
                 if not effective_allow_priv and _V11C.is_privileged_path(
                     next_kernel, owner=owner, pw_dir_resolver=eff_pw, extra_state_dirs=all_extra
                 ):
                     raise V11Stage4Error(
                         f"creating parent {next_kernel!r} escalated to privileged surface (R20/H3)",
                         code="aliased_privileged_path",
-                    )
+                    ) from None
                 # Astra R8 M2 + R9 M3: Enforce the existing same-filesystem AND same-Linux-mount requirement at the
                 # FIRST missing parent BEFORE creating any directory or touching credentials (leaf publication already
                 # requires same mount & device!).

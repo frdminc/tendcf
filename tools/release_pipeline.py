@@ -1456,7 +1456,7 @@ def _open_verified_parent_dir_fd(
     parent_parts = rel_parts[:-1]
     leaf_name = rel_parts[-1]
     try:
-        for idx, comp in enumerate(parent_parts):
+        for _idx, comp in enumerate(parent_parts):
             created_ancestor = False
             try:
                 st = os.stat(comp, dir_fd=cur_fd, follow_symlinks=False)
@@ -6190,7 +6190,7 @@ def _kill_and_reap(proc: subprocess.Popen[bytes]) -> None:
         pass
     try:
         proc.wait(timeout=5)
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         pass
 
 

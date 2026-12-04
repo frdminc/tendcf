@@ -1215,7 +1215,7 @@ def test_m2_m3_m4_m6_h10_cli_roundtrips_rescan_concurrency_and_strict_env(
                 return ns, None
 
             update_import_verdicts_atomic(conc_file, _mut, schemas=SCHEMAS)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  Forward worker failures to the parent test.
             errors.append(exc)
 
     t1 = threading.Thread(target=_writer, args=(r1, "t1"))
@@ -2230,7 +2230,7 @@ def test_issue139_supervisor_unit_hardening(
                     pass
                 try:
                     p.wait(timeout=5.0)
-                except Exception:
+                except (OSError, subprocess.SubprocessError):
                     pass
 
     # --- 8. R2 M4: launch OSError closes both pipe ends EXACTLY once (no double-close) ---
@@ -2577,7 +2577,7 @@ def test_issue139_r5_boundary_regressions(
                     pass
                 try:
                     p.wait(timeout=3.0)
-                except Exception:
+                except (OSError, subprocess.SubprocessError):
                     pass
         for fd in (in_r_b, in_w_b, out_r_b, out_w_b, err_r_b, err_w_b):
             try:
@@ -2636,7 +2636,7 @@ def test_issue139_r5_boundary_regressions(
                     pass
                 try:
                     p.wait(timeout=3.0)
-                except Exception:
+                except (OSError, subprocess.SubprocessError):
                     pass
         for fd in (in_r_3a, in_w_3a, out_r_3a, out_w_3a, err_r_3a, err_w_3a):
             try:
@@ -2690,7 +2690,7 @@ def test_issue139_r5_boundary_regressions(
                     pass
                 try:
                     p.wait(timeout=3.0)
-                except Exception:
+                except (OSError, subprocess.SubprocessError):
                     pass
         for fd in (in_r_3b, in_w_3b, out_r_3b, out_w_3b, err_r_3b, err_w_3b):
             try:
@@ -2808,7 +2808,7 @@ def test_issue139_r5_boundary_regressions(
                     pass
                 try:
                     p.wait(timeout=3.0)
-                except Exception:
+                except (OSError, subprocess.SubprocessError):
                     pass
         for fd in (in_r_4, in_w_4, out_r_4, out_w_4, err_r_4, err_w_4):
             try:
@@ -2980,7 +2980,7 @@ def test_issue139_r6_probes(
                     pass
                 try:
                     p.wait(timeout=3.0)
-                except Exception:
+                except (OSError, subprocess.SubprocessError):
                     pass
         for fd in (in_r2a, in_w2a, out_r2a, out_w2a, err_r2a, err_w2a):
             try:
@@ -3034,7 +3034,7 @@ def test_issue139_r6_probes(
                     pass
                 try:
                     p.wait(timeout=3.0)
-                except Exception:
+                except (OSError, subprocess.SubprocessError):
                     pass
         for fd in (in_r2b, in_w2b, out_r2b, out_w2b, err_r2b, err_w2b):
             try:
@@ -3237,7 +3237,7 @@ def test_issue139_r6_probes(
                     pass
                 try:
                     subprocess.Popen.wait(p, timeout=3.0)
-                except Exception:
+                except (OSError, subprocess.SubprocessError):
                     pass
         shutil.rmtree(m2b_sock_dir, ignore_errors=True)
 
@@ -3250,7 +3250,7 @@ def test_issue139_r6_probes(
         injected = False
         orig_abort = sup_mod._abort_process_group
         try:
-            def _track_r7m1(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+            def _track_r7m1(*args: Any, m1_r7_children=m1_r7_children, **kwargs: Any) -> subprocess.Popen[bytes]:
                 p = real_popen(*args, **kwargs)
                 if kwargs.get("start_new_session"):
                     m1_r7_children.append(p)
@@ -3314,7 +3314,7 @@ def test_issue139_r6_probes(
                         pass
                     try:
                         p.wait(timeout=3.0)
-                    except Exception:
+                    except (OSError, subprocess.SubprocessError):
                         pass
             for fd in (in_r7, in_w7, out_r7, out_w7, err_r7, err_w7):
                 if fd >= 0:
@@ -3724,7 +3724,7 @@ def test_issue139_r8_probes(
                     pass
                 try:
                     p.wait(timeout=3.0)
-                except Exception:
+                except (OSError, subprocess.SubprocessError):
                     pass
         shutil.rmtree(m2_sock_dir, ignore_errors=True)
 
@@ -3741,24 +3741,23 @@ def test_issue139_r8_probes(
         in_r2e, in_w2e = os.pipe()
         out_r2e, out_w2e = os.pipe()
         err_r2e, err_w2e = os.pipe()
-        reaped_e = False
+        reaped_e = [False]
         clock_offset = [0.0]
         triggered_e = False
         try:
-            def _waitpid_mark_e(pid: int, opts: int) -> tuple[int, int]:
-                nonlocal reaped_e
+            def _waitpid_mark_e(pid: int, opts: int, *, reaped_e=reaped_e) -> tuple[int, int]:
                 r = real_waitpid(pid, opts)
                 if opts == 0 and r[0] == pid:
-                    reaped_e = True
+                    reaped_e[0] = True
                 return r
 
-            def _controlled_mono_e() -> float:
+            def _controlled_mono_e(*, clock_offset=clock_offset) -> float:
                 return real_monotonic() + clock_offset[0]
 
-            def _scandir_trigger_on_final(path: Any) -> Any:
+            def _scandir_trigger_on_final(path: Any, *, clock_offset=clock_offset, final_mode=final_mode, reaped_e=reaped_e) -> Any:
                 nonlocal triggered_e, in_w2e
                 it = real_scandir(path)
-                if reaped_e and not triggered_e:
+                if reaped_e[0] and not triggered_e:
                     triggered_e = True
                     if final_mode == "cancel":
                         os.close(in_w2e)

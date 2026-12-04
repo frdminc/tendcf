@@ -2771,7 +2771,7 @@ class ReleasePipelineTests(unittest.TestCase):
             cc_repo = d / "case-collide"
             cc_repo.mkdir()
             _git(cc_repo, "init", "-b", "main")
-            b_oid = _git(cc_repo, "hash-object", "-w", "--stdin") if False else None
+            _b_oid = _git(cc_repo, "hash-object", "-w", "--stdin") if False else None
             # Build raw Git tree containing case-colliding `Recipe.nix` and `recipe.nix` (works even on case-insensitive macOS FS!)
             p_hash = subprocess.run(
                 ["git", "-C", str(cc_repo), "hash-object", "-w", "--stdin"],

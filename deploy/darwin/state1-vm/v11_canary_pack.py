@@ -1106,7 +1106,7 @@ def build_v11_canary_pack(
         cleanup_err: Exception | None = None
         try:
             _remove_host_workdir(workdir)
-        except Exception as c_exc:
+        except Exception as c_exc:  # noqa: BLE001  Keep cleanup failures alongside the primary pack error.
             cleanup_err = c_exc
         if cleanup_err is not None:
             if isinstance(exc, V11CanaryPackError):
@@ -1116,6 +1116,6 @@ def build_v11_canary_pack(
             # BaseException (e.g. state1_vm.Interrupted / KeyboardInterrupt): preserve type and attach residual path (R2 M1).
             try:
                 exc.v11_cleanup_error = str(cleanup_err)
-            except Exception:
+            except AttributeError:
                 pass
         raise

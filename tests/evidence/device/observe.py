@@ -48,7 +48,7 @@ def observe_file(path: Path) -> dict[str, Any]:
         if path.suffix == ".plist":
             try:
                 result["plist"] = plistlib.loads(data)
-            except Exception as exc:  # whatever the parser raises, report it
+            except Exception as exc:  # noqa: BLE001  The observer records the parser’s error type in the snapshot.
                 result["plist_error"] = type(exc).__name__
     return result
 

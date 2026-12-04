@@ -56,7 +56,7 @@ def flag_sites(source: str) -> list[int]:
         )
     except StopIteration:
         print(f"flag-coverage: ERROR: no {FUNCTION}() in {TARGET}", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(2) from None
     return sorted(
         {
             node.lineno

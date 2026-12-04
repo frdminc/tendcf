@@ -620,7 +620,7 @@ def _base_compiler_distribution_versions() -> dict[str, str]:
             from . import __version__ as tendcf_ver
             if isinstance(tendcf_ver, str) and tendcf_ver:
                 versions["tendcf"] = tendcf_ver
-        except Exception:
+        except ImportError:
             pass
     return versions
 

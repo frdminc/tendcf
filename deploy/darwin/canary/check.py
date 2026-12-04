@@ -398,7 +398,7 @@ def main() -> int:
 
         try:
             parsed = plistlib.loads(golden_bytes)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  Bad plist inputs are reported as failed canary checks.
             problems.append(f"{golden_path.relative_to(REPO)}: invalid plist: {exc}")
         else:
             parsed_goldens[domain] = parsed
