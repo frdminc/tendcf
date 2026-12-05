@@ -22,11 +22,14 @@ passthrough target nor grants activation authority. The existing `nix2cf`
 frontend under `plugins/frontends/nix/` continues to evaluate Site Model
 recipes for the compiler. The old standalone repository is archived.
 
-Public code and tests use synthetic settings and host identities. The
-operator's flake and Karabiner export live in an owner-selected repository.
-Selection of that repository is needed for personal onboarding only. The
-2026-12-05 request provides no basis for publishing the real config, installing
-Nix on the operator's Mac, or changing the operator's live files.
+Public code and tests use synthetic settings and host identities. On
+2026-12-05 the operator chose
+[`site-djbclark`](https://github.com/djbclark/site-djbclark) as the home of the
+shared flake. The local reference checkout is `~/ops/site-public-djbclark`.
+The [public flake scaffold](https://github.com/djbclark/site-djbclark/tree/f9121a0e5a6ad26309c433d4fd14f73e53919696/macos/nix-darwin)
+exports a Karabiner module and synthetic configurations. Real host overlays
+and the personal Karabiner export remain private inputs. Installation and
+changes to the operator's live files require operator approval.
 
 ## Slices and exit criteria
 
@@ -39,7 +42,7 @@ evaluation, activation, drift and rollback evidence.
 | 2. Target and plan | Bind an explicit host ID and architecture to a committed flake source tree, lock digest and `darwinConfigurations` key. Use native evaluation to derive a bounded, deterministic summary of the requested families plus the resolved system closure. Preserve source Nix modules unchanged. Reuse tendcf plan, release and consent primitives wherever they cover this boundary. | Eval/build produces the same binding for the same inputs. Missing host, changed input, ambiguous or mismatched selection, unpinned inputs, wrong platform and observer/writer collisions are diagnosed. Report effective option values with their types and origin when available. Review any necessary schema or trust-boundary change before adopting it. |
 | 3. Observe | Compare the approved expected state with native read-only probes in the relevant identity and launchd domain. Integrate the result with tendcf reporting. | Inject drift separately into a managed preference, a launchd agent and a managed cask in the VM. Prove clean before drift, changed after it, and clean after repair through native switch. Unit-test typed comparisons, missing and unreadable observations, unsupported keys, timeouts, and duplicate labels across domains. Show that the observer does not change the checked state. |
 | 4. Activate | Connect the approved target to an explicit `darwin-rebuild switch` path. Verify the exact selected input and closure immediately before native activation. Record the previous and resulting generations and verify the resulting generation and managed state. | VM tests cover wrong host, moved input, failed native build and interrupted or failed switch with no successful receipt, repeat switch, and explicit rollback. Dry run and drift reporting never invoke switch. The launcher uses no ambient flake selection, uncontrolled lock updates, or unattended privileged apply. Root and release/consent wiring takes its applicable independent frontier review before merge. |
-| 5. Two-Mac adoption | After the operator chooses the flake home, produce an opt-in host configuration with shared modules and small host-specific overlays. Start from inventories, preserve Karabiner ownership, and show an owner-readable dry run per Mac. | Source inventory is read-only. The receiving Mac verifies expected settings, cask presence, both Karabiner profiles and relevant EventViewer behavior. Test rollback with known recovery access. Tendcf reports configurable evidence that still requires a human check, such as GUI permissions or a physical key. Live installation and activation wait for operator approval. |
+| 5. Two-Mac adoption | Compose the public site flake with small private host overlays. Start from inventories, preserve Karabiner ownership, and show an owner-readable dry run per Mac. | Source inventory is read-only. The receiving Mac verifies expected settings, cask presence, both Karabiner profiles and relevant EventViewer behavior. Test rollback with known recovery access. Tendcf reports configurable evidence that still requires a human check, such as GUI permissions or a physical key. Live installation and activation wait for operator approval. |
 
 Slices 2 and 3 can proceed independently once the spike establishes the
 evaluation output and probe contract. Slice 4 consumes that contract. Use a
