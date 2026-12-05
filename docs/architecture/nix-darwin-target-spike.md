@@ -28,8 +28,23 @@ activation can therefore leave the profile ahead of live state. The apply
 slice must keep those observations separate and issue a success receipt only
 after native activation and the expected post-apply checks succeed.
 
-The spike exercised live drift and repair for one preference. Launchd and
-cask drift injection, activation failure handling, real keyboard hardware,
-Karabiner reload and deployment on the operator's Macs remain acceptance
-work. Hosted evaluation is tracked in the
-[spike CI run](https://github.com/frdminc/tendcf/actions/runs/47559920760).
+## Follow-on observer evidence
+
+The [native evaluation check](https://github.com/frdminc/tendcf/actions/runs/47563174508)
+fed four real nix-darwin option families and the evaluated closure into
+tendcf's preview. The preview retains the evaluation's unattested status.
+
+The observer detected Dock and GUI launchd registration drift while the
+active closure stayed unchanged in a second disposable VM. Reapplying
+restored Dock and reinstalled Rectangle. The unchanged LaunchAgent stayed
+unregistered, and the observer continued reporting that drift. The native
+activation gap is tracked [upstream](https://github.com/nix-darwin/nix-darwin/issues/1926).
+
+The [observer branch](https://github.com/frdminc/tendcf/tree/ab09bf310d99ae980893afe64346791355e79159)
+passed 74 focused tests. The corrected Homebrew probe confirmed the fixture
+cask was absent in a fresh VM and successfully listed a nonempty cask
+inventory in a read-only host check. No cask names from the host were
+recorded. Keyboard verification covers the observed registry records and
+does not identify a physical device. A full clean-after-repair run across
+all families, activation failure handling, Karabiner reload, and
+operator-approved enrollment remain acceptance work.
