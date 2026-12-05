@@ -341,3 +341,81 @@ def test_drift_has_no_apply_or_repair_surface():
     src = (Path(dd.__file__).parent / "darwin_probes.py").read_text()
     for banned in ("shell=True", "os.system", "bootstrap", "kickstart", "--impure", "--set\""):
         assert banned not in src, banned
+
+
+# --- brew needs HOME: the VM's probe-error:exit-1 ----------------------------------------
+
+
+BREW_LAUNCHER = """#!/bin/sh
+# the real launcher (lines 38-42): fail fast when HOME is unset
+if [ -z "${HOME:-}" ]; then
+  echo "Error: \\$HOME must be set to run brew." >&2
+  exit 1
+fi
+[ "$HOMEBREW_NO_AUTO_UPDATE" = 1 ] && printf 'home=%s\\nrectangle\\n' "$HOME"
+"""
+
+
+@pytest.fixture
+def fake_brew(tmp_path, monkeypatch):
+    f = tmp_path / "brew"
+    f.write_text(BREW_LAUNCHER)
+    f.chmod(0o755)
+    monkeypatch.setattr(pr, "BREW_PATHS", frozenset({str(f)}))
+    monkeypatch.setattr(pr, "BREW_BY_SYSTEM", {"aarch64-darwin": str(f), "x86_64-darwin": str(f)})
+    monkeypatch.setattr(dd, "BREW_BY_SYSTEM", pr.BREW_BY_SYSTEM)
+    return str(f)
+
+
+def test_launcher_precondition_is_what_failed_without_home(fake_brew):
+    bare = pr.run_bounded([fake_brew, "list", "--cask"])  # the old strict env
+    assert bare.returncode == 1 and b"HOME must be set" in bare.stderr and not bare.ok
+
+
+def test_brew_listing_gets_the_account_database_home_and_stays_read_only(fake_brew, monkeypatch):
+    monkeypatch.setenv("HOME", "/tmp/caller-controlled-evil")
+    r = pr.run_probe([fake_brew, "list", "--cask"])
+    import pwd
+
+    real = pwd.getpwuid(os.geteuid()).pw_dir
+    assert r.ok and r.stdout.decode().splitlines() == [f"home={real}", "rectangle"]
+    assert "evil" not in r.stdout.decode()
+    assert pr.run_probe([fake_brew, "list", "--cask", "--force"]).error == "not-allowed"
+    assert "HOME" not in pr.PROBE_ENV  # the shared environment stays strict
+    plain = pr.run_bounded([script_home()])
+    assert plain.stdout == b"unset"  # every other probe still has no HOME
+
+
+def script_home():
+    import tempfile
+
+    f = Path(tempfile.mkdtemp()) / "p.sh"
+    f.write_text('#!/bin/sh\nprintf "${HOME-unset}"\n')
+    f.chmod(0o755)
+    return str(f)
+
+
+@pytest.mark.parametrize("home", [None, "relative/dir", "/", "/no/such/dir-xyz", "/tmp/../tmp", "/etc/passwd"])
+def test_undeterminable_home_is_unverified_and_brew_never_runs(fake_brew, monkeypatch, home):
+    class Entry:
+        pw_dir = home
+
+    def lookup(_uid):
+        if home is None:
+            raise KeyError("no such uid")
+        return Entry()
+
+    monkeypatch.setattr(pr.pwd, "getpwuid", lookup)
+    r = pr.run_probe([fake_brew, "list", "--cask"])
+    assert r.error == "home-undetermined" and r.stdout == b"" and r.returncode is None
+    items = dd._casks([{"name": "rectangle"}], pr.run_probe, "aarch64-darwin")
+    assert (items[0]["status"], items[0]["reason"]) == ("unverified", "probe-error:home-undetermined")
+
+
+def test_cask_observation_installed_and_absent_through_the_real_runner(fake_brew):
+    got = dd._casks([{"name": "rectangle"}, {"name": "alfred"}], pr.run_probe, "aarch64-darwin")
+    assert [(i["id"], i["status"]) for i in got] == [
+        ("homebrew.casks.rectangle", "matching"),
+        ("homebrew.casks.alfred", "drifted"),
+    ]
+    assert "evil" not in json.dumps(got) and "home=" not in json.dumps(got)  # HOME never echoed

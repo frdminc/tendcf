@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import pwd
 import re
 import selectors
 import subprocess
@@ -47,6 +48,32 @@ PROBE_ENV = {
 
 _DOMAIN_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _GUI_TARGET = re.compile(r"^gui/[0-9]{1,10}/[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z")
+
+
+def effective_home() -> str | None:
+    """Absolute home of the *effective* uid, from the account database only.
+
+    Never from the caller's environment or arguments. None when it cannot be
+    determined or is not a plain absolute existing directory (the probe is then
+    `home-undetermined`, an unverified observation). Homebrew's launcher exits 1
+    with "$HOME must be set to run brew." without it (installed launcher, lines
+    38-42), so only the brew cask listing gets HOME; every other probe keeps the
+    strict HOME-less environment.
+    """
+    try:
+        home = pwd.getpwuid(os.geteuid()).pw_dir
+    except (KeyError, OSError):
+        return None
+    if (
+        not isinstance(home, str)
+        or not home.startswith("/")
+        or "\x00" in home
+        or home == "/"
+        or os.path.normpath(home) != home
+        or not os.path.isdir(home)
+    ):
+        return None
+    return home
 
 
 @dataclass(frozen=True)
@@ -93,15 +120,18 @@ def _refuse(argv: list[str], error: str) -> ProbeResult:
     return ProbeResult(tuple(argv), None, b"", b"", error)
 
 
-def run_bounded(argv: list[str], *, timeout: float = PROBE_TIMEOUT_SECONDS) -> ProbeResult:
-    """Run `argv` with capped capture and one shared deadline. Callers validate the shape first."""
+def run_bounded(
+    argv: list[str], *, timeout: float = PROBE_TIMEOUT_SECONDS, env: dict[str, str] | None = None
+) -> ProbeResult:
+    """Run `argv` with capped capture and one shared deadline. Callers validate the shape first.
+    `env` defaults to the strict fixed PROBE_ENV (no HOME)."""
     try:
         proc = subprocess.Popen(  # noqa: S603 - validated absolute argv list, no shell
             argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=dict(PROBE_ENV),
+            env=dict(PROBE_ENV if env is None else env),
             shell=False,
             close_fds=True,
         )
@@ -155,4 +185,9 @@ def run_probe(argv: list[str], *, timeout: float = PROBE_TIMEOUT_SECONDS) -> Pro
         return _refuse(argv, "not-allowed")
     if not (os.path.isfile(argv[0]) and os.access(argv[0], os.X_OK)):
         return _refuse(argv, "executable-missing")
+    if argv[0] in BREW_PATHS:
+        home = effective_home()
+        if home is None:
+            return _refuse(argv, "home-undetermined")
+        return run_bounded(argv, timeout=timeout, env={**PROBE_ENV, "HOME": home})
     return run_bounded(argv, timeout=timeout)
