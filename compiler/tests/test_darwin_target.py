@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -28,14 +29,15 @@ SEL = dt.Selection("tendcf-darwin-spike", "aarch64-darwin", "tendcf-darwin-spike
 def git_tree_id(directory: Path) -> str:
     """Independent oracle: real git, not this module's hasher."""
     env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
-    work = directory.parent / (directory.name + "-git")
-    shutil.rmtree(work, ignore_errors=True)
+    scratch = Path(tempfile.mkdtemp(prefix="darwin-target-oracle-"))
+    work = scratch / "tree"
     shutil.copytree(directory, work)
     for cmd in (["init", "-q"], ["add", "-A"]):
         subprocess.run(["git", "-C", str(work), *cmd], check=True, env=env, capture_output=True)
     out = subprocess.run(
         ["git", "-C", str(work), "write-tree"], check=True, env=env, capture_output=True, text=True
     )
+    shutil.rmtree(scratch, ignore_errors=True)
     return out.stdout.strip()
 
 
