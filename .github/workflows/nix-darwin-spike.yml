@@ -1,0 +1,45 @@
+name: nix-darwin spike evaluation
+
+on:
+  push:
+    branches: [spike/nix-darwin-target]
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: examples/nix-darwin-spike
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - name: Lock the pinned synthetic inputs
+        run: nix flake lock
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nix-darwin-spike-lock
+          path: examples/nix-darwin-spike/flake.lock
+          if-no-files-found: error
+      - name: Evaluate typed native options and reject an absent host
+        run: |
+          set -eu
+          evaluate() {
+            nix eval --json --no-update-lock-file --no-write-lock-file "$1"
+          }
+          host=.#darwinConfigurations.tendcf-darwin-spike.config
+          alternate=.#darwinConfigurations.tendcf-darwin-alternate.config
+          test "$(evaluate "$host.system.defaults.dock.autohide")" = true
+          test "$(evaluate "$alternate.system.defaults.dock.autohide")" = false
+          test "$(evaluate "$host.system.keyboard.userKeyMapping" | jq length)" = 1
+          test "$(evaluate "$alternate.system.keyboard.userKeyMapping" | jq length)" = 0
+          test "$(evaluate "$host.launchd.user.agents.tendcf-drift-probe.serviceConfig.Label")" = '"org.tendcf.spike.drift-probe"'
+          test "$(evaluate "$host.homebrew.casks" | jq -r '.[0].name')" = rectangle
+          if evaluate .#darwinConfigurations.absent.config.networking.hostName; then
+            exit 1
+          fi
