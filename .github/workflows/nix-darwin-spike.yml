@@ -57,10 +57,13 @@ jobs:
               host = cfg.networking.hostName;
               platform = cfg.nixpkgs.hostPlatform.system;
               dock = cfg.system.defaults.dock.autohide;
-              keyboard = cfg.system.keyboard;
-              launchd = cfg.launchd.user.agents.tendcf-drift-probe.serviceConfig;
+              keyboard = { inherit (cfg.system.keyboard) enableKeyMapping userKeyMapping; };
+              launchd = {
+                inherit (cfg.launchd.user.agents.tendcf-drift-probe.serviceConfig)
+                  Label ProgramArguments RunAtLoad;
+              };
               casks = map (cask: { inherit (cask) name; }) cfg.homebrew.casks;
-              homebrew = cfg.homebrew.onActivation;
+              homebrew = { inherit (cfg.homebrew.onActivation) autoUpdate upgrade cleanup; };
             }
           ' > "$RUNNER_TEMP/darwin-native.json"
           test "$(jq -r .host "$RUNNER_TEMP/darwin-native.json")" = "$target"
