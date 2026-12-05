@@ -18,7 +18,9 @@ from tendcf.cli import main
 from tendcf.darwin_target import DarwinTargetError
 
 SRC, DST = 30064771129, 30064771296
-HID = f"(\n    {{\n        HIDKeyboardModifierMappingDst = {DST};\n        HIDKeyboardModifierMappingSrc = {SRC};\n    }}\n)\n".encode()
+DATA = Path(__file__).resolve().parent / "data" / "darwin_drift"
+HID = (DATA / "hidutil-mapped.txt").read_bytes()  # real macOS 27.2 VM stdout: 5 populated + 2 null records
+CLEARED = (DATA / "hidutil-cleared.txt").read_bytes()  # same host after clearing: 5 "(\n)" + 2 null
 UID = 501
 
 
@@ -85,7 +87,7 @@ def test_clean_only_when_every_probe_established_equal(world):
 
 
 def test_drift_is_established_difference_per_family_and_independent_of_generation(world):
-    host = Host(read=(b"0\n", b"", 0), brew=(b"other\n", b"", 0), hidutil=(b"(null)\n", b"", 0))
+    host = Host(read=(b"0\n", b"", 0), brew=(b"other\n", b"", 0), hidutil=(CLEARED, b"", 0))
     r = observe(world, host)
     s = statuses(r)
     assert r["state"] == "drifted"
@@ -160,17 +162,148 @@ def test_report_carries_no_raw_probe_output_or_private_strings(world):
     assert "OWNER-SECRET-TEXT" not in text and "stdout_sha256" in text
 
 
-def test_probe_runner_allow_list_and_fixed_paths(tmp_path):
-    assert pr.run_probe(["/bin/echo", "x"]).error == "not-allowed"
-    assert pr.run_probe(["/usr/bin/hidutil", "property", "--set", "{}"]).error == "not-allowed"
-    assert pr.run_probe(["defaults", "read", "a", "b"]).error == "not-allowed"
-    assert pr.run_probe(["/usr/bin/defaults", "write", "a", "b", "1"]).error == "not-allowed"
-    assert pr.run_probe(["/nonexistent/brew", "list", "--cask"]).error == "executable-missing"
-    fake = tmp_path / "brew"
-    fake.write_text("#!/bin/sh\nprintf \"$HOMEBREW_NO_AUTO_UPDATE rectangle\"\n")
-    fake.chmod(0o755)
-    out = pr.run_probe([str(fake), "list", "--cask"])
-    assert out.ok and out.stdout == b"1 rectangle" and out.audit()["stdout_bytes"] == 11
+def test_probe_runner_accepts_only_exact_fixed_read_only_shapes(tmp_path):
+    H = pr.HIDUTIL
+    for bad in (
+        ["/bin/echo", "x"],
+        ["defaults", "read", "a", "b"],
+        ["/usr/bin/defaults", "write", "a", "b"],
+        [H, "property", "--set", "{}"],
+        [H, "property", "--get", "UserKeyMapping", "--set", "{\"UserKeyMapping\":[]}"],  # write hidden later
+        [H, "property", "--matching", "{}", "--get", "UserKeyMapping"],
+        [H, "property", "--get", "UserKeyMapping", "--set"],
+        [H, "property", "--get", "OtherKey"],
+        [str(tmp_path / "hidutil"), "property", "--get", "UserKeyMapping"],  # matching basename, wrong path
+        [str(tmp_path / "defaults"), "read", "a", "b"],
+        [str(tmp_path / "brew"), "list", "--cask"],
+        ["/opt/homebrew/bin/brew", "list", "--cask", "--force"],
+        ["/opt/homebrew/bin/brew", "install", "x"],
+        [pr.LAUNCHCTL, "bootstrap", "gui/501", "/x"],
+        [pr.LAUNCHCTL, "print", "gui/501/a b"],
+    ):
+        assert pr.run_probe(bad).error == "not-allowed", bad
+    assert pr.probe_shape_ok([pr.DEFAULTS, "read-type", "com.apple.dock", "autohide"])
+    assert pr.probe_shape_ok([H, "property", "--get", "UserKeyMapping"])
+    assert pr.probe_shape_ok([pr.LAUNCHCTL, "print", "gui/501/org.tendcf.spike.drift-probe"])
+    assert pr.probe_shape_ok(["/opt/homebrew/bin/brew", "list", "--cask"])
+
+
+def script(tmp_path, body):
+    f = tmp_path / "probe.sh"
+    f.write_text("#!/bin/sh\n" + body + "\n")
+    f.chmod(0o755)
+    return str(f)
+
+
+def test_bounded_capture_fixed_env_and_rejected_bytes_never_reach_digest(tmp_path):
+    ok = pr.run_bounded([script(tmp_path, 'printf "$HOMEBREW_NO_AUTO_UPDATE rectangle"')])
+    assert ok.ok and ok.stdout == b"1 rectangle" and ok.audit()["stdout_bytes"] == 11
+    big = pr.run_bounded([script(tmp_path, f"head -c {pr.MAX_OUTPUT_BYTES * 8} /dev/zero")])  # no end marker
+    assert big.error == "output-too-large" and big.stdout == b"" and big.stderr == b""
+    a = big.audit()
+    assert a["stdout_bytes"] == 0 and a["stdout_sha256"] == hashlib_empty()
+    flood = pr.run_bounded([script(tmp_path, f"head -c {pr.MAX_OUTPUT_BYTES * 8} /dev/zero >&2")])
+    assert flood.error == "output-too-large" and flood.audit()["stderr_bytes"] == 0
+    slow = pr.run_bounded([script(tmp_path, "sleep 30")], timeout=0.5)
+    assert slow.error == "timeout" and slow.stdout == b""
+    chatty = pr.run_bounded([script(tmp_path, "while :; do printf x; sleep 0.05; done")], timeout=0.5)
+    assert chatty.error == "timeout" and chatty.stdout == b""  # shared deadline, partial bytes dropped
+
+
+def hidden_digest_free(text):
+    return text
+
+
+def hashlib_empty():
+    import hashlib
+
+    return hashlib.sha256(b"").hexdigest()
+
+
+# --- hidutil table: the real VM captures and the contract around them ---------------
+
+
+def key(r, rid="system.keyboard.userKeyMapping"):
+    return next(i for i in r["families"]["system.keyboard"] if i["id"] == rid)
+
+
+def with_hid(world, raw):
+    return observe(world, Host(hidutil=(raw, b"", 0)))
+
+
+def test_real_mapped_capture_five_agreeing_records_match_one_expected_pair(world):
+    t = dd.parse_hidutil_table(HID)
+    assert t.counts() == {"populated": 5, "empty": 0, "null": 2}
+    item = key(with_hid(world, HID))
+    assert (item["status"], item["reason"]) == ("matching", "equal")  # regression: was drifted (5 pairs vs 1)
+    assert item["scope"] == "observed-registry-records" and item["records"]["populated"] == 5
+    assert "not proof of a particular physical keyboard" in item["note"]
+    assert with_hid(world, HID)["state"] == "clean"
+
+
+def test_real_cleared_capture_is_a_valid_empty_mapping_not_unparseable(world):
+    t = dd.parse_hidutil_table(CLEARED)
+    assert t.counts() == {"populated": 0, "empty": 5, "null": 2}
+    item = key(with_hid(world, CLEARED))
+    assert (item["status"], item["reason"]) == ("drifted", "mapping-differs")  # regression: was unverified
+    assert dd.parse_hidutil_table(b"RegistryID  Key                   Value\n77672c52000001   UserKeyMapping   (null)\n").null == 1
+
+
+def test_expected_empty_mapping_matches_cleared_and_all_null_tables(world):
+    t = world["target"]
+    e = evaluation_for(t)
+    e["families"]["system.keyboard"] = [{"path": ["userKeyMapping"], "value": []}]
+    p = plan(world["tmp"], t, e, world["flake"])
+    for raw in (CLEARED, b"RegistryID  Key                   Value\n77672c52000001   UserKeyMapping   (null)\n"):
+        r = dd.observe_drift(p, uid=UID, home=world["home"], runner=Host(hidutil=(raw, b"", 0)), euid=UID, generation_link=world["link"])
+        assert statuses(r)["system.keyboard.userKeyMapping"] == ("matching", "equal")
+    r = dd.observe_drift(p, uid=UID, home=world["home"], runner=Host(), euid=UID, generation_link=world["link"])
+    assert statuses(r)["system.keyboard.userKeyMapping"] == ("drifted", "mapping-differs")
+
+
+def test_different_populated_pair_is_drift(world):
+    other = HID.replace(b"30064771296", b"30064771113")
+    assert (key(with_hid(world, other))["status"], key(with_hid(world, other))["reason"]) == ("drifted", "mapping-differs")
+
+
+def test_heterogeneous_populated_records_are_never_collapsed_to_a_union(world):
+    one_differs = HID.replace(b"30064771296", b"30064771113", 1)  # first record only
+    item = key(with_hid(world, one_differs))
+    assert (item["status"], item["reason"]) == ("unverified", "heterogeneous-records")
+    assert with_hid(world, one_differs)["state"] == "unverified"
+    mixed = HID.replace(b"{\n        HIDKeyboardModifierMappingDst = 30064771296;\n        HIDKeyboardModifierMappingSrc = 30064771129;\n    }\n", b"", 1)
+    assert dd.parse_hidutil_table(mixed).empty == 1
+    assert key(with_hid(world, mixed))["reason"] == "heterogeneous-records"  # populated plus explicit-empty
+
+
+def test_empty_stdout_is_unknown_and_malformed_tables_are_refused(world):
+    for raw in (b"", b"  \n\n"):
+        item = key(with_hid(world, raw))
+        assert (item["status"], item["reason"]) == ("unverified", "empty-output")
+    head = b"RegistryID  Key                   Value\n"
+    rec = b"100000319   UserKeyMapping   (null)\n"
+    blk = (b"100000168   UserKeyMapping   (\n        {\n        HIDKeyboardModifierMappingDst = 1;\n"
+           b"        HIDKeyboardModifierMappingSrc = 2;\n    }\n)\n")
+    for raw in (
+        head,  # no records
+        rec,  # no header
+        b"(null)\n",  # the old flat form
+        b"(\n)\n",
+        head + rec + rec,  # duplicate registry id
+        head + rec.replace(b"UserKeyMapping", b"OtherKey"),
+        head + b"zzzz   UserKeyMapping   (null)\n",
+        head + rec + b"junk\n",
+        head + blk[:-2],  # unterminated
+        head + blk.replace(b"        HIDKeyboardModifierMappingSrc = 2;\n", b"        HIDKeyboardModifierMappingDst = 3;\n"),
+        head + blk.replace(b"= 2;", b"= x;"),
+        head + blk.replace(b"    }\n)", b"    },\n)"),
+        head + blk.replace(b"(\n", b"(\n        extra\n", 1),
+        head + rec.replace(b"\n", b"\r\n"),
+        b"\xff\xfe",
+    ):
+        item = key(with_hid(world, raw))
+        assert (item["status"], item["reason"]) == ("unverified", "unparseable-output"), raw
+        assert with_hid(world, raw)["state"] == "unverified"
 
 
 def test_cli_exit_codes_distinguish_clean_drift_and_unverified(world, monkeypatch, capsys):
@@ -206,6 +339,5 @@ def test_cli_exit_codes_distinguish_clean_drift_and_unverified(world, monkeypatc
 
 def test_drift_has_no_apply_or_repair_surface():
     src = (Path(dd.__file__).parent / "darwin_probes.py").read_text()
-    for banned in ("shell=True", "os.system", "write\"", "'write'", "bootstrap", "kickstart", "--impure"):
+    for banned in ("shell=True", "os.system", "bootstrap", "kickstart", "--impure", "--set\""):
         assert banned not in src, banned
-    assert {k[1] for k in pr.ALLOWED} <= {"read-type", "read", "print", "property", "list"}

@@ -1,0 +1,13 @@
+RegistryID  Key                   Value
+100000319   UserKeyMapping   (
+)
+100000168   UserKeyMapping   (
+)
+1000001ba   UserKeyMapping   (
+)
+10000031e   UserKeyMapping   (
+)
+77672c52000001   UserKeyMapping   (null)
+10000018c   UserKeyMapping   (
+)
+77672c50000000   UserKeyMapping   (null)

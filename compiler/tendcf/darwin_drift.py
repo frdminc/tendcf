@@ -36,6 +36,7 @@ import os
 import plistlib
 import re
 import stat
+from dataclasses import dataclass
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -61,9 +62,10 @@ MAX_PLIST_BYTES = 1024 * 1024
 SUPPORTED_DEFAULTS: dict[tuple[str, ...], tuple[str, str, str]] = {
     ("dock", "autohide"): ("com.apple.dock", "autohide", "boolean"),
 }
-_PAIR_BLOCK = re.compile(r"\{[^{}]*\}")
-_SRC = re.compile(r"HIDKeyboardModifierMappingSrc\s*=\s*(\d+)\s*;")
-_DST = re.compile(r"HIDKeyboardModifierMappingDst\s*=\s*(\d+)\s*;")
+_HID_RECORD = re.compile(r"([0-9a-f]{1,16}) +UserKeyMapping +(\(null\)|\()")
+_HID_DST = re.compile(r"HIDKeyboardModifierMappingDst = ([0-9]{1,20});")
+_HID_SRC = re.compile(r"HIDKeyboardModifierMappingSrc = ([0-9]{1,20});")
+HID_SCOPE_NOTE = "agreement across observed registry records only; not proof of a particular physical keyboard"
 
 Runner = Callable[[list[str]], ProbeResult]
 
@@ -130,18 +132,81 @@ def _defaults(expected: list[dict[str, Any]], runner: Runner, identity_ok: bool)
     return out
 
 
-def parse_hidutil_mapping(raw: bytes) -> list[tuple[int, int]] | None:
-    """``(src, dst)`` pairs from `hidutil property --get UserKeyMapping`, [] for none, None if unparseable."""
-    text = raw.decode("utf-8", "replace").strip()
-    if text in ("", "(null)"):
-        return []
-    pairs = []
-    for block in _PAIR_BLOCK.findall(text):
-        src, dst = _SRC.search(block), _DST.search(block)
-        if not src or not dst:
-            return None
-        pairs.append((int(src.group(1)), int(dst.group(1))))
-    return sorted(pairs) if pairs else None
+class HidParseError(Exception):
+    """`reason` is the unverified reason code: empty-output or unparseable-output."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(detail or reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class HidTable:
+    populated: tuple[tuple[tuple[int, int], ...], ...]  # one sorted pair tuple per populated record
+    empty: int  # records whose mapping is an explicit empty array
+    null: int  # records with no value ("(null)": other registry entries)
+
+    def counts(self) -> dict[str, int]:
+        return {"populated": len(self.populated), "empty": self.empty, "null": self.null}
+
+
+def parse_hidutil_table(raw: bytes) -> HidTable:
+    """Strict parse of `hidutil property --get UserKeyMapping` as captured on macOS 27.2:
+    a `RegistryID  Key  Value` header, then one record per registry entry, each
+    `<hex id>   UserKeyMapping   (null)` or a parenthesised block of zero or more
+    `{ Dst = N; Src = N; }` mappings. Empty output is unknown, not an empty mapping;
+    anything else off-format (header, key, duplicate id, extra line, partial block,
+    no records, the old flat form) is refused whole."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HidParseError("unparseable-output", "not UTF-8") from exc
+    if not text.strip():
+        raise HidParseError("empty-output")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if not lines or lines[0].split() != ["RegistryID", "Key", "Value"] or "\r" in text:
+        raise HidParseError("unparseable-output", "missing RegistryID table header")
+    populated: list[tuple[tuple[int, int], ...]] = []
+    empty = null = 0
+    seen: set[str] = set()
+    i, n = 1, len(lines)
+    while i < n:
+        m = _HID_RECORD.fullmatch(lines[i])
+        if m is None or m.group(1) in seen:
+            raise HidParseError("unparseable-output", f"bad or duplicate record at line {i + 1}")
+        seen.add(m.group(1))
+        i += 1
+        if m.group(2) == "(null)":
+            null += 1
+            continue
+        pairs: list[tuple[int, int]] = []
+        while True:
+            if i >= n:
+                raise HidParseError("unparseable-output", "unterminated mapping block")
+            line = lines[i].strip()
+            if line == ")":
+                i += 1
+                break
+            if line != "{" or i + 3 >= n or lines[i + 3].strip() != "}":
+                raise HidParseError("unparseable-output", f"bad mapping block at line {i + 1}")
+            fields = [lines[i + 1].strip(), lines[i + 2].strip()]
+            dst = [_HID_DST.fullmatch(f) for f in fields]
+            src = [_HID_SRC.fullmatch(f) for f in fields]
+            if sorted(bool(x) for x in dst) != [False, True] or sorted(bool(x) for x in src) != [False, True]:
+                raise HidParseError("unparseable-output", f"mapping needs exactly one Dst and one Src at line {i + 1}")
+            d = next(x for x in dst if x)
+            c = next(x for x in src if x)
+            pairs.append((int(c.group(1)), int(d.group(1))))
+            i += 4
+        if pairs:
+            populated.append(tuple(sorted(pairs)))
+        else:
+            empty += 1
+    if not seen:
+        raise HidParseError("unparseable-output", "no records")
+    return HidTable(tuple(populated), empty, null)
 
 
 def _keyboard(expected: list[dict[str, Any]], runner: Runner, identity_ok: bool) -> list[dict[str, Any]]:
@@ -166,15 +231,18 @@ def _keyboard(expected: list[dict[str, Any]], runner: Runner, identity_ok: bool)
         if not res.ok:
             out.append(_item(ident, "unverified", _probe_failure(res)))
             continue
-        got = parse_hidutil_mapping(res.stdout)
-        if got is None:
-            out.append(_item(ident, "unverified", "unparseable-output"))
-        else:
-            same = got == want
-            out.append(
-                _item(ident, "matching" if same else "drifted", "equal" if same else "mapping-differs", want, got)
-                | {"scope": "current-session-all-devices"}
-            )
+        try:
+            table = parse_hidutil_table(res.stdout)
+        except HidParseError as exc:
+            out.append(_item(ident, "unverified", exc.reason))
+            continue
+        extra = {"scope": "observed-registry-records", "records": table.counts(), "note": HID_SCOPE_NOTE}
+        if table.populated and (table.empty or len(set(table.populated)) > 1):
+            out.append(_item(ident, "unverified", "heterogeneous-records") | extra)  # never a union
+            continue
+        got = list(table.populated[0]) if table.populated else []  # all-null or all-empty table: empty
+        same = got == want
+        out.append(_item(ident, "matching" if same else "drifted", "equal" if same else "mapping-differs", want, got) | extra)
     # The other keyboard options only produce userKeyMapping: they share its observation.
     mapping = next((i for i in out if i["id"] == "system.keyboard.userKeyMapping"), None)
     if mapping is not None:
