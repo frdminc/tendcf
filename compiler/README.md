@@ -182,6 +182,44 @@ uv run tendcf compile \
   `~/.local/state/tendcf`) and `workspace.cache_dir()` (`$XDG_CACHE_HOME/tendcf`
   or `~/.cache/tendcf`) keep mutable state out of git checkouts.
 
+### nix-darwin target preview (`tendcf darwin-target plan`)
+
+State 2 macOS slice 2. A read-only preview that binds one explicit target to a
+committed nix-darwin flake and an **already-evaluated** native evaluation
+record. It evaluates nothing, starts no process, uses no network and writes no
+file, and it has no flag to evaluate, fetch, update a lock or activate. The
+existing `nix2cf` Site Model evaluation (`tendcf eval-nix`) is unchanged.
+
+```sh
+tendcf darwin-target plan --target-id ID --system aarch64-darwin \
+    --darwin-configuration KEY --target target.json \
+    --flake-dir DIR --evaluation evaluation.json [--launchd-writers FILE] [--json]
+```
+
+Exit 0 is a preview, 1 is a refusal with diagnostics, 2 is an unreadable or
+unparseable input. All three selectors are required and are compared with the
+target document; nothing is chosen from the host name or the flake. The
+plan binds the flake directory's Git tree id (computed here, no `.git`, no
+symlinks), the SHA-256 of the exact `flake.lock` bytes, the system closure
+store path and the digest of the normalized evaluation of
+`system.defaults.*`, `system.keyboard.*`, launchd agents and Homebrew casks
+(`binding_sha256`). Every lock input must be pinned to immutable content.
+Diagnostics cover a wrong or missing host, stale source or lock pins, a
+platform mismatch, a missing family, typed-option violations, an impure or
+lock-updating evaluation record, a Homebrew activation that is not inert, and
+launchd label collisions (tendcf's reserved labels, duplicates, and with
+`--launchd-writers`, another writer).
+
+The plan is a **preview**: `approval` is `none`, `running_state` is
+`not-observed`, and `evaluation.provenance` is `unattested-claim`: the
+existing D-b recipe verdict and `site.lock` import path covers a small recipe
+tree (4096 entries), and the pinned nixpkgs tree alone has more than 73,700, so
+this slice does not claim to verify a native evaluation. The three formats
+(`target_format`, `evaluation_format`, `plan_format`) are local contracts of
+this command, not a goal-file or release `schema_version`. See
+`compiler/tendcf/darwin_target.py` for the exact record shapes and bounds and
+`compiler/tests/data/darwin_target/` for the frozen spike fixture.
+
 ## Not here yet
 
 - **Inference** (`provides`/`requires` → ordering edges): waits until real
