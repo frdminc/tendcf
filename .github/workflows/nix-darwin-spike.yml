@@ -18,7 +18,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 75f83822761aef91c8fa57c1978d3444387c1dbf
+          path: preview
+          persist-credentials: false
       - uses: cachix/install-nix-action@v31
+      - uses: astral-sh/setup-uv@v5
       - name: Evaluate typed native options and reject an absent host
         run: |
           set -eu
@@ -36,3 +42,68 @@ jobs:
           if evaluate .#darwinConfigurations.absent.config.networking.hostName; then
             exit 1
           fi
+      - name: Feed native nix-darwin evaluation into the tendcf preview
+        run: |
+          set -euo pipefail
+          target=tendcf-darwin-spike
+          flake="path:.#darwinConfigurations.$target"
+          evaluate() {
+            nix eval --offline --option allow-import-from-derivation false \
+              --no-update-lock-file --no-write-lock-file "$@"
+          }
+          closure=$(evaluate --raw "$flake.system.outPath")
+          evaluate --json "$flake.config" --apply '
+            cfg: {
+              host = cfg.networking.hostName;
+              platform = cfg.nixpkgs.hostPlatform.system;
+              dock = cfg.system.defaults.dock.autohide;
+              keyboard = cfg.system.keyboard;
+              launchd = cfg.launchd.user.agents.tendcf-drift-probe.serviceConfig;
+              casks = map (cask: { inherit (cask) name; }) cfg.homebrew.casks;
+              homebrew = cfg.homebrew.onActivation;
+            }
+          ' > "$RUNNER_TEMP/darwin-native.json"
+          test "$(jq -r .host "$RUNNER_TEMP/darwin-native.json")" = "$target"
+          tree=$(git rev-parse HEAD:examples/nix-darwin-spike)
+          lock=$(sha256sum flake.lock)
+          lock=${lock%% *}
+          version=$(nix --version)
+          rev=$(jq -r '.nodes["nix-darwin"].locked.rev' flake.lock)
+          jq --arg target "$target" --arg tree "$tree" --arg lock "$lock" '
+            {target_format: 1, target_id: $target, system: .platform,
+             darwin_configuration: $target,
+             flake: {source_tree: $tree, lock_sha256: $lock}}
+          ' "$RUNNER_TEMP/darwin-native.json" > "$RUNNER_TEMP/darwin-target.json"
+          jq --arg target "$target" --arg tree "$tree" --arg lock "$lock" \
+             --arg version "${version##* }" --arg rev "$rev" --arg closure "$closure" '
+            {evaluation_format: 1, evaluator: {nix_version: $version, nix_darwin_rev: $rev},
+             selected: {darwin_configuration: $target, host_platform: .platform},
+             flake: {source_tree: $tree, lock_sha256: $lock},
+             mode: {pure_eval: true, lock_update: false},
+             system_closure: {store_path: $closure},
+             homebrew_on_activation: {auto_update: .homebrew.autoUpdate,
+                                      upgrade: .homebrew.upgrade, cleanup: .homebrew.cleanup},
+             families: {
+               "system.defaults": [{path: ["dock", "autohide"], value: .dock}],
+               "system.keyboard": [
+                 {path: ["enableKeyMapping"], value: .keyboard.enableKeyMapping},
+                 {path: ["userKeyMapping"], value: .keyboard.userKeyMapping}
+               ],
+               "launchd.agents": [{
+                 scope: "user-agent", attr: "tendcf-drift-probe",
+                 label: .launchd.Label, program_arguments: .launchd.ProgramArguments,
+                 run_at_load: .launchd.RunAtLoad
+               }],
+               "homebrew.casks": .casks
+             }}
+          ' "$RUNNER_TEMP/darwin-native.json" > "$RUNNER_TEMP/darwin-evaluation.json"
+          uv run --project "$GITHUB_WORKSPACE/preview/compiler" --locked \
+            tendcf darwin-target plan --target-id "$target" --system aarch64-darwin \
+            --darwin-configuration "$target" --target "$RUNNER_TEMP/darwin-target.json" \
+            --flake-dir "$PWD" --evaluation "$RUNNER_TEMP/darwin-evaluation.json" --json \
+            > "$RUNNER_TEMP/darwin-plan.json"
+          jq -e --arg closure "$closure" '
+            .status == "preview" and .approval == "none" and
+            .evaluation.provenance == "unattested-claim" and
+            .binding.system_closure == $closure
+          ' "$RUNNER_TEMP/darwin-plan.json"
