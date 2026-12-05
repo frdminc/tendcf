@@ -1,0 +1,35 @@
+# nix-darwin target spike results
+
+2026-12-05 · Disposable Apple Silicon Tart guest · macOS 27.2 (26B123) · Nix 2.35.6
+
+The spike used a clone of the cached Cirrus Labs base at digest
+`sha256:4859ea9483a1f6e377301f23a5243798044266a373fc36635e9dcd045e09292f`.
+The guest installed Nix from the upstream archive after SHA-256 verification.
+The [synthetic flake and guest-generated lock](https://github.com/frdminc/tendcf/tree/1e87b18e54e23a834fa07aeeda76abe9c67a4698/examples/nix-darwin-spike)
+pin nix-darwin 26.11 at `3e25052b70811deed83a9ac706827c04d653c9d0` and
+nixpkgs at `8ffbc60b79e394393670d18a3c9a6b3d72aac6eb`. The lock digest
+is `f59d8c849c55fd62b39f91c7300f0e20f7cd6140825c9fa19bb399cb57c2ca3e`.
+
+| Check | Guest result |
+| --- | --- |
+| Evaluate and select | Native evaluation produced a boolean Dock preference, one keyboard mapping, the resolved agent label, and an evaluated cask record. The spike's host check refused the existing alternate key and rejected an absent key before native activation. |
+| Build and first switch | The build produced a system store path. `darwin-rebuild switch` used the explicit flake path and host key with lock updates disabled. `/run/current-system` pointed to the built closure. |
+| Live observations | `defaults read-type` reported a boolean and the value was `1`. `hidutil` showed Caps Lock → left Control on the guest's keyboard devices. The user LaunchAgent plist had label `org.tendcf.spike.drift-probe`, and `launchctl print` found it in the GUI domain. Homebrew installed Rectangle 2.0.4. |
+| Drift and repair | Changing the Dock key to `0` left the closure unchanged. A repeat switch of the same locked fixture restored the key to `1`. |
+| Second generation and rollback | A second generation for the same host changed the Dock key to `0` and cleared the configured native mapping. `darwin-rebuild switch --rollback` switched from generation 2 to 1, restored the first closure and returned the Dock key to `1`. The launchd registration and Rectangle remained observable. |
+| Cleanup | The local governed run exited zero. The owned clone was stopped, deleted and absent from Tart inventory. |
+
+For the [implementation plan](nix-darwin-target-plan.md), this establishes
+separate evidence for the selected desired host, activated generation and
+live values. The checked
+[upstream switch implementation](https://github.com/nix-darwin/nix-darwin/blob/3e25052b70811deed83a9ac706827c04d653c9d0/pkgs/nix-tools/darwin-rebuild.sh)
+updates the Nix profile before running activation. An interrupted or failed
+activation can therefore leave the profile ahead of live state. The apply
+slice must keep those observations separate and issue a success receipt only
+after native activation and the expected post-apply checks succeed.
+
+The spike exercised live drift and repair for one preference. Launchd and
+cask drift injection, activation failure handling, real keyboard hardware,
+Karabiner reload and deployment on the operator's Macs remain acceptance
+work. Hosted evaluation is tracked in the
+[spike CI run](https://github.com/frdminc/tendcf/actions/runs/47559920760).

@@ -30,6 +30,9 @@ Nix on the operator's Mac, or changing the operator's live files.
 
 ## Slices and exit criteria
 
+The [disposable Mac spike](nix-darwin-target-spike.md) records the first native
+evaluation, activation, drift and rollback evidence.
+
 | Slice | Work | Evidence required |
 | --- | --- | --- |
 | 1. Disposable Mac spike | Use a dedicated clone of a pinned vanilla Tart base. Make a locked synthetic flake with two explicit Darwin host names, one typed preference, one native keyboard option, one no-op launchd agent and one benign cask. Exercise native evaluation, build, switch, repeated switch and rollback. Reuse the existing Darwin harness patterns for pinned SSH and cleanup. | Record the Darwin and Nix versions, input lock and image digest, actual command results, generated service labels and paths, observation coverage, and any required user session or missing hardware. Prove that selecting an absent or wrong host aborts before activation. Record the spike in a one-page note. Use a `spike/*` branch that never merges. Any spike workflow has read-only repository permissions and uses no secrets. |
