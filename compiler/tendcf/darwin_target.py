@@ -717,6 +717,49 @@ def _inputs_of(node: Mapping[str, Any]) -> Mapping[str, Any]:
     return inputs if isinstance(inputs, dict) else {}
 
 
+MAX_LOCK_DIAGNOSTICS = 20  # lock problems listed; one notice follows when more exist
+_CLIP = 60
+_CLIP_HOPS = 6
+
+
+def _clip(value: Any) -> str:
+    """A submitted name for a message: at most `_CLIP` characters are ever copied, so a message costs
+    O(1) however large the submitted value is. Never calls `repr` on the whole value first."""
+    text = value if isinstance(value, str) else str(type(value).__name__)
+    return text if len(text) <= _CLIP else text[:_CLIP] + "..."
+
+
+def _clip_path(path: Any) -> str:
+    """A follows path for a message: the first `_CLIP_HOPS` hops, each clipped, then a count."""
+    hops = list(path[:_CLIP_HOPS])
+    shown = ", ".join(repr(_clip(h)) for h in hops)
+    more = len(path) - len(hops)
+    return "[" + shown + (f", ... {more} more" if more > 0 else "") + "]"
+
+
+class _LockDiags:
+    """The lock inspector's diagnostics: at most `MAX_LOCK_DIAGNOSTICS` per-problem entries, then one
+    notice. `stop` (the work-budget message) is never subject to the cap and is never repeated."""
+
+    def __init__(self, diags: _Diags) -> None:
+        self._diags = diags
+        self._listed = 0
+        self._noticed = False
+
+    def add(self, subject: str, message: str) -> None:
+        if self._listed < MAX_LOCK_DIAGNOSTICS:
+            self._listed += 1
+            self._diags.add("lock-malformed", subject, message)
+        elif not self._noticed:
+            self._noticed = True
+            self._diags.add(
+                "lock-malformed", "flake.lock", f"more than {MAX_LOCK_DIAGNOSTICS} flake.lock problems; the rest are not listed"
+            )
+
+    def stop(self, message: str) -> None:
+        self._diags.add("lock-malformed", "flake.lock", message)
+
+
 def _resolve_lock_edges(nodes: Mapping[str, Any], root: str, diags: _Diags) -> dict[tuple[str, str], str] | None:
     """Resolve every ``(node, input)`` edge to the node it ends at, or None.
 
@@ -728,14 +771,15 @@ def _resolve_lock_edges(nodes: Mapping[str, Any], root: str, diags: _Diags) -> d
     ``lock-malformed``.
     """
     bad = False
+    lock_diags = _LockDiags(diags)
     for name in sorted(nodes):
         node = nodes[name]
         if not isinstance(node, dict):
-            diags.add("lock-malformed", f"flake.lock:{name}", "node must be an object")
+            lock_diags.add(f"flake.lock:{_clip(name)}", "node must be an object")
             bad = True
             continue
         if "inputs" in node and not isinstance(node["inputs"], dict):
-            diags.add("lock-malformed", f"flake.lock:{name}", "node inputs must be an object")
+            lock_diags.add(f"flake.lock:{_clip(name)}", "node inputs must be an object")
             bad = True
             continue
         for key, ref in sorted(_inputs_of(node).items()):
@@ -743,10 +787,9 @@ def _resolve_lock_edges(nodes: Mapping[str, Any], root: str, diags: _Diags) -> d
                 isinstance(ref, list) and all(isinstance(h, str) and h for h in ref)
             )
             if not ok:
-                diags.add(
-                    "lock-malformed",
-                    f"flake.lock:{name}",
-                    f"input {key!r} must name a node or be a follows path of input names (possibly empty)",
+                lock_diags.add(
+                    f"flake.lock:{_clip(name)}",
+                    f"input {_clip(key)!r} must name a node or be a follows path of input names (possibly empty)",
                 )
                 bad = True
     if bad:
@@ -761,21 +804,21 @@ def _resolve_lock_edges(nodes: Mapping[str, Any], root: str, diags: _Diags) -> d
         if edge in resolved:
             return resolved[edge]
         if edge in active:
-            raise _LockEdgeError(f"input {key!r} of {name!r} follows itself")
+            raise _LockEdgeError(f"input {_clip(key)!r} of {_clip(name)!r} follows itself")
         ref = nodes[name]["inputs"][key]
         if isinstance(ref, str):
             if ref not in nodes:
-                raise _LockEdgeError(f"input {key!r} of {name!r} references missing node {ref!r}")
+                raise _LockEdgeError(f"input {_clip(key)!r} of {_clip(name)!r} references missing node {_clip(ref)!r}")
             if ref == root:
                 # Nix 2.35.6 (lockfile.cc): "lock file contains cycle to root node"
-                raise _LockEdgeError(f"input {key!r} of {name!r} names the root node directly; Nix refuses a cycle to the root")
+                raise _LockEdgeError(f"input {_clip(key)!r} of {_clip(name)!r} names the root node directly; Nix refuses a cycle to the root")
             target = ref
         else:
             cur = root
             for hop in ref:
                 if hop not in _inputs_of(nodes[cur]):
                     raise _LockEdgeError(
-                        f"input {key!r} of {name!r} follows {ref!r}, which has no input {hop!r} at node {cur!r}"
+                        f"input {_clip(key)!r} of {_clip(name)!r} follows {_clip_path(ref)}, which has no input {_clip(hop)!r} at node {_clip(cur)!r}"
                     )
                 cur = resolve(cur, hop, active | {edge})
             target = cur
@@ -788,16 +831,16 @@ def _resolve_lock_edges(nodes: Mapping[str, Any], root: str, diags: _Diags) -> d
                 try:
                     resolve(name, key, frozenset())
                 except _LockEdgeError as exc:
-                    diags.add("lock-malformed", f"flake.lock:{name}", str(exc))
+                    lock_diags.add(f"flake.lock:{_clip(name)}", str(exc))
                     bad = True
                 except RecursionError:
-                    diags.add("lock-malformed", f"flake.lock:{name}", f"input {key!r} is nested too deeply to resolve")
+                    lock_diags.add(f"flake.lock:{_clip(name)}", f"input {_clip(key)!r} is nested too deeply to resolve")
                     bad = True
-        if not bad and not _check_follows_like_nix(nodes, root, diags, budget):
+        if not bad and not _check_follows_like_nix(nodes, root, lock_diags, budget):
             bad = True
     except _FollowBudgetExhausted as exc:
         # Terminal for the whole lock: one diagnostic, no further traversal.
-        diags.add("lock-malformed", "flake.lock", str(exc))
+        lock_diags.stop(str(exc))
         return None
     return None if bad else resolved
 
@@ -817,7 +860,9 @@ def _nix_find_input(
     """
     budget.charge(len(visited) + len(path) + 1)
     if path in visited:
-        cycle = [".".join(p) or "<root>" for p in visited[visited.index(path) :]] + [".".join(path) or "<root>"]
+        loop = visited[visited.index(path) :]
+        shown = [".".join(_clip(h) for h in p[:_CLIP_HOPS]) or "<root>" for p in loop[:4]]
+        cycle = shown + ([f"... {len(loop) - 4} more"] if len(loop) > 4 else []) + [".".join(_clip(h) for h in path[:_CLIP_HOPS]) or "<root>"]
         raise _LockEdgeError("follow cycle detected: [" + " -> ".join(cycle) + "]")
     visited.append(path)
     pos = root
@@ -836,7 +881,7 @@ def _nix_find_input(
     return pos
 
 
-def _check_follows_like_nix(nodes: Mapping[str, Any], root: str, diags: _Diags, budget: _FollowBudget) -> bool:
+def _check_follows_like_nix(nodes: Mapping[str, Any], root: str, diags: _LockDiags, budget: _FollowBudget) -> bool:
     """``LockFile::check()``: every non-empty follows path of a node reachable
     through node edges must resolve, each lookup with its own visited list.
     Returns True when the lock is acceptable. The `budget` is the one the
@@ -857,15 +902,15 @@ def _check_follows_like_nix(nodes: Mapping[str, Any], root: str, diags: _Diags, 
             try:
                 found = _nix_find_input(nodes, root, tuple(ref), [], budget)
             except _LockEdgeError as exc:
-                diags.add("lock-malformed", f"flake.lock:{name}", f"input {key!r} follows {ref!r}: {exc}")
+                diags.add(f"flake.lock:{_clip(name)}", f"input {_clip(key)!r} follows {_clip_path(ref)}: {exc}")
                 ok = False
                 continue
             except RecursionError:
-                diags.add("lock-malformed", f"flake.lock:{name}", f"input {key!r} follows paths nested too deeply to validate")
+                diags.add(f"flake.lock:{_clip(name)}", f"input {_clip(key)!r} follows paths nested too deeply to validate")
                 ok = False
                 continue
             if found is None:
-                diags.add("lock-malformed", f"flake.lock:{name}", f"input {key!r} follows a non-existent input {ref!r}")
+                diags.add(f"flake.lock:{_clip(name)}", f"input {_clip(key)!r} follows a non-existent input {_clip_path(ref)}")
                 ok = False
     return ok
 

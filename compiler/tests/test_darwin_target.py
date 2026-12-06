@@ -1139,7 +1139,7 @@ def test_budget_exhaustion_stops_work_even_when_first_pass_resolution_fails(tmp_
     rc, out_full, _ = lock_codes(tmp_path, capsys, _failing_shared_follows, "fail-full")
     full_calls = len(charges)
     full_diags = len(out_full["diagnostics"])
-    assert rc == 1 and full_calls > 100 and full_diags > 60  # ungated: every alias is traversed and reported
+    assert rc == 1 and full_calls > 100 and full_diags == dt.MAX_LOCK_DIAGNOSTICS + 1  # every alias traversed, listing capped
 
     charges.clear()
     monkeypatch.setattr(dt, "MAX_FOLLOW_STEPS", 40)
@@ -1150,7 +1150,7 @@ def test_budget_exhaustion_stops_work_even_when_first_pass_resolution_fails(tmp_
     # and the second pass (which only runs after a clean first pass) never started.
     assert sum(charges) > 40 and sum(charges[:-1]) <= 40, charges
     assert len(charges) < full_calls // 4, (len(charges), full_calls)
-    assert len(out["diagnostics"]) < full_diags // 4, (len(out["diagnostics"]), full_diags)
+    assert len(out["diagnostics"]) <= full_diags, (len(out["diagnostics"]), full_diags)
 
 
 def test_one_budget_is_shared_by_both_follows_passes(tmp_path, capsys, monkeypatch):
@@ -1183,6 +1183,61 @@ def test_one_budget_is_shared_by_both_follows_passes(tmp_path, capsys, monkeypat
     spent = [x for x in out["diagnostics"] if "too many or too tangled" in x["message"]]
     assert rc == 1 and out["binding"] is None and len(spent) == 1, out["diagnostics"]
     assert not any("follows" in x["message"] and "too many" not in x["message"] for x in out["diagnostics"]), out["diagnostics"]
+
+
+def _lock_cli(tmp_path, capsys, edit, name, text):
+    d = make_flake(tmp_path, name, lock_edit=edit)
+    t = target_for(d)
+    if text:
+        rc, out, err = cli_run(tmp_path, capsys, target=t, flake_dir=d)
+        return rc, out, None
+    rc, out, err = cli_json(tmp_path, capsys, target=t, flake_dir=d)
+    return rc, None, out
+
+
+HUGE = "h" * 200_000
+
+
+def _huge_failing_follows(d):
+    # every alias follows a path whose first hop is a 200 kB name that does not exist
+    d["nodes"]["root"]["inputs"]["bad"] = [HUGE, HUGE]
+    for i in range(60):
+        d["nodes"]["root"]["inputs"][f"a{i:02d}"] = ["bad"]
+
+
+def test_failure_diagnostics_are_bounded_in_count_and_size_in_both_formats(tmp_path, capsys):
+    rc, _, out = _lock_cli(tmp_path, capsys, _huge_failing_follows, "huge-json", text=False)
+    diags = out["diagnostics"]
+    assert rc == 1 and out["status"] == "refused" and out["binding"] is None
+    assert len(diags) == dt.MAX_LOCK_DIAGNOSTICS + 1  # the listed problems and one notice
+    assert max(len(x["message"]) for x in diags) < 400 and max(len(x["subject"]) for x in diags) < 200
+    assert len(json.dumps(out)) < 20_000 and HUGE not in json.dumps(out)
+    assert any("not listed" in x["message"] for x in diags)
+    rc, text, _ = _lock_cli(tmp_path, capsys, _huge_failing_follows, "huge-text", text=True)
+    assert rc == 1 and len(text) < 20_000 and HUGE not in text and "lock-malformed" in text
+
+
+def test_the_work_limit_message_survives_the_diagnostic_cap_in_both_formats(tmp_path, capsys, monkeypatch):
+    charges = _count_budget_work(monkeypatch, 10_000_000)  # measure the full traversal ...
+    _lock_cli(tmp_path, capsys, _failing_shared_follows, "limit-measure", text=False)
+    total = sum(charges)
+    assert total > 100
+    monkeypatch.setattr(dt, "MAX_FOLLOW_STEPS", total - 3)  # ... and stop just before its end: the cap was long hit
+    rc, _, out = _lock_cli(tmp_path, capsys, _failing_shared_follows, "limit-json", text=False)
+    diags = out["diagnostics"]
+    limit = [x for x in diags if "too many or too tangled" in x["message"]]
+    notices = [x for x in diags if "not listed" in x["message"]]
+    assert rc == 1 and len(limit) == 1 and len(notices) == 1, [x["message"] for x in diags]
+    assert len(diags) == dt.MAX_LOCK_DIAGNOSTICS + 2  # listed + the cap notice + the distinct limit message
+    rc, text, _ = _lock_cli(tmp_path, capsys, _failing_shared_follows, "limit-text", text=True)
+    assert rc == 1 and text.count("too many or too tangled") == 1 and "not listed" in text
+
+
+def test_clip_formats_submitted_values_without_copying_them_whole():
+    assert dt._clip("x" * 10_000) == "x" * dt._CLIP + "..."
+    assert dt._clip(["not", "a", "string"]) == "list"  # a non-string is named by type, never repr'd
+    shown = dt._clip_path([HUGE] * 1000)
+    assert len(shown) < 600 and "... 994 more" in shown
 
 
 def test_malformed_typed_yaml_scalars_exit_2_through_the_cli(tmp_path, capsys):
