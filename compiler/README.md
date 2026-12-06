@@ -225,10 +225,32 @@ resolving to the same node are one selection; two distinct root-selected
 nix-darwin nodes are ambiguous and refuse the plan. A second nix-darwin node
 reached only as a transitive input is pinned and listed like any other input but
 is not a root selection, so it neither decides nor blocks. A node unreachable
-from the root, and a dangling or cyclic follows path, refuse the plan. A
-writers file must declare each key once (repeating an identical row is refused
-too) and its keys may not overlap; the scan is O(n log n) and reports at most
-20 findings. Native numeric types are part of the evaluation digest (`typed-v1`:
+from the root, and a dangling or cyclic follows path, refuse the plan. Follows
+paths are validated as Nix 2.35.6's `LockFile::check()` does: each non-empty
+follows path is looked up from the root with one list of whole follows paths per
+lookup, never popped, so a path met twice in one lookup (two hops that share a
+follows path, or an empty path used twice such as `["back","back","nix-darwin"]`
+where `back` is `[]`) is a "follow cycle detected" refusal, while separate
+lookups of one shared alias, a single empty path and alias chains stay accepted.
+The validation is bounded (at most 256 nodes and a fixed step budget; a lock that
+exhausts it is refused as too tangled to validate).
+
+A supplied writers file is checked against the renderer's and the site lint's
+rules, and the plan is refused otherwise: a key may not cover the installer-owned
+label `org.tendcf.execd` (compared case-insensitively) unless it is exactly that
+label with writer `tendcf-install`, and `tendcf-install` is valid on that one
+exact label only (never a prefix or another label), whether or not an evaluated
+job has that name. Each key is declared once (repeating an identical row is
+refused too) and keys may not overlap; duplicate and overlap checks compare
+case-insensitively and conservatively, in O(n log n). Attributing an evaluated
+job to a writer is literal, as the renderer does it: an exact label equals the job
+label and a prefix is a literal start of it, so a declaration that differs only
+in letter case does not claim the job (`launchd-label-unclaimed`). At most 20
+concrete writers-file findings (reserved, duplicate, overlap) are reported; when
+more exist one further `launchd-writers-truncated` finding says the rest are not
+listed. Malformed explicitly typed YAML scalars (`!!bool maybe`, `!!timestamp
+x`, `!!int ''`) are a controlled input error (exit 2), and any other fault is not
+swallowed. Native numeric types are part of the evaluation digest (`typed-v1`:
 an integer `1` and a real `1.0` bind differently).
 
 What the preview rests on is stated in its `evidence` block, computed from the
