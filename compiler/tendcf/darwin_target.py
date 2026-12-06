@@ -44,6 +44,7 @@ at the same revision (``modules/system/default.nix``,
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import hmac
 import json
@@ -249,7 +250,7 @@ def parse_data_document(raw: bytes, *, label: str) -> Any:
         raise DarwinTargetError(f"{label} is not UTF-8: {exc}") from exc
     try:
         return yaml.load(text, Loader=_DataLoader)  # noqa: S506 - a SafeLoader subclass
-    except (yaml.YAMLError, RecursionError) as exc:
+    except (yaml.YAMLError, RecursionError, ValueError, ArithmeticError) as exc:
         raise DarwinTargetError(f"{label} is not valid YAML: {exc}") from exc
 
 
@@ -679,8 +680,10 @@ def _resolve_lock_edges(nodes: Mapping[str, Any], root: str, diags: _Diags) -> d
 
     An edge is a node name or a follows path. A follows path is a list of input
     names starting at the root node (flake.lock v7): each hop must exist and is
-    itself resolved. Wrong shapes, a missing node, a dangling hop, an empty
-    path and a cycle are all ``lock-malformed``.
+    itself resolved; an empty path resolves to the root itself, as Nix 2.35.6
+    does (call-flake.nix ``getInputByPath``). A direct node-name edge to the
+    root, wrong shapes, a missing node, a dangling hop and a cycle are all
+    ``lock-malformed``.
     """
     bad = False
     for name in sorted(nodes):
@@ -695,13 +698,13 @@ def _resolve_lock_edges(nodes: Mapping[str, Any], root: str, diags: _Diags) -> d
             continue
         for key, ref in sorted(_inputs_of(node).items()):
             ok = (isinstance(ref, str) and ref != "") or (
-                isinstance(ref, list) and ref and all(isinstance(h, str) and h for h in ref)
+                isinstance(ref, list) and all(isinstance(h, str) and h for h in ref)
             )
             if not ok:
                 diags.add(
                     "lock-malformed",
                     f"flake.lock:{name}",
-                    f"input {key!r} must name a node or a non-empty follows path of input names",
+                    f"input {key!r} must name a node or be a follows path of input names (possibly empty)",
                 )
                 bad = True
     if bad:
@@ -719,6 +722,9 @@ def _resolve_lock_edges(nodes: Mapping[str, Any], root: str, diags: _Diags) -> d
         if isinstance(ref, str):
             if ref not in nodes:
                 raise _LockEdgeError(f"input {key!r} of {name!r} references missing node {ref!r}")
+            if ref == root:
+                # Nix 2.35.6 (lockfile.cc): "lock file contains cycle to root node"
+                raise _LockEdgeError(f"input {key!r} of {name!r} names the root node directly; Nix refuses a cycle to the root")
             target = ref
         else:
             cur = root
@@ -1289,11 +1295,6 @@ def parse_launchd_writers(data: Any) -> list[tuple[str, str, str]]:
     return rows
 
 
-def _writer_key(kind: str, value: str) -> str:
-    """A launchd-writers unit key: an exact label, or a prefix written ``<text>*``."""
-    return value + "*" if kind == "prefix" else value
-
-
 def keys_overlap(a: str, b: str) -> bool:
     """Do two unit keys (exact labels or ``<prefix>*``) share a label namespace?
 
@@ -1311,6 +1312,63 @@ def keys_overlap(a: str, b: str) -> bool:
     if b_star:
         return a.startswith(b[:-1])
     return a == b
+
+
+MAX_WRITER_FINDINGS = 20  # reported duplicate and overlap findings; the scan stops once reached
+
+
+def _check_writers_shape(writers: list[tuple[str, str, str]], diags: _Diags) -> None:
+    """Duplicate keys and overlapping keys of a launchd-writers file, in O(n log n).
+
+    Keys compare case-insensitively (conservative). A prefix key ``p*`` overlaps
+    every other key whose text starts with ``p``; in sorted order those keys sit
+    right after ``p``, so each prefix scans only its own overlaps and the scan
+    ends at `MAX_WRITER_FINDINGS`. Exact labels overlap only when equal, which
+    is the duplicate rule.
+    """
+    keyed: list[tuple[str, bool, str]] = [
+        (value.casefold(), kind == "prefix", writer) for kind, value, writer in writers
+    ]
+    counts: dict[tuple[str, bool], list[str]] = {}
+    for text, is_prefix, writer in keyed:
+        counts.setdefault((text, is_prefix), []).append(writer)
+    findings = 0
+    for (text, is_prefix), who in sorted(counts.items()):
+        if len(who) > 1:
+            if findings >= MAX_WRITER_FINDINGS:
+                break
+            findings += 1
+            shown = text + ("*" if is_prefix else "")
+            diags.add(
+                "launchd-writers-duplicate-key",
+                "launchd-writers",
+                f"{shown!r} is declared {len(who)} times (writers {sorted(set(who))}); one declaration per key",
+            )
+    unique = sorted(counts)  # distinct (text, is_prefix) keys
+    texts = [text for text, _ in unique]
+    for index, (text, is_prefix) in enumerate(unique):
+        if not is_prefix:
+            continue
+        j = bisect.bisect_left(texts, text)
+        while j < len(unique) and texts[j].startswith(text):
+            if j != index:
+                if findings >= MAX_WRITER_FINDINGS:
+                    diags.add(
+                        "launchd-writers-overlap",
+                        "launchd-writers",
+                        f"more than {MAX_WRITER_FINDINGS} duplicate or overlapping keys; the rest are not listed",
+                    )
+                    return
+                findings += 1
+                other, other_is_prefix = unique[j]
+                a, b = text + "*", other + ("*" if other_is_prefix else "")
+                diags.add(
+                    "launchd-writers-overlap",
+                    "launchd-writers",
+                    f"{a!r} ({sorted(set(counts[unique[index]]))}) and {b!r} ({sorted(set(counts[unique[j]]))}) "
+                    "overlap: two writers over one label namespace",
+                )
+            j += 1
 
 
 def check_launchd_ownership(
@@ -1339,34 +1397,23 @@ def check_launchd_ownership(
     if writers is None:
         return "not-checked"
     # The file itself must be one-writer-per-namespace, as the schema lint and
-    # the launchd renderer require: a repeated key, or any two keys that
-    # overlap (two prefixes, or an exact label under a prefix), is refused
-    # before any label is attributed, so a covering prefix of another writer
-    # can never be masked by an exact claim.
-    keyed = sorted({(_writer_key(kind, value), writer) for kind, value, writer in writers})
-    for index, (first, first_writer) in enumerate(keyed):
-        for second, second_writer in keyed[index + 1 :]:
-            if first.casefold() == second.casefold():
-                diags.add(
-                    "launchd-writers-duplicate-key",
-                    "launchd-writers",
-                    f"{first!r} is declared twice (writers {first_writer!r} and {second_writer!r}); one writer per key",
-                )
-            elif keys_overlap(first.casefold(), second.casefold()):
-                diags.add(
-                    "launchd-writers-overlap",
-                    "launchd-writers",
-                    f"{first!r} ({first_writer}) and {second!r} ({second_writer}) overlap: two writers over one label namespace",
-                )
+    # the launchd renderer require. Every declared row counts (a repeated key,
+    # even with the same writer, is refused), and any two distinct keys that
+    # overlap (two prefixes, or an exact label under a prefix) are refused
+    # before a label is attributed, so a covering prefix of another writer can
+    # never be masked by an exact claim.
+    _check_writers_shape(writers, diags)
+    exact: dict[str, set[str]] = {}
+    prefixes: dict[str, set[str]] = {}
+    for kind, value, writer in writers:
+        (prefixes if kind == "prefix" else exact).setdefault(value.casefold(), set()).add(writer)
     for agent in agents:
         label = agent["label"]
-        owners = sorted(
-            {
-                writer
-                for kind, value, writer in writers
-                if keys_overlap(_writer_key(kind, value).casefold(), label.casefold())
-            }
-        )
+        folded = label.casefold()
+        owners_set: set[str] = set(exact.get(folded, ()))
+        for cut in range(len(folded) + 1):  # every prefix of the label, a hash lookup each
+            owners_set |= prefixes.get(folded[:cut], set())
+        owners = sorted(owners_set)
         if not owners:
             diags.add(
                 "launchd-label-unclaimed",
@@ -1476,8 +1523,14 @@ def build_plan(
         # What each fact in this preview rests on. Nothing here was evaluated,
         # built or checked against a running host by this command.
         "evidence": {
-            "source_tree": "equals-target-pin",  # not a commit; no history was consulted
-            "lock": "exact-bytes-hash-equals-target-pin",
+            "source_tree": "equals-target-pin" if source.tree_id == target.source_tree else "differs-from-target-pin",
+            "lock": (
+                "missing"
+                if lock_sha is None
+                else "exact-bytes-hash-equals-target-pin"
+                if lock_sha == target.lock_sha256
+                else "differs-from-target-pin"
+            ),  # the tree is not a commit; no history was consulted
             "closure": "evaluator-claim",  # store-path syntax checked only; not built or looked up
             "configuration_key_in_flake": "not-checked",  # flake.nix is not evaluated here
             "native_evaluation_or_build": "none",
@@ -1488,14 +1541,22 @@ def build_plan(
     }
 
 
+_EVIDENCE_TEXT = {
+    "equals-target-pin": "equals the target's tree pin",
+    "exact-bytes-hash-equals-target-pin": "equals the target's lock pin",
+    "differs-from-target-pin": "DIFFERS from the target's pin",
+    "missing": "MISSING from the source tree",
+}
+
+
 def render_summary(plan: Mapping[str, Any]) -> str:
     """Short human text. Same facts as the JSON, never more confident."""
     tgt = plan["target"]
     lines = [
         f"tendcf darwin-target plan: {plan['status'].upper()} (preview only: not an approval, running state not observed)",
         f"target {tgt['target_id']}  system {tgt['system']}  darwinConfigurations.{tgt['darwin_configuration']}",
-        f"flake source tree {plan['flake']['source_tree']}  (equals the target's tree pin; not a commit)",
-        f"flake.lock sha256  {plan['flake']['lock_sha256']}",
+        f"flake source tree {plan['flake']['source_tree']}  ({_EVIDENCE_TEXT[plan['evidence']['source_tree']]}; not a commit)",
+        f"flake.lock sha256  {plan['flake']['lock_sha256']}  ({_EVIDENCE_TEXT[plan['evidence']['lock']]})",
     ]
     summary = plan["evaluation"]["summary"]
     if summary is not None:

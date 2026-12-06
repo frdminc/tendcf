@@ -635,8 +635,8 @@ def test_broken_follows_paths_missing_nodes_and_cycles_are_malformed(tmp_path, c
     def missing_root_input(d):
         d["nodes"]["nix-darwin"]["inputs"]["nixpkgs"] = ["ghost"]
 
-    def empty_path(d):
-        d["nodes"]["nix-darwin"]["inputs"]["nixpkgs"] = []
+    def direct_root(d):
+        d["nodes"]["nix-darwin"]["inputs"]["extra"] = "root"  # Nix: "lock file contains cycle to root node"
 
     def missing_node(d):
         d["nodes"]["nix-darwin"]["inputs"]["nixpkgs"] = "ghost"
@@ -645,7 +645,7 @@ def test_broken_follows_paths_missing_nodes_and_cycles_are_malformed(tmp_path, c
         d["nodes"]["a"] = {"inputs": {"x": ["a", "x"]}}
         d["nodes"]["root"]["inputs"]["a"] = "a"
 
-    for name, edit in (("dangling", dangling), ("ghost", missing_root_input), ("empty", empty_path),
+    for name, edit in (("dangling", dangling), ("ghost", missing_root_input), ("direct-root", direct_root),
                        ("node", missing_node), ("cycle", cycle)):
         rc, out, found = lock_codes(tmp_path, capsys, edit, f"f2-{name}")
         assert rc == 1 and "lock-malformed" in found and out["binding"] is None, (name, found)
@@ -815,3 +815,136 @@ def test_plan_states_what_each_fact_rests_on(tmp_path, capsys):
     assert ev["configuration_key_in_flake"] == "not-checked" and ev["source_tree"] == "equals-target-pin"
     rc, text, err = cli_run(tmp_path, capsys)
     assert "evaluator-claimed" in text and "not a commit" in text
+
+
+# --- repair 2 (Astra re-review I.1 to I.5) ------------------------------------------------------
+
+
+def test_empty_follows_path_resolves_to_the_root_but_a_direct_root_edge_is_refused(tmp_path, capsys):
+    # Nix 2.35.6 call-flake.nix getInputByPath: an empty path is the root itself (zero hops).
+    def empty(d):
+        d["nodes"]["nix-darwin"]["inputs"]["selfroot"] = []
+
+    rc, out, found = lock_codes(tmp_path, capsys, empty, "empty-follows")
+    assert rc == 0 and out["status"] == "preview" and out["binding"]["binding_sha256"], found
+
+    def direct(d):
+        d["nodes"]["nix-darwin"]["inputs"]["selfroot"] = "root"
+
+    rc, out, found = lock_codes(tmp_path, capsys, direct, "direct-root")
+    assert rc == 1 and "lock-malformed" in found and out["binding"] is None
+    msgs = " ".join(x["message"] for x in out["diagnostics"])
+    assert "root" in msgs and "cycle" in msgs
+
+
+def test_only_root_selected_nix_darwin_nodes_are_compared_for_ambiguity(tmp_path, capsys):
+    # A second nix-darwin revision reachable only through a transitive input is not
+    # one of the root's own selections: the root-selected revision still decides.
+    def transitive(d):
+        add_darwin_node(d, "deep-darwin", "2" * 40, root_edge=False)
+        d["nodes"]["nixpkgs"]["inputs"] = {"deep": "deep-darwin"}
+
+    rc, out, found = lock_codes(tmp_path, capsys, transitive, "transitive")
+    assert rc == 0 and out["status"] == "preview" and "lock-ambiguous-nix-darwin" not in found
+    # ... and a root-level alias to that second node does make the choice ambiguous.
+    def root_selected(d):
+        transitive(d)
+        d["nodes"]["root"]["inputs"]["deep"] = "deep-darwin"
+
+    rc, out, found = lock_codes(tmp_path, capsys, root_selected, "root-selected")
+    assert rc == 1 and "lock-ambiguous-nix-darwin" in found
+
+
+def test_refused_plans_report_the_observed_pin_outcome_not_a_constant(tmp_path, capsys):
+    d = make_flake(tmp_path, "stale")
+    t = target_for(d)
+    t["flake"] = {"source_tree": "0" * 40, "lock_sha256": "0" * 64}
+    rc, out, err = cli_json(tmp_path, capsys, target=t, evaluation=evaluation_for(target_for(d)), flake_dir=d)
+    assert rc == 1 and {"source-tree-stale", "lock-stale"} <= {x["code"] for x in out["diagnostics"]}
+    assert out["evidence"]["source_tree"] == "differs-from-target-pin"
+    assert out["evidence"]["lock"] == "differs-from-target-pin"
+    rc, text, err = cli_run(tmp_path, capsys, target=t, evaluation=evaluation_for(target_for(d)), flake_dir=d)
+    assert rc == 1 and "DIFFERS from the target's pin" in text and "equals the target" not in text
+    # a missing lock is reported as missing, not as a match
+    d2 = make_flake(tmp_path, "nolock")
+    t2 = target_for(d2)
+    (d2 / "flake.lock").unlink()
+    rc, out, err = cli_json(tmp_path, capsys, target=t2, evaluation=evaluation_for(t2), flake_dir=d2)
+    assert rc == 1 and out["evidence"]["lock"] == "missing"
+    # a good plan still states equality
+    rc, out, err = cli_json(tmp_path, capsys)
+    assert out["evidence"]["source_tree"] == "equals-target-pin"
+    assert out["evidence"]["lock"] == "exact-bytes-hash-equals-target-pin"
+
+
+def writers_text(*rows):
+    return "contract_version: 2\ndomain:\n  description: test\nwriters:\n" + "".join(rows)
+
+
+def test_identical_duplicate_writer_rows_are_refused(tmp_path, capsys):
+    row = "  - prefix: org.tendcf.spike.*\n    writer: nix-darwin\n"
+    f = tmp_path / "dup.yml"
+    f.write_text(writers_text(row, row))
+    rc, out, err = cli_json(tmp_path, capsys, extra=("--launchd-writers", str(f)))
+    assert rc == 1 and out["binding"] is None
+    assert "launchd-writers-duplicate-key" in {x["code"] for x in out["diagnostics"]}
+    exact = "  - label: org.tendcf.spike.drift-probe\n    writer: nix-darwin\n"
+    f.write_text(writers_text(exact, exact))
+    rc, out, err = cli_json(tmp_path, capsys, extra=("--launchd-writers", str(f)))
+    assert rc == 1 and "launchd-writers-duplicate-key" in {x["code"] for x in out["diagnostics"]}
+
+
+def test_writer_scan_agrees_with_the_pairwise_rule_and_stays_bounded(tmp_path, capsys):
+    import itertools
+    import random
+    import time
+
+    rng = random.Random(7)
+    alphabet = ["a", "b", "a.", "a.b", "A.B", "ab.", "a.b."]
+    for _ in range(300):
+        rows = [
+            (rng.choice(("label", "prefix")), rng.choice(alphabet) + rng.choice(("", "x", ".y")), "w")
+            for _ in range(rng.randint(1, 6))
+        ]
+        diags = dt._Diags()
+        dt._check_writers_shape(rows, diags)
+        keys = sorted({(v.casefold() + ("*" if k == "prefix" else "")) for k, v, _ in rows})
+        brute = any(a != b and dt.keys_overlap(a, b) for a, b in itertools.combinations(keys, 2))
+        dup = len(rows) != len({(k == "prefix", v.casefold()) for k, v, _ in rows})
+        got = {x.code for x in diags.items}
+        assert ("launchd-writers-overlap" in got) == brute, rows
+        assert ("launchd-writers-duplicate-key" in got) == dup, rows
+    # many rows: linearithmic scan, findings capped
+    n = 6000
+    rows = [("prefix", f"org.x{i:05d}.", "nix-darwin") for i in range(n)] + [("prefix", "org.", "cfengine")]
+    diags = dt._Diags()
+    started = time.monotonic()
+    dt._check_writers_shape(rows, diags)
+    assert time.monotonic() - started < 5
+    assert len(diags.items) <= dt.MAX_WRITER_FINDINGS + 1 and any("more than" in x.message for x in diags.items)
+    f = tmp_path / "big.yml"
+    f.write_text(writers_text(*[f"  - prefix: org.x{i:05d}.*\n    writer: nix-darwin\n" for i in range(n)]))
+    started = time.monotonic()
+    rc, out, err = cli_json(tmp_path, capsys, extra=("--launchd-writers", str(f)))
+    assert time.monotonic() - started < 30 and rc == 1  # org.tendcf.spike.* is unclaimed in this file
+
+
+def test_writers_scalar_errors_and_empty_option_are_controlled_through_the_cli(tmp_path, capsys):
+    bad = tmp_path / "date.yml"
+    bad.write_text("contract_version: 2\ndomain:\n  description: 2025-02-30\nwriters: []\n")
+    rc, out, err = cli_run(tmp_path, capsys, extra=("--launchd-writers", str(bad)))
+    assert rc == 2 and "launchd-writers" in err and "Traceback" not in err
+    for other in ("0x", "!!float 1e999999999999", "!!int '9'*5000"):
+        f = tmp_path / "scalar.yml"
+        f.write_text(f"contract_version: 2\ndomain:\n  description: {other}\nwriters: []\n")
+        rc, out, err = cli_run(tmp_path, capsys, extra=("--launchd-writers", str(f)))
+        assert rc in (1, 2) and "Traceback" not in err
+    # an explicitly supplied empty path is an error, never "option absent"
+    rc, out, err = cli_run(tmp_path, capsys, extra=("--launchd-writers", ""))
+    assert rc == 2 and "launchd-writers" in err
+    # omission still means not checked
+    rc, out, err = cli_json(tmp_path, capsys)
+    assert rc == 0 and out["launchd_ownership"] == "not-checked"
+    # --tendcf without a writers file is refused rather than ignored
+    rc, out, err = cli_run(tmp_path, capsys, extra=("--tendcf", str(Path(__file__).resolve().parents[2])))
+    assert rc == 2 and "--tendcf" in err

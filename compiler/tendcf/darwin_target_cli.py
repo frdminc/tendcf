@@ -81,7 +81,12 @@ def cmd_darwin_target_plan(args: argparse.Namespace) -> int:
         )
         target_bytes = read_file_bytes(Path(args.target), label="target document")
         evaluation_bytes = read_file_bytes(Path(args.evaluation), label="evaluation record")
-        writers = _load_launchd_writers(args.launchd_writers, args.tendcf) if args.launchd_writers else None
+        if args.tendcf is not None and args.launchd_writers is None:
+            raise DarwinTargetError("--tendcf is only meaningful with --launchd-writers")
+        # An empty supplied path is an error from the reader, never "option absent".
+        writers = (
+            _load_launchd_writers(args.launchd_writers, args.tendcf) if args.launchd_writers is not None else None
+        )
         plan = build_plan(
             selection=selection,
             target_bytes=target_bytes,
