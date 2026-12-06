@@ -921,7 +921,7 @@ def test_writer_scan_agrees_with_the_pairwise_rule_and_stays_bounded(tmp_path, c
     started = time.monotonic()
     dt._check_writers_shape(rows, diags)
     assert time.monotonic() - started < 5
-    assert len(diags.items) <= dt.MAX_WRITER_FINDINGS + 1 and any("more than" in x.message for x in diags.items)
+    assert len(diags.items) <= dt.MAX_WRITER_FINDINGS + 1 and any(x.code == "launchd-writers-truncated" for x in diags.items)
     f = tmp_path / "big.yml"
     f.write_text(writers_text(*[f"  - prefix: org.x{i:05d}.*\n    writer: nix-darwin\n" for i in range(n)]))
     started = time.monotonic()
@@ -948,3 +948,213 @@ def test_writers_scalar_errors_and_empty_option_are_controlled_through_the_cli(t
     # --tendcf without a writers file is refused rather than ignored
     rc, out, err = cli_run(tmp_path, capsys, extra=("--tendcf", str(Path(__file__).resolve().parents[2])))
     assert rc == 2 and "--tendcf" in err
+
+
+# --- review repair 3 (Astra high, second re-review): literal attribution, reserved declarations,
+# --- Nix repeated-follows validation, typed YAML scalars, one truncation notice -------------------
+
+
+def load_by_path(rel, name):
+    import importlib.util
+
+    repo = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location(name, repo / rel)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_attribution_is_literal_like_the_renderer_not_case_folded(tmp_path, capsys):
+    # The evaluated job is org.tendcf.spike.drift-probe. A declaration that differs
+    # only in letter case is not a claim: launchd (and the renderer) match literally.
+    for row in ("  - label: org.Tendcf.spike.drift-probe\n    writer: nix-darwin\n",
+                "  - prefix: org.Tendcf.spike.*\n    writer: nix-darwin\n"):
+        f = tmp_path / "case.yml"
+        f.write_text(writers_text(row))
+        rc, out, err = cli_json(tmp_path, capsys, extra=("--launchd-writers", str(f)))
+        assert rc == 1 and out["status"] == "refused" and out["binding"] is None, row
+        found = {x["code"] for x in out["diagnostics"]}
+        assert "launchd-label-unclaimed" in found, (row, found)
+        assert any("letter case" in x["message"] for x in out["diagnostics"])
+    # the exact-case rows still claim it, and the bound plan is a preview
+    f.write_text(writers_text("  - prefix: org.tendcf.spike.*\n    writer: nix-darwin\n"))
+    rc, out, err = cli_json(tmp_path, capsys, extra=("--launchd-writers", str(f)))
+    assert rc == 0 and out["launchd_ownership"] == "checked" and out["binding"]
+
+
+def test_attribution_agrees_with_the_renderers_writer_matches():
+    renderer = load_by_path("plugins/supervisors/launchd/renderer.py", "attr_ref_renderer")
+    labels = ["org.tendcf.spike.drift-probe", "org.Tendcf.spike.x", "com.a.b", "com.a.bc", "com.a.b.c", "COM.a.b"]
+    decls = [("label", v) for v in ("org.tendcf.spike.drift-probe", "org.Tendcf.spike.x", "com.a.b", "COM.a.b", "com.a")]
+    decls += [("prefix", v) for v in ("org.tendcf.", "org.Tendcf.", "com.a.", "com.a.b.", "COM.a.", "com.")]
+    for label in labels:
+        for kind, value in decls:
+            writer = {"label": value} if kind == "label" else {"prefix": value + "*"}
+            expected = renderer.writer_matches({**writer, "writer": "nix-darwin"}, label)
+            diags = dt._Diags()
+            dt.check_launchd_ownership(
+                [{"label": label, "scope": "user"}], [(kind, value, "nix-darwin")], diags
+            )
+            claimed = "launchd-label-unclaimed" not in {x.code for x in diags.items}
+            assert claimed == expected, (label, kind, value)
+
+
+def test_reserved_declarations_are_refused_when_a_writers_file_is_supplied(tmp_path, capsys):
+    bad_rows = {
+        "reserved prefix": "  - prefix: org.tendcf.*\n    writer: nix-darwin\n",
+        "reserved label, wrong writer": "  - label: org.tendcf.execd\n    writer: nix-darwin\n",
+        "case variant label": "  - label: org.Tendcf.execd\n    writer: tendcf-install\n",
+        "installer on another label": "  - label: org.tendcf.spike.drift-probe\n    writer: tendcf-install\n",
+    }
+    for name, row in bad_rows.items():
+        f = tmp_path / "reserved.yml"
+        f.write_text(writers_text(row, "  - prefix: org.tendcf.spike.*\n    writer: nix-darwin\n") if "spike" not in row
+                     else writers_text(row))
+        rc, out, err = cli_json(tmp_path, capsys, extra=("--launchd-writers", str(f)))
+        assert rc == 1 and out["binding"] is None, (name, err)
+        assert "launchd-writers-reserved" in {x["code"] for x in out["diagnostics"]}, name
+    # valid exact installer reservation next to an unrelated nix-darwin job: a preview
+    f = tmp_path / "ok.yml"
+    f.write_text(WRITERS_OK)
+    rc, out, err = cli_json(tmp_path, capsys, extra=("--launchd-writers", str(f)))
+    assert rc == 0 and out["launchd_ownership"] == "checked" and not out["diagnostics"]
+
+
+def test_reserved_declaration_rule_matches_the_renderer_and_the_schema_lint():
+    renderer = load_by_path("plugins/supervisors/launchd/renderer.py", "res_ref_renderer")
+    lint = load_by_path("tools/schema_lint.py", "res_ref_lint")
+    assert dt.RESERVED_LAUNCHD_UNIT == renderer.RESERVED_LAUNCHD_UNIT == lint.RESERVED_LAUNCHD_UNIT
+    keys = ["org.tendcf.execd", "org.tendcf.*", "org.*", "org.tendcf.e*", "org.Tendcf.execd", "ORG.*",
+            "org.tendcf.execd.x", "org.tendcf.spike.*", "com.a.b", "org.tendcf.execdx"]
+    for key in keys:
+        for name in (dt.RESERVED_LAUNCHD_UNIT, "org.tendcf.execd.x", "com.a.b"):
+            assert dt.unit_key_covers(key, name) == renderer.unit_key_covers(key, name) == lint.unit_key_covers(key, name), (key, name)
+    # the verdict itself, against the renderer's own writer validation
+    for key in keys:
+        kind, value = ("prefix", key[:-1]) if key.endswith("*") else ("label", key)
+        for writer in ("nix-darwin", "tendcf-install"):
+            ours = bool(list(dt._reserved_writer_findings([(kind, value, writer)])))
+            entry = {("prefix" if kind == "prefix" else "label"): key if kind == "label" else key, "writer": writer}
+            _, errors = renderer.render_unit_writers(
+                [entry], where_fn=lambda w: "w", service_entries={}, coverage="comprehensive",
+                site_domain="x", writers_path=Path("w.yml"),
+            )
+            theirs = any("reserved" in e for e in errors)
+            assert ours == theirs, (key, writer, errors)
+
+
+def lock_with_back_alias(d):
+    d["nodes"]["root"]["inputs"]["back"] = []
+    d["nodes"]["root"]["inputs"]["alias"] = ["back", "back", "nix-darwin"]
+
+
+def test_repeated_follows_path_in_one_lookup_is_refused_like_nix(tmp_path, capsys):
+    # Nix 2.35.6 LockFile::check() -> findInput -> doFind: one visited vector of whole
+    # paths per lookup, never popped. `back` is [] (the root). ["back","back","nix-darwin"]
+    # visits the empty path twice and throws "follow cycle detected".
+    rc, out, found = lock_codes(tmp_path, capsys, lock_with_back_alias, "repeat-follows")
+    assert rc == 1 and "lock-malformed" in found and out["binding"] is None
+    assert any("follow cycle detected" in x["message"] for x in out["diagnostics"])
+
+
+def test_follows_the_pinned_nix_accepts_stay_accepted(tmp_path, capsys):
+    def single_empty(d):  # one empty path in one lookup is fine
+        d["nodes"]["root"]["inputs"]["back"] = []
+        d["nodes"]["root"]["inputs"]["alias"] = ["back", "nix-darwin"]
+
+    def shared_aliases(d):  # many separate lookups of the same follows path
+        d["nodes"]["root"]["inputs"]["nd1"] = ["nix-darwin"]
+        d["nodes"]["root"]["inputs"]["nd2"] = ["nix-darwin"]
+        d["nodes"]["nix-darwin"]["inputs"]["again"] = ["nix-darwin"]
+
+    def chain(d):  # distinct paths through an alias chain
+        d["nodes"]["root"]["inputs"]["nd1"] = ["nix-darwin"]
+        d["nodes"]["root"]["inputs"]["nd2"] = ["nd1"]
+        d["nodes"]["root"]["inputs"]["nd3"] = ["nd2"]
+
+    def two_hops_distinct(d):
+        d["nodes"]["root"]["inputs"]["nd1"] = ["nix-darwin"]
+        d["nodes"]["root"]["inputs"]["pkgs"] = ["nd1", "nixpkgs"]
+
+    for name, edit in (("single", single_empty), ("shared", shared_aliases), ("chain", chain), ("hops", two_hops_distinct)):
+        rc, out, found = lock_codes(tmp_path, capsys, edit, f"ok-{name}")
+        assert rc == 0 and out["status"] == "preview", (name, found, out["diagnostics"])
+
+
+def test_two_hops_that_share_a_follows_path_are_refused_like_nix(tmp_path, capsys):
+    # alias -> [x, y]; x -> [z] and y -> [z]: the path [z] is met twice in one lookup.
+    def edit(d):
+        d["nodes"]["root"]["inputs"]["z"] = "nixpkgs"
+        d["nodes"]["root"]["inputs"]["x"] = ["z"]
+        d["nodes"]["root"]["inputs"]["y"] = ["z"]
+        d["nodes"]["root"]["inputs"]["alias"] = ["x", "y"]
+
+    rc, out, found = lock_codes(tmp_path, capsys, edit, "shared-path")
+    assert rc == 1 and "lock-malformed" in found, found
+
+
+def test_follows_validation_work_is_bounded(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(dt, "MAX_FOLLOW_STEPS", 50)
+
+    def edit(d):
+        d["nodes"]["root"]["inputs"]["p0"] = ["nixpkgs"]
+        for i in range(1, 40):
+            d["nodes"]["root"]["inputs"][f"p{i}"] = [f"p{i-1}"]
+
+    rc, out, found = lock_codes(tmp_path, capsys, edit, "bounded")
+    assert rc == 1 and "lock-malformed" in found
+    assert any("too many or too tangled" in x["message"] for x in out["diagnostics"])
+
+
+def test_malformed_typed_yaml_scalars_exit_2_through_the_cli(tmp_path, capsys):
+    for scalar in ("!!bool maybe", "!!timestamp garbage", "!!timestamp ''", "!!int ''", "!!float ''",
+                   "!!int abc", "2025-02-30", "!!timestamp 2025-13-45"):
+        f = tmp_path / "typed.yml"
+        f.write_text(f"contract_version: 2\ndomain:\n  description: {scalar}\nwriters: []\n")
+        rc, out, err = cli_run(tmp_path, capsys, extra=("--launchd-writers", str(f)))
+        assert rc == 2 and "launchd-writers" in err and "Traceback" not in err, (scalar, rc, err)
+    # at the parser boundary too: a ConstructorError names the scalar, never KeyError/AttributeError
+    with pytest.raises(dt.DarwinTargetError, match="malformed bool"):
+        dt.parse_data_document(b"x: !!bool maybe\n", label="doc")
+
+
+def test_unrelated_runtime_faults_are_not_swallowed_by_the_yaml_normalization(monkeypatch):
+    def boom(self, node):
+        raise RuntimeError("unrelated fault")
+
+    monkeypatch.setitem(dt._DataLoader.yaml_constructors, "tag:yaml.org,2002:str", boom)
+    with pytest.raises(RuntimeError, match="unrelated fault"):
+        dt.parse_data_document(b"x: plain\n", label="doc")
+
+
+def test_a_fault_type_outside_the_translated_set_propagates_even_for_typed_scalars(monkeypatch):
+    def bool_fault(self, node):
+        raise RuntimeError("bool constructor fault")
+
+    monkeypatch.setitem(dt._DataLoader.yaml_constructors, "tag:yaml.org,2002:bool", bool_fault)
+    with pytest.raises(RuntimeError, match="bool constructor fault"):
+        dt.parse_data_document(b"x: !!bool true\n", label="doc")
+
+
+@pytest.mark.parametrize("groups", [19, 20, 21, 25])
+def test_duplicate_only_truncation_notice_is_consistent(groups):
+    rows = [("label", f"org.dup{i:03d}.job", "nix-darwin") for i in range(groups) for _ in range(2)]
+    diags = dt._Diags()
+    dt._check_writers_shape(rows, diags)
+    concrete = [x for x in diags.items if x.code == "launchd-writers-duplicate-key"]
+    notices = [x for x in diags.items if x.code == "launchd-writers-truncated"]
+    assert len(concrete) == min(groups, dt.MAX_WRITER_FINDINGS)
+    assert len(notices) == (1 if groups > dt.MAX_WRITER_FINDINGS else 0)
+
+
+def test_truncation_notice_covers_overlap_and_reserved_findings_too():
+    over = [("prefix", f"com.o{i:03d}.", "a") for i in range(30)] + [("prefix", "com.", "b")]
+    diags = dt._Diags()
+    dt._check_writers_shape(over, diags)
+    assert sum(x.code == "launchd-writers-truncated" for x in diags.items) == 1
+    assert sum(x.code == "launchd-writers-overlap" for x in diags.items) == dt.MAX_WRITER_FINDINGS
+    reserved = [("label", f"org.r{i:03d}.job", "tendcf-install") for i in range(25)]
+    diags = dt._Diags()
+    dt._check_writers_shape(reserved, diags)
+    assert sum(x.code == "launchd-writers-reserved" for x in diags.items) == dt.MAX_WRITER_FINDINGS
+    assert sum(x.code == "launchd-writers-truncated" for x in diags.items) == 1

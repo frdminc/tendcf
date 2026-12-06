@@ -47,6 +47,7 @@ from __future__ import annotations
 import bisect
 import hashlib
 import hmac
+import itertools
 import json
 import math
 import os
@@ -220,6 +221,23 @@ class _DataLoader(yaml.SafeLoader):
         if self.check_event(yaml.events.AliasEvent):
             raise yaml.constructor.ConstructorError(None, None, "YAML aliases are refused", self.peek_event().start_mark)
         return super().compose_node(parent, index)
+
+    # Scalar tags whose safe constructors can raise a non-YAML exception on a
+    # malformed explicit value (`!!bool maybe` is a KeyError, `!!timestamp x` an
+    # AttributeError, `!!int ''` an IndexError). Only these four tags and only
+    # these exception types are translated; any other fault propagates.
+    _TYPED_SCALAR_TAGS = frozenset(f"tag:yaml.org,2002:{name}" for name in ("bool", "int", "float", "timestamp"))
+    _TYPED_SCALAR_FAULTS = (KeyError, AttributeError, IndexError, ValueError, ArithmeticError)
+
+    def construct_object(self, node, deep=False):  # type: ignore[no-untyped-def]
+        if isinstance(node, yaml.ScalarNode) and node.tag in self._TYPED_SCALAR_TAGS:
+            try:
+                return super().construct_object(node, deep=deep)
+            except self._TYPED_SCALAR_FAULTS as exc:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"malformed {node.tag.rsplit(':', 1)[-1]} scalar {node.value!r}", node.start_mark
+                ) from exc
+        return super().construct_object(node, deep=deep)
 
     def construct_mapping(self, node, deep=False):  # type: ignore[no-untyped-def]
         seen: set[Any] = set()
@@ -748,7 +766,78 @@ def _resolve_lock_edges(nodes: Mapping[str, Any], root: str, diags: _Diags) -> d
             except RecursionError:
                 diags.add("lock-malformed", f"flake.lock:{name}", f"input {key!r} is nested too deeply to resolve")
                 bad = True
+    if not bad and not _check_follows_like_nix(nodes, root, diags):
+        bad = True
     return None if bad else resolved
+
+
+MAX_FOLLOW_STEPS = 200_000  # total hop and visited-path comparisons across every lookup of one lock
+
+
+def _nix_find_input(
+    nodes: Mapping[str, Any], root: str, path: tuple[str, ...], visited: list[tuple[str, ...]], steps: list[int]
+) -> str | None:
+    """Nix 2.35.6 ``doFind`` (lockfile.cc): follow `path` from the root node.
+
+    One `visited` list of whole follows paths belongs to a lookup and is never
+    popped, so a path met twice anywhere in that lookup (a loop, but also the
+    same follows path reached by two hops) is a "follow cycle". Returns the node
+    name, or None when a hop has no such input. The empty path is the root.
+    """
+    steps[0] += len(visited) + len(path) + 1
+    if steps[0] > MAX_FOLLOW_STEPS:
+        raise _LockEdgeError("the follows paths are too many or too tangled to validate")
+    if path in visited:
+        cycle = [".".join(p) or "<root>" for p in visited[visited.index(path) :]] + [".".join(path) or "<root>"]
+        raise _LockEdgeError("follow cycle detected: [" + " -> ".join(cycle) + "]")
+    visited.append(path)
+    pos = root
+    for hop in path:
+        inputs = _inputs_of(nodes[pos])
+        if hop not in inputs:
+            return None
+        ref = inputs[hop]
+        if isinstance(ref, str):
+            pos = ref
+        else:
+            found = _nix_find_input(nodes, root, tuple(ref), visited, steps)
+            if found is None:
+                return None
+            pos = found
+    return pos
+
+
+def _check_follows_like_nix(nodes: Mapping[str, Any], root: str, diags: _Diags) -> bool:
+    """``LockFile::check()``: every non-empty follows path of a node reachable
+    through node edges must resolve, each lookup with its own visited list.
+    Returns True when the lock is acceptable."""
+    direct = {root}
+    frontier = [root]
+    while frontier:
+        for ref in _inputs_of(nodes[frontier.pop()]).values():
+            if isinstance(ref, str) and ref not in direct:
+                direct.add(ref)
+                frontier.append(ref)
+    ok = True
+    steps = [0]
+    for name in sorted(direct):
+        for key, ref in sorted(_inputs_of(nodes[name]).items()):
+            if not isinstance(ref, list) or not ref:
+                continue
+            try:
+                found = _nix_find_input(nodes, root, tuple(ref), [], steps)
+            except _LockEdgeError as exc:
+                diags.add("lock-malformed", f"flake.lock:{name}", f"input {key!r} follows {ref!r}: {exc}")
+                ok = False
+                continue
+            except RecursionError:
+                diags.add("lock-malformed", f"flake.lock:{name}", f"input {key!r} follows paths nested too deeply to validate")
+                ok = False
+                continue
+            if found is None:
+                diags.add("lock-malformed", f"flake.lock:{name}", f"input {key!r} follows a non-existent input {ref!r}")
+                ok = False
+    return ok
 
 
 def _reachable(root: str, resolved: Mapping[tuple[str, str], str]) -> set[str]:
@@ -1314,37 +1403,73 @@ def keys_overlap(a: str, b: str) -> bool:
     return a == b
 
 
-MAX_WRITER_FINDINGS = 20  # reported duplicate and overlap findings; the scan stops once reached
+MAX_WRITER_FINDINGS = 20  # concrete writers-file findings reported; one truncation notice follows if more exist
 
 
-def _check_writers_shape(writers: list[tuple[str, str, str]], diags: _Diags) -> None:
-    """Duplicate keys and overlapping keys of a launchd-writers file, in O(n log n).
+def unit_key_covers(key: str, name: str) -> bool:
+    """Does unit-writer `key` (prefix ending in `*`, or an exact label) cover `name`?
 
-    Keys compare case-insensitively (conservative). A prefix key ``p*`` overlaps
-    every other key whose text starts with ``p``; in sorted order those keys sit
-    right after ``p``, so each prefix scans only its own overlaps and the scan
-    ends at `MAX_WRITER_FINDINGS`. Exact labels overlap only when equal, which
-    is the duplicate rule.
+    The same rule as `plugins/supervisors/launchd/renderer.py:unit_key_covers`
+    (a test pins them together; the launchd site lint's version adds a systemd
+    template branch that never applies to a launchd label).
     """
-    keyed: list[tuple[str, bool, str]] = [
-        (value.casefold(), kind == "prefix", writer) for kind, value, writer in writers
-    ]
+    if key.endswith("*"):
+        return name.startswith(key[:-1])
+    return name == key
+
+
+def _writer_key(kind: str, value: str) -> str:
+    """The unit-writer key of a row: an exact label, or the prefix with its ``*``."""
+    return value + "*" if kind == "prefix" else value
+
+
+def _reserved_writer_findings(writers: list[tuple[str, str, str]]):
+    """Reserved-namespace findings, the renderer's and the site lint's rules.
+
+    A key covering the installer-owned label (compared case-insensitively) is
+    refused unless it is exactly that label with writer ``tendcf-install``, and
+    ``tendcf-install`` is valid on that one exact label only, never on a prefix
+    or another label. Both hold even when no evaluated job is named
+    ``org.tendcf.execd``.
+    """
+    for kind, value, writer in writers:
+        key = _writer_key(kind, value)
+        installer_row = kind == "label" and key == RESERVED_LAUNCHD_UNIT and writer == "tendcf-install"
+        if unit_key_covers(key.lower(), RESERVED_LAUNCHD_UNIT) and not installer_row:
+            yield (
+                "launchd-writers-reserved",
+                f"{key!r} (writer {writer!r}) covers the installer-owned label {RESERVED_LAUNCHD_UNIT!r} "
+                f"(case-insensitively), which is reserved for exact label {RESERVED_LAUNCHD_UNIT!r} "
+                "with writer 'tendcf-install'",
+            )
+        elif writer == "tendcf-install" and not (kind == "label" and key == RESERVED_LAUNCHD_UNIT):
+            yield (
+                "launchd-writers-reserved",
+                f"{key!r} declares writer 'tendcf-install', which is reserved for exact label {RESERVED_LAUNCHD_UNIT!r}",
+            )
+
+
+def _shape_writer_findings(writers: list[tuple[str, str, str]]):
+    """Duplicate and overlapping keys, in O(n log n), lazily.
+
+    Keys compare case-insensitively (conservative; this is collision detection,
+    never attribution). A prefix key ``p*`` overlaps every other key whose text
+    starts with ``p``; in sorted order those keys sit right after ``p``, so each
+    prefix visits only its own overlaps. Exact labels overlap only when equal,
+    which is the duplicate rule.
+    """
     counts: dict[tuple[str, bool], list[str]] = {}
-    for text, is_prefix, writer in keyed:
-        counts.setdefault((text, is_prefix), []).append(writer)
-    findings = 0
-    for (text, is_prefix), who in sorted(counts.items()):
+    for kind, value, writer in writers:
+        counts.setdefault((value.casefold(), kind == "prefix"), []).append(writer)
+    unique = sorted(counts)  # distinct (text, is_prefix) keys
+    for text, is_prefix in unique:
+        who = counts[(text, is_prefix)]
         if len(who) > 1:
-            if findings >= MAX_WRITER_FINDINGS:
-                break
-            findings += 1
             shown = text + ("*" if is_prefix else "")
-            diags.add(
+            yield (
                 "launchd-writers-duplicate-key",
-                "launchd-writers",
                 f"{shown!r} is declared {len(who)} times (writers {sorted(set(who))}); one declaration per key",
             )
-    unique = sorted(counts)  # distinct (text, is_prefix) keys
     texts = [text for text, _ in unique]
     for index, (text, is_prefix) in enumerate(unique):
         if not is_prefix:
@@ -1352,23 +1477,34 @@ def _check_writers_shape(writers: list[tuple[str, str, str]], diags: _Diags) -> 
         j = bisect.bisect_left(texts, text)
         while j < len(unique) and texts[j].startswith(text):
             if j != index:
-                if findings >= MAX_WRITER_FINDINGS:
-                    diags.add(
-                        "launchd-writers-overlap",
-                        "launchd-writers",
-                        f"more than {MAX_WRITER_FINDINGS} duplicate or overlapping keys; the rest are not listed",
-                    )
-                    return
-                findings += 1
                 other, other_is_prefix = unique[j]
                 a, b = text + "*", other + ("*" if other_is_prefix else "")
-                diags.add(
+                yield (
                     "launchd-writers-overlap",
-                    "launchd-writers",
                     f"{a!r} ({sorted(set(counts[unique[index]]))}) and {b!r} ({sorted(set(counts[unique[j]]))}) "
                     "overlap: two writers over one label namespace",
                 )
             j += 1
+
+
+def _check_writers_shape(writers: list[tuple[str, str, str]], diags: _Diags) -> None:
+    """Reserved declarations, duplicates and overlaps of a launchd-writers file.
+
+    At most `MAX_WRITER_FINDINGS` concrete findings are reported (the scans are
+    lazy, so the work stops there too). When at least one more exists, one
+    ``launchd-writers-truncated`` finding says so, whichever kind was cut.
+    """
+    shown = 0
+    for code, message in itertools.chain(_reserved_writer_findings(writers), _shape_writer_findings(writers)):
+        if shown >= MAX_WRITER_FINDINGS:
+            diags.add(
+                "launchd-writers-truncated",
+                "launchd-writers",
+                f"more than {MAX_WRITER_FINDINGS} reserved, duplicate or overlapping declarations; the rest are not listed",
+            )
+            return
+        shown += 1
+        diags.add(code, "launchd-writers", message)
 
 
 def check_launchd_ownership(
@@ -1403,22 +1539,36 @@ def check_launchd_ownership(
     # before a label is attributed, so a covering prefix of another writer can
     # never be masked by an exact claim.
     _check_writers_shape(writers, diags)
+    # Attribution is literal, exactly the renderer's `writer_matches`: an exact
+    # label equals the evaluated label, a prefix is a literal start of it, and
+    # case matters. A declaration that differs only in case does not claim the
+    # job (the renderer would not either); the unclaimed message says so.
     exact: dict[str, set[str]] = {}
     prefixes: dict[str, set[str]] = {}
     for kind, value, writer in writers:
-        (prefixes if kind == "prefix" else exact).setdefault(value.casefold(), set()).add(writer)
+        (prefixes if kind == "prefix" else exact).setdefault(value, set()).add(writer)
+    exact_folded = {k.casefold() for k in exact}
+    prefixes_folded = {k.casefold() for k in prefixes}
     for agent in agents:
         label = agent["label"]
+        owners_set: set[str] = set(exact.get(label, ()))
+        for cut in range(len(label) + 1):  # every prefix of the label, a hash lookup each
+            owners_set |= prefixes.get(label[:cut], set())
         folded = label.casefold()
-        owners_set: set[str] = set(exact.get(folded, ()))
-        for cut in range(len(folded) + 1):  # every prefix of the label, a hash lookup each
-            owners_set |= prefixes.get(folded[:cut], set())
+        case_only = not owners_set and (
+            folded in exact_folded or any(folded[:cut] in prefixes_folded for cut in range(len(folded) + 1))
+        )
         owners = sorted(owners_set)
         if not owners:
             diags.add(
                 "launchd-label-unclaimed",
                 f"launchd.agents:{label}",
-                f"no launchd-writers entry claims {label!r}; a second writer or an extra job would be unowned",
+                f"no launchd-writers entry claims {label!r}; a second writer or an extra job would be unowned"
+                + (
+                    " (a declaration differs from it only in letter case; launchd labels match literally)"
+                    if case_only
+                    else ""
+                ),
             )
         elif owners != ["nix-darwin"]:
             diags.add(
