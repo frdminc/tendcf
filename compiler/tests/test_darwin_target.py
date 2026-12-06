@@ -1082,15 +1082,20 @@ def test_follows_the_pinned_nix_accepts_stay_accepted(tmp_path, capsys):
 
 
 def test_two_hops_that_share_a_follows_path_are_refused_like_nix(tmp_path, capsys):
-    # alias -> [x, y]; x -> [z] and y -> [z]: the path [z] is met twice in one lookup.
+    # alias -> [x, w]: hop x is the follows path [z] and ends at nixpkgs; hop w is defined
+    # ON THAT REACHED NODE (nixpkgs) as the follows path [z] again. One lookup meets [z]
+    # twice: Nix 2.35.6 doFind throws "follow cycle detected: [z -> z]".
     def edit(d):
         d["nodes"]["root"]["inputs"]["z"] = "nixpkgs"
         d["nodes"]["root"]["inputs"]["x"] = ["z"]
-        d["nodes"]["root"]["inputs"]["y"] = ["z"]
-        d["nodes"]["root"]["inputs"]["alias"] = ["x", "y"]
+        d["nodes"]["root"]["inputs"]["alias"] = ["x", "w"]
+        d["nodes"]["nixpkgs"].setdefault("inputs", {})["w"] = ["z"]
 
     rc, out, found = lock_codes(tmp_path, capsys, edit, "shared-path")
-    assert rc == 1 and "lock-malformed" in found, found
+    assert rc == 1 and "lock-malformed" in found and out["binding"] is None, found
+    messages = [x["message"] for x in out["diagnostics"]]
+    assert any("follow cycle detected: [z -> z]" in m for m in messages), messages
+    assert not any("no input" in m for m in messages), messages  # not a missing-hop refusal
 
 
 def test_follows_validation_work_is_bounded(tmp_path, capsys, monkeypatch):
@@ -1103,7 +1108,81 @@ def test_follows_validation_work_is_bounded(tmp_path, capsys, monkeypatch):
 
     rc, out, found = lock_codes(tmp_path, capsys, edit, "bounded")
     assert rc == 1 and "lock-malformed" in found
-    assert any("too many or too tangled" in x["message"] for x in out["diagnostics"])
+    spent = [x for x in out["diagnostics"] if "too many or too tangled" in x["message"]]
+    assert len(spent) == 1, out["diagnostics"]  # terminal: one diagnostic, never one per edge
+
+
+def _count_budget_work(monkeypatch, limit):
+    """Wrap the shared work counter; return the list of every charge made."""
+    monkeypatch.setattr(dt, "MAX_FOLLOW_STEPS", limit)
+    charges: list[int] = []
+    real = dt._FollowBudget.charge
+
+    def spy(self, amount):
+        charges.append(amount)
+        return real(self, amount)
+
+    monkeypatch.setattr(dt._FollowBudget, "charge", spy)
+    return charges
+
+
+def _failing_shared_follows(d):
+    # `bad` follows a path whose hop does not exist, so its resolution FAILS and is never
+    # cached; 60 aliases each follow `bad`, so the first pass re-traverses it per alias.
+    d["nodes"]["root"]["inputs"]["bad"] = ["no-such-input"]
+    for i in range(60):
+        d["nodes"]["root"]["inputs"][f"a{i:02d}"] = ["bad"]
+
+
+def test_budget_exhaustion_stops_work_even_when_first_pass_resolution_fails(tmp_path, capsys, monkeypatch):
+    charges = _count_budget_work(monkeypatch, 10_000_000)
+    rc, out_full, _ = lock_codes(tmp_path, capsys, _failing_shared_follows, "fail-full")
+    full_calls = len(charges)
+    full_diags = len(out_full["diagnostics"])
+    assert rc == 1 and full_calls > 100 and full_diags > 60  # ungated: every alias is traversed and reported
+
+    charges.clear()
+    monkeypatch.setattr(dt, "MAX_FOLLOW_STEPS", 40)
+    rc, out, found = lock_codes(tmp_path, capsys, _failing_shared_follows, "fail-small")
+    spent = [x for x in out["diagnostics"] if "too many or too tangled" in x["message"]]
+    assert rc == 1 and out["binding"] is None and len(spent) == 1, out["diagnostics"]
+    # Terminal: the last charge is the one that crossed the limit, nothing ran after it,
+    # and the second pass (which only runs after a clean first pass) never started.
+    assert sum(charges) > 40 and sum(charges[:-1]) <= 40, charges
+    assert len(charges) < full_calls // 4, (len(charges), full_calls)
+    assert len(out["diagnostics"]) < full_diags // 4, (len(out["diagnostics"]), full_diags)
+
+
+def test_one_budget_is_shared_by_both_follows_passes(tmp_path, capsys, monkeypatch):
+    # A clean lock. Record what the first pass had spent when the second pass began, and the
+    # grand total. A limit between the two refuses only if the second pass inherits the count.
+    def many_aliases(d):
+        d["nodes"]["root"]["inputs"]["nd00"] = ["nix-darwin"]
+        for i in range(1, 30):
+            d["nodes"]["root"]["inputs"][f"nd{i:02d}"] = [f"nd{i-1:02d}"]
+
+    monkeypatch.setattr(dt, "MAX_FOLLOW_STEPS", 10_000_000)
+    seen: dict[str, int] = {}
+    real_check = dt._check_follows_like_nix
+
+    def spy_check(nodes, root, diags, budget):
+        seen["at_second_pass_start"] = budget.spent
+        try:
+            return real_check(nodes, root, diags, budget)
+        finally:
+            seen["total"] = budget.spent
+
+    monkeypatch.setattr(dt, "_check_follows_like_nix", spy_check)
+    rc, out, found = lock_codes(tmp_path, capsys, many_aliases, "shared-ok")
+    assert rc == 0 and out["status"] == "preview", out["diagnostics"]
+    first, total = seen["at_second_pass_start"], seen["total"]
+    assert 0 < first < total, seen  # the first pass is charged, and the second adds to it
+
+    monkeypatch.setattr(dt, "MAX_FOLLOW_STEPS", (first + total) // 2)
+    rc, out, found = lock_codes(tmp_path, capsys, many_aliases, "shared-small")
+    spent = [x for x in out["diagnostics"] if "too many or too tangled" in x["message"]]
+    assert rc == 1 and out["binding"] is None and len(spent) == 1, out["diagnostics"]
+    assert not any("follows" in x["message"] and "too many" not in x["message"] for x in out["diagnostics"]), out["diagnostics"]
 
 
 def test_malformed_typed_yaml_scalars_exit_2_through_the_cli(tmp_path, capsys):
@@ -1134,6 +1213,18 @@ def test_a_fault_type_outside_the_translated_set_propagates_even_for_typed_scala
     monkeypatch.setitem(dt._DataLoader.yaml_constructors, "tag:yaml.org,2002:bool", bool_fault)
     with pytest.raises(RuntimeError, match="bool constructor fault"):
         dt.parse_data_document(b"x: !!bool true\n", label="doc")
+
+
+@pytest.mark.parametrize("exc", [ValueError("odd value"), ArithmeticError("odd arithmetic")])
+def test_the_documented_document_level_fault_types_are_reported_as_invalid_yaml(monkeypatch, exc):
+    # The README states exactly this boundary: a ValueError or ArithmeticError raised
+    # anywhere while loading (not only by the four typed-scalar tags) is an input error.
+    def boom(self, node):
+        raise exc
+
+    monkeypatch.setitem(dt._DataLoader.yaml_constructors, "tag:yaml.org,2002:str", boom)
+    with pytest.raises(dt.DarwinTargetError, match="not valid YAML"):
+        dt.parse_data_document(b"x: plain\n", label="doc")
 
 
 @pytest.mark.parametrize("groups", [19, 20, 21, 25])
