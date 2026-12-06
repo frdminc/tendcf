@@ -232,8 +232,11 @@ lookup, never popped, so a path met twice in one lookup (two hops that share a
 follows path, or an empty path used twice such as `["back","back","nix-darwin"]`
 where `back` is `[]`) is a "follow cycle detected" refusal, while separate
 lookups of one shared alias, a single empty path and alias chains stay accepted.
-The validation is bounded (at most 256 nodes and a fixed step budget; a lock that
-exhausts it is refused as too tangled to validate).
+The validation is bounded: at most 256 nodes, and one work budget
+(200,000 steps per lock) that both follows passes share, the edge resolver as
+well as the Nix-compatible check, whether or not an edge resolves. Exhausting it
+is terminal: the lock is refused with one "too many or too tangled to validate"
+diagnostic and no further follows traversal runs.
 
 A supplied writers file is checked against the renderer's and the site lint's
 rules, and the plan is refused otherwise: a key may not cover the installer-owned
@@ -249,8 +252,10 @@ in letter case does not claim the job (`launchd-label-unclaimed`). At most 20
 concrete writers-file findings (reserved, duplicate, overlap) are reported; when
 more exist one further `launchd-writers-truncated` finding says the rest are not
 listed. Malformed explicitly typed YAML scalars (`!!bool maybe`, `!!timestamp
-x`, `!!int ''`) are a controlled input error (exit 2), and any other fault is not
-swallowed. Native numeric types are part of the evaluation digest (`typed-v1`:
+x`, `!!int ''`) are a controlled input error (exit 2). Only a YAML error, a
+`ValueError`, an `ArithmeticError` or a `RecursionError` raised while loading the
+document is reported as invalid YAML; an exception of any other type
+(a `RuntimeError`, say) is not swallowed. Native numeric types are part of the evaluation digest (`typed-v1`:
 an integer `1` and a real `1.0` bind differently).
 
 What the preview rests on is stated in its `evidence` block, computed from the

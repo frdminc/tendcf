@@ -688,6 +688,30 @@ class _LockEdgeError(Exception):
     pass
 
 
+class _FollowBudgetExhausted(Exception):
+    """The follows work budget of one lock is spent. Terminal: it is never
+    caught per edge, so no further follows traversal runs after it."""
+
+
+class _FollowBudget:
+    """One work counter shared by both follows passes of one lock inspection.
+
+    `charge` is called for every follows hop, visited-path comparison and
+    resolver step; the limit is read from `MAX_FOLLOW_STEPS` at charge time.
+    """
+
+    def __init__(self) -> None:
+        self.spent = 0
+
+    def charge(self, amount: int) -> None:
+        self.spent += amount
+        if self.spent > MAX_FOLLOW_STEPS:
+            raise _FollowBudgetExhausted(
+                "the follows paths are too many or too tangled to validate "
+                f"(work budget of {MAX_FOLLOW_STEPS} steps spent)"
+            )
+
+
 def _inputs_of(node: Mapping[str, Any]) -> Mapping[str, Any]:
     inputs = node.get("inputs")
     return inputs if isinstance(inputs, dict) else {}
@@ -729,9 +753,11 @@ def _resolve_lock_edges(nodes: Mapping[str, Any], root: str, diags: _Diags) -> d
         return None
 
     resolved: dict[tuple[str, str], str] = {}
+    budget = _FollowBudget()
 
     def resolve(name: str, key: str, active: frozenset[tuple[str, str]]) -> str:
         edge = (name, key)
+        budget.charge(1 + len(active))  # every call counts, cached or not, failed or not
         if edge in resolved:
             return resolved[edge]
         if edge in active:
@@ -756,18 +782,23 @@ def _resolve_lock_edges(nodes: Mapping[str, Any], root: str, diags: _Diags) -> d
         resolved[edge] = target
         return target
 
-    for name in sorted(nodes):
-        for key in sorted(_inputs_of(nodes[name])):
-            try:
-                resolve(name, key, frozenset())
-            except _LockEdgeError as exc:
-                diags.add("lock-malformed", f"flake.lock:{name}", str(exc))
-                bad = True
-            except RecursionError:
-                diags.add("lock-malformed", f"flake.lock:{name}", f"input {key!r} is nested too deeply to resolve")
-                bad = True
-    if not bad and not _check_follows_like_nix(nodes, root, diags):
-        bad = True
+    try:
+        for name in sorted(nodes):
+            for key in sorted(_inputs_of(nodes[name])):
+                try:
+                    resolve(name, key, frozenset())
+                except _LockEdgeError as exc:
+                    diags.add("lock-malformed", f"flake.lock:{name}", str(exc))
+                    bad = True
+                except RecursionError:
+                    diags.add("lock-malformed", f"flake.lock:{name}", f"input {key!r} is nested too deeply to resolve")
+                    bad = True
+        if not bad and not _check_follows_like_nix(nodes, root, diags, budget):
+            bad = True
+    except _FollowBudgetExhausted as exc:
+        # Terminal for the whole lock: one diagnostic, no further traversal.
+        diags.add("lock-malformed", "flake.lock", str(exc))
+        return None
     return None if bad else resolved
 
 
@@ -775,7 +806,7 @@ MAX_FOLLOW_STEPS = 200_000  # total hop and visited-path comparisons across ever
 
 
 def _nix_find_input(
-    nodes: Mapping[str, Any], root: str, path: tuple[str, ...], visited: list[tuple[str, ...]], steps: list[int]
+    nodes: Mapping[str, Any], root: str, path: tuple[str, ...], visited: list[tuple[str, ...]], budget: _FollowBudget
 ) -> str | None:
     """Nix 2.35.6 ``doFind`` (lockfile.cc): follow `path` from the root node.
 
@@ -784,9 +815,7 @@ def _nix_find_input(
     same follows path reached by two hops) is a "follow cycle". Returns the node
     name, or None when a hop has no such input. The empty path is the root.
     """
-    steps[0] += len(visited) + len(path) + 1
-    if steps[0] > MAX_FOLLOW_STEPS:
-        raise _LockEdgeError("the follows paths are too many or too tangled to validate")
+    budget.charge(len(visited) + len(path) + 1)
     if path in visited:
         cycle = [".".join(p) or "<root>" for p in visited[visited.index(path) :]] + [".".join(path) or "<root>"]
         raise _LockEdgeError("follow cycle detected: [" + " -> ".join(cycle) + "]")
@@ -800,17 +829,19 @@ def _nix_find_input(
         if isinstance(ref, str):
             pos = ref
         else:
-            found = _nix_find_input(nodes, root, tuple(ref), visited, steps)
+            found = _nix_find_input(nodes, root, tuple(ref), visited, budget)
             if found is None:
                 return None
             pos = found
     return pos
 
 
-def _check_follows_like_nix(nodes: Mapping[str, Any], root: str, diags: _Diags) -> bool:
+def _check_follows_like_nix(nodes: Mapping[str, Any], root: str, diags: _Diags, budget: _FollowBudget) -> bool:
     """``LockFile::check()``: every non-empty follows path of a node reachable
     through node edges must resolve, each lookup with its own visited list.
-    Returns True when the lock is acceptable."""
+    Returns True when the lock is acceptable. The `budget` is the one the
+    first pass already spent from; exhausting it raises `_FollowBudgetExhausted`
+    to the caller and is never reported per edge."""
     direct = {root}
     frontier = [root]
     while frontier:
@@ -819,13 +850,12 @@ def _check_follows_like_nix(nodes: Mapping[str, Any], root: str, diags: _Diags) 
                 direct.add(ref)
                 frontier.append(ref)
     ok = True
-    steps = [0]
     for name in sorted(direct):
         for key, ref in sorted(_inputs_of(nodes[name]).items()):
             if not isinstance(ref, list) or not ref:
                 continue
             try:
-                found = _nix_find_input(nodes, root, tuple(ref), [], steps)
+                found = _nix_find_input(nodes, root, tuple(ref), [], budget)
             except _LockEdgeError as exc:
                 diags.add("lock-malformed", f"flake.lock:{name}", f"input {key!r} follows {ref!r}: {exc}")
                 ok = False
