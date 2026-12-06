@@ -23,7 +23,16 @@ Initial coverage follows the disposable VM spike (macOS 27.2, nix-darwin
 userKeyMapping via `hidutil` (the other keyboard options only produce that
 mapping and are reported as derived); launchd agent plist content plus GUI
 registration for the explicit uid; Homebrew installed casks with auto-update
-off. Everything else returns a reason. Values of type boolean, integer and
+off. Everything else returns a reason.
+
+Identity: the selected user's home comes from the account database; `--home`
+is only an assertion that must equal it (otherwise the command is refused
+before any probe). Per-user reads need the observer to be that user. Homebrew
+runs only for a managed cask, as that unprivileged user, from a trusted
+launcher. A LaunchAgents plist is read once through a descriptor chain, capped,
+and a symlink leaf is followed only into `/nix/store` (see `_read_plist`).
+Limits: the plist store path's own directories are resolved by the OS, and a
+`defaults` preference is the user's domain for any host, read type-value-type. Values of type boolean, integer and
 float are shown; strings, lists and attrs appear only as a SHA-256, so owner
 data is not echoed.
 """

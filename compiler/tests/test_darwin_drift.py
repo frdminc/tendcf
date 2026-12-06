@@ -704,6 +704,7 @@ def test_hid_value_above_the_json_safe_range_still_gives_a_complete_report(world
     r = observe(world, Host(hidutil=(big, b"", 0)))
     item = key(r)
     assert (item["status"], item["reason"]) == ("drifted", "mapping-differs")
+    assert "unrepresentable" not in dd.report_json(r)  # losslessly digested, not the defensive fallback
     json.loads(dd.report_json(r))
     top = HID.replace(b"30064771296", str(2**64 - 1).encode())
     assert key(observe(world, Host(hidutil=(top, b"", 0))))["reason"] == "mapping-differs"
