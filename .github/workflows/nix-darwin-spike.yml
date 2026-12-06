@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: b0671454d5c8b0d8ea0b3e722f1503d96bee2a5f
+          ref: 1eb56c928024bca0bb7abd2f89e9343f495b1446
           path: preview
           persist-credentials: false
       - uses: cachix/install-nix-action@v31
