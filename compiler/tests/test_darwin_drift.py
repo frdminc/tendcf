@@ -419,3 +419,36 @@ def test_cask_observation_installed_and_absent_through_the_real_runner(fake_brew
         ("homebrew.casks.alfred", "drifted"),
     ]
     assert "evil" not in json.dumps(got) and "home=" not in json.dumps(got)  # HOME never echoed
+
+
+@pytest.mark.parametrize(
+    "flag,other",
+    [("--target-id", "someone-else"), ("--system", "x86_64-darwin"), ("--darwin-configuration", "another-key"),
+     ("--target", "other.json"), ("--flake-dir", "/nonexistent"), ("--evaluation", "other.json"),
+     ("--home", "/nonexistent-home"), ("--uid", "0")],
+)
+def test_drift_refuses_conflicting_repeated_options_like_plan(world, monkeypatch, capsys, flag, other):
+    """The drift subcommand shares the plan parser's rule: a repeat with another
+    value is an error (exit 2), never last-wins; no probe may run."""
+    t = world["tmp"]
+    (t / "target.json").write_text(json.dumps(world["target"]))
+    (t / "eval.json").write_text(json.dumps(evaluation_for(world["target"])))
+    uid = os.geteuid()
+    argv = ["darwin-target", "drift", "--target-id", "tendcf-darwin-spike", "--system", "aarch64-darwin",
+            "--darwin-configuration", "tendcf-darwin-spike", "--target", str(t / "target.json"),
+            "--flake-dir", str(world["flake"]), "--evaluation", str(t / "eval.json"),
+            "--home", str(world["home"]), "--uid", str(uid), "--json"]
+
+    def no_probe(*a, **k):
+        raise AssertionError("a probe ran")
+
+    monkeypatch.setattr(dd, "run_probe", no_probe)
+    monkeypatch.setattr("tendcf.darwin_target_cli.observe_drift", no_probe)
+    capsys.readouterr()
+    if flag == "--uid" and str(uid) == other:
+        other = "1"
+    with pytest.raises(SystemExit) as exc:
+        main([*argv, flag, other])
+    assert exc.value.code == 2 and "conflicting values" in capsys.readouterr().err
+    with pytest.raises(SystemExit):  # argument order must not matter
+        main([*argv[:2], flag, other, *argv[2:]])

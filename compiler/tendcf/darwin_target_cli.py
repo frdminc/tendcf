@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -22,36 +21,56 @@ from .darwin_target import (
     DarwinTargetError,
     Selection,
     build_plan,
+    parse_data_document,
     parse_launchd_writers,
     read_file_bytes,
     render_summary,
 )
 from .darwin_drift import observe_drift, render_drift_summary, report_json
 from .plugins import in_tree_tendcf_for_file
-from .sitemodel import Schemas, SiteModelError, load_document
+from .sitemodel import Schemas, SiteModelError
 
 
-def _tendcf_root(explicit: str | None) -> Path | None:
-    if explicit:
-        return Path(explicit).expanduser().resolve(strict=False)
-    env = os.environ.get("TENDCF_DIR")
-    if env:
-        return Path(env).expanduser().resolve(strict=False)
-    return in_tree_tendcf_for_file(Path(__file__))
+class StoreOnce(argparse.Action):
+    """Store a value once. A second, different value for the same option is an
+    error, never "the last one wins": a selector the target document is
+    compared against must be the one the caller actually meant."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        previous = getattr(namespace, self.dest, None)
+        if previous is not None and previous != values:
+            parser.error(f"argument {option_string}: conflicting values {previous!r} and {values!r}")
+        setattr(namespace, self.dest, values)
+
+
+def _own_tendcf_root(explicit: str | None) -> Path:
+    """The tendcf checkout this running compiler sits in, the only schema source.
+
+    The writers file is data: it is read through the bounded regular-file
+    reader and parsed in memory by this module's own safe parser, and checked
+    against the `schema/` of the running compiler's own checkout. Neither the
+    environment nor another checkout can supply code or a different schema;
+    `--tendcf` is accepted only as an assertion that it names the same one.
+    """
+    own = in_tree_tendcf_for_file(Path(__file__))
+    if own is None or not (own / "schema").is_dir():
+        raise DarwinTargetError("--launchd-writers needs this compiler to run from a tendcf checkout holding schema/")
+    if explicit is not None and Path(explicit).expanduser().resolve(strict=False) != own:
+        raise DarwinTargetError(f"--tendcf {explicit} is not this compiler's own checkout ({own}); refused")
+    return own
 
 
 def _load_launchd_writers(path: str, tendcf: str | None) -> list[tuple[str, str, str]]:
-    root = _tendcf_root(tendcf)
-    if root is None or not (root / "schema").is_dir():
-        raise DarwinTargetError("--launchd-writers needs a tendcf checkout holding schema/ (--tendcf)")
+    root = _own_tendcf_root(tendcf)
+    raw = read_file_bytes(Path(path), label="launchd-writers file")
+    data = parse_data_document(raw, label="launchd-writers file")
     try:
-        document = load_document(Path(path), tendcf_root=root)
-        problems = Schemas(root / "schema").errors("launchd-writers.schema.json", document.data)
+        problems = Schemas(root / "schema").errors("launchd-writers.schema.json", data)
     except (SiteModelError, OSError) as exc:
-        raise DarwinTargetError(f"cannot load launchd-writers {path}: {exc}") from exc
+        raise DarwinTargetError(f"cannot check launchd-writers {path} against the schema: {exc}") from exc
     if problems:
         raise DarwinTargetError("launchd-writers does not match its schema: " + "; ".join(problems[:5]))
-    return parse_launchd_writers(document.data)
+    return parse_launchd_writers(data)
 
 
 def cmd_darwin_target_plan(args: argparse.Namespace) -> int:
@@ -63,7 +82,12 @@ def cmd_darwin_target_plan(args: argparse.Namespace) -> int:
         )
         target_bytes = read_file_bytes(Path(args.target), label="target document")
         evaluation_bytes = read_file_bytes(Path(args.evaluation), label="evaluation record")
-        writers = _load_launchd_writers(args.launchd_writers, args.tendcf) if args.launchd_writers else None
+        if args.tendcf is not None and args.launchd_writers is None:
+            raise DarwinTargetError("--tendcf is only meaningful with --launchd-writers")
+        # An empty supplied path is an error from the reader, never "option absent".
+        writers = (
+            _load_launchd_writers(args.launchd_writers, args.tendcf) if args.launchd_writers is not None else None
+        )
         plan = build_plan(
             selection=selection,
             target_bytes=target_bytes,
@@ -110,32 +134,36 @@ def register_darwin_target_subparser(subparsers: argparse._SubParsersAction) -> 
         "plan",
         help="bind one explicit target to a committed flake and an already-evaluated record, then print a preview",
     )
-    pl.add_argument("--target-id", dest="target_id", required=True, help="explicit target identity; no default")
-    pl.add_argument("--system", required=True, choices=list(SYSTEMS), help="explicit Nix system; no default")
+    pl.add_argument("--target-id", dest="target_id", action=StoreOnce, required=True, help="explicit target identity; no default")
+    pl.add_argument("--system", action=StoreOnce, required=True, choices=list(SYSTEMS), help="explicit Nix system; no default")
     pl.add_argument(
         "--darwin-configuration",
         dest="darwin_configuration",
+        action=StoreOnce,
         required=True,
         help="explicit darwinConfigurations key; never chosen from the host name or the flake",
     )
-    pl.add_argument("--target", required=True, help="target document (JSON): identity, system, key, source tree, lock digest")
+    pl.add_argument("--target", action=StoreOnce, required=True, help="target document (JSON): identity, system, key, source tree, lock digest")
     pl.add_argument(
         "--flake-dir",
         dest="flake_dir",
+        action=StoreOnce,
         required=True,
         help="the committed flake source directory (no .git); its Git tree id is computed here and must match the target",
     )
     pl.add_argument(
         "--evaluation",
+        action=StoreOnce,
         required=True,
         help="already-evaluated native evaluation record (JSON); read, never produced, by this command",
     )
     pl.add_argument(
         "--launchd-writers",
         dest="launchd_writers",
+        action=StoreOnce,
         help="site launchd-writers file: also diagnose labels owned by another writer",
     )
-    pl.add_argument("--tendcf", help="tendcf checkout holding schema/ (only with --launchd-writers)")
+    pl.add_argument("--tendcf", action=StoreOnce, help="assert the compiler's own tendcf checkout (only with --launchd-writers); another checkout is refused")
     pl.add_argument("--json", action="store_true", help="emit the machine-readable plan")
     pl.set_defaults(func=cmd_darwin_target_plan)
 
@@ -152,7 +180,7 @@ def register_darwin_target_subparser(subparsers: argparse._SubParsersAction) -> 
         ("--evaluation", {}),
         ("--home", dict(help="home directory of --uid, for its LaunchAgents")),
     ):
-        dr.add_argument(flag, required=True, **kw)
-    dr.add_argument("--uid", required=True, type=int, help="explicit user id whose GUI domain and preferences are observed")
+        dr.add_argument(flag, action=StoreOnce, required=True, **kw)
+    dr.add_argument("--uid", action=StoreOnce, required=True, type=int, help="explicit user id whose GUI domain and preferences are observed")
     dr.add_argument("--json", action="store_true", help="emit the machine-readable report")
     dr.set_defaults(func=cmd_darwin_target_drift)

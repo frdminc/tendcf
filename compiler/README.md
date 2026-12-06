@@ -208,7 +208,38 @@ Diagnostics cover a wrong or missing host, stale source or lock pins, a
 platform mismatch, a missing family, typed-option violations, an impure or
 lock-updating evaluation record, a Homebrew activation that is not inert, and
 launchd label collisions (tendcf's reserved labels, duplicates, and with
-`--launchd-writers`, another writer).
+`--launchd-writers`, another writer or an overlapping writers file).
+
+Inputs are data, never code. The writers file goes through the same bounded
+regular-file reader as the target and evaluation record (no symlink leaf, no
+special file, at most 1 MiB), is parsed in memory by PyYAML's safe loader
+(no aliases, no duplicate keys, one document) and is checked against the
+`schema/` of the compiler's own checkout; `--tendcf` may only name that same
+checkout, and `$TENDCF_DIR` is not consulted. Options may not be repeated with a
+different value, and `--launchd-writers ''` (an empty path) is an error, not
+"absent". The nix-darwin revision is the one selected by the **root's own
+input edges** (a direct node name, or a follows path of input names starting at
+the root, resolved hop by hop as Nix 2.35.6 does: an empty path is the root
+itself, a direct edge naming the root is refused as a cycle). Two root edges
+resolving to the same node are one selection; two distinct root-selected
+nix-darwin nodes are ambiguous and refuse the plan. A second nix-darwin node
+reached only as a transitive input is pinned and listed like any other input but
+is not a root selection, so it neither decides nor blocks. A node unreachable
+from the root, and a dangling or cyclic follows path, refuse the plan. A
+writers file must declare each key once (repeating an identical row is refused
+too) and its keys may not overlap; the scan is O(n log n) and reports at most
+20 findings. Native numeric types are part of the evaluation digest (`typed-v1`:
+an integer `1` and a real `1.0` bind differently).
+
+What the preview rests on is stated in its `evidence` block, computed from the
+observed and supplied hashes (`equals-target-pin`, `differs-from-target-pin` or,
+for the lock, `missing`), so a refused plan never claims a match: the source
+tree is compared with the target's pin (no commit or history was consulted),
+the closure is an evaluator claim (store-path syntax only; not built or looked
+up), that the flake exports the configuration key is not checked, and no native
+evaluation or build ran in this command. A trusted native run (the spike
+workflow) produced a retained record that this command reproduces, but a
+submitted record is still an unattested claim.
 
 The plan is a **preview**: `approval` is `none`, `running_state` is
 `not-observed`, and `evaluation.provenance` is `unattested-claim`: the

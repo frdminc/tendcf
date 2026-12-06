@@ -44,6 +44,7 @@ at the same revision (``modules/system/default.nix``,
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import hmac
 import json
@@ -58,6 +59,7 @@ from pathlib import Path
 from typing import Any
 
 import rfc8785
+import yaml
 
 from .compile import RESERVED_LAUNCHD_UNIT
 from .input_cache import (
@@ -105,7 +107,7 @@ MAX_VALUE_DEPTH = 4
 MAX_ORIGINS = 8
 MAX_ORIGIN = 256
 MAX_ARGV = 64
-MAX_INT = 2**53
+MAX_INT = 2**53 - 1  # RFC 8785 (I-JSON) safe-integer endpoints; 2**53 itself is refused by the canonicalizer
 
 TARGET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}\Z")
 # No dots: the key is later spliced into `darwinConfigurations.<key>` and must
@@ -209,6 +211,47 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise ValueError(f"duplicate JSON key {key!r}")
         out[key] = value
     return out
+
+
+class _DataLoader(yaml.SafeLoader):
+    """YAML as data only: safe tags, a single document, no aliases, no duplicate keys."""
+
+    def compose_node(self, parent, index):  # type: ignore[no-untyped-def]
+        if self.check_event(yaml.events.AliasEvent):
+            raise yaml.constructor.ConstructorError(None, None, "YAML aliases are refused", self.peek_event().start_mark)
+        return super().compose_node(parent, index)
+
+    def construct_mapping(self, node, deep=False):  # type: ignore[no-untyped-def]
+        seen: set[Any] = set()
+        for key_node, _ in node.value:
+            try:
+                key = self.construct_object(key_node, deep=True)
+                if key in seen:
+                    raise yaml.constructor.ConstructorError(
+                        None, None, f"duplicate key {key!r}", key_node.start_mark
+                    )
+                seen.add(key)
+            except TypeError as exc:  # an unhashable key
+                raise yaml.constructor.ConstructorError(None, None, f"unusable key: {exc}", key_node.start_mark) from exc
+        return super().construct_mapping(node, deep)
+
+
+def parse_data_document(raw: bytes, *, label: str) -> Any:
+    """Bounded in-memory parse of a YAML or JSON data file into plain data.
+
+    No plugin, no checkout code and no file access is involved: the bytes come
+    from `read_file_bytes` and are parsed by PyYAML's safe loader.
+    """
+    if len(raw) > MAX_JSON_BYTES:
+        raise DarwinTargetError(f"{label} exceeds {MAX_JSON_BYTES} bytes")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise DarwinTargetError(f"{label} is not UTF-8: {exc}") from exc
+    try:
+        return yaml.load(text, Loader=_DataLoader)  # noqa: S506 - a SafeLoader subclass
+    except (yaml.YAMLError, RecursionError, ValueError, ArithmeticError) as exc:
+        raise DarwinTargetError(f"{label} is not valid YAML: {exc}") from exc
 
 
 def parse_json_object(raw: bytes, *, label: str) -> dict[str, Any]:
@@ -315,6 +358,37 @@ def _json_type(value: Any) -> str:
     return "attrs"
 
 
+def _encodable(text: str) -> bool:
+    """True when `text` is valid Unicode scalar text (no lone surrogate)."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def typed_value(value: Any) -> list[Any]:
+    """Injective, type-tagged copy of a normalized native value, for the digest.
+
+    RFC 8785 writes integer ``1`` and real ``1.0`` as the same bytes, yet they
+    are distinct typed preference values, so the digest is taken over this
+    form: every node is ``[type, payload]``, floats carry Python's shortest
+    round-trip text (``-0.0`` stays distinct from ``0.0``). Nothing else can
+    produce the same encoding, so no tag collides with a real attrs key.
+    """
+    if isinstance(value, bool):
+        return ["boolean", value]
+    if isinstance(value, int):
+        return ["integer", value]
+    if isinstance(value, float):
+        return ["float", repr(value)]
+    if isinstance(value, str):
+        return ["string", value]
+    if isinstance(value, list):
+        return ["list", [typed_value(v) for v in value]]
+    return ["attrs", {k: typed_value(v) for k, v in value.items()}]
+
+
 def _normalize_value(value: Any, depth: int = 0) -> tuple[bool, Any]:
     """Validate and copy a native option value. null is refused: an explicitly
     set option has a value, and "unset" is modelled by absence."""
@@ -327,8 +401,10 @@ def _normalize_value(value: Any, depth: int = 0) -> tuple[bool, Any]:
     if isinstance(value, float):
         return math.isfinite(value), value
     if isinstance(value, str):
-        # Values keep their text as evaluated; only length and NUL are bounded.
-        return (len(value) <= MAX_STRING and "\x00" not in value), value
+        # Values keep their text as evaluated; length, NUL and unencodable
+        # text (an escaped lone surrogate) are refused, since the digest is
+        # over UTF-8.
+        return (len(value) <= MAX_STRING and "\x00" not in value and _encodable(value)), value
     if isinstance(value, list):
         if len(value) > MAX_LIST:
             return False, None
@@ -344,7 +420,13 @@ def _normalize_value(value: Any, depth: int = 0) -> tuple[bool, Any]:
             return False, None
         out_d: dict[str, Any] = {}
         for key, item in value.items():
-            if not isinstance(key, str) or not key or len(key) > MAX_SEGMENT or "\x00" in key:
+            if (
+                not isinstance(key, str)
+                or not key
+                or len(key) > MAX_SEGMENT
+                or "\x00" in key
+                or not _encodable(key)
+            ):
                 return False, None
             ok, norm = _normalize_value(item, depth + 1)
             if not ok:
@@ -584,11 +666,110 @@ def hash_flake_tree(flake_dir: Path, *, hash_len: int) -> FlakeSource:
 # flake.lock
 
 
+class _LockEdgeError(Exception):
+    pass
+
+
+def _inputs_of(node: Mapping[str, Any]) -> Mapping[str, Any]:
+    inputs = node.get("inputs")
+    return inputs if isinstance(inputs, dict) else {}
+
+
+def _resolve_lock_edges(nodes: Mapping[str, Any], root: str, diags: _Diags) -> dict[tuple[str, str], str] | None:
+    """Resolve every ``(node, input)`` edge to the node it ends at, or None.
+
+    An edge is a node name or a follows path. A follows path is a list of input
+    names starting at the root node (flake.lock v7): each hop must exist and is
+    itself resolved; an empty path resolves to the root itself, as Nix 2.35.6
+    does (call-flake.nix ``getInputByPath``). A direct node-name edge to the
+    root, wrong shapes, a missing node, a dangling hop and a cycle are all
+    ``lock-malformed``.
+    """
+    bad = False
+    for name in sorted(nodes):
+        node = nodes[name]
+        if not isinstance(node, dict):
+            diags.add("lock-malformed", f"flake.lock:{name}", "node must be an object")
+            bad = True
+            continue
+        if "inputs" in node and not isinstance(node["inputs"], dict):
+            diags.add("lock-malformed", f"flake.lock:{name}", "node inputs must be an object")
+            bad = True
+            continue
+        for key, ref in sorted(_inputs_of(node).items()):
+            ok = (isinstance(ref, str) and ref != "") or (
+                isinstance(ref, list) and all(isinstance(h, str) and h for h in ref)
+            )
+            if not ok:
+                diags.add(
+                    "lock-malformed",
+                    f"flake.lock:{name}",
+                    f"input {key!r} must name a node or be a follows path of input names (possibly empty)",
+                )
+                bad = True
+    if bad:
+        return None
+
+    resolved: dict[tuple[str, str], str] = {}
+
+    def resolve(name: str, key: str, active: frozenset[tuple[str, str]]) -> str:
+        edge = (name, key)
+        if edge in resolved:
+            return resolved[edge]
+        if edge in active:
+            raise _LockEdgeError(f"input {key!r} of {name!r} follows itself")
+        ref = nodes[name]["inputs"][key]
+        if isinstance(ref, str):
+            if ref not in nodes:
+                raise _LockEdgeError(f"input {key!r} of {name!r} references missing node {ref!r}")
+            if ref == root:
+                # Nix 2.35.6 (lockfile.cc): "lock file contains cycle to root node"
+                raise _LockEdgeError(f"input {key!r} of {name!r} names the root node directly; Nix refuses a cycle to the root")
+            target = ref
+        else:
+            cur = root
+            for hop in ref:
+                if hop not in _inputs_of(nodes[cur]):
+                    raise _LockEdgeError(
+                        f"input {key!r} of {name!r} follows {ref!r}, which has no input {hop!r} at node {cur!r}"
+                    )
+                cur = resolve(cur, hop, active | {edge})
+            target = cur
+        resolved[edge] = target
+        return target
+
+    for name in sorted(nodes):
+        for key in sorted(_inputs_of(nodes[name])):
+            try:
+                resolve(name, key, frozenset())
+            except _LockEdgeError as exc:
+                diags.add("lock-malformed", f"flake.lock:{name}", str(exc))
+                bad = True
+            except RecursionError:
+                diags.add("lock-malformed", f"flake.lock:{name}", f"input {key!r} is nested too deeply to resolve")
+                bad = True
+    return None if bad else resolved
+
+
+def _reachable(root: str, resolved: Mapping[tuple[str, str], str]) -> set[str]:
+    out = {root}
+    frontier = [root]
+    while frontier:
+        cur = frontier.pop()
+        for (name, _key), target in resolved.items():
+            if name == cur and target not in out:
+                out.add(target)
+                frontier.append(target)
+    return out
+
+
 def inspect_flake_lock(lock_bytes: bytes | None, diags: _Diags) -> tuple[list[dict[str, str]], str | None]:
-    """Check every input is pinned to immutable content.
+    """Check every input reachable from the root is pinned to immutable content.
 
     Returns the lock reduced to ``(input, type, rev, narHash)`` (the shape the
-    NixOS passthrough consent diff uses) and the locked ``nix-darwin`` rev.
+    NixOS passthrough consent diff uses) and the ``nix-darwin`` rev of the one
+    supported nix-darwin node the root's own inputs resolve to (direct edges
+    and follows paths); None when there is none or the choice is ambiguous.
     """
     if lock_bytes is None:
         diags.add("lock-missing", "flake.lock", "the flake source tree has no root flake.lock")
@@ -609,21 +790,21 @@ def inspect_flake_lock(lock_bytes: bytes | None, diags: _Diags) -> tuple[list[di
     if not isinstance(nodes, dict) or not isinstance(root, str) or root not in nodes or len(nodes) > MAX_LOCK_NODES:
         diags.add("lock-malformed", "flake.lock", "flake.lock needs a bounded nodes object holding its root")
         return [], None
+    # Edges first, so every later fact is about nodes reachable from the root.
+    resolved = _resolve_lock_edges(nodes, root, diags)
+    if resolved is None:
+        return [], None
+    reachable = _reachable(root, resolved)
+    for name in sorted(set(nodes) - reachable):
+        diags.add(
+            "lock-unreachable-node",
+            f"flake.lock:{name}",
+            "node is not reachable from the root inputs; an unused node can never vouch for a dependency",
+        )
     summary: list[dict[str, str]] = []
-    darwin_rev: str | None = None
-    for name in sorted(nodes):
+    darwin_nodes: dict[str, str] = {}  # node name -> locked rev, for supported nix-darwin nodes
+    for name in sorted(reachable - {root}):
         node = nodes[name]
-        if not isinstance(node, dict):
-            diags.add("lock-malformed", f"flake.lock:{name}", "node must be an object")
-            continue
-        for ref in (node.get("inputs") or {}).values():
-            targets = [ref] if isinstance(ref, str) else ref if isinstance(ref, list) else None
-            if targets is None or any(not isinstance(t, str) for t in targets):
-                diags.add("lock-malformed", f"flake.lock:{name}", "input reference must be a node name or a follows path")
-            elif isinstance(ref, str) and ref not in nodes:
-                diags.add("lock-malformed", f"flake.lock:{name}", f"input references missing node {ref!r}")
-        if name == root:
-            continue
         locked = node.get("locked")
         if not isinstance(locked, dict):
             diags.add("lock-unpinned-input", f"flake.lock:{name}", "input has no locked entry")
@@ -645,8 +826,25 @@ def inspect_flake_lock(lock_bytes: bytes | None, diags: _Diags) -> tuple[list[di
             diags.add("lock-unpinned-input", f"flake.lock:{name}", f"locked {ltype} input has no 40-hex rev")
             continue
         summary.append({"input": name, "type": ltype, "rev": rev if isinstance(rev, str) else "", "narHash": nar})
-        if ltype == "github" and locked.get("owner") == "nix-darwin" and locked.get("repo") == "nix-darwin":
-            darwin_rev = rev
+        if (
+            ltype == "github"
+            and isinstance(rev, str)
+            and locked.get("owner") == "nix-darwin"
+            and locked.get("repo") == "nix-darwin"
+        ):
+            darwin_nodes[name] = rev
+    # Only a node the root's own inputs reach counts, and it must be the one
+    # dependency of that kind: two reachable nix-darwin nodes are ambiguous.
+    root_targets = {resolved[(root, key)] for key in _inputs_of(nodes[root])}
+    supported = sorted(root_targets & set(darwin_nodes))
+    if len(supported) > 1:
+        diags.add(
+            "lock-ambiguous-nix-darwin",
+            "flake.lock",
+            f"the root reaches more than one nix-darwin node ({supported}); the reviewed revision cannot be chosen",
+        )
+        return summary, None
+    darwin_rev = darwin_nodes[supported[0]] if supported else None
     return summary, darwin_rev
 
 
@@ -783,7 +981,7 @@ def _norm_agents(raw: Any, diags: _Diags) -> list[dict[str, Any]] | None:
             if (
                 not isinstance(argv, list)
                 or not 1 <= len(argv) <= MAX_ARGV
-                or any(not isinstance(a, str) or len(a) > MAX_STRING or "\x00" in a for a in argv)
+                or any(not isinstance(a, str) or len(a) > MAX_STRING or "\x00" in a or not _encodable(a) for a in argv)
             ):
                 diags.add("evaluation-malformed", here, f"{here}.program_arguments must be 1..{MAX_ARGV} strings")
                 ok = False
@@ -867,6 +1065,21 @@ class Evaluation:
             "homebrew_on_activation": self.homebrew_on_activation,
             "families": self.families,
         }
+
+    def digest_input(self) -> dict[str, Any]:
+        """What the evaluation digest is taken over: the summary with every
+        native option value in its type-tagged form, so a nested integer and
+        a nested real (or a boolean) can never share a digest."""
+        out = self.summary()
+        families: dict[str, Any] = {}
+        for name, items in self.families.items():
+            if name in ("system.defaults", "system.keyboard"):
+                families[name] = [{**item, "value": typed_value(item["value"])} for item in items]
+            else:
+                families[name] = items
+        out["families"] = families
+        out["value_encoding"] = "typed-v1"
+        return out
 
 
 def normalize_evaluation(raw: Mapping[str, Any], policy: _Diags) -> Evaluation | None:
@@ -1043,7 +1256,12 @@ def check_evaluation_binding(
             f"the target is {target.system!r}",
         )
     if locked_darwin_rev is None:
-        diags.add("nix-darwin-input-missing", "flake.lock", "flake.lock locks no github nix-darwin/nix-darwin input")
+        if not any(d.code in ("lock-ambiguous-nix-darwin", "lock-malformed") for d in diags.items):
+            diags.add(
+                "nix-darwin-input-missing",
+                "flake.lock",
+                "the root of flake.lock reaches no github nix-darwin/nix-darwin input",
+            )
     elif evaluation.claims["nix_darwin_rev"] != locked_darwin_rev:
         diags.add(
             "evaluation-nix-darwin-stale",
@@ -1077,6 +1295,82 @@ def parse_launchd_writers(data: Any) -> list[tuple[str, str, str]]:
     return rows
 
 
+def keys_overlap(a: str, b: str) -> bool:
+    """Do two unit keys (exact labels or ``<prefix>*``) share a label namespace?
+
+    The same literal-text rule as `plugins/supervisors/launchd/renderer.py:keys_overlap`
+    and `tools/schema_lint.py:unit_keys_overlap` (a test pins all three
+    together): two prefixes overlap when one starts with the other, a prefix and
+    an exact label when the label starts with the prefix, two exact labels only
+    when equal. An exact label is a key with no trailing ``*``.
+    """
+    a_star, b_star = a.endswith("*"), b.endswith("*")
+    if a_star and b_star:
+        return a[:-1].startswith(b[:-1]) or b[:-1].startswith(a[:-1])
+    if a_star:
+        return b.startswith(a[:-1])
+    if b_star:
+        return a.startswith(b[:-1])
+    return a == b
+
+
+MAX_WRITER_FINDINGS = 20  # reported duplicate and overlap findings; the scan stops once reached
+
+
+def _check_writers_shape(writers: list[tuple[str, str, str]], diags: _Diags) -> None:
+    """Duplicate keys and overlapping keys of a launchd-writers file, in O(n log n).
+
+    Keys compare case-insensitively (conservative). A prefix key ``p*`` overlaps
+    every other key whose text starts with ``p``; in sorted order those keys sit
+    right after ``p``, so each prefix scans only its own overlaps and the scan
+    ends at `MAX_WRITER_FINDINGS`. Exact labels overlap only when equal, which
+    is the duplicate rule.
+    """
+    keyed: list[tuple[str, bool, str]] = [
+        (value.casefold(), kind == "prefix", writer) for kind, value, writer in writers
+    ]
+    counts: dict[tuple[str, bool], list[str]] = {}
+    for text, is_prefix, writer in keyed:
+        counts.setdefault((text, is_prefix), []).append(writer)
+    findings = 0
+    for (text, is_prefix), who in sorted(counts.items()):
+        if len(who) > 1:
+            if findings >= MAX_WRITER_FINDINGS:
+                break
+            findings += 1
+            shown = text + ("*" if is_prefix else "")
+            diags.add(
+                "launchd-writers-duplicate-key",
+                "launchd-writers",
+                f"{shown!r} is declared {len(who)} times (writers {sorted(set(who))}); one declaration per key",
+            )
+    unique = sorted(counts)  # distinct (text, is_prefix) keys
+    texts = [text for text, _ in unique]
+    for index, (text, is_prefix) in enumerate(unique):
+        if not is_prefix:
+            continue
+        j = bisect.bisect_left(texts, text)
+        while j < len(unique) and texts[j].startswith(text):
+            if j != index:
+                if findings >= MAX_WRITER_FINDINGS:
+                    diags.add(
+                        "launchd-writers-overlap",
+                        "launchd-writers",
+                        f"more than {MAX_WRITER_FINDINGS} duplicate or overlapping keys; the rest are not listed",
+                    )
+                    return
+                findings += 1
+                other, other_is_prefix = unique[j]
+                a, b = text + "*", other + ("*" if other_is_prefix else "")
+                diags.add(
+                    "launchd-writers-overlap",
+                    "launchd-writers",
+                    f"{a!r} ({sorted(set(counts[unique[index]]))}) and {b!r} ({sorted(set(counts[unique[j]]))}) "
+                    "overlap: two writers over one label namespace",
+                )
+            j += 1
+
+
 def check_launchd_ownership(
     agents: list[dict[str, Any]], writers: list[tuple[str, str, str]] | None, diags: _Diags
 ) -> str:
@@ -1102,11 +1396,24 @@ def check_launchd_ownership(
         seen.setdefault(key, agent["scope"])
     if writers is None:
         return "not-checked"
+    # The file itself must be one-writer-per-namespace, as the schema lint and
+    # the launchd renderer require. Every declared row counts (a repeated key,
+    # even with the same writer, is refused), and any two distinct keys that
+    # overlap (two prefixes, or an exact label under a prefix) are refused
+    # before a label is attributed, so a covering prefix of another writer can
+    # never be masked by an exact claim.
+    _check_writers_shape(writers, diags)
+    exact: dict[str, set[str]] = {}
+    prefixes: dict[str, set[str]] = {}
+    for kind, value, writer in writers:
+        (prefixes if kind == "prefix" else exact).setdefault(value.casefold(), set()).add(writer)
     for agent in agents:
         label = agent["label"]
-        exact = [w for kind, value, w in writers if kind == "label" and value.casefold() == label.casefold()]
-        prefixed = [w for kind, value, w in writers if kind == "prefix" and label.casefold().startswith(value.casefold())]
-        owners = sorted(set(exact or prefixed))
+        folded = label.casefold()
+        owners_set: set[str] = set(exact.get(folded, ()))
+        for cut in range(len(folded) + 1):  # every prefix of the label, a hash lookup each
+            owners_set |= prefixes.get(folded[:cut], set())
+        owners = sorted(owners_set)
         if not owners:
             diags.add(
                 "launchd-label-unclaimed",
@@ -1163,7 +1470,13 @@ def build_plan(
         ownership = "not-checked"
 
     summary = evaluation.summary() if evaluation is not None else None
-    evaluation_sha = sha256_hex(canonical_bytes(summary)) if summary is not None else None
+    evaluation_sha: str | None = None
+    if evaluation is not None:
+        try:
+            evaluation_sha = sha256_hex(canonical_bytes(evaluation.digest_input()))
+        except (rfc8785.CanonicalizationError, ValueError, RecursionError) as exc:
+            # Validation bounds make this unreachable; refusing beats a traceback if one slips through.
+            raise DarwinTargetError(f"the evaluation record cannot be canonicalized for the digest: {exc}") from exc
     status = "refused" if diags.failed else "preview"
 
     binding: dict[str, Any] | None = None
@@ -1207,10 +1520,33 @@ def build_plan(
             "summary": summary,
         },
         "launchd_ownership": ownership,
+        # What each fact in this preview rests on. Nothing here was evaluated,
+        # built or checked against a running host by this command.
+        "evidence": {
+            "source_tree": "equals-target-pin" if source.tree_id == target.source_tree else "differs-from-target-pin",
+            "lock": (
+                "missing"
+                if lock_sha is None
+                else "exact-bytes-hash-equals-target-pin"
+                if lock_sha == target.lock_sha256
+                else "differs-from-target-pin"
+            ),  # the tree is not a commit; no history was consulted
+            "closure": "evaluator-claim",  # store-path syntax checked only; not built or looked up
+            "configuration_key_in_flake": "not-checked",  # flake.nix is not evaluated here
+            "native_evaluation_or_build": "none",
+        },
         "observation": {name: "none" for name in FAMILIES},
         "binding": binding,
         "diagnostics": [d.to_dict() for d in diags.items],
     }
+
+
+_EVIDENCE_TEXT = {
+    "equals-target-pin": "equals the target's tree pin",
+    "exact-bytes-hash-equals-target-pin": "equals the target's lock pin",
+    "differs-from-target-pin": "DIFFERS from the target's pin",
+    "missing": "MISSING from the source tree",
+}
 
 
 def render_summary(plan: Mapping[str, Any]) -> str:
@@ -1219,12 +1555,14 @@ def render_summary(plan: Mapping[str, Any]) -> str:
     lines = [
         f"tendcf darwin-target plan: {plan['status'].upper()} (preview only: not an approval, running state not observed)",
         f"target {tgt['target_id']}  system {tgt['system']}  darwinConfigurations.{tgt['darwin_configuration']}",
-        f"flake source tree {plan['flake']['source_tree']}",
-        f"flake.lock sha256  {plan['flake']['lock_sha256']}",
+        f"flake source tree {plan['flake']['source_tree']}  ({_EVIDENCE_TEXT[plan['evidence']['source_tree']]}; not a commit)",
+        f"flake.lock sha256  {plan['flake']['lock_sha256']}  ({_EVIDENCE_TEXT[plan['evidence']['lock']]})",
     ]
     summary = plan["evaluation"]["summary"]
     if summary is not None:
-        lines.append(f"system closure     {summary['system_closure']['store_path']}")
+        lines.append(
+            f"system closure     {summary['system_closure']['store_path']}  (evaluator-claimed; not built or checked here)"
+        )
         lines.append(f"evaluation digest  {plan['evaluation']['summary_sha256']}  (provenance: unattested-claim)")
         for name in FAMILIES:
             items = summary["families"][name]
