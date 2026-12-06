@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import platform
 import pwd
 import re
 import selectors
@@ -31,6 +32,7 @@ from dataclasses import dataclass
 
 PROBE_TIMEOUT_SECONDS = 10.0
 MAX_OUTPUT_BYTES = 64 * 1024
+EXPORT_MAX_OUTPUT_BYTES = 1024 * 1024  # a whole preferences domain (`defaults export`); anything larger is unverified
 _CHUNK = 16 * 1024
 
 DEFAULTS = "/usr/bin/defaults"
@@ -38,6 +40,10 @@ LAUNCHCTL = "/bin/launchctl"
 HIDUTIL = "/usr/bin/hidutil"
 BREW_BY_SYSTEM = {"aarch64-darwin": "/opt/homebrew/bin/brew", "x86_64-darwin": "/usr/local/bin/brew"}
 BREW_PATHS = frozenset(BREW_BY_SYSTEM.values())
+# The conventional prefix of a target system is only meaningful on a host of that machine type: an
+# arm64 host has no Intel prefix to speak of, and a Rosetta-translated Python reports x86_64.
+MACHINE_BY_BREW = {"/opt/homebrew/bin/brew": "arm64", "/usr/local/bin/brew": "x86_64"}
+ADMIN_GID = 80  # macOS `admin`: the group Homebrew's installer makes the prefix group-writable for
 
 PROBE_ENV = {
     "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -84,30 +90,51 @@ def effective_home() -> str | None:
     return account_home(os.geteuid())
 
 
-def brew_executable_trusted(path: str, uid: int) -> bool:
-    """Is the Homebrew launcher plausibly the intended user's own, or the system's?
+def _component_trusted(st: os.stat_result, uid: int) -> bool:
+    """One link of the launch path: owned by root or the intended user, never world-writable,
+    group-writable only for the `admin` group (Homebrew's own installer layout)."""
+    if st.st_uid not in (0, uid) or st.st_mode & stat.S_IWOTH:
+        return False
+    return not st.st_mode & stat.S_IWGRP or st.st_gid == ADMIN_GID
 
-    The resolved file must be a regular file owned by root or by `uid`, with no
-    world-write bit, in a directory that is likewise owned by root or `uid` and
-    not world-writable. An argv path alone does not establish who can change the
-    code that will run. Group-writable admin installs (an Intel `/usr/local`
-    prefix) are accepted, and a stat before the exec is not atomic with it; the
-    caller must still run only as the unprivileged intended user.
+
+def brew_executable_trusted(path: str, uid: int, *, lstat=os.lstat, realpath=os.path.realpath) -> bool:
+    """Is every part of the Homebrew launch path under no one's authority but root's or the intended user's?
+
+    Accepted write authority (the one rule, applied to every path component): owner root or
+    `uid`; no world-write bit; a group-write bit only for group `admin` (gid 80). It is applied to
+    each directory from `/` down to the launcher, to the launcher entry itself (a symlink is
+    checked as a link) and, when it resolves elsewhere, to the resolved file and each directory of
+    its real path. A launcher in a prefix another unprivileged user owns therefore fails: running it
+    would execute that user's code as `uid`. A stat before the exec is not atomic with it (the argv
+    path is exec'd, as the allow-list requires); the caller must also run only as the unprivileged
+    intended user. The interpreter and the files the launcher sources are Homebrew's own
+    and are not inspected.
     """
     try:
-        real = os.path.realpath(path)
-        st = os.stat(real)
-        parent = os.stat(os.path.dirname(real))
+        real = realpath(path)
+        checked: set[str] = set()
+        for start in (path, real):
+            parts = [p for p in start.split("/") if p]
+            for i in range(len(parts) + 1):
+                here = "/" + "/".join(parts[:i])
+                if here in checked:
+                    continue
+                checked.add(here)
+                st = lstat(here)
+                last = i == len(parts)
+                if stat.S_ISLNK(st.st_mode):
+                    if not last:  # a symlinked directory component is reached through realpath instead
+                        continue
+                elif last and not stat.S_ISREG(st.st_mode):
+                    return False
+                elif not last and not stat.S_ISDIR(st.st_mode):
+                    return False
+                if not _component_trusted(st, uid):
+                    return False
+        return True
     except OSError:
         return False
-    return (
-        stat.S_ISREG(st.st_mode)
-        and st.st_uid in (0, uid)
-        and not st.st_mode & stat.S_IWOTH
-        and stat.S_ISDIR(parent.st_mode)
-        and parent.st_uid in (0, uid)
-        and not parent.st_mode & stat.S_IWOTH
-    )
 
 
 @dataclass(frozen=True)
@@ -116,7 +143,7 @@ class ProbeResult:
     returncode: int | None  # None: never ran, timed out or killed at the cap
     stdout: bytes
     stderr: bytes
-    error: str | None = None  # not-allowed, executable-missing, timeout, output-too-large, os-error
+    error: str | None = None  # not-allowed, executable-missing, timeout, output-too-large, os-error, reaped-elsewhere, ...
 
     @property
     def ok(self) -> bool:
@@ -140,7 +167,8 @@ def probe_shape_ok(argv: list[str]) -> bool:
         return False
     exe = argv[0]
     if exe == DEFAULTS:
-        return len(argv) == 4 and argv[1] in ("read-type", "read") and all(_DOMAIN_KEY.match(a) for a in argv[2:])
+        # One read of one domain, typed by the plist it is exported as (never a separate type and value read).
+        return len(argv) == 4 and argv[1] == "export" and bool(_DOMAIN_KEY.match(argv[2])) and argv[3] == "-"
     if exe == LAUNCHCTL:
         return len(argv) == 3 and argv[1] == "print" and bool(_GUI_TARGET.match(argv[2]))
     if exe == HIDUTIL:
@@ -154,49 +182,80 @@ def _refuse(argv: list[str], error: str) -> ProbeResult:
     return ProbeResult(tuple(argv), None, b"", b"", error)
 
 
-def _kill_group(proc: subprocess.Popen) -> None:  # type: ignore[type-arg]
-    """SIGKILL the probe's own process group (it was started as a session leader).
+def _have_unreaped_wait() -> bool:
+    return hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
 
-    Called while the leader is still unreaped, so its pid still names the group
-    and cannot have been recycled by an unrelated process.
+
+def _leader_state(proc: subprocess.Popen) -> str:  # type: ignore[type-arg]
+    """Is the group leader's pid still ours? "running", "zombie" (exited, not reaped) or "gone".
+
+    The process-group number is only reserved while the leader is unreaped: once it is waited for
+    the number can be handed to an unrelated process. `waitid(WNOWAIT)` reports an exit without
+    reaping (Python 3.13+ on macOS, always on Linux). Without it nothing can distinguish "exited,
+    not yet reaped" from "running", and no signal is ever sent to a group after a reap.
     """
+    if proc.returncode is not None:  # Python reaped it
+        return "gone"
+    if not _have_unreaped_wait():
+        return "running"
+    try:
+        done = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return "gone"  # reaped by someone else: the number is no longer ours
+    return "running" if done is None else "zombie"
+
+
+def _kill_group(proc: subprocess.Popen) -> bool:  # type: ignore[type-arg]
+    """SIGKILL the probe's own process group, only while the leader still reserves its number.
+
+    Returns whether a signal was sent. After the leader is reaped (here or elsewhere) nothing is
+    signalled: the group number may belong to an unrelated process by then.
+    """
+    if _leader_state(proc) == "gone":
+        return False
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
+    return True
 
 
-def _exited_unreaped(proc: subprocess.Popen, deadline: float) -> bool:  # type: ignore[type-arg]
-    """Wait for the leader to exit without reaping it, so the group id stays reserved.
+def _wait_exited_unreaped(proc: subprocess.Popen, deadline: float) -> str:  # type: ignore[type-arg]
+    """Wait for the leader to exit without reaping it. Returns "zombie", "timeout" or "gone".
 
-    Falls back to a plain wait (reaping) where `waitid(WNOWAIT)` is unavailable,
-    in which case leftover group members are not swept on the success path."""
-    if not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
+    Where `waitid(WNOWAIT)` is unavailable the leader is reaped by a plain wait and "reaped" is
+    returned, so the caller sends no signal afterwards."""
+    if not _have_unreaped_wait():
         try:
             proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
         except subprocess.TimeoutExpired:
-            return False
-        return True
+            return "timeout"
+        return "reaped"
     while True:
-        try:
-            if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
-                return True
-        except ChildProcessError:
-            return True  # already reaped elsewhere
+        state = _leader_state(proc)
+        if state != "running":
+            return state
         if time.monotonic() >= deadline:
-            return False
+            return "timeout"
         time.sleep(0.005)
 
 
 def run_bounded(
-    argv: list[str], *, timeout: float = PROBE_TIMEOUT_SECONDS, env: dict[str, str] | None = None
+    argv: list[str],
+    *,
+    timeout: float = PROBE_TIMEOUT_SECONDS,
+    env: dict[str, str] | None = None,
+    max_output: int = MAX_OUTPUT_BYTES,
 ) -> ProbeResult:
     """Run `argv` with capped capture and one shared deadline. Callers validate the shape first.
     `env` defaults to the strict fixed PROBE_ENV (no HOME).
 
     The child is a session leader, so it and every helper it starts share one
-    process group, and that whole group is killed on timeout, overflow and after
-    a normal exit (a helper that closed its pipes and lingers is swept too).
+    process group, and that whole group is killed on timeout and overflow while the
+    leader is still unreaped. After a normal exit the group is swept only where the exit can
+    be observed without reaping (`waitid(WNOWAIT)`); on a runtime without it (macOS before
+    Python 3.13) a helper that closed its pipes and outlived the leader is left alone, because a
+    signal after the reap could reach an unrelated process.
     """
     try:
         proc = subprocess.Popen(  # noqa: S603 - validated absolute argv list, no shell
@@ -219,13 +278,16 @@ def run_bounded(
         os.set_blocking(stream.fileno(), False)
         sel.register(stream, selectors.EVENT_READ, name)
 
-    def abort(error: str) -> ProbeResult:
-        _kill_group(proc)
-        proc.kill()
-        proc.wait()
+    def close() -> None:
         sel.close()
         proc.stdout.close()  # type: ignore[union-attr]
         proc.stderr.close()  # type: ignore[union-attr]
+
+    def abort(error: str) -> ProbeResult:
+        _kill_group(proc)  # leader not yet waited for: its number still names our group
+        proc.kill()
+        proc.wait()
+        close()
         return _refuse(argv, error)  # every captured byte is dropped here
 
     while sel.get_map():
@@ -242,15 +304,18 @@ def run_bounded(
                 continue
             buf = bufs[key.data]
             buf += chunk
-            if len(buf) > MAX_OUTPUT_BYTES:
+            if len(buf) > max_output:
                 return abort("output-too-large")
-    if not _exited_unreaped(proc, deadline):
+    state = _wait_exited_unreaped(proc, deadline)
+    if state == "timeout":
         return abort("timeout")
-    _kill_group(proc)  # sweep helpers that outlived the leader, before it is reaped
+    if state == "gone":  # the leader was reaped by someone else: its status and group number are not ours
+        close()
+        return _refuse(argv, "reaped-elsewhere")
+    if state == "zombie":
+        _kill_group(proc)  # sweep helpers that outlived the leader, before it is reaped
     proc.wait()
-    sel.close()
-    proc.stdout.close()
-    proc.stderr.close()
+    close()
     return ProbeResult(tuple(argv), proc.returncode, bytes(bufs["out"]), bytes(bufs["err"]))
 
 
@@ -273,10 +338,14 @@ def run_probe(
             return _refuse(argv, "identity-refused")
         if euid == 0:
             return _refuse(argv, "privileged-refused")
+        if platform.machine() != MACHINE_BY_BREW[argv[0]]:
+            return _refuse(argv, "architecture-mismatch")
         if not brew_executable_trusted(argv[0], euid):
             return _refuse(argv, "brew-untrusted-owner")
         home = account_home(euid)
         if home is None:
             return _refuse(argv, "home-undetermined")
         return run_bounded(argv, timeout=timeout, env={**PROBE_ENV, "HOME": home})
+    if argv[0] == DEFAULTS:
+        return run_bounded(argv, timeout=timeout, max_output=EXPORT_MAX_OUTPUT_BYTES)
     return run_bounded(argv, timeout=timeout)

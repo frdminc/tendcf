@@ -1,0 +1,6 @@
+command: /bin/launchctl print gui/501/org.tendcf.spike.drift-probe
+exit: 113
+stdout: launchctl-print-absent.stdout (0 bytes)
+stderr: launchctl-print-absent.stderr (verbatim, two lines, trailing newline)
+host: disposable Tart guest, macOS 27.2 (26B123) arm64, uid 501, the agent not loaded in an existing GUI domain
+source: nix-darwin-spike-wt .spike-local/launchctl-absence/run.log lines 7-9 (service_stdout there is b'domain_exit=0\n' only because the script's independent parent-domain probe also wrote to that stream; the service probe itself wrote nothing to stdout)

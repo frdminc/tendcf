@@ -28,17 +28,22 @@ off. Everything else returns a reason.
 Identity: the selected user's home comes from the account database; `--home`
 is only an assertion that must equal it (otherwise the command is refused
 before any probe). Per-user reads need the observer to be that user. Homebrew
-runs only for a managed cask, as that unprivileged user, from a trusted
-launcher. A LaunchAgents plist is read once through a descriptor chain, capped,
-and a symlink leaf is followed only into `/nix/store` (see `_read_plist`).
-Limits: the plist store path's own directories are resolved by the OS, and a
-`defaults` preference is the user's domain for any host, read type-value-type. Values of type boolean, integer and
-float are shown; strings, lists and attrs appear only as a SHA-256, so owner
-data is not echoed.
+runs only for a managed cask, as that unprivileged user, on a host of the target's
+machine type, from a launch path every component of which is owned by root or that
+user (see `darwin_probes.brew_executable_trusted`). A LaunchAgents plist is read once
+through a descriptor chain, capped, and a symlink leaf is followed only into
+`/nix/store`, each hop opened from a pinned store root with every directory `O_NOFOLLOW`
+(see `_read_leaf`). A `defaults` preference is one typed `export` of the user's domain
+for any host. Values of type boolean, integer and float are shown; strings, lists and
+attrs appear only as a SHA-256, so owner data is not echoed.
+Limits: a generation match is a match of link text, not proof the closure exists; a
+launchctl absence is recognised only in the one captured native form (exit 113); the
+preference read cannot see ByHost, managed or global overrides.
 """
 
 from __future__ import annotations
 
+import datetime
 import errno
 import hashlib
 import json
@@ -50,7 +55,6 @@ from dataclasses import dataclass
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
-from xml.parsers.expat import ExpatError
 
 import rfc8785
 
@@ -78,7 +82,6 @@ _PATH_PART = re.compile(r"[A-Za-z0-9._+@-]{1,255}\Z")
 _CLOSURE_RE = re.compile(r"/nix/store/[0-9a-df-np-sv-z]{32}-darwin-system-[A-Za-z0-9._+-]{1,128}\Z")
 _PROFILE_NAME = re.compile(r"system(-[0-9]{1,9}-link)?\Z")
 _CASK_TOKEN = re.compile(r"[a-z0-9][a-z0-9@._+-]{0,127}\Z")
-_TYPE_LINE = re.compile(r"Type is (boolean|integer|float|string|array|dictionary|date|data)\n?\Z")
 
 # (nix-darwin path under system.defaults) -> (domain, key, type); only what the VM spike proved.
 SUPPORTED_DEFAULTS: dict[tuple[str, ...], tuple[str, str, str]] = {
@@ -122,24 +125,48 @@ def _text(raw: bytes) -> str | None:
         return None
 
 
-def _only_line(raw: bytes) -> str | None:
-    """The one non-empty line of `raw`, stripped; None when there are none or several."""
-    text = _text(raw)
-    if text is None:
+def _decode_plist(raw: bytes) -> Any:
+    """`plistlib.loads` behind one boundary: whatever the parser raises on this input (an
+    unparseable date reaches a bare AttributeError in CPython's XML handler) is "not a plist",
+    never an escape from the observation. Returns the parsed value or None."""
+    try:
+        return plistlib.loads(raw)
+    except Exception:  # noqa: BLE001 - the decode boundary; callers report `unparseable-*`
         return None
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    return lines[0] if len(lines) == 1 else None
+
+
+_PLIST_TYPE = (
+    (bool, "boolean"),  # before int: a bool is an int in Python
+    (int, "integer"),
+    (float, "float"),
+    (str, "string"),
+    (list, "array"),
+    (dict, "dictionary"),
+    (datetime.datetime, "date"),
+    (bytes, "data"),
+)
+
+
+def _plist_type(value: Any) -> str | None:
+    for py, name in _PLIST_TYPE:
+        if isinstance(value, py):
+            return name
+    return None
 
 
 def _defaults(expected: list[dict[str, Any]], runner: Runner, identity_ok: bool) -> list[dict[str, Any]]:
-    """One typed preference per item, from the observing user's own domain (any host).
+    """One typed preference per item: a single `defaults export <domain> -` of the observing
+    user's own domain, whose plist carries each value with its type.
 
-    The type is read before and after the value, and the three must agree, so a
-    value replaced by another type between reads is `changed-during-read`, never
-    certified. Absence is established only by `defaults`' exact message for the
-    exact domain and key queried; every other failure is unverified.
+    There is deliberately no separate type read and value read: three reads cannot show that the
+    middle one saw the same value. The export is the one observation, so nothing is certified from
+    a mixture. Absence of the key from a successfully exported, well-formed domain is the
+    established "unset"; a failed, oversized or malformed export is unverified. The export covers
+    the user's domain for any host (not a ByHost scope) and is read through cfprefsd as `defaults`
+    sees it; it is not a claim about managed or global overrides.
     """
     out = []
+    exported: dict[str, tuple[Any, str | None]] = {}  # domain -> (parsed dict or None, unverified reason)
     for entry in expected:
         path = tuple(entry["path"])
         ident = "system.defaults." + ".".join(path)
@@ -154,42 +181,29 @@ def _defaults(expected: list[dict[str, Any]], runner: Runner, identity_ok: bool)
         if entry["type"] != want_type:
             out.append(_item(ident, "unverified", "expected-type-unsupported"))
             continue
-        typ = runner([DEFAULTS, "read-type", domain, key])
-        if not typ.ok:
-            absent = (
-                typ.error is None
-                and typ.returncode == 1
-                and typ.stdout == b""
-                and _only_line(typ.stderr) == f"The domain/default pair of ({domain}, {key}) does not exist"
-            )
-            out.append(
-                _item(ident, "drifted", "unset", entry["value"]) if absent else _item(ident, "unverified", _probe_failure(typ))
-            )
+        if domain not in exported:
+            res = runner([DEFAULTS, "export", domain, "-"])
+            if not res.ok:
+                exported[domain] = (None, _probe_failure(res))
+            else:
+                data = _decode_plist(res.stdout)
+                exported[domain] = (data, "") if isinstance(data, dict) else (None, "unparseable-export")
+        data, why = exported[domain]
+        if data is None:
+            out.append(_item(ident, "unverified", why))
             continue
-        type_text = _text(typ.stdout)
-        m = _TYPE_LINE.fullmatch(type_text) if type_text is not None else None
-        if m is None:
-            out.append(_item(ident, "unverified", "unparseable-type-output"))
+        if key not in data:
+            out.append(_item(ident, "drifted", "unset", entry["value"]))
             continue
-        observed_type = m.group(1)
-        if observed_type != want_type:
+        value = data[key]
+        observed_type = _plist_type(value)
+        if observed_type is None:
+            out.append(_item(ident, "unverified", "unrecognized-type"))
+        elif observed_type != want_type:
             out.append(_item(ident, "drifted", "type-differs", entry["type"], observed_type))
-            continue
-        val = runner([DEFAULTS, "read", domain, key])
-        if not val.ok:
-            out.append(_item(ident, "unverified", _probe_failure(val)))
-            continue
-        text = (_text(val.stdout) or "").strip().lower()
-        if text not in ("0", "1", "true", "false"):
-            out.append(_item(ident, "unverified", "unparseable-output"))
-            continue
-        again = runner([DEFAULTS, "read-type", domain, key])
-        if not again.ok or again.stdout != typ.stdout:
-            out.append(_item(ident, "unverified", "changed-during-read"))
-            continue
-        observed = text in ("1", "true")
-        same = observed == entry["value"]
-        out.append(_item(ident, "matching" if same else "drifted", "equal" if same else "value-differs", entry["value"], observed))
+        else:
+            same = value == entry["value"]
+            out.append(_item(ident, "matching" if same else "drifted", "equal" if same else "value-differs", entry["value"], value))
     return out
 
 
@@ -347,49 +361,102 @@ def _read_capped(fd: int, cap: int) -> bytes | None:
         chunks.append(chunk)
 
 
-def _read_leaf(dirfd: int, name: str, uid: int) -> tuple[bytes | None, str]:
-    current, via_store, st = name, False, None
-    for _ in range(MAX_LINK_HOPS + 1):
-        try:
-            st = os.stat(current, dir_fd=dirfd, follow_symlinks=False)
-        except FileNotFoundError:
-            return None, "plist-missing"
-        except OSError:
-            return None, "probe-error:plist-stat"
-        if not stat.S_ISLNK(st.st_mode):
-            break
-        try:
-            target = os.readlink(current, dir_fd=dirfd)
-        except OSError:
-            return None, "probe-error:plist-readlink"
-        if not _store_link_ok(target):
-            return None, "probe-error:plist-link-not-in-store"
-        current, via_store = target, True
-    else:
-        return None, "probe-error:plist-link-chain-too-long"
-    if not stat.S_ISREG(st.st_mode):
-        return None, "probe-error:plist-not-a-regular-file"  # never opened: a FIFO or device is not read
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _open_store_parent(target: str, uid: int) -> tuple[int, str] | str:
+    """Open the directory holding `target` by walking down from a pinned store root.
+
+    `target` already passed `_store_link_ok`. The store root is opened once (followed as given, like
+    the home); every further directory is opened relative to the previous descriptor with
+    `O_NOFOLLOW`, so a symlinked store sub-directory is refused, never resolved by the OS. Each
+    directory below the root must be owned by root or `uid` and not group- or world-writable (the
+    root itself is skipped: nix keeps it group-writable and sticky). Returns `(fd, leaf name)` or
+    an unverified reason. The caller owns the descriptor.
+    """
+    parts = target[len(STORE_ROOT) + 1 :].split("/")
     try:
-        fd = os.open(current, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
-    except FileNotFoundError:
-        return None, "plist-missing"
-    except OSError as exc:
-        return None, "probe-error:plist-changed-during-read" if exc.errno == errno.ELOOP else "probe-error:plist-open"
+        fd = os.open(STORE_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return "probe-error:plist-store-root"
     try:
-        opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
-            return None, "probe-error:plist-changed-during-read"
-        if via_store and (opened.st_uid not in (0, uid) or opened.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
-            return None, "probe-error:plist-store-file-owner-or-mode"
-        try:
-            raw = _read_capped(fd, MAX_PLIST_BYTES)
-        except OSError:
-            return None, "probe-error:plist-read"
-        if raw is None:
-            return None, "probe-error:plist-too-large"
-        return raw, ""
+        for part in parts[:-1]:
+            try:
+                nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                return "probe-error:plist-store-path-not-plain" if exc.errno in (errno.ELOOP, errno.ENOTDIR) else "probe-error:plist-store-open"
+            os.close(fd)
+            fd = nxt
+            st = os.fstat(fd)
+            if st.st_uid not in (0, uid) or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                return "probe-error:plist-store-dir-owner-or-mode"
+        keep, fd = fd, -1
+        return keep, parts[-1]
     finally:
-        os.close(fd)
+        if fd != -1:
+            os.close(fd)
+
+
+def _read_leaf(dirfd: int, name: str, uid: int) -> tuple[bytes | None, str]:
+    """Inspect `name` in `dirfd`; follow a symlink only under the store-link policy; read once.
+
+    A link leaf (at most `MAX_LINK_HOPS` hops) must name an absolute `/nix/store/...` path, and
+    each hop is opened from a pinned store root (`_open_store_parent`) with every directory
+    `O_NOFOLLOW`. Absence is "missing" only for the first name in the observed directory. A store
+    target that has disappeared, or a leaf that vanishes between the inspection and the open, is
+    an observation that changed under us and is unverified, never drift.
+    """
+    held: list[int] = []
+    try:
+        cur_fd, cur_name, via_store = dirfd, name, False
+        st = None
+        for _ in range(MAX_LINK_HOPS + 1):
+            try:
+                st = os.stat(cur_name, dir_fd=cur_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return (None, "probe-error:plist-link-target-missing") if via_store else (None, "plist-missing")
+            except OSError:
+                return None, "probe-error:plist-stat"
+            if not stat.S_ISLNK(st.st_mode):
+                break
+            try:
+                target = os.readlink(cur_name, dir_fd=cur_fd)
+            except OSError:
+                return None, "probe-error:plist-readlink"
+            if not _store_link_ok(target):
+                return None, "probe-error:plist-link-not-in-store"
+            opened = _open_store_parent(target, uid)
+            if isinstance(opened, str):
+                return None, opened
+            cur_fd, cur_name = opened
+            held.append(cur_fd)
+            via_store = True
+        else:
+            return None, "probe-error:plist-link-chain-too-long"
+        if not stat.S_ISREG(st.st_mode):
+            return None, "probe-error:plist-not-a-regular-file"  # never opened: a FIFO or device is not read
+        try:
+            fd = os.open(cur_name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur_fd)
+        except OSError:  # vanished or replaced after the inspection: the identity is uncertain
+            return None, "probe-error:plist-changed-during-read"
+        try:
+            opened_st = os.fstat(fd)
+            if not stat.S_ISREG(opened_st.st_mode) or (opened_st.st_dev, opened_st.st_ino) != (st.st_dev, st.st_ino):
+                return None, "probe-error:plist-changed-during-read"
+            if via_store and (opened_st.st_uid not in (0, uid) or opened_st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+                return None, "probe-error:plist-store-file-owner-or-mode"
+            try:
+                raw = _read_capped(fd, MAX_PLIST_BYTES)
+            except OSError:
+                return None, "probe-error:plist-read"
+            if raw is None:
+                return None, "probe-error:plist-too-large"
+            return raw, ""
+        finally:
+            os.close(fd)
+    finally:
+        for h in held:
+            os.close(h)
 
 
 def _read_plist(root: str, parts: tuple[str, ...], name: str, uid: int) -> tuple[bytes | None, str]:
@@ -420,9 +487,6 @@ def _read_plist(root: str, parts: tuple[str, ...], name: str, uid: int) -> tuple
         os.close(fd)
 
 
-_PLIST_FAULTS = (plistlib.InvalidFileException, ExpatError, ValueError, OverflowError, RecursionError)
-
-
 def _plist_problems(data: dict[Any, Any], agent: Mapping[str, Any], raw: bytes) -> list[str]:
     problems = []
     if not (type(data.get("Label")) is str and data["Label"] == agent["label"]):
@@ -446,16 +510,26 @@ def _plist_problems(data: dict[Any, Any], agent: Mapping[str, Any], raw: bytes) 
     return problems
 
 
+# `launchctl print gui/<uid>/<label>` for a label not loaded in an existing GUI domain, captured
+# verbatim on the intended guest (macOS 27.2, tests/data/darwin_drift/launchctl-print-absent.*):
+# exit 113, empty stdout, stderr exactly these two lines, ending in a newline.
+LAUNCHCTL_ABSENT_EXIT = 113
+
+
 def _registration(reg: ProbeResult, uid: int, label: str) -> tuple[str, str]:
-    """`launchctl print gui/<uid>/<label>`: absence and a missing GUI session are
-    recognised only by launchctl's own message for this exact uid and label."""
+    """`launchctl print gui/<uid>/<label>`. Absence is recognised only as the whole of launchctl's
+    own verdict for this exact uid and label: the supported exit status, an empty stdout and the
+    exact two-line stderr. A missing GUI domain is the same shape for the domain and stays unverified.
+    Every other failure (permission, another label or uid, an extra or reordered line, another
+    exit status, an unknown variant) is unverified, never drift."""
     if reg.ok:
         return "matching", "registered"
-    if reg.error is None and reg.returncode not in (None, 0):
-        lines = [x.strip() for x in (_text(reg.stdout + reg.stderr) or "").splitlines() if x.strip()]
-        if lines == [f'Could not find service "{label}" in domain for user gui: {uid}']:
+    if reg.error is None and reg.returncode is not None and reg.stdout == b"":
+        if reg.returncode == LAUNCHCTL_ABSENT_EXIT and reg.stderr == (
+            f'Bad request.\nCould not find service "{label}" in domain for user gui: {uid}\n'.encode()
+        ):
             return "drifted", "not-registered"
-        if sorted(lines) == sorted(["Bad request.", f"Could not find domain for user gui: {uid}"]):
+        if reg.stderr == f"Bad request.\nCould not find domain for user gui: {uid}\n".encode():
             return "unverified", "no-gui-session"
     return "unverified", _probe_failure(reg)
 
@@ -483,10 +557,7 @@ def _agents(
         if raw is None:
             out.append(_item(f"{base}:plist", "drifted" if why == "plist-missing" else "unverified", why))
         else:
-            try:
-                data = plistlib.loads(raw)
-            except _PLIST_FAULTS:
-                data = None
+            data = _decode_plist(raw)
             if not isinstance(data, dict):
                 out.append(_item(f"{base}:plist", "unverified", "unparseable-plist"))
             else:
@@ -553,27 +624,53 @@ def _unrecognized_link(text: str) -> dict[str, Any]:
     }
 
 
+def _next_link_path(current: str, text: str) -> str | None:
+    """Where link text read from `current` points, or None for an unsupported spelling.
+
+    An absolute text is itself (normalised only); a relative text is resolved against the
+    directory containing the link just read, and only a bare sibling name is supported (no `/`,
+    `.`, `..`)."""
+    if not text or "\x00" in text:
+        return None
+    if text.startswith("/"):
+        return text if os.path.normpath(text) == text else None
+    if "/" in text or text in (".", ".."):
+        return None
+    return os.path.join(os.path.dirname(current), text)
+
+
 def _generation(closure: str, link: str) -> dict[str, Any]:
-    """The active closure. Only a store closure path, directly or through the
-    `system` profile links, is recognised; any other link text is hashed, not shown."""
+    """The active closure, as the terminal link text says. The recognised layouts are the link
+    naming a store closure directly, or naming a `system`/`system-N-link` entry of the system
+    profile directory (absolutely, or as a bare sibling name relative to the directory of the link
+    that names it) whose own link finally names the closure. Any other text is hashed, not shown.
+
+    A match here is a match of the link's spelling to the expected closure path; it does not
+    show that the closure exists or is complete in the store."""
+    current = link
     try:
-        text = os.readlink(link)
+        text = os.readlink(current)
     except FileNotFoundError:
         return _item("generation", "unverified", "no-active-generation-link")
     except OSError:
         return _item("generation", "unverified", "probe-error:readlink")
     for _ in range(MAX_LINK_HOPS):
-        if _CLOSURE_RE.fullmatch(text):
-            same = text == closure
-            return {**_item("generation", "matching" if same else "drifted", "equal" if same else "closure-differs"), "expected": closure, "observed": text}
-        if _PROFILE_NAME.fullmatch(text):
-            step = os.path.join(SYSTEM_PROFILE_DIR, text)
-        elif os.path.dirname(text) == SYSTEM_PROFILE_DIR and _PROFILE_NAME.fullmatch(os.path.basename(text)):
-            step = text
-        else:
+        step = _next_link_path(current, text)
+        if step is None:
             return _unrecognized_link(text)
+        if _CLOSURE_RE.fullmatch(step):
+            same = step == closure
+            return {
+                **_item("generation", "matching" if same else "drifted", "equal" if same else "closure-differs"),
+                "expected": closure,
+                "observed": step,
+                "basis": "link-text",
+            }
+        if not (os.path.dirname(step) == SYSTEM_PROFILE_DIR and _PROFILE_NAME.fullmatch(os.path.basename(step))):
+            return _unrecognized_link(text)
+        current = step
         try:
-            text = os.readlink(step)
+            text = os.readlink(current)
         except FileNotFoundError:
             return _item("generation", "unverified", "no-active-generation-link")
         except OSError:

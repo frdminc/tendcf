@@ -3,9 +3,12 @@ an observation error (probe could not establish state); neither is ever clean.""
 
 from __future__ import annotations
 
+import functools
 import json
 import os
+import platform
 import plistlib
+import stat
 import subprocess
 from pathlib import Path
 
@@ -22,6 +25,14 @@ DATA = Path(__file__).resolve().parent / "data" / "darwin_drift"
 HID = (DATA / "hidutil-mapped.txt").read_bytes()  # real macOS 27.2 VM stdout: 5 populated + 2 null records
 CLEARED = (DATA / "hidutil-cleared.txt").read_bytes()  # same host after clearing: 5 "(\n)" + 2 null
 UID = 501
+NATIVE_ABSENT_ERR = (DATA / "launchctl-print-absent.stderr").read_bytes()  # verbatim, from the intended guest
+NATIVE_ABSENT_OUT = (DATA / "launchctl-print-absent.stdout").read_bytes()
+NATIVE_ABSENT_EXIT = 113
+
+
+def dock(value=True, **more):
+    """What `defaults export com.apple.dock -` prints: one plist, every value typed."""
+    return plistlib.dumps({"autohide": value, "orientation": "bottom", **more})
 
 
 def res(argv, out=b"", err=b"", rc=0, error=None):
@@ -33,8 +44,7 @@ class Host:
 
     def __init__(self, **over):
         self.answers = {
-            "read-type": (b"Type is boolean\n", b"", 0),
-            "read": (b"1\n", b"", 0),
+            "defaults": (dock(True), b"", 0),
             "hidutil": (HID, b"", 0),
             "launchctl": (b"service = ...\n", b"", 0),
             "brew": (b"rectangle\nother\n", b"", 0),
@@ -45,8 +55,7 @@ class Host:
 
     def __call__(self, argv):
         self.calls.append(list(argv))
-        key = argv[1] if argv[1] in ("read-type", "read") else os.path.basename(argv[0])
-        out, err, rc = self.answers[key]
+        out, err, rc = self.answers[os.path.basename(argv[0])]
         if isinstance(out, str):
             return res(argv, error=out)
         return res(argv, out, err, rc)
@@ -88,7 +97,7 @@ def test_clean_only_when_every_probe_established_equal(world):
 
 
 def test_drift_is_established_difference_per_family_and_independent_of_generation(world):
-    host = Host(read=(b"0\n", b"", 0), brew=(b"other\n", b"", 0), hidutil=(CLEARED, b"", 0))
+    host = Host(defaults=(dock(False), b"", 0), brew=(b"other\n", b"", 0), hidutil=(CLEARED, b"", 0))
     r = observe(world, host)
     s = statuses(r)
     assert r["state"] == "drifted"
@@ -102,13 +111,13 @@ def test_drift_is_established_difference_per_family_and_independent_of_generatio
 
 
 def test_unset_is_drift_but_a_failed_probe_is_unverified_never_clean(world):
-    unset = observe(world, Host(**{"read-type": (b"", b"The domain/default pair of (com.apple.dock, autohide) does not exist\n", 1)}))
+    unset = observe(world, Host(defaults=(plistlib.dumps({"orientation": "left"}), b"", 0)))  # exported, key absent
     assert statuses(unset)["system.defaults.dock.autohide"] == ("drifted", "unset")
     for answers, key, reason in (
-        ({"read-type": ("timeout", b"", 0)}, "system.defaults.dock.autohide", "probe-error:timeout"),
+        ({"defaults": ("timeout", b"", 0)}, "system.defaults.dock.autohide", "probe-error:timeout"),
         ({"brew": ("executable-missing", b"", 0)}, "homebrew.casks.rectangle", "probe-error:executable-missing"),
         ({"hidutil": (b"garbage", b"", 0)}, "system.keyboard.userKeyMapping", "unparseable-output"),
-        ({"read": (b"maybe\n", b"", 0)}, "system.defaults.dock.autohide", "unparseable-output"),
+        ({"defaults": (b"maybe", b"", 0)}, "system.defaults.dock.autohide", "unparseable-export"),
     ):
         r = observe(world, Host(**answers))
         assert statuses(r)[key] == ("unverified", reason) and r["state"] == "unverified", key
@@ -118,13 +127,8 @@ def test_gui_session_missing_vs_service_missing_vs_registered(world):
     k = "launchd.agents:user-agent:org.tendcf.spike.drift-probe:registration"
     no_gui = observe(world, Host(launchctl=(b"", b"Bad request.\nCould not find domain for user gui: 501\n", 113)))
     assert statuses(no_gui)[k] == ("unverified", "no-gui-session") and no_gui["state"] == "unverified"
-    gone = observe(world, Host(launchctl=(b"", b'Could not find service "org.tendcf.spike.drift-probe" in domain for user gui: 501\n', 113)))
+    gone = observe(world, Host(launchctl=(NATIVE_ABSENT_OUT, NATIVE_ABSENT_ERR, NATIVE_ABSENT_EXIT)))
     assert statuses(gone)[k] == ("drifted", "not-registered")
-    for blob in (b'Could not find service "x" in domain for user gui: 501\n',  # another label
-                 b'Could not find service "org.tendcf.spike.drift-probe" in domain for user gui: 502\n',  # another uid
-                 b'Operation not permitted. Could not find service "org.tendcf.spike.drift-probe"\n'):
-        r = observe(world, Host(launchctl=(b"", blob, 113)))
-        assert statuses(r)[k][0] == "unverified", blob
 
 
 def test_plist_content_missing_and_unparseable(world):
@@ -163,7 +167,7 @@ def test_report_carries_no_raw_probe_output_or_private_strings(world):
     e = evaluation_for(t)
     e["families"]["system.defaults"].append({"path": ["dock", "wvous-secret"], "value": "OWNER-SECRET-TEXT"})
     p = plan(world["tmp"], t, e, world["flake"])
-    host = Host(**{"read": (b"1\n", b"OWNER-SECRET-TEXT", 0)})
+    host = Host(defaults=(dock(True), b"OWNER-SECRET-TEXT", 0))
     text = dd.report_json(dd.observe_drift(p, uid=UID, home=world["home"], runner=host, euid=UID, generation_link=world["link"]))
     assert "OWNER-SECRET-TEXT" not in text and "stdout_sha256" in text
 
@@ -173,6 +177,11 @@ def test_probe_runner_accepts_only_exact_fixed_read_only_shapes(tmp_path):
     for bad in (
         ["/bin/echo", "x"],
         ["defaults", "read", "a", "b"],
+        [pr.DEFAULTS, "read", "a", "b"],  # the separate type and value reads are gone
+        [pr.DEFAULTS, "read-type", "a", "b"],
+        [pr.DEFAULTS, "export", "a", "/tmp/out.plist"],  # export to a file is a write
+        [pr.DEFAULTS, "export", "a"],
+        [pr.DEFAULTS, "export", "a", "-", "b"],
         ["/usr/bin/defaults", "write", "a", "b"],
         [H, "property", "--set", "{}"],
         [H, "property", "--get", "UserKeyMapping", "--set", "{\"UserKeyMapping\":[]}"],  # write hidden later
@@ -188,7 +197,7 @@ def test_probe_runner_accepts_only_exact_fixed_read_only_shapes(tmp_path):
         [pr.LAUNCHCTL, "print", "gui/501/a b"],
     ):
         assert pr.run_probe(bad).error == "not-allowed", bad
-    assert pr.probe_shape_ok([pr.DEFAULTS, "read-type", "com.apple.dock", "autohide"])
+    assert pr.probe_shape_ok([pr.DEFAULTS, "export", "com.apple.dock", "-"])
     assert pr.probe_shape_ok([H, "property", "--get", "UserKeyMapping"])
     assert pr.probe_shape_ok([pr.LAUNCHCTL, "print", "gui/501/org.tendcf.spike.drift-probe"])
     assert pr.probe_shape_ok(["/opt/homebrew/bin/brew", "list", "--cask"])
@@ -335,7 +344,7 @@ def test_cli_exit_codes_distinguish_clean_drift_and_unverified(world, monkeypatc
         return code
 
     assert run(Host()) == 0 and seen["out"]["state"] == "clean"
-    assert run(Host(read=(b"0\n", b"", 0))) == 1 and seen["out"]["state"] == "drifted"
+    assert run(Host(defaults=(dock(False), b"", 0))) == 1 and seen["out"]["state"] == "drifted"
     assert run(Host(brew=("timeout", b"", 0))) == 3 and seen["out"]["state"] == "unverified"
     wrong = argv.copy()
     wrong[wrong.index("--target-id") + 1] = "someone-else"
@@ -363,6 +372,23 @@ printf 'rectangle\\n'
 """
 
 
+def lenient_lstat(*roots):
+    """Directories above the test's tmp dir (a world-writable /tmp on Linux) are not what these
+    tests are about: report them as plain 0755 directories owned by the caller."""
+    ancestors = set()
+    for root in roots:
+        for r in (str(root), os.path.realpath(root)):
+            parts = [p for p in r.split("/") if p]
+            ancestors |= {"/" + "/".join(parts[:i]) for i in range(len(parts))}
+
+    def fake(path):
+        if path in ancestors:
+            return os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 1, os.geteuid(), 0, 0, 0, 0, 0))
+        return os.lstat(path)
+
+    return fake
+
+
 @pytest.fixture
 def fake_brew(tmp_path, monkeypatch):
     f = tmp_path / "brew"
@@ -370,7 +396,12 @@ def fake_brew(tmp_path, monkeypatch):
     f.chmod(0o755)
     monkeypatch.setattr(pr, "BREW_PATHS", frozenset({str(f)}))
     monkeypatch.setattr(pr, "BREW_BY_SYSTEM", {"aarch64-darwin": str(f), "x86_64-darwin": str(f)})
+    monkeypatch.setattr(pr, "MACHINE_BY_BREW", {str(f): platform.machine()})
     monkeypatch.setattr(dd, "BREW_BY_SYSTEM", pr.BREW_BY_SYSTEM)
+    monkeypatch.setattr(
+        pr, "brew_executable_trusted",
+        functools.partial(pr.brew_executable_trusted, lstat=lenient_lstat(tmp_path)),
+    )
     return str(f)
 
 
@@ -549,6 +580,58 @@ def test_probe_level_guard_refuses_unspecified_wrong_and_untrusted_brew(fake_bre
     assert pr.run_probe([fake_brew, "list", "--cask"], expected_uid=os.geteuid()).error == "brew-untrusted-owner"
 
 
+def test_brew_is_refused_on_a_host_of_the_other_machine_type(fake_brew, monkeypatch):
+    other = "x86_64" if platform.machine() != "x86_64" else "arm64"
+    monkeypatch.setattr(pr, "MACHINE_BY_BREW", {fake_brew: other})
+    r = pr.run_probe([fake_brew, "list", "--cask"], expected_uid=os.geteuid())
+    assert r.error == "architecture-mismatch" and r.returncode is None
+    assert pr.MACHINE_BY_BREW is not None and set(pr.BREW_BY_SYSTEM) == {"aarch64-darwin", "x86_64-darwin"}
+
+
+def fake_tree(entries):
+    """lstat over a table {path: (kind, uid, gid, perm)}; realpath is the identity unless linked."""
+    def lstat(path):
+        if path not in entries:
+            raise FileNotFoundError(path)
+        kind, uid, gid, perm = entries[path]
+        mode = {"d": stat.S_IFDIR, "f": stat.S_IFREG, "l": stat.S_IFLNK}[kind] | perm
+        return os.stat_result((mode, 0, 0, 1, uid, gid, 0, 0, 0, 0))
+    return lstat
+
+
+HB = {  # a typical Apple-silicon Homebrew prefix owned by uid 501, group admin (80)
+    "/": ("d", 0, 0, 0o755), "/opt": ("d", 0, 0, 0o755),
+    "/opt/homebrew": ("d", 501, 80, 0o775), "/opt/homebrew/bin": ("d", 501, 80, 0o775),
+    "/opt/homebrew/bin/brew": ("f", 501, 80, 0o755),
+}
+
+
+def trusted(entries, uid=501, path="/opt/homebrew/bin/brew", real=None):
+    return pr.brew_executable_trusted(path, uid, lstat=fake_tree(entries), realpath=lambda p: real or p)
+
+
+def test_brew_ownership_rule_covers_every_component_of_the_launch_path():
+    assert trusted(HB)  # owner uid, group admin may write
+    assert not trusted(HB, uid=502)  # another unprivileged user's prefix: its owner could change the code
+    for path, entry in (
+        ("/opt", ("d", 502, 0, 0o755)),  # an ancestor owned by someone else
+        ("/opt/homebrew", ("d", 501, 20, 0o775)),  # group-writable, but not the admin group
+        ("/opt/homebrew/bin", ("d", 501, 80, 0o777)),  # world-writable parent
+        ("/opt/homebrew/bin/brew", ("f", 501, 20, 0o775)),  # group-writable launcher, wrong group
+        ("/opt/homebrew/bin/brew", ("d", 501, 80, 0o755)),  # not a regular file
+    ):
+        assert not trusted({**HB, path: entry}), path
+    # the launcher is a symlink into the repository clone: the link and the real file are both checked
+    linked = {**HB, "/opt/homebrew/bin/brew": ("l", 501, 80, 0o755), "/opt/homebrew/Homebrew": ("d", 501, 80, 0o755),
+              "/opt/homebrew/Homebrew/bin": ("d", 501, 80, 0o755), "/opt/homebrew/Homebrew/bin/brew": ("f", 501, 80, 0o755)}
+    real = "/opt/homebrew/Homebrew/bin/brew"
+    assert trusted(linked, real=real)
+    assert not trusted({**linked, real: ("f", 502, 80, 0o755)}, real=real)  # the target owned by another user
+    assert not trusted({**linked, "/opt/homebrew/Homebrew/bin": ("d", 502, 80, 0o755)}, real=real)
+    assert not trusted({**linked, "/opt/homebrew/bin/brew": ("l", 502, 80, 0o755)}, real=real)  # the link itself
+    assert not trusted({k: v for k, v in HB.items() if k != "/opt/homebrew/bin"})  # an unreadable component
+
+
 # 3. descriptor-backed bounded plist read under the store-link policy
 def test_plist_read_is_capped_on_the_descriptor_and_never_by_pathname(world, monkeypatch):
     monkeypatch.setattr(dd, "MAX_PLIST_BYTES", 64)
@@ -592,23 +675,70 @@ def test_plist_fifo_directory_and_foreign_links_are_unverified_not_read(world, t
     assert statuses(observe(world, Host()))[PLIST_K] == ("unverified", "probe-error:plist-path-not-plain")
 
 
-def test_plist_store_link_is_followed_under_the_policy(world, tmp_path, monkeypatch):
+def make_store(tmp_path, monkeypatch, world, body=None):
     store = tmp_path / "store"
     entry = store / ("a" * 32 + "-launchd-agent")
     entry.mkdir(parents=True)
     monkeypatch.setattr(dd, "STORE_ROOT", str(store))
     real = entry / f"{LABEL}.plist"
-    real.write_bytes(plistlib.dumps({"Label": LABEL, "ProgramArguments": ["/usr/bin/true"], "RunAtLoad": False}))
+    real.write_bytes(body or plistlib.dumps({"Label": LABEL, "ProgramArguments": ["/usr/bin/true"], "RunAtLoad": False}))
+    os.chmod(real, 0o644)
     path = world["home"] / "Library" / "LaunchAgents" / f"{LABEL}.plist"
     path.unlink()
     path.symlink_to(real)
-    args = (str(world["home"]), ("Library", "LaunchAgents"), f"{LABEL}.plist")
-    os.chmod(real, 0o644)
+    return store, entry, real, (str(world["home"]), ("Library", "LaunchAgents"), f"{LABEL}.plist")
+
+
+def test_plist_store_link_is_followed_under_the_policy(world, tmp_path, monkeypatch):
+    store, entry, real, args = make_store(tmp_path, monkeypatch, world)
     assert dd._read_plist(*args, os.geteuid())[1] == ""  # owned by the intended user, immutable mode
     if os.geteuid() != 0:
-        assert dd._read_plist(*args, os.geteuid() + 1)[1] == "probe-error:plist-store-file-owner-or-mode"  # foreign owner
+        assert dd._read_plist(*args, os.geteuid() + 1) == (None, "probe-error:plist-store-dir-owner-or-mode")  # foreign owner
     os.chmod(real, 0o666)  # a store file others can write is not immutable
     assert dd._read_plist(*args, os.geteuid())[1] == "probe-error:plist-store-file-owner-or-mode"
+
+
+def test_store_walk_refuses_a_symlinked_store_directory_and_a_writable_one(world, tmp_path, monkeypatch):
+    store, entry, real, args = make_store(tmp_path, monkeypatch, world)
+    # a sub-directory of the entry that is itself a symlink out of the store
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / f"{LABEL}.plist").write_bytes(plistlib.dumps({"Label": LABEL}))
+    (entry / "Library").symlink_to(outside)
+    link = world["home"] / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+    link.unlink()
+    link.symlink_to(str(entry / "Library" / f"{LABEL}.plist"))
+    assert dd._read_plist(*args, os.geteuid()) == (None, "probe-error:plist-store-path-not-plain")
+    # a symlinked ENTRY directory directly under the store root is refused the same way
+    link.unlink()
+    (store / ("b" * 32 + "-evil")).symlink_to(outside)
+    link.symlink_to(str(store / ("b" * 32 + "-evil") / f"{LABEL}.plist"))
+    assert dd._read_plist(*args, os.geteuid()) == (None, "probe-error:plist-store-path-not-plain")
+    # a group-writable store directory is not immutable
+    link.unlink()
+    link.symlink_to(str(entry / f"{LABEL}.plist"))
+    os.chmod(entry, 0o775)
+    assert dd._read_plist(*args, os.geteuid()) == (None, "probe-error:plist-store-dir-owner-or-mode")
+
+
+def test_a_leaf_that_vanishes_after_the_inspection_is_unverified_never_missing(world, monkeypatch):
+    real_open = os.open
+    path = world["home"] / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+
+    def vanishing(name, flags, *a, **k):
+        if name == path.name and flags & os.O_NONBLOCK:
+            path.unlink()  # replaced between the stat and the open
+        return real_open(name, flags, *a, **k)
+
+    monkeypatch.setattr(dd.os, "open", vanishing)
+    got = statuses(observe(world, Host()))[PLIST_K]
+    assert got == ("unverified", "probe-error:plist-changed-during-read")
+
+
+def test_a_dangling_store_link_is_unverified_not_a_definitive_missing_file(world, tmp_path, monkeypatch):
+    store, entry, real, args = make_store(tmp_path, monkeypatch, world)
+    real.unlink()
+    assert dd._read_plist(*args, os.geteuid()) == (None, "probe-error:plist-link-target-missing")
 
 
 # 4. plist types and malformed XML
@@ -634,24 +764,75 @@ def test_recognized_but_truncated_xml_is_unverified_and_other_observations_survi
     assert statuses(r)[REG_K] == ("matching", "registered") and statuses(r)["homebrew.casks.rectangle"][0] == "matching"
 
 
+BAD_DATE_PLIST = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>Label</key><string>' + LABEL.encode()
+    + b'</string><key>When</key><date>not-a-date</date></dict></plist>'
+)
+
+
+def test_a_malformed_plist_date_is_unverified_and_never_aborts_the_report(world, monkeypatch):
+    path = world["home"] / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+    path.write_bytes(BAD_DATE_PLIST)
+    r = observe(world, Host())  # whatever the installed parser raises on this input
+    assert statuses(r)[PLIST_K] == ("unverified", "unparseable-plist")
+    assert statuses(r)[REG_K] == ("matching", "registered") and statuses(r)["homebrew.casks.rectangle"][0] == "matching"
+    json.loads(dd.report_json(r))
+    # and for every exception type the parser could raise, as CPython's date handler does (AttributeError)
+    path.write_bytes(plistlib.dumps({"Label": LABEL}))
+    for exc in (AttributeError("groupdict"), KeyError("x"), IndexError("y"), TypeError("z")):
+        monkeypatch.setattr(dd.plistlib, "loads", lambda raw, e=exc: (_ for _ in ()).throw(e))
+        r = observe(world, Host())
+        assert statuses(r)[PLIST_K] == ("unverified", "unparseable-plist"), exc
+        assert statuses(r)[REG_K][0] == "matching"
+    # the same boundary guards the preference export
+    r = observe(world, Host())
+    assert statuses(r)["system.defaults.dock.autohide"] == ("unverified", "unparseable-export")
+
+
 # 5. typed preference and registration evidence
-class FlippingHost(Host):
-    def __call__(self, argv):
-        if argv[1] == "read-type" and sum(c[1] == "read-type" for c in self.calls) == 1:
-            self.calls.append(list(argv))
-            return res(argv, b"Type is string\n")
-        return super().__call__(argv)
+DOCK_K = "system.defaults.dock.autohide"
 
 
-def test_typed_preference_requires_recognized_stable_exact_evidence(world):
-    k = "system.defaults.dock.autohide"
-    assert statuses(observe(world, Host(**{"read-type": (b"Type is string\n", b"", 0)})))[k][1] == "type-differs"
-    for out in (b"", b"Type is\n", b"Type is mystery\n", b"\xff", b"Type is boolean\nextra\n"):
-        assert statuses(observe(world, Host(**{"read-type": (out, b"", 0)})))[k] == ("unverified", "unparseable-type-output"), out
-    assert statuses(observe(world, FlippingHost()))[k] == ("unverified", "changed-during-read")
-    msg = b"The domain/default pair of (com.apple.dock, autohide) does not exist\n"
-    for err, rc in ((b"Permission denied; does not exist\n", 1), (msg.replace(b"autohide", b"other"), 1), (msg, 2), (msg + b"extra\n", 1)):
-        assert statuses(observe(world, Host(**{"read-type": (b"", err, rc)})))[k][0] == "unverified", (err, rc)
+def test_the_preference_is_one_typed_export_never_separate_type_and_value_reads(world):
+    host = Host()
+    r = observe(world, host)
+    assert [c for c in host.calls if c[0] == pr.DEFAULTS] == [[pr.DEFAULTS, "export", "com.apple.dock", "-"]]
+    assert statuses(r)[DOCK_K] == ("matching", "equal")
+    # the sequence a three-read scheme certified as "stable boolean true" is simply not observable:
+    # whatever one export says is the one answer, with its own type
+    for value, want in ((plistlib.dumps({"autohide": "1"}), ("drifted", "type-differs")),
+                        (plistlib.dumps({"autohide": 1}), ("drifted", "type-differs")),
+                        (plistlib.dumps({"autohide": 1.0}), ("drifted", "type-differs")),
+                        (plistlib.dumps({"autohide": False}), ("drifted", "value-differs")),
+                        (plistlib.dumps({"autohide": True}), ("matching", "equal"))):
+        assert statuses(observe(world, Host(defaults=(value, b"", 0))))[DOCK_K] == want, value
+
+
+def test_preference_export_failures_and_oddities_are_unverified_never_unset_or_drift(world):
+    for answer, reason in (
+        ((b"", b"The domain/default pair of (com.apple.dock, autohide) does not exist\n", 1), "probe-error:exit-1"),
+        ((b"", b"Permission denied\n", 1), "probe-error:exit-1"),
+        (("timeout", b"", 0), "probe-error:timeout"),
+        (("output-too-large", b"", 0), "probe-error:output-too-large"),
+        ((b"", b"", 0), "unparseable-export"),
+        ((b"not a plist", b"", 0), "unparseable-export"),
+        ((plistlib.dumps(["autohide"]), b"", 0), "unparseable-export"),  # a plist, but not a domain dictionary
+    ):
+        r = observe(world, Host(defaults=answer))
+        assert statuses(r)[DOCK_K] == ("unverified", reason), answer
+        assert r["state"] == "unverified"
+    # a successfully exported domain that lacks the key IS the established absence (also an empty domain)
+    assert statuses(observe(world, Host(defaults=(plistlib.dumps({}), b"", 0))))[DOCK_K] == ("drifted", "unset")
+    assert statuses(observe(world, Host(defaults=(plistlib.dumps({"autohide": b"x"}), b"", 0))))[DOCK_K] == ("drifted", "type-differs")
+
+
+def test_the_defaults_probe_gets_a_larger_cap_than_other_probes(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(pr, "run_bounded", lambda argv, **kw: seen.setdefault(argv[0], kw) or res(argv))
+    pr.run_probe([pr.DEFAULTS, "export", "com.apple.dock", "-"])
+    pr.run_probe([pr.HIDUTIL, "property", "--get", "UserKeyMapping"])
+    assert seen[pr.DEFAULTS]["max_output"] == pr.EXPORT_MAX_OUTPUT_BYTES > pr.MAX_OUTPUT_BYTES
+    assert "max_output" not in seen[pr.HIDUTIL]
 
 
 # 6. Homebrew inventory grammar
@@ -698,6 +879,84 @@ def test_helper_processes_of_the_probe_group_do_not_outlive_it(tmp_path, monkeyp
     assert gone_within(pid), "the helper outlived the probe"
 
 
+class SignalLog:
+    """Records every killpg and every reap of the probe leader, in order, and refuses to signal a
+    group number that is not provably the probe's own. Nothing here can reach an unrelated process."""
+
+    def __init__(self, monkeypatch):
+        self.events = []
+        real_killpg, real_wait = os.killpg, subprocess.Popen.wait
+        log = self
+
+        def killpg(pgid, sig):
+            log.events.append(("killpg", pgid))
+            return real_killpg(pgid, sig)  # only ever the probe's own, still-unreaped group
+
+        def wait(proc, timeout=None):
+            log.events.append(("reap", proc.pid))
+            return real_wait(proc, timeout)
+
+        monkeypatch.setattr(pr.os, "killpg", killpg)
+        monkeypatch.setattr(subprocess.Popen, "wait", wait)
+
+    def names(self):
+        return [e[0] for e in self.events]
+
+
+def test_group_is_signalled_only_before_the_leader_is_reaped_where_waitid_exists(tmp_path, monkeypatch):
+    if not pr._have_unreaped_wait():
+        pytest.skip("no waitid(WNOWAIT) on this runtime; the fallback test covers it")
+    log = SignalLog(monkeypatch)
+    ok = pr.run_bounded([script(tmp_path, "printf done")])
+    assert ok.ok and ok.stdout == b"done"
+    assert log.names() == ["killpg", "reap"]  # swept while the exit is still unreaped
+    log.events.clear()
+    slow = pr.run_bounded([script(tmp_path, "sleep 30")], timeout=0.4)
+    assert slow.error == "timeout" and log.names() == ["killpg", "reap"]  # timeout: kill first, then reap
+
+
+def test_without_waitid_nothing_is_signalled_after_the_reap(tmp_path, monkeypatch):
+    """macOS Python < 3.13 has no waitid/WNOWAIT: the plain wait reaps, so no group signal may follow."""
+    monkeypatch.delattr(pr.os, "waitid", raising=False)
+    monkeypatch.delattr(pr.os, "WNOWAIT", raising=False)
+    assert not pr._have_unreaped_wait()
+    log = SignalLog(monkeypatch)
+    ok = pr.run_bounded([script(tmp_path, "printf done")])
+    assert ok.ok and ok.stdout == b"done" and set(log.names()) == {"reap"}  # reaped, and no killpg at all
+    log.events.clear()
+    slow = pr.run_bounded([script(tmp_path, "sleep 30")], timeout=0.4)  # leader unreaped here: the kill is safe
+    assert slow.error == "timeout" and log.names() == ["killpg", "reap"]
+    log.events.clear()
+    big = pr.run_bounded([script(tmp_path, f"head -c {pr.MAX_OUTPUT_BYTES * 8} /dev/zero")])
+    assert big.error == "output-too-large" and log.names() == ["killpg", "reap"]
+
+
+def test_a_leader_reaped_elsewhere_is_never_signalled_and_is_reported(tmp_path, monkeypatch):
+    if not pr._have_unreaped_wait():
+        pytest.skip("needs waitid")
+    log = SignalLog(monkeypatch)
+    real = os.waitid
+
+    def gone(idtype, pid, options):
+        raise ChildProcessError  # someone else already reaped the child
+
+    monkeypatch.setattr(pr.os, "waitid", gone)
+    r = pr.run_bounded([script(tmp_path, "printf x")])
+    assert r.error == "reaped-elsewhere" and r.returncode is None and r.stdout == b""
+    assert "killpg" not in log.names()  # the number may belong to an unrelated process now
+    monkeypatch.setattr(pr.os, "waitid", real)
+    # the leader this test left unreaped is collected here, so no zombie outlives the test
+    subprocess._cleanup() if hasattr(subprocess, "_cleanup") else None
+
+
+def test_a_group_whose_leader_python_already_reaped_is_not_signalled(tmp_path, monkeypatch):
+    log = SignalLog(monkeypatch)
+    proc = subprocess.Popen(["/usr/bin/true"], start_new_session=True)
+    proc.wait()  # reaped: proc.returncode is set, the group number is no longer reserved
+    log.events.clear()
+    assert pr._kill_group(proc) is False and log.names() == []
+
+
 # 8. HID values beyond 2**53
 def test_hid_value_above_the_json_safe_range_still_gives_a_complete_report(world):
     big = HID.replace(b"30064771296", b"9007199254740992")
@@ -714,7 +973,7 @@ def test_hid_value_above_the_json_safe_range_still_gives_a_complete_report(world
 
 # 9. generation link text
 def test_unrecognized_generation_link_text_is_hashed_not_copied(world):
-    for text in ("/Users/private/secret-place", "relative/target", "/nix/store/short-darwin-system-x"):
+    for text in ("/Users/private/secret-place", "relative/target", "/nix/store/short-darwin-system-x", "../escape", "a/../b"):
         Path(world["link"]).unlink()
         os.symlink(text, world["link"])
         r = observe(world, Host())
@@ -723,25 +982,76 @@ def test_unrecognized_generation_link_text_is_hashed_not_copied(world):
         assert r["state"] == "unverified"
 
 
-def test_system_profile_links_are_a_supported_explicit_layout(world, tmp_path, monkeypatch):
+def profile_world(world, tmp_path, monkeypatch):
     prof = tmp_path / "profiles"
     prof.mkdir()
     monkeypatch.setattr(dd, "SYSTEM_PROFILE_DIR", str(prof))
+    return prof
+
+
+def test_system_profile_links_are_a_supported_explicit_layout(world, tmp_path, monkeypatch):
+    prof = profile_world(world, tmp_path, monkeypatch)
     os.symlink(CLOSURE, prof / "system-3-link")
-    os.symlink("system-3-link", prof / "system")
-    for start in (str(prof / "system"), "system", str(prof / "system-3-link")):
+    os.symlink("system-3-link", prof / "system")  # relative, resolved against the profile directory
+    for start in (str(prof / "system"), str(prof / "system-3-link")):
         Path(world["link"]).unlink()
         os.symlink(start, world["link"])
-        assert statuses(observe(world, Host()))["generation"] == ("matching", "equal"), start
+        g = statuses(observe(world, Host()))["generation"]
+        assert g == ("matching", "equal"), start
     other = "/nix/store/" + "b" * 32 + "-darwin-system-other"
     (prof / "system-3-link").unlink()
     os.symlink(other, prof / "system-3-link")
     assert statuses(observe(world, Host()))["generation"] == ("drifted", "closure-differs")
 
 
+def test_a_relative_link_is_resolved_against_the_directory_of_the_link_that_names_it(world, tmp_path, monkeypatch):
+    """`/run/current-system -> system` points at `/run/system`, never at the profile directory's."""
+    prof = profile_world(world, tmp_path, monkeypatch)
+    os.symlink(CLOSURE, prof / "system")  # a matching profile link exists ...
+    Path(world["link"]).unlink()
+    os.symlink("system", world["link"])  # ... but the bare name beside the generation link is another file
+    r = observe(world, Host())
+    assert r["generation"]["status"] == "unverified" and r["generation"]["reason"] == "closure-link-unrecognized"
+    assert r["state"] == "unverified"
+    # the same basename inside the profile directory (the link lives there) is the supported layout
+    os.symlink("system", prof / "system-9-link")
+    Path(world["link"]).unlink()
+    os.symlink(str(prof / "system-9-link"), world["link"])
+    assert statuses(observe(world, Host()))["generation"] == ("matching", "equal")
+
+
+def test_a_generation_match_names_its_basis_as_link_text(world):
+    g = observe(world, Host())["generation"]
+    assert g["status"] == "matching" and g["basis"] == "link-text"  # spelling of the link, not a closure-exists proof
+
+
+def test_native_launchctl_absence_fixture_is_drift_and_only_in_that_exact_form(world):
+    """The verbatim guest capture (exit 113, empty stdout, two stderr lines) plus its neighbours."""
+    assert NATIVE_ABSENT_ERR == b'Bad request.\nCould not find service "' + LABEL.encode() + b'" in domain for user gui: 501\n'
+    gone = observe(world, Host(launchctl=(NATIVE_ABSENT_OUT, NATIVE_ABSENT_ERR, NATIVE_ABSENT_EXIT)))
+    assert statuses(gone)[REG_K] == ("drifted", "not-registered") and gone["state"] == "drifted"
+    ok = NATIVE_ABSENT_ERR
+    variants = {
+        "exit 1": (b"", ok, 1),
+        "exit 0 failure": (b"", ok, 2),
+        "single line (no Bad request)": (b"", ok.split(b"\n", 1)[1], 113),
+        "lines reordered": (b"", b"\n".join(reversed(ok.rstrip(b"\n").split(b"\n"))) + b"\n", 113),
+        "stdout not empty": (b"service = ...\n", ok, 113),
+        "extra line": (b"", ok + b"extra\n", 113),
+        "no trailing newline": (b"", ok.rstrip(b"\n"), 113),
+        "another label": (b"", ok.replace(LABEL.encode(), b"x"), 113),
+        "another uid": (b"", ok.replace(b"501", b"502"), 113),
+        "permission": (b"", b"Bad request.\nOperation not permitted\n", 113),
+        "substring only": (b"", b"Operation not permitted. " + ok, 113),
+    }
+    for name, answer in variants.items():
+        r = observe(world, Host(launchctl=answer))
+        assert statuses(r)[REG_K][0] == "unverified", name
+        assert r["state"] == "unverified", name
+
+
 def test_vm_result_matching_generation_and_plist_still_report_registration_drift(world):
-    gone = b'Could not find service "' + LABEL.encode() + b'" in domain for user gui: 501\n'
-    r = observe(world, Host(launchctl=(b"", gone, 113)))
+    r = observe(world, Host(launchctl=(NATIVE_ABSENT_OUT, NATIVE_ABSENT_ERR, NATIVE_ABSENT_EXIT)))
     s = statuses(r)
     assert s["generation"] == ("matching", "equal") and s[PLIST_K] == ("matching", "equal")
     assert s[REG_K] == ("drifted", "not-registered") and r["state"] == "drifted"
