@@ -236,11 +236,17 @@ The validation is bounded: at most 256 nodes, and one work budget
 (200,000 steps per lock) that both follows passes share, the edge resolver as
 well as the Nix-compatible check, whether or not an edge resolves. Exhausting it
 is terminal: the lock is refused with one "too many or too tangled to validate"
-diagnostic and no further follows traversal runs. Lock diagnostics are bounded
-too: submitted names and follows paths are clipped to 60 characters and six hops
-before a message is built (so a message costs the same however large the lock
-value is), at most 20 problems are listed followed by one "more problems, not
-listed" notice, and the work-limit message is never dropped by that cap.
+diagnostic and no further follows traversal runs. Lock diagnostics for the
+node/input shape and the follows validation are bounded too: submitted names and
+follows paths are clipped to 60 characters and six hops before a message is built
+(so a message costs the same however large the lock value is), at most 20
+problems are listed followed by one "more problems, not listed" notice, and the
+work-limit message is never dropped by that cap. That bound covers those two
+checks only. The findings made after the edges resolve (an unreachable node, an
+unpinned or unsupported input) are listed one per node, with the node name
+unclipped and no omission notice, and a strict-JSON duplicate-key error quotes
+the whole key it names; the lock itself is already limited to 1 MiB and 256
+nodes.
 
 A supplied writers file is checked against the renderer's and the site lint's
 rules, and the plan is refused otherwise: a key may not cover the installer-owned
