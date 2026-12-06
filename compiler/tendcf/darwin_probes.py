@@ -14,22 +14,29 @@ bounded chunks against one shared deadline, and the moment either exceeds
 Rejected output therefore never reaches a digest or a report. Timeout does the
 same. Callers get raw bytes only for parsing; a report carries a length and a
 SHA-256 of bytes that passed the cap.
+
+The probe never runs as a child of the observer: a dedicated single-owner supervisor
+(`_probe_supervisor.py`) starts, bounds, signals and reaps it, and sends back one bounded
+status record, so the observer's own threads and signal dispositions cannot race the
+reaping or a process-group signal.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import os
 import platform
 import pwd
 import re
 import selectors
-import signal
 import stat
 import subprocess
-import threading
+import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 PROBE_TIMEOUT_SECONDS = 10.0
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -205,98 +212,35 @@ def _refuse(argv: list[str], error: str) -> ProbeResult:
     return ProbeResult(tuple(argv), None, b"", b"", error)
 
 
-def _have_unreaped_wait() -> bool:
-    return hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
+_SUPERVISOR_SCRIPT = Path(__file__).with_name("_probe_supervisor.py")
+SUPERVISOR_GRACE_SECONDS = 5.0  # beyond the probe's own deadline, for the supervisor to answer
+_SUPERVISOR_ERRORS = frozenset({"timeout", "output-too-large", "os-error", "reaped-elsewhere", "bad-config"})
+_SUPERVISOR_ENV = {"PATH": "/usr/bin:/bin"}
 
 
-def _sigchld_default() -> bool:
-    """Only the default disposition keeps a child's status for its parent: an ignored SIGCHLD lets
-    the kernel discard it (ECHILD), and a Python handler may reap on its own."""
-    sig = getattr(signal, "SIGCHLD", None)
-    return sig is not None and signal.getsignal(sig) == signal.SIG_DFL
-
-
-def _single_threaded() -> bool:
-    """No other thread of this process can wait for the probe's child."""
-    return threading.active_count() == 1
-
-
-def _owns_children() -> bool:
-    return _sigchld_default() and _single_threaded()
-
-
-def _set_status(proc: subprocess.Popen, status: int) -> None:  # type: ignore[type-arg]
-    proc.returncode = os.waitstatus_to_exitcode(status)
-
-
-def _poll_reap(proc: subprocess.Popen) -> str:  # type: ignore[type-arg]
-    """Reap the leader if it has exited, with our own `wait4`, never `Popen.wait`.
-
-    `Popen.wait` maps ECHILD (status lost or taken by another reaper) to exit status 0; that is never
-    accepted here. Returns "running", "reaped" (status recorded in `proc.returncode`) or "gone"
-    (status unobtainable)."""
-    if proc.returncode is not None:
-        return "reaped"
+def _parse_status(line: bytes, argv: list[str], max_output: int) -> ProbeResult:
+    """One strict status record from the supervisor, or `supervisor-protocol`. Nothing it says is
+    trusted beyond its shape: sizes, types and the error vocabulary are all checked here."""
     try:
-        pid, status = os.waitpid(proc.pid, os.WNOHANG)[:2]
-    except ChildProcessError:
-        return "gone"
-    if pid == 0:
-        return "running"
-    _set_status(proc, status)
-    return "reaped"
-
-
-def _leader_state(proc: subprocess.Popen) -> str:  # type: ignore[type-arg]
-    """"running", "zombie" (exited, unreaped; waitid only), "reaped" or "gone" for the leader.
-
-    The group number is reserved only while the leader is unreaped. `waitid(WNOWAIT)` shows an exit
-    without reaping; without it the check itself reaps an exited leader (state "reaped"), so no
-    signal ever follows a reap. "gone" means the status was lost: the number is not ours."""
-    if proc.returncode is not None:
-        return "reaped"
-    if _have_unreaped_wait():
-        try:
-            done = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        except ChildProcessError:
-            return "gone"
-        return "running" if done is None else "zombie"
-    return _poll_reap(proc)
-
-
-def _kill_group(proc: subprocess.Popen) -> bool:  # type: ignore[type-arg]
-    """SIGKILL the probe's own process group only while the leader still reserves its number
-    ("running" or "zombie"). Returns whether a signal was sent."""
-    if _leader_state(proc) not in ("running", "zombie"):
-        return False
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-    return True
-
-
-def _reap_blocking(proc: subprocess.Popen) -> bool:  # type: ignore[type-arg]
-    """Wait for the leader with `waitpid`; False when its status was lost (never read as success)."""
-    if proc.returncode is not None:
-        return True
-    try:
-        _, status = os.waitpid(proc.pid, 0)[:2]
-    except ChildProcessError:
-        return False
-    _set_status(proc, status)
-    return True
-
-
-def _wait_exited(proc: subprocess.Popen, deadline: float) -> str:  # type: ignore[type-arg]
-    """"zombie" (exited, unreaped), "reaped" (exited, reaped by us), "timeout" or "gone"."""
-    while True:
-        state = _leader_state(proc)
-        if state != "running":
-            return state
-        if time.monotonic() >= deadline:
-            return "timeout"
-        time.sleep(0.005)
+        rec = json.loads(line.decode("ascii"))
+        if not isinstance(rec, dict) or set(rec) != {"v", "error", "rc", "out", "err"} or rec["v"] != 1:
+            raise ValueError("shape")
+        error, rc, out_b64, err_b64 = rec["error"], rec["rc"], rec["out"], rec["err"]
+        if not isinstance(out_b64, str) or not isinstance(err_b64, str):
+            raise ValueError("payload")
+        out = base64.b64decode(out_b64, validate=True)
+        err = base64.b64decode(err_b64, validate=True)
+        if len(out) > max_output or len(err) > max_output:
+            raise ValueError("size")
+        if error is not None:
+            if error not in _SUPERVISOR_ERRORS or rc is not None or out or err:
+                raise ValueError("error record")
+            return _refuse(argv, error)
+        if isinstance(rc, bool) or not isinstance(rc, int):
+            raise ValueError("rc")
+    except (ValueError, UnicodeDecodeError):  # json.JSONDecodeError and binascii.Error are ValueErrors
+        return _refuse(argv, "supervisor-protocol")
+    return ProbeResult(tuple(argv), rc, out, err)
 
 
 def run_bounded(
@@ -309,75 +253,83 @@ def run_bounded(
     """Run `argv` with capped capture and one shared deadline. Callers validate the shape first.
     `env` defaults to the strict fixed PROBE_ENV (no HOME).
 
-    Nothing starts unless this process can own its child: SIGCHLD at its default disposition and no
-    other thread (else `unsupported-runtime`, unverified). The child is a session leader; its group
-    is killed on timeout and overflow while the leader is still unreaped, and swept after a normal
-    exit only where the exit can be seen without reaping (`waitid(WNOWAIT)`). The exit status comes
-    from our own `waitpid`; a lost status is `reaped-elsewhere`, never exit 0.
+    The probe runs under a dedicated single-owner supervisor (`_probe_supervisor.py`, a fresh
+    `python3 -I -S` process that sets SIGCHLD itself): it alone starts, observes, signals and
+    reaps the probe, kills its group on timeout and overflow while the leader is unreaped, and
+    reports one bounded status record. This process never signals or reaps the probe, so it
+    needs no guarantee about its own threads or SIGCHLD. A lost wait status is
+    `reaped-elsewhere`, never exit 0. If the supervisor cannot start, answers late or answers
+    outside the protocol, the result is an error (`supervisor-unavailable`, `supervisor-timeout`,
+    `supervisor-failed`, `supervisor-protocol`), never a success.
     """
-    if not _owns_children():
-        return _refuse(argv, "unsupported-runtime")
+    if not sys.executable:
+        return _refuse(argv, "supervisor-unavailable")
+    cfg = {"argv": list(argv), "env": dict(PROBE_ENV if env is None else env), "timeout": float(timeout), "max_output": int(max_output)}
     try:
-        proc = subprocess.Popen(  # noqa: S603 - validated absolute argv list, no shell
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=dict(PROBE_ENV if env is None else env),
-            shell=False,
-            close_fds=True,
-            start_new_session=True,
-        )
-    except OSError:
-        return _refuse(argv, "os-error")
-    assert proc.stdout is not None and proc.stderr is not None
-    deadline = time.monotonic() + timeout
-    bufs = {"out": bytearray(), "err": bytearray()}
-    sel = selectors.DefaultSelector()
-    for name, stream in (("out", proc.stdout), ("err", proc.stderr)):
-        os.set_blocking(stream.fileno(), False)
-        sel.register(stream, selectors.EVENT_READ, name)
-
-    def close() -> None:
-        sel.close()
-        proc.stdout.close()  # type: ignore[union-attr]
-        proc.stderr.close()  # type: ignore[union-attr]
-
-    def abort(error: str) -> ProbeResult:
-        if _kill_group(proc):  # leader not yet reaped: its number still names our group
-            _reap_blocking(proc)
-        close()
-        return _refuse(argv, error)  # every captured byte is dropped here
-
-    while sel.get_map():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return abort("timeout")
-        for key, _ in sel.select(remaining):
+        line = (json.dumps(cfg) + "\n").encode("ascii")
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return _refuse(argv, "supervisor-protocol")
+    max_status = 2 * (4 * ((max_output + 2) // 3)) + 2048
+    status_r, status_w = os.pipe()
+    sup = None
+    try:
+        try:
+            sup = subprocess.Popen(  # noqa: S603 - fixed interpreter and script, no shell
+                [sys.executable, "-I", "-S", str(_SUPERVISOR_SCRIPT), "--status-fd", str(status_w)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=dict(_SUPERVISOR_ENV),
+                shell=False,
+                close_fds=True,
+                pass_fds=(status_w,),
+                start_new_session=True,
+            )
+        except OSError:
+            return _refuse(argv, "supervisor-unavailable")
+        finally:
+            os.close(status_w)  # only the supervisor holds the write end now
+        assert sup.stdin is not None
+        try:
+            sup.stdin.write(line)
+            sup.stdin.close()
+        except OSError:
+            return _refuse(argv, "supervisor-failed")
+        os.set_blocking(status_r, False)
+        deadline = time.monotonic() + timeout + SUPERVISOR_GRACE_SECONDS
+        sel = selectors.DefaultSelector()
+        sel.register(status_r, selectors.EVENT_READ)
+        data = bytearray()
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return _refuse(argv, "supervisor-timeout")
+                if not sel.select(remaining):
+                    continue
+                try:
+                    chunk = os.read(status_r, _CHUNK)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    break
+                data += chunk
+                if len(data) > max_status:
+                    return _refuse(argv, "supervisor-protocol")
+        finally:
+            sel.close()
+    finally:
+        os.close(status_r)
+        if sup is not None:
             try:
-                chunk = os.read(key.fd, _CHUNK)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                sel.unregister(key.fileobj)
-                continue
-            buf = bufs[key.data]
-            buf += chunk
-            if len(buf) > max_output:
-                return abort("output-too-large")
-    state = _wait_exited(proc, deadline)
-    if state == "timeout":
-        return abort("timeout")
-    if state == "gone":  # the status was lost: not a success, and the group number is not ours
-        close()
-        return _refuse(argv, "reaped-elsewhere")
-    if state == "zombie":
-        _kill_group(proc)  # sweep helpers that outlived the leader, before it is reaped
-        if not _reap_blocking(proc):
-            close()
-            return _refuse(argv, "reaped-elsewhere")
-    close()
-    return ProbeResult(tuple(argv), proc.returncode, bytes(bufs["out"]), bytes(bufs["err"]))
+                if sup.stdin is not None and not sup.stdin.closed:
+                    sup.stdin.close()
+                sup.poll()  # collect it if it is already done; its exit status is never consulted
+            except OSError:
+                pass
+    if not data.endswith(b"\n") or data.count(b"\n") != 1:
+        return _refuse(argv, "supervisor-failed" if not data else "supervisor-protocol")
+    return _parse_status(bytes(data[:-1]), argv, max_output)
 
 
 def _executable_available(path: str) -> bool:

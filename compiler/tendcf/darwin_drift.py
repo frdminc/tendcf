@@ -37,11 +37,13 @@ through a descriptor chain, capped, and a symlink leaf is followed only into
 for any host. Values of type boolean, integer and float are shown; strings, lists and
 attrs appear only as a SHA-256, so owner data is not echoed.
 Plist bytes (the agent file, the preference export) are decoded only after their XML is
-checked against the plist grammar (`_validate_plist_xml`); a document that is not a plist is
-`unparseable-*`, never a comparison. A probe starts only where the runner owns its child
-(default SIGCHLD disposition, one thread: see `darwin_probes.run_bounded`), otherwise every
-probed item is `unverified` (`probe-error:unsupported-runtime`); a child status that was lost is
-`reaped-elsewhere`, never exit 0 and so never "registered".
+checked against the plist grammar (`_validate_plist_xml`: one `plist` root holding one value, no
+attribute but `version="1.0"`, empty booleans); a document that is not a plist is `unparseable-*`,
+never a comparison. Each probe runs under a dedicated single-owner supervisor
+(`darwin_probes.run_bounded`, `_probe_supervisor.py`), which alone starts, signals and reaps it; if
+the supervisor fails, answers late or answers outside its protocol, or reports a lost child status
+(`reaped-elsewhere`), the probed items are `unverified` (`probe-error:<reason>`), never exit 0 and
+so never "registered".
 Limits: a generation match is a match of link text, not proof the closure exists; a
 launchctl absence is recognised only in the one captured native form (exit 113); the
 preference read cannot see ByHost, managed or global overrides.
@@ -150,8 +152,10 @@ def _validate_plist_xml(raw: bytes) -> None:
     dictionary must not be treated as the file's authoritative content.
 
     Grammar: plist := one value; dict := (key value)*, keys unique; array := value*;
-    string, integer, real, date, data, key := text only; true, false := empty; whitespace only
-    between container children. Entity declarations are refused, as `plistlib` itself does.
+    string, integer, real, date, data, key := text only; true, false := EMPTY (no content at all,
+    whitespace included); whitespace only between container children. No element has an attribute
+    except `plist version="1.0"` (the one attribute Apple's PropertyList-1.0 DTD declares).
+    Entity declarations are refused, as `plistlib` itself does.
     """
     import xml.parsers.expat as expat
 
@@ -160,6 +164,9 @@ def _validate_plist_xml(raw: bytes) -> None:
 
     def start(name: str, attrs: Any) -> None:
         nonlocal seen_root
+        # Apple's PropertyList-1.0 DTD declares one attribute in the whole format: `version` on `plist`.
+        if attrs and not (name == "plist" and not stack and set(attrs) == {"version"} and attrs["version"] == "1.0"):
+            raise _PlistShapeError("undeclared attribute")
         if not stack:
             if name != "plist" or seen_root:
                 raise _PlistShapeError("root is not plist")
@@ -215,7 +222,9 @@ def _validate_plist_xml(raw: bytes) -> None:
         top = stack[-1]
         if top["tag"] in _PLIST_TEXT_TAGS:
             top["text"].append(text)
-        elif text.strip(_XML_SPACE):  # container, true or false
+        elif top["tag"] in _PLIST_EMPTY_TAGS:  # EMPTY content: not even whitespace
+            raise _PlistShapeError("content inside an empty element")
+        elif text.strip(_XML_SPACE):  # a container: indentation between children is fine
             raise _PlistShapeError("stray text")
 
     def entity(*_args: Any) -> None:

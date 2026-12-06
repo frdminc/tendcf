@@ -3,6 +3,7 @@ an observation error (probe could not establish state); neither is ever clean.""
 
 from __future__ import annotations
 
+import base64
 import functools
 import json
 import os
@@ -871,6 +872,18 @@ NOT_PLISTS = {
     "text-inside-true": XML_HEAD + b"<plist><dict><key>Label</key><true>x</true></dict></plist>",
     "entity-declaration": XML_HEAD + b'<!DOCTYPE plist [<!ENTITY e "x">]><plist>' + LABEL_DICT + b"</plist>",
     "two-roots": XML_HEAD + b"<plist>" + LABEL_DICT + b"</plist><plist>" + LABEL_DICT + b"</plist>",
+    "agent-equal-but-false-holds-a-space": XML_HEAD + b"<plist>" + LABEL_DICT.replace(b"<false/>", b"<false> </false>") + b"</plist>",
+    "agent-equal-but-false-has-an-attribute": XML_HEAD + b"<plist>" + LABEL_DICT.replace(b"<false/>", b'<false x="1"/>') + b"</plist>",
+    "dock-equal-but-true-holds-a-space": XML_HEAD + b"<plist>" + DOCK_DICT.replace(b"<true/>", b"<true> </true>") + b"</plist>",
+    "dock-equal-but-true-has-an-attribute": XML_HEAD + b"<plist>" + DOCK_DICT.replace(b"<true/>", b'<true x="1"/>') + b"</plist>",
+    "boolean-with-a-space": XML_HEAD + b"<plist><dict><key>RunAtLoad</key><true> </true></dict></plist>",
+    "boolean-with-a-newline": XML_HEAD + b"<plist><dict><key>RunAtLoad</key><false>\n</false></dict></plist>",
+    "boolean-with-an-attribute": XML_HEAD + b'<plist><dict><key>RunAtLoad</key><true x="1"/></dict></plist>',
+    "string-with-an-attribute": XML_HEAD + b'<plist><dict><key>Label</key><string id="a">x</string></dict></plist>',
+    "dict-with-an-attribute": XML_HEAD + b'<plist><dict a="1"><key>Label</key><string>x</string></dict></plist>',
+    "plist-with-another-attribute": XML_HEAD + b'<plist foo="1"><dict/></plist>',
+    "plist-with-another-version": XML_HEAD + b'<plist version="2.0"><dict/></plist>',
+    "plist-with-version-and-more": XML_HEAD + b'<plist version="1.0" x="1"><dict/></plist>',
     "too-deep": XML_HEAD + b"<plist>" + b"<array>" * 200 + b"</array>" * 200 + b"</plist>",
 }
 
@@ -880,6 +893,9 @@ def test_the_plist_shape_check_accepts_what_real_serializers_write_and_nothing_e
         assert dd._decode_plist(plistlib.dumps(value)) == value
         assert dd._decode_plist(plistlib.dumps(value, fmt=plistlib.FMT_BINARY)) == value
     assert dd._decode_plist(XML_HEAD + b"<plist version=\"1.0\">\n  " + DOCK_DICT + b"\n</plist>\n") == {"autohide": True, "orientation": "bottom"}
+    # ordinary indentation between container children, and the empty-element spellings, stay valid
+    spaced = XML_HEAD + b'<plist version="1.0">\n\t<dict>\n\t\t<key>RunAtLoad</key>\n\t\t<true/>\n\t\t<key>K</key>\n\t\t<false></false>\n\t\t<key>A</key>\n\t\t<array>\n\t\t\t<string>x</string>\n\t\t</array>\n\t</dict>\n</plist>\n'
+    assert dd._decode_plist(spaced) == {"RunAtLoad": True, "K": False, "A": ["x"]}
     for name, raw in NOT_PLISTS.items():
         assert dd._decode_plist(raw) is None, name
 
@@ -895,6 +911,14 @@ def test_a_non_plist_is_unverified_for_the_agent_plist_and_the_preference_export
     assert statuses(r)[PLIST_K] == ("unverified", "unparseable-plist"), name
     assert statuses(r)[DOCK_K] == ("unverified", "unparseable-export"), name
     assert r["state"] == "unverified"
+
+
+def test_the_valid_controls_of_those_documents_stay_definitive(world):
+    agent = XML_HEAD + b'<plist version="1.0">' + LABEL_DICT + b"</plist>"
+    dock_doc = XML_HEAD + b'<plist version="1.0">' + DOCK_DICT + b"</plist>"
+    (world["home"] / "Library" / "LaunchAgents" / f"{LABEL}.plist").write_bytes(agent)
+    s = statuses(observe(world, Host(defaults=(dock_doc, b"", 0))))
+    assert s[PLIST_K] == ("matching", "equal") and s[DOCK_K] == ("matching", "equal")
 
 
 def test_the_lenient_parser_really_does_accept_the_documents_the_shape_check_refuses():
@@ -986,6 +1010,12 @@ def test_valid_empty_inventory_is_a_real_absence(world):
 
 
 # 7. the probe's own process group
+def _sv_has_waitid():
+    from tendcf import _probe_supervisor
+
+    return _probe_supervisor.Host.has_waitid
+
+
 def alive(pid):
     try:
         os.kill(pid, 0)
@@ -1006,7 +1036,8 @@ def gone_within(pid, seconds=5.0):
 @pytest.mark.parametrize("body,kw,error", [
     ('sleep 60 &\necho $! > "$PIDF"\nwait', {"timeout": 0.6}, "timeout"),
     ('sleep 60 &\necho $! > "$PIDF"\nhead -c 600000 /dev/zero', {}, "output-too-large"),
-    ('sleep 60 </dev/null >/dev/null 2>&1 &\necho $! > "$PIDF"\nexit 0', {}, None),  # leader exits, helper lingers
+    pytest.param('sleep 60 </dev/null >/dev/null 2>&1 &\necho $! > "$PIDF"\nexit 0', {}, None,  # leader exits, helper lingers
+                 marks=pytest.mark.skipif(not _sv_has_waitid(), reason="no waitid(WNOWAIT): a normal exit is not swept")),
 ])
 def test_helper_processes_of_the_probe_group_do_not_outlive_it(tmp_path, monkeypatch, body, kw, error):
     pidf = tmp_path / "helper.pid"
@@ -1017,220 +1048,145 @@ def test_helper_processes_of_the_probe_group_do_not_outlive_it(tmp_path, monkeyp
     assert gone_within(pid), "the helper outlived the probe"
 
 
-class SignalLog:
-    """Records every killpg and every reap (a `waitpid` that collected a child), in order. A real
-    signal still goes out only for the probe's own still-unreaped group; nothing here can reach an
-    unrelated process, and tests that simulate a lost status never signal at all."""
+def _sv():
+    from tendcf import _probe_supervisor as sv
 
-    def __init__(self, monkeypatch):
-        self.events = []
-        real_killpg, real_waitpid = os.killpg, os.waitpid
-        log = self
-
-        def killpg(pgid, sig):
-            log.events.append(("killpg", pgid))
-            return real_killpg(pgid, sig)
-
-        def waitpid(pid, options):
-            result = real_waitpid(pid, options)
-            if result[0] != 0:
-                log.events.append(("reap", pid))
-            return result
-
-        monkeypatch.setattr(pr.os, "killpg", killpg)
-        monkeypatch.setattr(pr.os, "waitpid", waitpid)
-
-    def names(self):
-        return [e[0] for e in self.events]
+    return sv
 
 
-def test_group_is_signalled_only_before_the_leader_is_reaped_where_waitid_exists(tmp_path, monkeypatch):
-    if not pr._have_unreaped_wait():
-        pytest.skip("no waitid(WNOWAIT) on this runtime; the fallback test covers it")
-    log = SignalLog(monkeypatch)
-    ok = pr.run_bounded([script(tmp_path, "printf done")])
-    assert ok.ok and ok.stdout == b"done"
-    assert log.names() == ["killpg", "reap"]  # swept while the exit is still unreaped
-    log.events.clear()
-    slow = pr.run_bounded([script(tmp_path, "sleep 30")], timeout=0.4)
-    assert slow.error == "timeout" and log.names() == ["killpg", "reap"]  # timeout: kill first, then reap
-
-
-def test_without_waitid_nothing_is_signalled_after_the_reap(tmp_path, monkeypatch):
-    """macOS Python < 3.13 has no waitid/WNOWAIT: the plain wait reaps, so no group signal may follow."""
-    monkeypatch.delattr(pr.os, "waitid", raising=False)
-    monkeypatch.delattr(pr.os, "WNOWAIT", raising=False)
-    assert not pr._have_unreaped_wait()
-    log = SignalLog(monkeypatch)
-    ok = pr.run_bounded([script(tmp_path, "printf done")])
-    assert ok.ok and ok.stdout == b"done" and log.names() == ["reap"]  # reaped, and no killpg at all
-    log.events.clear()
-    slow = pr.run_bounded([script(tmp_path, "sleep 30")], timeout=0.4)  # leader unreaped here: the kill is safe
-    assert slow.error == "timeout" and log.names() == ["killpg", "reap"]
-    log.events.clear()
-    big = pr.run_bounded([script(tmp_path, f"head -c {pr.MAX_OUTPUT_BYTES * 8} /dev/zero")])
-    assert big.error == "output-too-large" and log.names() == ["killpg", "reap"]
-
-
-def _collect_stray(pids):
-    """Collect children a test deliberately left unreaped: our own, still unreaped, so the group
-    number is provably ours."""
-    for pid in pids:
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        try:
-            os.waitpid(pid, 0)
-        except ChildProcessError:
-            pass
-
-
-def test_a_leader_reaped_elsewhere_is_never_signalled_and_is_reported(tmp_path, monkeypatch):
-    if not pr._have_unreaped_wait():
-        pytest.skip("needs waitid")
-    log = SignalLog(monkeypatch)
-    spawned = []
-    real_popen = subprocess.Popen
-
-    def popen(*a, **k):
-        p = real_popen(*a, **k)
-        spawned.append(p.pid)
-        return p
-
-    def gone(idtype, pid, options):
-        raise ChildProcessError  # someone else already reaped the child
-
-    monkeypatch.setattr(pr.subprocess, "Popen", popen)
-    monkeypatch.setattr(pr.os, "waitid", gone)
-    try:
-        r = pr.run_bounded([script(tmp_path, "printf x")])
-        assert r.error == "reaped-elsewhere" and r.returncode is None and r.stdout == b"" and not r.ok
-        assert "killpg" not in log.names()  # the number may belong to an unrelated process now
-    finally:
-        monkeypatch.undo()
-        _collect_stray(spawned)
-
-
-@pytest.mark.parametrize("with_waitid", [True, False])
-def test_lost_child_status_is_never_exit_zero_and_never_signals(tmp_path, monkeypatch, with_waitid):
-    """ECHILD from the kernel (SIGCHLD discarded the status, or another reaper took it) must not
-    become a successful exit 0, as CPython 3.12's `Popen.wait` would make it, and must not reach
-    `killpg` on a number that may now belong to an unrelated group, at completion or at timeout."""
-    if not with_waitid:
-        monkeypatch.delattr(pr.os, "waitid", raising=False)
-        monkeypatch.delattr(pr.os, "WNOWAIT", raising=False)
-    elif not pr._have_unreaped_wait():
-        pytest.skip("needs waitid")
-    signalled = []
-    spawned = []
-    real_popen, real_waitpid = subprocess.Popen, os.waitpid
-    lost = {"on": True}
-
-    def popen(*a, **k):
-        p = real_popen(*a, **k)
-        spawned.append(p.pid)
-        return p
-
-    def waitpid(pid, options):
-        if lost["on"] and pid in spawned:
-            raise ChildProcessError(10, "No child processes")
-        return real_waitpid(pid, options)
-
-    def lost_waitid(idtype, pid, options):
-        raise ChildProcessError(10, "No child processes")
-
-    monkeypatch.setattr(pr.subprocess, "Popen", popen)
-    monkeypatch.setattr(pr.os, "waitpid", waitpid)
-    monkeypatch.setattr(pr.os, "killpg", lambda pgid, sig: signalled.append(pgid))
-    if with_waitid:
-        monkeypatch.setattr(pr.os, "waitid", lost_waitid)
-    try:
-        done = pr.run_bounded([script(tmp_path, "printf x")])
-        slow = pr.run_bounded([script(tmp_path, "sleep 30")], timeout=0.4)
-        big = pr.run_bounded([script(tmp_path, f"head -c {pr.MAX_OUTPUT_BYTES * 8} /dev/zero")])
-        for r in (done, slow, big):
-            assert not r.ok and r.returncode is None and r.stdout == b"" and r.stderr == b""
-            assert r.error in ("reaped-elsewhere", "timeout", "output-too-large")
-        assert done.error == "reaped-elsewhere"
-        assert signalled == []  # not one signal to a number we do not provably own
-    finally:
-        lost["on"] = False
-        monkeypatch.undo()
-        _collect_stray(spawned)
-
-
-def test_lost_status_is_not_registered_through_the_observer(world, monkeypatch):
-    """The CPython 3.12 hazard end to end: a launchctl probe whose status was lost must not be read
-    as exit 0 and so as "registered"."""
-    spawned = []
-    real_popen, real_waitpid = subprocess.Popen, os.waitpid
-
-    def popen(*a, **k):
-        p = real_popen(*a, **k)
-        spawned.append(p.pid)
-        return p
-
-    def waitpid(pid, options):
-        if pid in spawned:
-            raise ChildProcessError(10, "No child processes")
-        return real_waitpid(pid, options)
-
-    monkeypatch.setattr(pr.subprocess, "Popen", popen)
-    monkeypatch.setattr(pr.os, "waitpid", waitpid)
-    monkeypatch.setattr(pr.os, "killpg", lambda *a: pytest.fail("signalled a group whose status was lost"))
-    monkeypatch.delattr(pr.os, "waitid", raising=False)
-    monkeypatch.delattr(pr.os, "WNOWAIT", raising=False)
-    script_path = world["tmp"] / "launchctl"
-    script_path.write_text("#!/bin/sh\nprintf 'service = x\\n'\n")
-    script_path.chmod(0o755)
-    result = pr.run_bounded([str(script_path)])
-    try:
-        assert result.error == "reaped-elsewhere" and not result.ok
-        assert dd._registration(result, UID, "org.tendcf.spike.drift-probe") == ("unverified", "probe-error:reaped-elsewhere")
-    finally:
-        monkeypatch.undo()
-        _collect_stray(spawned)
-
-
-def test_nothing_starts_unless_the_runner_owns_its_children(tmp_path, monkeypatch):
-    """No process is spawned when SIGCHLD is ignored or handled (the kernel may drop the status, or
-    a handler may reap), or when another thread could wait for the child: `unsupported-runtime`."""
-    monkeypatch.setattr(pr.subprocess, "Popen", lambda *a, **k: pytest.fail("a probe was spawned"))
+def test_an_inherited_ignored_sigchld_does_not_lose_the_probe_status(tmp_path):
+    """SIG_IGN survives exec, and with it the kernel discards child status (ECHILD). The supervisor
+    sets the disposition itself, so the exit status still arrives."""
     old = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     try:
-        assert pr.run_bounded([script(tmp_path, "printf x")]).error == "unsupported-runtime"
-        signal.signal(signal.SIGCHLD, lambda *a: None)
-        assert pr.run_bounded([script(tmp_path, "printf x")]).error == "unsupported-runtime"
+        r = pr.run_bounded([script(tmp_path, "printf out; exit 3")])
+        assert (r.returncode, r.stdout, r.error) == (3, b"out", None)
+        signal.signal(signal.SIGCHLD, lambda *a: None)  # a handler is reset by exec, and is no obstacle either
+        r = pr.run_bounded([script(tmp_path, "printf out; exit 0")])
+        assert r.ok and r.stdout == b"out"
     finally:
         signal.signal(signal.SIGCHLD, old)
+
+
+def test_the_supervisor_sets_sigchld_itself_whatever_it_inherits(tmp_path):
+    """Deterministic on every kernel (macOS keeps the status under SIG_IGN, Linux discards it): the
+    ignored disposition really is inherited by the supervisor process, and `main` resets it."""
+    import json as _json
+    import sys
+
+    sv = _sv()
+    harness = (
+        "import importlib.util, json, signal, sys\n"
+        "spec = importlib.util.spec_from_file_location('ps', sys.argv[1])\n"
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "before = signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN\n"
+        "rc = m.main(['ps', '--status-fd', sys.argv[2]])\n"
+        "print(json.dumps([before, signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, rc]))\n"
+    )
+    r_fd, w_fd = os.pipe()
+    cfg_line = (_json.dumps({"argv": [script(tmp_path, "exit 0")], "env": {}, "timeout": 5, "max_output": 100}) + "\n").encode()
+    old = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        done = subprocess.run([sys.executable, "-I", "-S", "-c", harness, sv.__file__, str(w_fd)], input=cfg_line,
+                              capture_output=True, pass_fds=(w_fd,), timeout=60)
+    finally:
+        signal.signal(signal.SIGCHLD, old)
+        os.close(w_fd)
+    status = os.read(r_fd, 1 << 16)
+    os.close(r_fd)
+    assert _json.loads(done.stdout) == [True, True, 0], done.stderr
+    assert _json.loads(status)["error"] is None and _json.loads(status)["rc"] == 0
+
+
+def test_other_threads_of_the_observer_are_no_obstacle(tmp_path):
+    """A thread the observer cannot count (a low-level one, or any other) cannot reach the probe:
+    its parent is the supervisor, not this process."""
+    import _thread
+
     stop = threading.Event()
     t = threading.Thread(target=stop.wait)
     t.start()
+    low = _thread.allocate_lock()
+    low.acquire()
+    _thread.start_new_thread(low.acquire, ())
     try:
-        r = pr.run_bounded([script(tmp_path, "printf x")])
-        assert r.error == "unsupported-runtime" and not r.ok and r.returncode is None
+        r = pr.run_bounded([script(tmp_path, "printf out")])
+        assert r.ok and r.stdout == b"out"
     finally:
         stop.set()
         t.join()
+        low.release()
 
 
-def test_an_unowned_runtime_makes_every_family_unverified(world, monkeypatch):
-    monkeypatch.setattr(pr.subprocess, "Popen", lambda *a, **k: pytest.fail("a probe was spawned"))
-    monkeypatch.setattr(pr, "_owns_children", lambda: False)
-    r = dd.observe_drift(world["plan"], uid=UID, home=world["home"], euid=UID, generation_link=world["link"])
-    k = "launchd.agents:user-agent:org.tendcf.spike.drift-probe:registration"
-    assert statuses(r)[k] == ("unverified", "probe-error:unsupported-runtime")
-    assert r["state"] in ("unverified", "drifted")  # never clean, and never "registered"
-    assert "registered" not in {v[1] for v in statuses(r).values()}
+def _supervisor_stub(tmp_path, monkeypatch, body):
+    f = tmp_path / "stub_supervisor.py"
+    f.write_text(body)
+    monkeypatch.setattr(pr, "_SUPERVISOR_SCRIPT", f)
 
 
-def test_a_group_whose_leader_python_already_reaped_is_not_signalled(tmp_path, monkeypatch):
-    log = SignalLog(monkeypatch)
-    proc = subprocess.Popen(["/usr/bin/true"], start_new_session=True)
-    proc.wait()  # reaped: proc.returncode is set, the group number is no longer reserved
-    log.events.clear()
-    assert pr._kill_group(proc) is False and log.names() == []
+@pytest.mark.parametrize("body,error", [
+    ("import sys,os\nos.write(int(sys.argv[2]), b'not json\\n')\n", "supervisor-protocol"),
+    ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\": 1}\\n')\n", "supervisor-protocol"),
+    ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1,\"error\":null,\"rc\":0,\"out\":\"\",\"err\":\"\"}')\n", "supervisor-protocol"),  # no newline
+    ("import sys,os\nl=b'{\"v\":1,\"error\":null,\"rc\":0,\"out\":\"\",\"err\":\"\"}\\n'\nos.write(int(sys.argv[2]), l+l)\n", "supervisor-protocol"),  # two records
+    ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1,\"error\":null,\"rc\":true,\"out\":\"\",\"err\":\"\"}\\n')\n", "supervisor-protocol"),
+    ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1,\"error\":\"mystery\",\"rc\":null,\"out\":\"\",\"err\":\"\"}\\n')\n", "supervisor-protocol"),
+    ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1,\"error\":\"timeout\",\"rc\":null,\"out\":\"eA==\",\"err\":\"\"}\\n')\n", "supervisor-protocol"),  # bytes with an error
+    ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1,\"error\":null,\"rc\":0,\"out\":\"!!\",\"err\":\"\"}\\n')\n", "supervisor-protocol"),  # not base64
+    ("import sys\nsys.exit(0)\n", "supervisor-failed"),  # exits without a status
+    ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1,\"error\":\"reaped-elsewhere\",\"rc\":null,\"out\":\"\",\"err\":\"\"}\\n')\n", "reaped-elsewhere"),
+])
+def test_the_status_record_is_checked_and_a_bad_one_is_never_a_success(tmp_path, monkeypatch, body, error):
+    _supervisor_stub(tmp_path, monkeypatch, body)
+    r = pr.run_bounded(["/bin/true"])
+    assert r.error == error and not r.ok and r.returncode is None and r.stdout == b""
+
+
+def test_oversize_status_and_oversize_payload_are_refused(tmp_path, monkeypatch):
+    _supervisor_stub(tmp_path, monkeypatch, "import sys,os\nos.write(int(sys.argv[2]), b'x' * 200000)\n")
+    assert pr.run_bounded(["/bin/true"], max_output=1000).error == "supervisor-protocol"
+    big = base64.b64encode(b"y" * 2000).decode()
+    line = ('{"v":1,"error":null,"rc":0,"out":"%s","err":""}\\n' % big)
+    _supervisor_stub(tmp_path, monkeypatch, "import sys,os\nos.write(int(sys.argv[2]), b'%s')\n" % line)
+    assert pr.run_bounded(["/bin/true"], max_output=1000).error == "supervisor-protocol"  # more than the cap it was given
+
+
+def test_a_supervisor_that_never_answers_is_a_timeout_and_nothing_is_signalled(tmp_path, monkeypatch):
+    _supervisor_stub(tmp_path, monkeypatch, "import time\ntime.sleep(2)\n")
+    monkeypatch.setattr(pr, "SUPERVISOR_GRACE_SECONDS", 0.3)
+    monkeypatch.setattr(pr.os, "killpg", lambda *a: pytest.fail("the observer signalled a group"))
+    monkeypatch.setattr(pr.os, "kill", lambda *a: pytest.fail("the observer signalled a process"))
+    r = pr.run_bounded(["/bin/true"], timeout=0.2)
+    assert r.error == "supervisor-timeout" and not r.ok
+
+
+def test_a_supervisor_that_cannot_start_is_unverified_for_every_family(world, monkeypatch):
+    """Deterministic on any host: the existence gate is replaced for the three native tools, so each
+    synthetic probe reaches the supervisor launch and fails there, and every family it feeds says so."""
+    monkeypatch.setattr(pr, "_executable_available", lambda path: True)
+
+    def refuse(*a, **k):
+        raise OSError("no supervisor")
+
+    monkeypatch.setattr(pr.subprocess, "Popen", refuse)
+    r = dd.observe_drift(world["plan"], uid=UID, home=world["home"], runner=pr.run_probe, euid=UID, generation_link=world["link"])
+    s = statuses(r)
+    for key in (DOCK_K, REG_K, "system.keyboard.userKeyMapping"):
+        assert s[key] == ("unverified", "probe-error:supervisor-unavailable"), key
+    assert s["homebrew.casks.rectangle"][0] == "unverified"  # refused before any launch (no expected uid)
+    assert r["state"] == "unverified" and "registered" not in {v[1] for v in s.values()}
+    monkeypatch.setattr(pr.sys, "executable", "")
+    assert pr.run_probe([pr.HIDUTIL, "property", "--get", "UserKeyMapping"]).error == "supervisor-unavailable"
+
+
+def test_a_lost_probe_status_is_never_registered(world, monkeypatch):
+    """The CPython 3.12 hazard end to end: a launchctl probe whose status the supervisor reports lost
+    must not read as exit 0 and so as "registered"."""
+    monkeypatch.setattr(pr, "run_bounded", lambda argv, **kw: res(argv, error="reaped-elsewhere"))
+    monkeypatch.setattr(pr, "_executable_available", lambda path: True)
+    result = pr.run_probe([pr.LAUNCHCTL, "print", f"gui/{UID}/{LABEL}"])
+    assert result.error == "reaped-elsewhere" and not result.ok
+    assert dd._registration(result, UID, LABEL) == ("unverified", "probe-error:reaped-elsewhere")
 
 
 # 8. HID values beyond 2**53
