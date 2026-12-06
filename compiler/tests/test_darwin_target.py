@@ -26,19 +26,38 @@ CLOSURE = "/nix/store/b6gvzjyb2pg0kjfwrjmg1vfhh54ad73z-darwin-system-26.11.20261
 SEL = dt.Selection("tendcf-darwin-spike", "aarch64-darwin", "tendcf-darwin-spike")
 
 
-def git_tree_id(directory: Path) -> str:
-    """Independent oracle: real git, not this module's hasher."""
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
-    scratch = Path(tempfile.mkdtemp(prefix="darwin-target-oracle-"))
-    work = scratch / "tree"
-    shutil.copytree(directory, work)
-    for cmd in (["init", "-q"], ["add", "-A"]):
-        subprocess.run(["git", "-C", str(work), *cmd], check=True, env=env, capture_output=True)
-    out = subprocess.run(
-        ["git", "-C", str(work), "write-tree"], check=True, env=env, capture_output=True, text=True
+def isolated_git_env(home: Path) -> dict[str, str]:
+    """A Git environment that cannot reach any repository, index, hook or config but our own scratch."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / "xdg"),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.hooksPath",
+            "GIT_CONFIG_VALUE_0": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+        }
     )
-    shutil.rmtree(scratch, ignore_errors=True)
-    return out.stdout.strip()
+    return env
+
+
+def git_tree_id(directory: Path) -> str:
+    """Independent oracle: real git, not this module's hasher, in a private scratch repository."""
+    with tempfile.TemporaryDirectory(prefix="darwin-target-oracle-") as scratch_name:
+        scratch = Path(scratch_name)
+        env = isolated_git_env(scratch)
+        work = scratch / "tree"
+        shutil.copytree(directory, work)
+        for cmd in (["init", "-q", "--template="], ["add", "-A"]):
+            subprocess.run(["git", "-C", str(work), *cmd], check=True, env=env, capture_output=True)
+        out = subprocess.run(
+            ["git", "-C", str(work), "write-tree"], check=True, env=env, capture_output=True, text=True
+        )
+        return out.stdout.strip()
 
 
 def make_flake(tmp_path: Path, name: str = "flake", lock_edit=None) -> Path:
@@ -484,3 +503,315 @@ def test_cli_launchd_writers_file(tmp_path, capsys):
     repo = Path(__file__).resolve().parents[2]
     assert main([*base, "--launchd-writers", str(writers), "--tendcf", str(repo), "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["launchd_ownership"] == "checked"
+
+
+# --- review repair (Astra high, 8 findings): regression tests through the normal CLI ----------------
+
+
+def cli_run(tmp_path, capsys, extra=(), target=None, evaluation=None, flake_dir=None, writers_text=None):
+    d = flake_dir or make_flake(tmp_path, f"flake-{len(list(tmp_path.iterdir()))}")
+    t = target if target is not None else target_for(d)
+    e = evaluation if evaluation is not None else evaluation_for(t)
+    n = len(list(tmp_path.glob("t-*.json")))
+    tf, ef = tmp_path / f"t-{n}.json", tmp_path / f"e-{n}.json"
+    tf.write_text(json.dumps(t))
+    ef.write_text(json.dumps(e))
+    argv = ["darwin-target", "plan", "--target-id", t["target_id"], "--system", t["system"],
+            "--darwin-configuration", t["darwin_configuration"], "--target", str(tf),
+            "--flake-dir", str(d), "--evaluation", str(ef), *extra]
+    rc = main(argv)
+    out = capsys.readouterr()
+    return rc, out.out, out.err
+
+
+def cli_json(tmp_path, capsys, **kw):
+    rc, out, err = cli_run(tmp_path, capsys, extra=("--json", *kw.pop("extra", ())), **kw)
+    return rc, (json.loads(out) if out.strip().startswith("{") else None), err
+
+
+WRITERS_OK = (
+    "contract_version: 2\ndomain:\n  description: test\nwriters:\n"
+    "  - prefix: org.tendcf.spike.*\n    writer: nix-darwin\n"
+    "  - label: org.tendcf.execd\n    writer: tendcf-install\n"
+)
+
+
+# Finding 1 (high): the writers option is data, never a plugin or foreign checkout.
+
+
+def foreign_checkout(tmp_path):
+    root = tmp_path / "foreign"
+    marker = tmp_path / "EXECUTED"
+    (root / "schema").mkdir(parents=True)
+    plug = root / "plugins" / "frontends" / "yaml"
+    plug.mkdir(parents=True)
+    (plug / "loader.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n")
+    return root, marker
+
+
+def test_writers_check_refuses_a_foreign_tendcf_root_and_runs_none_of_its_code(tmp_path, capsys, monkeypatch):
+    root, marker = foreign_checkout(tmp_path)
+    writers = tmp_path / "w.yml"
+    writers.write_text(WRITERS_OK)
+    rc, out, err = cli_run(tmp_path, capsys, extra=("--launchd-writers", str(writers), "--tendcf", str(root)))
+    assert rc == 2 and "not this compiler's own checkout" in err and not marker.exists()
+    # The ambient TENDCF_DIR is no longer consulted at all.
+    monkeypatch.setenv("TENDCF_DIR", str(root))
+    rc, out, err = cli_run(tmp_path, capsys, extra=("--launchd-writers", str(writers)))
+    assert rc == 0 and "checked" in out and not marker.exists()
+
+
+def test_writers_file_is_parsed_as_data_only(tmp_path, capsys):
+    marker = tmp_path / "EXECUTED"
+    cases = {
+        "python-tag": f"!!python/object/apply:pathlib.Path.write_text [!!python/object/apply:pathlib.Path [{marker}], ran]\n",
+        "alias": "contract_version: 2\ndomain: &a {description: x}\nagain: *a\nwriters: []\n",
+        "duplicate-key": "contract_version: 2\ncontract_version: 2\ndomain: {description: x}\nwriters: []\n",
+        "not-utf8": b"\xff\xfe: 1\n",
+        "two-documents": WRITERS_OK + "---\n" + WRITERS_OK,
+    }
+    for name, body in cases.items():
+        f = tmp_path / f"w-{name}.yml"
+        f.write_bytes(body if isinstance(body, bytes) else body.encode())
+        rc, out, err = cli_run(tmp_path, capsys, extra=("--launchd-writers", str(f)))
+        assert rc == 2 and "launchd-writers" in err, (name, err)
+    assert not marker.exists()
+
+
+# Finding 7 (medium): the writers file goes through the bounded regular-file reader.
+
+
+def test_writers_file_must_be_a_bounded_regular_file(tmp_path, capsys):
+    real = tmp_path / "real.yml"
+    real.write_text(WRITERS_OK)
+    link = tmp_path / "link.yml"
+    link.symlink_to(real)
+    fifo = tmp_path / "fifo.yml"
+    os.mkfifo(fifo)
+    big = tmp_path / "big.yml"
+    big.write_bytes(b"#" * (dt.MAX_JSON_BYTES + 1))
+    for f in (link, fifo, big, tmp_path / "missing.yml", tmp_path):
+        rc, out, err = cli_run(tmp_path, capsys, extra=("--launchd-writers", str(f)))
+        assert rc == 2 and "launchd-writers" in err, (f.name, err)
+    rc, out, err = cli_run(tmp_path, capsys, extra=("--launchd-writers", str(real)))
+    assert rc == 0
+
+
+# Finding 2 (high): the nix-darwin revision comes from the root's own resolved edge.
+
+
+def lock_codes(tmp_path, capsys, edit, name):
+    d = make_flake(tmp_path, name, lock_edit=edit)
+    t = target_for(d)
+    rc, out, err = cli_json(tmp_path, capsys, target=t, flake_dir=d)
+    return rc, out, {x["code"] for x in out["diagnostics"]}
+
+
+def add_darwin_node(data, name, rev, root_edge=True):
+    data["nodes"][name] = json.loads(json.dumps(data["nodes"]["nix-darwin"]))
+    data["nodes"][name]["locked"]["rev"] = rev
+    if root_edge:
+        data["nodes"]["root"]["inputs"][name] = name
+
+
+def test_two_reachable_nix_darwin_nodes_are_ambiguous(tmp_path, capsys):
+    rc, out, found = lock_codes(tmp_path, capsys, lambda d: add_darwin_node(d, "aaa-darwin", "1" * 40), "amb")
+    assert rc == 1 and "lock-ambiguous-nix-darwin" in found and out["binding"] is None
+    assert "nix-darwin-input-missing" not in found
+
+
+def test_a_disconnected_matching_node_cannot_satisfy_the_revision_check(tmp_path, capsys):
+    def edit(d):
+        d["nodes"]["root"]["inputs"]["nix-darwin"] = "nixpkgs"  # the root no longer uses nix-darwin
+
+    rc, out, found = lock_codes(tmp_path, capsys, edit, "disc")
+    assert rc == 1 and {"lock-unreachable-node", "nix-darwin-input-missing"} <= found and out["binding"] is None
+
+
+def test_broken_follows_paths_missing_nodes_and_cycles_are_malformed(tmp_path, capsys):
+    def dangling(d):
+        d["nodes"]["nix-darwin"]["inputs"]["nixpkgs"] = ["nixpkgs", "nope"]
+
+    def missing_root_input(d):
+        d["nodes"]["nix-darwin"]["inputs"]["nixpkgs"] = ["ghost"]
+
+    def empty_path(d):
+        d["nodes"]["nix-darwin"]["inputs"]["nixpkgs"] = []
+
+    def missing_node(d):
+        d["nodes"]["nix-darwin"]["inputs"]["nixpkgs"] = "ghost"
+
+    def cycle(d):
+        d["nodes"]["a"] = {"inputs": {"x": ["a", "x"]}}
+        d["nodes"]["root"]["inputs"]["a"] = "a"
+
+    for name, edit in (("dangling", dangling), ("ghost", missing_root_input), ("empty", empty_path),
+                       ("node", missing_node), ("cycle", cycle)):
+        rc, out, found = lock_codes(tmp_path, capsys, edit, f"f2-{name}")
+        assert rc == 1 and "lock-malformed" in found and out["binding"] is None, (name, found)
+
+
+def test_two_root_names_for_one_node_and_follows_are_not_ambiguous(tmp_path, capsys):
+    def edit(d):
+        d["nodes"]["root"]["inputs"]["darwin-alias"] = ["nix-darwin"]  # a follows path to the same node
+
+    rc, out, found = lock_codes(tmp_path, capsys, edit, "alias")
+    assert rc == 0 and out["status"] == "preview" and out["binding"]["binding_sha256"]
+
+
+# Finding 3 (high): overlapping writer claims are refused, never masked.
+
+
+def test_exact_claim_plus_another_writers_covering_prefix_is_refused(tmp_path):
+    d = make_flake(tmp_path)
+    t = target_for(d)
+    exact = ("label", "org.tendcf.spike.drift-probe", "nix-darwin")
+    cover = ("prefix", "org.tendcf.", "cfengine")
+    for order in ([exact, cover], [cover, exact]):
+        p = plan(tmp_path, t, evaluation_for(t), d, writers=order)
+        assert p["status"] == "refused" and p["binding"] is None, order
+        assert {"launchd-writers-overlap", "launchd-writer-collision"} <= codes(p)
+    nested = [("prefix", "org.tendcf.", "nix-darwin"), ("prefix", "org.tendcf.spike.", "nix-darwin")]
+    assert "launchd-writers-overlap" in codes(plan(tmp_path, t, evaluation_for(t), d, writers=nested))
+    dup = [("label", "x.y", "a"), ("label", "X.Y", "b")]
+    assert "launchd-writers-duplicate-key" in codes(plan(tmp_path, t, evaluation_for(t), d, writers=dup))
+    disjoint = [("prefix", "org.tendcf.spike.", "nix-darwin"), ("prefix", "org.tendcf.other.", "cfengine")]
+    assert plan(tmp_path, t, evaluation_for(t), d, writers=disjoint)["status"] == "preview"
+
+
+def test_overlap_through_the_cli_writers_file(tmp_path, capsys):
+    f = tmp_path / "w.yml"
+    f.write_text(
+        "contract_version: 2\ndomain:\n  description: test\nwriters:\n"
+        "  - label: org.tendcf.spike.drift-probe\n    writer: nix-darwin\n"
+        "  - prefix: org.tendcf.*\n    writer: cfengine\n"
+    )
+    rc, out, err = cli_json(tmp_path, capsys, extra=("--launchd-writers", str(f)))
+    assert rc == 1 and out["binding"] is None
+    assert {"launchd-writers-overlap", "launchd-writer-collision"} <= {x["code"] for x in out["diagnostics"]}
+
+
+def test_overlap_rule_matches_the_renderer_and_the_schema_lint():
+    import importlib.util
+
+    repo = Path(__file__).resolve().parents[2]
+    mods = []
+    for rel, attr in (("plugins/supervisors/launchd/renderer.py", "keys_overlap"), ("tools/schema_lint.py", "unit_keys_overlap")):
+        spec = importlib.util.spec_from_file_location("overlap_ref_" + attr, repo / rel)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mods.append(getattr(mod, attr))
+    keys = ["a.b", "a.b.c", "a.*", "a.b.*", "a.bc.*", "x.*", "a.", "a.b*", "ab"]
+    for first in keys:
+        for second in keys:
+            assert {dt.keys_overlap(first, second)} == {f(first, second) for f in mods}, (first, second)
+
+
+# Finding 4 (medium): nested numeric types are part of the digest.
+
+
+def eval_with_value(tmp_path, value):
+    d = make_flake(tmp_path, f"f4-{len(list(tmp_path.iterdir()))}")
+    t = target_for(d)
+    e = evaluation_for(t)
+    e["families"]["system.defaults"].append({"path": ["NSGlobalDomain", "setting"], "value": value})
+    return t, e, d
+
+
+def test_binding_distinguishes_nested_integer_real_boolean_and_negative_zero(tmp_path, capsys):
+    pairs = [({"x": 1}, {"x": 1.0}), ([1, 2], [1, 2.0]), ({"x": [1]}, {"x": [True]}), (0.0, -0.0), (1, 1.0)]
+    for a, b in pairs:
+        digests = []
+        for value in (a, b):
+            t, e, d = eval_with_value(tmp_path, value)
+            rc, out, err = cli_json(tmp_path, capsys, target=t, evaluation=e, flake_dir=d)
+            assert rc == 0, out
+            digests.append((out["evaluation"]["summary_sha256"], out["binding"]["binding_sha256"]))
+        assert digests[0][0] != digests[1][0] and digests[0][1] != digests[1][1], (a, b)
+    t, e, d = eval_with_value(tmp_path, {"x": [1, 2.5, "s", False]})
+    one = cli_json(tmp_path, capsys, target=t, evaluation=e, flake_dir=d)[1]
+    two = cli_json(tmp_path, capsys, target=t, evaluation=e, flake_dir=d)[1]
+    assert one["binding"] == two["binding"]
+
+
+# Finding 5 (medium): a repeated selector with another value is an error, never last-wins.
+
+
+@pytest.mark.parametrize(
+    "flag,other",
+    [("--target-id", "someone-else"), ("--system", "x86_64-darwin"), ("--darwin-configuration", "another-key"),
+     ("--target", "other.json"), ("--flake-dir", "/nonexistent"), ("--evaluation", "other.json")],
+)
+def test_conflicting_repeated_options_are_refused(tmp_path, capsys, flag, other):
+    base = cli_files(tmp_path)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        main([*base, flag, other])
+    assert exc.value.code == 2 and "conflicting values" in capsys.readouterr().err
+    with pytest.raises(SystemExit):  # order must not matter
+        main([*base[:2], flag, other, *base[2:]])
+    capsys.readouterr()
+    same = base[base.index(flag) + 1]
+    assert main([*base, flag, same]) == 0  # an identical repeat says nothing new
+
+
+# Finding 6 (medium): malformed shapes and canonicalization limits are controlled refusals.
+
+
+def test_lock_inputs_of_any_non_object_shape_is_a_diagnostic_not_a_crash(tmp_path, capsys):
+    for name, bad in (("list", ["x"]), ("empty-list", []), ("zero", 0), ("false", False), ("null", None), ("str", "x")):
+        def edit(d, bad=bad):
+            d["nodes"]["nixpkgs"]["inputs"] = bad
+
+        rc, out, found = lock_codes(tmp_path, capsys, edit, f"f6-{name}")
+        assert rc == 1 and "lock-malformed" in found and out["binding"] is None, name
+
+
+def test_integer_bound_and_lone_surrogates_are_refused_through_the_cli(tmp_path, capsys):
+    top = 2**53 - 1
+    for value, ok in ((top, True), (-top, True), (top + 1, False), (-(top + 1), False), ({"k": top + 1}, False)):
+        t, e, d = eval_with_value(tmp_path, value)
+        rc, out, err = cli_json(tmp_path, capsys, target=t, evaluation=e, flake_dir=d)
+        assert (rc == 0) == ok and (out["binding"] is not None) == ok, value
+        assert "Traceback" not in err
+    for where in ("value", "key", "argv"):
+        d = make_flake(tmp_path, f"sur-{where}")
+        t = target_for(d)
+        e = evaluation_for(t)
+        if where == "value":
+            e["families"]["system.defaults"][0]["value"] = "ab\ud800"
+        elif where == "key":
+            e["families"]["system.defaults"][0]["value"] = {"\ud800": 1}
+        else:
+            e["families"]["launchd.agents"][0]["program_arguments"] = ["/usr/bin/true", "\ud800"]
+        rc, out, err = cli_json(tmp_path, capsys, target=t, evaluation=e, flake_dir=d)
+        assert rc == 1 and "evaluation-malformed" in {x["code"] for x in out["diagnostics"]}, where
+        assert out["binding"] is None and "Traceback" not in err
+
+
+# Finding 8 (medium): the Git oracle cannot reach any repository but its own scratch one.
+
+
+def test_git_oracle_ignores_caller_git_environment(tmp_path, monkeypatch):
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    monkeypatch.setenv("GIT_DIR", str(decoy))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(decoy / "index"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(decoy))
+    d = make_flake(tmp_path)
+    assert git_tree_id(d) == dt.hash_flake_tree(d, hash_len=40).tree_id
+    assert list(decoy.iterdir()) == []
+    env = isolated_git_env(tmp_path)
+    assert not any(k in env for k in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE")) and env["HOME"] == str(tmp_path)
+
+
+# Evidence wording (reviewer's "what this establishes"): nothing is presented as native evidence.
+
+
+def test_plan_states_what_each_fact_rests_on(tmp_path, capsys):
+    rc, out, err = cli_json(tmp_path, capsys)
+    ev = out["evidence"]
+    assert ev["closure"] == "evaluator-claim" and ev["native_evaluation_or_build"] == "none"
+    assert ev["configuration_key_in_flake"] == "not-checked" and ev["source_tree"] == "equals-target-pin"
+    rc, text, err = cli_run(tmp_path, capsys)
+    assert "evaluator-claimed" in text and "not a commit" in text

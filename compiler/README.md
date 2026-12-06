@@ -208,7 +208,26 @@ Diagnostics cover a wrong or missing host, stale source or lock pins, a
 platform mismatch, a missing family, typed-option violations, an impure or
 lock-updating evaluation record, a Homebrew activation that is not inert, and
 launchd label collisions (tendcf's reserved labels, duplicates, and with
-`--launchd-writers`, another writer).
+`--launchd-writers`, another writer or an overlapping writers file).
+
+Inputs are data, never code. The writers file goes through the same bounded
+regular-file reader as the target and evaluation record (no symlink leaf, no
+special file, at most 1 MiB), is parsed in memory by PyYAML's safe loader
+(no aliases, no duplicate keys, one document) and is checked against the
+`schema/` of the compiler's own checkout; `--tendcf` may only name that same
+checkout, and `$TENDCF_DIR` is not consulted. Options may not be repeated with a
+different value. The nix-darwin revision is the one the root's own inputs
+resolve to (direct edges and follows paths); an unreachable node, a dangling or
+cyclic follows path, or two reachable nix-darwin nodes refuse the plan. Native
+numeric types are part of the evaluation digest (`typed-v1`: an integer `1` and
+a real `1.0` bind differently).
+
+What the preview rests on is stated in its `evidence` block: the source tree
+equals the target's pin (no commit or history was consulted), the closure is an
+evaluator claim (store-path syntax only; not built or looked up), that the
+flake exports the configuration key is not checked, and no native evaluation or
+build ran here. A captured record from a trusted native run is still needed to
+close that gap.
 
 The plan is a **preview**: `approval` is `none`, `running_state` is
 `not-observed`, and `evaluation.provenance` is `unattested-claim`: the
