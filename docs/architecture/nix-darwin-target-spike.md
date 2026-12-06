@@ -43,6 +43,15 @@ preview on `feat/nix-darwin-target-plan` at `75f8382`. The preview retains the
 evaluation's unattested status. The workflow and fixture live on
 `spike/nix-darwin-target`, which stays unmerged.
 
+A [follow-up run](https://github.com/frdminc/tendcf/actions/runs/47672867142)
+exercised the repaired preview at `b0671454`. Native Nix evaluation refused
+the absent configuration key and produced the output path for the existing
+host. The synthetic target, evaluation and preview are retained in the run's
+`darwin-native-preview` artifact. The preview bound the same output path and
+reported approval `none` and provenance `unattested-claim`. This Linux run
+evaluated the closure path. The disposable Mac supplied the build and switch
+evidence above.
+
 The observer detected Dock and GUI launchd registration drift while the
 active closure stayed unchanged in a second disposable VM. Reapplying
 restored Dock and reinstalled Rectangle. The unchanged LaunchAgent stayed
