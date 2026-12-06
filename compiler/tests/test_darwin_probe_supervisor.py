@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import os
+import time
 
 import pytest
 
@@ -99,8 +100,9 @@ def host_factory():
         h.close()
 
 
-def cfg(**over):
-    base = {"argv": ARGV, "env": {"LC_ALL": "C"}, "timeout": 0.4, "max_output": 1000}
+def cfg(timeout=0.4, **over):
+    """A config whose absolute monotonic deadline is `timeout` seconds from now (negative: already past)."""
+    base = {"argv": ARGV, "env": {"LC_ALL": "C"}, "deadline": time.monotonic() + timeout, "max_output": 1000}
     base.update(over)
     return base
 
@@ -148,10 +150,10 @@ def test_a_status_lost_between_the_sweep_and_the_reap_is_reaped_elsewhere(host_f
     assert h.events == ["spawn", ("kill", FAKE_PID)]  # the one signal was sent while the leader was provably unreaped
 
 
-@pytest.mark.parametrize("waitid", [True, False])
-def test_a_lost_status_at_a_timeout_sends_no_signal_and_leaves_no_bytes(host_factory, waitid):
-    script = {"states": [ChildProcessError(10, "No child processes")]} if waitid else {"nohang": [ChildProcessError(10, "No child processes")]}
-    h = host_factory(waitid=waitid, out=b"partial", hold_open=True, **script)
+def test_a_lost_status_at_a_timeout_sends_no_signal_and_leaves_no_bytes(host_factory):
+    # waitid peeks before it signals, so a loss is seen first; the fallback cannot peek, and its abort is
+    # tested below (a loss it sees at the exit check is `test_a_lost_status_at_the_exit_check...`)
+    h = host_factory(waitid=True, out=b"partial", hold_open=True, states=[ChildProcessError(10, "No child processes")])
     rec = sv.run(cfg(timeout=0.2), h)
     assert rec["error"] == "timeout" and rec["rc"] is None and decode(rec) == (b"", b"")
     assert h.events == ["spawn"]
@@ -166,11 +168,64 @@ def test_a_timeout_kills_the_group_while_it_is_unreaped_then_reaps(host_factory)
     assert h.events == ["spawn", ("kill", FAKE_PID), "reap"]
 
 
-def test_a_timeout_without_waitid_checks_by_polling_and_kills_only_a_running_leader(host_factory):
-    h = host_factory(waitid=False, hold_open=True, nohang=[None, None], wait=[9])
-    rec = sv.run(cfg(timeout=0.2), h)
-    assert rec["error"] == "timeout"
-    assert h.events == ["spawn", ("kill", FAKE_PID), "reap"]
+# the 3.11/3.12 fallback (no waitid): an abort must not poll first, because a poll would consume an
+# exit that already happened and the helpers holding the pipes would escape the sweep
+
+@pytest.mark.parametrize("why", ["timeout", "overflow"])
+def test_a_fallback_abort_with_an_exited_unreaped_leader_still_sweeps_the_group(host_factory, why):
+    # the leader has already exited (its wait status is waiting) but helpers keep both pipes open
+    nohang = [5 << 8, 5 << 8]  # a poll WOULD report the exit; it must never be asked
+    if why == "timeout":
+        h = host_factory(waitid=False, out=b"partial", hold_open=True, nohang=nohang, wait=[5 << 8])
+        rec = sv.run(cfg(timeout=0.2), h)
+        assert rec["error"] == "timeout"
+    else:
+        h = host_factory(waitid=False, out=b"a" * 900, err=b"b" * 900, hold_open=True, nohang=nohang, wait=[5 << 8])
+        rec = sv.run(cfg(max_output=500), h)
+        assert rec["error"] == "output-too-large"
+    assert decode(rec) == (b"", b"") and rec["rc"] is None
+    assert h.events == ["spawn", ("kill", FAKE_PID), "reap"]  # signalled first, then the status is consumed
+    assert h.nohang == nohang  # never polled, so never consumed before the signal
+
+
+@pytest.mark.parametrize("why", ["timeout", "overflow"])
+def test_a_fallback_abort_after_a_lost_status_was_observed_sends_no_signal(host_factory, why):
+    # the status was observed lost (ECHILD) before the abort: the number may name an unrelated group
+    h = host_factory(waitid=False, out=b"a" * 900, hold_open=True, nohang=[ChildProcessError(10, "No child processes")])
+    probe = sv.Probe(h, FakeChild(FAKE_PID, None, None))
+    assert probe.state() == "gone"
+    assert probe.kill_group() is False and probe.reap() is False
+    assert h.events == []
+
+
+@pytest.mark.parametrize("why", ["timeout", "overflow"])
+def test_a_fallback_abort_whose_wait_is_lost_after_the_signal_sends_nothing_further(host_factory, why):
+    err = ChildProcessError(10, "No child processes")
+    if why == "timeout":
+        h = host_factory(waitid=False, out=b"partial", hold_open=True, wait=[err])
+        rec = sv.run(cfg(timeout=0.2), h)
+    else:
+        h = host_factory(waitid=False, out=b"a" * 900, hold_open=True, wait=[err])
+        rec = sv.run(cfg(max_output=500), h)
+    assert rec["error"] in ("timeout", "output-too-large") and rec["rc"] is None
+    assert h.events == ["spawn", ("kill", FAKE_PID)]  # one signal while it was provably unreaped; none after the loss
+
+
+# one absolute deadline: a late start runs nothing; a late exit is killed at the same instant
+
+def test_a_late_start_spawns_nothing_and_reports_a_timeout(host_factory):
+    h = host_factory(out=b"never")
+    rec = sv.run(cfg(timeout=-0.5), h)  # the instant already passed before the supervisor read its config
+    assert rec["error"] == "timeout" and rec["rc"] is None and decode(rec) == (b"", b"")
+    assert h.events == []  # not even a spawn
+
+
+def test_a_late_exit_is_killed_at_the_deadline_that_was_fixed_before_the_start(host_factory):
+    h = host_factory(waitid=True, out=b"partial", hold_open=True, states=[False] * 1000, wait=[9])
+    t0 = time.monotonic()
+    rec = sv.run(cfg(timeout=0.3), h)
+    assert rec["error"] == "timeout" and h.events == ["spawn", ("kill", FAKE_PID), "reap"]
+    assert time.monotonic() - t0 < 1.0  # no fresh clock was started after the spawn
 
 
 def test_a_leader_that_never_exits_after_its_pipes_close_times_out(host_factory):
@@ -208,8 +263,9 @@ def test_a_gone_leader_is_never_signalled_even_if_asked_again(host_factory):
 
 @pytest.mark.parametrize("bad", [
     None, [], {"argv": ARGV}, cfg(argv=[]), cfg(argv=["relative"]), cfg(argv=[1]), cfg(argv=["/x\x00"]),
-    cfg(env=[]), cfg(env={"A=B": "x"}), cfg(env={"A": 1}), cfg(timeout=0), cfg(timeout=61), cfg(timeout=True),
-    cfg(timeout="1"), cfg(max_output=0), cfg(max_output=sv.MAX_OUTPUT_LIMIT + 1), cfg(max_output=True), {**cfg(), "extra": 1},
+    cfg(env=[]), cfg(env={"A=B": "x"}), cfg(env={"A": 1}), cfg(timeout=10_000), cfg(deadline=True),
+    cfg(deadline="1"), cfg(deadline=float("nan")), cfg(deadline=None), {k: v for k, v in cfg().items() if k != "deadline"},
+    {**cfg(), "timeout": 1.0}, cfg(max_output=0), cfg(max_output=sv.MAX_OUTPUT_LIMIT + 1), cfg(max_output=True), {**cfg(), "extra": 1},
 ])
 def test_a_bad_config_starts_nothing(host_factory, bad):
     h = host_factory()

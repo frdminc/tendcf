@@ -876,6 +876,10 @@ NOT_PLISTS = {
     "agent-equal-but-false-has-an-attribute": XML_HEAD + b"<plist>" + LABEL_DICT.replace(b"<false/>", b'<false x="1"/>') + b"</plist>",
     "dock-equal-but-true-holds-a-space": XML_HEAD + b"<plist>" + DOCK_DICT.replace(b"<true/>", b"<true> </true>") + b"</plist>",
     "dock-equal-but-true-has-an-attribute": XML_HEAD + b"<plist>" + DOCK_DICT.replace(b"<true/>", b'<true x="1"/>') + b"</plist>",
+    "agent-equal-but-false-holds-a-comment": XML_HEAD + b"<plist>" + LABEL_DICT.replace(b"<false/>", b"<false><!-- x --></false>") + b"</plist>",
+    "agent-equal-but-false-holds-an-instruction": XML_HEAD + b"<plist>" + LABEL_DICT.replace(b"<false/>", b"<false><?x y?></false>") + b"</plist>",
+    "dock-equal-but-true-holds-a-comment": XML_HEAD + b"<plist>" + DOCK_DICT.replace(b"<true/>", b"<true><!----></true>") + b"</plist>",
+    "dock-equal-but-true-holds-an-instruction": XML_HEAD + b"<plist>" + DOCK_DICT.replace(b"<true/>", b"<true><?pi?></true>") + b"</plist>",
     "boolean-with-a-space": XML_HEAD + b"<plist><dict><key>RunAtLoad</key><true> </true></dict></plist>",
     "boolean-with-a-newline": XML_HEAD + b"<plist><dict><key>RunAtLoad</key><false>\n</false></dict></plist>",
     "boolean-with-an-attribute": XML_HEAD + b'<plist><dict><key>RunAtLoad</key><true x="1"/></dict></plist>',
@@ -918,6 +922,20 @@ def test_the_valid_controls_of_those_documents_stay_definitive(world):
     dock_doc = XML_HEAD + b'<plist version="1.0">' + DOCK_DICT + b"</plist>"
     (world["home"] / "Library" / "LaunchAgents" / f"{LABEL}.plist").write_bytes(agent)
     s = statuses(observe(world, Host(defaults=(dock_doc, b"", 0))))
+    assert s[PLIST_K] == ("matching", "equal") and s[DOCK_K] == ("matching", "equal")
+
+
+def test_valid_comments_instructions_and_indentation_stay_definitive_for_both_consumers(world):
+    """Only the inside of an EMPTY boolean is closed to comments and instructions; they stay legal
+    before the root, after it, between container children and in a dict's own whitespace."""
+    def wrap(inner):
+        return (XML_HEAD + b"<!-- lead --><?note pi?>\n<plist version=\"1.0\">\n  <!-- c1 -->\n" + inner + b"\n</plist>\n<!-- tail -->\n")
+
+    agent_inner = LABEL_DICT.replace(b"<key>RunAtLoad", b"<!-- between -->\n\t<?pi k?>\n\t<key>RunAtLoad")
+    dock_inner = DOCK_DICT.replace(b"<key>orientation", b"<!-- between -->\n\t<key>orientation")
+    assert dd._decode_plist(wrap(agent_inner)) is not None and dd._decode_plist(wrap(dock_inner)) is not None
+    (world["home"] / "Library" / "LaunchAgents" / f"{LABEL}.plist").write_bytes(wrap(agent_inner))
+    s = statuses(observe(world, Host(defaults=(wrap(dock_inner), b"", 0))))
     assert s[PLIST_K] == ("matching", "equal") and s[DOCK_K] == ("matching", "equal")
 
 
@@ -1084,7 +1102,7 @@ def test_the_supervisor_sets_sigchld_itself_whatever_it_inherits(tmp_path):
         "print(json.dumps([before, signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, rc]))\n"
     )
     r_fd, w_fd = os.pipe()
-    cfg_line = (_json.dumps({"argv": [script(tmp_path, "exit 0")], "env": {}, "timeout": 5, "max_output": 100}) + "\n").encode()
+    cfg_line = (_json.dumps({"argv": [script(tmp_path, "exit 0")], "env": {}, "deadline": time.monotonic() + 5, "max_output": 100}) + "\n").encode()
     old = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     try:
         done = subprocess.run([sys.executable, "-I", "-S", "-c", harness, sv.__file__, str(w_fd)], input=cfg_line,
@@ -1130,6 +1148,11 @@ def _supervisor_stub(tmp_path, monkeypatch, body):
     ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1,\"error\":null,\"rc\":0,\"out\":\"\",\"err\":\"\"}')\n", "supervisor-protocol"),  # no newline
     ("import sys,os\nl=b'{\"v\":1,\"error\":null,\"rc\":0,\"out\":\"\",\"err\":\"\"}\\n'\nos.write(int(sys.argv[2]), l+l)\n", "supervisor-protocol"),  # two records
     ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1,\"error\":null,\"rc\":true,\"out\":\"\",\"err\":\"\"}\\n')\n", "supervisor-protocol"),
+    ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":true,\"error\":null,\"rc\":0,\"out\":\"\",\"err\":\"\"}\\n')\n", "supervisor-protocol"),  # True == 1
+    ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1.0,\"error\":null,\"rc\":0,\"out\":\"\",\"err\":\"\"}\\n')\n", "supervisor-protocol"),
+    ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1,\"error\":[\"timeout\"],\"rc\":null,\"out\":\"\",\"err\":\"\"}\\n')\n", "supervisor-protocol"),  # unhashable
+    ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1,\"error\":{\"a\":1},\"rc\":null,\"out\":\"\",\"err\":\"\"}\\n')\n", "supervisor-protocol"),
+    ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1,\"error\":true,\"rc\":null,\"out\":\"\",\"err\":\"\"}\\n')\n", "supervisor-protocol"),
     ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1,\"error\":\"mystery\",\"rc\":null,\"out\":\"\",\"err\":\"\"}\\n')\n", "supervisor-protocol"),
     ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1,\"error\":\"timeout\",\"rc\":null,\"out\":\"eA==\",\"err\":\"\"}\\n')\n", "supervisor-protocol"),  # bytes with an error
     ("import sys,os\nos.write(int(sys.argv[2]), b'{\"v\":1,\"error\":null,\"rc\":0,\"out\":\"!!\",\"err\":\"\"}\\n')\n", "supervisor-protocol"),  # not base64
@@ -1158,6 +1181,115 @@ def test_a_supervisor_that_never_answers_is_a_timeout_and_nothing_is_signalled(t
     monkeypatch.setattr(pr.os, "kill", lambda *a: pytest.fail("the observer signalled a process"))
     r = pr.run_bounded(["/bin/true"], timeout=0.2)
     assert r.error == "supervisor-timeout" and not r.ok
+
+
+def _real_supervisor_after(tmp_path, monkeypatch, delay):
+    """A supervisor that starts `delay` seconds late and is otherwise the real one."""
+    real = str(pr._SUPERVISOR_SCRIPT)
+    _supervisor_stub(tmp_path, monkeypatch, (
+        "import importlib.util, sys, time\n"
+        f"time.sleep({delay})\n"
+        f"spec = importlib.util.spec_from_file_location('ps', {real!r})\n"
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "sys.exit(m.main(sys.argv))\n"
+    ))
+
+
+def test_a_late_supervisor_start_runs_nothing_and_is_a_timeout(tmp_path, monkeypatch):
+    """The deadline is fixed before the supervisor launches: one that reads its config after it starts no probe."""
+    marker = tmp_path / "started"
+    _real_supervisor_after(tmp_path, monkeypatch, 0.6)
+    r = pr.run_bounded([script(tmp_path, f"touch {marker}")], timeout=0.2)
+    assert r.error == "timeout" and not r.ok and r.stdout == b""
+    assert not marker.exists(), "work started after the observer's deadline"
+
+
+def test_an_on_time_supervisor_start_still_runs_the_probe(tmp_path, monkeypatch):
+    _real_supervisor_after(tmp_path, monkeypatch, 0.1)
+    r = pr.run_bounded([script(tmp_path, "printf ok")], timeout=10)
+    assert (r.error, r.stdout) == (None, b"ok")
+
+
+def test_a_late_supervisor_exit_is_collected_in_bounded_time_without_a_signal(tmp_path, monkeypatch):
+    """The status is complete, then the supervisor lingers: the result stands, the observer does not
+    wait for it, signals nothing, and a reaper thread collects the exit."""
+    _supervisor_stub(tmp_path, monkeypatch, (
+        "import sys, os, time\n"
+        "os.write(int(sys.argv[2]), b'{\"v\":1,\"error\":null,\"rc\":0,\"out\":\"b2s=\",\"err\":\"\"}\\n')\n"
+        "os.close(int(sys.argv[2]))\ntime.sleep(1.5)\n"
+    ))
+    monkeypatch.setattr(pr, "SUPERVISOR_EXIT_SECONDS", 0.2)
+    monkeypatch.setattr(pr.os, "killpg", lambda *a: pytest.fail("the observer signalled a group"))
+    monkeypatch.setattr(pr.os, "kill", lambda *a: pytest.fail("the observer signalled a process"))
+    seen = []
+    real_popen = pr.subprocess.Popen
+
+    def spy(*a, **k):
+        p = real_popen(*a, **k)
+        seen.append(p)
+        return p
+
+    monkeypatch.setattr(pr.subprocess, "Popen", spy)
+    t0 = time.monotonic()
+    r = pr.run_bounded(["/bin/true"], timeout=10)
+    assert (r.error, r.stdout) == (None, b"ok") and time.monotonic() - t0 < 1.2  # did not wait out the 1.5 s linger
+    assert seen[0].returncode is None  # still running: not yet collectable
+    end = time.monotonic() + 10
+    while seen[0].returncode is None and time.monotonic() < end:
+        time.sleep(0.05)
+    assert seen[0].returncode == 0, "nobody collected the late supervisor"
+
+
+def _open_fds():
+    return len(os.listdir("/dev/fd"))
+
+
+def test_descriptor_exhaustion_is_a_per_probe_unverified_error_and_leaks_nothing(world, monkeypatch):
+    import errno
+
+    monkeypatch.setattr(pr, "_executable_available", lambda path: True)
+    real_pipe = os.pipe
+
+    def emfile():
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(pr.os, "pipe", emfile)
+    before = _open_fds()
+    r = dd.observe_drift(world["plan"], uid=UID, home=world["home"], runner=pr.run_probe, euid=UID, generation_link=world["link"])
+    s = statuses(r)
+    for key in (DOCK_K, REG_K, "system.keyboard.userKeyMapping"):
+        assert s[key] == ("unverified", "probe-error:supervisor-unavailable"), key
+    assert r["state"] == "unverified" and _open_fds() == before
+    monkeypatch.setattr(pr.os, "pipe", real_pipe)
+
+
+@pytest.mark.parametrize("where", ["popen-emfile", "stdin-pipe-emfile", "select-fails"])
+def test_a_failure_after_the_status_pipe_exists_closes_every_descriptor(tmp_path, monkeypatch, where):
+    import errno
+
+    before = _open_fds()
+    if where == "select-fails":
+        class Broken:
+            def __init__(self, *a, **k):
+                raise OSError(errno.EMFILE, "Too many open files")
+
+        monkeypatch.setattr(pr.selectors, "DefaultSelector", Broken)
+    else:
+        real_popen = pr.subprocess.Popen
+
+        def fail(*a, **k):
+            if where == "stdin-pipe-emfile":
+                # a launch that gets as far as opening its own descriptors before failing
+                r, w = os.pipe()
+                os.close(r)
+                os.close(w)
+            raise OSError(errno.EMFILE, "Too many open files")
+
+        monkeypatch.setattr(pr.subprocess, "Popen", fail)
+        assert real_popen
+    r = pr.run_bounded(["/bin/true"], timeout=5)
+    assert r.error == "supervisor-unavailable" and not r.ok and r.stdout == b""
+    assert _open_fds() == before, "a descriptor leaked"
 
 
 def test_a_supervisor_that_cannot_start_is_unverified_for_every_family(world, monkeypatch):

@@ -34,6 +34,7 @@ import selectors
 import stat
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -214,6 +215,7 @@ def _refuse(argv: list[str], error: str) -> ProbeResult:
 
 _SUPERVISOR_SCRIPT = Path(__file__).with_name("_probe_supervisor.py")
 SUPERVISOR_GRACE_SECONDS = 5.0  # beyond the probe's own deadline, for the supervisor to answer
+SUPERVISOR_EXIT_SECONDS = 2.0  # after its answer, for the supervisor to exit before a reaper thread takes it
 _SUPERVISOR_ERRORS = frozenset({"timeout", "output-too-large", "os-error", "reaped-elsewhere", "bad-config"})
 _SUPERVISOR_ENV = {"PATH": "/usr/bin:/bin"}
 
@@ -223,8 +225,10 @@ def _parse_status(line: bytes, argv: list[str], max_output: int) -> ProbeResult:
     trusted beyond its shape: sizes, types and the error vocabulary are all checked here."""
     try:
         rec = json.loads(line.decode("ascii"))
-        if not isinstance(rec, dict) or set(rec) != {"v", "error", "rc", "out", "err"} or rec["v"] != 1:
+        if not isinstance(rec, dict) or set(rec) != {"v", "error", "rc", "out", "err"}:
             raise ValueError("shape")
+        if type(rec["v"]) is not int or rec["v"] != 1:  # `true` == 1 in Python: the type is checked first
+            raise ValueError("version")
         error, rc, out_b64, err_b64 = rec["error"], rec["rc"], rec["out"], rec["err"]
         if not isinstance(out_b64, str) or not isinstance(err_b64, str):
             raise ValueError("payload")
@@ -233,7 +237,7 @@ def _parse_status(line: bytes, argv: list[str], max_output: int) -> ProbeResult:
         if len(out) > max_output or len(err) > max_output:
             raise ValueError("size")
         if error is not None:
-            if error not in _SUPERVISOR_ERRORS or rc is not None or out or err:
+            if type(error) is not str or error not in _SUPERVISOR_ERRORS or rc is not None or out or err:
                 raise ValueError("error record")
             return _refuse(argv, error)
         if isinstance(rc, bool) or not isinstance(rc, int):
@@ -256,23 +260,29 @@ def run_bounded(
     The probe runs under a dedicated single-owner supervisor (`_probe_supervisor.py`, a fresh
     `python3 -I -S` process that sets SIGCHLD itself): it alone starts, observes, signals and
     reaps the probe, kills its group on timeout and overflow while the leader is unreaped, and
-    reports one bounded status record. This process never signals or reaps the probe, so it
-    needs no guarantee about its own threads or SIGCHLD. A lost wait status is
+    reports one bounded status record. The deadline is one absolute monotonic instant fixed before
+    the supervisor launches, so its start-up counts and a late start runs nothing. This process
+    never signals or reaps the probe, so it needs no guarantee about its own threads or SIGCHLD; it
+    collects the supervisor's own exit in bounded time (`_collect_supervisor`). A lost wait status is
     `reaped-elsewhere`, never exit 0. If the supervisor cannot start, answers late or answers
     outside the protocol, the result is an error (`supervisor-unavailable`, `supervisor-timeout`,
     `supervisor-failed`, `supervisor-protocol`), never a success.
     """
     if not sys.executable:
         return _refuse(argv, "supervisor-unavailable")
-    cfg = {"argv": list(argv), "env": dict(PROBE_ENV if env is None else env), "timeout": float(timeout), "max_output": int(max_output)}
+    # One absolute instant for the whole run, taken before the supervisor is launched, so its start-up
+    # is inside the budget; a supervisor that starts after it starts nothing (monotonic time is system-wide).
+    probe_deadline = time.monotonic() + timeout
+    cfg = {"argv": list(argv), "env": dict(PROBE_ENV if env is None else env), "deadline": probe_deadline, "max_output": int(max_output)}
     try:
         line = (json.dumps(cfg) + "\n").encode("ascii")
     except (TypeError, ValueError, UnicodeEncodeError):
         return _refuse(argv, "supervisor-protocol")
     max_status = 2 * (4 * ((max_output + 2) // 3)) + 2048
-    status_r, status_w = os.pipe()
+    status_r = status_w = None
     sup = None
     try:
+        status_r, status_w = os.pipe()  # EMFILE and the like land in the OSError handler below
         try:
             sup = subprocess.Popen(  # noqa: S603 - fixed interpreter and script, no shell
                 [sys.executable, "-I", "-S", str(_SUPERVISOR_SCRIPT), "--status-fd", str(status_w)],
@@ -285,10 +295,11 @@ def run_bounded(
                 pass_fds=(status_w,),
                 start_new_session=True,
             )
-        except OSError:
+        except (OSError, ValueError, subprocess.SubprocessError):
             return _refuse(argv, "supervisor-unavailable")
         finally:
-            os.close(status_w)  # only the supervisor holds the write end now
+            os.close(status_w)  # only the supervisor holds the write end now (or nobody, if Popen failed)
+            status_w = None
         assert sup.stdin is not None
         try:
             sup.stdin.write(line)
@@ -296,7 +307,7 @@ def run_bounded(
         except OSError:
             return _refuse(argv, "supervisor-failed")
         os.set_blocking(status_r, False)
-        deadline = time.monotonic() + timeout + SUPERVISOR_GRACE_SECONDS
+        deadline = probe_deadline + SUPERVISOR_GRACE_SECONDS
         sel = selectors.DefaultSelector()
         sel.register(status_r, selectors.EVENT_READ)
         data = bytearray()
@@ -318,18 +329,42 @@ def run_bounded(
                     return _refuse(argv, "supervisor-protocol")
         finally:
             sel.close()
+    except OSError:  # the status channel itself failed (pipe, select, read): unverified for this probe only
+        return _refuse(argv, "supervisor-unavailable")
     finally:
-        os.close(status_r)
+        if status_w is not None:
+            os.close(status_w)
+        if status_r is not None:
+            os.close(status_r)
         if sup is not None:
-            try:
-                if sup.stdin is not None and not sup.stdin.closed:
-                    sup.stdin.close()
-                sup.poll()  # collect it if it is already done; its exit status is never consulted
-            except OSError:
-                pass
+            _collect_supervisor(sup)
     if not data.endswith(b"\n") or data.count(b"\n") != 1:
         return _refuse(argv, "supervisor-failed" if not data else "supervisor-protocol")
     return _parse_status(bytes(data[:-1]), argv, max_output)
+
+
+def _collect_supervisor(sup: subprocess.Popen[bytes]) -> None:
+    """Make sure the supervisor's exit status is collected by someone, in bounded time.
+
+    The observer never signals it and never blocks on it: it polls for `SUPERVISOR_EXIT_SECONDS`
+    (a supervisor that has answered exits at once), and a supervisor still alive after that is handed
+    to a daemon thread that waits for it. That wait is itself bounded, because the supervisor is: it
+    starts nothing after the absolute deadline, kills its probe at it, and abandons a status write
+    after its own write limit. This collects the exit status instead of leaving it to the next
+    unrelated subprocess launch."""
+    try:
+        if sup.stdin is not None and not sup.stdin.closed:
+            sup.stdin.close()
+    except OSError:
+        pass
+    end = time.monotonic() + SUPERVISOR_EXIT_SECONDS
+    while True:
+        if sup.poll() is not None:
+            return
+        if time.monotonic() >= end:
+            break
+        time.sleep(0.005)
+    threading.Thread(target=sup.wait, name="probe-supervisor-reaper", daemon=True).start()
 
 
 def _executable_available(path: str) -> bool:

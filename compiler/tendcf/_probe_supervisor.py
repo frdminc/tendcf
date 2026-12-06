@@ -10,7 +10,10 @@ isolation pattern of `_fetch_supervisor.py`, with a much smaller protocol.
 
 Protocol (bounded on both sides):
   - The parent writes one newline-terminated JSON config line on stdin:
-    `{"argv": [str, ...], "env": {str: str}, "timeout": float, "max_output": int}`.
+    `{"argv": [str, ...], "env": {str: str}, "deadline": float, "max_output": int}`, where `deadline`
+    is one absolute `time.monotonic()` instant (the clock is system-wide) set by the observer before
+    it launches this process, so supervisor start-up is inside the budget. A supervisor that reads its
+    config after the deadline starts nothing and reports `timeout`.
   - The supervisor writes one JSON line on `--status-fd`:
     `{"v": 1, "error": str | null, "rc": int | null, "out": base64, "err": base64}`.
     On any error `rc` is null and `out` and `err` are empty: output that failed a
@@ -119,8 +122,16 @@ class Probe:
         return "reaped"
 
     def kill_group(self) -> bool:
-        """SIGKILL the probe's group while the leader still reserves its number. Whether a signal went out."""
-        if self.state() not in ("running", "zombie"):
+        """SIGKILL the probe's group while the leader still reserves its number. Whether a signal went out.
+
+        With `waitid` the exit is peeked without consuming it. Without it a poll would itself reap an
+        exited leader and the helpers holding its pipes would escape, so nothing is polled first: this
+        supervisor is the leader's only parent (SIGCHLD default, one thread) and has issued no wait that
+        returned a status, so the number is still reserved. A status already collected or already
+        reported lost is never followed by a signal."""
+        if self.status is not None or self.lost:
+            return False
+        if self.host.has_waitid and self.state() not in ("running", "zombie"):
             return False
         self.host.kill_group(self.pid)
         return True
@@ -148,9 +159,9 @@ def _fail(error: str) -> dict[str, Any]:
 
 
 def _validate(cfg: Any) -> tuple[list[str], dict[str, str], float, int]:
-    if not isinstance(cfg, dict) or set(cfg) != {"argv", "env", "timeout", "max_output"}:
+    if not isinstance(cfg, dict) or set(cfg) != {"argv", "env", "deadline", "max_output"}:
         raise ValueError("config keys")
-    argv, env, timeout, cap = cfg["argv"], cfg["env"], cfg["timeout"], cfg["max_output"]
+    argv, env, deadline, cap = cfg["argv"], cfg["env"], cfg["deadline"], cfg["max_output"]
     if not (
         isinstance(argv, list)
         and argv
@@ -163,26 +174,29 @@ def _validate(cfg: Any) -> tuple[list[str], dict[str, str], float, int]:
         and all(isinstance(k, str) and isinstance(v, str) and "\x00" not in k + v and "=" not in k for k, v in env.items())
     ):
         raise ValueError("env")
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= MAX_TIMEOUT_SECONDS:
-        raise ValueError("timeout")
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or deadline != deadline:
+        raise ValueError("deadline")
+    if deadline - time.monotonic() > MAX_TIMEOUT_SECONDS + 1:
+        raise ValueError("deadline too far")
     if isinstance(cap, bool) or not isinstance(cap, int) or not 0 < cap <= MAX_OUTPUT_LIMIT:
         raise ValueError("max_output")
-    return argv, env, float(timeout), cap
+    return argv, env, float(deadline), cap
 
 
 def run(cfg: Any, host: Any = None) -> dict[str, Any]:
     """Run one probe under one deadline and return the status record. Never raises for probe failures."""
     host = host or Host()
     try:
-        argv, env, timeout, cap = _validate(cfg)
+        argv, env, deadline, cap = _validate(cfg)
     except ValueError:
         return _fail("bad-config")
+    if time.monotonic() >= deadline:  # a late start is refused: nothing is spawned after the budget ended
+        return _fail("timeout")
     try:
         child = host.spawn(argv, env)
     except OSError:
         return _fail("os-error")
     probe = Probe(host, child)
-    deadline = time.monotonic() + timeout
     bufs = {"out": bytearray(), "err": bytearray()}
     sel = selectors.DefaultSelector()
     for name, stream in (("out", child.stdout), ("err", child.stderr)):

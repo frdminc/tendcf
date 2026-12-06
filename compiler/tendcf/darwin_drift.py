@@ -227,6 +227,11 @@ def _validate_plist_xml(raw: bytes) -> None:
         elif text.strip(_XML_SPACE):  # a container: indentation between children is fine
             raise _PlistShapeError("stray text")
 
+    def empty_only(*_args: Any) -> None:
+        """A comment or processing instruction is content, and EMPTY elements take none; elsewhere both are fine."""
+        if stack and stack[-1]["tag"] in _PLIST_EMPTY_TAGS:
+            raise _PlistShapeError("comment or instruction inside an empty element")
+
     def entity(*_args: Any) -> None:
         raise _PlistShapeError("entity declarations are not supported")
 
@@ -235,6 +240,8 @@ def _validate_plist_xml(raw: bytes) -> None:
     parser.EndElementHandler = end
     parser.CharacterDataHandler = chars
     parser.EntityDeclHandler = entity
+    parser.CommentHandler = empty_only
+    parser.ProcessingInstructionHandler = empty_only
     try:
         parser.Parse(raw, True)
     except expat.ExpatError as exc:
