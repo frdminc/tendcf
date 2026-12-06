@@ -8,8 +8,10 @@ import json
 import os
 import platform
 import plistlib
+import signal
 import stat
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -606,8 +608,15 @@ HB = {  # a typical Apple-silicon Homebrew prefix owned by uid 501, group admin 
 }
 
 
-def trusted(entries, uid=501, path="/opt/homebrew/bin/brew", real=None):
-    return pr.brew_executable_trusted(path, uid, lstat=fake_tree(entries), realpath=lambda p: real or p)
+def trusted(entries, uid=501, path="/opt/homebrew/bin/brew", links=None):
+    links = dict(links or {})
+
+    def readlink(p):
+        if p not in links:
+            raise OSError(22, "not a link", p)
+        return links[p]
+
+    return pr.brew_executable_trusted(path, uid, lstat=fake_tree(entries), readlink=readlink)
 
 
 def test_brew_ownership_rule_covers_every_component_of_the_launch_path():
@@ -625,11 +634,62 @@ def test_brew_ownership_rule_covers_every_component_of_the_launch_path():
     linked = {**HB, "/opt/homebrew/bin/brew": ("l", 501, 80, 0o755), "/opt/homebrew/Homebrew": ("d", 501, 80, 0o755),
               "/opt/homebrew/Homebrew/bin": ("d", 501, 80, 0o755), "/opt/homebrew/Homebrew/bin/brew": ("f", 501, 80, 0o755)}
     real = "/opt/homebrew/Homebrew/bin/brew"
-    assert trusted(linked, real=real)
-    assert not trusted({**linked, real: ("f", 502, 80, 0o755)}, real=real)  # the target owned by another user
-    assert not trusted({**linked, "/opt/homebrew/Homebrew/bin": ("d", 502, 80, 0o755)}, real=real)
-    assert not trusted({**linked, "/opt/homebrew/bin/brew": ("l", 502, 80, 0o755)}, real=real)  # the link itself
+    links = {"/opt/homebrew/bin/brew": real}
+    assert trusted(linked, links=links)
+    assert not trusted({**linked, real: ("f", 502, 80, 0o755)}, links=links)  # the target owned by another user
+    assert not trusted({**linked, "/opt/homebrew/Homebrew/bin": ("d", 502, 80, 0o755)}, links=links)
+    assert not trusted({**linked, "/opt/homebrew/bin/brew": ("l", 502, 80, 0o755)}, links=links)  # the link itself
     assert not trusted({k: v for k, v in HB.items() if k != "/opt/homebrew/bin"})  # an unreadable component
+
+
+def test_brew_walk_checks_every_link_and_directory_of_a_multi_hop_chain():
+    """brew -> /opt/second/hop -> /opt/homebrew/Homebrew/bin/brew: `/opt/second` (a directory
+    holding the middle link) and the middle link are in neither the requested path nor the final
+    real path, so a prefix check of those two alone never saw them."""
+    real = "/opt/homebrew/Homebrew/bin/brew"
+    chain = {**HB, "/opt/homebrew/bin/brew": ("l", 501, 80, 0o755), "/opt/second": ("d", 501, 80, 0o755),
+             "/opt/second/hop": ("l", 501, 80, 0o755), "/opt/homebrew/Homebrew": ("d", 501, 80, 0o755),
+             "/opt/homebrew/Homebrew/bin": ("d", 501, 80, 0o755), real: ("f", 501, 80, 0o755)}
+    links = {"/opt/homebrew/bin/brew": "/opt/second/hop", "/opt/second/hop": real}
+    assert trusted(chain, links=links)
+    assert not trusted({**chain, "/opt/second": ("d", 502, 0, 0o755)}, links=links)  # the intermediate directory
+    assert not trusted({**chain, "/opt/second": ("d", 501, 80, 0o757)}, links=links)  # ... world-writable
+    assert not trusted({**chain, "/opt/second/hop": ("l", 502, 80, 0o755)}, links=links)  # the intermediate link
+    assert not trusted({**chain, "/opt/second/hop": ("d", 501, 80, 0o755)}, links=links)  # not a link, not a file
+
+
+def test_brew_walk_covers_directory_links_relative_targets_and_dotdot():
+    # a directory component that is itself a link into another tree: the target directory is checked
+    tree = {**HB, "/opt/homebrew/bin": ("l", 501, 80, 0o755), "/srv": ("d", 0, 0, 0o755), "/srv/elsewhere": ("d", 501, 80, 0o755),
+            "/srv/elsewhere/brew": ("f", 501, 80, 0o755)}
+    links = {"/opt/homebrew/bin": "/srv/elsewhere"}
+    assert trusted(tree, links=links)
+    assert not trusted({**tree, "/srv/elsewhere": ("d", 502, 80, 0o755)}, links=links)
+    assert not trusted({**tree, "/srv": ("d", 502, 0, 0o755)}, links=links)
+    # a relative target is spliced in next to the link, and `..` pops an already-checked directory
+    rel = {**HB, "/opt/homebrew/bin/brew": ("l", 501, 80, 0o755), "/opt/homebrew/Homebrew": ("d", 501, 80, 0o755),
+           "/opt/homebrew/Homebrew/bin": ("d", 501, 80, 0o755), "/opt/homebrew/Homebrew/bin/brew": ("f", 501, 80, 0o755)}
+    assert trusted(rel, links={"/opt/homebrew/bin/brew": "../Homebrew/bin/brew"})
+    assert not trusted({**rel, "/opt/homebrew/Homebrew/bin": ("d", 502, 80, 0o755)}, links={"/opt/homebrew/bin/brew": "../Homebrew/bin/brew"})
+
+
+def test_brew_walk_fails_closed_on_loops_long_chains_and_odd_targets():
+    base = {**HB, "/opt/homebrew/bin/brew": ("l", 501, 80, 0o755)}
+    assert not trusted(base, links={"/opt/homebrew/bin/brew": "/opt/homebrew/bin/brew"})  # a loop
+    chain = {**HB, "/opt/homebrew/bin/brew": ("l", 501, 80, 0o755)}
+    links = {"/opt/homebrew/bin/brew": "/opt/homebrew/bin/h0"}
+    n = pr.MAX_LINK_HOPS + 2
+    for i in range(n):
+        chain[f"/opt/homebrew/bin/h{i}"] = ("l", 501, 80, 0o755)
+        links[f"/opt/homebrew/bin/h{i}"] = f"/opt/homebrew/bin/h{i + 1}"
+    chain[f"/opt/homebrew/bin/h{n}"] = ("f", 501, 80, 0o755)
+    assert not trusted(chain, links=links)  # one hop more than the bound is refused, not trusted
+    for target in ("", "/opt/homebrew/\x00bin/brew"):
+        assert not trusted(base, links={"/opt/homebrew/bin/brew": target})
+    assert not trusted(base, links={})  # unreadable link
+    assert not trusted(HB, path="opt/homebrew/bin/brew")  # not absolute
+    assert not trusted(HB, path="/opt/homebrew/bin")  # resolves to a directory, not a launcher
+    assert not trusted({**HB, "/": ("d", 502, 0, 0o755)})  # an untrusted root
 
 
 # 3. descriptor-backed bounded plist read under the store-link policy
@@ -780,13 +840,75 @@ def test_a_malformed_plist_date_is_unverified_and_never_aborts_the_report(world,
     # and for every exception type the parser could raise, as CPython's date handler does (AttributeError)
     path.write_bytes(plistlib.dumps({"Label": LABEL}))
     for exc in (AttributeError("groupdict"), KeyError("x"), IndexError("y"), TypeError("z")):
-        monkeypatch.setattr(dd.plistlib, "loads", lambda raw, e=exc: (_ for _ in ()).throw(e))
+        monkeypatch.setattr(dd.plistlib, "loads", lambda raw, e=exc, **kw: (_ for _ in ()).throw(e))
         r = observe(world, Host())
         assert statuses(r)[PLIST_K] == ("unverified", "unparseable-plist"), exc
         assert statuses(r)[REG_K][0] == "matching"
     # the same boundary guards the preference export
     r = observe(world, Host())
     assert statuses(r)["system.defaults.dock.autohide"] == ("unverified", "unparseable-export")
+
+
+XML_HEAD = b'<?xml version="1.0" encoding="UTF-8"?>\n'
+LABEL_DICT = b"<dict><key>Label</key><string>" + LABEL.encode() + b"</string><key>ProgramArguments</key><array><string>/usr/bin/true</string></array><key>RunAtLoad</key><false/></dict>"
+DOCK_DICT = b"<dict><key>autohide</key><true/><key>orientation</key><string>bottom</string></dict>"
+
+# Each is accepted by CPython's lenient plist parser (a dict comes out) but is not a plist.
+NOT_PLISTS = {
+    "foreign-root": XML_HEAD + b"<not-a-plist>" + LABEL_DICT + b"</not-a-plist>",
+    "foreign-wrapper": XML_HEAD + b"<plist>" + b"<wrapper>" + LABEL_DICT + b"</wrapper></plist>",
+    "unknown-sibling": XML_HEAD + b"<plist>" + LABEL_DICT + b"<extra/></plist>",
+    "two-values": XML_HEAD + b"<plist>" + LABEL_DICT + b"<string>x</string></plist>",
+    "empty-plist": XML_HEAD + b"<plist></plist>",
+    "unknown-element-in-dict": XML_HEAD + b"<plist><dict><junk/><key>Label</key><string>" + LABEL.encode() + b"</string></dict></plist>",
+    "key-without-value": XML_HEAD + b"<plist><dict><key>Label</key></dict></plist>",
+    "value-without-key": XML_HEAD + b"<plist><dict><string>x</string></dict></plist>",
+    "two-keys-in-a-row": XML_HEAD + b"<plist><dict><key>a</key><key>b</key><string>x</string></dict></plist>",
+    "duplicate-key": XML_HEAD + b"<plist><dict><key>Label</key><string>a</string><key>Label</key><string>b</string></dict></plist>",
+    "stray-text-in-dict": XML_HEAD + b"<plist><dict>junk<key>Label</key><string>x</string></dict></plist>",
+    "stray-text-in-plist": XML_HEAD + b"<plist>junk" + LABEL_DICT + b"</plist>",
+    "child-inside-a-string": XML_HEAD + b"<plist><dict><key>Label</key><string>a<b>c</b></string></dict></plist>",
+    "text-inside-true": XML_HEAD + b"<plist><dict><key>Label</key><true>x</true></dict></plist>",
+    "entity-declaration": XML_HEAD + b'<!DOCTYPE plist [<!ENTITY e "x">]><plist>' + LABEL_DICT + b"</plist>",
+    "two-roots": XML_HEAD + b"<plist>" + LABEL_DICT + b"</plist><plist>" + LABEL_DICT + b"</plist>",
+    "too-deep": XML_HEAD + b"<plist>" + b"<array>" * 200 + b"</array>" * 200 + b"</plist>",
+}
+
+
+def test_the_plist_shape_check_accepts_what_real_serializers_write_and_nothing_else():
+    for value in ({"a": 1}, {"a": [1, 2.5, "x", b"y", True, False, {"b": None or "n"}]}, {}):
+        assert dd._decode_plist(plistlib.dumps(value)) == value
+        assert dd._decode_plist(plistlib.dumps(value, fmt=plistlib.FMT_BINARY)) == value
+    assert dd._decode_plist(XML_HEAD + b"<plist version=\"1.0\">\n  " + DOCK_DICT + b"\n</plist>\n") == {"autohide": True, "orientation": "bottom"}
+    for name, raw in NOT_PLISTS.items():
+        assert dd._decode_plist(raw) is None, name
+
+
+@pytest.mark.parametrize("name", sorted(NOT_PLISTS))
+def test_a_non_plist_is_unverified_for_the_agent_plist_and_the_preference_export(world, name):
+    """CPython's plist parser skips elements it does not know: before the shape check a root of
+    `not-a-plist` read as `matching/equal` (agent) and `drifted/unset` (preference)."""
+    raw = NOT_PLISTS[name]
+    path = world["home"] / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+    path.write_bytes(raw)
+    r = observe(world, Host(defaults=(raw, b"", 0)))
+    assert statuses(r)[PLIST_K] == ("unverified", "unparseable-plist"), name
+    assert statuses(r)[DOCK_K] == ("unverified", "unparseable-export"), name
+    assert r["state"] == "unverified"
+
+
+def test_the_lenient_parser_really_does_accept_the_documents_the_shape_check_refuses():
+    """Anchors the regression: if CPython ever starts refusing these itself, the check is redundant,
+    and this test says so rather than silently passing."""
+    accepted = [n for n, raw in NOT_PLISTS.items() if _lenient(raw)]
+    assert "foreign-root" in accepted and "unknown-sibling" in accepted and "foreign-wrapper" in accepted
+
+
+def _lenient(raw):
+    try:
+        return plistlib.loads(raw)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 # 5. typed preference and registration evidence
@@ -827,12 +949,28 @@ def test_preference_export_failures_and_oddities_are_unverified_never_unset_or_d
 
 
 def test_the_defaults_probe_gets_a_larger_cap_than_other_probes(monkeypatch):
+    """The native tools do not exist on Linux CI, so the availability gate is made deterministic for
+    exactly these two synthetic paths; the cap selection after it is the code under test."""
+    monkeypatch.setattr(pr, "_executable_available", lambda path: path in (pr.DEFAULTS, pr.HIDUTIL))
     seen = {}
     monkeypatch.setattr(pr, "run_bounded", lambda argv, **kw: seen.setdefault(argv[0], kw) or res(argv))
     pr.run_probe([pr.DEFAULTS, "export", "com.apple.dock", "-"])
     pr.run_probe([pr.HIDUTIL, "property", "--get", "UserKeyMapping"])
     assert seen[pr.DEFAULTS]["max_output"] == pr.EXPORT_MAX_OUTPUT_BYTES > pr.MAX_OUTPUT_BYTES
     assert "max_output" not in seen[pr.HIDUTIL]
+
+
+def test_the_production_availability_gate_still_refuses_a_missing_executable(monkeypatch):
+    """The fixture above replaces the gate for itself only; production still checks the file and
+    never reaches the runner without one."""
+    monkeypatch.setattr(pr, "run_bounded", lambda *a, **k: pytest.fail("ran a missing executable"))
+    monkeypatch.setattr(pr.os.path, "isfile", lambda p: False)
+    assert pr.run_probe([pr.DEFAULTS, "export", "com.apple.dock", "-"]).error == "executable-missing"
+    monkeypatch.undo()
+    monkeypatch.setattr(pr, "run_bounded", lambda *a, **k: pytest.fail("ran a non-executable file"))
+    monkeypatch.setattr(pr.os.path, "isfile", lambda p: True)
+    monkeypatch.setattr(pr.os, "access", lambda p, m: False)
+    assert pr.run_probe([pr.HIDUTIL, "property", "--get", "UserKeyMapping"]).error == "executable-missing"
 
 
 # 6. Homebrew inventory grammar
@@ -880,24 +1018,27 @@ def test_helper_processes_of_the_probe_group_do_not_outlive_it(tmp_path, monkeyp
 
 
 class SignalLog:
-    """Records every killpg and every reap of the probe leader, in order, and refuses to signal a
-    group number that is not provably the probe's own. Nothing here can reach an unrelated process."""
+    """Records every killpg and every reap (a `waitpid` that collected a child), in order. A real
+    signal still goes out only for the probe's own still-unreaped group; nothing here can reach an
+    unrelated process, and tests that simulate a lost status never signal at all."""
 
     def __init__(self, monkeypatch):
         self.events = []
-        real_killpg, real_wait = os.killpg, subprocess.Popen.wait
+        real_killpg, real_waitpid = os.killpg, os.waitpid
         log = self
 
         def killpg(pgid, sig):
             log.events.append(("killpg", pgid))
-            return real_killpg(pgid, sig)  # only ever the probe's own, still-unreaped group
+            return real_killpg(pgid, sig)
 
-        def wait(proc, timeout=None):
-            log.events.append(("reap", proc.pid))
-            return real_wait(proc, timeout)
+        def waitpid(pid, options):
+            result = real_waitpid(pid, options)
+            if result[0] != 0:
+                log.events.append(("reap", pid))
+            return result
 
         monkeypatch.setattr(pr.os, "killpg", killpg)
-        monkeypatch.setattr(subprocess.Popen, "wait", wait)
+        monkeypatch.setattr(pr.os, "waitpid", waitpid)
 
     def names(self):
         return [e[0] for e in self.events]
@@ -922,7 +1063,7 @@ def test_without_waitid_nothing_is_signalled_after_the_reap(tmp_path, monkeypatc
     assert not pr._have_unreaped_wait()
     log = SignalLog(monkeypatch)
     ok = pr.run_bounded([script(tmp_path, "printf done")])
-    assert ok.ok and ok.stdout == b"done" and set(log.names()) == {"reap"}  # reaped, and no killpg at all
+    assert ok.ok and ok.stdout == b"done" and log.names() == ["reap"]  # reaped, and no killpg at all
     log.events.clear()
     slow = pr.run_bounded([script(tmp_path, "sleep 30")], timeout=0.4)  # leader unreaped here: the kill is safe
     assert slow.error == "timeout" and log.names() == ["killpg", "reap"]
@@ -931,22 +1072,157 @@ def test_without_waitid_nothing_is_signalled_after_the_reap(tmp_path, monkeypatc
     assert big.error == "output-too-large" and log.names() == ["killpg", "reap"]
 
 
+def _collect_stray(pids):
+    """Collect children a test deliberately left unreaped: our own, still unreaped, so the group
+    number is provably ours."""
+    for pid in pids:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+
+
 def test_a_leader_reaped_elsewhere_is_never_signalled_and_is_reported(tmp_path, monkeypatch):
     if not pr._have_unreaped_wait():
         pytest.skip("needs waitid")
     log = SignalLog(monkeypatch)
-    real = os.waitid
+    spawned = []
+    real_popen = subprocess.Popen
+
+    def popen(*a, **k):
+        p = real_popen(*a, **k)
+        spawned.append(p.pid)
+        return p
 
     def gone(idtype, pid, options):
         raise ChildProcessError  # someone else already reaped the child
 
+    monkeypatch.setattr(pr.subprocess, "Popen", popen)
     monkeypatch.setattr(pr.os, "waitid", gone)
-    r = pr.run_bounded([script(tmp_path, "printf x")])
-    assert r.error == "reaped-elsewhere" and r.returncode is None and r.stdout == b""
-    assert "killpg" not in log.names()  # the number may belong to an unrelated process now
-    monkeypatch.setattr(pr.os, "waitid", real)
-    # the leader this test left unreaped is collected here, so no zombie outlives the test
-    subprocess._cleanup() if hasattr(subprocess, "_cleanup") else None
+    try:
+        r = pr.run_bounded([script(tmp_path, "printf x")])
+        assert r.error == "reaped-elsewhere" and r.returncode is None and r.stdout == b"" and not r.ok
+        assert "killpg" not in log.names()  # the number may belong to an unrelated process now
+    finally:
+        monkeypatch.undo()
+        _collect_stray(spawned)
+
+
+@pytest.mark.parametrize("with_waitid", [True, False])
+def test_lost_child_status_is_never_exit_zero_and_never_signals(tmp_path, monkeypatch, with_waitid):
+    """ECHILD from the kernel (SIGCHLD discarded the status, or another reaper took it) must not
+    become a successful exit 0, as CPython 3.12's `Popen.wait` would make it, and must not reach
+    `killpg` on a number that may now belong to an unrelated group, at completion or at timeout."""
+    if not with_waitid:
+        monkeypatch.delattr(pr.os, "waitid", raising=False)
+        monkeypatch.delattr(pr.os, "WNOWAIT", raising=False)
+    elif not pr._have_unreaped_wait():
+        pytest.skip("needs waitid")
+    signalled = []
+    spawned = []
+    real_popen, real_waitpid = subprocess.Popen, os.waitpid
+    lost = {"on": True}
+
+    def popen(*a, **k):
+        p = real_popen(*a, **k)
+        spawned.append(p.pid)
+        return p
+
+    def waitpid(pid, options):
+        if lost["on"] and pid in spawned:
+            raise ChildProcessError(10, "No child processes")
+        return real_waitpid(pid, options)
+
+    def lost_waitid(idtype, pid, options):
+        raise ChildProcessError(10, "No child processes")
+
+    monkeypatch.setattr(pr.subprocess, "Popen", popen)
+    monkeypatch.setattr(pr.os, "waitpid", waitpid)
+    monkeypatch.setattr(pr.os, "killpg", lambda pgid, sig: signalled.append(pgid))
+    if with_waitid:
+        monkeypatch.setattr(pr.os, "waitid", lost_waitid)
+    try:
+        done = pr.run_bounded([script(tmp_path, "printf x")])
+        slow = pr.run_bounded([script(tmp_path, "sleep 30")], timeout=0.4)
+        big = pr.run_bounded([script(tmp_path, f"head -c {pr.MAX_OUTPUT_BYTES * 8} /dev/zero")])
+        for r in (done, slow, big):
+            assert not r.ok and r.returncode is None and r.stdout == b"" and r.stderr == b""
+            assert r.error in ("reaped-elsewhere", "timeout", "output-too-large")
+        assert done.error == "reaped-elsewhere"
+        assert signalled == []  # not one signal to a number we do not provably own
+    finally:
+        lost["on"] = False
+        monkeypatch.undo()
+        _collect_stray(spawned)
+
+
+def test_lost_status_is_not_registered_through_the_observer(world, monkeypatch):
+    """The CPython 3.12 hazard end to end: a launchctl probe whose status was lost must not be read
+    as exit 0 and so as "registered"."""
+    spawned = []
+    real_popen, real_waitpid = subprocess.Popen, os.waitpid
+
+    def popen(*a, **k):
+        p = real_popen(*a, **k)
+        spawned.append(p.pid)
+        return p
+
+    def waitpid(pid, options):
+        if pid in spawned:
+            raise ChildProcessError(10, "No child processes")
+        return real_waitpid(pid, options)
+
+    monkeypatch.setattr(pr.subprocess, "Popen", popen)
+    monkeypatch.setattr(pr.os, "waitpid", waitpid)
+    monkeypatch.setattr(pr.os, "killpg", lambda *a: pytest.fail("signalled a group whose status was lost"))
+    monkeypatch.delattr(pr.os, "waitid", raising=False)
+    monkeypatch.delattr(pr.os, "WNOWAIT", raising=False)
+    script_path = world["tmp"] / "launchctl"
+    script_path.write_text("#!/bin/sh\nprintf 'service = x\\n'\n")
+    script_path.chmod(0o755)
+    result = pr.run_bounded([str(script_path)])
+    try:
+        assert result.error == "reaped-elsewhere" and not result.ok
+        assert dd._registration(result, UID, "org.tendcf.spike.drift-probe") == ("unverified", "probe-error:reaped-elsewhere")
+    finally:
+        monkeypatch.undo()
+        _collect_stray(spawned)
+
+
+def test_nothing_starts_unless_the_runner_owns_its_children(tmp_path, monkeypatch):
+    """No process is spawned when SIGCHLD is ignored or handled (the kernel may drop the status, or
+    a handler may reap), or when another thread could wait for the child: `unsupported-runtime`."""
+    monkeypatch.setattr(pr.subprocess, "Popen", lambda *a, **k: pytest.fail("a probe was spawned"))
+    old = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        assert pr.run_bounded([script(tmp_path, "printf x")]).error == "unsupported-runtime"
+        signal.signal(signal.SIGCHLD, lambda *a: None)
+        assert pr.run_bounded([script(tmp_path, "printf x")]).error == "unsupported-runtime"
+    finally:
+        signal.signal(signal.SIGCHLD, old)
+    stop = threading.Event()
+    t = threading.Thread(target=stop.wait)
+    t.start()
+    try:
+        r = pr.run_bounded([script(tmp_path, "printf x")])
+        assert r.error == "unsupported-runtime" and not r.ok and r.returncode is None
+    finally:
+        stop.set()
+        t.join()
+
+
+def test_an_unowned_runtime_makes_every_family_unverified(world, monkeypatch):
+    monkeypatch.setattr(pr.subprocess, "Popen", lambda *a, **k: pytest.fail("a probe was spawned"))
+    monkeypatch.setattr(pr, "_owns_children", lambda: False)
+    r = dd.observe_drift(world["plan"], uid=UID, home=world["home"], euid=UID, generation_link=world["link"])
+    k = "launchd.agents:user-agent:org.tendcf.spike.drift-probe:registration"
+    assert statuses(r)[k] == ("unverified", "probe-error:unsupported-runtime")
+    assert r["state"] in ("unverified", "drifted")  # never clean, and never "registered"
+    assert "registered" not in {v[1] for v in statuses(r).values()}
 
 
 def test_a_group_whose_leader_python_already_reaped_is_not_signalled(tmp_path, monkeypatch):

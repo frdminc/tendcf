@@ -27,6 +27,7 @@ import selectors
 import signal
 import stat
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 
@@ -98,41 +99,63 @@ def _component_trusted(st: os.stat_result, uid: int) -> bool:
     return not st.st_mode & stat.S_IWGRP or st.st_gid == ADMIN_GID
 
 
-def brew_executable_trusted(path: str, uid: int, *, lstat=os.lstat, realpath=os.path.realpath) -> bool:
+MAX_LINK_HOPS = 16  # symlinks followed while resolving one launch path; more is refused, not trusted
+
+
+def brew_executable_trusted(path: str, uid: int, *, lstat=os.lstat, readlink=os.readlink) -> bool:
     """Is every part of the Homebrew launch path under no one's authority but root's or the intended user's?
 
-    Accepted write authority (the one rule, applied to every path component): owner root or
-    `uid`; no world-write bit; a group-write bit only for group `admin` (gid 80). It is applied to
-    each directory from `/` down to the launcher, to the launcher entry itself (a symlink is
-    checked as a link) and, when it resolves elsewhere, to the resolved file and each directory of
-    its real path. A launcher in a prefix another unprivileged user owns therefore fails: running it
-    would execute that user's code as `uid`. A stat before the exec is not atomic with it (the argv
-    path is exec'd, as the allow-list requires); the caller must also run only as the unprivileged
-    intended user. The interpreter and the files the launcher sources are Homebrew's own
-    and are not inspected.
+    The path is resolved here, one component at a time, never by `realpath`, so nothing in the
+    resolution chain goes unseen. The one rule (`_component_trusted`: owner root or `uid`, no
+    world-write bit, group-write only for group `admin`, gid 80) is applied to the root, to every
+    directory entered, to every symlink followed (checked as a link: whoever may rewrite a link
+    chooses the code that runs) and to the final file, which must be a regular file. A link target,
+    absolute or relative, is spliced into the walk and its own components are checked in turn, so
+    a link chain through directories outside the requested path and the final real path is checked
+    throughout. `..` in a link target pops an already-checked real directory; more than
+    `MAX_LINK_HOPS` links, a loop, an empty or NUL-bearing target, an unreadable component or any
+    kind other than directory (inside) or regular file (last) is refused. A stat before the exec
+    is not atomic with it (the argv path is exec'd, as the allow-list requires); the caller must
+    also run only as the unprivileged intended user. The interpreter and the files the launcher
+    sources are Homebrew's own and are not inspected.
     """
     try:
-        real = realpath(path)
-        checked: set[str] = set()
-        for start in (path, real):
-            parts = [p for p in start.split("/") if p]
-            for i in range(len(parts) + 1):
-                here = "/" + "/".join(parts[:i])
-                if here in checked:
-                    continue
-                checked.add(here)
-                st = lstat(here)
-                last = i == len(parts)
-                if stat.S_ISLNK(st.st_mode):
-                    if not last:  # a symlinked directory component is reached through realpath instead
-                        continue
-                elif last and not stat.S_ISREG(st.st_mode):
+        if not path.startswith("/") or "\x00" in path:
+            return False
+        root = lstat("/")
+        if not stat.S_ISDIR(root.st_mode) or not _component_trusted(root, uid):
+            return False
+        todo = [p for p in path.split("/") if p][::-1]  # next component last
+        real: list[str] = []  # the resolved directory entered so far (links already replaced)
+        hops = 0
+        while todo:
+            name = todo.pop()
+            if name == ".":
+                continue
+            if name == "..":
+                if real:
+                    real.pop()
+                continue
+            here = "/" + "/".join([*real, name])
+            st = lstat(here)
+            if stat.S_ISLNK(st.st_mode):
+                hops += 1
+                if hops > MAX_LINK_HOPS or not _component_trusted(st, uid):
                     return False
-                elif not last and not stat.S_ISDIR(st.st_mode):
+                target = readlink(here)
+                if not isinstance(target, str) or not target or "\x00" in target:
                     return False
-                if not _component_trusted(st, uid):
+                if target.startswith("/"):
+                    real = []
+                todo.extend([p for p in target.split("/") if p][::-1])
+                continue
+            if todo:  # inside the path: a directory
+                if not stat.S_ISDIR(st.st_mode) or not _component_trusted(st, uid):
                     return False
-        return True
+                real.append(name)
+            else:  # the launcher itself
+                return stat.S_ISREG(st.st_mode) and _component_trusted(st, uid)
+        return False  # the path resolved to a directory (or nothing): not a launcher
     except OSError:
         return False
 
@@ -186,32 +209,65 @@ def _have_unreaped_wait() -> bool:
     return hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
 
 
-def _leader_state(proc: subprocess.Popen) -> str:  # type: ignore[type-arg]
-    """Is the group leader's pid still ours? "running", "zombie" (exited, not reaped) or "gone".
+def _sigchld_default() -> bool:
+    """Only the default disposition keeps a child's status for its parent: an ignored SIGCHLD lets
+    the kernel discard it (ECHILD), and a Python handler may reap on its own."""
+    sig = getattr(signal, "SIGCHLD", None)
+    return sig is not None and signal.getsignal(sig) == signal.SIG_DFL
 
-    The process-group number is only reserved while the leader is unreaped: once it is waited for
-    the number can be handed to an unrelated process. `waitid(WNOWAIT)` reports an exit without
-    reaping (Python 3.13+ on macOS, always on Linux). Without it nothing can distinguish "exited,
-    not yet reaped" from "running", and no signal is ever sent to a group after a reap.
-    """
-    if proc.returncode is not None:  # Python reaped it
-        return "gone"
-    if not _have_unreaped_wait():
-        return "running"
+
+def _single_threaded() -> bool:
+    """No other thread of this process can wait for the probe's child."""
+    return threading.active_count() == 1
+
+
+def _owns_children() -> bool:
+    return _sigchld_default() and _single_threaded()
+
+
+def _set_status(proc: subprocess.Popen, status: int) -> None:  # type: ignore[type-arg]
+    proc.returncode = os.waitstatus_to_exitcode(status)
+
+
+def _poll_reap(proc: subprocess.Popen) -> str:  # type: ignore[type-arg]
+    """Reap the leader if it has exited, with our own `wait4`, never `Popen.wait`.
+
+    `Popen.wait` maps ECHILD (status lost or taken by another reaper) to exit status 0; that is never
+    accepted here. Returns "running", "reaped" (status recorded in `proc.returncode`) or "gone"
+    (status unobtainable)."""
+    if proc.returncode is not None:
+        return "reaped"
     try:
-        done = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        pid, status = os.waitpid(proc.pid, os.WNOHANG)[:2]
     except ChildProcessError:
-        return "gone"  # reaped by someone else: the number is no longer ours
-    return "running" if done is None else "zombie"
+        return "gone"
+    if pid == 0:
+        return "running"
+    _set_status(proc, status)
+    return "reaped"
+
+
+def _leader_state(proc: subprocess.Popen) -> str:  # type: ignore[type-arg]
+    """"running", "zombie" (exited, unreaped; waitid only), "reaped" or "gone" for the leader.
+
+    The group number is reserved only while the leader is unreaped. `waitid(WNOWAIT)` shows an exit
+    without reaping; without it the check itself reaps an exited leader (state "reaped"), so no
+    signal ever follows a reap. "gone" means the status was lost: the number is not ours."""
+    if proc.returncode is not None:
+        return "reaped"
+    if _have_unreaped_wait():
+        try:
+            done = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return "gone"
+        return "running" if done is None else "zombie"
+    return _poll_reap(proc)
 
 
 def _kill_group(proc: subprocess.Popen) -> bool:  # type: ignore[type-arg]
-    """SIGKILL the probe's own process group, only while the leader still reserves its number.
-
-    Returns whether a signal was sent. After the leader is reaped (here or elsewhere) nothing is
-    signalled: the group number may belong to an unrelated process by then.
-    """
-    if _leader_state(proc) == "gone":
+    """SIGKILL the probe's own process group only while the leader still reserves its number
+    ("running" or "zombie"). Returns whether a signal was sent."""
+    if _leader_state(proc) not in ("running", "zombie"):
         return False
     try:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -220,17 +276,20 @@ def _kill_group(proc: subprocess.Popen) -> bool:  # type: ignore[type-arg]
     return True
 
 
-def _wait_exited_unreaped(proc: subprocess.Popen, deadline: float) -> str:  # type: ignore[type-arg]
-    """Wait for the leader to exit without reaping it. Returns "zombie", "timeout" or "gone".
+def _reap_blocking(proc: subprocess.Popen) -> bool:  # type: ignore[type-arg]
+    """Wait for the leader with `waitpid`; False when its status was lost (never read as success)."""
+    if proc.returncode is not None:
+        return True
+    try:
+        _, status = os.waitpid(proc.pid, 0)[:2]
+    except ChildProcessError:
+        return False
+    _set_status(proc, status)
+    return True
 
-    Where `waitid(WNOWAIT)` is unavailable the leader is reaped by a plain wait and "reaped" is
-    returned, so the caller sends no signal afterwards."""
-    if not _have_unreaped_wait():
-        try:
-            proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
-        except subprocess.TimeoutExpired:
-            return "timeout"
-        return "reaped"
+
+def _wait_exited(proc: subprocess.Popen, deadline: float) -> str:  # type: ignore[type-arg]
+    """"zombie" (exited, unreaped), "reaped" (exited, reaped by us), "timeout" or "gone"."""
     while True:
         state = _leader_state(proc)
         if state != "running":
@@ -250,13 +309,14 @@ def run_bounded(
     """Run `argv` with capped capture and one shared deadline. Callers validate the shape first.
     `env` defaults to the strict fixed PROBE_ENV (no HOME).
 
-    The child is a session leader, so it and every helper it starts share one
-    process group, and that whole group is killed on timeout and overflow while the
-    leader is still unreaped. After a normal exit the group is swept only where the exit can
-    be observed without reaping (`waitid(WNOWAIT)`); on a runtime without it (macOS before
-    Python 3.13) a helper that closed its pipes and outlived the leader is left alone, because a
-    signal after the reap could reach an unrelated process.
+    Nothing starts unless this process can own its child: SIGCHLD at its default disposition and no
+    other thread (else `unsupported-runtime`, unverified). The child is a session leader; its group
+    is killed on timeout and overflow while the leader is still unreaped, and swept after a normal
+    exit only where the exit can be seen without reaping (`waitid(WNOWAIT)`). The exit status comes
+    from our own `waitpid`; a lost status is `reaped-elsewhere`, never exit 0.
     """
+    if not _owns_children():
+        return _refuse(argv, "unsupported-runtime")
     try:
         proc = subprocess.Popen(  # noqa: S603 - validated absolute argv list, no shell
             argv,
@@ -284,9 +344,8 @@ def run_bounded(
         proc.stderr.close()  # type: ignore[union-attr]
 
     def abort(error: str) -> ProbeResult:
-        _kill_group(proc)  # leader not yet waited for: its number still names our group
-        proc.kill()
-        proc.wait()
+        if _kill_group(proc):  # leader not yet reaped: its number still names our group
+            _reap_blocking(proc)
         close()
         return _refuse(argv, error)  # every captured byte is dropped here
 
@@ -306,17 +365,24 @@ def run_bounded(
             buf += chunk
             if len(buf) > max_output:
                 return abort("output-too-large")
-    state = _wait_exited_unreaped(proc, deadline)
+    state = _wait_exited(proc, deadline)
     if state == "timeout":
         return abort("timeout")
-    if state == "gone":  # the leader was reaped by someone else: its status and group number are not ours
+    if state == "gone":  # the status was lost: not a success, and the group number is not ours
         close()
         return _refuse(argv, "reaped-elsewhere")
     if state == "zombie":
         _kill_group(proc)  # sweep helpers that outlived the leader, before it is reaped
-    proc.wait()
+        if not _reap_blocking(proc):
+            close()
+            return _refuse(argv, "reaped-elsewhere")
     close()
     return ProbeResult(tuple(argv), proc.returncode, bytes(bufs["out"]), bytes(bufs["err"]))
+
+
+def _executable_available(path: str) -> bool:
+    """The existence gate before any exec: a regular file the caller may execute."""
+    return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
 def run_probe(
@@ -330,7 +396,7 @@ def run_probe(
     """
     if not probe_shape_ok(argv):
         return _refuse(argv, "not-allowed")
-    if not (os.path.isfile(argv[0]) and os.access(argv[0], os.X_OK)):
+    if not _executable_available(argv[0]):
         return _refuse(argv, "executable-missing")
     if argv[0] in BREW_PATHS:
         euid = os.geteuid()

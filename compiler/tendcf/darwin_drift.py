@@ -36,6 +36,12 @@ through a descriptor chain, capped, and a symlink leaf is followed only into
 (see `_read_leaf`). A `defaults` preference is one typed `export` of the user's domain
 for any host. Values of type boolean, integer and float are shown; strings, lists and
 attrs appear only as a SHA-256, so owner data is not echoed.
+Plist bytes (the agent file, the preference export) are decoded only after their XML is
+checked against the plist grammar (`_validate_plist_xml`); a document that is not a plist is
+`unparseable-*`, never a comparison. A probe starts only where the runner owns its child
+(default SIGCHLD disposition, one thread: see `darwin_probes.run_bounded`), otherwise every
+probed item is `unverified` (`probe-error:unsupported-runtime`); a child status that was lost is
+`reaped-elsewhere`, never exit 0 and so never "registered".
 Limits: a generation match is a match of link text, not proof the closure exists; a
 launchctl absence is recognised only in the one captured native form (exit 113); the
 preference read cannot see ByHost, managed or global overrides.
@@ -125,12 +131,121 @@ def _text(raw: bytes) -> str | None:
         return None
 
 
-def _decode_plist(raw: bytes) -> Any:
-    """`plistlib.loads` behind one boundary: whatever the parser raises on this input (an
-    unparseable date reaches a bare AttributeError in CPython's XML handler) is "not a plist",
-    never an escape from the observation. Returns the parsed value or None."""
+_PLIST_VALUE_TAGS = frozenset({"string", "integer", "real", "date", "data", "true", "false", "array", "dict"})
+_PLIST_TEXT_TAGS = frozenset({"string", "integer", "real", "date", "data", "key"})  # text only, no children
+_PLIST_EMPTY_TAGS = frozenset({"true", "false"})  # neither text nor children
+_PLIST_MAX_DEPTH = 64
+_XML_SPACE = " \t\r\n"
+
+
+class _PlistShapeError(Exception):
+    """The XML is not a plist of the documented grammar."""
+
+
+def _validate_plist_xml(raw: bytes) -> None:
+    """Refuse XML that is not exactly `<plist>` holding one value, with values nested only as the
+    format allows. CPython's plist parser silently skips an element it does not know, so a document
+    whose root is `<not-a-plist>` (or that carries unknown elements, stray text, a key without a
+    value, a value without a key, or repeated keys) would still produce a dictionary, and that
+    dictionary must not be treated as the file's authoritative content.
+
+    Grammar: plist := one value; dict := (key value)*, keys unique; array := value*;
+    string, integer, real, date, data, key := text only; true, false := empty; whitespace only
+    between container children. Entity declarations are refused, as `plistlib` itself does.
+    """
+    import xml.parsers.expat as expat
+
+    stack: list[dict[str, Any]] = []
+    seen_root = False
+
+    def start(name: str, attrs: Any) -> None:
+        nonlocal seen_root
+        if not stack:
+            if name != "plist" or seen_root:
+                raise _PlistShapeError("root is not plist")
+            seen_root = True
+            stack.append({"tag": "plist", "children": 0})
+            return
+        if len(stack) >= _PLIST_MAX_DEPTH:
+            raise _PlistShapeError("nested too deeply")
+        parent = stack[-1]
+        ptag = parent["tag"]
+        if ptag == "dict":
+            expected_key = parent["want_key"]
+            if (name == "key") != expected_key or (name != "key" and name not in _PLIST_VALUE_TAGS):
+                raise _PlistShapeError("dict child out of order")
+        elif ptag in ("plist", "array"):
+            if name not in _PLIST_VALUE_TAGS or (ptag == "plist" and parent["children"]):
+                raise _PlistShapeError("unexpected element")
+        else:
+            raise _PlistShapeError("element inside a leaf")
+        entry: dict[str, Any] = {"tag": name, "text": []}
+        if name == "dict":
+            entry.update(want_key=True, keys=set())
+        elif name in ("array", "plist"):
+            entry["children"] = 0
+        stack.append(entry)
+
+    def end(name: str) -> None:
+        entry = stack.pop()
+        if entry["tag"] == "dict" and not entry["want_key"]:
+            raise _PlistShapeError("key without value")
+        if entry["tag"] == "plist" and entry["children"] != 1:
+            raise _PlistShapeError("plist needs exactly one value")
+        if not stack:
+            return
+        parent = stack[-1]
+        if parent["tag"] == "dict":
+            if entry["tag"] == "key":
+                key = "".join(entry["text"])
+                if key in parent["keys"]:
+                    raise _PlistShapeError("duplicate key")
+                parent["keys"].add(key)
+                parent["want_key"] = False
+            else:
+                parent["want_key"] = True
+        else:
+            parent["children"] += 1
+
+    def chars(text: str) -> None:
+        if not stack:
+            if text.strip(_XML_SPACE):
+                raise _PlistShapeError("text outside the root")
+            return
+        top = stack[-1]
+        if top["tag"] in _PLIST_TEXT_TAGS:
+            top["text"].append(text)
+        elif text.strip(_XML_SPACE):  # container, true or false
+            raise _PlistShapeError("stray text")
+
+    def entity(*_args: Any) -> None:
+        raise _PlistShapeError("entity declarations are not supported")
+
+    parser = expat.ParserCreate()
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = chars
+    parser.EntityDeclHandler = entity
     try:
-        return plistlib.loads(raw)
+        parser.Parse(raw, True)
+    except expat.ExpatError as exc:
+        raise _PlistShapeError("not well-formed XML") from exc
+    if not seen_root or stack:
+        raise _PlistShapeError("no complete plist")
+
+
+def _decode_plist(raw: bytes) -> Any:
+    """The one decode boundary for plist bytes: binary plists go to `plistlib` (their structure is
+    checked by the binary reader); XML is first checked against the plist grammar
+    (`_validate_plist_xml`) and only then decoded, as XML, never by format sniffing. Whatever the
+    parser or the shape check raises (an unparseable date reaches a bare AttributeError in
+    CPython's XML handler) is "not a plist", never an escape from the observation and never a
+    definitive result. Returns the parsed value or None."""
+    try:
+        if raw.startswith(b"bplist00"):
+            return plistlib.loads(raw, fmt=plistlib.FMT_BINARY)
+        _validate_plist_xml(raw)
+        return plistlib.loads(raw, fmt=plistlib.FMT_XML)
     except Exception:  # noqa: BLE001 - the decode boundary; callers report `unparseable-*`
         return None
 
