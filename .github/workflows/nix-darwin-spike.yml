@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 75f83822761aef91c8fa57c1978d3444387c1dbf
+          ref: b0671454d5c8b0d8ea0b3e722f1503d96bee2a5f
           path: preview
           persist-credentials: false
       - uses: cachix/install-nix-action@v31
@@ -42,6 +42,7 @@ jobs:
           if evaluate .#darwinConfigurations.absent.config.networking.hostName; then
             exit 1
           fi
+          echo 'Native evaluation refused the absent configuration key.'
       - name: Feed native nix-darwin evaluation into the tendcf preview
         run: |
           set -euo pipefail
@@ -110,3 +111,12 @@ jobs:
             .evaluation.provenance == "unattested-claim" and
             .binding.system_closure == $closure
           ' "$RUNNER_TEMP/darwin-plan.json"
+      - name: Retain the synthetic evaluation and binding
+        uses: actions/upload-artifact@v4
+        with:
+          name: darwin-native-preview
+          path: |
+            ${{ runner.temp }}/darwin-target.json
+            ${{ runner.temp }}/darwin-evaluation.json
+            ${{ runner.temp }}/darwin-plan.json
+          if-no-files-found: error
