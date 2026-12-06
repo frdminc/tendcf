@@ -241,12 +241,7 @@ node/input shape and the follows validation are bounded too: submitted names and
 follows paths are clipped to 60 characters and six hops before a message is built
 (so a message costs the same however large the lock value is), at most 20
 problems are listed followed by one "more problems, not listed" notice, and the
-work-limit message is never dropped by that cap. That bound covers those two
-checks only. The findings made after the edges resolve (an unreachable node, an
-unpinned or unsupported input) are listed one per node, with the node name
-unclipped and no omission notice, and a strict-JSON duplicate-key error quotes
-the whole key it names; the lock itself is already limited to 1 MiB and 256
-nodes.
+work-limit message is never dropped by that cap.
 
 A supplied writers file is checked against the renderer's and the site lint's
 rules, and the plan is refused otherwise: a key may not cover the installer-owned
