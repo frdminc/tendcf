@@ -23,6 +23,8 @@ import os
 import pwd
 import re
 import selectors
+import signal
+import stat
 import subprocess
 import time
 from dataclasses import dataclass
@@ -50,19 +52,20 @@ _DOMAIN_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _GUI_TARGET = re.compile(r"^gui/[0-9]{1,10}/[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z")
 
 
-def effective_home() -> str | None:
-    """Absolute home of the *effective* uid, from the account database only.
+def account_home(uid: int) -> str | None:
+    """Absolute home of `uid`, from the account database only.
 
-    Never from the caller's environment or arguments. None when it cannot be
-    determined or is not a plain absolute existing directory (the probe is then
-    `home-undetermined`, an unverified observation). Homebrew's launcher exits 1
-    with "$HOME must be set to run brew." without it (installed launcher, lines
-    38-42), so only the brew cask listing gets HOME; every other probe keeps the
-    strict HOME-less environment.
+    Never from the caller's environment or arguments. None when the account is
+    unknown, or its home is not a plain absolute existing directory (the caller
+    then reports `home-undetermined` or `account-home-undetermined`, an unverified
+    observation). Homebrew's launcher exits 1 with "$HOME must be set to run
+    brew." without a HOME (installed launcher, lines 38-42), so only the brew
+    cask listing gets HOME; every other probe keeps the strict HOME-less
+    environment.
     """
     try:
-        home = pwd.getpwuid(os.geteuid()).pw_dir
-    except (KeyError, OSError):
+        home = pwd.getpwuid(uid).pw_dir
+    except (KeyError, OSError, OverflowError):
         return None
     if (
         not isinstance(home, str)
@@ -74,6 +77,37 @@ def effective_home() -> str | None:
     ):
         return None
     return home
+
+
+def effective_home() -> str | None:
+    """`account_home` of the effective uid."""
+    return account_home(os.geteuid())
+
+
+def brew_executable_trusted(path: str, uid: int) -> bool:
+    """Is the Homebrew launcher plausibly the intended user's own, or the system's?
+
+    The resolved file must be a regular file owned by root or by `uid`, with no
+    world-write bit, in a directory that is likewise owned by root or `uid` and
+    not world-writable. An argv path alone does not establish who can change the
+    code that will run. Group-writable admin installs (an Intel `/usr/local`
+    prefix) are accepted, and a stat before the exec is not atomic with it; the
+    caller must still run only as the unprivileged intended user.
+    """
+    try:
+        real = os.path.realpath(path)
+        st = os.stat(real)
+        parent = os.stat(os.path.dirname(real))
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(st.st_mode)
+        and st.st_uid in (0, uid)
+        and not st.st_mode & stat.S_IWOTH
+        and stat.S_ISDIR(parent.st_mode)
+        and parent.st_uid in (0, uid)
+        and not parent.st_mode & stat.S_IWOTH
+    )
 
 
 @dataclass(frozen=True)
@@ -120,11 +154,50 @@ def _refuse(argv: list[str], error: str) -> ProbeResult:
     return ProbeResult(tuple(argv), None, b"", b"", error)
 
 
+def _kill_group(proc: subprocess.Popen) -> None:  # type: ignore[type-arg]
+    """SIGKILL the probe's own process group (it was started as a session leader).
+
+    Called while the leader is still unreaped, so its pid still names the group
+    and cannot have been recycled by an unrelated process.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _exited_unreaped(proc: subprocess.Popen, deadline: float) -> bool:  # type: ignore[type-arg]
+    """Wait for the leader to exit without reaping it, so the group id stays reserved.
+
+    Falls back to a plain wait (reaping) where `waitid(WNOWAIT)` is unavailable,
+    in which case leftover group members are not swept on the success path."""
+    if not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
+        try:
+            proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+    while True:
+        try:
+            if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                return True
+        except ChildProcessError:
+            return True  # already reaped elsewhere
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.005)
+
+
 def run_bounded(
     argv: list[str], *, timeout: float = PROBE_TIMEOUT_SECONDS, env: dict[str, str] | None = None
 ) -> ProbeResult:
     """Run `argv` with capped capture and one shared deadline. Callers validate the shape first.
-    `env` defaults to the strict fixed PROBE_ENV (no HOME)."""
+    `env` defaults to the strict fixed PROBE_ENV (no HOME).
+
+    The child is a session leader, so it and every helper it starts share one
+    process group, and that whole group is killed on timeout, overflow and after
+    a normal exit (a helper that closed its pipes and lingers is swept too).
+    """
     try:
         proc = subprocess.Popen(  # noqa: S603 - validated absolute argv list, no shell
             argv,
@@ -134,6 +207,7 @@ def run_bounded(
             env=dict(PROBE_ENV if env is None else env),
             shell=False,
             close_fds=True,
+            start_new_session=True,
         )
     except OSError:
         return _refuse(argv, "os-error")
@@ -146,6 +220,7 @@ def run_bounded(
         sel.register(stream, selectors.EVENT_READ, name)
 
     def abort(error: str) -> ProbeResult:
+        _kill_group(proc)
         proc.kill()
         proc.wait()
         sel.close()
@@ -169,24 +244,38 @@ def run_bounded(
             buf += chunk
             if len(buf) > MAX_OUTPUT_BYTES:
                 return abort("output-too-large")
-    try:
-        proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
-    except subprocess.TimeoutExpired:
+    if not _exited_unreaped(proc, deadline):
         return abort("timeout")
+    _kill_group(proc)  # sweep helpers that outlived the leader, before it is reaped
+    proc.wait()
     sel.close()
     proc.stdout.close()
     proc.stderr.close()
     return ProbeResult(tuple(argv), proc.returncode, bytes(bufs["out"]), bytes(bufs["err"]))
 
 
-def run_probe(argv: list[str], *, timeout: float = PROBE_TIMEOUT_SECONDS) -> ProbeResult:
-    """Run one allow-listed read-only probe. Never raises for host failures."""
+def run_probe(
+    argv: list[str], *, timeout: float = PROBE_TIMEOUT_SECONDS, expected_uid: int | None = None
+) -> ProbeResult:
+    """Run one allow-listed read-only probe. Never raises for host failures.
+
+    A Homebrew probe runs only as the intended, unprivileged user: `expected_uid`
+    must be given, equal the effective uid and not be root, and the launcher must
+    pass `brew_executable_trusted`. Otherwise it is refused before any exec.
+    """
     if not probe_shape_ok(argv):
         return _refuse(argv, "not-allowed")
     if not (os.path.isfile(argv[0]) and os.access(argv[0], os.X_OK)):
         return _refuse(argv, "executable-missing")
     if argv[0] in BREW_PATHS:
-        home = effective_home()
+        euid = os.geteuid()
+        if expected_uid is None or expected_uid != euid:
+            return _refuse(argv, "identity-refused")
+        if euid == 0:
+            return _refuse(argv, "privileged-refused")
+        if not brew_executable_trusted(argv[0], euid):
+            return _refuse(argv, "brew-untrusted-owner")
+        home = account_home(euid)
         if home is None:
             return _refuse(argv, "home-undetermined")
         return run_bounded(argv, timeout=timeout, env={**PROBE_ENV, "HOME": home})

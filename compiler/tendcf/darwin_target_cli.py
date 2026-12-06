@@ -115,7 +115,7 @@ def cmd_darwin_target_drift(args: argparse.Namespace) -> int:
             flake_dir=Path(args.flake_dir),
             evaluation_bytes=read_file_bytes(Path(args.evaluation), label="evaluation record"),
         )
-        report = observe_drift(plan, uid=args.uid, home=Path(args.home))
+        report = observe_drift(plan, uid=args.uid, home=args.home)
     except DarwinTargetError as exc:
         print(f"tendcf darwin-target drift: {exc}", file=sys.stderr)
         return 2
