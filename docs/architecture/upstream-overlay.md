@@ -16,7 +16,7 @@ CFEngine/libntech code paths in which this project found and fixed real
 defects (guide §19): mustache rendering of every unit file, JSON string
 decoding of every `host_specific.json` value containing a backslash, and
 the CMDB loader that reads that file. The fixes exist on the forks
-(`djbclark/libntech`, `djbclark/core`). Upstream closed the pull requests on
+(`frdminc/libntech`, `frdminc/core`). Upstream closed the pull requests on
 2026-08-19 for review volume, not on a finding, and since 2026-08-22 the
 forks are the destination, not a staging area.
 
