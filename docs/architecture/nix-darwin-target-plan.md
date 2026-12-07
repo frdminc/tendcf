@@ -64,7 +64,8 @@ The existing Linux [passthrough probe](nixos-passthrough-plan.md) provides the
 ownership precedent. Here nix-darwin owns the resources it declares. Use the
 existing label-wide launchd writer contract and reject overlaps between
 writers. Inventory by label from the rendered plist because Nix attribute
-names and launchd labels can differ. Record scope and UID in observations.
+names and launchd labels can differ. Record the launchd domain, UID and
+plist path in observations.
 Treat an unavailable GUI session as an observation gap. Preserve tendcf's
 reserved labels and existing independently owned resources.
 
@@ -74,7 +75,7 @@ tree limit. The pinned `nixpkgs` tree alone exceeds that limit. Pure flake
 evaluation and a lock pin do not establish approval-grade provenance.
 Treat supplied evaluation values and closure paths as unattested claims.
 
-## Operator rulings and open decisions
+## Operator rulings
 
 Operator rulings, 2026-12-06.
 
@@ -83,10 +84,12 @@ Operator rulings, 2026-12-06.
    design, disposable-VM verification and two independent frontier reviews.
    Keep `cf-execd` off. Reporting and refusal remain the working scope until
    those conditions are met.
-2. **D2, launchd ownership (open).** Keep label-wide ownership while an
-   advisory frontier consult evaluates a versioned domain-qualified schema.
-   The operator will rule after reviewing the consult. Observation scope
-   and UID can be recorded under either ownership model.
+2. **D2, launchd ownership (option A).** Keep label-wide ownership and
+   reject overlapping claims across writers, including across launchd
+   domains. Record the launchd domain, UID and plist path in observations.
+   Reconsider a domain-qualified schema only when a real case requires
+   two writers to use the same label and their runtime domains and plist
+   paths are verified to be isolated.
 3. **D3, native flake attestation (option A).** Commission a trusted
    isolated builder attestation tied to the apply path. The design must
    bind the reviewed flake tree and lock, selected host and architecture,
