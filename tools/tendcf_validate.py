@@ -18606,6 +18606,553 @@ _CF_AGENT_VAL_LONG = frozenset(
     }
 )
 _CF_AGENT_OPTVAL_LONG = frozenset({"--color", "--show-evaluated-classes", "--show-evaluated-vars"})
+_CF_AGENT_SIMULATE_MODES: frozenset[str] = frozenset({"manifest", "manifest-full", "diff"})
+MAX_SIMULATE_JSON_REPORT_BYTES = 64 * 1024 * 1024
+_SIMULATE_JSON_REPORT_LEAF = "report.json"
+
+# Target-grounded filesystem denylist for `--simulate-json` report directories (Issue #169):
+# Reject pseudo/synthetic, non-POSIX-ownership/mode, and network filesystems without copying
+# core's former blanket Linux allowlist (overlayfs, ext4, tmpfs, xfs, btrfs, f2fs, zfs, bcachefs,
+# and apfs remain allowed).
+_LINUX_DENIED_SIMJSON_FSTYPES: frozenset[str] = frozenset(
+    {
+        "proc",
+        "sysfs",
+        "devtmpfs",
+        "devpts",
+        "debugfs",
+        "tracefs",
+        "securityfs",
+        "cgroup",
+        "cgroup2",
+        "bpf",
+        "selinuxfs",
+        "nsfs",
+        "pipefs",
+        "sockfs",
+        "autofs",
+        "pstore",
+        "efivarfs",
+        "configfs",
+        "hugetlbfs",
+        "mqueue",
+        "rpc_pipefs",
+        "binfmt_misc",
+        "vfat",
+        "msdos",
+        "fat",
+        "exfat",
+        "ntfs",
+        "ntfs3",
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb",
+        "smb3",
+        "smbfs",
+        "ncpfs",
+        "afs",
+        "9p",
+        "fuse.sshfs",
+        "fuse.rclone",
+        "fuse.s3fs",
+    }
+)
+_DARWIN_DENIED_SIMJSON_FSTYPES: frozenset[str] = frozenset(
+    {
+        "devfs",
+        "autofs",
+        "volfs",
+        "fdesc",
+        "nullfs",
+        "msdos",
+        "exfat",
+        "ntfs",
+        "nfs",
+        "smbfs",
+        "afpfs",
+        "webdav",
+        "ftp",
+    }
+)
+
+
+def _read_linux_fd_fstype(fd: int) -> str | None:
+    """Resolve exact Linux mount filesystem type for an opened directory fd via `mnt_id` and `/proc/self/mountinfo`."""
+    if sys.platform != "linux":
+        return None
+    mnt_id = _read_linux_fd_mount_id(fd)
+    if not isinstance(mnt_id, int) or mnt_id <= 0:
+        return None
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                sep = line.find(" - ")
+                if sep == -1:
+                    continue
+                lhs = line[:sep].split()
+                if not lhs:
+                    continue
+                try:
+                    if int(lhs[0]) != mnt_id:
+                        continue
+                except ValueError:
+                    continue
+                rhs = line[sep + 3 :].split()
+                if rhs:
+                    return rhs[0]
+                return None
+    except OSError:
+        return None
+    return None
+
+
+def _read_darwin_fd_fstype(fd: int) -> str | None:
+    """Resolve Darwin filesystem type name (`f_fstypename`) for an opened fd via `fstatfs`."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+        import platform
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn_name = "fstatfs$INODE64" if platform.machine() in ("x86_64", "amd64") else "fstatfs"
+        fn = getattr(libc, fn_name, None) or getattr(libc, "fstatfs", None)
+        if fn is None:
+            return None
+        fn.argtypes = [ctypes.c_int, ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        buf = ctypes.create_string_buffer(2168)
+        if fn(fd, buf) != 0:
+            return None
+        raw_name = buf.raw[72:88].split(b"\x00", 1)[0]
+        if not raw_name:
+            return None
+        return raw_name.decode("ascii", errors="strict")
+    except (OSError, ValueError, UnicodeDecodeError, ImportError):
+        return None
+
+
+def _probe_dir_fd_fstype(fd: int) -> str | None:
+    """Return kernel filesystem type string for `fd` on supported targets (seam for target-policy tests)."""
+    if sys.platform == "linux":
+        return _read_linux_fd_fstype(fd)
+    if sys.platform == "darwin":
+        return _read_darwin_fd_fstype(fd)
+    return None
+
+
+def _assert_simulate_json_fs_allowed(dir_fd: int, *, label: str) -> str | None:
+    """Enforce target-specific filesystem policy for `--simulate-json` report directories (Issue #169)."""
+    fstype = _probe_dir_fd_fstype(dir_fd)
+    if sys.platform == "linux":
+        if not isinstance(fstype, str) or not fstype.strip():
+            raise DeviceValidateError(
+                f"REFUSED: cannot determine filesystem type for {label}",
+                code="unsafe_simulate_json_path",
+            )
+        norm = fstype.strip().lower()
+        if norm in _LINUX_DENIED_SIMJSON_FSTYPES:
+            raise DeviceValidateError(
+                f"REFUSED: {label} resides on disallowed Linux filesystem type {norm!r}",
+                code="unsafe_simulate_json_path",
+            )
+        return norm
+    if sys.platform == "darwin":
+        if not isinstance(fstype, str) or not fstype.strip():
+            raise DeviceValidateError(
+                f"REFUSED: cannot determine Darwin filesystem type for {label}",
+                code="unsafe_simulate_json_path",
+            )
+        norm = fstype.strip().lower()
+        if norm in _DARWIN_DENIED_SIMJSON_FSTYPES:
+            raise DeviceValidateError(
+                f"REFUSED: {label} resides on disallowed Darwin filesystem type {norm!r}",
+                code="unsafe_simulate_json_path",
+            )
+        return norm
+    if isinstance(fstype, str) and fstype.strip():
+        norm = fstype.strip().lower()
+        if norm in _LINUX_DENIED_SIMJSON_FSTYPES or norm in _DARWIN_DENIED_SIMJSON_FSTYPES:
+            raise DeviceValidateError(
+                f"REFUSED: {label} resides on disallowed filesystem type {norm!r}",
+                code="unsafe_simulate_json_path",
+            )
+        return norm
+    return None
+
+
+def _validate_simulate_json_path_syntax(raw_path: str) -> tuple[Path, str]:
+    """Validate `--simulate-json` path syntax matching `cfengine/core#6526` plus strict caller boundaries."""
+    if not isinstance(raw_path, str) or len(raw_path) <= 1:
+        raise DeviceValidateError(
+            "REFUSED: --simulate-json requires a non-empty absolute file path",
+            code="unsafe_simulate_json_path",
+        )
+    if "\x00" in raw_path or raw_path.startswith('"'):
+        raise DeviceValidateError(
+            "REFUSED: --simulate-json path contains disallowed NUL or leading quote",
+            code="unsafe_simulate_json_path",
+        )
+    if not raw_path.startswith("/") or raw_path.endswith("/"):
+        raise DeviceValidateError(
+            f"REFUSED: --simulate-json requires an absolute non-directory path, not {raw_path!r}",
+            code="unsafe_simulate_json_path",
+        )
+    parts = [seg for seg in raw_path.split("/") if seg]
+    if not parts:
+        raise DeviceValidateError(
+            f"REFUSED: --simulate-json path must name a file, not {raw_path!r}",
+            code="unsafe_simulate_json_path",
+        )
+    for seg in parts:
+        if seg in (".", ".."):
+            raise DeviceValidateError(
+                f"REFUSED: --simulate-json path must not contain '.' or '..' components ({raw_path!r})",
+                code="unsafe_simulate_json_path",
+            )
+        if len(seg.encode("utf-8")) > 255:
+            raise DeviceValidateError(
+                f"REFUSED: --simulate-json path component exceeds NAME_MAX (255 bytes) in {raw_path!r}",
+                code="unsafe_simulate_json_path",
+            )
+    slash = raw_path.rfind("/")
+    leaf = raw_path[slash + 1 :]
+    if not leaf or leaf in (".", ".."):
+        raise DeviceValidateError(
+            f"REFUSED: --simulate-json leaf filename is invalid ({raw_path!r})",
+            code="unsafe_simulate_json_path",
+        )
+    parent_raw = "/" if slash == 0 else (raw_path[:slash].rstrip("/") or "/")
+    return Path(parent_raw), leaf
+
+
+def _extract_cf_agent_simulate_json_arg(command: Sequence[str]) -> tuple[str | None, str | None]:
+    """Parse and validate `--simulate` / `--simulate-json` pairing on direct `cf-agent` commands."""
+    if not command or Path(command[0]).name != "cf-agent":
+        return None, None
+    simulate_modes: list[str] = []
+    simulate_json_vals: list[str] = []
+    missing_sim_val = False
+    missing_simjson_val = False
+
+    i = 1
+    while i < len(command):
+        arg = command[i]
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            if "=" in arg:
+                opt, val = arg.split("=", 1)
+                if opt == "--simulate":
+                    simulate_modes.append(val)
+                elif opt == "--simulate-json":
+                    simulate_json_vals.append(val)
+                i += 1
+                continue
+            if arg == "--simulate":
+                if i + 1 < len(command):
+                    simulate_modes.append(command[i + 1])
+                    i += 2
+                else:
+                    missing_sim_val = True
+                    i += 1
+                continue
+            if arg == "--simulate-json":
+                if i + 1 < len(command):
+                    simulate_json_vals.append(command[i + 1])
+                    i += 2
+                else:
+                    missing_simjson_val = True
+                    i += 1
+                continue
+            if arg in ("--workdir", "--file") or arg in _CF_AGENT_VAL_LONG:
+                i += 2 if i + 1 < len(command) else 1
+                continue
+            i += 1
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            j = 1
+            while j < len(arg):
+                ch = arg[j]
+                rem = arg[j + 1 :]
+                if ch in _CF_AGENT_BOOL_SHORT:
+                    j += 1
+                    continue
+                if ch == "C":
+                    break
+                if ch in ("w", "f") or ch in _CF_AGENT_VAL_SHORT:
+                    if not rem and i + 1 < len(command):
+                        i += 1
+                    break
+                break
+            i += 1
+            continue
+        i += 1
+
+    if missing_simjson_val:
+        raise DeviceValidateError(
+            "REFUSED: --simulate-json requires a destination file path",
+            code="unsafe_simulate_json_path",
+        )
+    if not simulate_json_vals:
+        return (simulate_modes[-1] if simulate_modes else None), None
+    if len(simulate_json_vals) > 1:
+        raise DeviceValidateError(
+            "REFUSED: conflicting or duplicate --simulate-json options are not allowed",
+            code="unsafe_simulate_json_path",
+        )
+    if missing_sim_val or not simulate_modes:
+        raise DeviceValidateError(
+            "REFUSED: --simulate-json requires --simulate=<manifest|manifest-full|diff>",
+            code="unsafe_simulate_json_path",
+        )
+    if any(m not in _CF_AGENT_SIMULATE_MODES for m in simulate_modes) or len(set(simulate_modes)) > 1:
+        raise DeviceValidateError(
+            f"REFUSED: --simulate-json requires a single valid --simulate mode in {sorted(_CF_AGENT_SIMULATE_MODES)}",
+            code="unsafe_simulate_json_path",
+        )
+    dest = simulate_json_vals[0]
+    _validate_simulate_json_path_syntax(dest)
+    return simulate_modes[0], dest
+
+
+def _open_and_validate_simulate_json_dest(
+    raw_dest: str,
+    *,
+    abs_state: Path,
+    run_state_st: os.stat_result,
+    abs_proj: Path,
+    abs_pol: Path | None,
+) -> tuple[int, os.stat_result, str, Path]:
+    """Open and validate `--simulate-json` destination parent/leaf BEFORE staging or publishing outputs (Issue #169)."""
+    dest_parent, dest_leaf = _validate_simulate_json_path_syntax(raw_dest)
+    try:
+        dest_dfd = _open_dir_walk_fd(
+            dest_parent,
+            label="simulate-json destination parent",
+            require_owned=True,
+            require_private=True,
+            check_privileged_ancestors=True,
+            allow_final_symlink=False,
+        )
+    except DeviceValidateError as exc:
+        raise DeviceValidateError(str(exc), code="unsafe_simulate_json_path") from exc
+
+    try:
+        dest_st = os.fstat(dest_dfd)
+        euid = os.geteuid()
+        if not stat.S_ISDIR(dest_st.st_mode) or dest_st.st_uid != euid or (dest_st.st_mode & 0o7077) != 0:
+            raise DeviceValidateError(
+                f"REFUSED: simulate-json destination parent {dest_parent} must be an owner-only private directory "
+                f"(uid={dest_st.st_uid}, expected={euid}, mode=0o{stat.S_IMODE(dest_st.st_mode):o})",
+                code="unsafe_simulate_json_path",
+            )
+        _assert_simulate_json_fs_allowed(dest_dfd, label=f"simulate-json destination parent {dest_parent}")
+
+        state_res = Path(os.path.realpath(os.fspath(abs_state)))
+        parent_res = Path(os.path.realpath(os.fspath(dest_parent)))
+        try:
+            parent_res_st = os.lstat(os.fspath(parent_res))
+        except OSError as exc:
+            raise DeviceValidateError(
+                f"REFUSED: simulate-json destination parent {dest_parent} disappeared during validation: {exc}",
+                code="unsafe_simulate_json_path",
+            ) from exc
+        if (
+            not stat.S_ISDIR(parent_res_st.st_mode)
+            or parent_res_st.st_dev != dest_st.st_dev
+            or parent_res_st.st_ino != dest_st.st_ino
+        ):
+            raise DeviceValidateError(
+                f"REFUSED: simulate-json destination parent {dest_parent} changed identity during validation",
+                code="unsafe_simulate_json_path",
+            )
+        if (
+            parent_res == state_res
+            or parent_res.is_relative_to(state_res)
+            or (dest_st.st_dev == run_state_st.st_dev and dest_st.st_ino == run_state_st.st_ino)
+        ):
+            raise DeviceValidateError(
+                f"REFUSED: simulate-json destination {raw_dest} must stay outside state_dir {abs_state}",
+                code="unsafe_simulate_json_path",
+            )
+
+        dest_canonical = parent_res / dest_leaf
+        proj_res = Path(os.path.realpath(os.fspath(abs_proj)))
+        if dest_canonical == proj_res or dest_canonical == abs_proj:
+            raise DeviceValidateError(
+                f"REFUSED: simulate-json destination {raw_dest} must not collide with projection_out {abs_proj}",
+                code="unsafe_simulate_json_path",
+            )
+        if abs_pol is not None:
+            pol_res = Path(os.path.realpath(os.fspath(abs_pol)))
+            if dest_canonical == pol_res or dest_canonical == abs_pol or dest_canonical.is_relative_to(pol_res):
+                raise DeviceValidateError(
+                    f"REFUSED: simulate-json destination {raw_dest} must not collide with policy_symlink {abs_pol}",
+                    code="unsafe_simulate_json_path",
+                )
+
+        try:
+            leaf_st = os.lstat(dest_leaf, dir_fd=dest_dfd)
+        except FileNotFoundError:
+            leaf_st = None
+        except OSError as exc:
+            raise DeviceValidateError(
+                f"REFUSED: cannot inspect simulate-json destination leaf {dest_leaf!r}: {exc}",
+                code="unsafe_simulate_json_path",
+            ) from exc
+        if leaf_st is not None:
+            if not stat.S_ISREG(leaf_st.st_mode):
+                raise DeviceValidateError(
+                    f"REFUSED: simulate-json destination {raw_dest} already exists and is not a regular file",
+                    code="unsafe_simulate_json_path",
+                )
+            if leaf_st.st_uid != euid or (leaf_st.st_mode & 0o7077) != 0:
+                raise DeviceValidateError(
+                    f"REFUSED: existing simulate-json destination {raw_dest} has unsafe uid/mode "
+                    f"(uid={leaf_st.st_uid}, expected={euid}, mode=0o{stat.S_IMODE(leaf_st.st_mode):o})",
+                    code="unsafe_simulate_json_path",
+                )
+        return dest_dfd, dest_st, dest_leaf, dest_canonical
+    except BaseException:
+        os.close(dest_dfd)
+        raise
+
+
+def _verify_private_simulate_json_dir_fd(
+    run_dfd: int,
+    simjson_dfd: int,
+    *,
+    label: str = "private simulate-json run directory",
+) -> os.stat_result:
+    """Verify opened private per-run report directory has exact running uid, mode 0o700, same mount, and allowed fs."""
+    euid = os.geteuid()
+    st = os.fstat(simjson_dfd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise DeviceValidateError(f"REFUSED: {label} is not a directory", code="unsafe_simulate_json_path")
+    if st.st_uid != euid:
+        raise DeviceValidateError(
+            f"REFUSED: {label} owned by uid {st.st_uid} != expected uid {euid}",
+            code="unsafe_simulate_json_path",
+        )
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        raise DeviceValidateError(
+            f"REFUSED: {label} must have exact mode 0o700, got 0o{stat.S_IMODE(st.st_mode):o}",
+            code="unsafe_simulate_json_path",
+        )
+    try:
+        _assert_child_dir_same_mount(run_dfd, simjson_dfd, label=label)
+    except DeviceValidateError as exc:
+        raise DeviceValidateError(str(exc), code="unsafe_simulate_json_path") from exc
+    _assert_simulate_json_fs_allowed(simjson_dfd, label=label)
+    return st
+
+
+def _publish_simulate_json_report_from_private_dir(
+    simjson_dfd: int,
+    *,
+    expected_private_st: os.stat_result,
+    dest_dfd: int,
+    expected_dest_st: os.stat_result,
+    dest_leaf: str,
+    dest_canonical: Path,
+) -> str:
+    """Read report strictly from verified private `simjson_dfd` and atomically publish 0o600 into verified `dest_dfd`."""
+    euid = os.geteuid()
+    cur_priv = os.fstat(simjson_dfd)
+    if (
+        not stat.S_ISDIR(cur_priv.st_mode)
+        or cur_priv.st_dev != expected_private_st.st_dev
+        or cur_priv.st_ino != expected_private_st.st_ino
+        or cur_priv.st_uid != euid
+        or stat.S_IMODE(cur_priv.st_mode) != 0o700
+    ):
+        raise DeviceValidateError(
+            "REFUSED: private simulate-json run directory changed identity, owner, or mode before report read",
+            code="unsafe_simulate_json_path",
+        )
+
+    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        rfd = os.open(_SIMULATE_JSON_REPORT_LEAF, rflags, dir_fd=simjson_dfd)
+    except OSError as exc:
+        raise DeviceValidateError(
+            f"REFUSED: cf-agent exited 0 without producing private simulate-json report: {exc}",
+            code="integrity_error",
+        ) from exc
+    try:
+        rst = os.fstat(rfd)
+        if not stat.S_ISREG(rst.st_mode) or rst.st_uid != euid or rst.st_nlink != 1:
+            raise DeviceValidateError(
+                f"REFUSED: private simulate-json report is not an unlinked-safe regular file owned by uid {euid}",
+                code="unsafe_simulate_json_path",
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(rfd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_SIMULATE_JSON_REPORT_BYTES:
+                raise DeviceValidateError(
+                    f"REFUSED: simulate-json report exceeds size limit ({MAX_SIMULATE_JSON_REPORT_BYTES} bytes)",
+                    code="integrity_error",
+                )
+            chunks.append(chunk)
+        report_bytes = b"".join(chunks)
+    finally:
+        os.close(rfd)
+
+    try:
+        parsed = json.loads(report_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise DeviceValidateError(
+            f"REFUSED: private simulate-json report is not valid UTF-8 JSON: {exc}",
+            code="integrity_error",
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise DeviceValidateError(
+            "REFUSED: private simulate-json report root must be a JSON object",
+            code="integrity_error",
+        )
+
+    cur_dest = os.fstat(dest_dfd)
+    if (
+        not stat.S_ISDIR(cur_dest.st_mode)
+        or cur_dest.st_dev != expected_dest_st.st_dev
+        or cur_dest.st_ino != expected_dest_st.st_ino
+        or cur_dest.st_uid != euid
+        or (cur_dest.st_mode & 0o7077) != 0
+    ):
+        raise DeviceValidateError(
+            f"REFUSED: simulate-json destination parent for {dest_canonical} changed identity, owner, or mode before publish",
+            code="unsafe_simulate_json_path",
+        )
+    try:
+        leaf_st = os.lstat(dest_leaf, dir_fd=dest_dfd)
+    except FileNotFoundError:
+        leaf_st = None
+    except OSError as exc:
+        raise DeviceValidateError(
+            f"REFUSED: cannot re-verify simulate-json destination leaf {dest_leaf!r}: {exc}",
+            code="unsafe_simulate_json_path",
+        ) from exc
+    if leaf_st is not None:
+        if not stat.S_ISREG(leaf_st.st_mode) or leaf_st.st_uid != euid or (leaf_st.st_mode & 0o7077) != 0:
+            raise DeviceValidateError(
+                f"REFUSED: simulate-json destination {dest_canonical} became unsafe before publish",
+                code="unsafe_simulate_json_path",
+            )
+    _atomic_write_file_at_dfd(
+        dest_dfd,
+        dest_leaf,
+        report_bytes,
+        mode=0o600,
+        label=f"simulate-json report {dest_leaf}",
+    )
+    return _TUF.sha256_hex(report_bytes)
 
 
 def _rewrite_run_command_args(
@@ -18619,6 +19166,8 @@ def _rewrite_run_command_args(
     run_projection_file: Path,
     run_workdir: Path,
     verified_policy_files: frozenset[str] = frozenset(),
+    simulate_json_private_path: Path | None = None,
+    allow_simulate_json_preflight: bool = False,
 ) -> tuple[list[str], bool, bool, bool, bool]:
     """Validate & rewrite effective child input arguments onto private per-run paths (R32 H4/H5/H6 + R31 H4).
 
@@ -18790,6 +19339,13 @@ def _rewrite_run_command_args(
                             conflicting_workdir = True
                     elif opt == "--file":
                         _record_opt_policy(val)
+                    elif opt == "--simulate-json":
+                        if simulate_json_private_path is not None:
+                            norm_flags.append(f"--simulate-json={os.fspath(simulate_json_private_path)}")
+                        elif allow_simulate_json_preflight:
+                            pass
+                        else:
+                            invalid_opt = True
                     elif opt in _CF_AGENT_VAL_LONG or opt in _CF_AGENT_OPTVAL_LONG:
                         norm_flags.append(f"{opt}={val}")
                     else:
@@ -18810,6 +19366,19 @@ def _rewrite_run_command_args(
                         i += 2
                     else:
                         conflicting_policy = True
+                        i += 1
+                    continue
+                if arg == "--simulate-json":
+                    if i + 1 < len(command):
+                        if simulate_json_private_path is not None:
+                            norm_flags.append(f"--simulate-json={os.fspath(simulate_json_private_path)}")
+                        elif allow_simulate_json_preflight:
+                            pass
+                        else:
+                            invalid_opt = True
+                        i += 2
+                    else:
+                        invalid_opt = True
                         i += 1
                     continue
                 if arg in _CF_AGENT_BOOL_LONG or arg in _CF_AGENT_OPTVAL_LONG:
@@ -19302,6 +19871,18 @@ def run_converge(
           pin_helper_reaper_assigned = False
           staging_retained = False
           darwin_root_canonical_workdir = False
+          simjson_dest_raw: str | None = None
+          simjson_dest_dfd: int | None = None
+          simjson_dest_st: os.stat_result | None = None
+          simjson_dest_leaf: str | None = None
+          simjson_dest_canonical: Path | None = None
+          simjson_subdir_name: str | None = None
+          simjson_run_dfd: int | None = None
+          simjson_dir_st: os.stat_result | None = None
+          simjson_private_report_path: Path | None = None
+          simjson_published = False
+          simjson_sha256: str | None = None
+          simjson_private_dir_cleaned = False
           try:
             cfg = _load_device_config(abs_state)
             hwm_path = abs_state / "hwm.json"
@@ -19485,7 +20066,7 @@ def run_converge(
                 _atomic_write_file_at_dfd(r_dfd, _RUN_STAGING_META_NAME, meta_bytes, mode=0o600, label=_RUN_STAGING_META_NAME)
 
             def _stage_private_inputs() -> tuple[Path, Path, Path, dict[str, Path]]:
-                nonlocal run_ns_path, run_ns_dfd, run_ns_st, run_ns_dev, run_ns_mnt_id, run_dfd, run_dir_name, run_dir_ino, run_policy_outer, run_lock_fd, run_cfkey_scratch_ino, preserved_ambiguous_staging
+                nonlocal run_ns_path, run_ns_dfd, run_ns_st, run_ns_dev, run_ns_mnt_id, run_dfd, run_dir_name, run_dir_ino, run_policy_outer, run_lock_fd, run_cfkey_scratch_ino, preserved_ambiguous_staging, simjson_subdir_name, simjson_run_dfd, simjson_dir_st, simjson_private_report_path
                 tmp_root = _pick_private_run_temp_root(abs_state, abs_proj=abs_proj, abs_pol=abs_pol)
                 # R32 H7 + R31 H6: Pin dedicated versioned namespace fd AND created `run_dfd` across ALL staging!
                 staging_ns = _ensure_versioned_run_staging_ns(tmp_root)
@@ -19565,11 +20146,61 @@ def run_converge(
                 # Ensure outer 0700 privacy barrier was never widened during extraction (R26 M1).
                 if stat.S_IMODE(os.fstat(run_dfd).st_mode) != 0o700:
                     os.fchmod(run_dfd, 0o700)
+                if simjson_dest_raw is not None:
+                    # Issue #169: create & fstat-verify a dedicated 0700 per-run report subdirectory BEFORE passing
+                    # its report path to `cf-agent --simulate-json=...`!
+                    sj_name = f"simjson-{secrets.token_hex(8)}"
+                    os.mkdir(sj_name, 0o700, dir_fd=run_dfd)
+                    sj_dfd = os.open(sj_name, dflags, dir_fd=run_dfd)
+                    simjson_subdir_name = sj_name
+                    simjson_run_dfd = sj_dfd
+                    simjson_dir_st = _verify_private_simulate_json_dir_fd(
+                        run_dfd,
+                        sj_dfd,
+                        label=f"private simulate-json run directory {sj_name}",
+                    )
+                    sj_real_dir = Path(os.path.realpath(os.fspath(outer / sj_name)))
+                    try:
+                        sj_path_st = os.lstat(os.fspath(sj_real_dir))
+                    except OSError as exc:
+                        raise DeviceValidateError(
+                            f"REFUSED: private simulate-json directory unavailable at {sj_real_dir}: {exc}",
+                            code="unsafe_simulate_json_path",
+                        ) from exc
+                    if (
+                        not stat.S_ISDIR(sj_path_st.st_mode)
+                        or sj_path_st.st_dev != simjson_dir_st.st_dev
+                        or sj_path_st.st_ino != simjson_dir_st.st_ino
+                    ):
+                        raise DeviceValidateError(
+                            f"REFUSED: private simulate-json directory identity mismatch at {sj_real_dir}",
+                            code="unsafe_simulate_json_path",
+                        )
+                    sj_report_path = sj_real_dir / _SIMULATE_JSON_REPORT_LEAF
+                    _validate_simulate_json_path_syntax(os.fspath(sj_report_path))
+                    simjson_private_report_path = sj_report_path
                 return outer, inner, run_proj_file, cf_bins
 
             def _publish_durable_outputs_and_launch() -> None:
-                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r, launch_cancel_attempted, command_started, unconfirmed_cancel_details, unconfirmed_cancel_exc, unconfirmed_cancel_base_msg, darwin_root_canonical_workdir
+                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r, launch_cancel_attempted, command_started, unconfirmed_cancel_details, unconfirmed_cancel_exc, unconfirmed_cancel_base_msg, darwin_root_canonical_workdir, simjson_dest_raw, simjson_dest_dfd, simjson_dest_st, simjson_dest_leaf, simjson_dest_canonical
                 is_cf_agent = bool(command) and Path(command[0]).name == "cf-agent"
+                # Issue #169: parse & validate `--simulate-json` destination placement BEFORE staging or publishing
+                # any durable outputs so unsafe placement can never weaken a previously accepted run!
+                _, parsed_simjson_dest = _extract_cf_agent_simulate_json_arg(command)
+                if parsed_simjson_dest is not None:
+                    simjson_dest_raw = parsed_simjson_dest
+                    (
+                        simjson_dest_dfd,
+                        simjson_dest_st,
+                        simjson_dest_leaf,
+                        simjson_dest_canonical,
+                    ) = _open_and_validate_simulate_json_dest(
+                        parsed_simjson_dest,
+                        abs_state=abs_state,
+                        run_state_st=run_state_st,
+                        abs_proj=abs_proj,
+                        abs_pol=abs_pol,
+                    )
                 # R32 H4/H5/H6 + R31 H4 + R30 H2: Verify effective input binding BEFORE staging or launching!
                 _, pol_argv_bound, proj_argv_bound, conflict_wd, conflict_pol = _rewrite_run_command_args(
                     command,
@@ -19581,6 +20212,7 @@ def run_converge(
                     run_projection_file=Path("/"),
                     run_workdir=Path("/"),
                     verified_policy_files=verified_policy_files,
+                    allow_simulate_json_preflight=(simjson_dest_raw is not None),
                 )
                 if conflict_wd:
                     raise DeviceValidateError(
@@ -19783,6 +20415,7 @@ def run_converge(
                     run_projection_file=child_proj_view,
                     run_workdir=child_wd_view,
                     verified_policy_files=verified_policy_files,
+                    simulate_json_private_path=simjson_private_report_path,
                 )
                 # R36 M1 + R35 H1: On non-Linux platforms (Darwin volfs), verify direct `cf-agent`'s pre-validator
                 # (`cf-promises`) can actually open `child_wd_view` using pinned `GenericAgentArePromisesValid`
@@ -19864,6 +20497,7 @@ def run_converge(
                                                 run_projection_file=canon_proj,
                                                 run_workdir=canon_path,
                                                 verified_policy_files=verified_policy_files,
+                                                simulate_json_private_path=simjson_private_report_path,
                                             )
                                             canon_probe_argv = _build_cf_promises_prevalidate_argv(
                                                 cf_promises_bin, canon_cmd
@@ -19929,6 +20563,30 @@ def run_converge(
                     child_env["CFENGINE_TEST_OVERRIDE_WORKDIR"] = os.fspath(child_wd_view)
                 # R32 H7: Final namespace & run-dir identity verification immediately before Popen!
                 _assert_run_staging_identity_unchanged()
+                if simjson_dest_raw is not None:
+                    assert simjson_run_dfd is not None and simjson_dir_st is not None and simjson_private_report_path is not None
+                    cur_sj = _verify_private_simulate_json_dir_fd(
+                        run_dfd,
+                        simjson_run_dfd,
+                        label="private simulate-json run directory",
+                    )
+                    try:
+                        live_sj_st = os.lstat(os.fspath(simjson_private_report_path.parent))
+                    except OSError as exc:
+                        raise DeviceValidateError(
+                            f"REFUSED: private simulate-json directory unavailable before launch: {exc}",
+                            code="unsafe_simulate_json_path",
+                        ) from exc
+                    if (
+                        cur_sj.st_dev != simjson_dir_st.st_dev
+                        or cur_sj.st_ino != simjson_dir_st.st_ino
+                        or live_sj_st.st_dev != simjson_dir_st.st_dev
+                        or live_sj_st.st_ino != simjson_dir_st.st_ino
+                    ):
+                        raise DeviceValidateError(
+                            "REFUSED: private simulate-json directory identity changed before launch",
+                            code="unsafe_simulate_json_path",
+                        )
                 if darwin_root_canonical_workdir and run_dfd is not None:
                     try:
                         _recheck_gp = fcntl.fcntl(run_dfd, fcntl.F_GETPATH, b"\x00" * 1024)
@@ -20286,6 +20944,28 @@ def run_converge(
                 rc = 128 + (-raw_rc)
             else:
                 rc = raw_rc
+
+            if (
+                simjson_dest_raw is not None
+                and rc == 0
+                and not timed_out
+                and not received_signal
+            ):
+                assert simjson_run_dfd is not None
+                assert simjson_dir_st is not None
+                assert simjson_dest_dfd is not None
+                assert simjson_dest_st is not None
+                assert simjson_dest_leaf is not None
+                assert simjson_dest_canonical is not None
+                simjson_sha256 = _publish_simulate_json_report_from_private_dir(
+                    simjson_run_dfd,
+                    expected_private_st=simjson_dir_st,
+                    dest_dfd=simjson_dest_dfd,
+                    expected_dest_st=simjson_dest_st,
+                    dest_leaf=simjson_dest_leaf,
+                    dest_canonical=simjson_dest_canonical,
+                )
+                simjson_published = True
           except BaseException as exc_out:
             outgoing_exc = exc_out
             raise
@@ -20420,6 +21100,23 @@ def run_converge(
                                 pin_helper_reaper_assigned = _CHILD_REAPER.accept(pin_pid=unreaped_fb_pin)
                             except Exception:
                                 pin_helper_reaper_assigned = False
+                # Issue #169: explicitly remove private per-run simulate-json directory and report artifact once
+                # child pgroup is definitively dead, before retiring the enclosing staging directory.
+                if (
+                    run_dfd is not None
+                    and simjson_subdir_name is not None
+                    and simjson_dir_st is not None
+                    and run_ns_dev is not None
+                    and pgroup_dead
+                ):
+                    simjson_private_dir_cleaned = _rmtree_at_dfd(
+                        run_dfd,
+                        simjson_subdir_name,
+                        expected_dev=run_ns_dev,
+                        expected_mnt_id=run_ns_mnt_id,
+                        expected_root_ino=simjson_dir_st.st_ino,
+                        _depth=0,
+                    )
                 # R34 M2 + R33 M2 + R32 M4 + R31 H6/M3 + R30 M1: Remove staging ONLY when child never started OR pgroup
                 # is definitively `dead` (`ESRCH`): clear ordinary children in place (keeping registration on mount block),
                 # then atomically retire into `.retired/` + fsync both parents before unlinking registration and `rmdir`!
@@ -20516,6 +21213,16 @@ def run_converge(
                             out_details["pin_helper_pid"] = handed_off_pin_pid
                         outgoing_exc.details = out_details
             finally:
+                if simjson_run_dfd is not None:
+                    try:
+                        os.close(simjson_run_dfd)
+                    except OSError:
+                        pass
+                if simjson_dest_dfd is not None:
+                    try:
+                        os.close(simjson_dest_dfd)
+                    except OSError:
+                        pass
                 if run_dfd is not None:
                     try:
                         os.close(run_dfd)
@@ -20556,6 +21263,14 @@ def run_converge(
               report["preserved_ambiguous_staging"] = preserved_ambiguous_staging
           if darwin_root_canonical_workdir:
               report["darwin_root_canonical_workdir"] = True
+          if simjson_dest_raw is not None:
+              report["simulate_json_destination"] = (
+                  os.fspath(simjson_dest_canonical) if simjson_dest_canonical is not None else simjson_dest_raw
+              )
+              report["simulate_json_published"] = simjson_published
+              report["simulate_json_private_dir_cleaned"] = simjson_private_dir_cleaned
+              if simjson_sha256 is not None:
+                  report["simulate_json_sha256"] = simjson_sha256
           return rc, report
 
 
