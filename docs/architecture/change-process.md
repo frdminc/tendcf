@@ -74,7 +74,7 @@ device seven releases behind still computes one true diff (guide §7).
 | site-shared | `tendcf-public-<site>` under `~/tendcf-ops` (optional; not yet created) | recipes |
 | foreign site-shared | `tendcf-public-<other>` (optional read-only local clone; builds take only what `site.lock` pins) | recipes, namespaced |
 | site-private | `tendcf-private-<site>` under `~/tendcf-ops` (`TENDCF_OPS_ROOT`; primary site root; migrating from legacy `~/ops/site-private`, [frdminc/tendcf#98](https://github.com/frdminc/tendcf/issues/98)) | inventory, allocations, secret *names*, trust policy, the lockfile |
-| tool forks | `djbclark/core`, `djbclark/libntech`, `frdminc/ShizukuTendCF` | reached only through tendcf's overlay or as digests of built artifacts |
+| tool forks | `frdminc/core`, `frdminc/libntech`, `frdminc/ShizukuTendCF` | reached only through tendcf's overlay or as digests of built artifacts |
 
 **Amended 2026-11-24 (multi-site local workspace and dev-only overrides;
 operator ruling, 2026-11-24, `Ref: ANTIGRAVITY-we`, `Ref: ANTIGRAVITY-wf`,

@@ -4,7 +4,7 @@
       "applied_tree": "82ee0ecaf99d41c96e7cdbe1a758a7ddd99bc824",
       "base": "a0bca6aaf310515f69fef60e6c56b3e60bd337ac",
       "base_described": "upstream master as of 2026-08-15 (merge of #6276)",
-      "fork": "https://github.com/djbclark/core",
+      "fork": "https://github.com/frdminc/core",
       "patches": [
         {
           "commit": "958d13949d5be46bdbc149658e740eb0849dcc96",
@@ -90,7 +90,7 @@
       "base": "0c0620d6c5f8f8d1cae212f084b021cff0b86ce6",
       "base_described": "upstream master as of 2026-08-15 (merge of #289); exactly the libntech submodule pin of core's base a0bca6aaf, so the two components are one coherent tree",
       "build_note": "after `apply`, point the core checkout's libntech submodule at the applied libntech HEAD (tree e29ed2037175 with all nine patches; 0001-0008 gave b91be8ffee2f; 0001-0006 gave 8d5fda1f9938; 0001-0004 alone gave 5cbd6f7425fa, identical to the local merge 45c816c)",
-      "fork": "https://github.com/djbclark/libntech",
+      "fork": "https://github.com/frdminc/libntech",
       "patches": [
         {
           "commit": "90cf8cc08ca5d7a470978846d601f9972ef1fd72",

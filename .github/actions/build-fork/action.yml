@@ -1,6 +1,6 @@
 name: Build and self-test the CFEngine fork
 description: >-
-  Fetch djbclark/core at the commit pinned in overlay/fork.json (libntech from
+  Fetch frdminc/core at the commit pinned in overlay/fork.json (libntech from
   the fork at core's submodule pointer), build it, install under `prefix`,
   record the revision in the job summary, then run the fork's own unit tests
   and the acceptance directories covering the hand-merged areas of
