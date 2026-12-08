@@ -65,7 +65,10 @@ path cannot preserve these checks, hold the review and report the missing check.
    review by the model family that wrote the change. For Opus- or
    Sonnet-authored work, astra, Fable or Argon count; for a Codex-authored
    slice, Fable or Argon count. Operator ruling, 2026-11-14, B10: "1. Spike
-   lane, 2. Tiered review, 3. Docs freeze" (options O1, O2 and O4). **O6 was
+   lane, 2. Tiered review, 3. Docs freeze" (options O1, O2 and O4); O4 was
+   subsequently retired globally across `tendcf` by operator ruling on
+   2026-12-06 (see **Docs freeze (O4) — retired** below), while O1 and O2
+   remain in force. **O6 was
    not chosen** and O5 (dogfood the gate) was not asked; neither is in force.
    - **Tiered review (O2).** Operator ruling, 2026-11-14, B10 (record line
      L22): O2 is "tiered review (light for docs and spike notes, one frontier
@@ -142,37 +145,25 @@ path cannot preserve these checks, hold the review and report the missing check.
      operator's ruling O1**, and "in force as lead practice until djbclark
      rules otherwise" (operator ruling, 2026-11-14, PR 62 round-2 review, L64):
      a spike workflow runs with `permissions: contents: read` and no secrets.
-   - **Docs freeze (O4).** No new design doc is written for a state-1 piece
-     until a spike for that piece has run.
-     Clarified and given a sunset: "1. Clarify + sunset" (operator ruling,
-     2026-11-20, O4 docs-freeze chooser; the operator first said "Lets
-     discuss the docs-freeze rule in general. It still being in place may be
-     a bug."). The chosen option's text, word for word: "Keep O4, but schema
-     files, fixtures, errata and operator-ordered design reviews (like Q4)
-     are not frozen. The freeze lifts per piece once a spike has run or you
-     order a design review. Issue 64 then proceeds as a schema PR plus
-     errata." Items 1 to 3 are the lead's wording of that option, not the
-     operator's words:
-     1. **Not frozen:** files under `schema/`, `examples/` and test fixture
-        directories, and errata items in existing docs, none of which is a
-        design doc; and a design review the operator orders, with what it
-        reviews (like Q4, record line L60: issue 64 proceeds as a schema
-        PR plus errata, the option's words).
-     2. **Sunset, per piece:** the freeze on a piece lifts once a spike for
-        it has run or the operator orders a design review for it.
-     3. **Unchanged:** the review tier for whatever is written (O2 with its
-        limits (a) to (d), and the design-ruling tier below), and the intent
-        of O4 (`docs/review-2026-11-13/13-premortem-and-ideas.md` A(i) items
-        1 and 8).
-     Lead reading, not part of the ruling (it only tightens): "orders" means
-     an operator ruling that names the review, quoted and dated; the standing
-     design-ruling tier below is not an order, and neither is a request from
-     a lead, a reviewer or an issue. A lift by order covers what that review
-     is ordered to decide, no wider. A spike "has run" when it ran under the
-     spike lane above and its one-page note is merged. A new design section
-     in an existing doc counts as a new design doc. The PR that relies on a
-     lift cites the note or the ruling. Prefer errata and schema over new
-     prose.
+   - **Docs freeze (O4) — retired (operator ruling, 2026-12-06).** O4 (docs
+     freeze) is retired globally across `tendcf` and is no longer in force
+     (recorded in
+     [frdminc/tendcf#167](https://github.com/frdminc/tendcf/issues/167#issuecomment-7483932016)
+     and
+     [issuecomment-7534808383](https://github.com/frdminc/tendcf/issues/167#issuecomment-7534808383);
+     see `docs/review-2026-11-13/14-synthesis-and-rulings.md` B10). New design
+     documents and new design sections no longer require a prior spike or a
+     per-piece operator lift, and the 2026-11-20 per-piece sunset and
+     associated lead lift reading are superseded.
+     **Unchanged:** O1 (spike lane), O2 (tiered review, including Q2
+     light-reviewer eligibility, L64 limits (a) to (d), and the
+     two-frontier-review + adversary design-ruling tier below), and the
+     non-blocking anti-drift preference for errata and schema over unnecessary
+     new prose (`docs/review-2026-11-13/13-premortem-and-ideas.md` A(i) items
+     1 and 8).
+     *(History: adopted 2026-11-14 under B10; clarified with a per-piece
+     sunset on 2026-11-20 under "1. Clarify + sunset"; retired globally on
+     2026-12-06.)*
    - A PR that needs a frontier review gets it before merge. `docs/handoffs/`
      commits are not PRs and keep the push-in-place exception above. Try the
      reviewers in this order:
