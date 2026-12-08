@@ -18924,6 +18924,9 @@ def _open_and_validate_simulate_json_dest(
     run_state_st: os.stat_result,
     abs_proj: Path,
     abs_pol: Path | None,
+    protected_anchor_paths: Sequence[Path] = (),
+    protected_locator_paths: Sequence[Path] = (),
+    protected_roots: Sequence[Path] = (),
 ) -> tuple[int, os.stat_result, str, Path]:
     """Open and validate `--simulate-json` destination parent/leaf BEFORE staging or publishing outputs (Issue #169)."""
     dest_parent, dest_leaf = _validate_simulate_json_path_syntax(raw_dest)
@@ -18978,16 +18981,78 @@ def _open_and_validate_simulate_json_dest(
                 code="unsafe_simulate_json_path",
             )
 
+        for proot in protected_roots:
+            proot_res = Path(os.path.realpath(os.fspath(proot)))
+            same_root_dir = False
+            try:
+                pr_st = os.stat(os.fspath(proot_res))
+                same_root_dir = pr_st.st_dev == dest_st.st_dev and pr_st.st_ino == dest_st.st_ino
+            except OSError:
+                pass
+            if parent_res == proot_res or parent_res.is_relative_to(proot_res) or same_root_dir:
+                raise DeviceValidateError(
+                    f"REFUSED: simulate-json destination {raw_dest} must stay outside protected device root {proot}",
+                    code="unsafe_simulate_json_path",
+                )
+
         dest_canonical = parent_res / dest_leaf
+
+        def _same_dir_as_dest(cand_dir: Path) -> bool:
+            cand_res = Path(os.path.realpath(os.fspath(cand_dir)))
+            if parent_res == cand_res:
+                return True
+            try:
+                cst = os.stat(os.fspath(cand_res))
+                return cst.st_dev == dest_st.st_dev and cst.st_ino == dest_st.st_ino
+            except OSError:
+                return False
+
+        for anc_path in protected_anchor_paths:
+            anc_name = anc_path.name
+            if not anc_name:
+                continue
+            if _same_dir_as_dest(anc_path.parent) and (
+                dest_leaf == anc_name
+                or dest_leaf.startswith(f"{anc_name}.")
+                or dest_leaf.startswith(f".{anc_name}.")
+            ):
+                raise DeviceValidateError(
+                    f"REFUSED: simulate-json destination {raw_dest} collides with rollback anchor or sidecar for {anc_path}",
+                    code="unsafe_simulate_json_path",
+                )
+
+        for loc_path in protected_locator_paths:
+            loc_name = loc_path.name
+            if not loc_name:
+                continue
+            if _same_dir_as_dest(loc_path.parent) and (
+                dest_leaf == loc_name or dest_leaf.startswith(f".{loc_name}.")
+            ):
+                raise DeviceValidateError(
+                    f"REFUSED: simulate-json destination {raw_dest} collides with rollback anchor locator {loc_path}",
+                    code="unsafe_simulate_json_path",
+                )
+
         proj_res = Path(os.path.realpath(os.fspath(abs_proj)))
-        if dest_canonical == proj_res or dest_canonical == abs_proj:
+        proj_lock_name = f".{abs_proj.name}{_RESERVED_OUTPUT_LOCK_SUFFIX}"
+        if (
+            dest_canonical == proj_res
+            or dest_canonical == abs_proj
+            or (_same_dir_as_dest(abs_proj.parent) and dest_leaf in (abs_proj.name, proj_lock_name))
+        ):
             raise DeviceValidateError(
                 f"REFUSED: simulate-json destination {raw_dest} must not collide with projection_out {abs_proj}",
                 code="unsafe_simulate_json_path",
             )
         if abs_pol is not None:
             pol_res = Path(os.path.realpath(os.fspath(abs_pol)))
-            if dest_canonical == pol_res or dest_canonical == abs_pol or dest_canonical.is_relative_to(pol_res):
+            pol_lock_name = f".{abs_pol.name}{_RESERVED_OUTPUT_LOCK_SUFFIX}"
+            if (
+                dest_canonical == pol_res
+                or dest_canonical == abs_pol
+                or dest_canonical.is_relative_to(pol_res)
+                or (_same_dir_as_dest(abs_pol.parent) and dest_leaf in (abs_pol.name, pol_lock_name))
+            ):
                 raise DeviceValidateError(
                     f"REFUSED: simulate-json destination {raw_dest} must not collide with policy_symlink {abs_pol}",
                     code="unsafe_simulate_json_path",
@@ -20070,6 +20135,16 @@ def run_converge(
                 tmp_root = _pick_private_run_temp_root(abs_state, abs_proj=abs_proj, abs_pol=abs_pol)
                 # R32 H7 + R31 H6: Pin dedicated versioned namespace fd AND created `run_dfd` across ALL staging!
                 staging_ns = _ensure_versioned_run_staging_ns(tmp_root)
+                if simjson_dest_canonical is not None:
+                    staging_ns_res = Path(os.path.realpath(os.fspath(staging_ns)))
+                    if (
+                        simjson_dest_canonical == staging_ns_res
+                        or simjson_dest_canonical.is_relative_to(staging_ns_res)
+                    ):
+                        raise DeviceValidateError(
+                            f"REFUSED: simulate-json destination {simjson_dest_canonical} must stay outside run staging namespace {staging_ns_res}",
+                            code="unsafe_simulate_json_path",
+                        )
                 preserved_ambiguous_staging = _reclaim_abandoned_run_staging_dirs(staging_ns)
                 run_ns_path = staging_ns
                 run_ns_dfd = _open_dir_walk_fd(
@@ -20189,6 +20264,27 @@ def run_converge(
                 _, parsed_simjson_dest = _extract_cf_agent_simulate_json_arg(command)
                 if parsed_simjson_dest is not None:
                     simjson_dest_raw = parsed_simjson_dest
+                    protected_anchors: list[Path] = []
+                    if cfg.rollback_anchor_path is not None:
+                        protected_anchors.append(Path(cfg.rollback_anchor_path))
+                    if rollback_anchor_path is not None:
+                        protected_anchors.append(Path(rollback_anchor_path))
+                    for _anc_obj in (rollback_anchor, getattr(store_for_launch, "anchor", None)):
+                        _anc_p = getattr(_anc_obj, "path", None)
+                        if isinstance(_anc_p, (str, os.PathLike)):
+                            protected_anchors.append(Path(_anc_p))
+                    try:
+                        for _, _pin_p in _discover_pinned_anchor_paths(abs_state, cfg):
+                            protected_anchors.append(_pin_p)
+                    except DeviceValidateError:
+                        pass
+                    protected_locators: list[Path] = [DEFAULT_ANCHOR_LOCATOR_FILE]
+                    _loc_env = os.environ.get("TENDCF_ANCHOR_LOCATOR_FILE", "").strip()
+                    if _loc_env:
+                        protected_locators.append(Path(_loc_env))
+                    protected_roots: list[Path] = []
+                    if cfg.generations_root is not None:
+                        protected_roots.append(Path(cfg.generations_root))
                     (
                         simjson_dest_dfd,
                         simjson_dest_st,
@@ -20200,6 +20296,9 @@ def run_converge(
                         run_state_st=run_state_st,
                         abs_proj=abs_proj,
                         abs_pol=abs_pol,
+                        protected_anchor_paths=protected_anchors,
+                        protected_locator_paths=protected_locators,
+                        protected_roots=protected_roots,
                     )
                 # R32 H4/H5/H6 + R31 H4 + R30 H2: Verify effective input binding BEFORE staging or launching!
                 _, pol_argv_bound, proj_argv_bound, conflict_wd, conflict_pol = _rewrite_run_command_args(

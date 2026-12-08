@@ -26169,7 +26169,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         """Issue #169: untrusted destinations and failed runs never weaken prior accepted state or reports."""
         from unittest import mock
 
-        st, _ = self._init_consented_device("state_i169_refuse")
+        st, anc = self._init_consented_device("state_i169_refuse")
         g1 = _goal_bytes(policy_tar_bytes=self.pt, service_cmd=["/usr/bin/demo", "--v1"], owner_key=self.owner_key)
         r1 = _cut_release(self.td / "i169_ref_r1", kr=self.kr, release_version=1, policy_tar_bytes=self.pt, goal_bytes=g1)
         orig_wd = self.td / "i169_ref_wd"
@@ -26196,6 +26196,9 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         good_dest.write_bytes(prior_report_bytes)
         os.chmod(good_dest, 0o600)
         prior_proj_bytes = proj.read_bytes()
+        prior_anchor_bytes = anc.read_bytes()
+        ns_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(ns_dir, 0o700)
 
         # Untrusted destination fixtures
         wide_dir = self.td / "i169_ref_wide"
@@ -26255,10 +26258,19 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             [*base_prefix, "--simulate=manifest", f"--simulate-json={sym_leaf}"],
             [*base_prefix, "--simulate=manifest", f"--simulate-json={dir_leaf}"],
             [*base_prefix, "--simulate=manifest", f"--simulate-json={wide_leaf}"],
-            # State/output collisions
+            # State/output/rollback-anchor/sidecar/staging-namespace collisions (Codex P1 regression)
             [*base_prefix, "--simulate=manifest", f"--simulate-json={st / 'evil.json'}"],
             [*base_prefix, "--simulate=manifest", f"--simulate-json={proj}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={proj.parent / f'.{proj.name}{_DV._RESERVED_OUTPUT_LOCK_SUFFIX}'}"],
             [*base_prefix, "--simulate=manifest", f"--simulate-json={pol_link}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / (anc.name + '.consumed-nonces')}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / (anc.name + '.pending-ledger')}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / (anc.name + '.lock')}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / (anc.name + '.reestablish-challenge')}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / (anc.name + '.reestablish-tx')}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / ('.' + anc.name + '.tmp-collision')}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={ns_dir / 'inside-staging.json'}"],
         ]
 
         for bad_cmd in bad_commands:
@@ -26282,6 +26294,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertFalse(invoked_marker.exists(), "cf-agent must never launch when destination validation fails")
         self.assertEqual(good_dest.read_bytes(), prior_report_bytes)
         self.assertEqual(proj.read_bytes(), prior_proj_bytes)
+        self.assertEqual(anc.read_bytes(), prior_anchor_bytes)
 
         # Child cf-agent exits non-zero after writing a partial report: prior report stays intact and private dir cleans up.
         fake_cfa.write_text(
