@@ -18862,6 +18862,7 @@ def _extract_cf_agent_simulate_json_arg(command: Sequence[str]) -> tuple[str | N
     simulate_json_vals: list[str] = []
     missing_sim_val = False
     missing_simjson_val = False
+    effective_eval_mode: str | None = None
 
     i = 1
     while i < len(command):
@@ -18873,6 +18874,7 @@ def _extract_cf_agent_simulate_json_arg(command: Sequence[str]) -> tuple[str | N
                 opt, val = arg.split("=", 1)
                 if opt == "--simulate":
                     simulate_modes.append(val)
+                    effective_eval_mode = "simulate"
                 elif opt == "--simulate-json":
                     simulate_json_vals.append(val)
                 i += 1
@@ -18880,10 +18882,15 @@ def _extract_cf_agent_simulate_json_arg(command: Sequence[str]) -> tuple[str | N
             if arg == "--simulate":
                 if i + 1 < len(command):
                     simulate_modes.append(command[i + 1])
+                    effective_eval_mode = "simulate"
                     i += 2
                 else:
                     missing_sim_val = True
                     i += 1
+                continue
+            if arg == "--dry-run":
+                effective_eval_mode = "dry_run"
+                i += 1
                 continue
             if arg == "--simulate-json":
                 if i + 1 < len(command):
@@ -18904,6 +18911,8 @@ def _extract_cf_agent_simulate_json_arg(command: Sequence[str]) -> tuple[str | N
                 ch = arg[j]
                 rem = arg[j + 1 :]
                 if ch in _CF_AGENT_BOOL_SHORT:
+                    if ch == "n":
+                        effective_eval_mode = "dry_run"
                     j += 1
                     continue
                 if ch == "C":
@@ -18934,6 +18943,11 @@ def _extract_cf_agent_simulate_json_arg(command: Sequence[str]) -> tuple[str | N
             "REFUSED: --simulate-json requires --simulate=<manifest|manifest-full|diff>",
             code="unsafe_simulate_json_path",
         )
+    if effective_eval_mode != "simulate":
+        raise DeviceValidateError(
+            "REFUSED: --simulate-json cannot be overridden by a later --dry-run/-n option",
+            code="unsafe_simulate_json_path",
+        )
     if any(m not in _CF_AGENT_SIMULATE_MODES for m in simulate_modes) or len(set(simulate_modes)) > 1:
         raise DeviceValidateError(
             f"REFUSED: --simulate-json requires a single valid --simulate mode in {sorted(_CF_AGENT_SIMULATE_MODES)}",
@@ -18942,6 +18956,61 @@ def _extract_cf_agent_simulate_json_arg(command: Sequence[str]) -> tuple[str | N
     dest = simulate_json_vals[0]
     _validate_simulate_json_path_syntax(dest)
     return simulate_modes[0], dest
+
+
+def _fold_protected_fs_name(name: str) -> str:
+    """Fold case and Unicode NFC so case-insensitive/APFS aliases cannot bypass protected-file checks (CWE-178)."""
+    import unicodedata
+
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _assert_simjson_dest_not_protected_anchor(
+    raw_dest: str,
+    *,
+    parent_res: Path,
+    dest_st: os.stat_result,
+    dest_leaf: str,
+    leaf_st: os.stat_result | None,
+    protected_anchor_paths: Sequence[Path],
+) -> None:
+    """Reject destinations matching any rollback anchor or sidecar via exact, case/NFC-folded, or inode alias."""
+    leaf_fold = _fold_protected_fs_name(dest_leaf)
+
+    def _same_dir(cand_dir: Path) -> bool:
+        cand_res = Path(os.path.realpath(os.fspath(cand_dir)))
+        if parent_res == cand_res:
+            return True
+        try:
+            cst = os.stat(os.fspath(cand_res))
+            return cst.st_dev == dest_st.st_dev and cst.st_ino == dest_st.st_ino
+        except OSError:
+            return False
+
+    for anc_path in protected_anchor_paths:
+        anc_name = anc_path.name
+        if not anc_name:
+            continue
+        anc_fold = _fold_protected_fs_name(anc_name)
+        if _same_dir(anc_path.parent) and (
+            leaf_fold == anc_fold
+            or leaf_fold.startswith(f"{anc_fold}.")
+            or leaf_fold.startswith(f".{anc_fold}.")
+        ):
+            raise DeviceValidateError(
+                f"REFUSED: simulate-json destination {raw_dest} collides with rollback anchor or sidecar for {anc_path}",
+                code="unsafe_simulate_json_path",
+            )
+        if leaf_st is not None:
+            try:
+                ast = os.lstat(os.fspath(anc_path))
+                if ast.st_dev == leaf_st.st_dev and ast.st_ino == leaf_st.st_ino:
+                    raise DeviceValidateError(
+                        f"REFUSED: simulate-json destination {raw_dest} aliases rollback anchor inode {anc_path}",
+                        code="unsafe_simulate_json_path",
+                    )
+            except OSError:
+                pass
 
 
 def _open_and_validate_simulate_json_dest(
@@ -18954,8 +19023,8 @@ def _open_and_validate_simulate_json_dest(
     protected_anchor_paths: Sequence[Path] = (),
     protected_locator_paths: Sequence[Path] = (),
     protected_roots: Sequence[Path] = (),
-) -> tuple[int, os.stat_result, str, Path]:
-    """Open and validate `--simulate-json` destination parent/leaf BEFORE staging or publishing outputs (Issue #169)."""
+) -> tuple[int, os.stat_result, Path, str, Path]:
+    """Open and validate `--simulate-json` destination parent/leaf BEFORE opening approval store or staging (Issue #169)."""
     dest_parent, dest_leaf = _validate_simulate_json_path_syntax(raw_dest)
     try:
         dest_dfd = _open_dir_walk_fd(
@@ -19022,7 +19091,24 @@ def _open_and_validate_simulate_json_dest(
                     code="unsafe_simulate_json_path",
                 )
 
+        if _is_reserved_output_lock_name(dest_leaf):
+            raise DeviceValidateError(
+                f"REFUSED: simulate-json destination {raw_dest} cannot use reserved output-lock filename {dest_leaf!r}",
+                code="unsafe_simulate_json_path",
+            )
+
+        try:
+            leaf_st = os.lstat(dest_leaf, dir_fd=dest_dfd)
+        except FileNotFoundError:
+            leaf_st = None
+        except OSError as exc:
+            raise DeviceValidateError(
+                f"REFUSED: cannot inspect simulate-json destination leaf {dest_leaf!r}: {exc}",
+                code="unsafe_simulate_json_path",
+            ) from exc
+
         dest_canonical = parent_res / dest_leaf
+        leaf_fold = _fold_protected_fs_name(dest_leaf)
 
         def _same_dir_as_dest(cand_dir: Path) -> bool:
             cand_res = Path(os.path.realpath(os.fspath(cand_dir)))
@@ -19034,26 +19120,22 @@ def _open_and_validate_simulate_json_dest(
             except OSError:
                 return False
 
-        for anc_path in protected_anchor_paths:
-            anc_name = anc_path.name
-            if not anc_name:
-                continue
-            if _same_dir_as_dest(anc_path.parent) and (
-                dest_leaf == anc_name
-                or dest_leaf.startswith(f"{anc_name}.")
-                or dest_leaf.startswith(f".{anc_name}.")
-            ):
-                raise DeviceValidateError(
-                    f"REFUSED: simulate-json destination {raw_dest} collides with rollback anchor or sidecar for {anc_path}",
-                    code="unsafe_simulate_json_path",
-                )
+        _assert_simjson_dest_not_protected_anchor(
+            raw_dest,
+            parent_res=parent_res,
+            dest_st=dest_st,
+            dest_leaf=dest_leaf,
+            leaf_st=leaf_st,
+            protected_anchor_paths=protected_anchor_paths,
+        )
 
         for loc_path in protected_locator_paths:
             loc_name = loc_path.name
             if not loc_name:
                 continue
+            loc_fold = _fold_protected_fs_name(loc_name)
             if _same_dir_as_dest(loc_path.parent) and (
-                dest_leaf == loc_name or dest_leaf.startswith(f".{loc_name}.")
+                leaf_fold == loc_fold or leaf_fold.startswith(f".{loc_fold}.")
             ):
                 raise DeviceValidateError(
                     f"REFUSED: simulate-json destination {raw_dest} collides with rollback anchor locator {loc_path}",
@@ -19061,11 +19143,12 @@ def _open_and_validate_simulate_json_dest(
                 )
 
         proj_res = Path(os.path.realpath(os.fspath(abs_proj)))
-        proj_lock_name = f".{abs_proj.name}{_RESERVED_OUTPUT_LOCK_SUFFIX}"
+        proj_fold = _fold_protected_fs_name(abs_proj.name)
+        proj_lock_fold = _fold_protected_fs_name(f".{abs_proj.name}{_RESERVED_OUTPUT_LOCK_SUFFIX}")
         if (
             dest_canonical == proj_res
             or dest_canonical == abs_proj
-            or (_same_dir_as_dest(abs_proj.parent) and dest_leaf in (abs_proj.name, proj_lock_name))
+            or (_same_dir_as_dest(abs_proj.parent) and leaf_fold in (proj_fold, proj_lock_fold))
         ):
             raise DeviceValidateError(
                 f"REFUSED: simulate-json destination {raw_dest} must not collide with projection_out {abs_proj}",
@@ -19073,27 +19156,19 @@ def _open_and_validate_simulate_json_dest(
             )
         if abs_pol is not None:
             pol_res = Path(os.path.realpath(os.fspath(abs_pol)))
-            pol_lock_name = f".{abs_pol.name}{_RESERVED_OUTPUT_LOCK_SUFFIX}"
+            pol_fold = _fold_protected_fs_name(abs_pol.name)
+            pol_lock_fold = _fold_protected_fs_name(f".{abs_pol.name}{_RESERVED_OUTPUT_LOCK_SUFFIX}")
             if (
                 dest_canonical == pol_res
                 or dest_canonical == abs_pol
                 or dest_canonical.is_relative_to(pol_res)
-                or (_same_dir_as_dest(abs_pol.parent) and dest_leaf in (abs_pol.name, pol_lock_name))
+                or (_same_dir_as_dest(abs_pol.parent) and leaf_fold in (pol_fold, pol_lock_fold))
             ):
                 raise DeviceValidateError(
                     f"REFUSED: simulate-json destination {raw_dest} must not collide with policy_symlink {abs_pol}",
                     code="unsafe_simulate_json_path",
                 )
 
-        try:
-            leaf_st = os.lstat(dest_leaf, dir_fd=dest_dfd)
-        except FileNotFoundError:
-            leaf_st = None
-        except OSError as exc:
-            raise DeviceValidateError(
-                f"REFUSED: cannot inspect simulate-json destination leaf {dest_leaf!r}: {exc}",
-                code="unsafe_simulate_json_path",
-            ) from exc
         if leaf_st is not None:
             if not stat.S_ISREG(leaf_st.st_mode):
                 raise DeviceValidateError(
@@ -19106,7 +19181,7 @@ def _open_and_validate_simulate_json_dest(
                     f"(uid={leaf_st.st_uid}, expected={euid}, mode=0o{stat.S_IMODE(leaf_st.st_mode):o})",
                     code="unsafe_simulate_json_path",
                 )
-        return dest_dfd, dest_st, dest_leaf, dest_canonical
+        return dest_dfd, dest_st, dest_parent, dest_leaf, dest_canonical
     except BaseException:
         os.close(dest_dfd)
         raise
@@ -19147,6 +19222,7 @@ def _publish_simulate_json_report_from_private_dir(
     expected_private_st: os.stat_result,
     dest_dfd: int,
     expected_dest_st: os.stat_result,
+    dest_parent: Path,
     dest_leaf: str,
     dest_canonical: Path,
 ) -> str:
@@ -19165,7 +19241,12 @@ def _publish_simulate_json_report_from_private_dir(
             code="unsafe_simulate_json_path",
         )
 
-    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    rflags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
         rfd = os.open(_SIMULATE_JSON_REPORT_LEAF, rflags, dir_fd=simjson_dfd)
     except OSError as exc:
@@ -19197,8 +19278,11 @@ def _publish_simulate_json_report_from_private_dir(
     finally:
         os.close(rfd)
 
+    def _reject_non_rfc_const(tok: str) -> Any:
+        raise ValueError(f"disallowed non-RFC-8259 JSON constant {tok!r}")
+
     try:
-        parsed = json.loads(report_bytes.decode("utf-8"))
+        parsed = json.loads(report_bytes.decode("utf-8"), parse_constant=_reject_non_rfc_const)
     except (UnicodeDecodeError, ValueError) as exc:
         raise DeviceValidateError(
             f"REFUSED: private simulate-json report is not valid UTF-8 JSON: {exc}",
@@ -19222,6 +19306,27 @@ def _publish_simulate_json_report_from_private_dir(
             f"REFUSED: simulate-json destination parent for {dest_canonical} changed identity, owner, or mode before publish",
             code="unsafe_simulate_json_path",
         )
+    # Re-walk requested destination parent to prove pathname was not moved/replaced during child execution.
+    try:
+        recheck_dfd = _open_dir_walk_fd(
+            dest_parent,
+            label="simulate-json destination parent",
+            require_owned=True,
+            require_private=True,
+            check_privileged_ancestors=True,
+            allow_final_symlink=False,
+        )
+    except DeviceValidateError as exc:
+        raise DeviceValidateError(str(exc), code="unsafe_simulate_json_path") from exc
+    try:
+        recheck_st = os.fstat(recheck_dfd)
+    finally:
+        os.close(recheck_dfd)
+    if recheck_st.st_dev != expected_dest_st.st_dev or recheck_st.st_ino != expected_dest_st.st_ino:
+        raise DeviceValidateError(
+            f"REFUSED: simulate-json destination parent {dest_parent} moved or was replaced before publish",
+            code="unsafe_simulate_json_path",
+        )
     try:
         leaf_st = os.lstat(dest_leaf, dir_fd=dest_dfd)
     except FileNotFoundError:
@@ -19237,14 +19342,59 @@ def _publish_simulate_json_report_from_private_dir(
                 f"REFUSED: simulate-json destination {dest_canonical} became unsafe before publish",
                 code="unsafe_simulate_json_path",
             )
-    _atomic_write_file_at_dfd(
-        dest_dfd,
-        dest_leaf,
-        report_bytes,
-        mode=0o600,
-        label=f"simulate-json report {dest_leaf}",
-    )
-    return _TUF.sha256_hex(report_bytes)
+
+    digest = _TUF.sha256_hex(report_bytes)
+    # Short bounded temp name independent of `dest_leaf` length so 255-byte leaves never fail with ENAMETOOLONG.
+    tmp_name = f".tendcf-simjson-{os.getpid()}-{secrets.token_hex(8)}.tmp"
+    wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    desc = f"simulate-json report {dest_leaf}"
+    try:
+        wfd = os.open(tmp_name, wflags, 0o600, dir_fd=dest_dfd)
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot create temp file for {desc}: {exc}", code="io_error") from exc
+    try:
+        os.fchmod(wfd, 0o600)
+        view = memoryview(report_bytes)
+        written = 0
+        while written < len(view):
+            n = os.write(wfd, view[written:])
+            if n <= 0:
+                raise OSError(f"short write to {desc}")
+            written += n
+        _fsync_fd_strict(wfd, label=desc)
+    except BaseException:
+        try:
+            os.close(wfd)
+        except OSError:
+            pass
+        try:
+            os.unlink(tmp_name, dir_fd=dest_dfd)
+        except OSError:
+            pass
+        raise
+    os.close(wfd)
+    try:
+        os.replace(tmp_name, dest_leaf, src_dir_fd=dest_dfd, dst_dir_fd=dest_dfd)
+    except OSError as exc:
+        try:
+            os.unlink(tmp_name, dir_fd=dest_dfd)
+        except OSError:
+            pass
+        raise DeviceValidateError(f"REFUSED: cannot replace {desc}: {exc}", code="io_error") from exc
+    try:
+        _fsync_fd_strict(dest_dfd, label=f"parent directory of {desc}")
+    except DeviceValidateError as exc:
+        raise DeviceValidateError(
+            f"{exc}; destination report was replaced with unconfirmed directory durability flush",
+            code="io_error",
+            details={
+                "simulate_json_replaced": True,
+                "simulate_json_durability_unconfirmed": True,
+                "simulate_json_destination": os.fspath(dest_canonical),
+                "simulate_json_sha256": digest,
+            },
+        ) from exc
+    return digest
 
 
 def _rewrite_run_command_args(
@@ -19966,6 +20116,7 @@ def run_converge(
           simjson_dest_raw: str | None = None
           simjson_dest_dfd: int | None = None
           simjson_dest_st: os.stat_result | None = None
+          simjson_dest_parent: Path | None = None
           simjson_dest_leaf: str | None = None
           simjson_dest_canonical: Path | None = None
           simjson_subdir_name: str | None = None
@@ -20027,6 +20178,48 @@ def run_converge(
             verified_policy_files = frozenset(
                 rel for rel, (is_dir, _m, _d) in _parse_and_validate_policy_tar_bytes(tar_bytes_run).items() if not is_dir
             )
+
+            # Issue #169: validate `--simulate-json` syntax and destination placement BEFORE opening the approval
+            # store (which can record a rollback-anchor void on directory loss) or staging/publishing durable outputs!
+            _, parsed_simjson_dest = _extract_cf_agent_simulate_json_arg(command)
+            if parsed_simjson_dest is not None:
+                simjson_dest_raw = parsed_simjson_dest
+                protected_anchors_pre: list[Path] = []
+                if cfg.rollback_anchor_path is not None:
+                    protected_anchors_pre.append(Path(cfg.rollback_anchor_path))
+                if rollback_anchor_path is not None:
+                    protected_anchors_pre.append(Path(rollback_anchor_path))
+                _pre_anc_p = getattr(rollback_anchor, "path", None)
+                if isinstance(_pre_anc_p, (str, os.PathLike)):
+                    protected_anchors_pre.append(Path(_pre_anc_p))
+                try:
+                    for _, _pin_p in _discover_pinned_anchor_paths(abs_state, cfg):
+                        protected_anchors_pre.append(_pin_p)
+                except DeviceValidateError:
+                    pass
+                protected_locators_pre: list[Path] = [DEFAULT_ANCHOR_LOCATOR_FILE]
+                _loc_env_pre = os.environ.get("TENDCF_ANCHOR_LOCATOR_FILE", "").strip()
+                if _loc_env_pre:
+                    protected_locators_pre.append(Path(_loc_env_pre))
+                protected_roots_pre: list[Path] = []
+                if cfg.generations_root is not None:
+                    protected_roots_pre.append(Path(cfg.generations_root))
+                (
+                    simjson_dest_dfd,
+                    simjson_dest_st,
+                    simjson_dest_parent,
+                    simjson_dest_leaf,
+                    simjson_dest_canonical,
+                ) = _open_and_validate_simulate_json_dest(
+                    parsed_simjson_dest,
+                    abs_state=abs_state,
+                    run_state_st=run_state_st,
+                    abs_proj=abs_proj,
+                    abs_pol=abs_pol,
+                    protected_anchor_paths=protected_anchors_pre,
+                    protected_locator_paths=protected_locators_pre,
+                    protected_roots=protected_roots_pre,
+                )
 
             # Step 9 "approved equals applied" gate (R8 H3: classify ONE single validated witness snapshot!).
             witness_state = _inspect_independent_witness_state(
@@ -20284,49 +20477,24 @@ def run_converge(
                 return outer, inner, run_proj_file, cf_bins
 
             def _publish_durable_outputs_and_launch() -> None:
-                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r, launch_cancel_attempted, command_started, unconfirmed_cancel_details, unconfirmed_cancel_exc, unconfirmed_cancel_base_msg, darwin_root_canonical_workdir, simjson_dest_raw, simjson_dest_dfd, simjson_dest_st, simjson_dest_leaf, simjson_dest_canonical
+                nonlocal proc, pin_pid, pin_ctrl_w, pin_ack_r, launch_cancel_attempted, command_started, unconfirmed_cancel_details, unconfirmed_cancel_exc, unconfirmed_cancel_base_msg, darwin_root_canonical_workdir
                 is_cf_agent = bool(command) and Path(command[0]).name == "cf-agent"
-                # Issue #169: parse & validate `--simulate-json` destination placement BEFORE staging or publishing
-                # any durable outputs so unsafe placement can never weaken a previously accepted run!
-                _, parsed_simjson_dest = _extract_cf_agent_simulate_json_arg(command)
-                if parsed_simjson_dest is not None:
-                    simjson_dest_raw = parsed_simjson_dest
-                    protected_anchors: list[Path] = []
-                    if cfg.rollback_anchor_path is not None:
-                        protected_anchors.append(Path(cfg.rollback_anchor_path))
-                    if rollback_anchor_path is not None:
-                        protected_anchors.append(Path(rollback_anchor_path))
-                    for _anc_obj in (rollback_anchor, getattr(store_for_launch, "anchor", None)):
-                        _anc_p = getattr(_anc_obj, "path", None)
-                        if isinstance(_anc_p, (str, os.PathLike)):
-                            protected_anchors.append(Path(_anc_p))
-                    try:
-                        for _, _pin_p in _discover_pinned_anchor_paths(abs_state, cfg):
-                            protected_anchors.append(_pin_p)
-                    except DeviceValidateError:
-                        pass
-                    protected_locators: list[Path] = [DEFAULT_ANCHOR_LOCATOR_FILE]
-                    _loc_env = os.environ.get("TENDCF_ANCHOR_LOCATOR_FILE", "").strip()
-                    if _loc_env:
-                        protected_locators.append(Path(_loc_env))
-                    protected_roots: list[Path] = []
-                    if cfg.generations_root is not None:
-                        protected_roots.append(Path(cfg.generations_root))
-                    (
-                        simjson_dest_dfd,
-                        simjson_dest_st,
-                        simjson_dest_leaf,
-                        simjson_dest_canonical,
-                    ) = _open_and_validate_simulate_json_dest(
-                        parsed_simjson_dest,
-                        abs_state=abs_state,
-                        run_state_st=run_state_st,
-                        abs_proj=abs_proj,
-                        abs_pol=abs_pol,
-                        protected_anchor_paths=protected_anchors,
-                        protected_locator_paths=protected_locators,
-                        protected_roots=protected_roots,
-                    )
+                if simjson_dest_raw is not None:
+                    assert simjson_dest_dfd is not None and simjson_dest_st is not None and simjson_dest_leaf is not None and simjson_dest_canonical is not None
+                    store_anc_p = getattr(getattr(store_for_launch, "anchor", None), "path", None)
+                    if isinstance(store_anc_p, (str, os.PathLike)):
+                        try:
+                            _cur_leaf_st = os.lstat(simjson_dest_leaf, dir_fd=simjson_dest_dfd)
+                        except OSError:
+                            _cur_leaf_st = None
+                        _assert_simjson_dest_not_protected_anchor(
+                            simjson_dest_raw,
+                            parent_res=simjson_dest_canonical.parent,
+                            dest_st=simjson_dest_st,
+                            dest_leaf=simjson_dest_leaf,
+                            leaf_st=_cur_leaf_st,
+                            protected_anchor_paths=(Path(store_anc_p),),
+                        )
                 # R32 H4/H5/H6 + R31 H4 + R30 H2: Verify effective input binding BEFORE staging or launching!
                 _, pol_argv_bound, proj_argv_bound, conflict_wd, conflict_pol = _rewrite_run_command_args(
                     command,
@@ -21081,6 +21249,7 @@ def run_converge(
                 assert simjson_dir_st is not None
                 assert simjson_dest_dfd is not None
                 assert simjson_dest_st is not None
+                assert simjson_dest_parent is not None
                 assert simjson_dest_leaf is not None
                 assert simjson_dest_canonical is not None
                 simjson_sha256 = _publish_simulate_json_report_from_private_dir(
@@ -21088,6 +21257,7 @@ def run_converge(
                     expected_private_st=simjson_dir_st,
                     dest_dfd=simjson_dest_dfd,
                     expected_dest_st=simjson_dest_st,
+                    dest_parent=simjson_dest_parent,
                     dest_leaf=simjson_dest_leaf,
                     dest_canonical=simjson_dest_canonical,
                 )

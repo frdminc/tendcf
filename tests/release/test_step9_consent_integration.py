@@ -26234,8 +26234,11 @@ class TestStep9ConsentIntegration(unittest.TestCase):
 
         base_prefix = [os.fspath(fake_cfa), "--workdir", str(orig_wd), "-f", str(pol_link / "tendcf_services.cf")]
         bad_commands = [
-            # Missing --simulate pairing
+            # Missing --simulate pairing & later --dry-run/-n override
             [*base_prefix, f"--simulate-json={good_dest}"],
+            [*base_prefix, "--simulate=manifest", "--dry-run", f"--simulate-json={good_dest}"],
+            [*base_prefix, "--simulate=manifest", "-n", f"--simulate-json={good_dest}"],
+            [*base_prefix, "--simulate=manifest", "-Kn", f"--simulate-json={good_dest}"],
             # Invalid --simulate mode
             [*base_prefix, "--simulate=bogus", f"--simulate-json={good_dest}"],
             # Duplicate --simulate-json
@@ -26264,6 +26267,8 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             [*base_prefix, "--simulate=manifest", f"--simulate-json={proj.parent / f'.{proj.name}{_DV._RESERVED_OUTPUT_LOCK_SUFFIX}'}"],
             [*base_prefix, "--simulate=manifest", f"--simulate-json={pol_link}"],
             [*base_prefix, "--simulate=manifest", f"--simulate-json={anc}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / anc.name.upper()}"],
+            [*base_prefix, "--simulate=manifest", f"--simulate-json={good_dir / ('.other.json' + _DV._RESERVED_OUTPUT_LOCK_SUFFIX)}"],
             [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / (anc.name + '.consumed-nonces')}"],
             [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / (anc.name + '.pending-ledger')}"],
             [*base_prefix, "--simulate=manifest", f"--simulate-json={anc.parent / (anc.name + '.lock')}"],
@@ -26529,7 +26534,10 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 )
             self.assertEqual(cm_root_tmp.exception.code, "unsafe_simulate_json_path")
 
-            for dest_cand in (sym_anc_dest, tmp_priv_dir / "report.json"):
+            dest_candidates = [sym_anc_dest]
+            if os.geteuid() != 0:
+                dest_candidates.append(tmp_priv_dir / "report.json")
+            for dest_cand in dest_candidates:
                 with mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False):
                     rc, rep = _DV.run_converge(
                         st,
@@ -26539,6 +26547,7 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                             os.fspath(fake_cfa),
                             "--workdir",
                             str(orig_wd),
+                            "--dry-run",
                             "--simulate=manifest",
                             f"--simulate-json={dest_cand}",
                             "-f",
@@ -26553,7 +26562,10 @@ class TestStep9ConsentIntegration(unittest.TestCase):
                 self.assertEqual(json.loads(dest_cand.read_text(encoding="utf-8")), {"format_version": 1, "files": []})
 
             # End-to-end CLI (`tendcf-validate run ... -- cf-agent ... --simulate=manifest --simulate-json=...`).
-            cli_dest = tmp_priv_dir / "cli-report.json"
+            cli_dir = self.td / "i169_cli_reports"
+            cli_dir.mkdir(mode=0o700)
+            os.chmod(cli_dir, 0o700)
+            cli_dest = cli_dir / "cli-report.json"
             cli_err = io.StringIO()
             iso_flags = types.SimpleNamespace(isolated=1, no_site=1)
             sys_cli = types.SimpleNamespace(
@@ -26600,6 +26612,208 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             self.assertTrue(cli_rep.get("simulate_json_published"))
             self.assertTrue(cli_rep.get("simulate_json_private_dir_cleaned"))
             self.assertEqual(json.loads(cli_dest.read_text(encoding="utf-8")), {"format_version": 1, "files": []})
+
+            # CodeRabbit #5/#6/#7/#8/#9/#10 regressions:
+            # (a) 255-byte destination leaf succeeds using bounded temp name (no ENAMETOOLONG).
+            long_dest = cli_dir / ("r" * 250 + ".json")
+            with mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False):
+                rc_long, rep_long = _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[
+                        os.fspath(fake_cfa),
+                        "--workdir",
+                        str(orig_wd),
+                        "-n",
+                        "--simulate=manifest",
+                        f"--simulate-json={long_dest}",
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                    ],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=15.0,
+                )
+            self.assertEqual(rc_long, 0)
+            self.assertTrue(rep_long.get("simulate_json_published"))
+            self.assertEqual(json.loads(long_dest.read_text(encoding="utf-8")), {"format_version": 1, "files": []})
+
+            # (b) FIFO at private report.json is rejected promptly without hanging (O_NONBLOCK).
+            fake_cfa.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
+                "os.mkfifo(sj, 0o600)\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_cfa, 0o755)
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+                self.assertRaises(_DV.DeviceValidateError) as cm_fifo,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[
+                        os.fspath(fake_cfa),
+                        "--workdir",
+                        str(orig_wd),
+                        "--simulate=manifest",
+                        f"--simulate-json={cli_dest}",
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                    ],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(cm_fifo.exception.code, "unsafe_simulate_json_path")
+
+            # (c) Non-RFC-8259 JSON constant (NaN) rejected without replacing prior accepted report.
+            fake_cfa.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
+                "open(sj, 'w').write('{\"format_version\":1,\"n\":NaN}\\n')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_cfa, 0o755)
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+                self.assertRaises(_DV.DeviceValidateError) as cm_nan,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[
+                        os.fspath(fake_cfa),
+                        "--workdir",
+                        str(orig_wd),
+                        "--simulate=manifest",
+                        f"--simulate-json={cli_dest}",
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                    ],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(cm_nan.exception.code, "integrity_error")
+            self.assertEqual(json.loads(cli_dest.read_text(encoding="utf-8")), {"format_version": 1, "files": []})
+
+            # (d) Moving/replacing destination parent directory during cf-agent run is refused before publish.
+            move_dir = self.td / "i169_move_dir"
+            move_dir.mkdir(mode=0o700)
+            os.chmod(move_dir, 0o700)
+            moved_away = self.td / "i169_move_dir_away"
+            move_dest = move_dir / "moved.json"
+            fake_cfa.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
+                "open(sj, 'w').write('{\"format_version\":1,\"files\":[]}\\n')\n"
+                f"os.rename({os.fspath(move_dir)!r}, {os.fspath(moved_away)!r})\n"
+                f"os.mkdir({os.fspath(move_dir)!r}, 0o700)\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_cfa, 0o755)
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+                self.assertRaises(_DV.DeviceValidateError) as cm_moved,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[
+                        os.fspath(fake_cfa),
+                        "--workdir",
+                        str(orig_wd),
+                        "--simulate=manifest",
+                        f"--simulate-json={move_dest}",
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                    ],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(cm_moved.exception.code, "unsafe_simulate_json_path")
+            self.assertFalse((moved_away / "moved.json").exists())
+            self.assertFalse(move_dest.exists())
+
+            # (e) Post-replace directory fsync failure reports replaced outcome + digest in error details.
+            fake_cfa.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "sj = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--simulate-json=')][0]\n"
+                "open(sj, 'w').write('{\"format_version\":1,\"files\":[{\"path\":\"/sync-test\"}]}\\n')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_cfa, 0o755)
+            fsync_dest = cli_dir / "fsync-fail.json"
+            orig_fsync = _DV._fsync_fd_strict
+
+            def _fail_parent_fsync(fd: int, *, label: str) -> None:
+                if label.startswith("parent directory of simulate-json report "):
+                    raise _DV.DeviceValidateError(f"REFUSED: simulated fsync failure on {label}", code="io_error")
+                orig_fsync(fd, label=label)
+
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+                mock.patch.object(_DV, "_fsync_fd_strict", side_effect=_fail_parent_fsync),
+                self.assertRaises(_DV.DeviceValidateError) as cm_fsync,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[
+                        os.fspath(fake_cfa),
+                        "--workdir",
+                        str(orig_wd),
+                        "--simulate=manifest",
+                        f"--simulate-json={fsync_dest}",
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                    ],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(cm_fsync.exception.code, "io_error")
+            self.assertIsNotNone(cm_fsync.exception.details)
+            assert cm_fsync.exception.details is not None
+            self.assertTrue(cm_fsync.exception.details.get("simulate_json_replaced"))
+            self.assertTrue(cm_fsync.exception.details.get("simulate_json_durability_unconfirmed"))
+            self.assertEqual(
+                cm_fsync.exception.details.get("simulate_json_sha256"),
+                _TUF.sha256_hex(fsync_dest.read_bytes()),
+            )
+
+            # (f) Invalid --simulate-json destination fails BEFORE _open_approval_store (no directory-loss anchor void).
+            shutil.rmtree(st / "approval" / "replay-store")
+            anc_before_bad = anc.read_bytes()
+            with (
+                mock.patch.dict(os.environ, {"TENDCF_CFENGINE_BINDIR": os.fspath(fake_bin)}, clear=False),
+                self.assertRaises(_DV.DeviceValidateError) as cm_pre_store,
+            ):
+                _DV.run_converge(
+                    st,
+                    projection_out=proj,
+                    policy_symlink=pol_link,
+                    command=[
+                        os.fspath(fake_cfa),
+                        "--workdir",
+                        str(orig_wd),
+                        "--simulate=manifest",
+                        "--simulate-json=relative-bad.json",
+                        "-f",
+                        str(pol_link / "tendcf_services.cf"),
+                    ],
+                    allow_same_fs_anchor=True,
+                    timeout_seconds=10.0,
+                )
+            self.assertEqual(cm_pre_store.exception.code, "unsafe_simulate_json_path")
+            self.assertEqual(anc.read_bytes(), anc_before_bad, "invalid --simulate-json must not void rollback anchor")
         finally:
             shutil.rmtree(tmp_priv_dir, ignore_errors=True)
 
