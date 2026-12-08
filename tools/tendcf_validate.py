@@ -18653,9 +18653,11 @@ _LINUX_DENIED_SIMJSON_FSTYPES: frozenset[str] = frozenset(
         "ncpfs",
         "afs",
         "9p",
-        "fuse.sshfs",
-        "fuse.rclone",
-        "fuse.s3fs",
+        "fuse",
+        "fuseblk",
+        "fusectl",
+        "sdcardfs",
+        "esdfs",
     }
 )
 _DARWIN_DENIED_SIMJSON_FSTYPES: frozenset[str] = frozenset(
@@ -18673,6 +18675,10 @@ _DARWIN_DENIED_SIMJSON_FSTYPES: frozenset[str] = frozenset(
         "afpfs",
         "webdav",
         "ftp",
+        "osxfuse",
+        "macfuse",
+        "fusefs",
+        "fuse",
     }
 )
 
@@ -18742,6 +18748,27 @@ def _probe_dir_fd_fstype(fd: int) -> str | None:
     return None
 
 
+def _is_denied_linux_simjson_fstype(norm: str) -> bool:
+    """True when Linux fstype is a pseudo, non-POSIX, network, or user-space FUSE filesystem."""
+    return (
+        norm in _LINUX_DENIED_SIMJSON_FSTYPES
+        or norm.startswith("fuse.")
+        or norm.startswith("nfs")
+        or norm.startswith("smb")
+        or norm.startswith("cifs")
+    )
+
+
+def _is_denied_darwin_simjson_fstype(norm: str) -> bool:
+    """True when Darwin fstype is a pseudo, non-POSIX, network, or user-space FUSE filesystem."""
+    return (
+        norm in _DARWIN_DENIED_SIMJSON_FSTYPES
+        or "fuse" in norm
+        or norm.startswith("nfs")
+        or norm.startswith("smb")
+    )
+
+
 def _assert_simulate_json_fs_allowed(dir_fd: int, *, label: str) -> str | None:
     """Enforce target-specific filesystem policy for `--simulate-json` report directories (Issue #169)."""
     fstype = _probe_dir_fd_fstype(dir_fd)
@@ -18752,7 +18779,7 @@ def _assert_simulate_json_fs_allowed(dir_fd: int, *, label: str) -> str | None:
                 code="unsafe_simulate_json_path",
             )
         norm = fstype.strip().lower()
-        if norm in _LINUX_DENIED_SIMJSON_FSTYPES:
+        if _is_denied_linux_simjson_fstype(norm):
             raise DeviceValidateError(
                 f"REFUSED: {label} resides on disallowed Linux filesystem type {norm!r}",
                 code="unsafe_simulate_json_path",
@@ -18765,7 +18792,7 @@ def _assert_simulate_json_fs_allowed(dir_fd: int, *, label: str) -> str | None:
                 code="unsafe_simulate_json_path",
             )
         norm = fstype.strip().lower()
-        if norm in _DARWIN_DENIED_SIMJSON_FSTYPES:
+        if _is_denied_darwin_simjson_fstype(norm):
             raise DeviceValidateError(
                 f"REFUSED: {label} resides on disallowed Darwin filesystem type {norm!r}",
                 code="unsafe_simulate_json_path",
@@ -18773,7 +18800,7 @@ def _assert_simulate_json_fs_allowed(dir_fd: int, *, label: str) -> str | None:
         return norm
     if isinstance(fstype, str) and fstype.strip():
         norm = fstype.strip().lower()
-        if norm in _LINUX_DENIED_SIMJSON_FSTYPES or norm in _DARWIN_DENIED_SIMJSON_FSTYPES:
+        if _is_denied_linux_simjson_fstype(norm) or _is_denied_darwin_simjson_fstype(norm):
             raise DeviceValidateError(
                 f"REFUSED: {label} resides on disallowed filesystem type {norm!r}",
                 code="unsafe_simulate_json_path",

@@ -26369,7 +26369,26 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             for allowed_fs in ("overlay", "ext4", "tmpfs", "xfs", "btrfs", "f2fs", "zfs", "bcachefs"):
                 with mock.patch.object(_DV, "_probe_dir_fd_fstype", return_value=allowed_fs):
                     self.assertEqual(_DV._assert_simulate_json_fs_allowed(0, label="test"), allowed_fs)
-            for denied_fs in ("proc", "sysfs", "devpts", "vfat", "msdos", "exfat", "nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", None):
+            for denied_fs in (
+                "proc",
+                "sysfs",
+                "devpts",
+                "vfat",
+                "msdos",
+                "exfat",
+                "nfs",
+                "nfs4",
+                "cifs",
+                "smb3",
+                "fuse",
+                "fuseblk",
+                "fusectl",
+                "fuse.sshfs",
+                "fuse.ntfs-3g",
+                "fuse.custom",
+                "sdcardfs",
+                None,
+            ):
                 with (
                     mock.patch.object(_DV, "_probe_dir_fd_fstype", return_value=denied_fs),
                     self.assertRaises(_DV.DeviceValidateError) as cm_l,
@@ -26382,7 +26401,20 @@ class TestStep9ConsentIntegration(unittest.TestCase):
             for allowed_fs in ("apfs", "hfs", "tmpfs"):
                 with mock.patch.object(_DV, "_probe_dir_fd_fstype", return_value=allowed_fs):
                     self.assertEqual(_DV._assert_simulate_json_fs_allowed(0, label="test"), allowed_fs)
-            for denied_fs in ("volfs", "devfs", "msdos", "exfat", "smbfs", "nfs", "autofs", None):
+            for denied_fs in (
+                "volfs",
+                "devfs",
+                "msdos",
+                "exfat",
+                "smbfs",
+                "nfs",
+                "autofs",
+                "osxfuse",
+                "macfuse",
+                "fusefs",
+                "macfuse_ntfs",
+                None,
+            ):
                 with (
                     mock.patch.object(_DV, "_probe_dir_fd_fstype", return_value=denied_fs),
                     self.assertRaises(_DV.DeviceValidateError) as cm_d,
