@@ -1253,7 +1253,7 @@ canary is earlier experimental evidence. The sequencing and its exceptions
 are recorded in [decision D48 and the state-1 stages](../architecture/architecture-DEFINITIVE-v3.md).
 Later milestones cover the operator's fleet and independent adoption
 from the public instructions. A later proposal would help owners maintain
-personal branches when their preferred configuration diverges from a shared one. None of the three milestones is claimed here.
+personal branches when their preferred configuration diverges from a shared one. None of the three milestones is claimed here. *(2026-12-10 update: the [master implementation plan](../architecture/master-implementation-plan-2026-12-10.md) sequences immediate daily-driver readiness `U0 -> U1 -> U2` ahead of completing Android convergence, fleet consolidation, and independent public adoption.)*
 
 ---
 
@@ -1397,9 +1397,10 @@ These are the places the current design is weakest.
     storage is easy to write down and platform-specific to build, and
     Android under Termux is the awkward case — the same place §6 already
     has to solve ownership of the local record.
-14. **What binds the executable policy to the approved goal?** Schema v9
-    requires a policy-tree digest. Checking the actual loaded tree on each
-    platform is an outstanding validator obligation.
+14. **What binds the executable policy to the approved goal?** Starting at
+    Schema v9 (and live in current Schema v11), a goal file requires a
+    policy-tree digest. Checking the actual loaded tree on each platform
+    remains an outstanding validator obligation.
 15. **Can the device enforce the agreed consent boundary?** The device-local
     trust root is a requirement. The reference checks have yet to be
     integrated and exercised on an owner device.
@@ -1418,9 +1419,7 @@ project had made about its own work rather than to the schemas: a
 specification sentence that had been promoted out of an illustrative sketch
 without its “illustrative” marking, and a set of counts asserted from memory
 that a later audit re-measured and found wrong. Both are recorded rather
-than quietly fixed, which is the same reason §19 exists. The compiler, projector, approval engine and several build checks now
-exist. The integrated validator, signed release and owner-facing consent
-flow remain to be demonstrated.
+than quietly fixed, which is the same reason §19 exists. By 10 December 2026, the compiler, projector, approval engine, Stage 4 user-scope engine, Schema v11 validator (`tendcf-validate`), CI build checks, and an ephemeral-key Tart Mac user-scope canary run (`map §12`) exist. Production Touch ID per-change key custody, an independent rollback anchor, Android convergence, log archiving, and Stage 8 scoring/TUI remain to be demonstrated (see the [master implementation plan](../architecture/master-implementation-plan-2026-12-10.md)).
 
 Token discovery (how an author finds the right name) is a mechanism
 (§15), not an open question. Whether authors actually use the lookup and

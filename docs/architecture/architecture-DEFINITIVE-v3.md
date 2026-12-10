@@ -1422,7 +1422,7 @@ approval record in app-private storage and shows consent; there is no
 full Kotlin port of the validator (operator ruling, 2026-11-14, B3
 sub 2, "1. Termux + Kotlin trust check"). The Python implementation is
 the one normative source on every platform. It is
-built after schema v5 lands (it has; the schema moved through v6–v8 and is currently at v9, see the erratum at §9.6) and before any
+built after schema v5 lands (it has; the schema moved through v6–v9 and is currently at v11, see §9.6) and before any
 further host is enforced (§13). Ruled exception (operator ruling, 2026-11-14, PR 62 review Q1, "2. Exception for the VM"): the §13 stage 1 macOS VM
 may enforce a root `cf-execd` early, before `tendcf-validate` exists at
 stage 4, as an explicit exception like pastebin's: canary only,
@@ -1491,11 +1491,15 @@ nothing:
    explicitly trusted host runtime outside that artifact. Pinning a
    version alone does not satisfy DC-11. R-S3-4's accidents-only model
    applies to the passthrough hard checks, not this consent gate. Timing:
-   the schema is already at v6 (`"const": 6`, PR 52; v5 was the earlier
-   state), so an id change costs the next unused schema version (v7
-   or later; erratum: v7–v9 are now taken, see §9.6, so v10 or later) and a baseline ceremony per device. Ruled 2026-11-14 (B3 sub
+   the schema was at v6 (`"const": 6`, PR 52; v5 was the earlier
+   state), and as of Schema v11 (`schema/goal-file.schema.json`, Darwin
+   user-scope live; v7–v10 already past or reserved), an id change costs
+   the next unused schema version (`v12` or later, serialized one bump per
+   merged change across Android `profile`+`agent` id and Darwin lock
+   binding — see [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md))
+   and a baseline ceremony per device. Ruled 2026-11-14 (B3 sub
    1, "1. Field on entries"): the schema bump for the Android `profile`
-   field rides this agent-id bump (M-§12-05 item 4). Ruled (operator ruling, 2026-11-14, PR 62 review Q4, "1. Decide at design review"): the next unused version (v7 or later); grouping not ruled (whether the standing-modes record, §9.1, shares that
+   field rides this agent-id bump (M-§12-05 item 4). Ruled (operator ruling, 2026-11-14, PR 62 review Q4, "1. Decide at design review"): the next unused version (historically v7+; now `v12+`); grouping not ruled (whether the standing-modes record, §9.1, shares that
    version included); the schema design review (two frontier reviews) decides.
 5. **The `rfc8785` dependency.** `tools/projector.py` declares the PyPI
    package `rfc8785` and runs under `uv run --script`; D45 names only
@@ -1571,7 +1575,7 @@ standing end-to-end proof ("1. Keep it", B4 rider); ordering inference
 
 | Stage | What | G8 |
 | --- | --- | --- |
-| 0 | Merge #42, then #41 (operator ruling, 2026-11-14, B11; historical: both merged 2026-11-14, #42 at acec5b5 and #41 at daa4530); the D46 restructure (`tendcf compile`, in-tree `plugins/`). The ruled schema changes: C-policy-01 (schema v6 with `contract_version` const 2) is done, merged by PR 52 (2c78680); the Android `profile` field with the `agent` id (§12 item 4) and the standing-modes approval record (§9.1) are still pending and take the next unused schema version (v7 or later); how they group is not ruled (§9.6; operator ruling, 2026-11-14, PR 62 review Q4, "1. Decide at design review": the next unused version (v7 or later), the schema design review of two frontier reviews decides). | 1 |
+| 0 | Merge #42, then #41 (done 2026-11-14, `#42` at `acec5b5` and `#41` at `daa4530`); D46 restructure (`tendcf compile`, in-tree `plugins/`, done); Schema v6–v9 (`#52`, `#75`, `#94`, `#99`, `#103`, done) and **Schema v11** user-scope `artifact-tree`/`file`/`symlink`/`link-writer` (`#156`, done 2026-12-03, plus Step 9 `#150` and `v11` Tart canary). Pending schema changes (Stage 6 Android `profile` + `agent` id, and Stage 10 `nix-darwin` Slice 4 lock binding) take **v12+** monotonically, serialized one bump at a time. | 1 |
 | 1 | **The fork on the Mac.** Build the pinned fork for macOS arm64 into `/opt/tendcf` in the state-1 macOS VM on bigmac (§12; minimised image); root LaunchDaemon `cf-execd`; one canary launchd service enforced; bigmac itself dry-run only, as a user LaunchAgent. Verify the root launchd render path. Ruled exception (operator ruling, 2026-11-14, PR 62 review Q1, "2. Exception for the VM"): this stage enforces a root `cf-execd` in the VM before `tendcf-validate` exists at stage 4 and the handshake at stage 5; D45 says the validator is built "before any further host is enforced", and the VM is an explicit, ruled exception like pastebin's canary: it may enforce early, canary only, operator-authored data. The order is not changed. | 1 |
 | 2 | **macOS CI (explicit step).** A CI job builds the pinned fork on macOS and runs `tests/policy/run.sh`; the VM image is one CI can run. The WarpBuild spike (`spike/macos-check8-warp`, `warp-macos-26-arm64-12x`) is the first run. Historical: PR 52's merge waited on it (operator ruling, 2026-11-14, PR 52 gate 2); the run ("macOS check 8 spike (WarpBuild)", [run 43602684071](https://github.com/frdminc/tendcf/actions/runs/43602684071)) completed with conclusion success and PR 52 merged 2026-11-14 (2c78680). | 1 |
 | 3 | **Nix authoring, minimal.** A module system with tendcf options for services, interlocks and roles, named after nix-darwin and NixOS where the meaning is the same (B7), evaluating to today's Site Model JSON; YAML twins stay as fixtures. | 1 |
@@ -1592,8 +1596,20 @@ standing end-to-end proof ("1. Keep it", B4 rider); ordering inference
 State 1 is reached when the Mac and the phone each converge from a
 Nix-authored site, each refuses a release that fails the handshake and a
 diff its owner refused, and both devices' logs are in the Mac's archive,
-with stage 8 landed. Spike lane, tiered review and the docs freeze:
-`AGENTS.md` standing rule 3 (operator ruling, 2026-11-14, B10).
+with stage 8 landed. Spike lane and tiered review: `AGENTS.md` standing rule 3
+(operator ruling, 2026-11-14, B10; O4 docs freeze retired globally 2026-12-06
+on [frdminc/tendcf#167](https://github.com/frdminc/tendcf/issues/167#issuecomment-7483932016)).
+
+**Operational staging index (added 2026-12-10):**
+[`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md)
+orders active open PRs (`Phase 0`), fast-path daily-driver macOS user-scope
+readiness under the `§12` `2026-12-03` erratum plus the standalone `fiefd`
+ADE capsule canary (`Phase 1`: `U0 -> U1 -> U2`, not a `State 1.5`), State 1
+Stages 3–8 (`Phase 2`), `fiefd` Waves 1–3/4b alongside State 2 Stages 9–14
+including `nix-darwin` Slices 4–5 and `#167` `mise` (`Phase 3`), and State 3 /
+`later` items (`Phase 4`), integrating accepted non-weakening, `ProTI`-style
+property-testing, fault-injection, and `doctor` halt-class controls from
+[`iac-papers-research-report-2026-12-10.md`](iac-papers-research-report-2026-12-10.md).
 
 **Paper review after state 1.** Collect authoring, release and owner-consent
 evidence during stages 3–8. Once the Mac/Android results are recorded,
@@ -1621,7 +1637,7 @@ Step 7 = stage 10, Step 8 = stage 9, Step 9 = stage 8.
 | 3 | Compiler (`tendcf compile`; ~~nix2cf~~): `buildfile` first, conflict, extra-entry, then inference (needs step 1 and a Linux systemd adapter; Android is deferred). **Unblocked** on 2026-10-29 by the operator's decision recorded on [#4](https://github.com/frdminc/tendcf/issues/4); `frdminc/nix2cf` had one compilation command, `buildfile`, plus the `eval-nix` evaluation hook. **Amended 2026-11-13 (D46):** the compiler moved into tendcf under `compiler/` (#45; `frdminc/nix2cf` archived) and the restructure splits it into plugins ([`plugin-layout.md`](plugin-layout.md)); ~~its `tendcf.lock` is specified in [`change-process.md`](change-process.md) §2~~ with schema and compiler in one repository there is no `tendcf.lock` (it was specified, never built). |
 | 4 | Linux reference path on a stock distro. (Later in the order, not paused: D48.) |
 | 5 | First real Linux host; prove roles are data. (Later in the order, not paused: D48.) |
-| 6 | Signed releases, push-only; goal-file render + diff + on-device validator (§9). Operator hosts. The lockfile, release, rollback and CI-gate design is [`change-process.md`](change-process.md) (#2); the code is not written. On Linux and macOS the on-device validator is `tendcf-validate`, built after schema v5 lands and before any further host is enforced; how much of this step's validator its first build carries is open (D45, §12). |
+| 6 | Signed releases, push-only; goal-file render + diff + on-device validator (§9). Operator hosts. The lockfile, release, rollback and CI-gate design is [`change-process.md`](change-process.md) (#2). *(2026-12-10 erratum: the core validator, §9 approval enforcement, and Stage 4 user-scope engine are now merged on `master` in `tools/tendcf_validate.py`, `tools/approval_enforce.py`, and `tools/v11_device_stage4.py`, with Schema v11 live in `schema/goal-file.schema.json`. Daily-driver non-root apply `U2` still requires operator-provisioned Touch ID owner custody, an independent rollback anchor, the Nix-to-Job-A path, and pre-U2 safety closures `N1`–`N3`/`N6` in [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md); see D45, §12.)* |
 | 7 | Mac substrate on the primary workstation (nix-darwin) if §14.1 says yes. The nix-darwin passthrough adapter itself is [`linux-targets.md`](linux-targets.md) Step 8 and does not wait on §14.1. |
 | 8 | Pull / self-update. |
 | 9 | Consent surface + default prompt + advisor slot. One review document rendered three ways: command line (`--plain`, `--json`), TUI (Textual; also under Termux and SSH), and a native screen in tendcf-agent. Renderers compute nothing; golden fixtures hold all three (operator ruling, 2026-11-14, B3 sub 4, "1. Native screen + Termux"; X-safety-08, which replaces this row's former text). |
@@ -1779,6 +1795,11 @@ with full mesh) is **D38**.
   description. Wins on conflict about the current design.
 - **This file** — implementer map (decisions, build order, protection).
   Must agree with the guide.
+- [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md) —
+  unified Phases 0–4 staging across `tendcf`, folded `nix2cf`, and `fiefd`
+  plus tracker allocation and research verification integration.
+- [`iac-papers-research-report-2026-12-10.md`](iac-papers-research-report-2026-12-10.md) —
+  archival five-paper IaC synthesis and refuter analysis (`#177`).
 - `README.md` — pointer.
 - `deprecated/` — v1/v2 and panel drafts. Do not update them.
 - `e1-adjudication-xhigh-2026-08-15.md` — the binding adjudication of
