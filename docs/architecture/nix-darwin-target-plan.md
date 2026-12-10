@@ -10,8 +10,9 @@ the change, and reports drift. The owner runs native activation separately
 while the conditional exact-closure apply path is designed and verified.
 Native option and module evaluation stays with nix-darwin. The first target covers
 `system.defaults.*`, `system.keyboard.*`, launchd agents, and Homebrew casks.
-A flake can use other nix-darwin modules verbatim. Live drift coverage is
-explicit per resource.
+A flake can use other nix-darwin modules verbatim, and activation runs
+root-equivalent code from modules supplied by any flake input. Live drift
+coverage is explicit per resource.
 
 The initial read-only slices follow the existing D12 passthrough direction in
 [Linux targets §5](linux-targets.md#5-nix-ruling-2026-10-29) and the
@@ -46,16 +47,17 @@ evaluation, activation, drift and rollback evidence.
 | 1. Disposable Mac spike | Use a dedicated Tart clone and a locked synthetic flake with two explicit Darwin host names, one typed preference, one native keyboard option, one no-op launchd agent and one benign cask. Exercise native evaluation, build, operator-invoked native switch, repeat switch and rollback. | Record Darwin and Nix versions, image provenance, lock, command results, generated service labels and paths, session requirements and observation gaps. Use a `spike/*` branch that never merges and a read-only, secret-free workflow. The note records coverage and remaining evidence. |
 | 2. Target and plan | Verify the supplied flake tree pin and lock digest. Bind the requested host ID, architecture and `darwinConfigurations` key to an offline preview of the supplied native evaluation record, including its claimed closure. Preserve the flake modules verbatim. | Verify deterministic binding, refusals for changed input, selector mismatch, unsupported or unpinned inputs and writer collisions. Include real native evaluation and absent-key evidence from a disposable environment. Keep the evaluation and closure labelled as unattested. |
 | 3. Observe | Compare the expected state with native read-only probes in the relevant identity and launchd domain, preserving the expected state's provenance in the report. | Inject drift into a managed preference, a launchd agent and a managed cask in the VM. Check each family before drift, after it, and after native switch. Record which changes remain drifted and require a reviewed reconciliation path before claiming repair. Unit-test typed comparisons, missing and unreadable observations, unsupported keys, timeouts, and duplicate labels across domains. Show that the observer leaves the checked state alone. |
-| 4. Attestation and exact-closure apply design | Design a trusted isolated builder attestation and a Darwin-only interface that activates the exact owner-approved closure without root reevaluation. Keep `cf-execd` off. | Review the signer, verifier and approval binding separately. Verify the trust and apply path in a disposable VM and obtain two independent frontier reviews before enabling privileged apply. Test wrong host, moved input, failed build, interrupted activation, repeat activation and explicit rollback. Issue a success receipt only after verifying the generation and managed state. |
-| 5. Two-Mac rehearsal and inventory | Both operator Macs stay inventory-only. Rehearse delivery of the public flake, host overlays and separately provided Karabiner JSON on a disposable VM or an approved spare. | Verify cask presence, reload, both profiles, backup and recovery in rehearsal. Ask the operator separately before any real enrollment. TCC and physical key behavior require human verification. |
+| 4. Attestation and exact-closure apply design | Design a trusted isolated builder attestation and a Darwin-only interface that activates the exact owner-approved Nix store closure without root reevaluation, subject to the Homebrew boundary below. Keep `cf-execd` off. | Require two independent frontier reviews of the trust design, the separate rule 3 code reviews, disposable-VM verification of the trust and apply path, and explicit operator confirmation of D1 completion. All standing enforcement gates below also apply. Test wrong host, moved input, failed build, interrupted activation, repeat activation and explicit rollback. Issue a success receipt only after verifying the generation and managed state. |
+| 5. Two-Mac rehearsal and inventory | Both operator Macs stay inventory-only. Rehearse delivery of the public flake, host overlays and separately provided Karabiner JSON on a disposable VM or an approved spare. | Verify cask presence, reload, both profiles, backup and recovery in rehearsal. Real enrollment requires separate, explicit operator approval. TCC and physical key behavior require human verification. |
 
-Slice 3 consumes the preview contract from slice 2. Slice 4 proceeds to
-trust design under the conditions below. Use a claimed workspace per writer,
+Slice 3 consumes the preview contract from slice 2. Slice 4 begins with trust
+design. Privileged apply requires the D1 checks, explicit operator confirmation
+and the standing enforcement gates below. Use a claimed workspace per writer,
 focused checks through `bgrun` before opening each PR, and CI first for heavy
 work. A Darwin VM supplies host evidence beyond Linux CI and fake probes.
-Record the applicable cross-family review
-tier per PR. Design rulings and root, trust-root, key or handshake code take
-two independent frontier reviews. Track shared golden-state testing with
+Record the cross-family review tier per PR. Design rulings and root,
+trust-root, key or handshake code take two independent frontier reviews.
+Track shared golden-state testing with
 [issue 164](https://github.com/frdminc/tendcf/issues/164).
 
 ## Target checks
@@ -71,52 +73,79 @@ reserved labels and existing independently owned resources.
 
 Native evaluation can run Nix code, and builds can populate the Nix store.
 The bounded D-b recipe import path uses `restrict-eval` and a 4,096-entry
-tree limit. The pinned `nixpkgs` tree alone exceeds that limit. Pure flake
+tree limit. The spike’s pinned `nixpkgs` tree (`8ffbc60b`) alone exceeds that
+limit. Its `pkgs/development/python-modules` directory has 10,152 direct entries
+against `MAX_CACHED_TREE_ENTRIES = 4096` in
+[`compiler/tendcf/input_cache.py`](../../compiler/tendcf/input_cache.py). Pure flake
 evaluation and a lock pin do not establish approval-grade provenance.
 Treat supplied evaluation values and closure paths as unattested claims.
 
 ## Operator rulings
 
-Operator rulings, 2026-12-06.
+These four rulings summarize the 2026-12-06 operator chooser relay. The
+option letters (D1/B, D2/A, D3/A, D4/A) refer to a chooser outside this repo.
+The summaries paraphrase the relayed choices. Every elaboration is lead
+wording that only tightens. Loosening a rule requires a new operator ruling.
 
-1. **D1, privileged apply (option B).** Authorize a narrow Darwin-only
-   exception to standing D3 for exact-closure activation after a trust
-   design, disposable-VM verification and two independent frontier reviews.
-   Keep `cf-execd` off. Reporting and refusal remain the working scope until
-   those conditions are met.
-2. **D2, launchd ownership (option A).** Keep label-wide ownership and
-   reject overlapping claims across writers, including across launchd
-   domains. Record the launchd domain, UID and plist path in observations.
-   Reconsider a domain-qualified schema only when a real case requires
-   two writers to use the same label and their runtime domains and plist
-   paths are verified to be isolated.
-3. **D3, native flake attestation (option A).** Commission a trusted
-   isolated builder attestation tied to the apply path. The design must
-   bind the reviewed flake tree and lock, selected host and architecture,
-   evaluated result and resolved closure. Review signer, verifier and
-   approval binding separately. Keep host-flake PR consent as its own step.
-   Existing
-   [Q4 and Q6](schema-v4-reconciliation-2026-10-31.md#1-rulings-djbclark-2026-10-31-r-s3-3-and-r-s3-4-2026-11-01)
+1. **D1, privileged apply. Relayed operator choice.** Authorize a narrow
+   Darwin-only exception to standing D3 for exact-closure activation after a
+   trust design, disposable-VM verification and two independent frontier
+   reviews. Keep `cf-execd` off.
+   **Lead wording (only tightens).** The two independent frontier reviews cover
+   the trust design at the design-ruling tier. The signer, verifier,
+   approval-binding and apply-path code each take their own [`AGENTS.md` rule 3](../../AGENTS.md)
+   review tier, with two independent frontier reviews for root, trust-root,
+   key and handshake code. Explicit operator confirmation records that the
+   three D1 conditions are met. Reporting and refusal remain the working
+   scope pending confirmation and satisfaction of the standing gates. The
+   three conditions are necessary, not sufficient. Any enforcing host still
+   follows rule 3, [D45(3)](architecture-DEFINITIVE-v3.md#15-decision-register-current)
+   (`tendcf-validate` before any further host is enforced), Q4/Q6 (a schema bump
+   for any lock binding and a separate device approval record contract), and
+   D4 real-enrollment approval.
+2. **D2, launchd ownership. Relayed operator choice.** Keep label-wide
+   ownership and reject overlapping claims across writers, including across
+   launchd domains.
+   **Lead wording (only tightens).** Record the launchd domain, UID and plist
+   path in observations. Reconsider a domain-qualified schema only when a
+   real case requires two writers to use the same label and their runtime
+   domains and plist paths are verified to be isolated.
+3. **D3, native flake attestation. Relayed operator choice.** Commission a
+   trusted isolated builder attestation tied to the apply path.
+   **Lead wording (only tightens).** Bind the reviewed flake tree and lock,
+   selected host and architecture, evaluated result and resolved closure.
+   Review signer, verifier and approval binding separately at their rule 3
+   tiers. Disclose root-equivalent module activation and explicitly exclude
+   Homebrew activation, pin and verify it, or surface it as unattested.
+   Existing [Q4 and Q6](schema-v4-reconciliation-2026-10-31.md#1-rulings-djbclark-2026-10-31-r-s3-3-and-r-s3-4-2026-11-01)
    keep current Nix goal data display-only and host-flake PR consent
    separate from a device approval record. Any change to that contract
-   needs its own reviewed design.
-4. **D4, workstation enrollment (option A).** Keep both operator Macs
-   inventory-only. Rehearse delivery and recovery on a disposable VM or an
-   approved spare. Ask separately before real enrollment under
+   takes its own schema bump and design-ruling review.
+4. **D4, workstation enrollment. Relayed operator choice.** Keep both
+   operator Macs inventory-only. Rehearse delivery and recovery on a
+   disposable VM or an approved spare. Real enrollment requires separate,
+   explicit operator approval under
    [§14.1](architecture-DEFINITIVE-v3.md#14-premium-token-residue).
-   Keep private Karabiner JSON outside the Nix store. B6's State 1 root work
-   remains VM-only.
+   Keep private Karabiner JSON outside every flake input and the Nix store.
+   **Lead wording (only tightens).** Inventory-only means read-only and
+   unprivileged, with no installs, live-file edits or owner data recorded.
+   An approved spare is a non-production Mac explicitly approved by the
+   operator for rehearsal. B6's State 1 root work remains VM-only.
 
 The [pinned `darwin-rebuild switch`](https://github.com/nix-darwin/nix-darwin/blob/3e25052b70811deed83a9ac706827c04d653c9d0/pkgs/nix-tools/darwin-rebuild.sh#L149)
 requires root, evaluates and builds the flake again, updates the system
 profile, and activates the resulting closure. A preflight followed by that
-command cannot enforce an exact approved closure. Under the conditional D1
-exception, design evaluation and build of immutable, reviewed inputs without
-root. Hold the attested closure against garbage collection through activation.
+command cannot enforce an exact approved closure. Under the conditional
+2026-12-06 D1 exception, design evaluation and build of immutable, reviewed
+inputs without root. Hold the attested closure against garbage collection
+through activation.
 Design the privileged step to recheck owner approval and activate that exact closure
 without evaluating or building a flake. A store-closure activation with
 explicit profile management is a candidate that still needs a design
 review. Serialize activation and verify both the profile and observed state.
+The attested Nix closure holds the `Brewfile`. Homebrew casks, taps and any
+Brew bootstrap run outside that closure, with cask and tap payloads fetched
+from the network at activation and unpinned by `flake.lock`.
 Test rollback and record any preferences, mappings, services or Homebrew
 installs it leaves behind. Rehearse with Brew cleanup and upgrades disabled.
 Verify any setting that a generation stops declaring. An omitted defaults

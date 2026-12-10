@@ -52,11 +52,13 @@ reported approval `none` and provenance `unattested-claim`. This Linux run
 evaluated the closure path. The disposable Mac supplied the build and switch
 evidence above.
 
-The observer detected Dock and GUI launchd registration drift while the
-active closure stayed unchanged in a second disposable VM. Reapplying
-restored Dock and reinstalled Rectangle. The unchanged LaunchAgent stayed
-unregistered, and the observer continued reporting that drift. The native
-activation gap is tracked [upstream](https://github.com/nix-darwin/nix-darwin/issues/1926).
+The earlier observer run on a second disposable VM detected Dock and GUI
+launchd registration drift with the active closure unchanged. The Homebrew
+probe required a fix before it could verify cask absence or drift. The
+repaired observer verified Dock, cask and GUI launchd registration drift
+on a disposable VM. Reapply restored Dock and reinstalled Rectangle while
+the observer still reported the unchanged LaunchAgent as unregistered. The
+native activation gap is tracked [upstream](https://github.com/nix-darwin/nix-darwin/issues/1926).
 
 The [observer branch](https://github.com/frdminc/tendcf/tree/ab09bf310d99ae980893afe64346791355e79159)
 passed 74 focused tests. The corrected Homebrew probe confirmed the fixture
