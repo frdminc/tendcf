@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import functools
+import io
 import json
 import os
 import platform
@@ -14,6 +15,7 @@ import stat
 import subprocess
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_darwin_target import CLOSURE, evaluation_for, make_flake, plan, target_for
@@ -939,6 +941,27 @@ def test_valid_comments_instructions_and_indentation_stay_definitive_for_both_co
     assert s[PLIST_K] == ("matching", "equal") and s[DOCK_K] == ("matching", "equal")
 
 
+@pytest.mark.parametrize("tag", [b"true", b"false"])
+def test_empty_cdata_in_a_boolean_is_unverified_in_both_plist_consumers(world, tag):
+    # Put the boolean in an extra key so each consumer would otherwise report an exact match.
+    cdata = b"<key>Other</key><%s><![CDATA[]]></%s>" % (tag, tag)
+    agent, dock_doc = (XML_HEAD + b"<plist>" + body.replace(b"</dict>", cdata + b"</dict>") + b"</plist>"
+                       for body in (LABEL_DICT, DOCK_DICT))
+    (world["home"] / "Library" / "LaunchAgents" / f"{LABEL}.plist").write_bytes(agent)
+    s = statuses(observe(world, Host(defaults=(dock_doc, b"", 0))))
+    assert s[PLIST_K] == ("unverified", "unparseable-plist")
+    assert s[DOCK_K] == ("unverified", "unparseable-export")
+
+
+def test_cdata_in_plist_text_still_matches_in_both_consumers(world):
+    agent = LABEL_DICT.replace(b"<string>/usr/bin/true</string>", b"<string><![CDATA[/usr/bin/true]]></string>")
+    dock_doc = DOCK_DICT.replace(b"<key>autohide</key>", b"<key><![CDATA[autohide]]></key>")
+    (world["home"] / "Library" / "LaunchAgents" / f"{LABEL}.plist").write_bytes(XML_HEAD + b"<plist>" + agent + b"</plist>")
+    s = statuses(observe(world, Host(defaults=(XML_HEAD + b"<plist>" + dock_doc + b"</plist>", b"", 0))))
+    assert s[PLIST_K] == ("matching", "equal")
+    assert s[DOCK_K] == ("matching", "equal")
+
+
 def test_the_lenient_parser_really_does_accept_the_documents_the_shape_check_refuses():
     """Anchors the regression: if CPython ever starts refusing these itself, the check is redundant,
     and this test says so rather than silently passing."""
@@ -1206,13 +1229,35 @@ def test_a_late_supervisor_start_runs_nothing_and_is_a_timeout(tmp_path, monkeyp
 
 def test_an_on_time_supervisor_start_still_runs_the_probe(tmp_path, monkeypatch):
     _real_supervisor_after(tmp_path, monkeypatch, 0.1)
-    r = pr.run_bounded([script(tmp_path, "printf ok")], timeout=10)
+    r = pr.run_bounded([script(tmp_path, "printf ok")], timeout=60)
     assert (r.error, r.stdout) == (None, b"ok")
+
+
+@pytest.mark.parametrize("timeout", [0, -1, 60.5, 61, 10_000, float("nan"), float("inf"), float("-inf")])
+def test_invalid_probe_timeout_is_refused_before_launch(monkeypatch, timeout):
+    monkeypatch.setattr(pr.subprocess, "Popen", lambda *a, **k: pytest.fail("spawned with an invalid timeout"))
+    r = pr.run_bounded(["/bin/true"], timeout=timeout)
+    assert r.error == "bad-config" and r.returncode is None and r.stdout == r.stderr == b""
+
+
+def _thread_start_failure(_thread):
+    raise RuntimeError("can't start new thread")
+
+
+def test_unavailable_reaper_returns_an_error_before_spawning_a_supervisor(monkeypatch):
+    monkeypatch.setattr(pr, "_reaper_queue", None)
+    monkeypatch.setattr(pr.threading.Thread, "start", _thread_start_failure)
+    monkeypatch.setattr(pr.subprocess, "Popen", lambda *a, **k: pytest.fail("spawned without a collector"))
+    r = pr.run_bounded(["/bin/true"])
+    assert r.error == "supervisor-unavailable" and r.returncode is None and r.stdout == r.stderr == b""
+    assert pr._reaper_queue is None
 
 
 def test_a_late_supervisor_exit_is_collected_in_bounded_time_without_a_signal(tmp_path, monkeypatch):
     """The status is complete, then the supervisor lingers: the result stands, the observer does not
     wait for it, signals nothing, and a reaper thread collects the exit."""
+    assert pr.run_bounded([script(tmp_path, "exit 0")]).ok  # start the collector before thread exhaustion
+    monkeypatch.setattr(pr.threading.Thread, "start", _thread_start_failure)
     _supervisor_stub(tmp_path, monkeypatch, (
         "import sys, os, time\n"
         "os.write(int(sys.argv[2]), b'{\"v\":1,\"error\":null,\"rc\":0,\"out\":\"b2s=\",\"err\":\"\"}\\n')\n"
@@ -1290,6 +1335,29 @@ def test_a_failure_after_the_status_pipe_exists_closes_every_descriptor(tmp_path
     r = pr.run_bounded(["/bin/true"], timeout=5)
     assert r.error == "supervisor-unavailable" and not r.ok and r.stdout == b""
     assert _open_fds() == before, "a descriptor leaked"
+
+
+def test_status_selector_closes_immediately_when_registration_fails(monkeypatch):
+    import errno
+
+    selector_type = pr.selectors.DefaultSelector
+    real_close = selector_type.close
+    closed = []
+
+    def close(selector):
+        closed.append(selector)
+        real_close(selector)
+
+    def fail_registration(*a, **k):
+        raise OSError(errno.ENOMEM, "cannot register status pipe")
+
+    monkeypatch.setattr(selector_type, "register", fail_registration)
+    monkeypatch.setattr(selector_type, "close", close)
+    monkeypatch.setattr(pr.subprocess, "Popen", lambda *a, **k: SimpleNamespace(stdin=io.BytesIO(), poll=lambda: 0))
+    before = _open_fds()
+    r = pr.run_bounded(["/bin/true"])
+    assert r.error == "supervisor-unavailable" and not r.ok
+    assert len(closed) == 1 and _open_fds() == before
 
 
 def test_a_supervisor_that_cannot_start_is_unverified_for_every_family(world, monkeypatch):

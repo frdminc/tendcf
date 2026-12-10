@@ -29,6 +29,7 @@ import json
 import os
 import platform
 import pwd
+import queue
 import re
 import selectors
 import stat
@@ -38,6 +39,8 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from ._probe_supervisor import MAX_TIMEOUT_SECONDS
 
 PROBE_TIMEOUT_SECONDS = 10.0
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -218,6 +221,45 @@ SUPERVISOR_GRACE_SECONDS = 5.0  # beyond the probe's own deadline, for the super
 SUPERVISOR_EXIT_SECONDS = 2.0  # after its answer, for the supervisor to exit before a reaper thread takes it
 _SUPERVISOR_ERRORS = frozenset({"timeout", "output-too-large", "os-error", "reaped-elsewhere", "bad-config"})
 _SUPERVISOR_ENV = {"PATH": "/usr/bin:/bin"}
+_reaper_lock = threading.Lock()
+_reaper_queue: queue.SimpleQueue[subprocess.Popen[bytes]] | None = None
+
+
+def _reset_reaper_after_fork() -> None:
+    """A forked Python child inherits neither the reaper thread nor its children."""
+    global _reaper_lock, _reaper_queue
+    _reaper_lock = threading.Lock()
+    _reaper_queue = None
+
+
+os.register_at_fork(after_in_child=_reset_reaper_after_fork)
+
+
+def _reap_supervisors(handoffs: queue.SimpleQueue[subprocess.Popen[bytes]]) -> None:
+    pending: list[subprocess.Popen[bytes]] = []
+    while True:
+        try:
+            pending.append(handoffs.get(timeout=0.05 if pending else None))
+        except queue.Empty:
+            pass
+        # Poll each child so a stuck supervisor cannot hold up collection of the others.
+        pending = [sup for sup in pending if sup.poll() is None]
+
+
+def _start_reaper() -> queue.SimpleQueue[subprocess.Popen[bytes]] | None:
+    """Return the shared collection queue only after its worker has started."""
+    global _reaper_queue
+    with _reaper_lock:
+        if _reaper_queue is None:
+            handoffs: queue.SimpleQueue[subprocess.Popen[bytes]] = queue.SimpleQueue()
+            try:
+                threading.Thread(
+                    target=_reap_supervisors, args=(handoffs,), name="probe-supervisor-reaper", daemon=True
+                ).start()
+            except RuntimeError:  # no thread available: callers must refuse before launching
+                return None
+            _reaper_queue = handoffs
+        return _reaper_queue
 
 
 def _parse_status(line: bytes, argv: list[str], max_output: int) -> ProbeResult:
@@ -262,14 +304,16 @@ def run_bounded(
     reaps the probe, kills its group on timeout and overflow while the leader is unreaped, and
     reports one bounded status record. The deadline is one absolute monotonic instant fixed before
     the supervisor launches, so its start-up counts and a late start runs nothing. This process
-    never signals or reaps the probe, so it needs no guarantee about its own threads or SIGCHLD; it
-    collects the supervisor's own exit in bounded time (`_collect_supervisor`). A lost wait status is
+    never signals or reaps the probe. It starts a shared fallback collector before launch, so it can
+    hand off the supervisor's own exit if the bounded collection window ends. A lost probe wait status is
     `reaped-elsewhere`, never exit 0. If the supervisor cannot start, answers late or answers
     outside the protocol, the result is an error (`supervisor-unavailable`, `supervisor-timeout`,
     `supervisor-failed`, `supervisor-protocol`), never a success.
     """
     if not sys.executable:
         return _refuse(argv, "supervisor-unavailable")
+    if not 0 < timeout <= MAX_TIMEOUT_SECONDS:
+        return _refuse(argv, "bad-config")
     # One absolute instant for the whole run, taken before the supervisor is launched, so its start-up
     # is inside the budget; a supervisor that starts after it starts nothing (monotonic time is system-wide).
     probe_deadline = time.monotonic() + timeout
@@ -278,6 +322,9 @@ def run_bounded(
         line = (json.dumps(cfg) + "\n").encode("ascii")
     except (TypeError, ValueError, UnicodeEncodeError):
         return _refuse(argv, "supervisor-protocol")
+    handoffs = _start_reaper()
+    if handoffs is None:
+        return _refuse(argv, "supervisor-unavailable")
     max_status = 2 * (4 * ((max_output + 2) // 3)) + 2048
     status_r = status_w = None
     sup = None
@@ -308,10 +355,9 @@ def run_bounded(
             return _refuse(argv, "supervisor-failed")
         os.set_blocking(status_r, False)
         deadline = probe_deadline + SUPERVISOR_GRACE_SECONDS
-        sel = selectors.DefaultSelector()
-        sel.register(status_r, selectors.EVENT_READ)
         data = bytearray()
-        try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(status_r, selectors.EVENT_READ)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -327,8 +373,6 @@ def run_bounded(
                 data += chunk
                 if len(data) > max_status:
                     return _refuse(argv, "supervisor-protocol")
-        finally:
-            sel.close()
     except OSError:  # the status channel itself failed (pipe, select, read): unverified for this probe only
         return _refuse(argv, "supervisor-unavailable")
     finally:
@@ -337,21 +381,16 @@ def run_bounded(
         if status_r is not None:
             os.close(status_r)
         if sup is not None:
-            _collect_supervisor(sup)
+            _collect_supervisor(sup, handoffs)
     if not data.endswith(b"\n") or data.count(b"\n") != 1:
         return _refuse(argv, "supervisor-failed" if not data else "supervisor-protocol")
     return _parse_status(bytes(data[:-1]), argv, max_output)
 
 
-def _collect_supervisor(sup: subprocess.Popen[bytes]) -> None:
-    """Make sure the supervisor's exit status is collected by someone, in bounded time.
-
-    The observer never signals it and never blocks on it: it polls for `SUPERVISOR_EXIT_SECONDS`
-    (a supervisor that has answered exits at once), and a supervisor still alive after that is handed
-    to a daemon thread that waits for it. That wait is itself bounded, because the supervisor is: it
-    starts nothing after the absolute deadline, kills its probe at it, and abandons a status write
-    after its own write limit. This collects the exit status instead of leaving it to the next
-    unrelated subprocess launch."""
+def _collect_supervisor(
+    sup: subprocess.Popen[bytes], handoffs: queue.SimpleQueue[subprocess.Popen[bytes]]
+) -> None:
+    """Poll briefly, then transfer sole ownership to the collector that was started before launch."""
     try:
         if sup.stdin is not None and not sup.stdin.closed:
             sup.stdin.close()
@@ -362,9 +401,9 @@ def _collect_supervisor(sup: subprocess.Popen[bytes]) -> None:
         if sup.poll() is not None:
             return
         if time.monotonic() >= end:
-            break
+            handoffs.put(sup)
+            return
         time.sleep(0.005)
-    threading.Thread(target=sup.wait, name="probe-supervisor-reaper", daemon=True).start()
 
 
 def _executable_available(path: str) -> bool:

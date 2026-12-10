@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import os
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -235,6 +236,45 @@ def test_a_leader_that_never_exits_after_its_pipes_close_times_out(host_factory)
     assert h.events == ["spawn", ("kill", FAKE_PID), "reap"]
 
 
+@pytest.mark.parametrize("waitid", [True, False])
+def test_an_exit_after_eof_and_the_deadline_times_out_without_consuming_status_first(host_factory, monkeypatch, waitid):
+    now = 100.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    # Both pipes start at EOF. The leader is initially running, and would report a successful
+    # exit at the next poll, after 100.003. Its deadline is 100.002.
+    host = host_factory(waitid=waitid, out=b"partial", states=[False, True], nohang=[None, 0])
+    monkeypatch.setattr(sv, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    rec = sv.run(cfg(deadline=100.002), host)
+    assert now >= 100.003
+    assert rec["error"] == "timeout" and rec["rc"] is None and decode(rec) == (b"", b"")
+    assert host.events == ["spawn", ("kill", FAKE_PID), "reap"]
+    if not waitid:
+        assert host.nohang == [0]
+
+
+@pytest.mark.parametrize("waitid", [True, False])
+def test_an_exit_observation_that_crosses_the_deadline_cannot_return_success(host_factory, monkeypatch, waitid):
+    now = 100.0
+    host = host_factory(waitid=waitid, states=[True], nohang=[0])
+    observe = host.exited_unreaped if waitid else host.reap_nohang
+
+    def late_observation(pid):
+        nonlocal now
+        now = 100.003
+        return observe(pid)
+
+    monkeypatch.setattr(host, "exited_unreaped" if waitid else "reap_nohang", late_observation)
+    monkeypatch.setattr(sv, "time", SimpleNamespace(monotonic=lambda: now))
+    rec = sv.run(cfg(deadline=100.002), host)
+    assert rec["error"] == "timeout" and rec["rc"] is None and decode(rec) == (b"", b"")
+    expected = ["spawn", ("kill", FAKE_PID), "reap"] if waitid else ["spawn", "reap"]
+    assert host.events == expected
+
+
 def test_overflow_kills_and_drops_everything(host_factory):
     h = host_factory(waitid=True, out=b"a" * 900, err=b"b" * 900, hold_open=True, states=[False], wait=[9])
     rec = sv.run(cfg(max_output=500), h)
@@ -264,13 +304,26 @@ def test_a_gone_leader_is_never_signalled_even_if_asked_again(host_factory):
 @pytest.mark.parametrize("bad", [
     None, [], {"argv": ARGV}, cfg(argv=[]), cfg(argv=["relative"]), cfg(argv=[1]), cfg(argv=["/x\x00"]),
     cfg(env=[]), cfg(env={"A=B": "x"}), cfg(env={"A": 1}), cfg(timeout=10_000), cfg(deadline=True),
-    cfg(deadline="1"), cfg(deadline=float("nan")), cfg(deadline=None), {k: v for k, v in cfg().items() if k != "deadline"},
+    cfg(deadline="1"), cfg(deadline=float("nan")), cfg(deadline=float("inf")), cfg(deadline=float("-inf")),
+    cfg(deadline=None), {k: v for k, v in cfg().items() if k != "deadline"},
     {**cfg(), "timeout": 1.0}, cfg(max_output=0), cfg(max_output=sv.MAX_OUTPUT_LIMIT + 1), cfg(max_output=True), {**cfg(), "extra": 1},
 ])
 def test_a_bad_config_starts_nothing(host_factory, bad):
     h = host_factory()
     rec = sv.run(bad, h)
     assert rec["error"] == "bad-config" and rec["rc"] is None and h.events == []
+
+
+@pytest.mark.parametrize("seconds", [60.0, 60.5, 61.0])
+def test_the_supervisor_allows_at_most_sixty_seconds_remaining(host_factory, monkeypatch, seconds):
+    start = 100.00001
+    monkeypatch.setattr(sv, "time", SimpleNamespace(monotonic=lambda: start + 0.000001))
+    host = host_factory(waitid=False, nohang=[0])
+    rec = sv.run(cfg(deadline=start + seconds), host)
+    if seconds == 60.0:
+        assert rec["error"] is None and rec["rc"] == 0
+    else:
+        assert rec["error"] == "bad-config" and not host.events
 
 
 def test_a_spawn_failure_is_os_error(host_factory):

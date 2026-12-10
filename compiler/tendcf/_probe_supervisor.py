@@ -174,9 +174,9 @@ def _validate(cfg: Any) -> tuple[list[str], dict[str, str], float, int]:
         and all(isinstance(k, str) and isinstance(v, str) and "\x00" not in k + v and "=" not in k for k, v in env.items())
     ):
         raise ValueError("env")
-    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or deadline != deadline:
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or not float("-inf") < deadline < float("inf"):
         raise ValueError("deadline")
-    if deadline - time.monotonic() > MAX_TIMEOUT_SECONDS + 1:
+    if deadline > time.monotonic() + MAX_TIMEOUT_SECONDS:
         raise ValueError("deadline too far")
     if isinstance(cap, bool) or not isinstance(cap, int) or not 0 < cap <= MAX_OUTPUT_LIMIT:
         raise ValueError("max_output")
@@ -211,6 +211,8 @@ def run(cfg: Any, host: Any = None) -> dict[str, Any]:
     def abort(error: str) -> dict[str, Any]:
         if probe.kill_group():  # leader not yet reaped: its number still names our group
             probe.reap()
+        if probe.status is not None:
+            child.returncode = probe.returncode()
         close()
         return _fail(error)  # every captured byte is dropped here
 
@@ -231,15 +233,20 @@ def run(cfg: Any, host: Any = None) -> dict[str, Any]:
             if len(buf) > cap:
                 return abort("output-too-large")
     while True:  # both pipes are closed: wait for the leader's exit, still under the deadline
+        # An already-expired budget must abort before a fallback poll can consume the status.
+        if time.monotonic() >= deadline:
+            return abort("timeout")
         state = probe.state()
         if state != "running":
             break
-        if time.monotonic() >= deadline:
-            return abort("timeout")
         time.sleep(POLL_SECONDS)
     if state == "gone":  # the status was lost: not a success, and the group number is not ours
         close()
         return _fail("reaped-elsewhere")
+    # The wait observation itself may cross the deadline. If it consumed a status, abort
+    # drops the output but does not signal the group.
+    if time.monotonic() >= deadline:
+        return abort("timeout")
     if state == "zombie":
         probe.kill_group()  # sweep helpers that outlived the leader, before it is reaped
         if not probe.reap():
