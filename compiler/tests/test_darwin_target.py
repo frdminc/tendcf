@@ -505,6 +505,33 @@ def test_cli_launchd_writers_file(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["launchd_ownership"] == "checked"
 
 
+def test_cli_refuses_unresolvable_tendcf_checkout(tmp_path, capsys):
+    base = cli_files(tmp_path)
+    writers = tmp_path / "launchd-writers.yml"
+    writers.write_text(WRITERS_OK)
+    missing_user = "~definitely_missing_user_tendcf_test"
+    assert main([*base, "--launchd-writers", str(writers), "--tendcf", missing_user, "--json"]) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "cannot resolve --tendcf" in captured.err and missing_user in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_cli_refuses_empty_flake_dir_and_accepts_dot(tmp_path, capsys, monkeypatch):
+    base = cli_files(tmp_path)
+    monkeypatch.chdir(tmp_path / "flake")
+    flake_arg = base.index("--flake-dir") + 1
+    base[flake_arg] = ""
+    assert main([*base, "--json"]) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "--flake-dir must not be empty" in captured.err
+
+    base[flake_arg] = "."
+    assert main([*base, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "preview"
+
+
 # --- review repair (Astra high, 8 findings): regression tests through the normal CLI ----------------
 
 
@@ -612,6 +639,57 @@ def add_darwin_node(data, name, rev, root_edge=True):
     data["nodes"][name]["locked"]["rev"] = rev
     if root_edge:
         data["nodes"]["root"]["inputs"][name] = name
+
+
+@pytest.mark.parametrize("info", [{}, {"rev": "1" * 40}])
+def test_reachable_lock_node_refuses_legacy_info(tmp_path, capsys, info):
+    def edit(d):
+        d["nodes"]["nix-darwin"]["info"] = info
+
+    rc, out, found = lock_codes(tmp_path, capsys, edit, "legacy-info")
+    assert rc == 1 and out["status"] == "refused" and out["binding"] is None
+    assert found == {"lock-malformed"}
+    assert "legacy info overrides on locked" in out["diagnostics"][0]["message"]
+
+
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "non-object"])
+def test_reachable_lock_node_requires_original_object(tmp_path, capsys, missing):
+    def edit(d):
+        node = d["nodes"]["nixpkgs"]
+        if missing:
+            del node["original"]
+        else:
+            node["original"] = []
+
+    rc, out, found = lock_codes(tmp_path, capsys, edit, "bad-original")
+    assert rc == 1 and out["status"] == "refused" and out["binding"] is None
+    assert found == {"lock-malformed"}
+    assert "original must be an object" in out["diagnostics"][0]["message"]
+
+
+@pytest.mark.parametrize(
+    "fields, expected_code",
+    [
+        ({}, None),
+        ({"flake": True}, None),
+        ({"flake": False}, "nix-darwin-input-missing"),
+        ({"flake": 1}, "lock-malformed"),
+    ],
+    ids=["absent", "true", "false", "non-boolean"],
+)
+def test_nix_darwin_revision_selection_requires_a_flake(tmp_path, capsys, fields, expected_code):
+    def edit(d):
+        d["nodes"]["nix-darwin"].update(fields)
+
+    rc, out, found = lock_codes(tmp_path, capsys, edit, "flake-flag")
+    if expected_code is None:
+        assert rc == 0 and out["status"] == "preview" and out["binding"]
+        assert not found
+    else:
+        assert rc == 1 and out["status"] == "refused" and out["binding"] is None
+        assert found == {expected_code}
+    if fields == {"flake": False}:
+        assert any(row["input"] == "nix-darwin" for row in out["flake"]["inputs"])
 
 
 def test_two_reachable_nix_darwin_nodes_are_ambiguous(tmp_path, capsys):
@@ -873,6 +951,24 @@ def test_refused_plans_report_the_observed_pin_outcome_not_a_constant(tmp_path, 
     assert rc == 1 and out["evidence"]["lock"] == "missing"
     # a good plan still states equality
     rc, out, err = cli_json(tmp_path, capsys)
+    assert out["evidence"]["source_tree"] == "equals-target-pin"
+    assert out["evidence"]["lock"] == "exact-bytes-hash-equals-target-pin"
+
+
+@pytest.mark.parametrize(
+    "cleanup, expected_code",
+    [("\ud800", "evaluation-malformed"), ("zap", "homebrew-activation-not-inert")],
+    ids=["lone-surrogate", "non-inert"],
+)
+def test_homebrew_cleanup_refusals_with_matching_pins(tmp_path, capsys, cleanup, expected_code):
+    d = make_flake(tmp_path)
+    t = target_for(d)
+    e = evaluation_for(t)
+    e["homebrew_on_activation"]["cleanup"] = cleanup
+
+    rc, out, err = cli_json(tmp_path, capsys, target=t, evaluation=e, flake_dir=d)
+    assert rc == 1 and out["status"] == "refused" and out["binding"] is None and not err
+    assert codes(out) == {expected_code}
     assert out["evidence"]["source_tree"] == "equals-target-pin"
     assert out["evidence"]["lock"] == "exact-bytes-hash-equals-target-pin"
 
@@ -1155,7 +1251,7 @@ def test_budget_exhaustion_stops_work_even_when_first_pass_resolution_fails(tmp_
 
 def test_one_budget_is_shared_by_both_follows_passes(tmp_path, capsys, monkeypatch):
     # A clean lock. Record what the first pass had spent when the second pass began, and the
-    # grand total. A limit between the two refuses only if the second pass inherits the count.
+    # grand total. A limit that fits either pass alone can only be exceeded by sharing it.
     def many_aliases(d):
         d["nodes"]["root"]["inputs"]["nd00"] = ["nix-darwin"]
         for i in range(1, 30):
@@ -1178,7 +1274,8 @@ def test_one_budget_is_shared_by_both_follows_passes(tmp_path, capsys, monkeypat
     first, total = seen["at_second_pass_start"], seen["total"]
     assert 0 < first < total, seen  # the first pass is charged, and the second adds to it
 
-    monkeypatch.setattr(dt, "MAX_FOLLOW_STEPS", (first + total) // 2)
+    second = total - first
+    monkeypatch.setattr(dt, "MAX_FOLLOW_STEPS", max(first, second))
     rc, out, found = lock_codes(tmp_path, capsys, many_aliases, "shared-small")
     spent = [x for x in out["diagnostics"] if "too many or too tangled" in x["message"]]
     assert rc == 1 and out["binding"] is None and len(spent) == 1, out["diagnostics"]

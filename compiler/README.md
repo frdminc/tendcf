@@ -266,15 +266,16 @@ loader, only a YAML error, a `ValueError`, an `ArithmeticError` or a
 type (a `RuntimeError`, say) is not swallowed. Native numeric types are part of the evaluation digest (`typed-v1`:
 an integer `1` and a real `1.0` bind differently).
 
-What the preview rests on is stated in its `evidence` block, computed from the
-observed and supplied hashes (`equals-target-pin`, `differs-from-target-pin` or,
-for the lock, `missing`), so a refused plan never claims a match: the source
-tree is compared with the target's pin (no commit or history was consulted),
-the closure is an evaluator claim (store-path syntax only; not built or looked
-up), that the flake exports the configuration key is not checked, and no native
-evaluation or build ran in this command. A trusted native run (the spike
-workflow) produced a retained record that this command reproduces, but a
-submitted record is still an unattested claim.
+Each comparison in the `evidence` block reports its own result independently
+of the plan's `status`. The observed source tree and lock hashes are compared
+with their respective target pins. Both pins can match while a policy refusal
+such as Homebrew `cleanup: "zap"` gives the plan `status: "refused"`. The lock
+comparison reports `missing` if there is no lock file. No commit or history
+was consulted. The command checks the store-path syntax of the claimed closure.
+It does not look up or build that closure, check that the flake exports the
+configuration key, or run native evaluation. A trusted native run (the spike
+workflow) produced a retained record that this command reproduces. A submitted
+record remains an unattested claim.
 
 The plan is a **preview**: `approval` is `none`, `running_state` is
 `not-observed`, and `evaluation.provenance` is `unattested-claim`: the

@@ -55,8 +55,13 @@ def _own_tendcf_root(explicit: str | None) -> Path:
     own = in_tree_tendcf_for_file(Path(__file__))
     if own is None or not (own / "schema").is_dir():
         raise DarwinTargetError("--launchd-writers needs this compiler to run from a tendcf checkout holding schema/")
-    if explicit is not None and Path(explicit).expanduser().resolve(strict=False) != own:
-        raise DarwinTargetError(f"--tendcf {explicit} is not this compiler's own checkout ({own}); refused")
+    if explicit is not None:
+        try:
+            supplied = Path(explicit).expanduser().resolve(strict=False)
+        except (RuntimeError, OSError) as exc:
+            raise DarwinTargetError(f"cannot resolve --tendcf {explicit!r}: {exc}") from exc
+        if supplied != own:
+            raise DarwinTargetError(f"--tendcf {explicit} is not this compiler's own checkout ({own}); refused")
     return own
 
 
@@ -75,6 +80,8 @@ def _load_launchd_writers(path: str, tendcf: str | None) -> list[tuple[str, str,
 
 def cmd_darwin_target_plan(args: argparse.Namespace) -> int:
     try:
+        if args.flake_dir == "":
+            raise DarwinTargetError("--flake-dir must not be empty")
         selection = Selection(
             target_id=args.target_id,
             system=args.system,
