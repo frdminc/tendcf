@@ -1419,7 +1419,7 @@ project had made about its own work rather than to the schemas: a
 specification sentence that had been promoted out of an illustrative sketch
 without its “illustrative” marking, and a set of counts asserted from memory
 that a later audit re-measured and found wrong. Both are recorded rather
-than quietly fixed, which is the same reason §19 exists. By 10 December 2026, the compiler, projector, approval engine, Stage 4 user-scope engine, Schema v11 validator (`tendcf-validate`), CI build checks, and an ephemeral-key Tart Mac user-scope canary run (`map §12`) exist. Production Touch ID per-change key custody, an independent rollback anchor, Android convergence, log archiving, and Stage 8 scoring/TUI remain to be demonstrated (see the [master implementation plan](../architecture/master-implementation-plan-2026-12-10.md)).
+than quietly fixed, which is the same reason §19 exists. By 10 December 2026, the compiler, projector, approval engine, Stage 4 user-scope engine, Schema v11 validator (`tendcf-validate`), CI build checks, and an ephemeral-key Tart Mac user-scope canary run (`map §12`) exist. Production Touch ID per-change key custody and an owner-facing consent flow on an owner device, an independent rollback anchor, Android convergence, log archiving, and Stage 8 scoring/TUI remain to be demonstrated (see the [master implementation plan](../architecture/master-implementation-plan-2026-12-10.md)).
 
 Token discovery (how an author finds the right name) is a mechanism
 (§15), not an open question. Whether authors actually use the lookup and
