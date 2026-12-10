@@ -969,6 +969,20 @@ def inspect_flake_lock(lock_bytes: bytes | None, diags: _Diags) -> tuple[list[di
     darwin_nodes: dict[str, str] = {}  # node name -> locked rev, for supported nix-darwin nodes
     for name in sorted(reachable - {root}):
         node = nodes[name]
+        if "info" in node:
+            diags.add(
+                "lock-malformed",
+                f"flake.lock:{_clip(name)}",
+                "legacy info overrides on locked are refused for unattested preview",
+            )
+            continue
+        if not isinstance(node.get("original"), dict):
+            diags.add("lock-malformed", f"flake.lock:{_clip(name)}", "input original must be an object")
+            continue
+        is_flake = node.get("flake", True)
+        if not isinstance(is_flake, bool):
+            diags.add("lock-malformed", f"flake.lock:{_clip(name)}", "input flake must be a boolean")
+            continue
         locked = node.get("locked")
         if not isinstance(locked, dict):
             diags.add("lock-unpinned-input", f"flake.lock:{name}", "input has no locked entry")
@@ -991,7 +1005,8 @@ def inspect_flake_lock(lock_bytes: bytes | None, diags: _Diags) -> tuple[list[di
             continue
         summary.append({"input": name, "type": ltype, "rev": rev if isinstance(rev, str) else "", "narHash": nar})
         if (
-            ltype == "github"
+            is_flake
+            and ltype == "github"
             and isinstance(rev, str)
             and locked.get("owner") == "nix-darwin"
             and locked.get("repo") == "nix-darwin"
@@ -1331,6 +1346,8 @@ def normalize_evaluation(raw: Mapping[str, Any], policy: _Diags) -> Evaluation |
     if _exact_keys(ba, ("auto_update", "upgrade", "cleanup"), (), "evaluation.homebrew_on_activation", diags):
         if not isinstance(ba["auto_update"], bool) or not isinstance(ba["upgrade"], bool) or not isinstance(ba["cleanup"], str):
             diags.add("evaluation-malformed", "evaluation.homebrew_on_activation", "auto_update and upgrade are booleans, cleanup a string")
+        elif not _encodable(ba["cleanup"]):
+            diags.add("evaluation-malformed", "evaluation.homebrew_on_activation.cleanup", "cleanup must be valid UTF-8")
         else:
             brew = {"auto_update": ba["auto_update"], "upgrade": ba["upgrade"], "cleanup": ba["cleanup"]}
             if ba["auto_update"] or ba["upgrade"] or ba["cleanup"] != HOMEBREW_CLEANUP_INERT:
