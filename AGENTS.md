@@ -16,8 +16,10 @@ Existing [`architecture-DEFINITIVE-v3.md`](docs/architecture/architecture-DEFINI
 1. **Phase 0 (open PR queue):** `#173` is merged (`c00a5ac1`); land `#170`,
    `#172`, `#171`, and split `#165` on Rule 3 tiers (plus `#151` triage) in
    parallel without blocking Phase 1 engineering.
-2. **Phase 1 (fastest usable Mac user scope):** Run `U0` (zero-write
-   `verify`/`apply --dry-run` + non-persisting Step-9 preview before
+2. **Phase 1 (fastest usable Mac user scope):** Run `U0` (non-actuating
+   `verify` / `apply --dry-run` — acquires/`fchmod`s `<state_dir>/lock` and
+   unpacks temp staging, so use an isolated scratch `--state-dir` if zero
+   live writes are required — plus non-persisting Step-9 preview before
    daily-driver `propose`, `#98` authoring/VM selector prep, restricted
    `eval.py` -> Job A `release_job_a.py` + Job B `release_pipeline.py` signing,
    and unprivileged O1 Ruling A/B spike with throwaway keys) -> `U1`
