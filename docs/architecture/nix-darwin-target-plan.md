@@ -20,7 +20,7 @@ The initial read-only slices follow the existing D12 passthrough direction in
 governs the separate plain-macOS State 1 VM. Standing
 [D3](schema-v4-reconciliation-2026-10-31.md#1-rulings-djbclark-2026-10-31-r-s3-3-and-r-s3-4-2026-11-01)
 limits tendcf on a Nix host to reporting and refusal, with `cf-execd` off.
-The [December 6 ruling](#operator-rulings-and-open-decisions) authorizes a
+The [December 6 ruling](#operator-rulings) authorizes a
 conditional Darwin-only exception for the future apply path.
 The schema already accepts `nix-darwin` as a launchd unit writer. The existing `nix2cf`
 frontend under `plugins/frontends/nix/` continues to evaluate Site Model
