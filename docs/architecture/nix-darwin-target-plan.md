@@ -58,7 +58,12 @@ work. A Darwin VM supplies host evidence beyond Linux CI and fake probes.
 Record the cross-family review tier per PR. Design rulings and root,
 trust-root, key or handshake code take two independent frontier reviews.
 Track shared golden-state testing with
-[issue 164](https://github.com/frdminc/tendcf/issues/164).
+[issue 164](https://github.com/frdminc/tendcf/issues/164), and coordinate
+Slice 4/5 scheduling (`Phase 3`, serialized schema bump `v13+` after Android
+`v12` under `D1`, or `v14+` if `Ruling A` adds a `v12` P-256 `sig_alg` bump first)
+plus serial two-VM-clone negative-control side-effect rehearsal under
+[`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md)
+and [`iac-papers-research-report-2026-12-10.md`](iac-papers-research-report-2026-12-10.md).
 
 ## Target checks
 

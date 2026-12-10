@@ -2,6 +2,56 @@
 
 `CLAUDE.md` is a symlink to this file.
 
+## Persistent goal and staging (2026-12-10)
+
+Deliver an owner-consented, daily-usable configuration system as early as safety
+evidence permits, then expand features, platforms, and `frdminc/fiefd`
+consolidation in stages. `nix2cf` lives in `compiler/` (`tendcf compile`) and
+`plugins/frontends/nix/`; archived `frdminc/nix2cf` (`cb3cb238`) is read-only.
+Plan and normative `U2` gate checklist: [`master-implementation-plan-2026-12-10.md`](docs/architecture/master-implementation-plan-2026-12-10.md).
+Existing [`architecture-DEFINITIVE-v3.md`](docs/architecture/architecture-DEFINITIVE-v3.md)
+(`map`), [`tendcf-architecture-guide.md`](docs/paper/tendcf-architecture-guide.md)
+(`guide`), and operator rulings govern on conflict; this section changes none.
+
+1. **Phase 0 (open PR queue):** `#173` is merged (`c00a5ac1`); land `#170`,
+   `#172`, `#171`, and split `#165` on Rule 3 tiers (plus `#151` triage) in
+   parallel without blocking Phase 1 engineering.
+2. **Phase 1 (fastest usable Mac user scope):** Run `U0` (non-actuating
+   `verify` / `apply --dry-run` — acquires/`fchmod`s `<state_dir>/lock` and
+   unpacks temp staging, so use an isolated scratch `--state-dir` if zero
+   live writes are required — plus non-persisting Step-9 preview before
+   daily-driver `propose`, `#98` authoring/VM selector prep, restricted
+   `eval.py` -> Job A `release_job_a.py` + Job B `release_pipeline.py` signing,
+   and unprivileged O1 Ruling A/B spike with throwaway keys) -> `U1`
+   (standalone disposable-Mac ADE capsule canary `Wave 4a`: signed dry-run,
+   VM root-baseline consent apply, uncommitted pre-activation auto-revert, 5
+   fault fixtures, non-weakening V1–V4 `verify_patch.py`, pinned `hypothesis`
+   tests, 5-value `doctor` display label, and signed removal) -> `U2`
+   (daily-driver non-root apply under `map §12` only after the full normative
+   `U2` gate in master plan section 3.1 — `Rulings A & B`, `E9`, and
+   `N1`–`N6`/`E1`–`E11`/`L1`–`L6` — passes review). Root `launchd` stays
+   VM-only; this is not a `State 1.5`.
+3. **Phase 2 (complete State 1, `G8.1`):** `map §13` Stages 3–8 (Android
+   `profile`+`agent` id on `v12` if Ruling A preserves `v11` custody, or
+   `v13+` if Ruling A takes a `v12` P-256 `sig_alg` schema review + bump;
+   Termux/Kotlin `tendcf-agent`, `ShizukuPlus`, event-joined log archive,
+   Stage 8 score/AGPL-3.0 TUI, initial B13 rehearsal, `#137` paper). `fiefd`
+   Wave 1 (`#2`) runs in parallel throughout Phases 1–2.
+4. **Phase 3–4 (`G8.2` -> `G8.3` -> `later`):** Freeze new `ade_sched.py` OS
+   backends immediately and migrate existing backends onto capsules in State 2;
+   run `fiefd` Waves 2–3 and Wave 4b alongside State 2 (Stages 9–14,
+   `nix-darwin` Slices 4–5 on `v13+`/`v14+`, `#167` `mise`, `#153`/`#164`/`#166`
+   Linux/Omarchy, legacy site retirement), then State 3 (Stages 15–16,
+   `tendcf-Eval`, redacted `adopt`, Wave 5 CAA) and `later` items.
+
+Hold at every stage: (a) never weaken silently (`INCONCLUSIVE` checks never
+pass); (b) synthesized/repaired edits never use covered signers or
+self-approval; (c) schema versions only rise monotonically (D1 `v12+` next);
+(d) automated test suites and disposable-VM harness runs (`v11_canary_pack.py`
+targeting a disposable guest) may use `TENDCF_ALLOW_SIMULATED_ANCHOR` or
+ephemeral test keys, which never run against real operator hosts; (e) follow
+Standing Rule 3 review tiers.
+
 ## How these instructions are laid out (2026-12-09)
 
 This root file holds the rules that apply to every task. Longer task-specific
@@ -17,7 +67,7 @@ start the task it names**:
 | --- | --- |
 | open, review, route a review of, or merge any PR; write a spike, a spike note or a design doc | [`docs/agents/review-rule-3.md`](docs/agents/review-rule-3.md) (standing rule 3, full text) |
 | write or review CFEngine policy; answer a CFEngine design, deployment, daemon or privilege question | [`docs/agents/cfengine-book.md`](docs/agents/cfengine-book.md) |
-| run or change `tests/policy/`, `tests/deploy/`, `deploy/linux/canary/`, the CI workflows, `overlay/` or the fork pin; touch a live host | [`docs/agents/policy-verification.md`](docs/agents/policy-verification.md) |
+| run or change `tests/policy/`, `tests/deploy/`, `deploy/linux/canary/`, the CI workflows, `overlay/` or the fork pin; run ad-hoc `cf-agent` validations; touch a live host | [`docs/agents/policy-verification.md`](docs/agents/policy-verification.md) |
 | work on Android or ShizukuTendCF, developer mode, standing approvals or grants, device trust, or the approval-record or goal-file schema | [`docs/agents/android-shizukutendcf.md`](docs/agents/android-shizukutendcf.md) |
 
 The linked documents are part of these instructions, with the same force as if
@@ -124,7 +174,7 @@ path cannot preserve these checks, hold the review and report the missing check.
      re-plan immediately before admission and launch, and record the reason
      `tendcf standing rule: cross-model review`. Missing or stale quota
      readings do not establish availability; a short pool moves you to the
-     next reviewer, never to forced admission. Astra's estimate floor and cap
+     next reviewer, never to forced admission. Astra's fallback estimate floor and cap
      here are 20 points, which is not a minimum quota balance. Launch only
      after admission, through the current ADE review path, keeping the
      enforced `bin/review-launch` boundary for untrusted external input.
