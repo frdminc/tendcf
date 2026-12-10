@@ -853,6 +853,10 @@ def test_a_malformed_plist_date_is_unverified_and_never_aborts_the_report(world,
 
 
 XML_HEAD = b'<?xml version="1.0" encoding="UTF-8"?>\n'
+APPLE_XML_HEAD = (
+    XML_HEAD + b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+    b'"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+)
 LABEL_DICT = b"<dict><key>Label</key><string>" + LABEL.encode() + b"</string><key>ProgramArguments</key><array><string>/usr/bin/true</string></array><key>RunAtLoad</key><false/></dict>"
 DOCK_DICT = b"<dict><key>autohide</key><true/><key>orientation</key><string>bottom</string></dict>"
 
@@ -951,6 +955,51 @@ def test_empty_cdata_in_a_boolean_is_unverified_in_both_plist_consumers(world, t
     s = statuses(observe(world, Host(defaults=(dock_doc, b"", 0))))
     assert s[PLIST_K] == ("unverified", "unparseable-plist")
     assert s[DOCK_K] == ("unverified", "unparseable-export")
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        (b"<false/>", b"<false>&undef;</false>"),
+        (b"<true/>", b"<true>&undef;</true>"),
+        (b"</string>", b"&corrupt;</string>"),
+        (b"</key>", b"&corrupt;</key>"),
+        (b"<dict>", b"<dict><![CDATA[]]>"),
+        (b"<dict>", b"<dict><![CDATA[   ]]>"),
+        (b"<array>", b"<array><![CDATA[]]>"),
+        (b'<plist version="1.0">', b'<plist version="1.0"><![CDATA[   ]]>'),
+    ],
+    ids=["false-entity", "true-entity", "string-entity", "key-entity",
+         "dict-empty-cdata", "dict-space-cdata", "array-empty-cdata", "plist-space-cdata"],
+)
+def test_invalid_entities_and_container_cdata_are_unverified_for_both_consumers(world, before, after):
+    # Supply each mutation point in both documents while preserving the observed values.
+    extra = b"<key>ExtraTrue</key><true/><key>ExtraFalse</key><false/><key>ExtraArray</key><array></array>"
+
+    def malformed(body):
+        raw = APPLE_XML_HEAD + b'<plist version="1.0">' + body.replace(b"</dict>", extra + b"</dict>") + b"</plist>"
+        assert before in raw
+        return raw.replace(before, after, 1)
+
+    (world["home"] / "Library" / "LaunchAgents" / f"{LABEL}.plist").write_bytes(malformed(LABEL_DICT))
+    s = statuses(observe(world, Host(defaults=(malformed(DOCK_DICT), b"", 0))))
+    assert s[PLIST_K] == ("unverified", "unparseable-plist")
+    assert s[DOCK_K] == ("unverified", "unparseable-export")
+
+
+def test_standard_xml_references_resolve_for_both_plist_consumers(world):
+    refs = b"&amp;&lt;&gt;&quot;&apos;&#65;&#x42;"
+
+    def with_references(body):
+        extra = b"<key>Extra</key><string>" + refs + b"</string></dict>"
+        raw = APPLE_XML_HEAD + b'<plist version="1.0">' + body.replace(b"</dict>", extra) + b"</plist>"
+        assert dd._decode_plist(raw)["Extra"] == "&<>\"'AB"
+        return raw
+
+    (world["home"] / "Library" / "LaunchAgents" / f"{LABEL}.plist").write_bytes(with_references(LABEL_DICT))
+    s = statuses(observe(world, Host(defaults=(with_references(DOCK_DICT), b"", 0))))
+    assert s[PLIST_K] == ("matching", "equal")
+    assert s[DOCK_K] == ("matching", "equal")
 
 
 def test_cdata_in_plist_text_still_matches_in_both_consumers(world):
@@ -1233,7 +1282,9 @@ def test_an_on_time_supervisor_start_still_runs_the_probe(tmp_path, monkeypatch)
     assert (r.error, r.stdout) == (None, b"ok")
 
 
-@pytest.mark.parametrize("timeout", [0, -1, 60.5, 61, 10_000, float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize(
+    "timeout", [True, False, None, "10", 0, -1, 60.5, 61, 10_000, float("nan"), float("inf"), float("-inf")],
+)
 def test_invalid_probe_timeout_is_refused_before_launch(monkeypatch, timeout):
     monkeypatch.setattr(pr.subprocess, "Popen", lambda *a, **k: pytest.fail("spawned with an invalid timeout"))
     r = pr.run_bounded(["/bin/true"], timeout=timeout)

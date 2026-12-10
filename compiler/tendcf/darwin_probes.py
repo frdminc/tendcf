@@ -312,7 +312,7 @@ def run_bounded(
     """
     if not sys.executable:
         return _refuse(argv, "supervisor-unavailable")
-    if not 0 < timeout <= MAX_TIMEOUT_SECONDS:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= MAX_TIMEOUT_SECONDS:
         return _refuse(argv, "bad-config")
     # One absolute instant for the whole run, taken before the supervisor is launched, so its start-up
     # is inside the budget; a supervisor that starts after it starts nothing (monotonic time is system-wide).

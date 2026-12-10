@@ -155,7 +155,7 @@ def _validate_plist_xml(raw: bytes) -> None:
     string, integer, real, date, data, key := text only; true, false := EMPTY (no content at all,
     whitespace included); whitespace only between container children. No element has an attribute
     except `plist version="1.0"` (the one attribute Apple's PropertyList-1.0 DTD declares).
-    Entity declarations are refused, as `plistlib` itself does.
+    CDATA is allowed only in text elements. Entity declarations and skipped references are refused.
     """
     import xml.parsers.expat as expat
 
@@ -228,21 +228,29 @@ def _validate_plist_xml(raw: bytes) -> None:
             raise _PlistShapeError("stray text")
 
     def reject_empty_markup(*_args: Any) -> None:
-        """Comments, processing instructions and even empty CDATA are content inside EMPTY elements."""
+        """Comments and processing instructions are content inside EMPTY elements."""
         if stack and stack[-1]["tag"] in _PLIST_EMPTY_TAGS:
             raise _PlistShapeError("content inside an empty element")
 
+    def start_cdata() -> None:
+        if not stack or stack[-1]["tag"] not in _PLIST_TEXT_TAGS:
+            raise _PlistShapeError("CDATA outside a text element")
+
     def entity(*_args: Any) -> None:
         raise _PlistShapeError("entity declarations are not supported")
+
+    def skipped_entity(_entity_name: str, _is_parameter_entity: int) -> None:
+        raise _PlistShapeError("undefined entity reference")
 
     parser = expat.ParserCreate()
     parser.StartElementHandler = start
     parser.EndElementHandler = end
     parser.CharacterDataHandler = chars
     parser.EntityDeclHandler = entity
+    parser.SkippedEntityHandler = skipped_entity
     parser.CommentHandler = reject_empty_markup
     parser.ProcessingInstructionHandler = reject_empty_markup
-    parser.StartCdataSectionHandler = reject_empty_markup
+    parser.StartCdataSectionHandler = start_cdata
     try:
         parser.Parse(raw, True)
     except expat.ExpatError as exc:
