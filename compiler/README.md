@@ -182,6 +182,111 @@ uv run tendcf compile \
   `~/.local/state/tendcf`) and `workspace.cache_dir()` (`$XDG_CACHE_HOME/tendcf`
   or `~/.cache/tendcf`) keep mutable state out of git checkouts.
 
+### nix-darwin target preview (`tendcf darwin-target plan`)
+
+State 2 macOS slice 2. A read-only preview that binds one explicit target to a
+committed nix-darwin flake and an **already-evaluated** native evaluation
+record. It evaluates nothing, starts no process, uses no network and writes no
+file, and it has no flag to evaluate, fetch, update a lock or activate. The
+existing `nix2cf` Site Model evaluation (`tendcf eval-nix`) is unchanged.
+
+```sh
+tendcf darwin-target plan --target-id ID --system aarch64-darwin \
+    --darwin-configuration KEY --target target.json \
+    --flake-dir DIR --evaluation evaluation.json [--launchd-writers FILE] [--json]
+```
+
+Exit 0 is a preview, 1 is a refusal with diagnostics, 2 is an unreadable or
+unparseable input. All three selectors are required and are compared with the
+target document; nothing is chosen from the host name or the flake. The
+plan binds the flake directory's Git tree id (computed here, no `.git`, no
+symlinks), the SHA-256 of the exact `flake.lock` bytes, the system closure
+store path and the digest of the normalized evaluation of
+`system.defaults.*`, `system.keyboard.*`, launchd agents and Homebrew casks
+(`binding_sha256`). Every lock input must be pinned to immutable content.
+Diagnostics cover a wrong or missing host, stale source or lock pins, a
+platform mismatch, a missing family, typed-option violations, an impure or
+lock-updating evaluation record, a Homebrew activation that is not inert, and
+launchd label collisions (tendcf's reserved labels, duplicates, and with
+`--launchd-writers`, another writer or an overlapping writers file).
+
+Inputs are data, never code. The writers file goes through the same bounded
+regular-file reader as the target and evaluation record (no symlink leaf, no
+special file, at most 1 MiB), is parsed in memory by PyYAML's safe loader
+(no aliases, no duplicate keys, one document) and is checked against the
+`schema/` of the compiler's own checkout; `--tendcf` may only name that same
+checkout, and `$TENDCF_DIR` is not consulted. Options may not be repeated with a
+different value, and `--launchd-writers ''` (an empty path) is an error, not
+"absent". The nix-darwin revision is the one selected by the **root's own
+input edges** (a direct node name, or a follows path of input names starting at
+the root, resolved hop by hop as Nix 2.35.6 does: an empty path is the root
+itself, a direct edge naming the root is refused as a cycle). Two root edges
+resolving to the same node are one selection; two distinct root-selected
+nix-darwin nodes are ambiguous and refuse the plan. A second nix-darwin node
+reached only as a transitive input is pinned and listed like any other input but
+is not a root selection, so it neither decides nor blocks. A node unreachable
+from the root, and a dangling or cyclic follows path, refuse the plan. Follows
+paths are validated as Nix 2.35.6's `LockFile::check()` does: each non-empty
+follows path is looked up from the root with one list of whole follows paths per
+lookup, never popped, so a path met twice in one lookup (two hops that share a
+follows path, or an empty path used twice such as `["back","back","nix-darwin"]`
+where `back` is `[]`) is a "follow cycle detected" refusal, while separate
+lookups of one shared alias, a single empty path and alias chains stay accepted.
+The validation is bounded: at most 256 nodes, and one work budget
+(200,000 steps per lock) that both follows passes share, the edge resolver as
+well as the Nix-compatible check, whether or not an edge resolves. Exhausting it
+is terminal: the lock is refused with one "too many or too tangled to validate"
+diagnostic and no further follows traversal runs. Lock diagnostics for the
+node/input shape and the follows validation are bounded too: submitted names and
+follows paths are clipped to 60 characters and six hops before a message is built
+(so a message costs the same however large the lock value is), at most 20
+problems are listed followed by one "more problems, not listed" notice, and the
+work-limit message is never dropped by that cap.
+
+A supplied writers file is checked against the renderer's and the site lint's
+rules, and the plan is refused otherwise: a key may not cover the installer-owned
+label `org.tendcf.execd` (compared case-insensitively) unless it is exactly that
+label with writer `tendcf-install`, and `tendcf-install` is valid on that one
+exact label only (never a prefix or another label), whether or not an evaluated
+job has that name. Each key is declared once (repeating an identical row is
+refused too) and keys may not overlap; duplicate and overlap checks compare
+case-insensitively and conservatively, in O(n log n). Attributing an evaluated
+job to a writer is literal, as the renderer does it: an exact label equals the job
+label and a prefix is a literal start of it, so a declaration that differs only
+in letter case does not claim the job (`launchd-label-unclaimed`). At most 20
+concrete writers-file findings (reserved, duplicate, overlap) are reported; when
+more exist one further `launchd-writers-truncated` finding says the rest are not
+listed. Malformed explicitly typed YAML scalars (`!!bool maybe`, `!!timestamp
+x`, `!!int ''`) are a controlled input error (exit 2). The loader itself turns
+a `KeyError`, `AttributeError`, `IndexError`, `ValueError` or `ArithmeticError`
+from a typed scalar (bool, int, float, timestamp) and a `TypeError` from an
+unhashable mapping key into a YAML error. Of the exceptions that escape the
+loader, only a YAML error, a `ValueError`, an `ArithmeticError` or a
+`RecursionError` is reported as invalid YAML; an escaping exception of any other
+type (a `RuntimeError`, say) is not swallowed. Native numeric types are part of the evaluation digest (`typed-v1`:
+an integer `1` and a real `1.0` bind differently).
+
+Each comparison in the `evidence` block reports its own result independently
+of the plan's `status`. The observed source tree and lock hashes are compared
+with their respective target pins. Both pins can match while a policy refusal
+such as Homebrew `cleanup: "zap"` gives the plan `status: "refused"`. The lock
+comparison reports `missing` if there is no lock file. No commit or history
+was consulted. The command checks the store-path syntax of the claimed closure.
+It does not look up or build that closure, check that the flake exports the
+configuration key, or run native evaluation. A trusted native run (the spike
+workflow) produced a retained record that this command reproduces. A submitted
+record remains an unattested claim.
+
+The plan is a **preview**: `approval` is `none`, `running_state` is
+`not-observed`, and `evaluation.provenance` is `unattested-claim`: the
+existing D-b recipe verdict and `site.lock` import path covers a small recipe
+tree (4096 entries), and the pinned nixpkgs tree alone has more than 73,700, so
+this slice does not claim to verify a native evaluation. The three formats
+(`target_format`, `evaluation_format`, `plan_format`) are local contracts of
+this command, not a goal-file or release `schema_version`. See
+`compiler/tendcf/darwin_target.py` for the exact record shapes and bounds and
+`compiler/tests/data/darwin_target/` for the frozen spike fixture.
+
 ## Not here yet
 
 - **Inference** (`provides`/`requires` → ordering edges): waits until real

@@ -10,6 +10,10 @@ Implementer map (decisions, build order, protection):
 [`architecture-DEFINITIVE-v3.md`](architecture-DEFINITIVE-v3.md).
 It must agree with the guide.
 
+Unified staging plan across `tendcf`, folded `nix2cf`, and `fiefd` (2026-12-10):
+[`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md)
+and supporting non-binding research review [`iac-papers-research-report-2026-12-10.md`](iac-papers-research-report-2026-12-10.md).
+
 Technical paper:
 [`../paper/tendcf-architecture-paper.md`](../paper/tendcf-architecture-paper.md)
 

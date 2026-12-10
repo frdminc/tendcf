@@ -56,7 +56,9 @@ is a derivation kept in the host flake, not in this repo.
    device-side component, a Python command (`tools/projector.py` promoted)
    that validates the approved goal file and writes `host_specific.json`
    before cf-agent reads it; no daemon. It is built after schema v5 lands
-   (erratum: v5 has landed; the schema is currently at v9)
+   (erratum: v5–v9 landed, Schema v11 is live on `master`, `tendcf_validate.py`
+   and `approval_enforce.py` are merged, and Linux server/client enforcement
+   runs in State 2 Stages 13–14 under [`master-implementation-plan-2026-12-10.md`](master-implementation-plan-2026-12-10.md))
    and before any further host is enforced. pastebin's canary is the only
    enforced host today; its CMDB data is a projection made in this repo
    and installed by `deploy/linux/tendcf-install.sh install --data`.
