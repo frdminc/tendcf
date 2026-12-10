@@ -116,6 +116,10 @@ def cmd_darwin_target_plan(args: argparse.Namespace) -> int:
 def cmd_darwin_target_drift(args: argparse.Namespace) -> int:
     """Exit 0 clean, 1 drifted, 3 unverified (a probe could not establish state), 2 input error or refused plan."""
     try:
+        if args.flake_dir == "":
+            raise DarwinTargetError("--flake-dir must not be empty")
+        if args.home == "":
+            raise DarwinTargetError("--home must not be empty")
         plan = build_plan(
             selection=Selection(args.target_id, args.system, args.darwin_configuration),
             target_bytes=read_file_bytes(Path(args.target), label="target document"),

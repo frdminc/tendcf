@@ -536,12 +536,34 @@ def test_undetermined_account_home_leaves_user_agents_unverified_without_a_per_u
     assert not any(c[0] == pr.LAUNCHCTL for c in host.calls) and r["identity"]["home"] == "undetermined"
 
 
-def test_cli_refuses_empty_relative_and_foreign_homes(world, monkeypatch, capsys):
+@pytest.mark.parametrize("flag", ["--flake-dir", "--home"])
+def test_cli_refuses_empty_paths_from_valid_flake_cwd(flag, world, monkeypatch, capsys):
+    t = world["tmp"]
+    target = t / "target.json"
+    evaluation = t / "eval.json"
+    target.write_text(json.dumps(world["target"]))
+    evaluation.write_text(json.dumps(evaluation_for(world["target"])))
+    monkeypatch.chdir(world["flake"])
+    monkeypatch.setattr(dd, "account_home", lambda uid: None)
+    monkeypatch.setattr(dd, "run_probe", lambda *a, **k: pytest.fail("probe ran"))
+    argv = ["darwin-target", "drift", "--target-id", "tendcf-darwin-spike", "--system", "aarch64-darwin",
+            "--darwin-configuration", "tendcf-darwin-spike", "--target", str(target),
+            "--flake-dir", str(world["flake"]), "--evaluation", str(evaluation),
+            "--home", str(world["home"]), "--uid", str(os.geteuid()), "--json"]
+    argv[argv.index(flag) + 1] = ""
+
+    assert main(argv) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"tendcf darwin-target drift: {flag} must not be empty\n"
+
+
+def test_cli_refuses_relative_and_foreign_homes(world, monkeypatch, capsys):
     t = world["tmp"]
     (t / "target.json").write_text(json.dumps(world["target"]))
     (t / "eval.json").write_text(json.dumps(evaluation_for(world["target"])))
     monkeypatch.setattr(dd, "run_probe", lambda *a, **k: (_ for _ in ()).throw(AssertionError("probe ran")))
-    for bad in ("", "rel/home", str(t)):
+    for bad in ("rel/home", str(t)):
         argv = ["darwin-target", "drift", "--target-id", "tendcf-darwin-spike", "--system", "aarch64-darwin",
                 "--darwin-configuration", "tendcf-darwin-spike", "--target", str(t / "target.json"),
                 "--flake-dir", str(world["flake"]), "--evaluation", str(t / "eval.json"),
