@@ -26,6 +26,7 @@ from .darwin_target import (
     read_file_bytes,
     render_summary,
 )
+from .darwin_drift import observe_drift, render_drift_summary, report_json
 from .plugins import in_tree_tendcf_for_file
 from .sitemodel import Schemas, SiteModelError
 
@@ -112,6 +113,27 @@ def cmd_darwin_target_plan(args: argparse.Namespace) -> int:
     return 0 if plan["status"] == "preview" else 1
 
 
+def cmd_darwin_target_drift(args: argparse.Namespace) -> int:
+    """Exit 0 clean, 1 drifted, 3 unverified (a probe could not establish state), 2 input error or refused plan."""
+    try:
+        if args.flake_dir == "":
+            raise DarwinTargetError("--flake-dir must not be empty")
+        if args.home == "":
+            raise DarwinTargetError("--home must not be empty")
+        plan = build_plan(
+            selection=Selection(args.target_id, args.system, args.darwin_configuration),
+            target_bytes=read_file_bytes(Path(args.target), label="target document"),
+            flake_dir=Path(args.flake_dir),
+            evaluation_bytes=read_file_bytes(Path(args.evaluation), label="evaluation record"),
+        )
+        report = observe_drift(plan, uid=args.uid, home=args.home)
+    except DarwinTargetError as exc:
+        print(f"tendcf darwin-target drift: {exc}", file=sys.stderr)
+        return 2
+    sys.stdout.write(report_json(report) if args.json else render_drift_summary(report))
+    return {"clean": 0, "drifted": 1, "unverified": 3}[report["state"]]
+
+
 def register_darwin_target_subparser(subparsers: argparse._SubParsersAction) -> None:
     dt = subparsers.add_parser(
         "darwin-target",
@@ -155,3 +177,21 @@ def register_darwin_target_subparser(subparsers: argparse._SubParsersAction) -> 
     pl.add_argument("--tendcf", action=StoreOnce, help="assert the compiler's own tendcf checkout (only with --launchd-writers); another checkout is refused")
     pl.add_argument("--json", action="store_true", help="emit the machine-readable plan")
     pl.set_defaults(func=cmd_darwin_target_plan)
+
+    dr = dsub.add_parser(
+        "drift",
+        help="read-only drift check of expected vs live state; never repairs, applies, updates or fetches",
+    )
+    for flag, kw in (
+        ("--target-id", dict(dest="target_id")),
+        ("--system", dict(choices=list(SYSTEMS))),
+        ("--darwin-configuration", dict(dest="darwin_configuration")),
+        ("--target", {}),
+        ("--flake-dir", dict(dest="flake_dir")),
+        ("--evaluation", {}),
+        ("--home", dict(help="home directory of --uid, for its LaunchAgents")),
+    ):
+        dr.add_argument(flag, action=StoreOnce, required=True, **kw)
+    dr.add_argument("--uid", action=StoreOnce, required=True, type=int, help="explicit user id whose GUI domain and preferences are observed")
+    dr.add_argument("--json", action="store_true", help="emit the machine-readable report")
+    dr.set_defaults(func=cmd_darwin_target_drift)
