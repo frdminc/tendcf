@@ -381,7 +381,7 @@ def main() -> int:
     with lib.Workspace(keep=args.keep) as workspace:
         try:
             scenarios(rec, Host(rec, workspace.root, bindir))
-        except Exception as exc:  # recorded, and the run fails
+        except Exception as exc:  # noqa: BLE001  Record unexpected scenario errors as failed evidence.
             if not rec.doc["scenarios"]:
                 rec.scenario("setup", "none")
             rec.check("scenarios ran to completion", None, f"{type(exc).__name__}: {exc}")

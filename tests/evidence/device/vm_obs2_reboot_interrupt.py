@@ -868,7 +868,7 @@ class Obs2VmHost:
                     if isinstance(obj, dict):
                         parsed = obj
                         break
-                except Exception:
+                except (ValueError, RecursionError):
                     pass
             for line in reversed(s.splitlines()):
                 ls = line.strip()
@@ -878,7 +878,7 @@ class Obs2VmHost:
                         if isinstance(obj, dict):
                             parsed = obj
                             break
-                    except Exception:
+                    except (ValueError, RecursionError):
                         pass
             if parsed is not None:
                 break
@@ -1032,7 +1032,7 @@ class Obs2VmHost:
             if not reached:
                 try:
                     out_b, err_b = proc.communicate(timeout=10)
-                except Exception:
+                except (OSError, ValueError, subprocess.SubprocessError):
                     proc.kill()
                     out_b, err_b = proc.communicate(timeout=10)
                 self.rec.check(
@@ -1049,7 +1049,7 @@ class Obs2VmHost:
             )
             try:
                 out_b, err_b = proc.communicate(timeout=15)
-            except Exception:
+            except (OSError, ValueError, subprocess.SubprocessError):
                 proc.kill()
                 out_b, err_b = proc.communicate(timeout=10)
             self.rec.check("no accept_release JSON report emitted across power-off", "", out_b.decode("utf-8", errors="replace").strip())
@@ -1062,7 +1062,7 @@ class Obs2VmHost:
                     pass
                 try:
                     proc.wait(timeout=10)
-                except Exception:
+                except (OSError, subprocess.SubprocessError):
                     pass
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
@@ -1906,7 +1906,7 @@ def run_vm_obs2(
                     scenarios(rec, host)
                 except drv.Interrupted:
                     raise
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001  Record unexpected scenario errors as failed evidence.
                     if not rec.doc["scenarios"]:
                         rec.scenario("setup", "real-macos-vm-step9")
                     rec.check("scenarios ran to completion", None, f"{type(exc).__name__}: {exc}")
@@ -1923,7 +1923,7 @@ def run_vm_obs2(
                         else:
                             vm_removed = True
                             cloned = False
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001  Keep VM cleanup failures in the evidence record.
                         vm_cleanup_error = f"{type(exc).__name__}: {exc}"
                 rec.doc["vm_cleanup"] = {
                     "clone": clone,

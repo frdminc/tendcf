@@ -342,7 +342,7 @@ def retired(
     count = len(subjects)
     report = [f"{name}: {count} upstream commit(s) in {base[:12]}..{against}"]
     any_retire = False
-    for entry, path in zip(comp["patches"], patch_paths(overlay, name, comp)):
+    for entry, path in zip(comp["patches"], patch_paths(overlay, name, comp), strict=False):
         pid = patch_id(repo, path.read_bytes())
         if pid and pid in upstream_ids:
             any_retire = True
@@ -476,7 +476,7 @@ def export(
     tips_full = [
         git_out(repo, "rev-parse", "--verify", f"{t}^{{commit}}") for t in tips
     ]
-    for tip, tip_full in zip(tips, tips_full):
+    for tip, tip_full in zip(tips, tips_full, strict=False):
         if (
             git(
                 repo, "merge-base", "--is-ancestor", base_full, tip_full, check=False

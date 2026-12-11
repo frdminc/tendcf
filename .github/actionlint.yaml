@@ -1,0 +1,5 @@
+# GitHub supports ubuntu-26.04, but actionlint 1.7.12 predates the label.
+# https://github.com/actions/runner-images/issues/14747
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04

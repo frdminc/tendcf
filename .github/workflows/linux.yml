@@ -250,14 +250,15 @@ jobs:
       # the installer (share/tendcf) so one artifact is the whole deploy.
       - name: Package the install tree for pastebin (T3)
         run: |
-          cp -P /usr/lib/$(uname -m)-linux-gnu/librsync.so.2* /usr/lib/$(uname -m)-linux-gnu/libb2.so.1* /opt/tendcf/lib/
+          arch=$(uname -m)
+          cp -P /usr/lib/"$arch"-linux-gnu/librsync.so.2* /usr/lib/"$arch"-linux-gnu/libb2.so.1* /opt/tendcf/lib/
           mkdir -p /opt/tendcf/share/tendcf/bin
           cp -R policy deploy /opt/tendcf/share/tendcf/
           install -o root -g root -m 0644 tools/projector.py /opt/tendcf/share/tendcf/bin/projector.py
           install -o root -g root -m 0644 tools/audit_log.py /opt/tendcf/share/tendcf/bin/audit_log.py
           chown -R root:root /opt/tendcf/share/tendcf
           echo "$GITHUB_SHA" > /opt/tendcf/share/tendcf/REVISION
-          tar -C /opt -czf /tmp/cfengine-fork-debian13-$(uname -m).tar.gz tendcf
+          tar -C /opt -czf "/tmp/cfengine-fork-debian13-$arch.tar.gz" tendcf
       # After packaging, because the test removes the system librsync/libb2
       # and needs the bundled copies already in the tree. It reinstalls over
       # /opt/tendcf, which the tarball above no longer depends on.

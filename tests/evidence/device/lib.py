@@ -93,11 +93,11 @@ def redact(value: Any, paths: list[tuple[str, str]], accounts: list[tuple[str, s
     if not isinstance(value, str):
         return value
     for path, label in paths:
-        value = re.sub(re.escape(path) + NAME_END, lambda _: label, value)
+        value = re.sub(re.escape(path) + NAME_END, lambda _, *, label=label: label, value)
     for name, label in accounts:
         for home_root in ("/Users/", "/home/"):
             value = re.sub(
-                re.escape(home_root + name) + NAME_END, lambda _: home_root + label, value
+                re.escape(home_root + name) + NAME_END, lambda _, *, home_root=home_root, label=label: home_root + label, value
             )
         value = "\n".join(
             line.replace(f"'{name}'", f"'{label}'") if ACCOUNT_WORD.search(line) else line

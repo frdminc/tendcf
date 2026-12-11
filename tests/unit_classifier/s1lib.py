@@ -185,7 +185,7 @@ class Sandbox:
         Returns _FAILED (not None) for an exception, so a runner that returns None is not mistaken for it."""
         try:
             return fn()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  Turn any probe failure into an explicit failed result.
             self.failures.append("%s: %r" % (what, e))
             return _FAILED
 

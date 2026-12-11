@@ -3625,7 +3625,7 @@ class Golden(Base):
                 deleted_golden = False
                 post_delete_lists = 0
 
-                def flaky_after_delete(argv, **kw):
+                def flaky_after_delete(argv, *, case=case, real_run=real_run, **kw):
                     nonlocal deleted_golden, post_delete_lists
                     if argv[:3] == ["tart", "delete", GOLDEN]:
                         res = real_run(argv, **kw)
@@ -5229,7 +5229,7 @@ class Check(Base):
         )
         self.world.last_started = GOLDEN
         self.world.vms[GOLDEN]["Running"] = True
-        for owner, tree_ok, want in (
+        for owner, _tree_ok, want in (
             (FW_PYTHON_FIXED, True, True),
             ("root:admin 755", True, False),  # group is not wheel
             ("root:wheel 775", True, False),  # group writable

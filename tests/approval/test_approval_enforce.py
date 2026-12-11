@@ -1215,7 +1215,7 @@ class TestSectionAStateReplayAndFreshness(_EnforcerTestBase):
             try:
                 b1.wait(timeout=5)
                 out1.append(self.enforcer.process_enrollment(payload, now_utc=T0))
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001  Forward worker failures to the parent test.
                 err1.append(exc)
 
         t1 = threading.Thread(target=run_dup, args=(race_raw,))

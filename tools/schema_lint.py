@@ -67,6 +67,7 @@ import argparse
 import copy
 import hashlib
 import importlib.util
+import itertools
 import json
 import re
 import sys
@@ -818,7 +819,7 @@ def check_declaration_coverage(declared: dict[str, str], on_disk: set[str]) -> N
 
 
 def check_byte_class_fixtures(declared: dict[str, str]) -> int:
-    """Each examples/broken-bytes/*.json must be refused at the byte layer.
+    """Each examples/broken-bytes fixture must be refused at the byte layer.
 
     Deliberately narrower than check_negative_fixtures(): only the byte
     layer runs, so a case another layer would also reject still proves what
@@ -838,7 +839,7 @@ def check_byte_class_fixtures(declared: dict[str, str]) -> int:
             rule=RULE_HARNESS,
         )
         return 0
-    cases = sorted(BYTE_CLASS_DIR.glob("*.json"))
+    cases = sorted(itertools.chain(BYTE_CLASS_DIR.glob("*.json"), BYTE_CLASS_DIR.glob("*.json.invalid")))
     if len(cases) != EXPECTED_BYTE_CLASS:
         fail(
             f"examples/broken-bytes/: expected {EXPECTED_BYTE_CLASS} cases, "
@@ -956,7 +957,7 @@ def check_projection_fixtures(projector: Any, declared: dict[str, str]) -> int:
             rule=RULE_HARNESS,
         )
         return 0
-    cases = sorted(PROJECTION_DIR.glob("*.json"))
+    cases = sorted(itertools.chain(PROJECTION_DIR.glob("*.json"), PROJECTION_DIR.glob("*.json.invalid")))
     if len(cases) != EXPECTED_PROJECTION:
         fail(
             f"examples/broken-projection/: expected {EXPECTED_PROJECTION} "
@@ -1288,7 +1289,7 @@ def _differing_pointers(before: Any, after: Any, path: str = "") -> list[str]:
         if len(before) != len(after):
             return [here]
         out = []
-        for i, (b, a) in enumerate(zip(before, after)):
+        for i, (b, a) in enumerate(zip(before, after, strict=False)):
             out += _differing_pointers(b, a, f"{path}/{i}" if path else str(i))
         return out
     return [] if before == after else [here]
@@ -3228,7 +3229,7 @@ def check_schema_dollar_newline_guards(schemas: dict[str, dict]) -> None:
     """
     for name, schema in sorted(schemas.items()):
 
-        def walk(node: Any, pointer: str, in_not: bool = False) -> None:
+        def walk(node: Any, pointer: str, in_not: bool = False, *, name=name, schema=schema) -> None:
             if isinstance(node, dict):
                 pat = node.get("pattern")
                 if isinstance(pat, str) and _has_unescaped_dollar_anchor(pat):
@@ -3594,13 +3595,13 @@ def check_single_goal_file(
     try:
         raw = path.read_bytes()
     except OSError as exc:
-        fail(f"{label}: cannot read goal file: {exc}", rule=RULE_CANONICAL)
+        fail(f"{label}: cannot read goal file: {exc}", rule=RULE_PARSE)
         return
     check_canonical_bytes(raw, label)
     try:
         doc = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        fail(f"{label}: cannot parse JSON: {exc}", rule=RULE_CANONICAL)
+        fail(f"{label}: cannot parse JSON: {exc}", rule=RULE_PARSE)
         return
     if not isinstance(doc, dict):
         fail(f"{label}: <root>: goal file must be a JSON object", rule=RULE_SCHEMA)
@@ -3677,7 +3678,7 @@ def check_single_goal_file(
             else:
                 projector.project(doc)
         except Exception as exc:  # noqa: BLE001
-            fail(f"{label}: projector failed: {exc}", rule=RULE_PROJECTOR)
+            fail(f"{label}: projector failed: {exc}", rule=RULE_PROJECTION)
 
 
 def _load_v11_lint() -> Any | None:
@@ -3757,9 +3758,9 @@ def main() -> int:
             if BROKEN_DIR.is_dir():
                 on_disk |= {p.name for p in BROKEN_DIR.iterdir() if p.is_dir()}
             if BYTE_CLASS_DIR.is_dir():
-                on_disk |= {p.name for p in BYTE_CLASS_DIR.glob("*.json")}
+                on_disk |= {p.name for p in itertools.chain(BYTE_CLASS_DIR.glob("*.json"), BYTE_CLASS_DIR.glob("*.json.invalid"))}
             if PROJECTION_DIR.is_dir():
-                on_disk |= {p.name for p in PROJECTION_DIR.glob("*.json")}
+                on_disk |= {p.name for p in itertools.chain(PROJECTION_DIR.glob("*.json"), PROJECTION_DIR.glob("*.json.invalid"))}
             check_declaration_coverage(declared, on_disk)
             check_class_coverage(declared)
         if v11_mod is not None:
