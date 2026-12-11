@@ -703,6 +703,18 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                 trees={tsha1: tree_v1},
             )
 
+            preview1 = _DV.preview_release(
+                state,
+                release_source=rel1,
+                confirmed_domains=["device-trust", "dotfiles"],
+                allow_same_fs_anchor=True,
+                now=NOW,
+            )
+            self.assertIsNone(preview1["nonce"])
+            self.assertFalse((state / "quarantine").exists())
+            self.assertFalse((state / "approval").exists())
+            self.assertFalse(anchor.exists())
+
             # 1. Propose v1: quarantines ONLY; active blobs/ and generations/ MUST NOT exist yet!
             prop1 = _DV.propose_release(
                 state,
@@ -711,6 +723,8 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                 allow_same_fs_anchor=True,
                 now=NOW,
             )
+            self.assertEqual(preview1["briefing"], prop1["briefing"])
+            self.assertEqual(preview1["briefing_sha256"], prop1["briefing_sha256"])
             self.assertEqual(prop1["status"], "proposed")
             self.assertEqual(prop1["briefing"]["schema_version"], 11)
             self.assertTrue((state / "quarantine" / "blobs" / f"sha256-{bsha1.split(':', 1)[1]}").is_file())
@@ -893,8 +907,17 @@ class TestV11EndToEndLifecycleBriefingSweepAndDoctor(unittest.TestCase):
                 trees={tsha2: tree_v2},
             )
 
+            anchor_before = anchor.read_bytes()
+            preview2 = _DV.preview_release(state, release_source=rel2, allow_same_fs_anchor=True, now=NOW)
+            self.assertEqual(anchor.read_bytes(), anchor_before)
+            self.assertFalse((state / "quarantine" / "blobs" / f"sha256-{bsha2.split(':', 1)[1]}").exists())
+            self.assertFalse((state / "quarantine" / "trees" / f"sha256-{tsha2.split(':', 1)[1]}.tar").exists())
+
             # Propose v2 & verify ALL O-1, G-2, G-4, D5 briefing annotations!
             prop2 = _DV.propose_release(state, release_source=rel2, allow_same_fs_anchor=True, now=NOW)
+            self.assertEqual(preview2["briefing"], prop2["briefing"])
+            self.assertEqual(preview2["briefing_sha256"], prop2["briefing_sha256"])
+            self.assertEqual(preview2["diff"], prop2["diff"])
             v11_b = prop2["briefing"]["v11_briefing"]
             self.assertIn(f"dotfiles/{f_dest}", v11_b["file_diffs"])
             self.assertIn("-line2", v11_b["file_diffs"][f"dotfiles/{f_dest}"])

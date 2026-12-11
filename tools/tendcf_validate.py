@@ -2294,24 +2294,16 @@ def validate_device_goal_file(
 # ---------------------------------------------------------------------------
 
 
-def init_device_state(
-    state_dir: Path,
+def _bootstrap_device_config(
     *,
-    bootstrap_root_bytes: bytes,
     host_id: str,
     host_key: str,
-    max_schema_version: int | None = None,
-    expected_supervisor: str | None = None,
-    bootstrap_owner_keys: Sequence[str] = (),
-    rollback_anchor_path: Path | None = None,
-    generations_root: Path | None = None,
-    now: datetime.datetime | None = None,
-) -> dict[str, Any]:
-    """Initialize device `<state_dir>` (`0700`, owned by `geteuid()`) with verified `trusted-root.json` and `device-config.json`.
-
-    Resumes cleanly ONLY if an earlier interrupted `init` wrote the exact same `bootstrap_root_bytes`
-    without yet writing `device-config.json`, `hwm.json`, or `current` (Astra L1).
-    """
+    max_schema_version: int | None,
+    expected_supervisor: str | None,
+    bootstrap_owner_keys: Sequence[str],
+    current_time: datetime.datetime,
+) -> DeviceConfig:
+    """Validate first-adoption identity and trust inputs without touching state."""
     if max_schema_version is None:
         max_schema_version = _default_installed_max_schema_version()
     host_id = _validate_host_id(host_id)
@@ -2349,7 +2341,44 @@ def init_device_state(
     if expected_supervisor is not None and expected_supervisor not in ALLOWED_SUPERVISORS:
         raise DeviceValidateError(f"REFUSED: invalid expected_supervisor {expected_supervisor!r}", code="usage_error", exit_code=EXIT_USAGE)
 
+    return DeviceConfig(
+        host_id=host_id,
+        host_key=host_key,
+        max_schema_version=max_schema_version,
+        expected_supervisor=expected_supervisor,
+        created_at=_TUF.format_utc_timestamp(current_time),
+        bootstrap_owner_keys=boot_keys_tuple,
+    )
+
+
+def init_device_state(
+    state_dir: Path,
+    *,
+    bootstrap_root_bytes: bytes,
+    host_id: str,
+    host_key: str,
+    max_schema_version: int | None = None,
+    expected_supervisor: str | None = None,
+    bootstrap_owner_keys: Sequence[str] = (),
+    rollback_anchor_path: Path | None = None,
+    generations_root: Path | None = None,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Initialize device `<state_dir>` (`0700`, owned by `geteuid()`) with verified `trusted-root.json` and `device-config.json`.
+
+    Resumes cleanly ONLY if an earlier interrupted `init` wrote the exact same `bootstrap_root_bytes`
+    without yet writing `device-config.json`, `hwm.json`, or `current` (Astra L1).
+    """
     current_time = now or datetime.datetime.now(datetime.timezone.utc)
+    cfg = _bootstrap_device_config(
+        host_id=host_id,
+        host_key=host_key,
+        max_schema_version=max_schema_version,
+        expected_supervisor=expected_supervisor,
+        bootstrap_owner_keys=bootstrap_owner_keys,
+        current_time=current_time,
+    )
+    host_id, host_key = cfg.host_id, cfg.host_key
     try:
         verified_root = _TUF.verify_root_chain(bootstrap_root_bytes, root_updates=(), now=current_time)
     except _TUF.TufReleaseError as exc:
@@ -2473,15 +2502,8 @@ def init_device_state(
         _ensure_owned_private_dir(abs_state / "roots", mode=0o700, label="roots")
         _ensure_owned_private_dir(abs_state / "rejects", mode=0o700, label="rejects")
         _ensure_owned_private_dir(abs_state / "staging", mode=0o700, label="staging")
-        cfg = DeviceConfig(
-            host_id=host_id,
-            host_key=host_key,
-            max_schema_version=max_schema_version,
-            expected_supervisor=expected_supervisor,
-            created_at=_TUF.format_utc_timestamp(current_time),
-            bootstrap_owner_keys=boot_keys_tuple,
-            rollback_anchor_path=normalized_anchor_str,
-            generations_root=normalized_gens_str,
+        cfg = dataclasses.replace(
+            cfg, rollback_anchor_path=normalized_anchor_str, generations_root=normalized_gens_str
         )
         _atomic_write_file_strict(abs_state / "roots" / f"{verified_root.version}.root.json", verified_root.raw_bytes, mode=0o600)
         _atomic_write_file_strict(root_path, verified_root.raw_bytes, mode=0o600)
@@ -2492,10 +2514,10 @@ def init_device_state(
             "host_id": host_id,
             "host_key": host_key,
             "root_version": verified_root.version,
-            "bootstrap_owner_keys": list(boot_keys_tuple),
+            "bootstrap_owner_keys": list(cfg.bootstrap_owner_keys),
             "rollback_anchor_path": normalized_anchor_str,
             "root_sha256": verified_root.sha256,
-            "max_schema_version": max_schema_version,
+            "max_schema_version": cfg.max_schema_version,
             "expected_supervisor": expected_supervisor,
         }
 
@@ -3138,10 +3160,15 @@ def _cleanup_abandoned_staging(
 
 
 @contextlib.contextmanager
-def _locked_staging_dir(staging_parent: str | None, *, timeout_seconds: float = 30.0) -> Iterator[Path]:
+def _locked_staging_dir(
+    staging_parent: str | None,
+    *,
+    timeout_seconds: float = 30.0,
+    ephemeral_parent: Path | None = None,
+) -> Iterator[Path]:
     """Reclaim abandoned staging dirs FIRST, then register a locked private `0o700` staging dir (bounded wait; Astra R5 M1)."""
     if staging_parent is None:
-        with tempfile.TemporaryDirectory(prefix="tendcf-apply-") as tmp_root:
+        with tempfile.TemporaryDirectory(prefix="tendcf-apply-", dir=ephemeral_parent) as tmp_root:
             tmp_dir = Path(tmp_root)
             os.chmod(os.fspath(tmp_dir), 0o700)
             yield tmp_dir
@@ -9894,17 +9921,23 @@ def _staged_release_dir(
     is_bundle: bool,
     read_only: bool,
     lock_timeout: float,
+    preview_only: bool = False,
+    bootstrap_config: DeviceConfig | None = None,
 ) -> Iterator[tuple[DeviceConfig, Path, str | None]]:
     """Unpack any unsigned per-host bundle BEFORE taking `<state_dir>/lock` (Fable L9 + Astra H2)."""
-    cfg_pre = _load_device_config(abs_state)
+    cfg_pre = bootstrap_config if bootstrap_config is not None else _load_device_config(abs_state)
     staging_parent: str | None = None
     bundle_check_ancestors = False
-    if is_bundle and not read_only:
+    if is_bundle and not (read_only or preview_only):
         staging_root = abs_state / "staging"
         _ensure_owned_private_dir(staging_root, mode=0o700, label="staging")
         staging_parent = os.fspath(staging_root)
         bundle_check_ancestors = True
-    with _locked_staging_dir(staging_parent, timeout_seconds=lock_timeout) as tmp_dir:
+    with _locked_staging_dir(
+        staging_parent,
+        timeout_seconds=lock_timeout,
+        ephemeral_parent=_preview_temp_parent(abs_state) if preview_only else None,
+    ) as tmp_dir:
         if is_bundle:
             if isinstance(release_source, bytes):
                 bundle_bytes = release_source
@@ -9915,6 +9948,17 @@ def _staged_release_dir(
                     )
                 except _TUF.TufReleaseError as exc:
                     raise DeviceValidateError(str(exc), code="io_error") from exc
+            if preview_only and bundle_bytes.startswith(b"\x1f\x8b"):
+                import gzip
+                import zlib
+
+                if len(bundle_bytes) > MAX_BUNDLE_BYTES:
+                    raise DeviceValidateError("REFUSED: compressed bundle exceeds size cap", code="tar_unsafe")
+                try:
+                    with gzip.GzipFile(fileobj=io.BytesIO(bundle_bytes)) as compressed:
+                        bundle_bytes = compressed.read(MAX_BUNDLE_BYTES + 1)
+                except (OSError, EOFError, zlib.error) as exc:
+                    raise DeviceValidateError(f"REFUSED: invalid gzip bundle: {exc}", code="tar_unsafe") from exc
             unpacked_bundle_dir = tmp_dir / "bundle"
             _unpack_host_bundle_safely(
                 bundle_bytes,
@@ -9946,40 +9990,48 @@ def _verify_release_under_lock(
     current_time: datetime.datetime,
     enforce_push_only_consent: bool,
     write_quarantine: bool = True,
+    bootstrap_root_bytes: bytes | None = None,
 ) -> _VerifiedRelease:
-    """Execute full TUF + policy-tree + v9/v11 goal-file verification while holding `<state_dir>/lock`."""
-    cfg = _load_device_config(abs_state)
-    if cfg.host_id != cfg_pre.host_id:
-        raise DeviceValidateError("REFUSED: device-config host_id changed concurrently", code="integrity_error")
-    trusted_root_bytes = _load_trusted_root_bytes(abs_state)
-    hwm_path = abs_state / "hwm.json"
-    if os.path.lexists(os.fspath(hwm_path)):
-        hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
-        try:
-            prev_hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
-        except _TUF.TufReleaseError as exc:
-            raise DeviceValidateError(str(exc), code="integrity_error") from exc
-    else:
+    """Verify against locked device state or an explicitly supplied first-adoption baseline."""
+    if bootstrap_root_bytes is not None:
+        cfg = cfg_pre
+        trusted_root_bytes = bootstrap_root_bytes
         prev_hwm = None
+        current_state = None
+        current_damaged = False
+    else:
+        cfg = _load_device_config(abs_state)
+        if cfg.host_id != cfg_pre.host_id:
+            raise DeviceValidateError("REFUSED: device-config host_id changed concurrently", code="integrity_error")
+        trusted_root_bytes = _load_trusted_root_bytes(abs_state)
+        hwm_path = abs_state / "hwm.json"
+        if os.path.lexists(os.fspath(hwm_path)):
+            hwm_raw = _read_owned_state_file(abs_state, ("hwm.json",), max_bytes=65536, label="hwm.json")
+            try:
+                prev_hwm = _TUF.HighWaterMarkState.from_bytes(hwm_raw)
+            except _TUF.TufReleaseError as exc:
+                raise DeviceValidateError(str(exc), code="integrity_error") from exc
+        else:
+            prev_hwm = None
 
-    if prev_hwm is None and (
-        _resolve_current_gen_name(abs_state) is not None or _has_any_committed_generation(abs_state)
-    ):
-        raise DeviceValidateError(
-            "REFUSED: active or committed generation exists without durable hwm.json",
-            code="integrity_error",
-        )
-
-    current_state = None
-    current_damaged = False
-    if prev_hwm is not None and _resolve_current_gen_name(abs_state) is not None:
-        try:
-            current_state = verify_current_generation(
-                abs_state, config=cfg, hwm=prev_hwm, require_hwm_match=True
+        if prev_hwm is None and (
+            _resolve_current_gen_name(abs_state) is not None or _has_any_committed_generation(abs_state)
+        ):
+            raise DeviceValidateError(
+                "REFUSED: active or committed generation exists without durable hwm.json",
+                code="integrity_error",
             )
-        except DeviceValidateError:
-            current_damaged = True
-            current_state = None
+
+        current_state = None
+        current_damaged = False
+        if prev_hwm is not None and _resolve_current_gen_name(abs_state) is not None:
+            try:
+                current_state = verify_current_generation(
+                    abs_state, config=cfg, hwm=prev_hwm, require_hwm_match=True
+                )
+            except DeviceValidateError:
+                current_damaged = True
+                current_state = None
     prior_meta = current_state[1] if current_state is not None else None
     prior_goal_doc = current_state[2] if current_state is not None else None
 
@@ -9993,7 +10045,7 @@ def _verify_release_under_lock(
         release_dir,
         current_root_version=cur_root.version,
         committed_root_version=prev_hwm.root_version if prev_hwm is not None else cur_root.version,
-        saved_roots_dir=roots_dir if roots_dir.exists() else None,
+        saved_roots_dir=roots_dir if bootstrap_root_bytes is None and roots_dir.exists() else None,
     )
     try:
         ts_bytes = _TUF.read_file_in_dir_nofollow(
@@ -11229,23 +11281,191 @@ def propose_release(
 
     Never promotes `current`, `hwm.json`, `trusted-root.json`, or `projection_out`.
     """
-    abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    return _propose_or_preview_release(
+        _resolve_state_dir(state_dir, must_exist=True),
+        release_source=release_source,
+        is_bundle=is_bundle,
+        revoked_versions=revoked_versions,
+        confirmed_domains=confirmed_domains,
+        is_readoption=is_readoption,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        max_store_bytes=max_store_bytes,
+        lock_timeout=lock_timeout,
+        now=now,
+        before_anchor_hook=before_anchor_hook,
+        preview_only=False,
+    )
 
+
+def _preview_bootstrap_state_identity(state_dir: Path) -> tuple[int, int] | None:
+    """Identify an empty private state directory, or confirm that it is absent."""
+    try:
+        state_dir.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot inspect state_dir {state_dir}: {exc}", code="integrity_error") from exc
+    state_fd = _open_owned_dir_fd(state_dir, label="state_dir", require_private=True)
+    try:
+        if os.listdir(state_fd):
+            raise DeviceValidateError(
+                f"REFUSED: bootstrap preview requires an empty or absent state_dir: {state_dir}",
+                code="already_initialized",
+            )
+        st = os.fstat(state_fd)
+        return st.st_dev, st.st_ino
+    finally:
+        os.close(state_fd)
+
+
+def preview_release(
+    state_dir: Path,
+    *,
+    release_source: Path | bytes,
+    is_bundle: bool = False,
+    revoked_versions: Sequence[int] = (),
+    confirmed_domains: Sequence[str] | None = None,
+    is_readoption: bool = False,
+    rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
+    allow_same_fs_anchor: bool = False,
+    max_store_bytes: int = _AE.MAX_STORE_FILE_BYTES,
+    now: datetime.datetime | None = None,
+    bootstrap_root_bytes: bytes | None = None,
+    host_id: str | None = None,
+    host_key: str | None = None,
+    max_schema_version: int | None = None,
+    expected_supervisor: str | None = None,
+    bootstrap_owner_keys: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Verify and render a Step 9 proposal without persisting state or issuing a nonce.
+
+    With an empty or absent state directory, supply an independently trusted bootstrap root, host ID,
+    host key, and bootstrap owner keys. Existing state always uses its on-disk trust.
+    """
+    bootstrap_config = None
+    bootstrap_state_identity = None
+    if bootstrap_root_bytes is not None:
+        abs_state = _resolve_state_dir(state_dir, must_exist=False)
+        bootstrap_state_identity = _preview_bootstrap_state_identity(abs_state)
+        if host_id is None or host_key is None:
+            raise DeviceValidateError(
+                "REFUSED: bootstrap preview requires a host ID and host key",
+                code="usage_error",
+                exit_code=EXIT_USAGE,
+            )
+        now = _sample_utc(now)
+        bootstrap_config = _bootstrap_device_config(
+            host_id=host_id,
+            host_key=host_key,
+            max_schema_version=max_schema_version,
+            expected_supervisor=expected_supervisor,
+            bootstrap_owner_keys=bootstrap_owner_keys,
+            current_time=now,
+        )
+        try:
+            _TUF.verify_root_chain(bootstrap_root_bytes, root_updates=(), now=now)
+        except _TUF.TufReleaseError as exc:
+            raise DeviceValidateError(str(exc), code="tuf_error") from exc
+    else:
+        bootstrap_options = (host_id, host_key, max_schema_version, expected_supervisor)
+        if any(value is not None for value in bootstrap_options) or bootstrap_owner_keys:
+            raise DeviceValidateError(
+                "REFUSED: bootstrap preview settings require an explicit trusted bootstrap root",
+                code="usage_error",
+                exit_code=EXIT_USAGE,
+            )
+        abs_state = _resolve_state_dir(state_dir, must_exist=True)
+
+    result = _propose_or_preview_release(
+        abs_state,
+        release_source=release_source,
+        is_bundle=is_bundle,
+        revoked_versions=revoked_versions,
+        confirmed_domains=confirmed_domains,
+        is_readoption=is_readoption,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        max_store_bytes=max_store_bytes,
+        lock_timeout=30.0,
+        now=now,
+        preview_only=True,
+        bootstrap_config=bootstrap_config,
+        bootstrap_root_bytes=bootstrap_root_bytes,
+    )
+    if bootstrap_config is not None and _preview_bootstrap_state_identity(abs_state) != bootstrap_state_identity:
+        raise DeviceValidateError("REFUSED: bootstrap state_dir changed during preview", code="integrity_error")
+    return {
+        "briefing_sha256": None,
+        "briefing": None,
+        "diff": None,
+        **result,
+        "persisted": False,
+        "preview_only": True,
+        "nonce": None,
+    }
+
+
+def _preview_temp_parent(abs_state: Path) -> Path:
+    # Bypass tempfile's default search. TMPDIR can point inside the state directory,
+    # and gettempdir() can create a probe file while selecting a default.
+    for candidate in (Path("/tmp"), Path("/var/tmp")):
+        parent = candidate.resolve()
+        if parent.is_dir() and not parent.is_relative_to(abs_state):
+            return parent
+    raise DeviceValidateError(
+        "REFUSED: no preview staging directory outside state_dir", code="io_error"
+    )
+
+
+def _propose_or_preview_release(
+    abs_state: Path,
+    *,
+    release_source: Path | bytes,
+    is_bundle: bool,
+    revoked_versions: Sequence[int],
+    confirmed_domains: Sequence[str] | None,
+    is_readoption: bool,
+    rollback_anchor: Any | None,
+    rollback_anchor_path: Path | None,
+    allow_same_fs_anchor: bool,
+    max_store_bytes: int,
+    lock_timeout: float,
+    now: datetime.datetime | None,
+    preview_only: bool,
+    before_anchor_hook: Any | None = None,
+    bootstrap_config: DeviceConfig | None = None,
+    bootstrap_root_bytes: bytes | None = None,
+) -> dict[str, Any]:
     with _staged_release_dir(
         abs_state,
         release_source=release_source,
         is_bundle=is_bundle,
-        read_only=False,
+        read_only=preview_only,
         lock_timeout=lock_timeout,
+        preview_only=preview_only,
+        bootstrap_config=bootstrap_config,
     ) as (cfg_pre, release_dir, exclude_name):
-        with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
+        if bootstrap_config is not None:
+            state_lock = contextlib.nullcontext(True)
+        elif preview_only:
+            state_lock = _acquire_state_lock_readonly(abs_state)
+        else:
+            state_lock = _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout)
+        with state_lock as locked:
+            if preview_only and not locked:
+                raise DeviceValidateError("REFUSED: state lock held by active apply or run", code="busy")
             # H7: Sample production UTC clock inside lock at the decision point!
             current_time = now or datetime.datetime.now(datetime.timezone.utc)
-            _cleanup_abandoned_staging(
-                abs_state / "staging",
-                exclude_name=exclude_name,
-                nonblocking=True,
-            )
+            if not preview_only:
+                _cleanup_abandoned_staging(
+                    abs_state / "staging",
+                    exclude_name=exclude_name,
+                    nonblocking=True,
+                )
             vc = _verify_release_under_lock(
                 abs_state,
                 cfg_pre=cfg_pre,
@@ -11253,6 +11473,8 @@ def propose_release(
                 revoked_versions=revoked_versions,
                 current_time=current_time,
                 enforce_push_only_consent=False,
+                write_quarantine=not preview_only,
+                bootstrap_root_bytes=bootstrap_root_bytes,
             )
 
             indep_enrolled = _check_independent_enrollment_witness(
@@ -11280,12 +11502,14 @@ def propose_release(
             proposed_sha = _AE.canonical_sha256(vc.goal_doc)
             baseline_sha = _AE.canonical_sha256(baseline_goal) if baseline_goal is not None else None
 
-            if enrolled_or_consented or _is_approval_store_present(abs_state):
+            has_approval_store = enrolled_or_consented or _is_approval_store_present(abs_state)
+            if has_approval_store:
                 store = _open_approval_store(
                     abs_state,
                     vc.cfg,
                     create_if_missing=False,
-                    resume_provisioning=True,
+                    resume_provisioning=not preview_only,
+                    read_only=preview_only,
                     baseline_goal=vc.prior_goal_doc,
                     current_hwm=vc.prev_hwm,
                     rollback_anchor=rollback_anchor,
@@ -11294,20 +11518,25 @@ def propose_release(
                     now=current_time,
                     max_store_bytes=max_store_bytes,
                 )
-                _check_approval_parity(store, vc.prior_goal_doc, current_hwm=vc.prev_hwm, allow_pending=False)
-                if host_content_identical:
-                    needs_meta_refresh = (
-                        not vc.same_release_as_hwm
-                        or vc.root_rotated
-                        or (vc.prev_hwm != vc.verified.next_high_water_mark)
-                    )
-                    return {
-                        **vc.result_base,
-                        "status": "metadata_refresh_only" if needs_meta_refresh else "already_applied",
-                        "baseline_sha256": baseline_sha,
-                        "proposed_sha256": proposed_sha,
-                        "requires_consent": _goal_requires_local_consent(vc.goal_doc),
-                    }
+                _check_approval_parity(
+                    store, vc.prior_goal_doc, current_hwm=vc.prev_hwm, allow_pending=False, read_only=preview_only
+                )
+
+            if host_content_identical:
+                needs_meta_refresh = (
+                    not vc.same_release_as_hwm
+                    or vc.root_rotated
+                    or (vc.prev_hwm != vc.verified.next_high_water_mark)
+                )
+                return {
+                    **vc.result_base,
+                    "status": "metadata_refresh_only" if needs_meta_refresh else "already_applied",
+                    "baseline_sha256": baseline_sha,
+                    "proposed_sha256": proposed_sha,
+                    "requires_consent": _goal_requires_local_consent(vc.goal_doc),
+                }
+
+            if has_approval_store:
                 # R13 M3 + R12 M2 + R7 M5 + R6 M4: Preflight file-anchor witness size using the EXACT same
                 # owner-transition decision as `accept_release` so divergent goal owners on an unrelated update
                 # budget the preserved `pinned_owners` rather than rejecting as a new owner admission!
@@ -11328,50 +11557,44 @@ def propose_release(
                     include_v11_pins=(int(vc.goal_doc["schema_version"]) >= 11),
                 )
             else:
-                if host_content_identical:
-                    needs_meta_refresh = (
-                        not vc.same_release_as_hwm
-                        or vc.root_rotated
-                        or (vc.prev_hwm != vc.verified.next_high_water_mark)
-                    )
-                    return {
-                        **vc.result_base,
-                        "status": "metadata_refresh_only" if needs_meta_refresh else "already_applied",
-                        "baseline_sha256": baseline_sha,
-                        "proposed_sha256": proposed_sha,
-                        "requires_consent": _goal_requires_local_consent(vc.goal_doc),
-                    }
                 _validate_owner_adoptability_before_provision(vc, is_readoption=is_readoption)
                 # R13 M2 + R7 M5 + R6 M4: Defer backend resolution & size preflight until provisioning is actually needed;
                 # honor a verified matching pending provisioning witness for pre-v0 upgrade continuity!
-                selected_anchor = _resolve_rollback_anchor(
-                    abs_state,
-                    vc.cfg,
-                    rollback_anchor=rollback_anchor,
-                    rollback_anchor_path=rollback_anchor_path,
-                    allow_same_fs_anchor=allow_same_fs_anchor,
-                    create_parent=False,
-                )
-                cur_w_sel: dict[str, Any] | None = None
-                if isinstance(selected_anchor, _StrictFileRollbackAnchor):
-                    try:
-                        w_sel = selected_anchor.read_witness()
-                        if (
-                            isinstance(w_sel, dict)
-                            and w_sel.get("provisioning_pending") is True
-                            and w_sel.get("store_generation") is None
-                            and w_sel.get("enrolled") is not True
-                        ):
-                            cur_w_sel = w_sel
-                    except _AE.EnforcementError as exc:
-                        raise _map_enforcement_error(exc) from exc
-                _validate_anchor_witness_size_budget(
-                    vc.cfg,
-                    owners=_extract_owners_for_authority_pin(vc.cfg, vc.goal_doc),
-                    anchor=selected_anchor,
-                    existing_witness=cur_w_sel,
-                    include_v11_pins=(int(vc.goal_doc["schema_version"]) >= 11),
-                )
+                if (
+                    not preview_only
+                    or rollback_anchor is not None
+                    or rollback_anchor_path is not None
+                    or vc.cfg.rollback_anchor_path is not None
+                    or _discover_pinned_anchor_paths(abs_state, vc.cfg)
+                ):
+                    selected_anchor = _resolve_rollback_anchor(
+                        abs_state,
+                        vc.cfg,
+                        rollback_anchor=rollback_anchor,
+                        rollback_anchor_path=rollback_anchor_path,
+                        allow_same_fs_anchor=allow_same_fs_anchor,
+                        create_parent=False,
+                    )
+                    cur_w_sel: dict[str, Any] | None = None
+                    if isinstance(selected_anchor, _StrictFileRollbackAnchor):
+                        try:
+                            w_sel = selected_anchor.read_witness()
+                            if (
+                                isinstance(w_sel, dict)
+                                and w_sel.get("provisioning_pending") is True
+                                and w_sel.get("store_generation") is None
+                                and w_sel.get("enrolled") is not True
+                            ):
+                                cur_w_sel = w_sel
+                        except _AE.EnforcementError as exc:
+                            raise _map_enforcement_error(exc) from exc
+                    _validate_anchor_witness_size_budget(
+                        vc.cfg,
+                        owners=_extract_owners_for_authority_pin(vc.cfg, vc.goal_doc),
+                        anchor=selected_anchor,
+                        existing_witness=cur_w_sel,
+                        include_v11_pins=(int(vc.goal_doc["schema_version"]) >= 11),
+                    )
 
             # H4 + M5: Validate first-adoption confirmed_domains against managed domains only!
             norm_confirmed: list[str] | None = None
@@ -11412,7 +11635,7 @@ def propose_release(
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
 
-            if not (enrolled_or_consented or _is_approval_store_present(abs_state)):
+            if not preview_only and not (enrolled_or_consented or _is_approval_store_present(abs_state)):
                 store = _open_approval_store(
                     abs_state,
                     vc.cfg,
@@ -11429,12 +11652,14 @@ def propose_release(
                 )
                 _check_approval_parity(store, vc.prior_goal_doc, current_hwm=vc.prev_hwm, allow_pending=False)
 
-            enforcer = _AE.ApprovalEnforcer(
-                vc.cfg.host_key,
-                store,
-                pw_dir_resolver=_default_pw_dir_resolver,
-                extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
-            )
+            if not preview_only:
+                enforcer = _AE.ApprovalEnforcer(
+                    vc.cfg.host_key,
+                    store,
+                    pw_dir_resolver=_default_pw_dir_resolver,
+                    extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
+                )
+
             updates_recovery_owners = _will_update_pinned_owners(
                 vc,
                 is_readoption=is_readoption,
@@ -11448,27 +11673,29 @@ def propose_release(
                 is_readoption=is_readoption,
                 updates_recovery_owners=updates_recovery_owners,
             )
-            # R9 H2 + H2: Commit exact release & recovery-owner transition binding directly inside the anchored ReplayStore nonce entry!
-            release_binding = {
-                "targets_version": vc.rel_ver,
-                "targets_sha256": vc.tgt_sha,
-                "policy_tar_sha256": vc.policy_sha,
-                "proposed_sha256": proposed_sha,
-                "briefing_sha256": briefing_sha,
-                "ceremony_class": ceremony_class,
-                "is_readoption": bool(is_readoption),
-                "updates_recovery_owners": bool(updates_recovery_owners),
-                "confirmed_domains": norm_confirmed,
-            }
-            try:
-                nonce = enforcer.issue_per_change_nonce(
-                    proposed_sha256=proposed_sha,
-                    ceremony_class=ceremony_class,
-                    now_utc=current_time,
-                    release_binding=release_binding,
-                )
-            except _AE.EnforcementError as exc:
-                raise _map_enforcement_error(exc) from exc
+            nonce = None
+            if not preview_only:
+                # R9 H2 + H2: Commit exact release & recovery-owner transition binding directly inside the anchored ReplayStore nonce entry!
+                release_binding = {
+                    "targets_version": vc.rel_ver,
+                    "targets_sha256": vc.tgt_sha,
+                    "policy_tar_sha256": vc.policy_sha,
+                    "proposed_sha256": proposed_sha,
+                    "briefing_sha256": briefing_sha,
+                    "ceremony_class": ceremony_class,
+                    "is_readoption": bool(is_readoption),
+                    "updates_recovery_owners": bool(updates_recovery_owners),
+                    "confirmed_domains": norm_confirmed,
+                }
+                try:
+                    nonce = enforcer.issue_per_change_nonce(
+                        proposed_sha256=proposed_sha,
+                        ceremony_class=ceremony_class,
+                        now_utc=current_time,
+                        release_binding=release_binding,
+                    )
+                except _AE.EnforcementError as exc:
+                    raise _map_enforcement_error(exc) from exc
 
             return {
                 **vc.result_base,
@@ -20783,6 +21010,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for cname, chelp in (
         ("verify", "Read-only TUF + goal-file + policy-tree verification (no state mutations)"),
         ("apply", "Verify and atomically apply a signed operator/managed release (Step 6 push-only)"),
+        ("preview", "Step 9: verify release and render proposal without persisting state or issuing a nonce"),
         ("propose", "Step 9: verify release, compute authoritative diff + briefing, and issue single-use nonce"),
         ("accept", "Step 9: verify release + signed approval record and atomically activate on accept"),
         ("hold-show", "Step 9: verify release and render authoritative hold briefing (read-only; does not start timer)"),
@@ -20794,17 +21022,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.add_argument("--state-dir", type=Path, required=True)
         src = p.add_mutually_exclusive_group(required=True)
         src.add_argument("--release-dir", type=Path)
-        src.add_argument("--bundle", help="Path to per-host bundle tar, or '-' to read from stdin")
+        src.add_argument(
+            "--bundle",
+            help=(
+                "Path to per-host bundle tar or tar.gz, or '-' to read from stdin"
+                if cname == "preview" else "Path to per-host bundle tar, or '-' to read from stdin"
+            ),
+        )
         if cname in ("verify", "apply", "accept", "hold-complete", "refresh"):
             p.add_argument("--projection-out", type=Path, default=None)
             p.add_argument("--policy-symlink", type=Path, default=None)
         p.add_argument("--revoked-versions", default=None, help="Comma-separated revoked release versions")
         p.add_argument("--rollback-anchor", type=Path, default=None, help="Optional override/witness path to independent rollback anchor")
-        p.add_argument("--lock-timeout", type=float, default=30.0)
+        if cname != "preview":
+            p.add_argument("--lock-timeout", type=float, default=30.0)
         p.add_argument("--now", default=None)
         if cname == "apply":
             p.add_argument("--dry-run", action="store_true")
-        if cname in ("propose", "accept"):
+        if cname in ("preview", "propose", "accept"):
             p.add_argument(
                 "--confirmed-domain",
                 action="append",
@@ -20812,6 +21047,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 help="Explicitly confirmed initial managed domain for first adoption (repeatable)",
             )
             p.add_argument("--is-readoption", action="store_true")
+        if cname == "preview":
+            p.add_argument("--bootstrap-root", type=Path, help="Independently trusted root for an empty or absent state-dir")
+            p.add_argument("--host-id", help="Host ID for first-adoption bootstrap preview")
+            p.add_argument("--host-key", help="Host ed25519 key for first-adoption bootstrap preview")
+            p.add_argument("--max-schema-version", type=int, default=None)
+            p.add_argument("--expected-supervisor", choices=sorted(ALLOWED_SUPERVISORS), default=None)
+            p.add_argument("--bootstrap-owner-key", action="append", default=[], help="Repeatable first-adoption owner key")
         if cname == "accept":
             p.add_argument("--record", type=Path, required=True, help="Signed approval record JSON file")
             p.add_argument("--display-confirmed", action="store_true")
@@ -21025,7 +21267,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(rep, sort_keys=True))
             return EXIT_OK
 
-        if args.cmd in ("verify", "apply", "propose", "accept", "hold-show", "hold-confirm", "hold-complete", "refresh"):
+        if args.cmd in ("verify", "apply", "preview", "propose", "accept", "hold-show", "hold-confirm", "hold-complete", "refresh"):
             if args.bundle is not None:
                 if args.bundle == "-":
                     raw_bundle = sys.stdin.buffer.read(MAX_BUNDLE_BYTES + 1)
@@ -21052,6 +21294,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                     lock_timeout=args.lock_timeout,
                     record_rejects=(args.cmd == "apply" and not is_dry),
                     now=_parse_cli_now(args.now),
+                )
+            elif args.cmd == "preview":
+                bootstrap_root = None
+                if args.bootstrap_root is not None:
+                    bootstrap_root = _read_cli_input_file_nonblocking(
+                        args.bootstrap_root, max_bytes=_TUF.MAX_METADATA_BYTES, label="bootstrap root"
+                    )
+                rep = preview_release(
+                    args.state_dir,
+                    release_source=source,
+                    is_bundle=is_bundle,
+                    revoked_versions=_parse_revoked_versions(args.revoked_versions),
+                    confirmed_domains=args.confirmed_domain,
+                    is_readoption=bool(args.is_readoption),
+                    rollback_anchor_path=args.rollback_anchor,
+                    now=_parse_cli_now(args.now),
+                    bootstrap_root_bytes=bootstrap_root,
+                    host_id=args.host_id,
+                    host_key=args.host_key,
+                    max_schema_version=args.max_schema_version,
+                    expected_supervisor=args.expected_supervisor,
+                    bootstrap_owner_keys=args.bootstrap_owner_key,
                 )
             elif args.cmd == "propose":
                 rep = propose_release(
