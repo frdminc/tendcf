@@ -17,8 +17,8 @@ into the root `AGENTS.md` (standing rules 1, 2, 4 and 5, the handoffs exception)
    lane, 2. Tiered review, 3. Docs freeze" (options O1, O2 and O4); O4 was
    subsequently retired globally across `tendcf` by operator ruling on
    2026-12-06 (see **Docs freeze (O4) — retired** below), while O1 and O2
-   remain in force. **O6 was
-   not chosen** and O5 (dogfood the gate) was not asked; neither is in force.
+   remain in force. **O6 was not chosen** and O5 (dogfood the gate) was not
+   asked; neither is in force.
    - **Tiered review (O2).** Operator ruling, 2026-11-14, B10 (record line
      L22): O2 is "tiered review (light for docs and spike notes, one frontier
      review for device code, two for root/trust-root/key/handshake code)".
@@ -94,24 +94,31 @@ into the root `AGENTS.md` (standing rules 1, 2, 4 and 5, the handoffs exception)
      operator's ruling O1**, and "in force as lead practice until djbclark
      rules otherwise" (operator ruling, 2026-11-14, PR 62 round-2 review, L64):
      a spike workflow runs with `permissions: contents: read` and no secrets.
-   - **Docs freeze (O4) — retired (operator ruling, 2026-12-06).** O4 (docs
-     freeze) is retired globally across `tendcf` and is no longer in force
-     (recorded in
+   - **Docs freeze (O4) — retired (operator ruling, 2026-12-06).** Recorded
+     operative wording in
      [frdminc/tendcf#167](https://github.com/frdminc/tendcf/issues/167#issuecomment-7483932016)
      and
-     [issuecomment-7534808383](https://github.com/frdminc/tendcf/issues/167#issuecomment-7534808383);
-     see `docs/review-2026-11-13/14-synthesis-and-rulings.md` B10). New design
-     documents and new design sections no longer require a prior spike or a
-     per-piece operator lift, and the 2026-11-20 per-piece sunset and
-     associated lead lift reading are superseded.
-     **Unchanged:** O1 (spike lane), O2 (tiered review, including Q2
-     light-reviewer eligibility, L64 limits (a) to (d), and the
-     two-frontier-review + adversary design-ruling tier below), and the
-     non-blocking anti-drift preference for errata and schema over unnecessary
-     new prose (`docs/review-2026-11-13/13-premortem-and-ideas.md` A(i) items
-     1 and 8).
+     [issuecomment-7534808383](https://github.com/frdminc/tendcf/issues/167#issuecomment-7534808383)
+     (see `docs/review-2026-11-13/14-synthesis-and-rulings.md` B10): "retire O4
+     (docs freeze) globally across `tendcf`".
+     Lead wording, **not the operator's words** (states consequences and keeps
+     existing rules unchanged): O4 is no longer in force; new design documents
+     and new design sections no longer require a prior spike or a per-piece
+     operator lift, and the 2026-11-20 per-piece sunset and associated lead
+     lift reading are superseded.
+     **Unchanged:** O1 (spike lane), O2 (tiered review, with Q2 light-reviewer
+     eligibility), the L64 limits (a) to (d), the two-frontier-review
+     design-ruling tier below, and the adversary round where the current ADE
+     workflow calls for it.
+     **Lead preference carried over from the superseded O4 reading** (not part
+     of the ruling): prefer errata and schema over new prose (addressing the
+     spec-first and review-bottleneck concerns noted in
+     `docs/review-2026-11-13/13-premortem-and-ideas.md` A(i) items 1 and 8).
      *(History: adopted 2026-11-14 under B10; clarified with a per-piece
-     sunset on 2026-11-20 under "1. Clarify + sunset"; retired globally on
+     sunset on 2026-11-20 under "1. Clarify + sunset" after the operator noted
+     "Lets discuss the docs-freeze rule in general. It still being in place may
+     be a bug." — prior full text preserved at git commit
+     `02909ab86c72faf117d129c27ee0f21e17af01b6`; retired globally on
      2026-12-06.)*
    - A PR that needs a frontier review gets it before merge. `docs/handoffs/`
      commits are not PRs and keep the push-in-place exception above. Try the

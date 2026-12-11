@@ -163,10 +163,10 @@ path cannot preserve these checks, hold the review and report the missing check.
      runs as root on the daily-driver Mac and never on pastebin, touches no
      real secrets or keys used elsewhere, and its workflow runs with
      `permissions: contents: read` and no secrets.
-   - **Docs freeze (O4) — retired (2026-12-06):** retired globally across
-     `tendcf` (O1 spike lane, O2 tiered review, and the non-blocking preference
-     for errata and schema remain unchanged; full text in
-     `docs/agents/review-rule-3.md`).
+   - **Docs freeze (O4) — retired (operator ruling, 2026-12-06):** O4 is no
+     longer in force across `tendcf` (O1 spike lane, O2 tiered review, and the
+     lead preference for errata and schema over new prose remain unchanged;
+     full text in `docs/agents/review-rule-3.md`).
    - **Reviewers**, in order: Astra (`gpt-6-astra`, `high`), Fable (`high`),
      Gemini 4 Argon (`gemini-4-argon`, `high`; fallback only, on a fresh
      Google AI Pro subscription reading). Plan with
