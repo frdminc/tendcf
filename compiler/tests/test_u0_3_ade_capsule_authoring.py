@@ -30,7 +30,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
@@ -693,9 +693,10 @@ def _init_tendcf_mirror(repo: Path) -> tuple[str, str]:
 class _Pipeline:
     """Drives real Job A and real Job B'/B (`tools/release_pipeline.py`) with ephemeral test keys."""
 
-    def __init__(self, d: Path, ws: Any) -> None:
+    def __init__(self, d: Path, ws: Any, *, host_v11_facts: dict[str, Any] | None = None) -> None:
         self.d = d
         self.ws = ws
+        self.host_v11_facts = host_v11_facts
         self.rev, self.tree = _init_tendcf_mirror(d / "tendcf-git")
         self.root1_s, root1_k = _mk_signer(bytes([0x61] * 32))
         self.root2_s, root2_k = _mk_signer(bytes([0x62] * 32))
@@ -748,9 +749,12 @@ class _Pipeline:
         path.write_bytes(_sign_jcs_doc(doc, self.cer_s))
         return path
 
-    def release(self, n: int, life: SignedLifecycle) -> None:
+    def release(self, n: int, life: SignedLifecycle, *, prepare: Callable[[Any, str, str], None] | None = None) -> None:
         ws = self.ws
-        cap.select_release(ws, n, tendcf_rev=self.rev, tendcf_tree=self.tree)
+        if prepare is None:
+            cap.select_release(ws, n, tendcf_rev=self.rev, tendcf_tree=self.tree)
+        else:
+            prepare(ws, self.rev, self.tree)
         head = f"{n}2" * 20
         head_tree = f"{n}4" * 20
         merge = f"{n}3" * 20
@@ -809,6 +813,8 @@ class _Pipeline:
             "expected_job_a_run_id": ja_run,
             "now": NOW,
         }
+        if self.host_v11_facts is not None:
+            common["host_v11_facts"] = self.host_v11_facts
         if self.prev_version == 0:
             common["first_release_bootstrap_path"] = bootstrap
             common["expected_bootstrap_run_id"] = bp_run
@@ -937,6 +943,70 @@ def test_d0_signed_releases_are_versioned_tree_bound_and_gate5_demands_opt_in(li
     assert 2 in life.unmarked_refusals
     assert "privileged_hunks_or_policy_tree_changed" in life.unmarked_refusals[2]
     assert 3 in life.unmarked_refusals
+
+
+def test_d0b_gate5_ordinary_file_change_needs_no_marker_but_capsule_symlink_does(tmp_path: Path) -> None:
+    """Gate 5 with a canonical synthetic home and matching authenticated v11 host facts.
+
+    Holding the policy tree, the helper file and every other artifact fixed, an ordinary user-scope file
+    (`.local/libexec/*`) added under the canonical `/Users/<owner>` home passes with NO ceremony marker,
+    while adding the capsule `.claude/*` symlinks on top is refused as a privileged hunk (until a marker admits it).
+    """
+    d = tmp_path.resolve()
+    owner = "capsuleowner"
+    synthetic_home = f"/Users/{owner}"  # a string only: Job A/B' never touch the filesystem for it
+    host = cap.CapsuleHost(host_key=HOST_KEY, owner=owner, group=CUR_GROUP, home=synthetic_home)
+    ws = cap.build_ops_workspace(
+        d / "ops", host=host, owner_key=OWNER_KEY, policy_sha=cap.policy_tree_sha256(), with_public=False
+    )
+    facts = {HOST_KEY: {"user_homes": {owner: {"home": synthetic_home, "uid": 501}}, "extra_state_dirs": []}}
+    life = SignedLifecycle(workdir=d, ws=ws)
+
+    def release1_tombstones(w: Any, rev: str, tree: str) -> None:
+        cap.select_release(w, 1, tendcf_rev=rev, tendcf_tree=tree)
+
+    def release2_plus_helper_file(w: Any, rev: str, tree: str) -> None:
+        # Release-1 body plus exactly one ordinary file under `.local/libexec`; nothing privileged changes.
+        cap.select_release(w, 1, tendcf_rev=rev, tendcf_tree=tree)
+        (w.private_dir / "blobs").mkdir(parents=True, exist_ok=True)
+        (w.private_dir / cap.HELPER_BLOB_REL).write_bytes(cap.HELPER_BYTES)
+        helper = "files:\n" + cap._entry_yaml(
+            "files",
+            state="present",
+            domain=cap.DOMAIN,
+            bundle=cap.BUNDLE,
+            home_path=cap.HELPER_REL,
+            extra=f'mode: "0755"\nsource: {cap.HELPER_BLOB_REL}\nconflict_policy: refuse',
+            host_id=w.host.host_id,
+        )
+        scope = w.private_dir / "user-scope.yml"
+        scope.write_text(scope.read_text(encoding="utf-8") + helper + "\n", encoding="utf-8")
+
+    def release3_capsule_symlinks(w: Any, rev: str, tree: str) -> None:
+        # Same helper file and policy; the capsule tree and its two `.claude/*` symlinks are now added.
+        cap.select_release(w, 2, tendcf_rev=rev, tendcf_tree=tree)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.delenv("TENDCF_DIR", raising=False)
+        pipe = _Pipeline(d, ws, host_v11_facts=facts)
+        pipe.release(1, life, prepare=release1_tombstones)
+        pipe.release(2, life, prepare=release2_plus_helper_file)
+        pipe.release(3, life, prepare=release3_capsule_symlinks)
+
+    # The ordinary-file release never needed a ceremony marker; the symlink release did.
+    assert 2 not in life.unmarked_refusals, life.unmarked_refusals.get(2)
+    assert 3 in life.unmarked_refusals
+    assert "privileged_hunks_or_policy_tree_changed" in life.unmarked_refusals[3]
+    # Helper and policy really were held fixed across the two releases under test.
+    goal2, goal3 = life.goals[2], life.goals[3]
+    helper_abs = host.abs_path(cap.HELPER_REL)
+    assert _ade_entries(goal2)["file"][helper_abs] == _ade_entries(goal3)["file"][helper_abs]
+    others = lambda g: {k: v for k, v in g["domains"].items() if k != cap.DOMAIN}  # noqa: E731
+    assert others(goal2) == others(goal3), "policy and every other domain must be identical across the pair"
+    # The only privileged difference: both `.claude/*` symlinks are tombstones in release 2, tree-bound in release 3.
+    for rel in (cap.SKILL_LINK_REL, cap.HOOK_LINK_REL):
+        assert _ade_entries(goal2)["symlink"][host.abs_path(rel)] == {"state": "absent"}
+        assert "target" in _ade_entries(goal3)["symlink"][host.abs_path(rel)]
 
 
 class _Device:
@@ -1109,6 +1179,9 @@ def test_d1_isolated_verify_and_apply_dry_run_leave_no_persistent_change_in_moni
     assert not (init_names & set(PROMOTION_NAMES)), init_names
     assert not any((state / "gen").iterdir()), "init must leave gen/ empty"
     state_rel = os.fspath(state.relative_to(life.workdir))
+    # Scratch-state evidence: the documented `lock` file is the only allowed effect; any stray file/dir
+    # left in `state/` or its subdirectories (e.g. `staging/`) by `verify` / `apply --dry-run` must fail.
+    state_baseline = _tree_snapshot(state, exclude=("lock",))
 
     def monitored() -> dict[str, Any]:
         return _tree_snapshot(life.workdir, exclude=(state_rel,))
@@ -1119,6 +1192,7 @@ def test_d1_isolated_verify_and_apply_dry_run_leave_no_persistent_change_in_moni
         assert names <= init_names | {"lock"}, f"{label}: unexpected scratch-state entries {names - init_names}"
         assert not any((state / "gen").iterdir()), f"{label}: gen/ was populated (a generation was promoted)"
         assert not any(tmpdir.iterdir()), f"{label}: TMPDIR not clean: {sorted(p.name for p in tmpdir.iterdir())}"
+        assert _tree_snapshot(state, exclude=("lock",)) == state_baseline, f"{label}: scratch state tree changed"
 
     baseline = monitored()
     assert home.name in {p.name for p in life.workdir.iterdir()}  # the home is inside the monitored fixture
@@ -1186,6 +1260,9 @@ def test_d2_vm_style_lifecycle_handoff_install_idempotence_and_signed_removal(li
 
     # ---- Release 1: imperative-installer G-6 handoff (tombstones release the takeover + retired links).
     dev.adopt(1, first=True)
+    # Unrelated links must survive the adoption with their exact original targets before any writer control runs.
+    assert os.readlink(legacy["paseo"]) == os.fspath(paseo_target)
+    assert os.readlink(legacy["still_imperative"]) == os.fspath(checkout / cap.IMPERATIVE_LINKS[cap.STILL_IMPERATIVE_REL])
     _assert_released_stay_absent(home, cap.RELEASED_AT_TRANSITION, "after R1")
     assert _tree_snapshot(checkout) == checkout_before, "tombstones must remove links, never the checkout"
     assert legacy["unmanaged"].read_bytes() == unmanaged_before

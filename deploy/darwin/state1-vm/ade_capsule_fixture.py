@@ -102,6 +102,9 @@ _GIT_ENV_FIXED = {
     "GIT_COMMITTER_EMAIL": "test@example.invalid",
     "GIT_AUTHOR_DATE": "2026-12-02T12:00:00Z",
     "GIT_COMMITTER_DATE": "2026-12-02T12:00:00Z",
+    # Hermetic: ignore host/system/global config so e.g. `commit.gpgSign=true` never breaks commits.
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
 }
 
 
@@ -483,16 +486,16 @@ def build_ops_workspace(
         textwrap.dedent(
             f"""\
             hosts:
-              - host: {host.host_id}
+              - host: {json.dumps(host.host_id)}
                 platform: macos
                 supervisor: launchd
-                host_key: "{host.host_key}"
+                host_key: {json.dumps(host.host_key)}
                 device_trust: device-trust.json
                 users:
                   primary:
-                    owner: {host.owner}
-                    group: {host.group}
-                    home: {host.home}
+                    owner: {json.dumps(host.owner)}
+                    group: {json.dumps(host.group)}
+                    home: {json.dumps(host.home)}
             """
         ),
         encoding="utf-8",
@@ -536,13 +539,16 @@ def select_release(
     site only declares the comprehensive domain; the caller caches that repo into
     `ws.input_cache`. Returns the foreign pin when one was written, else `None`.
     """
-    _clear_payload(ws.private_dir)
-    user_scope = ws.private_dir / "user-scope.yml"
+    if release not in RELEASES:
+        raise CapsuleFixtureError(f"unknown capsule release {release!r}; expected one of {RELEASES}")
     if foreign_recipe:
         if release != 2:
             raise CapsuleFixtureError("foreign recipe mode only carries the release-2 capsule body")
         if ws.public_dir is None:
             raise CapsuleFixtureError("foreign recipe mode needs a workspace built with with_public=True")
+    _clear_payload(ws.private_dir)
+    user_scope = ws.private_dir / "user-scope.yml"
+    if foreign_recipe:
         user_scope.write_text(private_foreign_declaration_yaml(), encoding="utf-8")
         write_capsule_payload(ws.public_dir)
         (ws.public_dir / "user-scope.yml").write_text(
