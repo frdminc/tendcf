@@ -17127,13 +17127,16 @@ def _validate_staging_dir_candidate(
                 os.close(pfd)
             if not os.access(os.fspath(parent), os.W_OK | os.X_OK):
                 return None
-            if not create and not os.path.lexists(os.fspath(cand)):
-                return parent_res / cand.name
-            # R28 M3: Set 0o700 ONLY on creation; if `cand` already exists, validate it WITHOUT chmodding!
-            try:
-                os.mkdir(os.fspath(cand), 0o700)
-            except FileExistsError:
-                pass
+            if not create:
+                # Planning mode is strictly inspection-only: never `mkdir`, even after an existence check.
+                if not os.path.lexists(os.fspath(cand)):
+                    return parent_res / cand.name
+            else:
+                # R28 M3: Set 0o700 ONLY on creation; if `cand` already exists, validate it WITHOUT chmodding!
+                try:
+                    os.mkdir(os.fspath(cand), 0o700)
+                except FileExistsError:
+                    pass
             cfd = _open_dir_walk_fd(
                 cand,
                 label="run staging root",
@@ -17176,6 +17179,74 @@ def _validate_staging_dir_candidate(
         return None
 
 
+def _planned_tmp_dirs() -> list[Path]:
+    """Temp-dir candidates discovered by INSPECTION ONLY (Astra #171 R2 P2).
+
+    `tempfile.gettempdir()` on a cold cache opens, writes and unlinks a probe file in a candidate directory,
+    so planning must never call it. Order mirrors CPython's search: an already-cached value (no probe),
+    `TMPDIR`/`TEMP`/`TMP`, then `/tmp` and `/var/tmp`.
+    """
+    out: list[Path] = []
+    cached = getattr(tempfile, "tempdir", None)
+    if isinstance(cached, str) and cached:
+        out.append(Path(cached))
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        val = os.environ.get(var)
+        if val and os.path.isabs(val):
+            out.append(Path(val))
+    out.extend((Path("/tmp"), Path("/var/tmp")))
+    seen: set[str] = set()
+    uniq: list[Path] = []
+    for pth in out:
+        if os.fspath(pth) not in seen:
+            seen.add(os.fspath(pth))
+            uniq.append(pth)
+    return uniq
+
+
+def _run_staging_candidates(
+    *,
+    abs_proj: Path | None,
+    abs_pol: Path | None,
+    planning: bool,
+) -> list[tuple[Path, bool]]:
+    """Ordered `(candidate, create_leaf)` staging roots; `planning=True` uses only read-only temp discovery."""
+    euid = os.geteuid()
+    candidates: list[tuple[Path, bool]] = []
+
+    def _tmp_entries() -> list[tuple[Path, bool]]:
+        if planning:
+            return [(d, False) for d in _planned_tmp_dirs()]
+        return [(Path(tempfile.gettempdir()), False)]
+
+    if euid == 0:
+        # Privileged runs MUST prefer dedicated private staging children (NEVER 01777 /tmp, NEVER chmod existing /run/tendcf)!
+        for rt_parent in _PRIVILEGED_RUN_STAGING_PARENTS:
+            svc_dir = rt_parent / "tendcf"
+            if svc_dir.is_dir():
+                candidates.append((svc_dir / ".run-staging", True))
+            candidates.append((rt_parent / "tendcf-run-staging", True))
+        if abs_proj is not None:
+            candidates.append((abs_proj.parent / ".tendcf-run-staging", True))
+        if abs_pol is not None:
+            candidates.append((abs_pol.parent / ".tendcf-run-staging", True))
+        candidates.extend(_tmp_entries())
+    else:
+        candidates.extend(_tmp_entries())
+        if abs_proj is not None:
+            candidates.append((abs_proj.parent / ".tendcf-run-staging", True))
+        candidates.append((Path("/tmp"), False))
+        candidates.append((Path("/var/tmp"), False))
+    seen: set[tuple[str, bool]] = set()
+    uniq: list[tuple[Path, bool]] = []
+    for cand, create_leaf in candidates:
+        key = (os.fspath(cand), create_leaf)
+        if key not in seen:
+            seen.add(key)
+            uniq.append((cand, create_leaf))
+    return uniq
+
+
 def _pick_private_run_temp_root(
     abs_state: Path,
     *,
@@ -17202,33 +17273,8 @@ def _pick_private_run_temp_root(
             )
         return validated
 
-    euid = os.geteuid()
-    candidates: list[tuple[Path, bool]] = []
-    if euid == 0:
-        # Privileged runs MUST prefer dedicated private staging children (NEVER 01777 /tmp, NEVER chmod existing /run/tendcf)!
-        for rt_parent in _PRIVILEGED_RUN_STAGING_PARENTS:
-            svc_dir = rt_parent / "tendcf"
-            if svc_dir.is_dir():
-                candidates.append((svc_dir / ".run-staging", True))
-            candidates.append((rt_parent / "tendcf-run-staging", True))
-        if abs_proj is not None:
-            candidates.append((abs_proj.parent / ".tendcf-run-staging", True))
-        if abs_pol is not None:
-            candidates.append((abs_pol.parent / ".tendcf-run-staging", True))
-        candidates.append((Path(tempfile.gettempdir()), False))
-    else:
-        candidates.append((Path(tempfile.gettempdir()), False))
-        if abs_proj is not None:
-            candidates.append((abs_proj.parent / ".tendcf-run-staging", True))
-        candidates.append((Path("/tmp"), False))
-        candidates.append((Path("/var/tmp"), False))
-
-    seen: set[tuple[str, bool]] = set()
+    candidates = _run_staging_candidates(abs_proj=abs_proj, abs_pol=abs_pol, planning=not create)
     for cand, create_leaf in candidates:
-        key = (os.fspath(cand), create_leaf)
-        if key in seen:
-            continue
-        seen.add(key)
         validated = _validate_staging_dir_candidate(
             cand, state_res=state_res, create_leaf=create_leaf, create=create, rename_stable=rename_stable
         )
@@ -18774,8 +18820,11 @@ def _read_darwin_fd_statfs(fd: int) -> tuple[str, int] | None:
         import platform
 
         libc = ctypes.CDLL(None, use_errno=True)
+        # The decoder below is the 64-bit-inode `struct statfs` layout. On x86_64 only `fstatfs$INODE64` returns
+        # it (unsuffixed `fstatfs` is the legacy 32-bit-inode ABI), so a missing symbol fails closed rather than
+        # decoding the wrong layout. On arm64 plain `fstatfs` already uses the 64-bit-inode layout.
         fn_name = "fstatfs$INODE64" if platform.machine() in ("x86_64", "amd64") else "fstatfs"
-        fn = getattr(libc, fn_name, None) or getattr(libc, "fstatfs", None)
+        fn = getattr(libc, fn_name, None)
         if fn is None:
             return None
         fn.argtypes = [ctypes.c_int, ctypes.c_void_p]
@@ -19164,26 +19213,78 @@ def _assert_dir_ancestry_outside_roots(
     roots: Sequence[tuple[Path | None, str]],
     *,
     raw_dest: str,
+    pinned_identities: Sequence[tuple[os.stat_result, str]] = (),
 ) -> None:
     """Refuse when ANY protected root's `(st_dev, st_ino)` is in the destination directory's ancestry (root included).
 
     Identity based, so a nested private directory below a protected root is refused even when its pathname
-    spelling (case, Unicode form, alias) defeats lexical prefix checks (Astra #171 P1). A root that does not
-    exist yet cannot contain anything and is skipped.
+    spelling (case, Unicode form, alias) defeats lexical prefix checks (Astra #171 P1). Only `ENOENT` /
+    `ENOTDIR` count as "root absent" (an absent root cannot contain anything); any other stat error (`EIO`,
+    `EACCES`, `ELOOP`, ...) is indeterminate and refuses fail-closed. `pinned_identities` are already-pinned
+    `os.stat_result`s (e.g. the verified state_dir) compared against the whole chain without re-resolving a path.
     """
     held = set(ancestry)
+    for pst, pdesc in pinned_identities:
+        if (pst.st_dev, pst.st_ino) in held:
+            raise DeviceValidateError(
+                f"REFUSED: simulate-json destination {raw_dest} must stay outside {pdesc} (directory identity match)",
+                code="unsafe_simulate_json_path",
+            )
     for root, desc in roots:
         if root is None:
             continue
         try:
             rst = os.stat(os.fspath(root))
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             continue
+        except OSError as exc:
+            raise DeviceValidateError(
+                f"REFUSED: cannot determine whether simulate-json destination {raw_dest} is outside {desc} {root}: {exc}",
+                code="unsafe_simulate_json_path",
+            ) from exc
         if (rst.st_dev, rst.st_ino) in held:
             raise DeviceValidateError(
                 f"REFUSED: simulate-json destination {raw_dest} must stay outside {desc} {root} (directory identity match)",
                 code="unsafe_simulate_json_path",
             )
+
+
+def _assert_dest_leaf_not_planned_staging_leaf(
+    raw_dest: str,
+    *,
+    dest_st: os.stat_result,
+    dest_leaf: str,
+    planned: Sequence[Path],
+) -> None:
+    """Refuse a destination whose parent identity and equivalent basename equal a PLANNED staging namespace/root leaf.
+
+    Compares `(parent st_dev, st_ino)` plus the NFC/case-folded basename (`_fold_protected_fs_name`, the same
+    equivalence used for reserved leaves), so it works before the namespace (or even the staging root) exists.
+    A parent that does not exist (`ENOENT`/`ENOTDIR`) cannot hold the destination's parent and is skipped;
+    other stat errors are indeterminate and refuse fail-closed.
+    """
+    leaf_fold = _fold_protected_fs_name(dest_leaf)
+    for ns in planned:
+        for planned_leaf in (ns, ns.parent):
+            try:
+                pst = os.stat(os.fspath(planned_leaf.parent))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as exc:
+                raise DeviceValidateError(
+                    f"REFUSED: cannot inspect planned run staging location {planned_leaf.parent}: {exc}",
+                    code="unsafe_simulate_json_path",
+                ) from exc
+            if (
+                pst.st_dev == dest_st.st_dev
+                and pst.st_ino == dest_st.st_ino
+                and _fold_protected_fs_name(planned_leaf.name) == leaf_fold
+            ):
+                raise DeviceValidateError(
+                    f"REFUSED: simulate-json destination {raw_dest} would occupy the planned run staging location "
+                    f"{planned_leaf} (reserved before it exists)",
+                    code="unsafe_simulate_json_path",
+                )
 
 
 def _assert_dir_fd_effectively_writable(dir_fd: int, st: os.stat_result, *, label: str) -> None:
@@ -19212,6 +19313,111 @@ def _assert_dir_fd_effectively_writable(dir_fd: int, st: os.stat_result, *, labe
         )
 
 
+# Darwin `<sys/acl.h>`: `ACL_TYPE_EXTENDED` selects the extended (NFSv4-style) ACL of a file object.
+_DARWIN_ACL_TYPE_EXTENDED = 0x00000100
+_DARWIN_ACL_TEXT_HEADER = "!#acl 1"
+
+
+def _probe_darwin_fd_acl_text(fd: int) -> str | None:
+    """Extended-ACL text of an opened directory fd on Darwin, or `None` when it has no extended ACL.
+
+    `acl_get_fd_np(fd, ACL_TYPE_EXTENDED)` returning NULL with `ENOENT` means "no ACL". Any other failure, a
+    missing libc symbol or an `acl_to_text` failure raises `DeviceValidateError` (fail closed); the ACL object
+    and the text buffer are always released with `acl_free`. Seam for deterministic tests.
+    """
+    import ctypes
+
+    def _closed(msg: str) -> DeviceValidateError:
+        return DeviceValidateError(
+            f"REFUSED: cannot establish that a directory on the child report path has no third-party ACL grant: {msg}",
+            code="unsafe_simulate_json_path",
+        )
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        get_fd = getattr(libc, "acl_get_fd_np", None)
+        to_text = getattr(libc, "acl_to_text", None)
+        free = getattr(libc, "acl_free", None)
+    except (OSError, ImportError) as exc:
+        raise _closed(f"libc unavailable ({exc})") from exc
+    if get_fd is None or to_text is None or free is None:
+        raise _closed("ACL libc symbols are unavailable")
+    get_fd.argtypes = [ctypes.c_int, ctypes.c_int]
+    get_fd.restype = ctypes.c_void_p
+    to_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    to_text.restype = ctypes.c_void_p
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    acl = get_fd(fd, _DARWIN_ACL_TYPE_EXTENDED)
+    if not acl:
+        err = ctypes.get_errno()
+        if err == errno.ENOENT:
+            return None
+        raise _closed(f"acl_get_fd_np failed (errno {err})")
+    try:
+        text_ptr = to_text(acl, None)
+        if not text_ptr:
+            raise _closed("acl_to_text failed")
+        try:
+            return ctypes.string_at(text_ptr).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _closed("ACL text is not valid UTF-8") from exc
+        finally:
+            free(text_ptr)
+    finally:
+        free(acl)
+
+
+def _assert_dir_fd_no_third_party_acl(fd: int, *, label: str) -> None:
+    """On Darwin refuse a directory whose extended ACL could grant anyone rename/create/delete rights.
+
+    Astra #171 R2 P1: mode bits and ownership do not bound ACL grants (`delete_child`, `add_file`, inherited
+    `file_inherit` entries, ...), so the unrenameable-ancestry proof must also exclude ACL `allow` entries. Only
+    explicit `deny` entries are tolerated (standard protection ACLs such as `everyone deny delete` on home
+    directories only RESTRICT access). Any `allow` entry, malformed text or probe failure refuses. No-op off
+    Darwin.
+    """
+    if sys.platform != "darwin":
+        return
+    text = _probe_darwin_fd_acl_text(fd)
+    if text is None:
+        return
+
+    def _bad(why: str) -> DeviceValidateError:
+        return DeviceValidateError(
+            f"REFUSED: ancestor directory of {label} has an extended ACL that is not deny-only ({why}); "
+            "the report path could be renamed or replaced while the child runs",
+            code="unsafe_simulate_json_path",
+        )
+
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != _DARWIN_ACL_TEXT_HEADER:
+        raise _bad("unrecognized ACL text header")
+    for raw in lines[1:]:
+        line = raw.strip()
+        if not line:
+            continue
+        head_perms = line.rsplit(":", 1)
+        if len(head_perms) != 2:
+            raise _bad(f"malformed ACL entry {line!r}")
+        head, perms = head_perms
+        ident_action = head.rsplit(":", 1)
+        if len(ident_action) != 2:
+            raise _bad(f"malformed ACL entry {line!r}")
+        ident, action = ident_action
+        kind = ident.split(":", 1)[0]
+        tokens = perms.split(",")
+        if (
+            kind not in ("user", "group")
+            or action not in ("allow", "deny")
+            or not all(t and t.isascii() and t.replace("_", "").isalpha() and t == t.lower() for t in tokens)
+        ):
+            raise _bad(f"malformed ACL entry {line!r}")
+        if action == "allow":
+            raise _bad(f"allow entry {line!r}")
+
+
 def _assert_dir_ancestry_rename_protected(dir_fd: int, *, label: str) -> None:
     """Prove no unprivileged third party can rename any component on the path from `/` to `dir_fd`.
 
@@ -19228,7 +19434,9 @@ def _assert_dir_ancestry_rename_protected(dir_fd: int, *, label: str) -> None:
     Entries below the starting directory are assumed to belong to this process (the staging namespace, run
     and report directories are created `0700` by us and verified separately). A non-sticky group/world
     writable ancestor, or a foreign-owned one, is refused. Safe sticky `/tmp` (root-owned `1777` holding our
-    `0700` child) is accepted. Not modelled: POSIX/NFSv4 ACL grants beyond the mode bits.
+    `0700` child) is accepted. On Darwin every directory on the chain additionally must carry no extended ACL
+    `allow` entry (`_assert_dir_fd_no_third_party_acl`), because ACLs can grant rename/create/delete beyond the
+    mode bits (Astra #171 R2 P1). Linux POSIX ACLs are not modelled.
     """
     euid = os.geteuid()
     trusted = (0, euid)
@@ -19257,6 +19465,7 @@ def _assert_dir_ancestry_rename_protected(dir_fd: int, *, label: str) -> None:
                     f"(mode=0o{mode:o}); the report path could be renamed while the child runs",
                     code="unsafe_simulate_json_path",
                 )
+            _assert_dir_fd_no_third_party_acl(cur, label=label)
             try:
                 parent = os.open("..", flags, dir_fd=cur)
             except OSError as exc:
@@ -19284,25 +19493,46 @@ def _assert_dir_ancestry_rename_protected(dir_fd: int, *, label: str) -> None:
         os.close(cur)
 
 
-def _plan_run_staging_ns_path(
+def _plan_run_staging_ns_paths(
     abs_state: Path,
     *,
     abs_proj: Path | None,
     abs_pol: Path | None,
     rename_stable: bool,
-) -> Path:
-    """Path of the per-UID run staging namespace that a launch WOULD use, computed WITHOUT creating anything.
+) -> list[Path]:
+    """Paths of the per-UID run staging namespace(s) a launch WOULD use, computed by INSPECTION ONLY.
 
     Used to exclude `--simulate-json` destinations before the approval store is opened (Astra #171 P1:
-    a destination inside an existing staging namespace must be refused before directory-loss handling can
-    void the rollback witness). Raises the selection's own `DeviceValidateError` when no trusted staging root
-    (with rename-stable ancestry) exists, so the launch is refused BEFORE the store is opened rather than
-    after.
+    a destination inside, or equal to, the staging namespace must be refused before directory-loss handling
+    can void the rollback witness). Creates nothing and never calls `tempfile.gettempdir()` (cold-cache probe
+    write). The namespace may not exist yet; callers reserve its name by parent identity.
+
+    An explicit `TENDCF_RUN_STAGING_ROOT` yields exactly its namespace (the selection's own
+    `DeviceValidateError` propagates when it is unusable, so the launch is refused BEFORE the store opens).
+    Otherwise EVERY candidate root that validates is returned, so the namespace the later real selection
+    (which may probe differently) picks is always covered.
     """
-    root = _pick_private_run_temp_root(
-        abs_state, abs_proj=abs_proj, abs_pol=abs_pol, create=False, rename_stable=rename_stable
-    )
-    return root / f"{_RUN_STAGING_NS_PREFIX}{os.geteuid()}"
+    ns_name = f"{_RUN_STAGING_NS_PREFIX}{os.geteuid()}"
+    if os.environ.get("TENDCF_RUN_STAGING_ROOT", "").strip():
+        root = _pick_private_run_temp_root(
+            abs_state, abs_proj=abs_proj, abs_pol=abs_pol, create=False, rename_stable=rename_stable
+        )
+        return [root / ns_name]
+    state_res = Path(os.path.realpath(os.fspath(abs_state)))
+    out: list[Path] = []
+    for cand, create_leaf in _run_staging_candidates(abs_proj=abs_proj, abs_pol=abs_pol, planning=True):
+        validated = _validate_staging_dir_candidate(
+            cand, state_res=state_res, create_leaf=create_leaf, create=False, rename_stable=rename_stable
+        )
+        if validated is not None and (validated / ns_name) not in out:
+            out.append(validated / ns_name)
+    if not out:
+        raise DeviceValidateError(
+            "REFUSED: cannot locate a trusted private staging root outside state_dir "
+            "(ensure /run/tendcf/.run-staging or /run/tendcf-run-staging or output parent is trusted/writable, or set TENDCF_RUN_STAGING_ROOT)",
+            code="integrity_error",
+        )
+    return out
 
 
 def _open_and_validate_simulate_json_dest(
@@ -19315,10 +19545,16 @@ def _open_and_validate_simulate_json_dest(
     protected_anchor_paths: Sequence[Path] = (),
     protected_locator_paths: Sequence[Path] = (),
     protected_roots: Sequence[Path] = (),
-    protected_staging_ns: Path | None = None,
+    protected_staging_ns: Path | Sequence[Path] | None = None,
 ) -> tuple[int, os.stat_result, Path, str, Path]:
     """Open and validate `--simulate-json` destination parent/leaf BEFORE opening approval store or staging (Issue #169)."""
     dest_parent, dest_leaf = _validate_simulate_json_path_syntax(raw_dest)
+    if protected_staging_ns is None:
+        staging_ns_list: list[Path] = []
+    elif isinstance(protected_staging_ns, (str, os.PathLike)):
+        staging_ns_list = [Path(protected_staging_ns)]
+    else:
+        staging_ns_list = [Path(x) for x in protected_staging_ns]
     try:
         dest_dfd = _open_dir_walk_fd(
             dest_parent,
@@ -19352,9 +19588,17 @@ def _open_and_validate_simulate_json_dest(
                 (abs_state, "state_dir"),
                 *((r, "protected device root") for r in protected_roots),
                 (abs_pol, "policy_symlink target"),
-                (protected_staging_ns, "run staging namespace"),
+                *((ns, "run staging namespace") for ns in staging_ns_list),
             ],
             raw_dest=raw_dest,
+            pinned_identities=[(run_state_st, "pinned state_dir")],
+        )
+        # Astra #171 R2 P1: reserve the planned namespace (and staging root) LEAF by parent identity and
+        # filesystem-equivalent basename even when it does not exist yet, BEFORE the approval store opens.
+        # Otherwise a destination equal to the absent namespace leaf has no inode to compare, and store-open
+        # replay-loss handling could void the rollback witness before the namespace is created and refused.
+        _assert_dest_leaf_not_planned_staging_leaf(
+            raw_dest, dest_st=dest_st, dest_leaf=dest_leaf, planned=staging_ns_list
         )
 
         state_res = Path(os.path.realpath(os.fspath(abs_state)))
@@ -20517,7 +20761,7 @@ def run_converge(
                 if cfg.generations_root is not None:
                     protected_roots_pre.append(Path(cfg.generations_root))
                 # Astra #171 P1: exclude the staging namespace BEFORE `_open_approval_store` (no creation here).
-                planned_staging_ns_pre = _plan_run_staging_ns_path(
+                planned_staging_ns_pre = _plan_run_staging_ns_paths(
                     abs_state, abs_proj=abs_proj, abs_pol=abs_pol, rename_stable=True
                 )
                 (
