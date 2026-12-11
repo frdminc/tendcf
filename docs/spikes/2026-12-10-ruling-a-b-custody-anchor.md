@@ -73,7 +73,7 @@
 | Ruling | Proposed Recommendation | Alternatives | Governance & Staging Impact |
 | --- | --- | --- | --- |
 | **Ruling A** (Owner key custody) | **Branch A1: SE-wrapped Ed25519 helper** (`CryptoKit` SE `dataRepresentation` + `.biometryCurrentSet`; interactive check §5 pending) | **A1-alt:** USB token PIV Ed25519 (requires `§12` amendment) · **A2:** Native SE P-256 `sig_alg` · *Rejected:* `sudo-ask` | **A1 keeps `v11`** (Android `v12`, `nix-darwin` `v13+`), zero schema bump, proposed to satisfy `§12` Touch ID + `N3` once §5 and hardening pass. **A2** requires two-frontier schema review + `v12` bump (`v13+`/`v14+`). |
-| **Ruling B** (Rollback anchor) | **Option B1: Dedicated second APFS volume** (proposed `tmutil addexclusion`, checked by `_StrictFileRollbackAnchor`; `N4` drills pending) | **B2c:** External peer witness (breaks offline `U2`) · *Rejected:* Keychain (same `st_dev`), NVRAM (needs root) | **B1 reuses `_StrictFileRollbackAnchor`** + concise `map §12` erratum (including one-time admin volume creation); verify via full `N4` drills in `U1`/`U2`; proposed additive peer witness in Stage 9. |
+| **Ruling B** (Rollback anchor) | **Option B1: Dedicated second APFS volume** (filesystem separation checked by `_StrictFileRollbackAnchor`; proposed `tmutil addexclusion` verified separately; `N4` drills pending) | **B2c:** External peer witness (breaks offline `U2`) · *Rejected:* Keychain (same `st_dev`), NVRAM (needs root) | **B1 reuses `_StrictFileRollbackAnchor`** + concise `map §12` erratum (including one-time admin volume creation); verify via full `N4` drills in `U1`/`U2`; proposed additive peer witness in Stage 9. |
 
 ## 5. Remaining 5-Second Interactive Touch ID Verification (Needs Operator Finger)
 
