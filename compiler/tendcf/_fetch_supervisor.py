@@ -226,6 +226,7 @@ def _darwin_pgid_has_only_zombie_leader(pid: int) -> bool:
             capture_output=True,
             text=True,
             timeout=5.0,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -337,7 +338,7 @@ def _abort_process_group(
             if key.data not in _CHILD_READ_TAGS:
                 try:
                     sel.unregister(key.fileobj)
-                except Exception:
+                except (KeyError, OSError, ValueError):
                     pass
         while True:
             child_keys = [k for k in sel.get_map().values() if k.data in _CHILD_READ_TAGS]
@@ -353,7 +354,7 @@ def _abort_process_group(
                 if key.data not in _CHILD_READ_TAGS:
                     try:
                         sel.unregister(key.fileobj)
-                    except Exception:
+                    except (KeyError, OSError, ValueError):
                         pass
                     continue
                 try:
@@ -585,7 +586,7 @@ def run_supervised(
             )
             teardown_done = True
             return result
-        except BaseException as abort_exc:
+        except BaseException as abort_exc:  # noqa: BLE001  Abort failures must be returned to the caller as unconfirmed teardown.
             teardown_done = True
             return True, f"abort failed ({type(abort_exc).__name__}: {abort_exc})"
         finally:
@@ -618,7 +619,7 @@ def run_supervised(
             except OSError as exc:
                 try:
                     sel.unregister(key.fileobj)
-                except Exception:
+                except (KeyError, OSError, ValueError):
                     pass
                 read_error = (str(tag), exc)
                 break
@@ -629,7 +630,7 @@ def run_supervised(
                     cancelled = True
                 try:
                     sel.unregister(key.fileobj)
-                except Exception:
+                except (KeyError, OSError, ValueError):
                     pass
                 continue
             if tag == "out":
@@ -1000,7 +1001,7 @@ def run_supervised(
                     ),
                 }
         return {"ok": True, "rc": rc, "teardown_confirmed": True, "error": None}
-    except BaseException as exc:
+    except BaseException as exc:  # noqa: BLE001  Any supervisor failure must trigger child cleanup and an error result.
         primary = f"{label}: supervisor error ({type(exc).__name__}: {exc})"
         if teardown_failed_reason is not None:
             primary = _combine_errors(teardown_failed_reason, primary)
@@ -1112,7 +1113,7 @@ def main(argv: list[str] | None = None) -> int:
             result = run_supervised(
                 cfg, stdin_fd=stdin_fd, stdout_fd=stdout_fd, stderr_fd=stderr_fd
             )
-    except BaseException as exc:
+    except BaseException as exc:  # noqa: BLE001  The status pipe is the caller’s only failure channel.
         result = {
             "ok": False,
             "rc": None,

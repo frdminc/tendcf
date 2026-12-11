@@ -867,7 +867,7 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
                 now=NOW,
             )
             rel1 = d / "rel-1"
-            v1 = _cut_release(
+            _v1 = _cut_release(
                 rel1,
                 kr=kr,
                 trusted_root_bytes=kr["root_v1"],
@@ -1838,7 +1838,7 @@ class DeviceValidatorAndPushApplyTests(unittest.TestCase):
             import threading
 
             coord_started = threading.Event()
-            release_coord = threading.Event()
+            _release_coord = threading.Event()
             cleaner_finished = threading.Event()
             unregistered = st_stg / "staging" / "tendcf-apply-mid-register"
 

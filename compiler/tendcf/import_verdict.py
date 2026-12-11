@@ -39,7 +39,6 @@ import datetime
 import fcntl
 import hashlib
 import hmac
-import importlib.util
 import json
 import os
 import posixpath
@@ -47,7 +46,6 @@ import re
 import secrets
 import shutil
 import stat
-import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterator

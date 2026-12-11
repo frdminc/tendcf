@@ -670,7 +670,7 @@ def test_compile_host_bundle_name_length_overflow_refused(tmp_path: Path) -> Non
 
 
 def test_cli_workspace_auto_discovers_site_lock_and_substitutes_override(tmp_path: Path) -> None:
-    tendcf = _tendcf_root()
+    _tendcf = _tendcf_root()
     ops = tmp_path / "tendcf-ops"
     priv = ops / "tendcf-private-djbclark"
     _write_private_site(priv)

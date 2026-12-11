@@ -512,7 +512,7 @@ def main() -> int:
                 continue
             try:
                 body(Scenario(rec, workspace.root, name, boundary))
-            except Exception as exc:  # recorded as a failure of this scenario
+            except Exception as exc:  # noqa: BLE001  Record unexpected scenario errors as failed evidence.
                 if not rec.doc["scenarios"] or rec.doc["scenarios"][-1]["name"] != name:
                     rec.scenario(name, boundary)
                 rec.check("scenario ran to completion", None, f"{type(exc).__name__}: {exc}")
