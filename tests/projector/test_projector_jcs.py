@@ -80,10 +80,12 @@ class StdlibJcsFallbackTests(unittest.TestCase):
             with self.subTest(cp=cp):
                 self.assert_matches_reference(chr(cp))
 
-        # RFC 8785 §3.2.2 example string + U+007F (DEL, unescaped) + BMP/astral Unicode
+        # Mixed escaping string (original fixture): non-ASCII stays raw, a
+        # control char takes \u00xx, CR takes \r, quote/backslash escape,
+        # slash and apostrophe stay raw; plus U+007F (DEL, unescaped) + BMP/astral.
         self.assert_matches_reference(
-            "\u20ac$\u000f\nA'B\"\\\\\"/",
-            '"€$\\u000f\\nA\'B\\"\\\\\\\\\\"/"'.encode("utf-8"),
+            "\u00a7#\u0010\rZ'Q\"\\\\\"/",
+            '"§#\\u0010\\rZ\'Q\\"\\\\\\\\\\"/"'.encode("utf-8"),
         )
         self.assert_matches_reference("\x7f", b'"\x7f"')
         self.assert_matches_reference("日本語 😀 € café", '"日本語 😀 € café"'.encode("utf-8"))
@@ -97,15 +99,18 @@ class StdlibJcsFallbackTests(unittest.TestCase):
         expected = '{"\uD7FF":3,"\U00010000":2,"\uE000":1}'.encode("utf-8")
         self.assert_matches_reference(trap, expected)
 
-        # RFC 8785 §3.2.3 official sorting example
+        # Original sorting fixture covering the same classes as RFC 8785 §3.2.3:
+        # control, ASCII digit, C1 control, Latin-1, BMP symbol, astral (UTF-16
+        # surrogate D83D) and a BMP char above the surrogates (U+FB01), where
+        # UTF-16 order differs from code-point order.
         rfc_sort = {
-            "\u20ac": "Euro Sign",
-            "\r": "Carriage Return",
-            "1": "One",
-            "\u0080": "Control",
-            "\ufb33": "Hebrew Letter Dalet With Dagesh",
-            "\U0001f600": "Emoji: Grinning Face",
-            "\u00f6": "Latin Small Letter O With Diaeresis",
+            "\u2603": "Snowman",
+            "\t": "Character Tabulation",
+            "7": "Seven",
+            "\u0085": "Next Line",
+            "\ufb01": "Latin Small Ligature Fi",
+            "\U0001f680": "Rocket",
+            "\u00e9": "Latin Small Letter E With Acute",
         }
         got = self.proj._stdlib_jcs_dumps(rfc_sort)
         self.assert_matches_reference(rfc_sort)
@@ -113,7 +118,7 @@ class StdlibJcsFallbackTests(unittest.TestCase):
         keys_in_order = list(json.loads(got).keys())
         self.assertEqual(
             keys_in_order,
-            ["\r", "1", "\u0080", "\u00f6", "\u20ac", "\U0001f600", "\ufb33"],
+            ["\t", "7", "\u0085", "\u00e9", "\u2603", "\U0001f680", "\ufb01"],
         )
 
     def test_float_serialization_rfc8785_vectors(self) -> None:

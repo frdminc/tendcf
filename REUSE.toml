@@ -1,0 +1,104 @@
+# SPDX-FileCopyrightText: 2026 Freedom Included / Daniel Joseph Barnhart Clark
+# SPDX-License-Identifier: CC0-1.0
+#
+# REUSE 3.x licensing metadata for tendcf (https://reuse.software/spec-3.3/),
+# mirroring frdminc/fiefd (operator /steps 2026-12-10, frdminc/fiefd#2).
+# Any tracked path matched by no annotation below fails `reuse lint` (fail
+# closed), e.g. a new top-level directory or overlay/<new>/x (`*` does not
+# cross `/`). A file added at the root or anywhere inside a recursively listed
+# directory (for example compiler/vendor/x.py) silently inherits
+# GPL-3.0-or-later, so anyone vendoring or copying third-party material MUST
+# add its SPDX header, a `.license` sidecar, or an entry below. When several
+# annotations match a file, the last matching one applies; `closest` (the
+# default precedence) resolves copyright and license independently,
+# `override` ignores in-file notices entirely.
+
+version = 1
+
+[[annotations]]
+path = [
+  "*",
+  ".githooks/**",
+  ".github/**",
+  "compiler/**",
+  "deploy/**",
+  "docs/**",
+  "examples/**",
+  "overlay/*",
+  "plugins/**",
+  "policy/**",
+  "schema/**",
+  "tests/**",
+  "tools/**",
+]
+SPDX-FileCopyrightText = "2026 Freedom Included / Daniel Joseph Barnhart Clark"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+# Patches against upstream CFEngine core (GPL-3.0 only, with upstream's
+# OpenSSL/BerkeleyDB/PCRE2 linking permission; see overlay/README.md). Our
+# changes are offered upstream under core's own terms.
+[[annotations]]
+path = "overlay/core/**"
+SPDX-FileCopyrightText = [
+  "Northern.tech AS",
+  "2026 Freedom Included / Daniel Joseph Barnhart Clark",
+]
+SPDX-License-Identifier = "LicenseRef-CFEngine-core-GPL-3.0-only-linking"
+
+# Patches against upstream libntech (Apache-2.0).
+[[annotations]]
+path = "overlay/libntech/**"
+SPDX-FileCopyrightText = [
+  "Northern.tech AS",
+  "2026 Freedom Included / Daniel Joseph Barnhart Clark",
+]
+SPDX-License-Identifier = "Apache-2.0"
+
+# Trivial configuration with no creative content.
+[[annotations]]
+path = [".gitignore", ".ignore", ".mcp.json", "compiler/.gitignore"]
+SPDX-FileCopyrightText = "2026 Freedom Included / Daniel Joseph Barnhart Clark"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Docs whose prose quotes or mangles copyright-like text (mojibake `©`, quoted
+# third-party notices, "Copyright Assignment" prose) that REUSE would otherwise
+# read as this file's copyright notice. Most are frozen review/opinion records,
+# so the metadata is fixed here rather than by editing them.
+[[annotations]]
+path = [
+  "docs/architecture/master-implementation-plan-2026-12-10.md",
+  "docs/architecture/upstream-opinion-cfe4718-grok-4.6-2026-08-18.md",
+  "docs/architecture/upstream-opinion-p1p2-cursor-2026-08-17.md",
+  "docs/architecture/upstream-opinion-p1p2-fable-2026-08-17.md",
+  "docs/architecture/upstream-opinion-p1p2-grok-2026-08-17.md",
+  "docs/handoffs/HANDOFF_standalone-3fd9_simulate-json-three-prs_2026-10-08_fab1.md",
+  "docs/review-2026-11-13/10-peer-updates-and-trust.md",
+  "docs/review-2026-11-13/checks/v7-refetch.md",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Freedom Included / Daniel Joseph Barnhart Clark"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+# Pure-stdlib RFC 8785 fallbacks: `_jcs_write_float` and `_JCS_ESCAPE_MAP` are
+# adapted from trailofbits/rfc8785.py and cyberphone/json-canonicalization
+# (both Apache-2.0; see each file's Attribution comment); the escape table's
+# json-canonicalization source derives from CPython's json encoder (PSF-2.0).
+[[annotations]]
+path = ["tools/projector.py", "tools/audit_log.py"]
+SPDX-FileCopyrightText = [
+  "2026 Freedom Included / Daniel Joseph Barnhart Clark",
+  "Trail of Bits",
+  "2018 Anders Rundgren",
+  "2006-2019 WebPKI.org",
+  "2001-2024 Python Software Foundation",
+]
+SPDX-License-Identifier = "GPL-3.0-or-later AND Apache-2.0 AND PSF-2.0"
+
+# Review brief quoting a full cfengine/core patch (with upstream context) in §4.
+[[annotations]]
+path = "docs/architecture/UPSTREAM-CFE4734-REVIEW-BRIEF.md"
+SPDX-FileCopyrightText = [
+  "2026 Freedom Included / Daniel Joseph Barnhart Clark",
+  "Northern.tech AS",
+]
+SPDX-License-Identifier = "GPL-3.0-or-later AND LicenseRef-CFEngine-core-GPL-3.0-only-linking"

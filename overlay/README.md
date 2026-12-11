@@ -24,3 +24,14 @@ tools/overlay.py apply core --checkout <clean checkout at core.base>            
 Every file here is generated from a fork branch by `tools/overlay.py export`;
 edit the fork, re-export, commit. Hand-editing a `.patch` loses the
 provenance the `From` line carries, and `lint` will say so.
+
+## License
+
+The patches keep their upstream projects' licenses (recorded per path in the
+root [`REUSE.toml`](../REUSE.toml)): `core/*.patch` are `LicenseRef-CFEngine-core-GPL-3.0-only-linking` (full text in `LICENSES/`), which is
+cfengine/core's GPL version 3 with its explicit permission to link with
+OpenSSL, BerkeleyDB and PCRE2, and `libntech/*.patch` are `Apache-2.0`, which is
+libntech's license. Copyright is held by Northern.tech AS for upstream context
+and by Freedom Included / Daniel Joseph Barnhart Clark for our changes, which are
+offered upstream under those same terms. The manifests (`overlay.json`,
+`fork.json`) and this README are tendcf's own `GPL-3.0-or-later`.
