@@ -1471,26 +1471,38 @@ class _Gate5Context:
         """`valid_path` is the baseline's own `is_valid_non_root_abs_path`, as Gate 5 uses; any supplied
         state dir that is not a list/tuple/set member passing it is a typed refusal (fail closed)."""
 
+        def refuse() -> _GateStop:
+            return _stop("V3", Verdict.FAILED, "E_V3_CONTEXT_INVALID")
+
         def clean(dirs: Any) -> tuple[str, ...]:
-            if dirs is None:
-                return ()
+            # Only the top-level argument may be omitted (None); a supplied host must carry a collection.
             if not isinstance(dirs, (list, tuple, set, frozenset)):
-                raise _stop("V3", Verdict.FAILED, "E_V3_CONTEXT_INVALID")
+                raise refuse()
             for d in dirs:
                 if not isinstance(d, str) or valid_path is None or not valid_path(d):
-                    raise _stop("V3", Verdict.FAILED, "E_V3_CONTEXT_INVALID")
+                    raise refuse()
             return tuple(dict.fromkeys(sorted(dirs)))
 
+        if pw_dir_resolver is not None and not callable(pw_dir_resolver):
+            raise refuse()
+        resolvers: dict[str, Callable[[str], str | None]] = {}
+        if pw_dir_resolvers is not None:
+            if not isinstance(pw_dir_resolvers, Mapping):
+                raise refuse()
+            for host, fn in pw_dir_resolvers.items():
+                if not isinstance(host, str) or not callable(fn):
+                    raise refuse()
+                resolvers[host] = fn
         per_host: dict[str, tuple[str, ...]] = {}
         fleet: tuple[str, ...] = ()
         if isinstance(extra_state_dirs, Mapping):
             for host, dirs in extra_state_dirs.items():
                 if not isinstance(host, str):
-                    raise _stop("V3", Verdict.FAILED, "E_V3_CONTEXT_INVALID")
+                    raise refuse()
                 per_host[host] = clean(dirs)
-        else:
+        elif extra_state_dirs is not None:
             fleet = clean(extra_state_dirs)
-        return cls(dict(pw_dir_resolvers or {}), pw_dir_resolver, per_host, fleet)
+        return cls(resolvers, pw_dir_resolver, per_host, fleet)
 
     def resolver_for(self, host: str) -> Callable[[str], str | None]:
         found = self.resolvers.get(host)

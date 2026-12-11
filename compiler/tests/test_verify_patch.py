@@ -2218,6 +2218,8 @@ def test_home_path_classification_uses_per_host_facts_and_conservative_default(e
         {"host-a": ["/"]},  # root
         {"host-a": [""]},  # empty
         {"host-a": [123]},  # not a string
+        {"host-a": None},  # a supplied host must carry a collection (only the whole argument may be omitted)
+        {"host-a": 5},
         {"host-a": ["/var/state\x00x"]},  # unsafe character
         {"host-a": "/var/state"},  # a bare string is not a list of dirs
         {7: ["/var/state"]},  # host key is not a string
@@ -2228,7 +2230,7 @@ def test_home_path_classification_uses_per_host_facts_and_conservative_default(e
         "/var/state",
         42,
     ],
-    ids=["rel", "root", "empty", "int", "nul", "bare-str", "bad-key", "fleet-rel", "fleet-root", "fleet-empty", "fleet-none", "fleet-str", "fleet-int"],
+    ids=["rel", "root", "empty", "int", "host-none", "host-int", "nul", "bare-str", "bad-key", "fleet-rel", "fleet-root", "fleet-empty", "fleet-none", "fleet-str", "fleet-int"],
 )
 def test_invalid_extra_state_dirs_fail_closed_and_never_verify(env11: Env, bad: Any) -> None:
     def edit(site: Path) -> None:
@@ -2242,6 +2244,29 @@ def test_invalid_extra_state_dirs_fail_closed_and_never_verify(env11: Env, bad: 
     res = env11.verify(cand, approved=grants, sources=srcs, pw_dir_resolver=resolver, extra_state_dirs=bad)
     assert res.verdict is Verdict.FAILED, res.to_dict()
     assert [(d.gate, d.code) for d in res.diagnostics] == [("V3", "E_V3_CONTEXT_INVALID")]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"pw_dir_resolvers": 5},
+        {"pw_dir_resolvers": ["host-a"]},
+        {"pw_dir_resolvers": {"host-a": None}},
+        {"pw_dir_resolvers": {"host-a": 123}},
+        {"pw_dir_resolvers": {7: resolver}},
+        {"pw_dir_resolver": "not-callable"},
+    ],
+    ids=["int", "list", "host-none", "host-int", "bad-key", "fleet-not-callable"],
+)
+def test_malformed_resolvers_fail_closed_with_the_typed_context_refusal(env11: Env, bad: dict[str, Any]) -> None:
+    cand = env11.candidate()
+    res = env11.verify(cand, **bad)
+    assert res.verdict is Verdict.FAILED, res.to_dict()
+    assert [(d.gate, d.code) for d in res.diagnostics] == [("V3", "E_V3_CONTEXT_INVALID")]
+    assert "E_INTERNAL_ERROR" not in codes(res)
+    # omitted (None) is not malformed: it means "no facts", i.e. the conservative resolver
+    ok = env11.verify(cand, pw_dir_resolver=None, pw_dir_resolvers=None, extra_state_dirs=None)
+    assert ok.verdict is Verdict.VERIFIED, ok.to_dict()
 
 
 def test_artifact_hash_is_bounded_by_the_manifest_length(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
