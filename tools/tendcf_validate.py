@@ -20701,6 +20701,7 @@ def run_converge(
           darwin_root_canonical_workdir = False
           simjson_dest_raw: str | None = None
           planned_staging_ns_pre: list[Path] | None = None
+          planned_staging_ns_keys: frozenset[tuple[str, str]] | None = None
           simjson_dest_dfd: int | None = None
           simjson_dest_st: os.stat_result | None = None
           simjson_dest_parent: Path | None = None
@@ -20796,6 +20797,10 @@ def run_converge(
                 # Astra #171 P1: exclude the staging namespace BEFORE `_open_approval_store` (no creation here).
                 planned_staging_ns_pre = _plan_run_staging_ns_paths(
                     abs_state, abs_proj=abs_proj, abs_pol=abs_pol, rename_stable=True
+                )
+                # Saved at preflight as (canonical parent, literal leaf name); the leaf is never resolved.
+                planned_staging_ns_keys = frozenset(
+                    (os.path.realpath(os.fspath(p.parent)), p.name) for p in planned_staging_ns_pre
                 )
                 (
                     simjson_dest_dfd,
@@ -20949,18 +20954,17 @@ def run_converge(
                 tmp_root = _pick_private_run_temp_root(
                     abs_state, abs_proj=abs_proj, abs_pol=abs_pol, rename_stable=(simjson_dest_raw is not None)
                 )
-                if planned_staging_ns_pre is not None:
-                    # Astra #171 R3 P1: a `--simulate-json` launch may only stage under a namespace whose leaf was
+                if planned_staging_ns_keys is not None:
+                    # Astra #171 R3/R4 P1: a `--simulate-json` launch may only stage under a namespace whose leaf was
                     # reserved by the preflight plan, i.e. before `_open_approval_store`; refuse anything else
-                    # before `_ensure_versioned_run_staging_ns` creates anything.
-                    _approved_ns = {os.path.realpath(os.fspath(p)) for p in planned_staging_ns_pre}
-                    _chosen_ns = os.path.realpath(
-                        os.fspath(Path(tmp_root) / f"{_RUN_STAGING_NS_PREFIX}{os.geteuid()}")
-                    )
-                    if _chosen_ns not in _approved_ns:
+                    # before `_ensure_versioned_run_staging_ns` creates anything. The comparison is
+                    # (canonical staging root, LITERAL namespace name): the namespace leaf itself is never
+                    # followed, so a planned leaf that is now a symlink cannot make another namespace compare equal.
+                    _chosen_key = (os.path.realpath(os.fspath(tmp_root)), f"{_RUN_STAGING_NS_PREFIX}{os.geteuid()}")
+                    if _chosen_key not in planned_staging_ns_keys:
                         raise DeviceValidateError(
-                            f"REFUSED: run staging namespace {_chosen_ns} was not reserved by the --simulate-json "
-                            "preflight plan; refusing to stage under an unreviewed root",
+                            f"REFUSED: run staging namespace {os.path.join(*_chosen_key)} was not reserved by the "
+                            "--simulate-json preflight plan; refusing to stage under an unreviewed root",
                             code="unsafe_simulate_json_path",
                         )
                 # R32 H7 + R31 H6: Pin dedicated versioned namespace fd AND created `run_dfd` across ALL staging!

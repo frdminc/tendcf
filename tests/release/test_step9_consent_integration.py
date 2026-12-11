@@ -27178,6 +27178,30 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         self.assertIn("not reserved by the --simulate-json preflight plan", str(cm.exception))
         self.assertFalse(env.ns_dir.exists(), "no namespace may be created under an unreserved root")
         self.assertFalse(env.marker.exists(), "cf-agent must never launch")
+        # Astra R4 P1: a planned namespace leaf that is a SYMLINK to the (unplanned) namespace the launch would pick
+        # must not compare equal. The leaf is compared literally under its canonical parent, never resolved.
+        alias_parent = self.td / "i169_r4_alias_parent"
+        alias_parent.mkdir(mode=0o700)
+        os.chmod(alias_parent, 0o700)
+        os.symlink(os.fspath(env.ns_dir), os.fspath(alias_parent / env.ns_dir.name))  # planned leaf -> unplanned ns
+        for target_exists in (False, True):
+            if target_exists:
+                env.ns_dir.mkdir(mode=0o700)
+                os.chmod(env.ns_dir, 0o700)
+            with (
+                mock.patch.object(_DV, "_plan_run_staging_ns_paths", return_value=[alias_parent / env.ns_dir.name]),
+                self.assertRaises(_DV.DeviceValidateError, msg=f"alias target_exists={target_exists}") as cm_alias,
+            ):
+                self._i169_fix_run(env, self._i169_fix_cmd(env, env.dest_dir / "r_alias.json"))
+            self.assertEqual(cm_alias.exception.code, "unsafe_simulate_json_path")
+            self.assertIn("not reserved by the --simulate-json preflight plan", str(cm_alias.exception))
+            self.assertFalse(env.marker.exists(), "cf-agent must never launch")
+            self.assertFalse((env.dest_dir / "r_alias.json").exists())
+            if not target_exists:
+                self.assertFalse(env.ns_dir.exists(), "no namespace may be created behind a planned-leaf alias")
+            else:
+                self.assertEqual(list(env.ns_dir.iterdir()), [], "nothing may be staged behind a planned-leaf alias")
+        os.rmdir(env.ns_dir)
         # With the real plan the same run succeeds.
         self._i169_fix_run(env, self._i169_fix_cmd(env, env.dest_dir / "r.json"))
         self.assertTrue(env.marker.exists())
@@ -27709,6 +27733,42 @@ class TestStep9ConsentIntegration(unittest.TestCase):
         with mock.patch.object(ctypes, "CDLL", side_effect=OSError("no libc")):
             with self.assertRaises(_DV.DeviceValidateError):
                 _DV._probe_darwin_fd_acl_tags(0)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS extended ACLs")
+    def test_issue169_fix_r4_darwin_native_acl_grant_refused_unmocked(self) -> None:
+        """Astra R4: a REAL macOS directory ACL grant (POSIX mode stays 0700) is refused by the unmocked validator."""
+        base = Path(tempfile.mkdtemp(prefix="tendcf-i169-nacl-"))
+        d = base / "priv"
+        try:
+            os.chmod(base, 0o700)
+            d.mkdir(mode=0o700)
+            os.chmod(d, 0o700)
+
+            def _chk() -> None:
+                fd = os.open(os.fspath(d), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    _DV._assert_dir_ancestry_rename_protected(fd, label="native ACL test")
+                finally:
+                    os.close(fd)
+
+            _chk()  # no ACL: accepted
+            subprocess.run(["/bin/chmod", "+a", "everyone deny delete", os.fspath(d)], check=True)
+            try:
+                _chk()  # deny-only protection ACL tolerated
+            finally:
+                subprocess.run(["/bin/chmod", "-N", os.fspath(d)], check=True)
+            subprocess.run(["/bin/chmod", "+a", "everyone allow add_file", os.fspath(d)], check=True)
+            try:
+                self.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700)
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    _chk()
+                self.assertEqual(cm.exception.code, "unsafe_simulate_json_path")
+            finally:
+                subprocess.run(["/bin/chmod", "-N", os.fspath(d)], check=True)
+            _chk()  # accepted again once the ACL is removed
+        finally:
+            subprocess.run(["/bin/chmod", "-N", os.fspath(d)], check=False)
+            shutil.rmtree(base, ignore_errors=True)
 
     def test_issue169_fix_r2_planning_is_read_only_and_never_probes_tempdir(self) -> None:
         """Astra R2 P2: planning (`create=False`) never calls `gettempdir()` (cold-cache probe write) or `mkdir`."""
