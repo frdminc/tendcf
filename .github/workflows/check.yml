@@ -61,6 +61,15 @@ jobs:
           python3 -I -S tools/device_boundary_lint.py
           uv run --with pyyaml python -m unittest discover -s tests/ci -v
 
+      # REUSE 3.3 licensing (frdminc/fiefd#2): every tracked file needs SPDX
+      # copyright and license info. reuse and its dependencies are installed
+      # from hash-locked wheels only (.github/reuse-requirements.txt).
+      - name: REUSE licensing lint
+        run: |
+          python3 -m venv "$RUNNER_TEMP/reuse-venv"
+          "$RUNNER_TEMP/reuse-venv/bin/pip" install --disable-pip-version-check --no-deps --only-binary :all: --require-hashes -r .github/reuse-requirements.txt
+          "$RUNNER_TEMP/reuse-venv/bin/reuse" lint
+
       # The canary goal files (deploy/{linux,darwin}/canary/) are what a live
       # host is first given: schema-valid canonical bytes that pass the
       # goal-file cross-entry rules, and CMDB data byte-identical to their

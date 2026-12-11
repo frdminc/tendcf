@@ -45,4 +45,4 @@ git config core.hooksPath .githooks
 Every document in this repository is mutable. No file requires a
 ceremony, an approval trailer, or a named authorization to edit.
 
-License: [GPL-3.0-or-later](LICENSE).
+License: [GPL-3.0-or-later](LICENSE), copyright 2025-2026 Freedom Included / Daniel Joseph Barnhart Clark, in the [REUSE 3.3](https://reuse.software/spec-3.3/) layout: license texts in [`LICENSES/`](LICENSES), per-path SPDX metadata in [`REUSE.toml`](REUSE.toml), checked by `reuse lint` in CI. The upstream patches under [`overlay/`](overlay/README.md#license) keep their upstream licenses (`GPL-3.0-only` for CFEngine core, `Apache-2.0` for libntech). The `REUSE.toml` default covers only the first-party directories it lists; a file anywhere else fails `reuse lint` until it carries its own SPDX header, a `.license` sidecar, or a deliberate entry.

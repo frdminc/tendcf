@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: 2026 Freedom Included / Daniel Joseph Barnhart Clark
+# SPDX-License-Identifier: CC0-1.0
+#
+# REUSE 3.x licensing metadata for tendcf (https://reuse.software/spec-3.3/),
+# mirroring frdminc/fiefd (operator /steps 2026-12-10, frdminc/fiefd#2).
+# The default covers only first-party paths listed below (`*` does not cross
+# `/`), so a file in any other directory fails `reuse lint` until it carries
+# its own SPDX header, a `.license` sidecar, or a deliberate entry here:
+# vendored or imported third-party files fail closed instead of silently
+# inheriting GPL-3.0-or-later. When several annotations match a file, the
+# last matching one applies.
+
+version = 1
+
+[[annotations]]
+path = [
+  "*",
+  ".githooks/**",
+  ".github/**",
+  "compiler/**",
+  "deploy/**",
+  "docs/**",
+  "examples/**",
+  "overlay/*",
+  "plugins/**",
+  "policy/**",
+  "schema/**",
+  "tests/**",
+  "tools/**",
+]
+SPDX-FileCopyrightText = "2025-2026 Freedom Included / Daniel Joseph Barnhart Clark"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+# Patches against upstream CFEngine core (GPL-3.0 only, with upstream's
+# OpenSSL/BerkeleyDB/PCRE2 linking permission; see overlay/README.md). Our
+# changes are offered upstream under core's own terms.
+[[annotations]]
+path = "overlay/core/**"
+SPDX-FileCopyrightText = [
+  "Northern.tech AS",
+  "2025-2026 Freedom Included / Daniel Joseph Barnhart Clark",
+]
+SPDX-License-Identifier = "GPL-3.0-only"
+
+# Patches against upstream libntech (Apache-2.0).
+[[annotations]]
+path = "overlay/libntech/**"
+SPDX-FileCopyrightText = [
+  "Northern.tech AS",
+  "2025-2026 Freedom Included / Daniel Joseph Barnhart Clark",
+]
+SPDX-License-Identifier = "Apache-2.0"
+
+# Trivial configuration with no creative content.
+[[annotations]]
+path = [".gitignore", ".ignore", ".mcp.json"]
+SPDX-FileCopyrightText = "2025-2026 Freedom Included / Daniel Joseph Barnhart Clark"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Docs whose prose quotes or mangles copyright-like text (mojibake `©`, quoted
+# third-party notices, "Copyright Assignment" prose) that REUSE would otherwise
+# read as this file's copyright notice. Most are frozen review/opinion records,
+# so the metadata is fixed here rather than by editing them.
+[[annotations]]
+path = [
+  "docs/architecture/master-implementation-plan-2026-12-10.md",
+  "docs/architecture/upstream-opinion-cfe4718-grok-4.6-2026-08-18.md",
+  "docs/architecture/upstream-opinion-p1p2-cursor-2026-08-17.md",
+  "docs/architecture/upstream-opinion-p1p2-fable-2026-08-17.md",
+  "docs/architecture/upstream-opinion-p1p2-grok-2026-08-17.md",
+  "docs/handoffs/HANDOFF_standalone-3fd9_simulate-json-three-prs_2026-10-08_fab1.md",
+  "docs/review-2026-11-13/10-peer-updates-and-trust.md",
+  "docs/review-2026-11-13/checks/v7-refetch.md",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2025-2026 Freedom Included / Daniel Joseph Barnhart Clark"
+SPDX-License-Identifier = "GPL-3.0-or-later"
