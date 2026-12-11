@@ -12,7 +12,10 @@ Suite 3: v11 R1 carve-out (`is_v11_r1_carved_out`, `check_standing_carve_out`)
          vs the same oracle.
 
 Run (needs `hypothesis` and `rfc8785`, which the locked compiler environment
-provides; `tools/` itself stays pure stdlib and never imports either):
+provides; `tools/` itself has zero required third-party dependencies and runs
+on the Python stdlib alone: `tools/projector.py` only optionally delegates to
+`rfc8785` when it happens to be installed, which is why Suite 1 also tests
+`_stdlib_jcs_dumps` directly, not only the wrapper):
 
     cd compiler && uv run --locked pytest tests ../tests/property
 
@@ -801,8 +804,11 @@ def test_privileged_floor_paths_are_never_ordinary(path: str, kind: str, rname: 
     assert V11C.is_v11_r1_carved_out("user-files", kind, path, old, new, {}, {}, pw_dir_resolver=resolver)
 
 
-# Every independently specified home-floor entry, checked directly (not by sampling): dropping any
-# single one from production must fail here, whatever the generators happen to draw.
+# Every independently specified home-floor entry, checked directly (not by sampling). This is a
+# behavioural guarantee: each path the oracle lists must stay privileged and R1-carved-out in
+# production. Some entries are also covered by a listed parent through descendant matching (for
+# example `.paseo/config.json` under `.paseo`), so the behaviour alone cannot prove production still
+# lists every entry; the table-membership test below pins that separately and exactly.
 HOME_FLOOR_RELS = sorted("/".join(segs) for segs in ORACLE.HOME_FLOOR)
 
 
@@ -817,6 +823,11 @@ def test_every_home_floor_entry_is_privileged_and_r1_carved_out(rel: str, kind: 
     assert ORACLE.r1_carved_out(*args, resolver=_fake_users) is True, rel
     assert V11C.derive_v11_hunk_class(*args, pw_dir_resolver=_fake_users) == "privileged", rel
     assert V11C.is_v11_r1_carved_out(*args, pw_dir_resolver=_fake_users) is True, rel
+
+
+def test_production_home_floor_table_lists_exactly_the_oracle_entries() -> None:
+    # Compares the two independently written tables directly; the oracle never imports production.
+    assert {ORACLE.fold(rel) for rel in HOME_FLOOR_RELS} == set(V11C.HOME_PRIVILEGED_RELPATHS_FOLDED)
 
 
 def test_home_floor_oracle_lists_the_shell_startup_files() -> None:

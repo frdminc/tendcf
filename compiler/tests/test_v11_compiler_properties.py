@@ -466,6 +466,19 @@ def test_compile_user_scope_rejects_exactly_the_colliding_link_writers_determini
     for line in errors:
         assert any(known in line for known in KNOWN_FINDINGS), line  # no unexpected failure mode
 
+    # Accepted entries survive compilation. `compile_user_scope` returns no domains at all once any
+    # finding exists (even a nested-destination one on non-colliding inputs), so the retained-entries
+    # check is exact only on the error-free path; the error path must drop everything, never a subset.
+    if errors:
+        assert result.domains == {}, result.domains
+    else:
+        assert not want_collision and not want_overlap
+        entries = result.domains["user-files"]["entries"]
+        assert set(entries["file"]) == set(files), entries
+        assert set(entries["link-writer"]) == set(lws), entries
+        assert all(v == {"state": "absent"} for v in entries["file"].values()), entries
+        assert all(v == {"state": "present", "writer": "paseo"} for v in entries["link-writer"].values()), entries
+
     # Deterministic: the same inputs give the same compiled domains, findings and order.
     result2, errors2 = _compile(files, lws)
     assert errors2 == errors
@@ -521,36 +534,48 @@ def test_issue_189_oracle_keeps_the_immediate_parent_of_a_literal_star_leaf(lw_k
     assert ORACLE.lw_ancestor_hit(lw_key, ISSUE_189_MANAGED) is True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Tracked production bug frdminc/tendcf#189: tools/v11_contract.py:679 & "
-        "compiler/tendcf/user_scope.py:415 strip trailing '*' from managed paths, dropping immediate parent"
-    ),
+class _Issue189MissingCollision(AssertionError):
+    """Raised only for the known #189 result: production reports no collision where the oracle does."""
+
+
+_ISSUE_189_XFAIL_REASON = (
+    "Tracked production bug frdminc/tendcf#189: tools/v11_contract.py:679 & "
+    "compiler/tendcf/user_scope.py:415 strip trailing '*' from managed paths, dropping immediate parent"
 )
+
+
+def _require_issue_189_collision(reported: bool, where: str) -> None:
+    if not reported:
+        raise _Issue189MissingCollision(f"#189: {where} reports no link-writer collision")
+
+
+@pytest.mark.xfail(strict=True, raises=_Issue189MissingCollision, reason=_ISSUE_189_XFAIL_REASON)
 @pytest.mark.parametrize("lw_key", ISSUE_189_LW_KEYS)
 @pytest.mark.parametrize("impl", [V11C, US], ids=["tools", "compiler"])
 def test_issue_189_production_matches_the_oracle_on_a_literal_star_leaf(impl: Any, lw_key: str) -> None:
     # Strict: this XPASSes (and so fails CI) the moment #189 is fixed; then drop the xfail
     # and the `issue_189_hit` filters above so the whole input space runs live.
-    assert impl.link_writer_conflicts_with_managed_path(lw_key, ISSUE_189_MANAGED) is True
+    got = impl.link_writer_conflicts_with_managed_path(lw_key, ISSUE_189_MANAGED)
+    assert isinstance(got, bool), got  # a TypeError or non-bool is a different bug: fails CI
+    _require_issue_189_collision(got, impl.__name__)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Tracked production bug frdminc/tendcf#189: tools/v11_contract.py:679 & "
-        "compiler/tendcf/user_scope.py:415 strip trailing '*' from managed paths, dropping immediate parent"
-    ),
-)
+@pytest.mark.xfail(strict=True, raises=_Issue189MissingCollision, reason=_ISSUE_189_XFAIL_REASON)
 @pytest.mark.parametrize("lw_key", ["/Users/admin/dir", "/Users/admin/di*"])
-def test_issue_189_end_to_end_compile_and_goal_validation_report_the_collision(lw_key: str) -> None:
+def test_issue_189_end_to_end_compile_reports_the_collision(lw_key: str) -> None:
     files, lws = ["/Users/admin/dir/*"], [lw_key]
     assert ORACLE.lw_conflicts_with_managed(lw_key, files[0]) is True
     _, errors = _compile(files, lws)
+    _require_issue_189_collision(any("link-writer collision" in e for e in errors), f"compile_user_scope ({errors})")
+
+
+@pytest.mark.xfail(strict=True, raises=_Issue189MissingCollision, reason=_ISSUE_189_XFAIL_REASON)
+@pytest.mark.parametrize("lw_key", ["/Users/admin/dir", "/Users/admin/di*"])
+def test_issue_189_end_to_end_goal_validation_reports_the_collision(lw_key: str) -> None:
+    files, lws = ["/Users/admin/dir/*"], [lw_key]
+    assert ORACLE.lw_conflicts_with_managed(lw_key, files[0]) is True
     codes = {code for code, _ in V11C.validate_v11_goal_structure(_as_goal(files, lws))}
-    assert any("link-writer collision" in e for e in errors), errors
-    assert "link_writer_collision" in codes, codes
+    _require_issue_189_collision("link_writer_collision" in codes, f"validate_v11_goal_structure ({sorted(codes)})")
 
 
 # ---------------------------------------------------------------------------
