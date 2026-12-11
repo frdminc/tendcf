@@ -128,6 +128,7 @@ ERROR_CODES = frozenset(
         "E_V3_INTERLOCK_WEAKENED",
         "E_V3_PRIVILEGE_ESCALATION",
         "E_V3_VERSION_BUMP_UNSUPPORTED",
+        "E_V3_CONTEXT_INVALID",
         "E_V4_BASELINE_DIGEST_MISMATCH",
         "E_V4_DIFF_OUT_OF_SCOPE",
         "E_V4_DIFF_MISMATCH",
@@ -487,8 +488,10 @@ def _hash_regular_file_pinned(
     """Stream-hash a regular, non-symlink file strictly under `root_dir` via descriptor-relative opens.
 
     With `expected_len` (the manifest length, as Job B does) the opened descriptor must already be
-    exactly that size and never more than `min(expected_len, max_bytes)` bytes are read, so a
-    replacement or a file that grows while it is read is refused without being consumed.
+    exactly that size.  At most `limit + 1` bytes are ever read, where `limit` is
+    `min(expected_len, max_bytes)` (just `max_bytes` without `expected_len`): the one extra byte is a
+    deliberate probe, so a file that grows past `limit` while it is read is refused as soon as that
+    byte arrives instead of being consumed to the end.
     """
     parts = relpath.split("/")
     if not parts or any(p in ("", ".", "..") for p in parts):
@@ -573,16 +576,15 @@ def _stage_tree(src: Path, dest: Path) -> _Records:
             for ent in it:
                 if not rel and ent.name == ".git":
                     continue
-                ents.append(ent)
-                # Enforce the file budget BEFORE sorting: never hold or sort an unbounded directory.
-                if len(ents) > MAX_TREE_FILES - counters["files"]:
+                # Debit the budget when an entry is DISCOVERED, before it is retained: siblings that
+                # stay pending while a subdirectory is walked can then never exceed the limit overall.
+                counters["files"] += 1
+                if counters["files"] > MAX_TREE_FILES:
                     raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
+                ents.append(ent)
         ents.sort(key=lambda e: os.fsencode(e.name))
         for ent in ents:
             relpath = f"{rel}/{ent.name}" if rel else ent.name
-            counters["files"] += 1
-            if counters["files"] > MAX_TREE_FILES:
-                raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
             if ent.is_symlink():
                 raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
             if ent.is_dir(follow_symlinks=False):
@@ -1464,18 +1466,28 @@ class _Gate5Context:
         pw_dir_resolver: Callable[[str], str | None] | None,
         pw_dir_resolvers: Mapping[str, Callable[[str], str | None]] | None,
         extra_state_dirs: Mapping[str, Collection[str]] | Collection[str] | None,
+        valid_path: Callable[[Any], bool] | None = None,
     ) -> _Gate5Context:
-        def clean(dirs: Collection[str] | str | None) -> tuple[str, ...]:
+        """`valid_path` is the baseline's own `is_valid_non_root_abs_path`, as Gate 5 uses; any supplied
+        state dir that is not a list/tuple/set member passing it is a typed refusal (fail closed)."""
+
+        def clean(dirs: Any) -> tuple[str, ...]:
             if dirs is None:
                 return ()
-            if isinstance(dirs, str):
-                dirs = (dirs,)
-            return tuple(dict.fromkeys(d for d in dirs if isinstance(d, str) and d))
+            if not isinstance(dirs, (list, tuple, set, frozenset)):
+                raise _stop("V3", Verdict.FAILED, "E_V3_CONTEXT_INVALID")
+            for d in dirs:
+                if not isinstance(d, str) or valid_path is None or not valid_path(d):
+                    raise _stop("V3", Verdict.FAILED, "E_V3_CONTEXT_INVALID")
+            return tuple(dict.fromkeys(sorted(dirs)))
 
         per_host: dict[str, tuple[str, ...]] = {}
         fleet: tuple[str, ...] = ()
         if isinstance(extra_state_dirs, Mapping):
-            per_host = {str(h): clean(v) for h, v in extra_state_dirs.items()}
+            for host, dirs in extra_state_dirs.items():
+                if not isinstance(host, str):
+                    raise _stop("V3", Verdict.FAILED, "E_V3_CONTEXT_INVALID")
+                per_host[host] = clean(dirs)
         else:
             fleet = clean(extra_state_dirs)
         return cls(dict(pw_dir_resolvers or {}), pw_dir_resolver, per_host, fleet)
@@ -1841,7 +1853,9 @@ def verify_patch(
                 site_lock_relpath=site_lock_relpath,
                 input_cache=input_cache,
                 max_v11_total_bytes=max_v11_total_bytes,
-                gate5=_Gate5Context.build(pw_dir_resolver, pw_dir_resolvers, extra_state_dirs),
+                gate5=_Gate5Context.build(
+                    pw_dir_resolver, pw_dir_resolvers, extra_state_dirs, baseline.v11.is_valid_non_root_abs_path
+                ),
                 attempt=attempt,
             )
     except _GateStop as stop:

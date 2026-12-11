@@ -2008,6 +2008,45 @@ def test_stage_tree_enforces_the_file_budget_before_sorting_a_directory(
     assert len(seen) <= 6  # stopped one entry past the budget, did not enumerate the rest
 
 
+def test_stage_tree_file_budget_holds_across_nested_directories_with_pending_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sibling directories stay pending while one is walked: the budget is debited at discovery."""
+    monkeypatch.setattr(vp, "MAX_TREE_FILES", 10)
+    src = tmp_path / "src"
+    for d in ("d1", "d2", "d3"):
+        (src / d).mkdir(parents=True)
+        for i in range(8):
+            (src / d / f"f{i}").write_text("x", encoding="utf-8")
+    yielded: list[str] = []
+    real = os.scandir
+
+    class Counting:
+        def __init__(self, cm: Any) -> None:
+            self._cm = cm
+
+        def __enter__(self) -> Counting:
+            self._it = self._cm.__enter__()
+            return self
+
+        def __exit__(self, *exc: Any) -> Any:
+            return self._cm.__exit__(*exc)
+
+        def __iter__(self) -> Counting:
+            return self
+
+        def __next__(self) -> Any:
+            ent = next(self._it)
+            yielded.append(ent.name)
+            return ent
+
+    monkeypatch.setattr(os, "scandir", lambda fd: Counting(real(fd)))
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    assert _raises_stop(lambda: vp._stage_tree(src, dest)) == "E_V4_TREE_DIGEST_FAILED"
+    assert len(yielded) <= 10 + 1, yielded  # across ALL scandir calls, one entry past the budget at most
+
+
 def test_stage_tree_continues_short_writes_and_refuses_no_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     src = tmp_path / "src"
     src.mkdir()
@@ -2170,6 +2209,39 @@ def test_home_path_classification_uses_per_host_facts_and_conservative_default(e
         extra_state_dirs={"host-a": [f"{HOME_A}/.local/libexec"]},
     )
     assert escalated(res) == {("host-a", helper_a)}, res.to_dict()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"host-a": ["var/state"]},  # relative
+        {"host-a": ["/"]},  # root
+        {"host-a": [""]},  # empty
+        {"host-a": [123]},  # not a string
+        {"host-a": ["/var/state\x00x"]},  # unsafe character
+        {"host-a": "/var/state"},  # a bare string is not a list of dirs
+        {7: ["/var/state"]},  # host key is not a string
+        ["var/state"],
+        ["/"],
+        [""],
+        [None],
+        "/var/state",
+        42,
+    ],
+    ids=["rel", "root", "empty", "int", "nul", "bare-str", "bad-key", "fleet-rel", "fleet-root", "fleet-empty", "fleet-none", "fleet-str", "fleet-int"],
+)
+def test_invalid_extra_state_dirs_fail_closed_and_never_verify(env11: Env, bad: Any) -> None:
+    def edit(site: Path) -> None:
+        (site / "blobs" / "helper-a").write_bytes(b"#!/bin/sh\necho changed-a\n")
+
+    cand = env11.candidate(edit=edit)
+    grants = (FIX_ALPHA, ApprovedCoordinate("host-a", "user-files", "file", f"{HOME_A}/.local/libexec/helper-a"))
+    srcs = ("services.yml", "blobs/helper-a")
+    good = env11.verify(cand, approved=grants, sources=srcs, pw_dir_resolver=resolver)
+    assert good.verdict is Verdict.VERIFIED, good.to_dict()  # the same change verifies without the bad context
+    res = env11.verify(cand, approved=grants, sources=srcs, pw_dir_resolver=resolver, extra_state_dirs=bad)
+    assert res.verdict is Verdict.FAILED, res.to_dict()
+    assert [(d.gate, d.code) for d in res.diagnostics] == [("V3", "E_V3_CONTEXT_INVALID")]
 
 
 def test_artifact_hash_is_bounded_by_the_manifest_length(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
