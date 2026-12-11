@@ -566,7 +566,10 @@ def test_issue_189_end_to_end_compile_reports_the_collision(lw_key: str) -> None
     files, lws = ["/Users/admin/dir/*"], [lw_key]
     assert ORACLE.lw_conflicts_with_managed(lw_key, files[0]) is True
     _, errors = _compile(files, lws)
-    _require_issue_189_collision(any("link-writer collision" in e for e in errors), f"compile_user_scope ({errors})")
+    # Plain assert (not the sentinel): any finding other than the collision itself is a different
+    # failure that must fail CI, never XFAIL as #189.
+    assert all("link-writer collision" in e for e in errors), errors
+    _require_issue_189_collision(bool(errors), f"compile_user_scope ({errors})")
 
 
 @pytest.mark.xfail(strict=True, raises=_Issue189MissingCollision, reason=_ISSUE_189_XFAIL_REASON)
@@ -575,6 +578,8 @@ def test_issue_189_end_to_end_goal_validation_reports_the_collision(lw_key: str)
     files, lws = ["/Users/admin/dir/*"], [lw_key]
     assert ORACLE.lw_conflicts_with_managed(lw_key, files[0]) is True
     codes = {code for code, _ in V11C.validate_v11_goal_structure(_as_goal(files, lws))}
+    # Plain assert (not the sentinel): an unrelated validation code is a different failure, not #189.
+    assert codes <= {"link_writer_collision"}, codes
     _require_issue_189_collision("link_writer_collision" in codes, f"validate_v11_goal_structure ({sorted(codes)})")
 
 
