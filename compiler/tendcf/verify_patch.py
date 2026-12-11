@@ -54,15 +54,15 @@ import tempfile
 import threading
 import types
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 import rfc8785
 
 from . import plugins as _plugins
-from .compile import SUPERVISION_DOMAIN, HostSpec, compile_host
+from .compile import SUPERVISION_DOMAIN, HostSpec, _compose_foreign_inputs, compile_host
 from .lockfile import LockfileError, load_site_lock, open_trusted_dir_fd, read_regular_file_from_dir_fd
 from .plugins import PluginError, load_plugin
 from .release_job_a import (
@@ -481,8 +481,15 @@ def _read_regular_nofollow(root_dir: Path, relpath: str, *, max_bytes: int) -> b
         os.close(cur)
 
 
-def _hash_regular_file_pinned(root_dir: Path, relpath: str, *, max_bytes: int) -> tuple[int, str]:
-    """Stream-hash a regular, non-symlink file strictly under `root_dir` via descriptor-relative opens."""
+def _hash_regular_file_pinned(
+    root_dir: Path, relpath: str, *, max_bytes: int, expected_len: int | None = None
+) -> tuple[int, str]:
+    """Stream-hash a regular, non-symlink file strictly under `root_dir` via descriptor-relative opens.
+
+    With `expected_len` (the manifest length, as Job B does) the opened descriptor must already be
+    exactly that size and never more than `min(expected_len, max_bytes)` bytes are read, so a
+    replacement or a file that grows while it is read is refused without being consumed.
+    """
     parts = relpath.split("/")
     if not parts or any(p in ("", ".", "..") for p in parts):
         raise ReleaseJobAError("path outside root")
@@ -497,14 +504,17 @@ def _hash_regular_file_pinned(root_dir: Path, relpath: str, *, max_bytes: int) -
             cur = nxt
         fd = _open_regular(cur, parts[-1])
         try:
+            bound = max_bytes if expected_len is None else min(expected_len, max_bytes)
+            if expected_len is not None and os.fstat(fd).st_size != expected_len:
+                raise ReleaseJobAError("artifact size differs from the manifest")
             h = hashlib.sha256()
             total = 0
             while True:
-                buf = os.read(fd, 1 << 20)
+                buf = os.read(fd, min(1 << 20, bound - total + 1))
                 if not buf:
                     break
                 total += len(buf)
-                if total > max_bytes:
+                if total > bound:
                     raise ReleaseJobAError("artifact too large")
                 h.update(buf)
             return total, "sha256:" + h.hexdigest()
@@ -538,6 +548,16 @@ def _records_digest(records: Mapping[str, tuple[str, int, str]]) -> str:
     return "sha256:" + h.hexdigest()
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte of `data`; a short write is continued, no progress is a refusal."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("no progress writing the staged copy")
+        view = view[written:]
+
+
 def _stage_tree(src: Path, dest: Path) -> _Records:
     """Copy `src` into the private directory `dest` and return its content records.
 
@@ -548,11 +568,17 @@ def _stage_tree(src: Path, dest: Path) -> _Records:
     counters = {"files": 0, "bytes": 0}
 
     def walk(dir_fd: int, rel: str, dest_dir: Path) -> None:
+        ents: list[os.DirEntry[str]] = []
         with os.scandir(dir_fd) as it:
-            ents = sorted(it, key=lambda e: os.fsencode(e.name))
+            for ent in it:
+                if not rel and ent.name == ".git":
+                    continue
+                ents.append(ent)
+                # Enforce the file budget BEFORE sorting: never hold or sort an unbounded directory.
+                if len(ents) > MAX_TREE_FILES - counters["files"]:
+                    raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
+        ents.sort(key=lambda e: os.fsencode(e.name))
         for ent in ents:
-            if not rel and ent.name == ".git":
-                continue
             relpath = f"{rel}/{ent.name}" if rel else ent.name
             counters["files"] += 1
             if counters["files"] > MAX_TREE_FILES:
@@ -585,7 +611,7 @@ def _stage_tree(src: Path, dest: Path) -> _Records:
                             if counters["bytes"] > MAX_TREE_BYTES:
                                 raise _stop("PRE", Verdict.INCONCLUSIVE, "E_V4_TREE_DIGEST_FAILED")
                             h.update(buf)
-                            os.write(out, buf)
+                            _write_all(out, buf)
                     finally:
                         os.close(out)
                     if st.st_mode & 0o111:
@@ -1097,6 +1123,8 @@ def _compile_site(
             lock_sha: str | None = None
             site_lock = None
             lock_record = records.get(lock_rel)
+            if lock_record is None and any(r.lower() == lock_rel.lower() for r in records):
+                raise _stop("V1", Verdict.FAILED, "E_V1_PARSE_FAILED")  # `SITE.LOCK` is not "no lock"
             if lock_record is not None:
                 if lock_record[0] != "f":
                     raise _stop("V1", Verdict.FAILED, "E_V1_PARSE_FAILED")
@@ -1159,9 +1187,24 @@ def _compile_site(
             goal = json.loads(first.canonical.decode("utf-8"))
             if rfc8785.dumps(goal) != first.canonical or len(first.canonical) > MAX_GOAL_BYTES:
                 raise _stop("V1", Verdict.FAILED, "E_V1_NONDETERMINISTIC", host=entry.host)
-            expected_resources, skipped = _expected_resources(
-                model, entry.host, entry.platform, specs[entry.host].users
-            )
+            try:  # the SAME composed (private + pinned foreign) declarations the compiler selected from
+                with contextlib.ExitStack() as fd_stack:
+                    effective = _compose_foreign_inputs(
+                        model,
+                        specs[entry.host],
+                        (),
+                        site_lock,
+                        schemas,
+                        tendcf_root=baseline.root,
+                        input_cache=input_cache,
+                        nofollow_input_cache=True,
+                        close_stack=fd_stack,
+                    )[0]
+                    expected_resources, skipped = _expected_resources(
+                        effective, entry.host, entry.platform, specs[entry.host].users
+                    )
+            except Exception as exc:  # noqa: BLE001 - typed refusal, never the exception text
+                raise _stop("V1", Verdict.FAILED, "E_V1_COMPILE_FAILED", host=entry.host) from exc
             inventory = {
                 rel: (len(data), _sha(data)) for rel, data in sorted((*first.blobs.items(), *first.trees.items()))
             }
@@ -1274,7 +1317,9 @@ def _run_oracle(oracle: OracleFn, side: str, compiled: Mapping[str, _CompiledHos
         raise _stop("V2", Verdict.INCONCLUSIVE, "E_V2_ORACLE_INVALID")
     if not all(_valid_key(k, hosts) for k in res.findings):
         raise _stop("V2", Verdict.INCONCLUSIVE, "E_V2_ORACLE_INVALID")
-    return res
+    # Our own immutable copy: an oracle that reuses and mutates one list or set between its `base`
+    # and `candidate` calls must not be able to rewrite the result we already hold.
+    return replace(res, findings=tuple(res.findings), covered_hosts=frozenset(res.covered_hosts))
 
 
 def _key_diag(gate: str, code: str, key: FindingKey) -> TypedDiagnostic:
@@ -1398,6 +1443,53 @@ def _service_privilege_change(old: Any, new: Any) -> bool:
     return (new_id[2] and not old_id[2]) or (old_id[0], old_id[1]) != (new_id[0], new_id[1])
 
 
+def _conservative_pw_dir_resolver(_owner: str) -> str | None:
+    """Gate 5's fallback when no authenticated host facts exist: no home resolves, so home-path
+    changes classify `privileged`.  Never the verifier host's own password database."""
+    return None
+
+
+@dataclass(frozen=True)
+class _Gate5Context:
+    """Per-host `(pw_dir_resolver, extra_state_dirs)`, resolved the way Gate 5 does (per target)."""
+
+    resolvers: Mapping[str, Callable[[str], str | None]]
+    fleet_resolver: Callable[[str], str | None] | None
+    state_dirs: Mapping[str, tuple[str, ...]]
+    fleet_state_dirs: tuple[str, ...]
+
+    @classmethod
+    def build(
+        cls,
+        pw_dir_resolver: Callable[[str], str | None] | None,
+        pw_dir_resolvers: Mapping[str, Callable[[str], str | None]] | None,
+        extra_state_dirs: Mapping[str, Collection[str]] | Collection[str] | None,
+    ) -> _Gate5Context:
+        def clean(dirs: Collection[str] | str | None) -> tuple[str, ...]:
+            if dirs is None:
+                return ()
+            if isinstance(dirs, str):
+                dirs = (dirs,)
+            return tuple(dict.fromkeys(d for d in dirs if isinstance(d, str) and d))
+
+        per_host: dict[str, tuple[str, ...]] = {}
+        fleet: tuple[str, ...] = ()
+        if isinstance(extra_state_dirs, Mapping):
+            per_host = {str(h): clean(v) for h, v in extra_state_dirs.items()}
+        else:
+            fleet = clean(extra_state_dirs)
+        return cls(dict(pw_dir_resolvers or {}), pw_dir_resolver, per_host, fleet)
+
+    def resolver_for(self, host: str) -> Callable[[str], str | None]:
+        found = self.resolvers.get(host)
+        if callable(found):
+            return found
+        return self.fleet_resolver if callable(self.fleet_resolver) else _conservative_pw_dir_resolver
+
+    def state_dirs_for(self, host: str) -> tuple[str, ...]:
+        return self.state_dirs.get(host, ()) + self.fleet_state_dirs
+
+
 def _structural_checks(
     baseline: _Baseline,
     base: Mapping[str, _CompiledHost],
@@ -1405,7 +1497,7 @@ def _structural_checks(
     diffs: Mapping[str, _HostDiff],
     approved: Mapping[tuple[str, str, str, str], ApprovedCoordinate],
     coverage_grants: Mapping[tuple[str, str], ApprovedDomainCoverage],
-    pw_dir_resolver: Callable[[str], str | None] | None,
+    gate5: _Gate5Context,
 ) -> tuple[list[TypedDiagnostic], list[TypedDiagnostic]]:
     """V3 structural non-weakening: returns (failures, inconclusives)."""
     enforce = baseline.enforce
@@ -1418,6 +1510,8 @@ def _structural_checks(
         diff = hd.diff
         if diff is None:
             continue
+        pw_dir_resolver = gate5.resolver_for(name)
+        extra_state_dirs = gate5.state_dirs_for(name)
         if "version_bump" in diff:
             inconclusive.append(TypedDiagnostic(gate="V3", code="E_V3_VERSION_BUMP_UNSUPPORTED", host=name))
             continue
@@ -1435,7 +1529,11 @@ def _structural_checks(
                 sub = {k: v for k, v in diff.items() if k not in ("hunks", "coverage_changes")}
                 sub["coverage_changes"] = {dom: dict(change)}
                 cls, _ = enforce.analyze_diff_classes(
-                    sub, baseline_goal=base_goal, proposed_goal=cand_goal, pw_dir_resolver=pw_dir_resolver
+                    sub,
+                    baseline_goal=base_goal,
+                    proposed_goal=cand_goal,
+                    pw_dir_resolver=pw_dir_resolver,
+                    extra_state_dirs=extra_state_dirs,
                 )
             except Exception:  # noqa: BLE001
                 inconclusive.append(TypedDiagnostic(gate="V3", code="E_V4_DIFF_MISMATCH", host=name, domain=dom))
@@ -1475,6 +1573,7 @@ def _structural_checks(
                     baseline_goal=base_goal,
                     proposed_goal=cand_goal,
                     pw_dir_resolver=pw_dir_resolver,
+                    extra_state_dirs=extra_state_dirs,
                 )
             except Exception:  # noqa: BLE001
                 inconclusive.append(
@@ -1616,7 +1715,9 @@ def _job_a_binding(
             failures.append(TypedDiagnostic(gate="V4", code=mismatch, host=host, digest=manifest_sha, entry_id=rel))
             continue
         try:
-            on_disk_len, on_disk_sha = _hash_regular_file_pinned(out_dir, rel, max_bytes=MAX_ARTIFACT_BYTES)
+            on_disk_len, on_disk_sha = _hash_regular_file_pinned(
+                out_dir, rel, max_bytes=MAX_ARTIFACT_BYTES, expected_len=length
+            )
         except ReleaseJobAError:
             failures.append(TypedDiagnostic(gate="V4", code=mismatch, host=host, digest=manifest_sha, entry_id=rel))
             continue
@@ -1685,6 +1786,8 @@ def verify_patch(
     input_cache: Path | None = None,
     max_v11_total_bytes: int = MAX_RELEASE_V11_TOTAL_BYTES,
     pw_dir_resolver: Callable[[str], str | None] | None = None,
+    pw_dir_resolvers: Mapping[str, Callable[[str], str | None]] | None = None,
+    extra_state_dirs: Mapping[str, Collection[str]] | Collection[str] | None = None,
     attempt: int = 0,
 ) -> VerifyPatchResult:
     """Run `V1`-`V4` and return a 3-valued verdict.  Never raises for an expected refusal.
@@ -1695,6 +1798,11 @@ def verify_patch(
     git tree id): the staged base must equal it, or its source/identity comparison means nothing.
     `VERIFIED` needs both `job_a_manifest_path` and `job_b_handoff_manifest_sha256`.  `attempt` is the caller's
     retry counter (0 = first try); more than `MAX_RETRIES` retries is `FAILED` before any work.
+
+    Home-path classification follows Gate 5: `pw_dir_resolvers` maps a host to its authenticated
+    resolver, `pw_dir_resolver` is an explicit fleet-wide fallback, and a host with neither resolves
+    nothing (its home-path changes are `privileged`) -- never the verifier host's own passwd data.
+    `extra_state_dirs` (per host, or one collection for every host) elevates paths under those dirs.
     """
     if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0 or attempt > MAX_RETRIES:
         return _early(0, "PRE", Verdict.FAILED, "E_RETRY_BUDGET_EXCEEDED")
@@ -1733,7 +1841,7 @@ def verify_patch(
                 site_lock_relpath=site_lock_relpath,
                 input_cache=input_cache,
                 max_v11_total_bytes=max_v11_total_bytes,
-                pw_dir_resolver=pw_dir_resolver,
+                gate5=_Gate5Context.build(pw_dir_resolver, pw_dir_resolvers, extra_state_dirs),
                 attempt=attempt,
             )
     except _GateStop as stop:
@@ -1776,7 +1884,7 @@ def _verify(
     site_lock_relpath: str,
     input_cache: Path | None,
     max_v11_total_bytes: int,
-    pw_dir_resolver: Callable[[str], str | None] | None,
+    gate5: _Gate5Context,
     attempt: int,
 ) -> VerifyPatchResult:
     # ---- stage: every later step reads these immutable private copies, never the live trees
@@ -1853,7 +1961,7 @@ def _verify(
     else:
         v3_inc.append(TypedDiagnostic(gate="V3", code="E_V2_ORACLE_EMPTY"))
     diffs = _compute_diffs(baseline, base_c, cand_c)
-    sf, si = _structural_checks(baseline, base_c, cand_c, diffs, approved, coverage_grants, pw_dir_resolver)
+    sf, si = _structural_checks(baseline, base_c, cand_c, diffs, approved, coverage_grants, gate5)
     v3_fail += sf
     v3_inc += si
     gates.append(_combine("V3", v3_fail, v3_inc))

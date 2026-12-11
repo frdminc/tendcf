@@ -34,7 +34,10 @@ import rfc8785
 from tendcf import plugins as tendcf_plugins
 from tendcf import release_job_a
 from tendcf import verify_patch as vp
+from tendcf.input_cache import cache_input_from_local_git_repo
+from tendcf.lockfile import load_site_lock
 from tendcf.release_job_a import compile_fleet_job_a
+from tendcf.sitemodel import Schemas
 from tendcf.verify_patch import (
     ApprovedCoordinate,
     ApprovedDomainCoverage,
@@ -66,6 +69,9 @@ VPN = "com.djbclark.vpn"
 TARGET = TargetDefectSpec("R-KEEPALIVE", "host-a", "supervision", "service", ALPHA)
 FIX_ALPHA = ApprovedCoordinate("host-a", "supervision", "service", ALPHA)
 HOME_A = "/Users/djbclark"
+
+
+NO_FACTS = vp._Gate5Context.build(None, None, None)  # Gate 5's conservative default: no host facts
 
 
 def resolver(user: str) -> str | None:
@@ -758,9 +764,9 @@ def test_privileged_coverage_change_needs_a_privileged_domain_grant(env: Env) ->
     with vp._baseline_session(env.snapshot, (env.base,), env.snapshot_sha) as baseline:
         diffs = vp._compute_diffs(baseline, base, cand)
         assert diffs["host-a"].diff is not None and "extra" in diffs["host-a"].diff["coverage_changes"]
-        none, _ = vp._structural_checks(baseline, base, cand, diffs, entry, {}, None)
+        none, _ = vp._structural_checks(baseline, base, cand, diffs, entry, {}, NO_FACTS)
         plain, _ = vp._structural_checks(
-            baseline, base, cand, diffs, entry, {("host-a", "extra"): ApprovedDomainCoverage("host-a", "extra")}, None
+            baseline, base, cand, diffs, entry, {("host-a", "extra"): ApprovedDomainCoverage("host-a", "extra")}, NO_FACTS
         )
         full, _ = vp._structural_checks(
             baseline,
@@ -769,7 +775,7 @@ def test_privileged_coverage_change_needs_a_privileged_domain_grant(env: Env) ->
             diffs,
             entry,
             {("host-a", "extra"): ApprovedDomainCoverage("host-a", "extra", allow_privileged=True)},
-            None,
+            NO_FACTS,
         )
     wanted = [("E_V3_PRIVILEGE_ESCALATION", "host-a", "extra", None)]
     assert [(d.code, d.host, d.domain, d.kind) for d in none if d.kind is None] == wanted
@@ -872,7 +878,7 @@ def test_version_bump_is_inconclusive_with_real_baseline_tools(env: Env) -> None
     with vp._baseline_session(env.snapshot, (env.base,), env.snapshot_sha) as baseline:
         diffs = vp._compute_diffs(baseline, base, cand)
         assert diffs["host-a"].diff is not None and "version_bump" in diffs["host-a"].diff
-        fails, inc = vp._structural_checks(baseline, base, cand, diffs, {}, {}, None)
+        fails, inc = vp._structural_checks(baseline, base, cand, diffs, {}, {}, NO_FACTS)
     assert not fails
     assert [d.code for d in inc] == ["E_V3_VERSION_BUMP_UNSUPPORTED"]
 
@@ -899,7 +905,7 @@ def test_empty_diff_on_unequal_goal_hashes_is_a_failure_not_an_absent_diff(env: 
         baseline.enforce.compute_authoritative_diff = no_representable_hunk
         diffs = vp._compute_diffs(baseline, base, cand)
         assert diffs["host-a"].error is True and diffs["host-a"].diff is None
-        fails, inc = vp._structural_checks(baseline, base, cand, diffs, {}, {}, None)
+        fails, inc = vp._structural_checks(baseline, base, cand, diffs, {}, {}, NO_FACTS)
         assert not fails and [d.code for d in inc] == ["E_V4_DIFF_MISMATCH"]
         # genuinely identical goals are the only "no diff"
         same = vp._compute_diffs(baseline, base, {"host-a": mk(copy.deepcopy(goal))})
@@ -1946,6 +1952,247 @@ def test_staging_rescan_distinguishes_owner_and_any_execute_bits(tmp_path: Path)
     assert vp._records_digest(vp._rescan_records(dest)) != before
     (dest / "group").chmod(0o410)
     assert vp._records_digest(vp._rescan_records(dest)) == before
+
+
+# --------------------------------------------------------------------------- round 7 (review polish)
+
+
+def _raises_stop(fn: Callable[[], Any]) -> str:
+    with pytest.raises(vp._GateStop) as info:
+        fn()
+    return info.value.diagnostic.code
+
+
+def test_stage_tree_enforces_the_file_budget_before_sorting_a_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(vp, "MAX_TREE_FILES", 5)
+    src = tmp_path / "src"
+    (src / ".git").mkdir(parents=True)  # a top-level `.git` is exempt and never counted
+    for i in range(5):
+        (src / f"f{i}").write_text("x", encoding="utf-8")
+    dest = tmp_path / "ok"
+    dest.mkdir()
+    assert len(vp._stage_tree(src, dest)) == 5  # exactly at the budget still stages
+
+    big = tmp_path / "big"
+    big.mkdir()
+    for i in range(200):
+        (big / f"f{i:03}").write_text("x", encoding="utf-8")
+    seen: list[str] = []
+    real = os.scandir
+
+    class Counting:
+        def __init__(self, it: Any) -> None:
+            self._cm = it
+
+        def __enter__(self) -> Counting:
+            self._it = self._cm.__enter__()
+            return self
+
+        def __exit__(self, *exc: Any) -> Any:
+            return self._cm.__exit__(*exc)
+
+        def __iter__(self) -> Counting:
+            return self
+
+        def __next__(self) -> Any:
+            ent = next(self._it)
+            seen.append(ent.name)
+            return ent
+
+    monkeypatch.setattr(os, "scandir", lambda fd: Counting(real(fd)))
+    refused = tmp_path / "refused"
+    refused.mkdir()
+    assert _raises_stop(lambda: vp._stage_tree(big, refused)) == "E_V4_TREE_DIGEST_FAILED"
+    assert len(seen) <= 6  # stopped one entry past the budget, did not enumerate the rest
+
+
+def test_stage_tree_continues_short_writes_and_refuses_no_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    payload = bytes(range(256)) * 40
+    (src / "data.bin").write_bytes(payload)
+    real_write = os.write
+
+    def short_write(fd: int, data: Any) -> int:
+        return real_write(fd, bytes(data)[:7])
+
+    monkeypatch.setattr(os, "write", short_write)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    records = vp._stage_tree(src, dest)
+    monkeypatch.undo()
+    assert (dest / "data.bin").read_bytes() == payload  # nothing truncated
+    assert records["data.bin"][2] == __import__("hashlib").sha256(payload).hexdigest()
+
+    monkeypatch.setattr(os, "write", lambda fd, data: 0)
+    stuck = tmp_path / "stuck"
+    stuck.mkdir()
+    assert _raises_stop(lambda: vp._stage_tree(src, stuck)) == "E_V4_TREE_DIGEST_FAILED"
+
+
+def test_case_mismatched_site_lock_is_refused_not_treated_as_absent(env: Env) -> None:
+    def rename_lock(site: Path) -> None:
+        (site / "site.lock").rename(site / "SITE.LOCK")
+
+    cand = env.candidate(edit=rename_lock, job_a=False)
+    res = env.verify(cand, sources=("services.yml", "site.lock", "SITE.LOCK"))
+    assert res.verdict is Verdict.FAILED
+    assert [d.code for g in res.gates for d in g.diagnostics if g.gate == "V1"] == ["E_V1_PARSE_FAILED"]
+
+
+def _foreign_services_yml(*, managed_by: str) -> bytes:
+    text = (
+        "contract_version: 4\n"
+        "domains:\n"
+        "  macos-launchd-services:\n"
+        "    description: foreign launchd jobs\n"
+        "bundles:\n"
+        "  foreign-web:\n"
+        "    description: foreign\n"
+        "    domain: macos-launchd-services\n"
+        "services:\n" + _service("fsvc", "com.djbclark.fsvc", "host-a", "foreign-web", True, managed_by=managed_by)
+    )
+    return text.encode("utf-8")
+
+
+def _with_pinned_foreign(tmp_path: Path, managed_by: str) -> tuple[Callable[[Path], None], Path]:
+    """A site.lock pinning a real git-hosted foreign services.yml, plus its verified offline cache."""
+    repo = tmp_path / f"foreign-{managed_by}"
+    repo.mkdir()
+    (repo / "services.yml").write_bytes(_foreign_services_yml(managed_by=managed_by))
+    git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@example.com", "LC_ALL": "C"}
+    for args in (["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "init"]):
+        subprocess.run(["git", "-C", str(repo), *args], env=git_env, check=True, capture_output=True)
+    rev = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], env=git_env, check=True, capture_output=True, text=True).stdout.strip()
+    tree = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], env=git_env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def edit(site: Path) -> None:
+        (site / "site.lock").write_bytes(
+            rfc8785.dumps(
+                {
+                    "schema_version": 1,
+                    "inputs": {
+                        "tendcf": {"type": "git", "url": "https://github.com/frdminc/tendcf", "ref": "master", "rev": "a" * 40, "tree": "b" * 40},
+                        "alice": {"type": "git", "url": "https://github.com/alice/site-shared", "ref": "main", "rev": rev, "tree": tree, "namespace": "alice"},
+                    },
+                }
+            )
+        )
+
+    lock_site = tmp_path / f"lock-site-{managed_by}"
+    lock_site.mkdir()
+    edit(lock_site)
+    lock = load_site_lock(lock_site / "site.lock", schemas=Schemas(REPO / "schema"))
+    cache = tmp_path / f"cache-{managed_by}"
+    cache_input_from_local_git_repo(repo, lock.foreign_by_namespace["alice"], cache)
+    return edit, cache
+
+
+def test_pinned_foreign_services_are_part_of_v1_skip_and_coverage_checks(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # (a) a pinned foreign service that the compiler skips (`managed_by: external`) on a host that
+    #     already has private services is a newly skipped service, exactly like a private one
+    edit, cache = _with_pinned_foreign(tmp_path, "external")
+    cand = env.candidate(edit=edit, job_a=False)
+    res = env.verify(cand, input_cache=cache, sources=("services.yml", "site.lock"))
+    skipped = [(d.host, d.kind) for d in res.diagnostics if d.code == "E_V1_EMPTY_COVERAGE"]
+    assert skipped == [("host-a", "service")], res.to_dict()
+    assert res.verdict is not Verdict.VERIFIED
+
+    # (b) a pinned foreign cfengine service is an EXPECTED resource: the compiler dropping it is caught
+    edit2, cache2 = _with_pinned_foreign(tmp_path, "cfengine")
+    cand2 = env.candidate(edit=edit2, job_a=False)
+    clean = env.verify(cand2, input_cache=cache2, sources=("services.yml", "site.lock"))
+    assert "E_V1_EMPTY_COVERAGE" not in codes(clean), clean.to_dict()
+    _mutate_compiled_host(monkeypatch, "host-a", _drop("supervision", "service", "com.djbclark.fsvc"))
+    res2 = env.verify(cand2, input_cache=cache2, sources=("services.yml", "site.lock"))
+    gaps = {(d.host, d.domain, d.kind, d.entry_id) for d in res2.diagnostics if d.code == "E_V1_EMPTY_COVERAGE"}
+    assert gaps == {("host-a", "supervision", "service", "com.djbclark.fsvc")}
+
+
+def test_oracle_result_is_snapshotted_against_later_mutation() -> None:
+    key = FindingKey("R-KEEPALIVE", "host-a", "supervision", "service", ALPHA)
+    shared: list[FindingKey] = []
+    hosts: set[str] = {"host-a"}
+
+    def oracle(side: str, goals: Mapping[str, dict[str, Any]]) -> OracleRunResult:
+        if side == "base":
+            shared.append(key)
+        else:
+            shared.clear()  # a stateful oracle reusing one list for both calls
+            hosts.add("host-z")
+        return OracleRunResult("ok", shared, True, hosts)  # type: ignore[arg-type]
+
+    compiled = {"host-a": types.SimpleNamespace(goal={})}
+    base = vp._run_oracle(oracle, "base", compiled)  # type: ignore[arg-type]
+    with pytest.raises(vp._GateStop):  # the second call's covered_hosts no longer match
+        vp._run_oracle(oracle, "candidate", compiled)  # type: ignore[arg-type]
+    assert base.findings == (key,) and isinstance(base.findings, tuple)
+    assert base.covered_hosts == frozenset({"host-a"}) and isinstance(base.covered_hosts, frozenset)
+
+
+def test_home_path_classification_uses_per_host_facts_and_conservative_default(env11: Env) -> None:
+    helper_a, helper_b = f"{HOME_A}/.local/libexec/helper-a", f"{HOME_A}/.local/libexec/helper-b"
+
+    def edit(site: Path) -> None:
+        (site / "blobs" / "helper-a").write_bytes(b"#!/bin/sh\necho changed-a\n")
+        (site / "blobs" / "helper-b").write_bytes(b"#!/bin/sh\necho changed-b\n")
+
+    cand = env11.candidate(edit=edit)
+    grants = (
+        FIX_ALPHA,
+        ApprovedCoordinate("host-a", "user-files", "file", helper_a),
+        ApprovedCoordinate("host-b", "user-files", "file", helper_b),
+    )
+    srcs = ("services.yml", "blobs/helper-a", "blobs/helper-b")
+
+    def escalated(res: vp.VerifyPatchResult) -> set[tuple[str, str]]:
+        return {(d.host, d.entry_id) for d in res.diagnostics if d.code == "E_V3_PRIVILEGE_ESCALATION"}
+
+    # (a) facts for host-a only: host-b falls back to Gate 5's conservative resolver (privileged)
+    res = env11.verify(cand, approved=grants, sources=srcs, pw_dir_resolver=None, pw_dir_resolvers={"host-a": resolver})
+    assert escalated(res) == {("host-b", helper_b)}, res.to_dict()
+    # no facts at all (and never the verifier host's passwd data): both hosts privileged
+    res = env11.verify(cand, approved=grants, sources=srcs, pw_dir_resolver=None)
+    assert escalated(res) == {("host-a", helper_a), ("host-b", helper_b)}
+    # facts for both hosts: ordinary on both
+    both = {"host-a": resolver, "host-b": resolver}
+    res = env11.verify(cand, approved=grants, sources=srcs, pw_dir_resolver=None, pw_dir_resolvers=both)
+    assert escalated(res) == set() and res.verdict is Verdict.VERIFIED, res.to_dict()
+
+    # (b) a target-specific state dir elevates paths under it on THAT host only
+    res = env11.verify(
+        cand, approved=grants, sources=srcs, pw_dir_resolver=None, pw_dir_resolvers=both,
+        extra_state_dirs={"host-a": [f"{HOME_A}/.local/libexec"]},
+    )
+    assert escalated(res) == {("host-a", helper_a)}, res.to_dict()
+
+
+def test_artifact_hash_is_bounded_by_the_manifest_length(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "ok.bin").write_bytes(b"x" * 10)
+    assert vp._hash_regular_file_pinned(tmp_path, "ok.bin", max_bytes=1 << 30, expected_len=10)[0] == 10
+    (tmp_path / "huge.bin").write_bytes(b"y" * (3 << 20))
+    reads: list[int] = []
+    real_read = os.read
+
+    def counting_read(fd: int, n: int) -> bytes:
+        data = real_read(fd, n)
+        reads.append(len(data))
+        return data
+
+    monkeypatch.setattr(os, "read", counting_read)
+    with pytest.raises(release_job_a.ReleaseJobAError):  # on-disk size != the manifest's length: no read at all
+        vp._hash_regular_file_pinned(tmp_path, "huge.bin", max_bytes=1 << 30, expected_len=10)
+    assert reads == []
+    # a file that grows after the size check is cut off at the declared length, not read to the end
+    monkeypatch.setattr(os, "fstat", lambda fd, _real=os.fstat: types.SimpleNamespace(st_size=10, st_mode=_real(fd).st_mode))
+    with pytest.raises(release_job_a.ReleaseJobAError):
+        vp._hash_regular_file_pinned(tmp_path, "huge.bin", max_bytes=1 << 30, expected_len=10)
+    assert sum(reads) <= 11
 
 
 def test_policy_executable_files_and_empty_directories_survive_staging_and_match_job_a(
