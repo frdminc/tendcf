@@ -682,8 +682,8 @@ class TestVmObs2RebootInterrupt(unittest.TestCase):
             calls: list[tuple[str, int]] = []
             with (
                 mock.patch.object(mod.fcntl, "F_FULLFSYNC", fullsync_const, create=True),
-                mock.patch.object(mod.os, "fsync", side_effect=lambda fd: calls.append(("fsync", fd))),
-                mock.patch.object(mod.fcntl, "fcntl", side_effect=lambda fd, op: calls.append(("fcntl", op))),
+                mock.patch.object(mod.os, "fsync", side_effect=lambda fd, *, calls=calls: calls.append(("fsync", fd))),
+                mock.patch.object(mod.fcntl, "fcntl", side_effect=lambda fd, op, *, calls=calls: calls.append(("fcntl", op))),
             ):
                 mod._durable_fsync_fd(42)
             self.assertEqual(calls, [("fsync", 42), ("fcntl", fullsync_const)])

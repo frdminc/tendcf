@@ -2678,7 +2678,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             self.assertTrue((state_h1 / "blobs" / f"sha256-{b1_sha.split(':', 1)[1]}").is_file())
 
     def test_r4_astra_h2_m1_m2_m3_m4_m5_m7_m9_l1_hardening(self) -> None:
-        kr = _make_tuf_keyring()
+        _kr = _make_tuf_keyring()
         pol = _build_tar({"promises.cf": (0o644, b"# ok\n")}, prefix="policy/")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
@@ -4048,7 +4048,7 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
         kr = _make_tuf_keyring()
         pol = _build_tar({"policy/promises.cf": (0o644, b"body common control {}\n")})
         tree_bytes = _build_tar({"skills/a/SKILL.md": (0o644, b"# skill a\n")})
-        tree_sha = _sha256_pref(tree_bytes)
+        _tree_sha = _sha256_pref(tree_bytes)
         b1 = b"r8-blob-payload\n"
         b1_sha = _sha256_pref(b1)
 

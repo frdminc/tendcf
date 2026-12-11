@@ -18,7 +18,10 @@ dependencies = [
 tendcf = "tendcf.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+# `hypothesis` is test-only (U1 property suite). It is never a runtime
+# dependency of `tendcf` and never imported by `tools/` (those stay pure
+# stdlib). Pinned to a 6.x range; `uv.lock` pins the exact version.
+dev = ["pytest>=8", "hypothesis>=6.131,<7"]
 
 [build-system]
 requires = ["hatchling"]

@@ -29,7 +29,7 @@ jobs:
           tools/schema_lint.py
           tools/recompute_goal_hashes.py --check
           python3 -I -m unittest discover -s tests/schema -v
-          uv run --with 'jsonschema>=4.21' --with rfc3339-validator --with rfc8785 python3 -m unittest discover -s tests/schema -v
+          uv run --with pyyaml --with 'jsonschema>=4.21' --with rfc3339-validator --with rfc8785 python3 -m unittest discover -s tests/schema -v
 
       # Runs the projector too: schema_lint imports tools/projector.py and gates
       # project(goal-file.json) against examples/host_specific.json, which is
@@ -144,8 +144,15 @@ jobs:
       - name: GOAL_FILE_SCHEMA_VERSION equals the schema const
         run: uv run --locked python scripts/check_schema_version.py "$GITHUB_WORKSPACE"
 
-      - name: Tests
-        run: uv run --locked pytest
+      # `tests` (testpaths) plus the repo-level pinned, derandomized `hypothesis`
+      # property suite in ../tests/property (v11 class derivation, R1 carve-outs,
+      # RFC 8785 JCS vs the `rfc8785` reference). `hypothesis` is a dev-group
+      # dependency of compiler/uv.lock only: tools/ stays pure stdlib and the
+      # pure-stdlib tests/approval and tests/projector jobs never import it.
+      # `-c pyproject.toml` pins rootdir/config to compiler/ when a path outside
+      # compiler/ is given (pytest otherwise roots at the common ancestor).
+      - name: Tests (compiler + property suite)
+        run: uv run --locked pytest -c pyproject.toml tests ../tests/property
 
   # Drift against upstream is NOT hermetic, so it runs on a schedule and on
   # demand rather than on every push: shallow-clone each upstream and prove

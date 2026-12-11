@@ -52,7 +52,7 @@ import pytest
 import yaml
 
 import tendcf.compile as compile_module
-from tendcf.compile import CompileError, CompileResult, HostSpec, compile_host
+from tendcf.compile import CompileError, CompileResult, compile_host
 from tendcf.lockfile import SiteLock, load_site_lock
 from tendcf.sitemodel import Schemas, SiteModel, load_document_bytes, validate_site_model
 

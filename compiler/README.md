@@ -314,12 +314,15 @@ tabulated in `docs/DESIGN.md`.
 ## Tests
 
 ```sh
-uv run --locked pytest        # from compiler/; TENDCF_DIR=<dir> overrides in dev mode
+# From compiler/: the compiler's own suite only (compiler/tests); TENDCF_DIR=<dir> overrides in dev mode.
+uv run --locked pytest
+# The full CI command: the compiler suite plus the root property suite (tests/property).
+uv run --locked pytest -c pyproject.toml tests ../tests/property
 ```
 
 Goldens under `tests/golden/` are the compiler's own regression test; update
 them deliberately with `TENDCF_UPDATE_GOLDEN=1` and read the diff first.
-CI runs the same command from the `compiler` job of the root `.github/workflows/check.yml`.
+CI runs the full command (the second one) from the `compiler` job of the root `.github/workflows/check.yml`.
 
 ## Rebuild evidence
 

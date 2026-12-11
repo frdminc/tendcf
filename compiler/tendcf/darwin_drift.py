@@ -633,7 +633,7 @@ def _plist_problems(data: dict[Any, Any], agent: Mapping[str, Any], raw: bytes) 
         problems.append("label-differs")
     if "program_arguments" in agent:
         got, want = data.get("ProgramArguments"), agent["program_arguments"]
-        if not (isinstance(got, list) and len(got) == len(want) and all(type(g) is type(w) and g == w for g, w in zip(got, want))):
+        if not (isinstance(got, list) and len(got) == len(want) and all(type(g) is type(w) and g == w for g, w in zip(got, want, strict=False))):
             problems.append("program-arguments-differ")
     if "run_at_load" in agent:
         want_load = agent["run_at_load"] is True

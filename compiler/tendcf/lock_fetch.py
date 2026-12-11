@@ -313,7 +313,7 @@ def _run_bounded_process(
             if sel is not None:
                 try:
                     sel.unregister(pipe)
-                except Exception:
+                except (KeyError, OSError, ValueError):
                     pass
             if not pipe.closed:
                 try:
@@ -335,7 +335,7 @@ def _run_bounded_process(
                 break
             try:
                 ready, _, _ = select.select([status_r_fd], [], [], min(rem, 0.05))
-            except Exception:
+            except (OSError, ValueError):
                 break
             if not ready:
                 continue
@@ -357,7 +357,7 @@ def _run_bounded_process(
             return None
         try:
             parsed = json.loads(raw.decode("utf-8"))
-        except Exception:
+        except (UnicodeError, ValueError, RecursionError):
             return None
         return parsed if isinstance(parsed, dict) else None
 
@@ -540,7 +540,7 @@ def _run_bounded_process(
                     else f"teardown not confirmed after {type(exc).__name__}"
                 )
                 _set_unconfirmed(reason)
-        except Exception as cancel_exc:
+        except Exception as cancel_exc:  # noqa: BLE001  Any failure here leaves teardown unconfirmed.
             _set_unconfirmed(f"cancel check failed ({cancel_exc})")
         raise
     finally:
@@ -549,7 +549,7 @@ def _run_bounded_process(
         if sel is not None:
             try:
                 sel.close()
-            except Exception:
+            except OSError:
                 pass
         try:
             _close_status_w()
@@ -565,7 +565,7 @@ def _run_bounded_process(
             # and killing an unconfirmed supervisor would orphan the sessioned Git process.
             try:
                 sup.wait(timeout=2.0)
-            except Exception:
+            except (OSError, subprocess.SubprocessError):
                 pass
 
 

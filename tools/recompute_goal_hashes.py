@@ -423,7 +423,7 @@ def main(argv: list[str] | None = None) -> int:
             args.root.resolve(),
             write=not (args.check or args.dry_run),
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  CLI boundary: report failures with an explicit nonzero status.
         print(f"recompute_goal_hashes: error: {exc}", file=sys.stderr)
         return 2
 

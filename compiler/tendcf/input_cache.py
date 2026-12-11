@@ -1114,7 +1114,7 @@ def _write_blob_under_dir_fd(
                 if dir_key not in owned_dirs:
                     raise InputCacheError(
                         f"{label}: unexpected pre-existing directory {cur_display} in staging dir"
-                    )
+                    ) from None
             except OSError as exc:
                 raise InputCacheError(f"{label}: cannot create directory {cur_display}: {exc}") from exc
             next_fd = open_trusted_child_dir_fd(
@@ -1501,7 +1501,7 @@ def _open_or_create_isolated_cache_dir_fd(
             st = os.lstat(probe)
         except FileNotFoundError:
             if probe.parent == probe:
-                raise InputCacheError(f"cannot locate existing ancestor for input cache {input_cache_dir}")
+                raise InputCacheError(f"cannot locate existing ancestor for input cache {input_cache_dir}") from None
             missing_rev.append(probe.name)
             probe = probe.parent
             continue
@@ -1832,7 +1832,7 @@ def cache_input_from_local_git_repo(
                     if stat.S_ISLNK(st_pre.st_mode) or (st_pre.st_dev, st_pre.st_ino) != stage_id:
                         raise InputCacheError(
                             f"staging directory {stage_display} changed identity before promotion (refused)"
-                        )
+                        ) from None
                     # Quarantine untrusted corrupt entry WITHOUT recursive deletion (mount/bind-mount safe).
                     quarantine_name = f".corrupt-{locked.tree[:12]}-{secrets.token_hex(6)}"
                     os.rename(locked.tree, quarantine_name, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)

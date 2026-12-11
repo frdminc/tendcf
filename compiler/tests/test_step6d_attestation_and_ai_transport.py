@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime
-import hashlib
 import json
 import os
 import shutil
@@ -16,12 +15,10 @@ import pytest
 import rfc8785
 
 from tendcf.ai_reviewer import (
-    AIReviewConfig,
     AIReviewerError,
     _post_https_ai_request,
     _read_bounded_response_with_deadline,
     build_untrusted_recipe_review_payload,
-    make_https_ai_reviewer,
     parse_ai_review_response_json,
     read_ai_token_file,
     validate_ai_endpoint_url,
@@ -33,11 +30,8 @@ from tendcf.attestation import (
     load_and_verify_ai_review_attestation,
     load_and_verify_ceremony_marker,
     load_and_verify_first_release_bootstrap,
-    make_attested_ai_reviewer,
-    verify_ai_review_attestation_bytes,
     verify_ceremony_marker_bytes,
     verify_ceremony_marker_covers_gate1,
-    verify_first_release_bootstrap_bytes,
 )
 from tendcf.cli import main as cli_main
 from tendcf.ed25519_verify import (
