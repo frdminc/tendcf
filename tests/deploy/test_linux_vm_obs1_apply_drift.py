@@ -575,6 +575,27 @@ class TestLinuxVmObs1(unittest.TestCase):
         self.assertTrue(guest.uninstalled)
         self.assertFalse(guest.uninstall_purged_spool)
 
+    def test_list_execd_outputs_tolerates_malformed_guest_snapshots(self) -> None:
+        # Regression: a row that is a JSON object (`{"files":[{}]}`) made `row[0]` raise
+        # KeyError(0), which aborted the observation instead of yielding an empty list.
+        host = obs1_linux.LinuxSystemdHost.__new__(obs1_linux.LinuxSystemdHost)
+        host.python_bin = "/usr/bin/python3"
+        host.outputs_dir = "/var/cfengine/outputs"
+        cases = [
+            ('{"files":[{}]}', []),
+            ('{"files":[{"a":1}]}', []),
+            ('{"files":[[]]}', []),
+            ('{"files":[5]}', []),
+            ('{"files":5}', []),
+            ("[]", []),
+            ("not json", []),
+            ('{"files":[["a.out",1,2],["b.out",2,3]]}', ["a.out", "b.out"]),
+        ]
+        for stdout, expected in cases:
+            with self.subTest(stdout=stdout):
+                host.run_cmd = lambda *_a, _o=stdout, **_k: obs1_linux.CmdResult(0, _o, "")
+                self.assertEqual(host._list_execd_outputs(), expected)
+
     def test_detect_reload_variants(self) -> None:
         a = {"active_state": "active", "main_pid": 100, "invocation_id": "id1", "exec_main_start_monotonic": 500}
         self.assertTrue(obs1_linux.detect_reload(None, a))

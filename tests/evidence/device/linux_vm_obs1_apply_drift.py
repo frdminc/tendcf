@@ -746,7 +746,7 @@ class LinuxSystemdHost:
             return []
         try:
             return [row[0] for row in json.loads(r.stdout).get("files", [])]
-        except (ValueError, TypeError, AttributeError, IndexError, RecursionError):
+        except (ValueError, TypeError, AttributeError, IndexError, KeyError, RecursionError):
             return []
 
     def _read_new_execd_output(self, before_names: list[str]) -> dict[str, Any] | None:
