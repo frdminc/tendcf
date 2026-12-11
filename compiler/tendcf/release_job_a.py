@@ -26,7 +26,7 @@ import tarfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import rfc8785
 import yaml
@@ -230,7 +230,6 @@ def load_fleet_manifest(path: Path) -> tuple[FleetHostEntry, ...]:
     if not isinstance(doc, dict) or not isinstance(doc.get("hosts"), list) or not doc["hosts"]:
         raise ReleaseJobAError("REFUSED: fleet manifest must contain a non-empty 'hosts' list")
 
-    base_dir = path.resolve().parent
     entries: list[FleetHostEntry] = []
     seen_hosts: set[str] = set()
     seen_keys: set[str] = set()
@@ -322,9 +321,12 @@ def _load_nix_site_model(
     nix_entry: str | Path,
     nix_instantiate: str | Path,
 ) -> SiteModel:
-    relpath = _validate_confined_relpath(
-        str(nix_entry) if isinstance(nix_entry, Path) else nix_entry, label="--nix-entry"
-    )
+    try:
+        relpath = _validate_confined_relpath(
+            str(nix_entry) if isinstance(nix_entry, Path) else nix_entry, label="--nix-entry"
+        )
+    except ReleaseJobAError:
+        raise ReleaseJobAError("REFUSED: nix_entry_invalid") from None
     entry = site_dir / relpath
     plugin = load_plugin("frontend", "nix", tendcf_root=tendcf_root)
     try:
@@ -334,22 +336,21 @@ def _load_nix_site_model(
         status = f" (exit {exc.returncode})" if exc.returncode is not None else ""
         raise ReleaseJobAError(f"REFUSED: {exc.code}{status}") from None
 
+    # Evaluator stdout can also contain private input bytes, including in keys.
     if not isinstance(value, dict):
-        raise SiteModelError(f"{entry}: Nix Site Model must be an object")
-    missing = SITE_FILES.keys() - value.keys()
-    if missing:
-        raise SiteModelError(f"{entry}: missing required Nix Site Model sections: {', '.join(sorted(missing))}")
-    unknown = value.keys() - (SITE_FILES.keys() | {"user_scope"})
-    if unknown:
-        raise SiteModelError(f"{entry}: unknown Nix Site Model sections: {', '.join(sorted(unknown))}")
+        raise ReleaseJobAError("REFUSED: nix_site_model_invalid (expected_object)")
+    if SITE_FILES.keys() - value.keys():
+        raise ReleaseJobAError("REFUSED: nix_site_model_invalid (missing_sections)")
+    if value.keys() - (SITE_FILES.keys() | {"user_scope"}):
+        raise ReleaseJobAError("REFUSED: nix_site_model_invalid (unknown_sections)")
 
     documents = {}
     for section, data in value.items():
         if not isinstance(data, dict):
-            raise SiteModelError(f"{entry}: Nix Site Model section {section!r} must be an object")
-        # Evaluation produces JSON without source positions. Document.where()
-        # uses the entry path for diagnostics when line information is absent.
-        documents[section] = Document(path=entry, data=data)
+            raise ReleaseJobAError("REFUSED: nix_site_model_invalid (expected_section_object)")
+        # Evaluation supplies no source positions. Use a relative section label
+        # for diagnostics and the explicit user_scope_root for content reads.
+        documents[section] = Document(path=Path(f"{relpath}#{section}"), data=data)
     return SiteModel(**documents, user_scope_root=site_dir, user_scope_dir_fd=site_fd)
 
 
@@ -428,6 +429,8 @@ def compile_fleet_job_a(
             else:
                 model = _load_yaml_site_model(site_resolved, site_fd, tendcf_root)
         except (PluginError, SiteModelError, LockfileError, OSError) as exc:
+            if frontend == "nix":
+                raise ReleaseJobAError("REFUSED: nix_site_model_load_failed") from None
             raise ReleaseJobAError(f"REFUSED: cannot load Site Model from {site_dir}: {exc}") from exc
 
         problems = validate_site_model(model, schemas)

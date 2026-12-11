@@ -364,7 +364,7 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
     assert "ref: ${{ steps.inputs.outputs.head_commit }}" in job_a_raw
     assert '"release-store", "preflight"' in job_a_raw
     assert "preflight-ref.json" in job_a_raw
-    for job_name, job_cfg in job_a_doc["jobs"].items():
+    for job_cfg in job_a_doc["jobs"].values():
         assert "environment" not in job_cfg
         assert job_cfg.get("permissions") == {"contents": "read", "actions": "read", "pull-requests": "read"}
         for step in job_cfg["steps"]:
@@ -461,15 +461,16 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
 
 
 @pytest.mark.parametrize(("problem", "match"), [
-    ("top-level-list", "Nix Site Model must be an object"),
-    ("unknown-section", "unknown Nix Site Model sections: unexpected"),
-    ("missing-section", "missing required Nix Site Model sections: roles"),
-    ("wrong-section-type", "section 'user_scope' must be an object"),
-    ("bad-schema", "Site Model schema validation failed"),
-    ("symlink-site-dir", "site_dir .* is a symlink"),
+    ("top-level-list", r"nix_site_model_invalid \(expected_object\)"),
+    ("unknown-section", r"nix_site_model_invalid \(unknown_sections\)"),
+    ("missing-section", r"nix_site_model_invalid \(missing_sections\)"),
+    ("wrong-section-type", r"nix_site_model_invalid \(expected_section_object\)"),
+    ("bad-schema", "Site Model schema validation failed: site.nix#services:"),
+    ("symlink-site-dir", "nix_site_model_load_failed"),
     ("symlink-entry", "nix_recipe_invalid"),
     ("symlink-entry-parent", "nix_recipe_invalid"),
-    ("entry-escape", "forbidden path traversal"),
+    ("entry-escape", "nix_entry_invalid"),
+    ("absolute-entry", "nix_entry_invalid"),
     ("tendcf-dir", r"forbids \$TENDCF_DIR"),
     ("tendcf-dir-empty", r"forbids \$TENDCF_DIR"),
     ("missing-pin", "requires an explicit --nix-instantiate"),
@@ -513,6 +514,8 @@ def test_nix_job_a_refuses_bad_inputs(
         entry_arg = "link/site.nix"
     elif problem == "entry-escape":
         entry_arg = "../site.nix"
+    elif problem == "absolute-entry":
+        entry_arg = str(entry)
     elif problem == "tendcf-dir":
         monkeypatch.setenv("TENDCF_DIR", str(REPO))
     elif problem == "tendcf-dir-empty":
@@ -543,11 +546,53 @@ def test_nix_job_a_refuses_bad_inputs(
             frontend="nix", nix_entry=entry_arg, nix_instantiate=pin,
         )
     assert not output.exists()
+    assert str(site) not in str(error.value)
     if problem == "missing-pin":
         assert not ran.exists()
     if problem == "eval-error":
         assert sentinel not in str(error.value)
-        assert str(site) not in str(error.value)
+
+
+@pytest.mark.parametrize("nix_mode", ["real", "stub"])
+def test_nix_job_a_refuses_evaluator_stdout_without_leaking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    nix_mode: str,
+) -> None:
+    monkeypatch.delenv("TENDCF_DIR", raising=False)
+    site = tmp_path / "site"
+    site.mkdir()
+    sentinel = "SECRET_HOST_TOKEN=job-a-stdout-sentinel"
+    private_text = f"{sentinel}\n\x1b[31mforged log line\x1b[0m"
+    (site / "private.txt").write_text(private_text, encoding="utf-8")
+    (site / "site.nix").write_text(
+        '{ services = {}; roles = {}; launchd_writers = {}; "${builtins.readFile ./private.txt}" = {}; }\n',
+        encoding="utf-8",
+    )
+    if nix_mode == "real":
+        pin = shutil.which("nix-instantiate")
+        if pin is None:
+            pytest.skip("nix-instantiate is unavailable")
+    else:
+        stub = tmp_path / "nix-instantiate"
+        model = {"services": {}, "roles": {}, "launchd_writers": {}, private_text: {}}
+        stub.write_text(f"#!{sys.executable}\nprint({json.dumps(model)!r})\n", encoding="utf-8")
+        stub.chmod(0o700)
+        pin = str(stub)
+
+    output = tmp_path / "output"
+    assert cli_main([
+        "release-job-a", "--frontend", "nix", "--nix-instantiate", pin,
+        "--site", str(site), "--fleet", str(site / "unused-fleet.yml"),
+        "--site-lock", str(REPO / "examples" / "site-lock.json"), "--output-dir", str(output),
+        "--site-repo", "https://github.com/example/tendcf-private-home",
+        "--head-commit", "a" * 40, "--head-tree", "b" * 40, "--job-a-run-id", "gha-1-1",
+    ]) != 0
+    captured = capsys.readouterr()
+    assert not output.exists()
+    assert sentinel not in captured.out + captured.err
+    assert str(site) not in captured.out + captured.err
+    assert captured.out == ""
+    assert captured.err == "REFUSED: nix_site_model_invalid (unknown_sections)\n"
 
 
 @pytest.mark.parametrize("command", [("release-job-a",), ("release", "compile-fleet")])
@@ -1630,7 +1675,6 @@ def test_r9_h1_h2_strict_eval_nix_with_signer_produced_v2_attestation(
     """Round 8 H1+H2 end-to-end proof: signer-produced schema v2 AI attestation passes compiler
     verifier, JSON schema, AND strict `eval-nix --strict-release --base-trust-root ... --site-lock ...
     --recipe-entrypoints ... --input-name ... --ai-attestation ...` without `--site` conflict!"""
-    import jsonschema
     from tendcf import cli as tendcf_cli
     from tendcf.attestation import AttestationError, verify_ai_review_attestation_bytes
     from tendcf.import_verdict import scan_recipe_tree_dir

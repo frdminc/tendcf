@@ -33,11 +33,13 @@ import math
 import os
 import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
 import time
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -264,7 +266,7 @@ def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) 
     try:
         with subprocess.Popen(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=env, cwd=cwd,
+            env=env, cwd=cwd, start_new_session=True,
         ) as proc:
             try:
                 with selectors.DefaultSelector() as selector:
@@ -290,8 +292,12 @@ def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) 
                                 stdout.extend(chunk)
                 returncode = proc.wait(timeout=max(0, deadline - time.monotonic()))
             finally:
-                if proc.poll() is None:
-                    proc.kill()
+                # The leader may already have exited while descendants hold
+                # the pipes. Check without polling so its PID stays reserved
+                # until Popen reaps it.
+                if proc.returncode is None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
     except subprocess.TimeoutExpired:
         raise NixEvalError(
             f"nix-instantiate timed out after {timeout}s", code="nix_eval_timeout"
