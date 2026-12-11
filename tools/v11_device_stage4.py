@@ -545,7 +545,7 @@ def _renameat_noreplace(src_dfd: int, src: str, dst_dfd: int, dst: str) -> tuple
             ctypes.set_errno(0)
             rc = fn(src_dfd, os.fsencode(src), dst_dfd, os.fsencode(dst), _DARWIN_RENAME_EXCL)
             return (True, 0) if rc == 0 else (False, ctypes.get_errno() or errno.EIO)
-        except Exception:
+        except Exception:  # noqa: BLE001  Best-effort ctypes/audit lookup must return ENOSYS rather than aborting caller.
             return False, errno.ENOSYS
     if sys.platform.startswith("linux"):
         try:
@@ -556,7 +556,7 @@ def _renameat_noreplace(src_dfd: int, src: str, dst_dfd: int, dst: str) -> tuple
             ctypes.set_errno(0)
             rc = fn(src_dfd, os.fsencode(src), dst_dfd, os.fsencode(dst), _LINUX_RENAME_NOREPLACE)
             return (True, 0) if rc == 0 else (False, ctypes.get_errno() or errno.EIO)
-        except Exception:
+        except Exception:  # noqa: BLE001  Best-effort ctypes/audit lookup must return ENOSYS rather than aborting caller.
             return False, errno.ENOSYS
     return False, errno.ENOSYS
 
@@ -2375,7 +2375,7 @@ def open_parent_nofollow_verified(
                     raise V11Stage4Error(
                         f"parent directory /{'/'.join(walked + [comp])} does not exist",
                         code="missing_parent",
-                    )
+                    ) from None
                 cur_kernel = _kernel_path_from_fd(cur_fd, "/" + "/".join(walked) if walked else "/").rstrip("/") or "/"
                 next_kernel = f"{cur_kernel}/{comp}" if cur_kernel != "/" else f"/{comp}"
                 if _V11C.is_validator_state_path(
@@ -2384,14 +2384,14 @@ def open_parent_nofollow_verified(
                     raise V11Stage4Error(
                         f"creating parent {next_kernel!r} intersects validator state directory",
                         code="validator_state_protected",
-                    )
+                    ) from None
                 if not effective_allow_priv and _V11C.is_privileged_path(
                     next_kernel, owner=owner, pw_dir_resolver=eff_pw, extra_state_dirs=all_extra
                 ):
                     raise V11Stage4Error(
                         f"creating parent {next_kernel!r} escalated to privileged surface (R20/H3)",
                         code="aliased_privileged_path",
-                    )
+                    ) from None
                 # Astra R8 M2 + R9 M3: Enforce the existing same-filesystem AND same-Linux-mount requirement at the
                 # FIRST missing parent BEFORE creating any directory or touching credentials (leaf publication already
                 # requires same mount & device!).
@@ -2633,8 +2633,8 @@ def write_managed_links_ledger(state_dir: Path, rows: Sequence[ManagedLinkRow]) 
     """Atomically write canonical sorted `<state_dir>/managed-links.tsv` (`0600` + fsync) via pinned `state_dfd`."""
     lines = [MANAGED_LINKS_HEADER]
     for r in sorted(rows, key=lambda x: (_V11C.darwin_norm_key(x.dest_path), x.dest_path)):
-        for field in (r.dest_path, r.domain, r.tree_id, r.tree_sha256, r.relpath, r.expected_target, r.owner):
-            if "\t" in field or "\n" in field or "\r" in field:
+        for value in (r.dest_path, r.domain, r.tree_id, r.tree_sha256, r.relpath, r.expected_target, r.owner):
+            if "\t" in value or "\n" in value or "\r" in value:
                 raise V11Stage4Error(f"invalid control char in managed-links row {r.dest_path!r}", code="ledger_corrupt")
         lines.append(
             f"{r.dest_path}\t{r.domain}\t{r.tree_id}\t{r.tree_sha256}\t{r.relpath}\t{r.expected_target}\t{r.owner}"

@@ -14,10 +14,30 @@ permissions:
   contents: read
 
 jobs:
+  correctness-lint:
+    if: github.event_name != 'schedule'
+    uses: frdminc/djbclark-ade/.github/workflows/ade-lint.yml@4b887576fb6fbb497aaaa7fb01afd4cf8dc5edc5
+    with:
+      ade-ref: 4b887576fb6fbb497aaaa7fb01afd4cf8dc5edc5
+
   check:
     runs-on: ubuntu-latest
-    if: github.event_name != 'schedule'
+    # `check` is the only status the `master` ruleset requires, so it must
+    # depend on `correctness-lint` and fail when that job did not succeed:
+    # `always()` keeps `check` from being skipped (which reads as passing for
+    # a required check) when `correctness-lint` fails or is cancelled.
+    needs: [correctness-lint]
+    if: always() && github.event_name != 'schedule'
     steps:
+      - name: Require correctness-lint success
+        env:
+          LINT_RESULT: ${{ needs.correctness-lint.result }}
+        run: |
+          if [ "$LINT_RESULT" != "success" ]; then
+            echo "correctness-lint result: $LINT_RESULT (must be success)" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0

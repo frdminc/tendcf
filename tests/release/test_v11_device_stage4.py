@@ -1313,6 +1313,37 @@ class TestV11Stage4R2SecurityHardening(unittest.TestCase):
             self.assertEqual(got, os.fspath(real_dir))
             self.assertNotEqual(got, "/deliberately/wrong/fallback")
 
+    def test_renameat_noreplace_audit_hook_denial_returns_enosys(self) -> None:
+        """An audit hook (`sys.addaudithook`) may raise on `ctypes.dlopen`/`ctypes.dlsym`; that must surface as
+        `(False, ENOSYS)` (recorded as a per-generation GC failure), never as an exception aborting the caller.
+
+        Subprocess-isolated because audit hooks cannot be removed once installed."""
+        probe = (
+            "import errno, importlib.util, sys\n"
+            "spec = importlib.util.spec_from_file_location('_v11s4_audit_probe', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules['_v11s4_audit_probe'] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "fired = []\n"
+            "def hook(event, args):\n"
+            "    if event in ('ctypes.dlopen', 'ctypes.dlsym', 'ctypes.dlsym/handle'):\n"
+            "        fired.append(event)\n"
+            "        raise RuntimeError('audit denial: ' + event)\n"
+            "sys.addaudithook(hook)\n"
+            "got = mod._renameat_noreplace(-1, 'a', -1, 'b')\n"
+            "assert fired, 'audit hook never fired; probe is vacuous'\n"
+            "assert got == (False, errno.ENOSYS), got\n"
+            "print('AUDIT_DENIAL_OK')\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-I", "-c", probe, os.fspath(REPO / "tools" / "v11_device_stage4.py")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("AUDIT_DENIAL_OK", res.stdout)
+
     def test_h2_and_codex_p1_ownership_and_generations_root_traversability(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
