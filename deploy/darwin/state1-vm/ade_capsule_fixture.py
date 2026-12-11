@@ -7,7 +7,8 @@ holding a `#98`-compliant `tendcf-private-<site>` / optional `tendcf-public-<sit
 ADE hook/symlink capsule** across a three-release lifecycle:
 
   Release 1 (imperative-installer G-6 handoff): `state: absent` tombstones release the
-      imperative installer's legacy symlinks; the `paseo*` link-writer reservation keeps the
+      destinations the imperative installer owns today (the two takeover destinations Release 2
+      claims, plus two retired legacy links); the `paseo*` link-writer reservation keeps the
       co-writer's links out of the managed set.
   Release 2 (install): one deterministic `artifact-tree` (read-only skill + hook payload), a
       standalone executable hook helper copied from a digest-verified blob, and two
@@ -27,8 +28,10 @@ No real operator paths, hostnames, secrets, or keys appear here.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 import textwrap
@@ -59,19 +62,38 @@ LEGACY_HOOK_LINK_REL = ".claude/hooks/legacy-ade-hook"
 PASEO_PREFIX_REL = ".claude/skills/paseo*"
 PASEO_SAMPLE_REL = ".claude/skills/paseo-helper"
 UNMANAGED_REL = ".claude/settings.local.json"
+# A link the imperative installer keeps writing after the transition (it is NOT released).
+STILL_IMPERATIVE_REL = ".claude/skills/ade-extra"
 
 # Tree-relative members and payload bytes.
 SKILL_RELPATH = "skills/steps"
 SKILL_MEMBER = "skills/steps/SKILL.md"
 HOOK_RELPATH = "hooks/ade-guard.sh"
 SKILL_BYTES = b"# steps\n\nSingle-writer ADE capsule skill (read-only).\n"
-HOOK_TREE_BYTES = b"#!/bin/sh\n# ade-guard hook payload (read-only tree member)\nexit 0\n"
+HOOK_TREE_BYTES = b"#!/bin/sh\n# ade-guard hook payload (read-only tree member)\necho ade-guard-ok\nexit 0\n"
+HOOK_STDOUT = b"ade-guard-ok\n"
 HELPER_BYTES = b"#!/bin/sh\n# standalone ADE pre-tool hook helper\nexit 0\n"
 HELPER_BLOB_REL = "blobs/pre-tool-hook.sh"
 TREE_SOURCE_REL = f"trees/{TREE_NAME}"
 UNMANAGED_BYTES = b'{"unmanaged": "operator-owned settings must survive every release"}\n'
 
 RELEASES = (1, 2, 3)
+
+# What the imperative installer links today (home-relative destination -> source relative to its checkout).
+IMPERATIVE_LINKS: dict[str, str] = {
+    SKILL_LINK_REL: "skills/steps",
+    HOOK_LINK_REL: "hooks/ade-guard.sh",
+    LEGACY_SKILL_LINK_REL: "skills/legacy-ade-skill",
+    LEGACY_HOOK_LINK_REL: "hooks/legacy-ade-hook.sh",
+    STILL_IMPERATIVE_REL: "skills/ade-extra",
+}
+# Destinations Release 1 releases (tombstones); Release 2 then claims the first two.
+RELEASED_AT_TRANSITION: tuple[str, ...] = (
+    SKILL_LINK_REL,
+    HOOK_LINK_REL,
+    LEGACY_SKILL_LINK_REL,
+    LEGACY_HOOK_LINK_REL,
+)
 
 _GIT_ENV_FIXED = {
     "GIT_AUTHOR_NAME": "tendcf-test",
@@ -164,15 +186,22 @@ def commit_repo(repo: Path) -> ForeignPin:
 
 
 def policy_tree_sha256() -> str:
-    """`sha256:<hex>` of the deterministic `policy/` tarball Job A will package (shared canary helper)."""
+    """`sha256:<hex>` of the deterministic `policy/` tarball Job A will package (shared canary helper).
+
+    Loads the adjacent `v11_canary_pack.py` by path (no process-wide `sys.path` change).
+    """
     import hashlib
 
-    here = os.fspath(HERE)
-    if here not in sys.path:
-        sys.path.insert(0, here)
-    import v11_canary_pack
-
-    return "sha256:" + hashlib.sha256(v11_canary_pack.build_deterministic_policy_tar_bytes()).hexdigest()
+    name = "_ade_capsule_fixture_canary_pack"
+    mod = sys.modules.get(name)
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(name, HERE / "v11_canary_pack.py")
+        if spec is None or spec.loader is None:
+            raise CapsuleFixtureError("cannot load v11_canary_pack.py next to the fixture")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod  # dataclasses in the module resolve their own module via sys.modules
+        spec.loader.exec_module(mod)
+    return "sha256:" + hashlib.sha256(mod.build_deterministic_policy_tar_bytes()).hexdigest()
 
 
 def device_trust_doc(*, owner_key: str, policy_sha: str) -> dict[str, object]:
@@ -306,8 +335,8 @@ def release_user_scope_yaml(release: int, *, host_id: str = HOST_ID) -> str:
     """Private-site `user-scope.yml` for lifecycle `release` (1, 2, or 3)."""
     if release == 1:
         _, links = _tombstones_yaml(
-            (LEGACY_SKILL_LINK_REL, LEGACY_HOOK_LINK_REL),
-            kind_by_rel={LEGACY_SKILL_LINK_REL: "symlinks", LEGACY_HOOK_LINK_REL: "symlinks"},
+            RELEASED_AT_TRANSITION,
+            kind_by_rel=dict.fromkeys(RELEASED_AT_TRANSITION, "symlinks"),
             host_id=host_id,
         )
         return _header("Single-writer ADE capsule (imperative-installer G-6 handoff)", bundle=BUNDLE) + links + _link_writers_yaml(host_id)
@@ -340,7 +369,9 @@ def write_capsule_payload(root: Path) -> None:
     skill_dir.mkdir(parents=True, exist_ok=True)
     hook_dir.mkdir(parents=True, exist_ok=True)
     (skill_dir / "SKILL.md").write_bytes(SKILL_BYTES)
-    (hook_dir / "ade-guard.sh").write_bytes(HOOK_TREE_BYTES)
+    hook = hook_dir / "ade-guard.sh"
+    hook.write_bytes(HOOK_TREE_BYTES)
+    hook.chmod(0o755)  # the compiler preserves the executable distinction; the hook must be invocable
     (root / "blobs").mkdir(parents=True, exist_ok=True)
     (root / HELPER_BLOB_REL).write_bytes(HELPER_BYTES)
 
@@ -527,34 +558,81 @@ def select_release(
     return None
 
 
-def prepare_legacy_home(home: Path, *, legacy_checkout: Path) -> dict[str, Path]:
-    """Populate a synthetic home as an imperative installer + unrelated tools would leave it.
+def run_imperative_installer(home: Path, checkout: Path, *, post_transition: bool) -> list[str]:
+    """Idempotent `ln -sfn`-style imperative installer; returns the home-relative links it (re)wrote.
 
-    `legacy_checkout` is a fake `.../src/<ade-checkout>/` directory (created here, with a
-    `.git` marker dir) that the two legacy symlinks point into. Also writes one unmanaged
-    operator file and one `paseo*` co-writer symlink. Returns the created paths by role.
+    Pre-transition it owns every entry of `IMPERATIVE_LINKS` and will replace a symlink that points
+    elsewhere (including into a generation tree). Post-transition (VM/U2) it has released
+    `RELEASED_AT_TRANSITION` and must never create, replace or remove those destinations; it keeps
+    writing only `STILL_IMPERATIVE_REL`. It never clobbers a non-symlink.
+    """
+    changed: list[str] = []
+    for rel, src in IMPERATIVE_LINKS.items():
+        if post_transition and rel in RELEASED_AT_TRANSITION:
+            continue
+        link = home / rel
+        want = checkout / src
+        if link.is_symlink() and os.readlink(link) == os.fspath(want):
+            continue
+        if os.path.lexists(link) and not link.is_symlink():
+            continue
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink():
+            link.unlink()
+        link.symlink_to(want)
+        changed.append(rel)
+    return changed
+
+
+def run_cowriter(home: Path, target: Path) -> bool:
+    """Unrelated co-writer (paseo): ensure `<home>/.claude/skills/paseo-helper` -> `target`; True if written."""
+    link = home / PASEO_SAMPLE_REL
+    if link.is_symlink() and os.readlink(link) == os.fspath(target):
+        return False
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink():
+        link.unlink()
+    link.symlink_to(target)
+    return True
+
+
+def prepare_legacy_home(home: Path, *, legacy_checkout: Path) -> dict[str, Path]:
+    """Populate a synthetic home as the imperative installer + unrelated tools leave it today.
+
+    `legacy_checkout` is a fake `.../src/<ade-checkout>/` directory (created here, with a `.git`
+    marker dir). The pre-transition installer links every `IMPERATIVE_LINKS` destination into it,
+    including the two takeover destinations (`.claude/skills/steps`, `.claude/hooks/ade-guard`)
+    that Release 2 later claims. Also writes one unmanaged operator file and one `paseo*`
+    co-writer link. Returns the created paths by role.
     """
     (legacy_checkout / ".git").mkdir(parents=True, exist_ok=True)
-    legacy_skill_src = legacy_checkout / "skills" / "legacy-ade-skill"
-    legacy_skill_src.mkdir(parents=True, exist_ok=True)
-    (legacy_skill_src / "SKILL.md").write_text("# legacy skill\n", encoding="utf-8")
-    legacy_hook_src = legacy_checkout / "hooks" / "legacy-ade-hook.sh"
-    legacy_hook_src.parent.mkdir(parents=True, exist_ok=True)
-    legacy_hook_src.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    for rel, src in IMPERATIVE_LINKS.items():
+        source = legacy_checkout / src
+        source.parent.mkdir(parents=True, exist_ok=True)
+        if src.startswith("skills/"):
+            source.mkdir(exist_ok=True)
+            (source / "SKILL.md").write_text(f"# legacy {rel}\n", encoding="utf-8")
+        else:
+            source.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            source.chmod(source.stat().st_mode | stat.S_IXUSR)
     paseo_src = legacy_checkout.parent / "paseo-owned" / "paseo-helper"
     paseo_src.mkdir(parents=True, exist_ok=True)
 
-    paths = {
+    home.mkdir(parents=True, exist_ok=True)
+    wrote = run_imperative_installer(home, legacy_checkout, post_transition=False)
+    if sorted(wrote) != sorted(IMPERATIVE_LINKS):
+        raise CapsuleFixtureError(f"imperative installer seeded {wrote!r}, expected {sorted(IMPERATIVE_LINKS)!r}")
+    run_cowriter(home, paseo_src)
+    unmanaged = home / UNMANAGED_REL
+    unmanaged.parent.mkdir(parents=True, exist_ok=True)
+    unmanaged.write_bytes(UNMANAGED_BYTES)
+    return {
         "legacy_skill": home / LEGACY_SKILL_LINK_REL,
         "legacy_hook": home / LEGACY_HOOK_LINK_REL,
-        "unmanaged": home / UNMANAGED_REL,
+        "takeover_skill": home / SKILL_LINK_REL,
+        "takeover_hook": home / HOOK_LINK_REL,
+        "still_imperative": home / STILL_IMPERATIVE_REL,
+        "unmanaged": unmanaged,
         "paseo": home / PASEO_SAMPLE_REL,
+        "paseo_target": paseo_src,
     }
-    for link in (paths["legacy_skill"], paths["legacy_hook"], paths["paseo"]):
-        link.parent.mkdir(parents=True, exist_ok=True)
-    paths["legacy_skill"].symlink_to(legacy_skill_src)
-    paths["legacy_hook"].symlink_to(legacy_hook_src)
-    paths["paseo"].symlink_to(paseo_src)
-    paths["unmanaged"].parent.mkdir(parents=True, exist_ok=True)
-    paths["unmanaged"].write_bytes(UNMANAGED_BYTES)
-    return paths
