@@ -425,8 +425,11 @@ def test_b_pinned_foreign_recipe_has_zero_sibling_checkout_dependency(tmp_path: 
     assert ov_tree_hex != tree_hex
     assert ov_blob_hex != blob_hex
     assert goal_path.read_bytes() != present_bytes
-    assert f"targets/trees/sha256-{ov_tree_hex}.tar" in _artifact_digests(art)
-    assert f"targets/blobs/sha256-{ov_blob_hex}" in _artifact_digests(art)
+    # The emitted files' ACTUAL content hashes must equal the goal digests (not just their filenames),
+    # so a packager writing pristine bytes under poisoned digest filenames would fail here.
+    ov_digests = _artifact_digests(art)
+    assert ov_digests[f"targets/trees/sha256-{ov_tree_hex}.tar"] == ov_tree_hex
+    assert ov_digests[f"targets/blobs/sha256-{ov_blob_hex}"] == ov_blob_hex
 
     # (iii-b) additionally poison the recipe YAML with a refusable comprehensive-domain dev_path link:
     # the pinned build is still byte-identical, while the override now fails on that link.
@@ -1223,6 +1226,10 @@ def test_d2_vm_style_lifecycle_handoff_install_idempotence_and_signed_removal(li
         for ancestor in (expected, *expected.parents):
             assert not (ancestor / ".git").exists(), f"{expected} sits inside a Git checkout ({ancestor})"
     assert (expected_targets[cap.SKILL_LINK_REL] / "SKILL.md").read_bytes() == cap.SKILL_BYTES
+    skill_leaf = generation / cap.SKILL_RELPATH / "SKILL.md"
+    # Strictly resolve the leaf too (like the hook), so a symlinked SKILL.md with identical bytes cannot pass.
+    assert (home / cap.SKILL_LINK_REL / "SKILL.md").resolve(strict=True) == skill_leaf
+    assert not skill_leaf.is_symlink()
     assert (home / cap.SKILL_LINK_REL / "SKILL.md").read_bytes() == cap.SKILL_BYTES
     assert expected_targets[cap.HOOK_LINK_REL].read_bytes() == cap.HOOK_TREE_BYTES
 
