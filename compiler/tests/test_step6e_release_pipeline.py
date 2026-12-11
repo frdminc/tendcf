@@ -460,9 +460,96 @@ def test_c1_h1_to_h9_m1_m3_workflow_templates_parsed_yaml_security_invariants() 
                 assert "python3 -I -S" in run_cmd
 
 
-def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(("problem", "match"), [
+    ("top-level-list", "Nix Site Model must be an object"),
+    ("unknown-section", "unknown Nix Site Model sections: unexpected"),
+    ("missing-section", "missing required Nix Site Model sections: roles"),
+    ("wrong-section-type", "section 'user_scope' must be an object"),
+    ("bad-schema", "Site Model schema validation failed"),
+    ("symlink-entry", "regular non-symlink file"),
+    ("symlink-entry-parent", "symlinked directory"),
+    ("entry-escape", "forbidden path traversal"),
+    ("tendcf-dir", r"forbids \$TENDCF_DIR"),
+    ("tendcf-dir-empty", r"forbids \$TENDCF_DIR"),
+    ("eval-error", "Nix evaluation failed.*deliberate stub error"),
+])
+def test_nix_job_a_refuses_bad_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str, match: str
 ) -> None:
+    monkeypatch.delenv("TENDCF_DIR", raising=False)
+    site = tmp_path / "site"
+    site.mkdir()
+    entry = site / "site.nix"
+    entry.write_text("{}\n", encoding="utf-8")
+    stub = tmp_path / "nix-instantiate"
+    model = {"services": {}, "roles": {}, "launchd_writers": {}}
+    entry_arg = "site.nix"
+
+    if problem == "top-level-list":
+        model = []
+    elif problem == "unknown-section":
+        model["unexpected"] = {}
+    elif problem == "missing-section":
+        del model["roles"]
+    elif problem == "wrong-section-type":
+        model["user_scope"] = None
+    elif problem == "symlink-entry":
+        entry.rename(site / "real.nix")
+        entry.symlink_to("real.nix")
+    elif problem == "symlink-entry-parent":
+        subdir = site / "real"
+        subdir.mkdir()
+        entry.rename(subdir / "site.nix")
+        (site / "link").symlink_to(subdir)
+        entry_arg = "link/site.nix"
+    elif problem == "entry-escape":
+        entry_arg = "../site.nix"
+    elif problem == "tendcf-dir":
+        monkeypatch.setenv("TENDCF_DIR", str(REPO))
+    elif problem == "tendcf-dir-empty":
+        monkeypatch.setenv("TENDCF_DIR", "")
+
+    script = f"import sys\nsys.stdout.write({json.dumps(model)!r})\n"
+    if problem == "eval-error":
+        script = "import sys\nsys.exit('deliberate stub error')\n"
+    stub.write_text(f"#!{sys.executable}\n{script}", encoding="utf-8")
+    stub.chmod(0o700)
+
+    output = tmp_path / "output"
+    with pytest.raises(ReleaseJobAError, match=match):
+        compile_fleet_job_a(
+            site_dir=site, fleet_manifest_path=site / "unused-fleet.yml",
+            site_lock_path=REPO / "examples" / "site-lock.json", output_dir=output,
+            site_repo="https://github.com/example/tendcf-private-home",
+            head_commit="a" * 40, head_tree="b" * 40, job_a_run_id="gha-1-1",
+            frontend="nix", nix_entry=entry_arg, nix_instantiate=stub,
+        )
+    assert not output.exists()
+
+
+def _release_files(directory: Path) -> dict[Path, bytes]:
+    return {path.relative_to(directory): path.read_bytes()
+            for path in directory.rglob("*") if path.is_file()}
+
+
+def _job_b_projection(goal_path: Path, pipeline) -> bytes:
+    goal = json.loads(goal_path.read_bytes())
+    blobs, trees = pipeline._get_v11_stage4()._collect_goal_v11_refs(goal)
+    staged_blobs, staged_trees = pipeline._build_dry_run_v11_staged_maps(blobs, trees)
+    return pipeline._PROJECTOR.project(
+        goal, staged_blobs=staged_blobs, staged_trees=staged_trees,
+        staged_root=pipeline._V11_DRY_RUN_STAGED_ROOT,
+    )
+
+
+@pytest.mark.parametrize("nix_mode", [None, "stub", "real"], ids=["yaml", "nix-stub", "real-nix"])
+def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    nix_mode: str | None,
+) -> None:
+    nix_exe = shutil.which("nix-instantiate") if nix_mode == "real" else None
+    if nix_mode == "real" and nix_exe is None:
+        pytest.skip("nix-instantiate is unavailable")
     tuf = _load_tool("_it_tuf", REPO / "tools" / "tuf_release.py")
     openssl_bin = tuf._find_openssl_ed25519()
 
@@ -515,6 +602,11 @@ def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
     for fname in ("services.yml", "roles.yml", "launchd-writers.yml"):
         shutil.copy2(REPO / "examples" / fname, site_dir / fname)
 
+    if nix_mode:
+        shutil.copy2(REPO / "examples" / "user-scope.yml", site_dir / "user-scope.yml")
+        shutil.copytree(REPO / "examples" / "blobs", site_dir / "blobs")
+        shutil.copytree(REPO / "examples" / "trees", site_dir / "trees")
+
     base_tr_p = site_dir / "site-trust-root.json"
     base_tr_p.write_bytes(
         rfc8785.dumps(
@@ -565,6 +657,13 @@ def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
         "    device_trust: mac-trust.json\n",
         encoding="utf-8",
     )
+
+    if nix_mode:
+        fleet = yaml.safe_load(fleet_p.read_bytes())
+        fleet["hosts"][0]["users"] = {
+            "primary": {"owner": "example", "group": "staff", "home": "/Users/example"},
+        }
+        fleet_p.write_text(yaml.safe_dump(fleet), encoding="utf-8")
 
     site_repo = "https://github.com/example/tendcf-private-home"
     pr1_base = "0" * 40
@@ -654,26 +753,24 @@ def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
     capsys.readouterr()
 
     jbp1_out = tmp_path / "jbp-1"
-    res_bp1 = subprocess.run(
-        [
-            sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "job-b-prime",
-            "--site-repo", site_repo, "--base-commit", pr1_base, "--head-commit", pr1_head, "--head-tree", pr1_tree,
-            "--job-b-prime-run-id", "gha-bp-1", "--expected-job-a-run-id", "gha-1-1",
-            "--gate-tools-tendcf-rev", tendcf_rev, "--expected-gate-tools-tree", tendcf_tree,
-            "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p), "--site-lock", str(lock_p),
-            "--manifest", str(job_a_out_1 / "job-a-manifest.json"), "--artifacts-dir", str(job_a_out_1),
-            "--output-dir", str(jbp1_out), "--attestation-key-pem", str(att_p),
-            "--first-release-bootstrap", str(bootstrap_p), "--expected-bootstrap-run-id", "gha-bp-1",
-            "--plugins-toml", str(plugins_p), "--site-root", str(site_dir),
-            "--pin-repo", f"tendcf={tendcf_mirror}",
-            "--host-ceilings", str(ceilings_p), "--require-host-ceilings",
-            "--host-private-values", str(priv_vals_p),
-            "--schema-lint-bin", str(REPO / "tools" / "schema_lint.py"),
-            "--schema-lint-python", sys.executable,
-            "--now", now_str, "--json",
-        ],
-        capture_output=True, text=True, check=False,
-    )
+    bp1_argv = [
+        sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "job-b-prime",
+        "--site-repo", site_repo, "--base-commit", pr1_base, "--head-commit", pr1_head, "--head-tree", pr1_tree,
+        "--job-b-prime-run-id", "gha-bp-1", "--expected-job-a-run-id", "gha-1-1",
+        "--gate-tools-tendcf-rev", tendcf_rev, "--expected-gate-tools-tree", tendcf_tree,
+        "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p), "--site-lock", str(lock_p),
+        "--manifest", str(job_a_out_1 / "job-a-manifest.json"), "--artifacts-dir", str(job_a_out_1),
+        "--output-dir", str(jbp1_out), "--attestation-key-pem", str(att_p),
+        "--first-release-bootstrap", str(bootstrap_p), "--expected-bootstrap-run-id", "gha-bp-1",
+        "--plugins-toml", str(plugins_p), "--site-root", str(site_dir),
+        "--pin-repo", f"tendcf={tendcf_mirror}",
+        "--host-ceilings", str(ceilings_p), "--require-host-ceilings",
+        "--host-private-values", str(priv_vals_p),
+        "--schema-lint-bin", str(REPO / "tools" / "schema_lint.py"),
+        "--schema-lint-python", sys.executable,
+        "--now", now_str, "--json",
+    ]
+    res_bp1 = subprocess.run(bp1_argv, capture_output=True, text=True, check=False)
     assert res_bp1.returncode == 0, f"stdout={res_bp1.stdout}\nstderr={res_bp1.stderr}"
     bp1_preview_sha = json.loads(res_bp1.stdout)["preview_sha256"]
 
@@ -715,32 +812,115 @@ def test_end_to_end_two_releases_cli_resolve_gate_tools_and_refresh_timestamp(
 
     rel1_dir = tmp_path / "signed-release-v1"
     hwm_p = tmp_path / "hwm.json"
-    res_b1 = subprocess.run(
-        [
-            sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "job-b",
-            "--site-repo", site_repo, "--expected-base-commit", pr1_base,
-            "--approved-head-commit", pr1_head, "--merge-commit", pr1_merge, "--merged-tree", pr1_tree,
-            "--expected-job-a-run-id", "gha-1-1", "--expected-job-b-prime-run-id", "gha-bp-1",
-            "--human-review", str(hr1_p),
-            "--gate-tools-tendcf-rev", tendcf_rev, "--expected-gate-tools-tree", tendcf_tree,
-            "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p), "--site-lock", str(lock_p),
-            "--manifest", str(job_a_out_1 / "job-a-manifest.json"), "--artifacts-dir", str(job_a_out_1),
-            "--approval", str(jbp1_out / "job-b-prime-approval.json"),
-            "--output-release-dir", str(rel1_dir),
-            "--targets-key-pem", str(tgt_p), "--snapshot-key-pem", str(snap_p), "--timestamp-key-pem", str(ts_p),
-            "--first-release-bootstrap", str(bootstrap_p), "--expected-bootstrap-run-id", "gha-bp-1",
-            "--plugins-toml", str(plugins_p), "--site-root", str(site_dir),
-            "--pin-repo", f"tendcf={tendcf_mirror}",
-            "--host-ceilings", str(ceilings_p), "--require-host-ceilings",
-            "--host-private-values", str(priv_vals_p),
-            "--schema-lint-bin", str(REPO / "tools" / "schema_lint.py"),
-            "--schema-lint-python", sys.executable,
-            "--write-hwm", str(hwm_p), "--now", now_str, "--json",
-        ],
-        capture_output=True, text=True, check=False,
-    )
+    b1_argv = [
+        sys.executable, "-I", "-S", str(REPO / "tools" / "release_pipeline.py"), "job-b",
+        "--site-repo", site_repo, "--expected-base-commit", pr1_base,
+        "--approved-head-commit", pr1_head, "--merge-commit", pr1_merge, "--merged-tree", pr1_tree,
+        "--expected-job-a-run-id", "gha-1-1", "--expected-job-b-prime-run-id", "gha-bp-1",
+        "--human-review", str(hr1_p),
+        "--gate-tools-tendcf-rev", tendcf_rev, "--expected-gate-tools-tree", tendcf_tree,
+        "--base-trust-root", str(base_tr_p), "--tuf-root", str(tuf_root_p), "--site-lock", str(lock_p),
+        "--manifest", str(job_a_out_1 / "job-a-manifest.json"), "--artifacts-dir", str(job_a_out_1),
+        "--approval", str(jbp1_out / "job-b-prime-approval.json"),
+        "--output-release-dir", str(rel1_dir),
+        "--targets-key-pem", str(tgt_p), "--snapshot-key-pem", str(snap_p), "--timestamp-key-pem", str(ts_p),
+        "--first-release-bootstrap", str(bootstrap_p), "--expected-bootstrap-run-id", "gha-bp-1",
+        "--plugins-toml", str(plugins_p), "--site-root", str(site_dir),
+        "--pin-repo", f"tendcf={tendcf_mirror}",
+        "--host-ceilings", str(ceilings_p), "--require-host-ceilings",
+        "--host-private-values", str(priv_vals_p),
+        "--schema-lint-bin", str(REPO / "tools" / "schema_lint.py"),
+        "--schema-lint-python", sys.executable,
+        "--write-hwm", str(hwm_p), "--now", now_str, "--json",
+    ]
+    res_b1 = subprocess.run(b1_argv, capture_output=True, text=True, check=False)
     assert res_b1.returncode == 0, f"stdout={res_b1.stdout}\nstderr={res_b1.stderr}"
     assert json.loads(res_b1.stdout)["release_version"] == 1
+
+    if nix_mode:
+        # Exercise Nix with no YAML model files present. The nested entry imports
+        # JSON from site_dir, and v11 content paths also remain rooted at site_dir.
+        nix_site = tmp_path / "nix-site"
+        shutil.copytree(site_dir, nix_site)
+        model_files = {
+            "services": "services.yml", "roles": "roles.yml",
+            "launchd_writers": "launchd-writers.yml", "user_scope": "user-scope.yml",
+        }
+        model = {key: yaml.safe_load((site_dir / name).read_bytes())
+                 for key, name in model_files.items()}
+        for name in model_files.values():
+            (nix_site / name).unlink()
+        (nix_site / "model.json").write_bytes(rfc8785.dumps(model))
+        (nix_site / "site.nix").write_text(
+            "builtins.fromJSON (builtins.readFile ./model.json)\n", encoding="utf-8"
+        )
+        (nix_site / "nix").mkdir()
+        (nix_site / "nix" / "custom.nix").write_text("import ../site.nix\n", encoding="utf-8")
+        if nix_mode == "stub":
+            stub = tmp_path / "nix-instantiate"
+            stub.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                "root = pathlib.Path(sys.argv[sys.argv.index('-I') + 1])\n"
+                "sys.stdout.buffer.write((root / 'model.json').read_bytes())\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o700)
+            nix_exe = str(stub)
+        assert nix_exe is not None
+
+        pipeline = _load_tool("_it_nix_pipeline", REPO / "tools" / "release_pipeline.py")
+        goal_target = "targets/mac.goal.json"
+        yaml_artifacts = _release_files(job_a_out_1)
+        assert any(p.parts[:2] == ("targets", "blobs") for p in yaml_artifacts)
+        assert any(p.parts[:2] == ("targets", "trees") for p in yaml_artifacts)
+        yaml_projection = _job_b_projection(job_a_out_1 / goal_target, pipeline)
+        preview = json.loads((jbp1_out / "preview.json").read_bytes())
+        assert preview["hosts"][goal_target]["projection_sha256"] == tuf.sha256_prefixed(yaml_projection)
+        yaml_prime = _release_files(jbp1_out)
+        yaml_release = _release_files(rel1_dir)
+        yaml_hwm = hwm_p.read_bytes()
+        for attempt, entry_args in enumerate(([], ["--nix-entry", "nix/custom.nix"])):
+            nix_a = tmp_path / f"nix-job-a-{attempt}"
+            assert cli_main([
+                "release-job-a", "--frontend", "nix", "--nix-instantiate", nix_exe, *entry_args,
+                "--site", str(nix_site), "--fleet", str(fleet_p), "--site-lock", str(lock_p),
+                "--output-dir", str(nix_a), "--site-repo", site_repo,
+                "--head-commit", pr1_head, "--head-tree", pr1_tree, "--job-a-run-id", "gha-1-1",
+            ]) == 0, capsys.readouterr().err
+            assert _release_files(nix_a) == yaml_artifacts
+            assert _job_b_projection(nix_a / goal_target, pipeline) == yaml_projection
+
+            nix_prime = tmp_path / f"nix-job-b-prime-{attempt}"
+            nix_release = tmp_path / f"nix-job-b-{attempt}"
+            nix_hwm = tmp_path / f"nix-hwm-{attempt}.json"
+            substitutions = {
+                str(job_a_out_1): str(nix_a),
+                str(job_a_out_1 / "job-a-manifest.json"): str(nix_a / "job-a-manifest.json"),
+                str(site_dir): str(nix_site),
+                str(jbp1_out): str(nix_prime),
+                str(jbp1_out / "job-b-prime-approval.json"): str(nix_prime / "job-b-prime-approval.json"),
+                str(rel1_dir): str(nix_release),
+                str(hwm_p): str(nix_hwm),
+            }
+            for argv in (bp1_argv, b1_argv):
+                res = subprocess.run(
+                    [substitutions.get(arg, arg) for arg in argv],
+                    capture_output=True, text=True, check=False,
+                )
+                assert res.returncode == 0, res.stderr
+            assert _release_files(nix_prime) == yaml_prime
+            assert _release_files(nix_release) == yaml_release
+            assert nix_hwm.read_bytes() == yaml_hwm
+            verify = subprocess.run(
+                [sys.executable, "-I", "-S", str(REPO / "tools" / "tuf_release.py"),
+                 "verify", "--root", str(tuf_root_p), "--release-dir", str(nix_release),
+                 "--hwm", str(nix_hwm), "--now", now_str, "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            assert verify.returncode == 0, verify.stderr
+            assert json.loads(verify.stdout)["release_version"] == 1
+        return
 
     # 2. Release v2 24 hours later (H6): resolve-gate-tools authenticates HWM-pinned v1, compiles real services.yml change, signs v2!
     res_rg2 = subprocess.run(

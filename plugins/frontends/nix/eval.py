@@ -20,8 +20,8 @@ Hardening enforced before launching `nix-instantiate`:
   syntax) can never widen `restrict-eval`'s `allowedPaths`.
 - Refuses symlinked `recipe_dir`, symlinked `candidate.parent`, and any symlink
   along the path from `allowed_dir` down to the target recipe file.
-- Isolates Nix env (`NIX_PATH=""`, empty `NIX_CONF_DIR` & `NIX_USER_CONF_FILES`,
-  unset `NIX_CONFIG`), closes stdin (`DEVNULL`), and bounds execution with a
+- Launches Nix with an allowlisted environment and private home, temp and
+  configuration paths, closes stdin (`DEVNULL`), and bounds execution with a
   finite timeout (default 300 s, matching `tests/nix/run_nix_eval.py`).
 """
 
@@ -193,26 +193,43 @@ def _resolve_recipe_paths(
     return allowed_dir, resolved_file
 
 
+def _nix_executable(
+    pinned: str | Path | None, env: Mapping[str, str] | None
+) -> str:
+    if pinned is None:
+        search_path = (os.environ if env is None else env).get("PATH", os.defpath)
+        exe = shutil.which("nix-instantiate", path=search_path)
+        if exe is None:
+            raise NixEvalError(
+                "nix-instantiate not found on PATH; the Nix frontend needs a Nix install"
+            )
+        return os.path.abspath(exe)
+
+    exe = os.fspath(pinned)
+    if not exe.strip() or "\x00" in exe or not os.path.isabs(exe):
+        raise NixEvalError("pinned nix-instantiate must be a non-empty absolute path without NUL bytes")
+    try:
+        regular = stat.S_ISREG(os.stat(exe).st_mode)
+    except OSError as exc:
+        raise NixEvalError(f"cannot inspect pinned nix-instantiate {exe}: {exc}") from exc
+    if not regular or not os.access(exe, os.X_OK):
+        raise NixEvalError(f"pinned nix-instantiate is not an executable regular file: {exe}")
+    return exe
+
+
 def eval_nix_file(
     file_path: Path | str,
     *,
     recipe_dir: Path | str | None = None,
-    nix_instantiate: str | None = None,
+    nix_instantiate: str | Path | None = None,
     env: Mapping[str, str] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> Any:
-    """Evaluate `file_path` under restricted `nix-instantiate` and return parsed JSON."""
+    """Return parsed JSON from restricted Nix. `env` supplies only the executable search PATH."""
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise NixEvalError(f"timeout must be a positive finite number, got {timeout!r}")
 
-    base_env = dict(os.environ if env is None else env)
-    exe = nix_instantiate if nix_instantiate is not None else shutil.which(
-        "nix-instantiate", path=base_env.get("PATH")
-    )
-    if not exe:
-        raise NixEvalError(
-            "nix-instantiate not found on PATH; the Nix frontend needs a Nix install"
-        )
+    exe = _nix_executable(nix_instantiate, env)
 
     allowed_dir, resolved_file = _resolve_recipe_paths(file_path, recipe_dir=recipe_dir)
 
@@ -222,11 +239,17 @@ def eval_nix_file(
         empty_conf = Path(td) / "empty.conf"
         empty_conf.write_text("", encoding="utf-8")
 
-        run_env = dict(base_env)
-        run_env["NIX_PATH"] = ""
-        run_env["NIX_CONF_DIR"] = str(empty_dir)
-        run_env["NIX_USER_CONF_FILES"] = str(empty_conf)
-        run_env.pop("NIX_CONFIG", None)
+        run_env = {
+            "PATH": os.defpath,
+            "HOME": td,
+            "TMPDIR": td,
+            "LC_ALL": "C.UTF-8",
+            "LANG": "C.UTF-8",
+            "TZ": "UTC",
+            "NIX_PATH": "",
+            "NIX_CONF_DIR": str(empty_dir),
+            "NIX_USER_CONF_FILES": str(empty_conf),
+        }
 
         argv = build_nix_eval_argv(exe, allowed_dir, resolved_file)
         try:
@@ -234,8 +257,9 @@ def eval_nix_file(
                 argv,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
                 env=run_env,
+                cwd=td,
                 timeout=timeout,
                 check=False,
             )
@@ -243,7 +267,7 @@ def eval_nix_file(
             raise NixEvalError(
                 f"nix-instantiate timed out after {timeout}s evaluating {resolved_file}"
             ) from exc
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             raise NixEvalError(f"failed to run nix-instantiate: {exc}") from exc
 
     if proc.returncode != 0:
@@ -252,5 +276,5 @@ def eval_nix_file(
 
     try:
         return json.loads(proc.stdout, object_pairs_hook=_reject_duplicate_keys)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise NixEvalError(f"nix-instantiate did not return JSON: {exc}") from exc
